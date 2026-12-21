@@ -4,7 +4,6 @@
 // RUN: %target-swift-frontend -primary-file %s -Onone -enable-copy-propagation \
 // RUN:    -sil-verify-all -module-name=test -emit-sil | %FileCheck %s --check-prefix ONONE
 
-// REQUIRES: swift_in_compiler
 
 class C {}
 
@@ -21,7 +20,7 @@ func borrow(_ c: C)
 // CHECK:         [[EI:%.*]] = end_init_let_ref [[INSTANCE]]
 // CHECK:         [[BORROW:%[^,]+]] = function_ref @borrow
 // CHECK:         apply [[BORROW]]([[EI]])
-// CHECK:         strong_release [[EI]]
+// CHECK:         strong_release [[INSTANCE]]
 // CHECK:         [[NON_BARRIER:%[^,]+]] = function_ref @non_barrier
 // CHECK:         apply [[NON_BARRIER]]()
 // CHECK-LABEL: } // end sil function 'test_hoist_over_non_barrier'
@@ -70,11 +69,18 @@ func reassign_with_lets() -> C {
   return z
 }
 
+// The debug values for a, b and c should survive the optimized pipeline,
+// but FunctionSignatureOpts moves the variables to the signature optimized
+// function.
+// The signature optimized function is then inlined back into the thunk, so
+// the variables are in the dead scope of the inlined function. This is not
+// the normal case.
+// The variable a, being an argument, should still be kept by
+// FunctionSignatureOpts.
+
 // CHECK-LABEL: sil {{.*}}@renamed_return : {{.*}} {
-// CHECK-NOT:       strong_retain
-// CHECK:           debug_value %1, let, name "a"
-// CHECK-NEXT:      debug_value %1, let, name "b"
-// CHECK-NEXT:      debug_value %1, let, name "c"
+// CHECK:       bb0(
+// TODO-CHECK:      debug_value %1, let, name "a"
 // CHECK-NEXT:      strong_retain %1
 // CHECK-NEXT:      return %1
 // CHECK-LABEL: } // end sil function 'renamed_return'

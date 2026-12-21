@@ -1,14 +1,15 @@
 // RUN: %empty-directory(%t)
 // RUN: %target-swift-frontend -emit-ir -o - %s -module-name test \
-// RUN:   -enable-experimental-feature SuppressedAssociatedTypes \
+// RUN:   -enable-experimental-feature SuppressedAssociatedTypesWithDefaults \
 // RUN:   -parse-as-library \
 // RUN:   -enable-library-evolution \
 // RUN:   -g \
 // RUN:   > %t/test.irgen
 
 // RUN: %FileCheck %s < %t/test.irgen
+// RUN: %FileCheck %s --check-prefix=ABI-ATTR < %t/test.irgen
 
-// REQUIRES: swift_feature_SuppressedAssociatedTypes
+// REQUIRES: swift_feature_SuppressedAssociatedTypesWithDefaults
 
 public protocol P: ~Copyable { }
 
@@ -113,4 +114,13 @@ struct List<Element: ~Copyable>: ~Copyable {
   typealias Link = Box<Node>?
 
   var head: Link
+}
+
+// The ABI-only decl in @abi determines whether @_preInverseGenerics applies.
+open class ABIAttrClass<T: ~Copyable> {
+  // ABI-ATTR-DAG: @"$s4test12ABIAttrClassC9abiMethodyyFTq" =
+  // ABI-ATTR-DAG: define{{.*}} swiftcc void @"$s4test12ABIAttrClassC9abiMethodyyF"(
+  // ABI-ATTR-DAG: define{{.*}} swiftcc void @"$s4test12ABIAttrClassC9abiMethodyyFTj"(
+  @abi(@_preInverseGenerics func abiMethod())
+  open func api_abiMethod() {}
 }

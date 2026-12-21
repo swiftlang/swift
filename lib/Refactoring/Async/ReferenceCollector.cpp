@@ -35,7 +35,7 @@ bool ReferenceCollector::walkToDeclPre(Decl *D, CharSourceRange Range) {
 
   if (AfterTarget && !D->isImplicit()) {
     DeclaredDecls.insert(D);
-  } else if (D == Target.dyn_cast<Decl *>()) {
+  } else if (D == dyn_cast<Decl *>(Target)) {
     AfterTarget = true;
   }
   return shouldWalkInto(D->getSourceRange());
@@ -59,20 +59,20 @@ bool ReferenceCollector::walkToExprPre(Expr *E) {
         }
       }
     }
-  } else if (E == Target.dyn_cast<Expr *>()) {
+  } else if (E == dyn_cast<Expr *>(Target)) {
     AfterTarget = true;
   }
   return shouldWalkInto(E->getSourceRange());
 }
 
 bool ReferenceCollector::walkToStmtPre(Stmt *S) {
-  if (S == Target.dyn_cast<Stmt *>())
+  if (S == dyn_cast<Stmt *>(Target))
     AfterTarget = true;
   return shouldWalkInto(S->getSourceRange());
 }
 
 bool ReferenceCollector::walkToPatternPre(Pattern *P) {
-  if (P == Target.dyn_cast<Pattern *>())
+  if (P == dyn_cast<Pattern *>(Target))
     AfterTarget = true;
   return shouldWalkInto(P->getSourceRange());
 }

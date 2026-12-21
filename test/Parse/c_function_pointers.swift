@@ -32,9 +32,9 @@ if true {
 
   // Can't convert a C function pointer from a method.
   // TODO: Could handle static methods.
-  let _: @convention(c) () -> Int = S.staticMethod // expected-error{{}}
-  let _: @convention(c) () -> Int = C.staticMethod // expected-error{{}}
-  let _: @convention(c) () -> Int = C.classMethod // expected-error{{}}
+  let _: @convention(c) () -> Int = S.staticMethod // expected-error{{a C function pointer can only be formed from a reference to a 'func' or a literal closure}}
+  let _: @convention(c) () -> Int = C.staticMethod // expected-error{{a C function pointer can only be formed from a reference to a 'func' or a literal closure}}
+  let _: @convention(c) () -> Int = C.classMethod // expected-error{{a C function pointer can only be formed from a reference to a 'func' or a literal closure}}
 
   // <rdar://problem/22181714> Crash when typing "signal"
   let iuo_global: (() -> Int)! = global
@@ -51,7 +51,7 @@ let f: @convention(c) (Int) -> Int = genericFunc // expected-error{{cannot be fo
 func ct1() -> () { print("") }
 
 let ct1ref0 : @convention(c, cType: "void (*)(void)") () -> () = ct1
-let ct1ref1 : @convention(c, cType: "void (*)(void)") = ct1 // expected-error{{expected type}}
-let ct1ref2 : @convention(c, ) () -> () = ct1 // expected-error{{expected 'cType' label in 'convention' attribute}}
-let ct1ref3 : @convention(c, cType) () -> () = ct1 // expected-error{{expected ':' after 'cType' for 'convention' attribute}}
-let ct1ref4 : @convention(c, cType: ) () -> () = ct1 // expected-error{{expected string literal containing clang type for 'cType' in 'convention' attribute}}
+let ct1ref1 : @convention(c, cType: "void (*)(void)") = ct1 // expected-error{{expected type}} expected-astgen-error {{'@convention' only applies to function types}}
+let ct1ref2 : @convention(c, ) () -> () = ct1 // expected-error {{expected 'cType' label in 'convention' attribute}}
+let ct1ref3 : @convention(c, cType) () -> () = ct1 // expected-error {{expected ':' after 'cType' for 'convention' attribute}}
+let ct1ref4 : @convention(c, cType: ) () -> () = ct1 // expected-cparser-error{{expected string literal containing clang type for 'cType' in 'convention' attribute}} expected-astgen-error {{expected value in attribute}} expected-astgen-error {{expected string literal}}

@@ -118,6 +118,30 @@
 
 import BackDeployHelper
 
+protocol Printable {
+  func print()
+}
+
+protocol DefaultInitializable {
+  init()
+}
+
+extension IntArray: Printable {}
+extension IntArray: Summable {}
+extension IntArray: DefaultInitializable {}
+
+func genericPrint<T: Printable>(_ t: T) {
+  t.print()
+}
+
+func genericSum<T: Summable>(_ t: T) -> Int {
+  t.sum()
+}
+
+func genericInit<T: DefaultInitializable>() -> T {
+  T()
+}
+
 // CHECK: client: check
 testPrint(handle: #dsohandle, "check")
 // CHECK: library: check
@@ -131,6 +155,12 @@ if isV2OrLater() {
 // CHECK-BD: client: trivial
 trivial()
 
+// A back deployed function with a nested function emits a copy of the nested
+// function into the client; verify the right copy runs (rdar://105137047).
+// CHECK-ABI: library: trivialWithNestedFunc
+// CHECK-BD: client: trivialWithNestedFunc
+trivialWithNestedFunc()
+
 precondition(try! pleaseThrow(false))
 do {
   _ = try pleaseThrow(true)
@@ -142,6 +172,8 @@ do {
 precondition(BadError(fromEmoji: "💥") == nil)
 precondition(BadError(fromEmoji: "❗️") == .bad)
 precondition(BadError(fromEmoji: "‼️") == .reallyBad)
+precondition(BadError.bad.isBadOrReallyBad)
+precondition(BadError.reallyBad.isBadOrReallyBad)
 
 do {
   let defaulted = IntArray()
@@ -173,6 +205,19 @@ do {
   array.rawValues.print()
 
   precondition(array.removeLast() == 3)
+
+  // Verify that protocol witnesses use the back deployed APIs correctly.
+
+  // CHECK-ABI: library: [5, 43]
+  // CHECK-BD: client: [5, 43]
+  genericPrint(array)
+
+  // CHECK-ABI: library: sum: 48
+  // CHECK-BD: client: sum: 48
+  precondition(genericSum(array) == 48)
+
+  let defaultInitialized: IntArray = genericInit()
+  precondition(defaultInitialized.values == [])
 }
 
 do {

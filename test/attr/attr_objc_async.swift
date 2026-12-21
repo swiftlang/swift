@@ -1,6 +1,6 @@
-// RUN: %target-swift-frontend -disable-objc-attr-requires-foundation-module -typecheck -verify -verify-ignore-unknown %s -swift-version 5 -enable-source-import -I %S/Inputs  -disable-availability-checking -strict-concurrency=complete
-// RUN: %target-swift-ide-test -skip-deinit=false -print-ast-typechecked -source-filename %s -function-definitions=true -prefer-type-repr=false -print-implicit-attrs=true -explode-pattern-binding-decls=true -disable-objc-attr-requires-foundation-module -swift-version 5 -enable-source-import -I %S/Inputs  | %FileCheck %s
-// RUN: not %target-swift-frontend -typecheck -dump-ast -disable-objc-attr-requires-foundation-module %s -swift-version 5 -enable-source-import -I %S/Inputs  -disable-availability-checking -strict-concurrency=complete > %t.ast
+// RUN: %target-swift-frontend -disable-objc-attr-requires-foundation-module -typecheck -verify -verify-ignore-unknown %s -enable-source-import -I %S/Inputs  -target %target-swift-5.1-abi-triple -strict-concurrency=complete
+// RUN: %target-swift-ide-test -skip-deinit=false -print-ast-typechecked -source-filename %s -function-definitions=true -prefer-type-repr=false -print-implicit-attrs=true -explode-pattern-binding-decls=true -disable-objc-attr-requires-foundation-module -enable-source-import -I %S/Inputs  | %FileCheck %s
+// RUN: not %target-swift-frontend -typecheck -dump-ast -disable-objc-attr-requires-foundation-module %s -enable-source-import -I %S/Inputs  -target %target-swift-5.1-abi-triple -strict-concurrency=complete > %t.ast
 // RUN: %FileCheck -check-prefix CHECK-DUMP %s < %t.ast
 // REQUIRES: objc_interop
 // REQUIRES: concurrency
@@ -59,11 +59,11 @@ actor MyActor {
   // expected-error@-1 {{typed 'throws' instance method cannot be represented in Objective-C}}
 }
 
-actor class MyActor2 { }
+actor class MyActor2 { } // expected-astgen-error {{unexpected code 'MyActor2' in actor}}
 // expected-error@-1 {{keyword 'class' cannot be used as an identifier here}}
 
 // CHECK: @objc actor MyObjCActor
 @objc actor MyObjCActor: NSObject { }
 
-@objc actor class MyObjCActor2: NSObject {}
+@objc actor class MyObjCActor2: NSObject {} // expected-astgen-error {{unexpected code 'MyObjCActor2: NSObject' in actor}}
 // expected-error@-1 {{keyword 'class' cannot be used as an identifier here}}

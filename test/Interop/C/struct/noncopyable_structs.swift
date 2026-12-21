@@ -1,17 +1,17 @@
 // Check that we get the expected errors for incorrect uses of noncopyable
 // imported types with both C and C++ interoperability.
 
-// RUN: %target-swift-frontend -emit-sil -I %S/Inputs/ -I %swift_src_root/lib/ClangImporter/SwiftBridging %s -verify -DERRORS -verify-additional-prefix conly-
-// RUN: %target-swift-frontend -emit-sil -I %S/Inputs/ -I %swift_src_root/lib/ClangImporter/SwiftBridging %s -verify -DERRORS -DCPLUSPLUS -verify-additional-prefix cplusplus- -cxx-interoperability-mode=default
+// RUN: %target-swift-frontend -emit-sil -I %S/Inputs/ %s -verify -DERRORS -verify-additional-prefix conly-
+// RUN: %target-swift-frontend -emit-sil -I %S/Inputs/ %s -verify -DERRORS -DCPLUSPLUS -verify-additional-prefix cplusplus- -cxx-interoperability-mode=default
 
 // Check that we get the expected SIL
-// RUN: %target-swift-frontend -emit-sil -I %S/Inputs/ -I %swift_src_root/lib/ClangImporter/SwiftBridging %s -o - | %FileCheck -check-prefix CHECK-SIL %s
-// RUN: %target-swift-frontend -emit-sil -I %S/Inputs/ -I %swift_src_root/lib/ClangImporter/SwiftBridging %s -o - -cxx-interoperability-mode=default| %FileCheck  -check-prefix CHECK-SIL %s
+// RUN: %target-swift-frontend -emit-sil -I %S/Inputs/ %s -o - | %FileCheck -check-prefix CHECK-SIL %s
+// RUN: %target-swift-frontend -emit-sil -I %S/Inputs/ %s -o - -cxx-interoperability-mode=default| %FileCheck  -check-prefix CHECK-SIL %s
 
 // Check that we get the expected IR
 
-// RUN: %target-swift-frontend -emit-ir -I %S/Inputs/ -I %swift_src_root/lib/ClangImporter/SwiftBridging %s -o - | %FileCheck -check-prefix CHECK-IR %s
-// RUN: %target-swift-frontend -emit-ir -I %S/Inputs/ -I %swift_src_root/lib/ClangImporter/SwiftBridging %s -o - -cxx-interoperability-mode=default | %FileCheck -check-prefix CHECK-IR %s
+// RUN: %target-swift-frontend -emit-ir -I %S/Inputs/ %s -o - | %FileCheck -check-prefix CHECK-IR %s
+// RUN: %target-swift-frontend -emit-ir -I %S/Inputs/ %s -o - -cxx-interoperability-mode=default | %FileCheck -check-prefix CHECK-IR %s
 
 import NoncopyableStructs
 
@@ -48,6 +48,15 @@ func testNCWithDeinit() {
   #endif
 }
 
+// A non-trivial C struct returned by value is owned, not autoreleased.
+func testReturnNCWithDeinit() {
+  _ = makeNonCopyableWithDeinit()
+}
+
+func discardNCWithDeinit() {
+  _ = NonCopyableWithDeinit()
+}
+
 #if ERRORS
 // expected-warning@+1{{destroy operation 'freeCopyableType' is only allowed on non-copyable types; did you mean to use SWIFT_NONCOPYABLE?}}
 func copyableType(_: CopyableType) { }
@@ -76,11 +85,17 @@ func extra(_: borrowing ExtraDestroy) { }
 // CHECK-SIL: [[FN:%[0-9]+]] = function_ref @{{.*}}freeNonCopyableWithDeinit{{.*}} : $@convention(c) (NonCopyableWithDeinit) -> ()
 // CHECK-SIL:  apply [[FN]]([[SELF_RELOAD]]) : $@convention(c) (NonCopyableWithDeinit) -> ()
 
+// CHECK-SIL: sil {{.*}}[asmname "makeNonCopyableWithDeinit"] {{.*}} : $@convention(c) () -> @owned NonCopyableWithDeinit
+
 // CHECK-IR-LABEL: define hidden swiftcc void @"$s19noncopyable_structs19consumeNCWithDeinityySo015NonCopyableWithE0VnF"
 // CHECK-IR: call swiftcc void @"$sSo21NonCopyableWithDeinitVfD"
 
 // CHECK-IR-LABEL: define {{.*}} swiftcc void @"$sSo21NonCopyableWithDeinitVfD"
 // CHECK-IR: {{(call|invoke)}} void @{{.*}}freeNonCopyableWithDeinit
+
+// Consuming a loadable value by value runs the deinit too.
+// CHECK-IR-LABEL: define hidden swiftcc void @"$s19noncopyable_structs19discardNCWithDeinityyF"
+// CHECK-IR: call swiftcc void @"$sSo21NonCopyableWithDeinitVfD"
 
 // CHECK-SIL-LABEL: sil_moveonlydeinit NonCopyableWithDeinit {
 // CHECK-SIL: @$sSo21NonCopyableWithDeinitVfD

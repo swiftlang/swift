@@ -23,15 +23,6 @@
 // Casting.h has complex templates that cannot be easily forward declared.
 #include "llvm/Support/Casting.h"
 
-#if defined(__clang_major__) && __clang_major__ < 6
-// Add this header as a workaround to prevent `too few template arguments for
-// class template 'SmallVector'` on the buggy Clang 5 compiler (it doesn't
-// merge template arguments correctly). Remove once the CentOS 7 job is
-// replaced.
-// rdar://98218902
-#include "llvm/ADT/SmallVector.h"
-#endif
-
 // Don't pre-declare certain LLVM types in the runtime, which must
 // not put things in namespace llvm for ODR reasons.
 #if defined(SWIFT_RUNTIME)
@@ -66,6 +57,7 @@ namespace llvm {
   // Other common classes.
   class raw_ostream;
   class APInt;
+  class APSInt;
   class APFloat;
 #if SWIFT_LLVM_ODR_SAFE
   template <typename Fn> class function_ref;
@@ -80,6 +72,7 @@ namespace swift {
   using llvm::cast;
   using llvm::dyn_cast;
   using llvm::dyn_cast_or_null;
+  using llvm::dyn_cast_if_present;
   using llvm::cast_or_null;
 
   // Containers.
@@ -105,6 +98,7 @@ namespace swift {
   // Other common classes.
   using llvm::APFloat;
   using llvm::APInt;
+  using llvm::APSInt;
 #if SWIFT_LLVM_ODR_SAFE
   using llvm::function_ref;
 #endif

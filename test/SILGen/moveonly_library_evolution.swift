@@ -1,3 +1,4 @@
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values %s
 // RUN: %target-swift-emit-silgen -enable-experimental-feature NoImplicitCopy -enable-library-evolution %s | %FileCheck %s
 // RUN: %target-swift-emit-sil -O -sil-verify-all -enable-experimental-feature NoImplicitCopy -enable-library-evolution %s
 
@@ -25,9 +26,9 @@ public func borrowVal(_ x: borrowing EmptyStruct) {}
 
 // CHECK-LABEL: sil [ossa] @$s26moveonly_library_evolution10DeinitTestVfD : $@convention(method) (@in DeinitTest) -> () {
 // CHECK: bb0([[ARG:%.*]] : $*DeinitTest):
-// CHECK:   [[TMP:%[^,]+]] = alloc_stack
-// CHECK:   [[MUNV:%[^,]+]] = mark_unresolved_non_copyable_value [consumable_and_assignable] [[TMP]]
-// CHECK:   copy_addr [take] [[ARG]] to [init] [[MUNV]]
+// CHECK-NOT: alloc_stack
+// CHECK:   [[MUNV:%[^,]+]] = mark_unresolved_non_copyable_value [consumable_and_assignable] [[ARG]]
+// CHECK-NOT: copy_addr
 // CHECK:   drop_deinit [[MUNV]]
 // CHECK: } // end sil function '$s26moveonly_library_evolution10DeinitTestVfD'
 public struct DeinitTest : ~Copyable {

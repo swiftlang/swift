@@ -17,7 +17,7 @@ extension List {
 
     mutating func pop() -> Element {
         switch consume self {
-        case .more(let element, let box): // expected-warning{{}}
+        case .more(let element, let box): // expected-warning{{immutable value 'box' was never used; consider replacing with '_' or removing it}}
             self = .end
             return element
         case .end: fatalError()

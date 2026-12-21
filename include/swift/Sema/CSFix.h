@@ -141,6 +141,10 @@ enum class FixKind : uint8_t {
   /// Allow access to type member on instance or instance member on type
   AllowTypeOrInstanceMember,
 
+  /// Allow access to a protocol metatype extension member through the
+  /// metatype of a conforming type.
+  AllowMetatypeExtensionMemberOnConformingType,
+
   /// Allow expressions where 'mutating' method is only partially applied,
   /// which means either not applied at all e.g. `Foo.bar` or only `Self`
   /// is applied e.g. `foo.bar` or `Foo.bar(&foo)`.
@@ -323,6 +327,12 @@ enum class FixKind : uint8_t {
   /// dictionary literals when used as such.
   TreatArrayLiteralAsDictionary,
 
+  /// Treat array literals as if they were tuple literals when used as such.
+  TreatArrayLiteralAsTuple,
+
+  /// Treat tuple literals as if they were array literals when used as such.
+  TreatTupleAsArrayLiteral,
+
   /// Explicitly specify the type to disambiguate between possible member base
   /// types.
   SpecifyBaseTypeForOptionalUnresolvedMember,
@@ -472,6 +482,10 @@ enum class FixKind : uint8_t {
   /// Ignore an out-of-place \c then statement.
   IgnoreOutOfPlaceThenStmt,
 
+  /// Ignore an argument to \c withoutActuallyDeiniting that isn't an
+  /// exactly-once function.
+  AllowNonExactlyOnceDeinitArgument,
+
   /// Ignore situations when provided number of generic arguments didn't match
   /// expected number of parameters.
   IgnoreGenericSpecializationArityMismatch,
@@ -500,7 +514,56 @@ enum class FixKind : uint8_t {
 
   /// Ignore that a conformance is isolated but is not allowed to be.
   IgnoreIsolatedConformance,
+
+  /// Ignore passing `WritableKeyPath` to `ReferenceWritableKeyPath` mismatch
+  /// when trying to access a member using key path dynamic member lookup.
+  IgnoreClassRequirementForDynamicMemberLookup,
+
+  /// Ignore an attempt to convert between function types with different
+  /// execution semantics, such as going from at-most-once to a regular
+  /// function type.
+  ExecutionSemanticsMismatch,
 };
+
+enum class FixImpact : unsigned {
+  None = 0,
+  /// A default impact for an error.
+  Mismatch = 1,
+  /// The mismatch between to types i.e. in argument position.
+  TypeMismatch = 2,
+  /// The mismatch between two function types.
+  FunctionTypeMismatch = 5,
+  /// Attempting to call something that cannot be called.
+  InvalidApplication = 4,
+  /// Referencing a member that doesn't exist or cannot be referenced
+  /// in a particular way (i.e. wrong base, or mutability).
+  InvalidReference = 5,
+  /// Malformed AST of some kind. Invalid declarations, wrong transformations.
+  InvalidAST = 10,
+};
+
+inline constexpr FixImpact operator+(FixImpact impact, unsigned increment) {
+  return static_cast<FixImpact>(static_cast<unsigned>(impact) + increment);
+}
+
+inline constexpr FixImpact operator+(FixImpact impact, FixImpact increment) {
+  return static_cast<FixImpact>(static_cast<unsigned>(impact) +
+                                static_cast<unsigned>(increment));
+}
+
+inline constexpr FixImpact operator*(FixImpact impact, unsigned increment) {
+  return static_cast<FixImpact>(static_cast<unsigned>(impact) * increment);
+}
+
+inline constexpr FixImpact &operator+=(FixImpact &impact, unsigned increment) {
+  impact = static_cast<FixImpact>(static_cast<unsigned>(impact) + increment);
+  return impact;
+}
+
+inline constexpr FixImpact &operator+=(FixImpact &impact, FixImpact increment) {
+  impact += static_cast<unsigned>(increment);
+  return impact;
+}
 
 class ConstraintFix {
   ConstraintSystem &CS;
@@ -542,6 +605,7 @@ public:
     case FixBehavior::Error:
       return true;
     }
+    llvm_unreachable("covered switch");
   }
 
   /// Determine the impact of this fix on the solution score, if any.
@@ -637,8 +701,7 @@ public:
   }
 
   /// Assess the impact this fix is going to have at the given location.
-  static unsigned assessImpact(ConstraintSystem &cs,
-                               ConstraintLocator *atLoc);
+  static FixImpact assessImpact(ConstraintSystem &cs, ConstraintLocator *atLoc);
 
   static TreatRValueAsLValue *create(ConstraintSystem &cs,
                                      ConstraintLocator *locator);
@@ -855,26 +918,6 @@ public:
 
   bool diagnose(const Solution &solution, bool asNote = false) const override;
 
-  bool coalesceAndDiagnose(const Solution &solution,
-                           ArrayRef<ConstraintFix *> secondaryFixes,
-                           bool asNote = false) const override {
-    // If the from type or to type is a placeholder type that corresponds to an
-    // ErrorExpr, the issue has already been diagnosed. There's no need to
-    // produce another diagnostic for the contextual mismatch complaining that
-    // a type is not convertible to a placeholder type.
-    if (auto fromPlaceholder = getFromType()->getAs<PlaceholderType>()) {
-      if (isa<ErrorExpr *>(fromPlaceholder->getOriginator())) {
-        return true;
-      }
-    }
-    if (auto toPlaceholder = getToType()->getAs<PlaceholderType>()) {
-      if (isa<ErrorExpr *>(toPlaceholder->getOriginator())) {
-        return true;
-      }
-    }
-    return ConstraintFix::coalesceAndDiagnose(solution, secondaryFixes, asNote);
-  }
-
   bool diagnoseForAmbiguity(CommonFixesArray commonFixes) const override;
 
   static ContextualMismatch *create(ConstraintSystem &cs, Type lhs, Type rhs,
@@ -908,6 +951,58 @@ public:
 
   static bool classof(const ConstraintFix *fix) {
     return fix->getKind() == FixKind::TreatArrayLiteralAsDictionary;
+  }
+};
+
+class TreatArrayLiteralAsTuple final : public ContextualMismatch {
+  TreatArrayLiteralAsTuple(ConstraintSystem &cs, Type tupleTy,
+                           Type arrayTy, ConstraintLocator *locator)
+      : ContextualMismatch(cs, FixKind::TreatArrayLiteralAsTuple,
+                           tupleTy, arrayTy, locator) {
+      }
+
+public:
+  std::string getName() const override {
+    return "treat array literal as tuple";
+  }
+
+  bool diagnose(const Solution &solution, bool asNote = false) const override;
+  bool diagnoseForAmbiguity(CommonFixesArray commonFixes) const override {
+    return diagnose(*commonFixes.front().first);
+  }
+
+  static TreatArrayLiteralAsTuple *attempt(ConstraintSystem &cs,
+                                           Type tupleTy, Type arrayTy,
+                                           ConstraintLocator *loc);
+
+  static bool classof(const ConstraintFix *fix) {
+    return fix->getKind() == FixKind::TreatArrayLiteralAsTuple;
+  }
+};
+
+class TreatTupleAsArrayLiteral final : public ContextualMismatch {
+  TreatTupleAsArrayLiteral(ConstraintSystem &cs, Type tupleTy,
+                           Type arrayTy, ConstraintLocator *locator)
+      : ContextualMismatch(cs, FixKind::TreatTupleAsArrayLiteral,
+                           tupleTy, arrayTy, locator) {
+      }
+
+public:
+  std::string getName() const override {
+    return "treat tuple as array literal";
+  }
+
+  bool diagnose(const Solution &solution, bool asNote = false) const override;
+  bool diagnoseForAmbiguity(CommonFixesArray commonFixes) const override {
+    return diagnose(*commonFixes.front().first);
+  }
+
+  static TreatTupleAsArrayLiteral *attempt(ConstraintSystem &cs,
+                                           Type tupleTy, Type arrayTy,
+                                           ConstraintLocator *loc);
+
+  static bool classof(const ConstraintFix *fix) {
+    return fix->getKind() == FixKind::TreatTupleAsArrayLiteral;
   }
 };
 
@@ -1011,11 +1106,7 @@ public:
 class AddSendableAttribute final : public ContextualMismatch {
   AddSendableAttribute(ConstraintSystem &cs, FunctionType *fromType,
                        FunctionType *toType, ConstraintLocator *locator,
-                       FixBehavior fixBehavior)
-      : ContextualMismatch(cs, FixKind::AddSendableAttribute, fromType, toType,
-                           locator, fixBehavior) {
-    assert(fromType->isSendable() != toType->isSendable());
-  }
+                       FixBehavior fixBehavior);
 
 public:
   std::string getName() const override { return "add '@Sendable' attribute"; }
@@ -1196,8 +1287,8 @@ protected:
       : ContextualMismatch(cs, FixKind::GenericArgumentsMismatch, actual,
                            required, locator),
         NumMismatches(mismatches.size()) {
-    assert(actual->is<BoundGenericType>());
-    assert(required->is<BoundGenericType>());
+    assert(actual->is<NominalType>());
+    assert(required->is<NominalType>());
     std::uninitialized_copy(mismatches.begin(), mismatches.end(),
                             getMismatchesBuf().begin());
   }
@@ -1580,6 +1671,35 @@ public:
   }
 };
 
+class AllowMetatypeExtensionMemberOnConformingType final
+    : public AllowInvalidMemberRef {
+  AllowMetatypeExtensionMemberOnConformingType(
+      ConstraintSystem &cs, Type baseType, ValueDecl *member, DeclNameRef name,
+      ConstraintLocator *locator)
+      : AllowInvalidMemberRef(
+            cs, FixKind::AllowMetatypeExtensionMemberOnConformingType,
+            baseType, member, name, locator) {
+    ASSERT(member);
+  }
+
+public:
+  std::string getName() const override {
+    return "allow access to protocol metatype extension member on conforming "
+           "type";
+  }
+
+  bool diagnose(const Solution &solution, bool asNote = false) const override;
+
+  static AllowMetatypeExtensionMemberOnConformingType *
+  create(ConstraintSystem &cs, Type baseType, ValueDecl *member,
+         DeclNameRef usedName, ConstraintLocator *locator);
+
+  static bool classof(const ConstraintFix *fix) {
+    return fix->getKind() ==
+           FixKind::AllowMetatypeExtensionMemberOnConformingType;
+  }
+};
+
 class AllowInvalidPartialApplication final : public ConstraintFix {
   bool isWarning;
 
@@ -1596,6 +1716,12 @@ public:
   }
 
   bool diagnose(const Solution &solution, bool asNote = false) const override;
+
+  // May have overloaded methods being partially applied, causing ambiguity that
+  // does not currently impact diagnostic produced
+  bool diagnoseForAmbiguity(CommonFixesArray commonFixes) const override {
+    return diagnose(*commonFixes.front().first);
+  }
 
   static AllowInvalidPartialApplication *create(bool isWarning,
                                                 ConstraintSystem &cs,
@@ -1986,11 +2112,13 @@ public:
 
 class AllowMultiArgFuncKeyPathMismatch final : public ConstraintFix {
   Type functionType;
+  Type expectedType;
 
   AllowMultiArgFuncKeyPathMismatch(ConstraintSystem &cs, Type fnType,
+                                   Type expectedType,
                                    ConstraintLocator *locator)
       : ConstraintFix(cs, FixKind::AllowMultiArgFuncKeyPathMismatch, locator),
-        functionType(fnType) {}
+        functionType(fnType), expectedType(expectedType) {}
 
 public:
   std::string getName() const override {
@@ -2001,6 +2129,7 @@ public:
 
   static AllowMultiArgFuncKeyPathMismatch *create(ConstraintSystem &cs,
                                                   Type fnType,
+                                                  Type expectedType,
                                                   ConstraintLocator *locator);
 
   static bool classof(const ConstraintFix *fix) {
@@ -2036,6 +2165,8 @@ class AllowInvalidRefInKeyPath final : public ConstraintFix {
   enum RefKind {
     // Allow invalid references to static members i.e. on instance of a type.
     StaticMember,
+    // Allow a reference to a static member through a protocol metatype root.
+    ProtocolMetatypeStaticMember,
     // Allow a reference to a static member as a key path component if it is
     // declared in a module with built with Swift 6.0 compiler version or older.
     UnsupportedStaticMember,
@@ -2071,6 +2202,9 @@ public:
     case RefKind::StaticMember:
       return "allow reference to a static member on invalid base in key path "
              "context";
+    case RefKind::ProtocolMetatypeStaticMember:
+      return "allow reference to a static member on a protocol metatype in "
+             "key path context";
     case RefKind::UnsupportedStaticMember:
       return "allow unsupported static member reference";
     case RefKind::MutatingGetter:
@@ -2636,7 +2770,7 @@ public:
 
   static CoerceToCheckedCast *attempt(ConstraintSystem &cs, Type fromType,
                                       Type toType, bool useConditionalCast,
-                                      ConstraintLocator *locator);
+                                      ConstraintLocatorBuilder locator);
 
   static bool classof(const ConstraintFix *fix) {
     return fix->getKind() == FixKind::CoerceToCheckedCast;
@@ -3855,6 +3989,37 @@ public:
   }
 };
 
+/// Diagnose an argument to \c withoutActuallyDeiniting(_:do:) that isn't an
+/// exactly-once function.
+class AllowNonExactlyOnceDeinitArgument final : public ConstraintFix {
+  Type ArgType;
+
+  AllowNonExactlyOnceDeinitArgument(ConstraintSystem &cs, Type argType,
+                                    ConstraintLocator *locator)
+      : ConstraintFix(cs, FixKind::AllowNonExactlyOnceDeinitArgument, locator),
+        ArgType(argType) {}
+
+public:
+  std::string getName() const override {
+    return "allow non-exactly-once argument to 'withoutActuallyDeiniting'";
+  }
+
+  Type getArgType() const { return ArgType; }
+
+  bool diagnose(const Solution &solution, bool asNote = false) const override;
+
+  bool diagnoseForAmbiguity(CommonFixesArray commonFixes) const override {
+    return diagnose(*commonFixes.front().first);
+  }
+
+  static AllowNonExactlyOnceDeinitArgument *
+  create(ConstraintSystem &cs, Type argType, ConstraintLocator *locator);
+
+  static bool classof(const ConstraintFix *fix) {
+    return fix->getKind() == FixKind::AllowNonExactlyOnceDeinitArgument;
+  }
+};
+
 class IgnoreGenericSpecializationArityMismatch final : public ConstraintFix {
   ValueDecl *D;
   unsigned NumParams;
@@ -3916,11 +4081,14 @@ public:
 };
 
 class AllowInlineArrayLiteralCountMismatch final : public ConstraintFix {
-  Type lhsCount, rhsCount;
+  IntegerType *lhsCount;
+  unsigned rhsCount;
 
-  AllowInlineArrayLiteralCountMismatch(ConstraintSystem &cs, Type lhsCount,
-                                Type rhsCount, ConstraintLocator *locator)
-      : ConstraintFix(cs, FixKind::AllowInlineArrayLiteralCountMismatch, locator),
+  AllowInlineArrayLiteralCountMismatch(ConstraintSystem &cs,
+                                       IntegerType *lhsCount, unsigned rhsCount,
+                                       ConstraintLocator *locator)
+      : ConstraintFix(cs, FixKind::AllowInlineArrayLiteralCountMismatch,
+                      locator),
         lhsCount(lhsCount), rhsCount(rhsCount) {}
 
 public:
@@ -3931,7 +4099,7 @@ public:
   bool diagnose(const Solution &solution, bool asNote = false) const override;
 
   static AllowInlineArrayLiteralCountMismatch *
-  create(ConstraintSystem &cs, Type lhsCount, Type rhsCount,
+  create(ConstraintSystem &cs, IntegerType *lhsCount, unsigned rhsCount,
          ConstraintLocator *locator);
 
   static bool classof(const ConstraintFix *fix) {
@@ -3992,6 +4160,55 @@ public:
 
   static bool classof(const ConstraintFix *fix) {
     return fix->getKind() == FixKind::IgnoreIsolatedConformance;
+  }
+};
+
+class IgnoreClassRequirementForDynamicMemberLookup : public ConstraintFix {
+  Type BaseType;
+  ValueDecl *Member;
+
+  IgnoreClassRequirementForDynamicMemberLookup(ConstraintSystem &cs,
+                                               Type baseTy, ValueDecl *member,
+                                               ConstraintLocator *locator)
+      : ConstraintFix(cs, FixKind::IgnoreClassRequirementForDynamicMemberLookup,
+                      locator),
+        BaseType(baseTy), Member(member) {}
+
+public:
+  std::string getName() const override {
+    return "ignore non-class base used for key path dynamic member lookup";
+  }
+
+  bool diagnose(const Solution &solution, bool asNote = false) const override;
+
+  static IgnoreClassRequirementForDynamicMemberLookup *
+  create(ConstraintSystem &cs, Type baseTy, ValueDecl *member,
+         ConstraintLocator *locator);
+
+  static bool classof(const ConstraintFix *fix) {
+    return fix->getKind() ==
+           FixKind::IgnoreClassRequirementForDynamicMemberLookup;
+  }
+};
+
+class ExecutionSemanticsMismatch final : public ContextualMismatch {
+  ExecutionSemanticsMismatch(ConstraintSystem &cs, FunctionType *fromType,
+                             FunctionType *toType, ConstraintLocator *locator)
+      : ContextualMismatch(cs, FixKind::ExecutionSemanticsMismatch, fromType,
+                           toType, locator) {}
+
+public:
+  std::string getName() const override { return "drop 'async' attribute"; }
+
+  bool diagnose(const Solution &solution, bool asNote = false) const override;
+
+  static ExecutionSemanticsMismatch *create(ConstraintSystem &cs,
+                                            FunctionType *fromType,
+                                            FunctionType *toType,
+                                            ConstraintLocator *locator);
+
+  static bool classof(const ConstraintFix *fix) {
+    return fix->getKind() == FixKind::ExecutionSemanticsMismatch;
   }
 };
 

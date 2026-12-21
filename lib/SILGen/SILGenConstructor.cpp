@@ -18,15 +18,12 @@
 #include "ManagedValue.h"
 #include "RValue.h"
 #include "SILGenFunction.h"
-#include "SILGenFunctionBuilder.h"
 #include "Scope.h"
-#include "swift/AST/ASTMangler.h"
-#include "swift/AST/ForeignErrorConvention.h"
+#include "swift/AST/CArrayProjection.h"
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/ParameterList.h"
 #include "swift/AST/PropertyWrappers.h"
 #include "swift/Basic/Assertions.h"
-#include "swift/Basic/Defer.h"
 #include "swift/Basic/Generators.h"
 #include "swift/SIL/SILArgument.h"
 #include "swift/SIL/SILInstruction.h"
@@ -278,6 +275,14 @@ emitApplyOfInitAccessor(SILGenFunction &SGF, SILLocation loc,
                         RValue &&initialValue) {
   SmallVector<SILValue> arguments;
 
+  // FIXME: We ought to be using the high-level call emission machinery instead
+  // of hand writing this out.
+  SILValue accessorRef =
+      SGF.emitGlobalFunctionRef(loc, SGF.getAccessorDeclRef(accessor));
+  auto fnType = accessorRef->getType().castTo<SILFunctionType>();
+  SILFunctionConventions fnConv(fnType,
+                                SILAddressConventions::forFunction(SGF.F));
+
   auto emitFieldReference = [&](VarDecl *field, bool forInit = false) {
     auto fieldTy =
         selfTy.getFieldType(field, SGF.SGM.M, SGF.getTypeExpansionContext());
@@ -285,13 +290,34 @@ emitApplyOfInitAccessor(SILGenFunction &SGF, SILLocation loc,
                                          fieldTy.getAddressType());
   };
 
-  // First, let's emit all of the indirect results.
-  for (auto *property : accessor->getInitializedProperties()) {
-    arguments.push_back(emitFieldReference(property, /*forInit=*/true));
-  }
+  // Project the fields in the `initializes` list, in result order.
+  SmallVector<SILValue> initializedFieldAddrs;
+  for (auto *property : accessor->getInitializedProperties())
+    initializedFieldAddrs.push_back(
+        emitFieldReference(property, /*forInit=*/true));
+
+  // With lowered addresses, emit indirect @out results first.
+  if (fnConv.useLoweredAddresses())
+    arguments.append(initializedFieldAddrs.begin(),
+                     initializedFieldAddrs.end());
 
   // `initialValue`
-  std::move(initialValue).forwardAll(SGF, arguments);
+  {
+    auto startArgIdx = fnConv.getSILArgIndexOfFirstParam();
+
+    SmallVector<ManagedValue> initialValues;
+    std::move(initialValue).getAll(initialValues);
+
+    for (auto i : indices(initialValues)) {
+      // If we need the argument in memory, materialize an address.
+      auto paramInfo = fnConv.getParamInfoForSILArg(startArgIdx + i);
+      ManagedValue arg = initialValues[i];
+      if (fnConv.isSILIndirect(paramInfo) && !arg.getType().isAddress())
+        arg = arg.materialize(SGF, loc);
+
+      arguments.push_back(arg.forward(SGF));
+    }
+  }
 
   // And finally, all of the properties in `accesses` list which are
   // `inout` arguments.
@@ -304,14 +330,40 @@ emitApplyOfInitAccessor(SILGenFunction &SGF, SILLocation loc,
   arguments.push_back(SGF.B.createMetatype(loc, SGF.getLoweredType(metatypeTy)));
 
   SubstitutionMap subs;
-  if (auto *env =
-          accessor->getDeclContext()->getGenericEnvironmentOfContext()) {
-    subs = env->getForwardingSubstitutionMap();
+  if (fnType->getInvocationGenericSignature()) {
+    if (auto *env =
+            accessor->getDeclContext()->getGenericEnvironmentOfContext()) {
+      subs = env->getForwardingSubstitutionMap();
+    }
   }
 
-  SILValue accessorRef =
-      SGF.emitGlobalFunctionRef(loc, SGF.getAccessorDeclRef(accessor));
-  (void)SGF.B.createApply(loc, accessorRef, subs, arguments, ApplyOptions());
+  auto *apply =
+      SGF.B.createApply(loc, accessorRef, subs, arguments, ApplyOptions());
+
+  // Under opaque values, store the directly-returned results
+  // into `initializes` fields of `self`.
+  if (!fnConv.useLoweredAddresses()) {
+    SILValue result = apply;
+    SmallVector<SILValue> results;
+    switch (initializedFieldAddrs.size()) {
+    case 0:
+      break;
+    case 1:
+      results.push_back(result);
+      break;
+    default: {
+      ASSERT(result->getType().is<TupleType>());
+      auto *dti = SGF.B.createDestructureTuple(loc, result);
+      llvm::append_range(results, dti->getAllResults());
+      break;
+    }
+    }
+    ASSERT(results.size() == initializedFieldAddrs.size());
+    for (auto [value, fieldAddr] :
+         llvm::zip_equal(results, initializedFieldAddrs))
+      SGF.B.emitStoreValueOperation(loc, value, fieldAddr,
+                                    StoreOwnershipQualifier::Init);
+  }
 }
 
 static SubstitutionMap getSubstitutionsForPropertyInitializer(
@@ -356,7 +408,7 @@ static void emitImplicitValueConstructor(SILGenFunction &SGF,
   auto selfIfaceTy = selfDecl->getInterfaceType();
   SILType selfTy = SGF.getSILTypeInContext(selfResultInfo, loweredFunctionTy);
 
-  auto *decl = selfTy.getStructOrBoundGenericStruct();
+  auto *decl = selfTy.getStructDecl();
   assert(decl && "not a struct?!");
 
   std::multimap<VarDecl *, VarDecl *> initializedViaAccessor;
@@ -399,6 +451,43 @@ static void emitImplicitValueConstructor(SILGenFunction &SGF,
   loweredParams.finish();
 
   auto subs = getSubstitutionsForPropertyInitializer(decl, decl);
+
+  auto ctorProjection = getFormalCArrayProjection(ctor);
+  auto convertArgumentForField = [&](VarDecl *field, SILType fieldTy,
+                                     RValue &&arg) -> RValue {
+    // If the stored property has an attached result builder and its
+    // type is not a function type, the argument is a noescape closure
+    // that needs to be called.
+    if (field->getResultBuilderType()) {
+      if (!field->getValueInterfaceType()
+              ->lookThroughAllOptionalTypes()->is<AnyFunctionType>()) {
+        auto resultTy = cast<FunctionType>(arg.getType()).getResult();
+        arg = SGF.emitMonomorphicApply(
+            Loc, std::move(arg).getAsSingleValue(SGF, Loc), {}, resultTy,
+            resultTy, ApplyOptions(), std::nullopt, std::nullopt);
+      }
+    }
+
+    // If the C array projection of this field does not match the projection of
+    // the constructor, bitcast away the resulting type mismatch.
+    if (ctorProjection &&
+          getFormalCArrayProjection(field).value_or(*ctorProjection)
+              != ctorProjection) {
+      auto argValue = std::move(arg).getAsSingleValue(SGF, Loc);
+
+      // InlineArrays too large to be loadable are passed by address.
+      ManagedValue castValue;
+      if (argValue.getType().isAddress())
+        castValue = SGF.B.createUncheckedAddrCast(Loc, argValue,
+                                                  fieldTy.getAddressType());
+      else
+        castValue = SGF.B.createUncheckedBitCast(Loc, argValue,
+                                                 fieldTy.getObjectType());
+      arg = RValue(SGF, Loc, fieldTy.getASTType(), castValue);
+    }
+
+    return std::move(arg);
+  };
 
   // If we have an indirect return slot, initialize it in-place.
   if (resultSlot) {
@@ -470,19 +559,7 @@ static void emitImplicitValueConstructor(SILGenFunction &SGF,
         FullExpr scope(SGF.Cleanups, field->getParentPatternBinding());
 
         RValue arg = std::move(*elti);
-
-        // If the stored property has an attached result builder and its
-        // type is not a function type, the argument is a noescape closure
-        // that needs to be called.
-        if (field->getResultBuilderType()) {
-          if (!field->getValueInterfaceType()
-                  ->lookThroughAllOptionalTypes()->is<AnyFunctionType>()) {
-            auto resultTy = cast<FunctionType>(arg.getType()).getResult();
-            arg = SGF.emitMonomorphicApply(
-                Loc, std::move(arg).getAsSingleValue(SGF, Loc), {}, resultTy,
-                resultTy, ApplyOptions(), std::nullopt, std::nullopt);
-          }
-        }
+        arg = convertArgumentForField(field, fieldTy, std::move(arg));
 
         maybeEmitPropertyWrapperInitFromValue(SGF, Loc, field, subs,
                                               std::move(arg))
@@ -557,6 +634,7 @@ static void emitImplicitValueConstructor(SILGenFunction &SGF,
       assert(elti != eltEnd && "number of args does not match number of fields");
       (void)eltEnd;
       value = std::move(*elti);
+      value = convertArgumentForField(field, fieldTy, std::move(value));
       ++elti;
     } else {
       // Otherwise, use its initializer.
@@ -621,11 +699,13 @@ static bool ctorHopsInjectedByDefiniteInit(ConstructorDecl *ctor,
 
   case ActorIsolation::Unspecified:
   case ActorIsolation::Nonisolated:
+  case ActorIsolation::NonisolatedConcurrent:
   case ActorIsolation::NonisolatedUnsafe:
   case ActorIsolation::GlobalActor:
-  case ActorIsolation::CallerIsolationInheriting:
+  case ActorIsolation::NonisolatedNonsending:
     return false;
   }
+  llvm_unreachable("covered switch");
 }
 
 bool SILGenFunction::isCtorWithHopsInjectedByDefiniteInit() {
@@ -663,7 +743,7 @@ void SILGenFunction::emitValueConstructor(ConstructorDecl *ctor) {
   MarkUninitializedInst::Kind MUIKind;
   if (isDelegating) {
     MUIKind = MarkUninitializedInst::DelegatingSelf;
-  } else if (getASTContext().isLanguageModeAtLeast(5)) {
+  } else if (getASTContext().isLanguageModeAtLeast(LanguageMode::v5)) {
     MUIKind = MarkUninitializedInst::RootSelf;
   } else {
     auto *dc = ctor->getParent();
@@ -878,7 +958,7 @@ void SILGenFunction::emitEnumConstructor(EnumElementDecl *element) {
 
   // Emit the indirect return slot.
   InitializationPtr dest;
-  if (enumTI.isAddressOnly() && silConv.useLoweredAddresses()) {
+  if (!enumTI.isLoadableOrOpaque(F)) {
     auto &AC = getASTContext();
     auto VD = new (AC) ParamDecl(SourceLoc(), SourceLoc(),
                                  AC.getIdentifier("$return_value"),
@@ -936,7 +1016,7 @@ void SILGenFunction::emitEnumConstructor(EnumElementDecl *element) {
     scope.pop();
     B.createReturn(ReturnLoc, emitEmptyTuple(CleanupLocation(Loc)));
   } else {
-    assert(enumTI.isLoadable() || !silConv.useLoweredAddresses());
+    assert(enumTI.isLoadableOrOpaque(F));
     SILValue result = mv.ensurePlusOne(*this, ReturnLoc).forward(*this);
     scope.pop();
     B.createReturn(ReturnLoc, result);
@@ -1022,7 +1102,8 @@ void SILGenFunction::emitClassConstructorAllocator(ConstructorDecl *ctor) {
     }
 
     selfValue = B.createAllocRefDynamic(Loc, allocArg, selfTy,
-                                        useObjCAllocation, false, {}, {});
+                                        useObjCAllocation, false,
+                                        StackAllocationIsNested, {}, {});
   } else {
     assert(ctor->isDesignatedInit());
     // For a designated initializer, we know that the static type being
@@ -1030,6 +1111,7 @@ void SILGenFunction::emitClassConstructorAllocator(ConstructorDecl *ctor) {
     // initializer.
     F.setIsExactSelfClass(IsExactSelfClass);
     selfValue = B.createAllocRef(Loc, selfTy, useObjCAllocation, false, false,
+                                 StackAllocationIsNested,
                                  ArrayRef<SILType>(), ArrayRef<SILValue>());
   }
   args.push_back(selfValue);
@@ -1173,6 +1255,7 @@ void SILGenFunction::emitClassConstructorInitializer(ConstructorDecl *ctor) {
     PrologueLoc.markAsPrologue();
     SILDebugVariable DbgVar(selfDecl->isLet(), ++ArgNo);
     B.emitDebugDescription(PrologueLoc, selfArg.getValue(), DbgVar);
+    enterFormalScopeCleanup(selfDecl, selfArg.getValue());
   }
 
   if (selfClassDecl->isRootDefaultActor() && !isDelegating) {
@@ -1457,6 +1540,9 @@ emitMemberInit(SILGenFunction &SGF, VarDecl *selfDecl, Pattern *pattern) {
     return emitMemberInit(SGF, selfDecl,
                           cast<BindingPattern>(pattern)->getSubPattern());
 
+  case PatternKind::Opaque:
+    return emitMemberInit(SGF, selfDecl,
+                          cast<OpaquePattern>(pattern)->getSubPattern());
 #define PATTERN(Name, Parent)
 #define REFUTABLE_PATTERN(Name, Parent) case PatternKind::Name:
 #include "swift/AST/PatternNodes.def"
@@ -1540,7 +1626,7 @@ void SILGenFunction::emitMemberInitializationViaInitAccessor(
   if (!init)
     return;
 
-  auto *varPattern = member->getPattern(0);
+  auto *varPattern = member->getCheckedPattern(0);
 
   // Cleanup after this initialization.
   FullExpr scope(Cleanups, varPattern);
@@ -1573,14 +1659,19 @@ void SILGenFunction::emitMemberInitializationViaInitAccessor(
     B.createEndAccess(loc, selfRef.getValue(), /*aborted=*/false);
 }
 
-void SILGenFunction::emitMemberInitializer(DeclContext *dc, VarDecl *selfDecl,
-                                           PatternBindingDecl *field,
-                                           SubstitutionMap substitutions) {
+void SILGenFunction::emitMemberInitializer(
+    DeclContext *dc, VarDecl *selfDecl, PatternBindingDecl *field,
+    SubstitutionMap substitutions,
+    const llvm::SmallPtrSetImpl<VarDecl *> &initAccessorSubsumedStorage) {
   assert(!field->isStatic());
 
   for (auto i : range(field->getNumPatternEntries())) {
+    auto *var = field->getAnchoringVarDecl(i);
+    if (var)
+      (void)var->getImplInfo(); // trigger expansion of attached accessor macros
+
     auto init = field->getExecutableInit(i);
-    if (!init)
+    if (!init || (var && initAccessorSubsumedStorage.count(var)))
       continue;
 
     // Member initializer expressions are only used in a constructor with
@@ -1588,15 +1679,15 @@ void SILGenFunction::emitMemberInitializer(DeclContext *dc, VarDecl *selfDecl,
     // initializer from being evaluated synchronously (or propagating required
     // isolation through closure bodies), then the default value cannot be used
     // and the member must be explicitly initialized in the constructor.
-    auto *var = field->getAnchoringVarDecl(i);
     auto requiredIsolation = var->getInitializerIsolation();
     auto contextIsolation = getActorIsolationOfContext(dc);
     switch (requiredIsolation) {
     // 'nonisolated' expressions can be evaluated from anywhere
     case ActorIsolation::Unspecified:
     case ActorIsolation::Nonisolated:
+    case ActorIsolation::NonisolatedConcurrent:
     case ActorIsolation::NonisolatedUnsafe:
-    case ActorIsolation::CallerIsolationInheriting:
+    case ActorIsolation::NonisolatedNonsending:
       break;
 
     case ActorIsolation::Erased:
@@ -1619,7 +1710,7 @@ void SILGenFunction::emitMemberInitializer(DeclContext *dc, VarDecl *selfDecl,
     }
     }
 
-    auto *varPattern = field->getPattern(i);
+    auto *varPattern = field->getCheckedPattern(i);
 
     // Cleanup after this initialization.
     FullExpr scope(Cleanups, varPattern);
@@ -1680,10 +1771,38 @@ void SILGenFunction::emitMemberInitializer(DeclContext *dc, VarDecl *selfDecl,
   }
 }
 
+/// The stored properties of \p nominal whose own initializer is subsumed by an
+/// init accessor on another property. This is recomputing a fact that should
+/// be answered via some requestified bit of code that determine whether to call
+/// `setInitializerSubsumed`. That code in Sema is currently only run during
+/// primary-file type checking.
+static void collectInitAccessorSubsumedStorage(
+    NominalTypeDecl *nominal, llvm::SmallPtrSetImpl<VarDecl *> &subsumed) {
+  std::multimap<VarDecl *, VarDecl *> initializedViaAccessor;
+  nominal->collectPropertiesInitializableByInitAccessors(initializedViaAccessor);
+
+  for (auto &pair : initializedViaAccessor) {
+    VarDecl *backing = pair.first;
+    VarDecl *accessorProp = pair.second;
+    auto *pbd = accessorProp->getParentPatternBinding();
+    if (!pbd)
+      continue;
+    auto idx = pbd->getPatternEntryIndexForVarDecl(accessorProp);
+    // Subsumed only if the accessor has an initializer of its own; force its
+    // possibly synthesized default (e.g., an Optional's 'nil').
+    (void)pbd->getCheckedPatternBindingEntry(idx);
+    if (pbd->isInitialized(idx))
+      subsumed.insert(backing);
+  }
+}
+
 void SILGenFunction::emitMemberInitializers(DeclContext *dc,
                                             VarDecl *selfDecl,
                                             NominalTypeDecl *nominal) {
   auto subs = getSubstitutionsForPropertyInitializer(dc, nominal);
+
+  llvm::SmallPtrSet<VarDecl *, 4> initAccessorSubsumedStorage;
+  collectInitAccessorSubsumedStorage(nominal, initAccessorSubsumedStorage);
 
   llvm::SmallPtrSet<PatternBindingDecl *, 4> alreadyInitialized;
   for (auto member : nominal->getImplementationContext()->getAllMembers()) {
@@ -1704,7 +1823,8 @@ void SILGenFunction::emitMemberInitializers(DeclContext *dc,
           for (auto *property : initAccessor->getAccessedProperties()) {
             auto *PBD = property->getParentPatternBinding();
             if (alreadyInitialized.insert(PBD).second)
-              emitMemberInitializer(dc, selfDecl, PBD, subs);
+              emitMemberInitializer(dc, selfDecl, PBD, subs,
+                                    initAccessorSubsumedStorage);
           }
 
           emitMemberInitializationViaInitAccessor(dc, selfDecl, pbd, subs);
@@ -1712,7 +1832,7 @@ void SILGenFunction::emitMemberInitializers(DeclContext *dc,
         }
       }
 
-      emitMemberInitializer(dc, selfDecl, pbd, subs);
+      emitMemberInitializer(dc, selfDecl, pbd, subs, initAccessorSubsumedStorage);
     }
   }
 }
@@ -1754,9 +1874,15 @@ void SILGenFunction::emitInitAccessor(AccessorDecl *accessor) {
 
   auto accessorTy = F.getLoweredFunctionType();
 
-  auto createArgument = [&](VarDecl *property, SILType type,
-                            bool markUninitialized = false) {
-    auto *arg = ParamDecl::createImplicit(
+  // Gives the body a way to reach `property`: an implicit `inout` stand-in decl
+  // that `visitMemberRefExpr` finds through InitAccessorArgumentMappings.
+  //
+  // - `accesses` properties are always @inout arguments.
+  // - `initializes` properties are [out] memory that DI checks: the @out
+  //    argument with lowered addresses; under opaque values, where the result
+  //    is direct, a local that the epilog loads and returns.
+  auto bindProperty = [&](VarDecl *property, SILType type, bool initializes) {
+    auto *standIn = ParamDecl::createImplicit(
         getASTContext(), property->getBaseIdentifier(),
         property->getBaseIdentifier(), property->getInterfaceType(), accessor,
         ParamSpecifier::InOut);
@@ -1764,24 +1890,27 @@ void SILGenFunction::emitInitAccessor(AccessorDecl *accessor) {
     RegularLocation loc(property);
     loc.markAutoGenerated();
 
-    SILValue argValue = F.begin()->createFunctionArgument(type, arg);
-    if (markUninitialized) {
-      argValue = B.createMarkUninitializedOut(loc, argValue);
-    }
-    
-    VarLocs[arg] = VarLoc(argValue, SILAccessEnforcement::Static);
-    InitAccessorArgumentMappings[property] = arg;
+    SILValue storage = initializes && !useLoweredAddresses()
+                           ? emitTemporaryAllocation(loc, type)
+                           : F.begin()->createFunctionArgument(type, standIn);
+    if (initializes)
+      storage = B.createMarkUninitializedOut(loc, storage);
+
+    VarLocs[standIn] = VarLoc(storage, SILAccessEnforcement::Static);
+    InitAccessorArgumentMappings[property] = standIn;
   };
 
-  // First, emit results, this is our "initializes" properties and
-  // require DI to check that each property is fully initialized.
-  auto initializedProperties = accessor->getInitializedProperties();
-  for (unsigned i = 0, n = initializedProperties.size(); i != n; ++i) {
-    auto *property = initializedProperties[i];
-    auto propertyTy =
-        getSILTypeInContext(accessorTy->getResults()[i], accessorTy);
-    createArgument(property, propertyTy, /*markUninitialized=*/true);
-  }
+  auto bindInitializedProperties = [&] {
+    for (auto [i, property] :
+         llvm::enumerate(accessor->getInitializedProperties()))
+      bindProperty(property,
+                   getSILTypeInContext(accessorTy->getResults()[i], accessorTy),
+                   /*initializes=*/true);
+  };
+
+  // With lowered addresses, the @out results are the first SIL arguments.
+  if (useLoweredAddresses())
+    bindInitializedProperties();
 
   // Collect all of the parameters that represent properties listed by
   // "accesses" attribute. They have to be emitted in order of arguments which
@@ -1804,13 +1933,22 @@ void SILGenFunction::emitInitAccessor(AccessorDecl *accessor) {
         accessedProperties.size());
 
     for (const auto &argument : propertyArgs) {
-      createArgument(*propertyIter, getSILTypeInContext(argument, accessorTy));
+      bindProperty(*propertyIter, getSILTypeInContext(argument, accessorTy),
+                   /*initializes*/ false);
       ++propertyIter;
     }
   }
 
   // Emit `self` argument.
   emitConstructorMetatypeArg(*this, accessor);
+
+  // With opaque values, the results are direct so 'initializes' properties
+  // use locals instead.
+  // - Must be after prolog to avoid having debug info stripped.
+  // - Must be before prepareEpilog, so their deallocations are below ReturnDest
+  //   and they run in the epolog.
+  if (!useLoweredAddresses())
+    bindInitializedProperties();
 
   prepareEpilog(accessor,
                 accessor->getResultInterfaceType(),
@@ -1822,9 +1960,42 @@ void SILGenFunction::emitInitAccessor(AccessorDecl *accessor) {
   // Emit the actual function body as usual
   emitStmt(accessor->getTypecheckedBody());
 
-  emitEpilog(accessor);
+  if (useLoweredAddresses())
+    emitEpilog(accessor);
+  else {
+    // Guarantee that the epilog block has a predecessor
+    if (B.hasValidInsertionPoint())
+      Cleanups.emitBranchAndCleanups(ReturnDest,
+                                     ImplicitReturnLocation(accessor));
 
-  mergeCleanupBlocks();
+    // Build the direct return value
+    SILValue result;
+    {
+      SILGenSavedInsertionPoint savedIP(*this, ReturnDest.getBlock());
+      assert(B.getInsertionBB()->empty() && "Epilog already set up?");
+      SmallVector<SILValue> results;
+      for (auto *property : accessor->getInitializedProperties()) {
+        auto propertyValueAddr =
+            VarLocs[InitAccessorArgumentMappings.lookup(property)].value;
+        auto propertyValue = B.emitLoadValueOperation(
+            loc, propertyValueAddr, LoadOwnershipQualifier::Take);
+        results.push_back(propertyValue);
+      }
+
+      if (results.empty())
+        result = emitEmptyTuple(loc);
+      else if (results.size() == 1)
+        result = results[0];
+      else
+        result = B.createTuple(loc, results);
+    }
+
+    SILLocation returnLoc = emitEpilog(accessor, /*UsesCustomEpilog=*/true);
+    if (B.hasValidInsertionPoint())
+      B.createReturn(returnLoc, result);
+  }
+
+  finalizeEmission();
 }
 
 void SILGenFunction::emitPropertyWrappedFieldInitAccessor(
@@ -1934,5 +2105,5 @@ void SILGenFunction::emitPropertyWrappedFieldInitAccessor(
 
   // Emit epilog/cleanups
   emitEpilog(Loc);
-  mergeCleanupBlocks();
+  finalizeEmission();
 }

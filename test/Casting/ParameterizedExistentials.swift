@@ -15,12 +15,12 @@
 // -----------------------------------------------------------------------------
 // RUN: %empty-directory(%t)
 //
-// RUN: %target-build-swift -swift-version 5 -g -Onone -Xfrontend -disable-availability-checking -module-name a -c %s -o %t/ParameterizedExistentials.swift.Onone.o
+// RUN: %target-build-swift -target %target-swift-5.7-abi-triple -g -Onone -module-name a -c %s -o %t/ParameterizedExistentials.swift.Onone.o
 // RUN: %target-swiftc_driver %t/ParameterizedExistentials.swift.Onone.o -o %t/a.swift5.Onone.out
 // RUN: %target-codesign %t/a.swift5.Onone.out
 // RUN: %target-run %t/a.swift5.Onone.out
 //
-// RUN: %target-build-swift -swift-version 5 -g -O -Xfrontend -disable-availability-checking -module-name a -c %s -o %t/ParameterizedExistentials.swift.O.o
+// RUN: %target-build-swift -target %target-swift-5.7-abi-triple -g -O -module-name a -c %s -o %t/ParameterizedExistentials.swift.O.o
 // RUN: %target-swiftc_driver %t/ParameterizedExistentials.swift.O.o -o %t/a.swift5.O.out
 // RUN: %target-codesign %t/a.swift5.O.out
 // RUN: %target-run %t/a.swift5.O.out
@@ -112,6 +112,46 @@ tests.test("Existential box should maintain identity") {
   let e = b as? ReferencePair<String, Int>
   expectNotNil(e)
   expectTrue(e! === c)
+}
+
+class Base<T> {}
+final class Derived<T>: Base<T> {}
+
+@inline(never)
+func castToDerived<T>(_ b: Base<T>) -> Derived<T>? {
+  return b as? Derived<T>
+}
+
+@inline(never)
+func forceCastToDerived<T>(_ b: Base<T>) -> Derived<T> {
+  return b as! Derived<T>
+}
+
+tests.test("Class casts with parameterized existential generic arguments") {
+  let d: Base<any Holder<Int>> = Derived<any Holder<Int>>()
+  expectNotNil(d as? Derived<any Holder<Int>>)
+  expectNil(d as? Derived<any Holder<String>>)
+  expectNotNil(castToDerived(d))
+  expectTrue(forceCastToDerived(d) === d)
+
+  let b = Base<any Holder<Int>>()
+  expectNil(b as? Derived<any Holder<Int>>)
+  expectNil(castToDerived(b))
+}
+
+protocol ClassProto: AnyObject {}
+final class ConformingDerived<T>: Base<T>, ClassProto {}
+
+@inline(never)
+func castToComposition<T>(_ b: Base<T>) -> (any Base<T> & ClassProto)? {
+  return b as? any Base<T> & ClassProto
+}
+
+tests.test("Class existential casts with parameterized existential generic arguments") {
+  let c: Base<any Holder<Int>> = ConformingDerived<any Holder<Int>>()
+  expectTrue(castToComposition(c)! === c)
+  expectNil(castToComposition(Derived<any Holder<Int>>()))
+  expectNil(castToComposition(Base<any Holder<Int>>()))
 }
 
 runAllTests()

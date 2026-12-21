@@ -25,6 +25,7 @@
 #include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/DeclNameExtractor.h"
+#include "swift/AST/ExtInfo.h"
 #include "swift/AST/GenericSignature.h"
 #include "swift/AST/Module.h"
 #include "swift/AST/ModuleNameLookup.h"
@@ -39,7 +40,6 @@
 #include "swift/Basic/Defer.h"
 #include "swift/Demangling/Demangler.h"
 #include "swift/Demangling/ManglingMacros.h"
-#include "clang/Tooling/Refactor/USRFinder.h"
 #include "llvm/ADT/StringSwitch.h"
 
 using namespace swift;
@@ -175,8 +175,7 @@ Decl *ASTBuilder::findDecl(
       return findTopLevelClangDecl(importer, name, isMatchingValueDecl);
     }
 
-    ModuleDecl *scratch;
-    auto potentialModules = findPotentialModules(contextNode, scratch);
+    auto potentialModules = findPotentialModules(contextNode);
 
     for (auto *module : potentialModules) {
       module->lookupMember(candidates, module, name, privateDiscriminator);
@@ -381,12 +380,14 @@ OpaqueTypeDecl *ASTBuilder::resolveOpaqueTypeDecl(NodePointer opaqueDescriptor) 
   if (!moduleNode)
     return nullptr;
 
-  ModuleDecl *scratch;
-  auto potentialParentModules = findPotentialModules(moduleNode, scratch);
-  if (potentialParentModules.empty())
-    return nullptr;
+  // The mangled name identifies exactly one decl, so it's safe to search the
+  // modules whose decls were originally defined in the named module. Search
+  // them first, since finding the named module can load it.
+  for (auto *module : findModulesByOriginalModuleName(moduleNode))
+    if (auto decl = module->lookupOpaqueResultType(mangledName))
+      return decl;
 
-  for (auto module : potentialParentModules)
+  for (auto *module : findPotentialModules(moduleNode))
     if (auto decl = module->lookupOpaqueResultType(mangledName))
       return decl;
 
@@ -426,7 +427,7 @@ Type ASTBuilder::createBoundGenericType(GenericTypeDecl *decl,
     return Type();
 
   if (auto *nominalDecl = dyn_cast<NominalTypeDecl>(decl))
-    return BoundGenericType::get(nominalDecl, parent, args);
+    return NominalType::get(nominalDecl, parent, args, Ctx);
 
   auto *aliasDecl = cast<TypeAliasDecl>(decl);
   auto *dc = aliasDecl->getDeclContext();
@@ -513,6 +514,19 @@ void ASTBuilder::endPackExpansion() {
   ActivePackExpansions.pop_back();
 }
 
+static std::optional<ExecutionSemantics>
+getExecutionSemantics(FunctionMetadataExecutionSemantics semantics) {
+  switch (semantics) {
+  case FunctionMetadataExecutionSemantics::None:
+    return std::nullopt;
+  case FunctionMetadataExecutionSemantics::AtMostOnce:
+    return ExecutionSemantics::AtMostOnce;
+  case FunctionMetadataExecutionSemantics::Once:
+    return ExecutionSemantics::Once;
+  }
+  llvm_unreachable("unknown execution semantics");
+}
+
 Type ASTBuilder::createFunctionType(
     ArrayRef<Demangle::FunctionParam<Type>> params,
     Type output, FunctionTypeFlags flags, ExtendedFunctionTypeFlags extFlags,
@@ -544,7 +558,8 @@ Type ASTBuilder::createFunctionType(
                               .withSending(flags.isSending());
 
     hasIsolatedParameter |= flags.isIsolated();
-    funcParams.push_back(AnyFunctionType::Param(type, label, parameterFlags));
+    funcParams.push_back(
+        AnyFunctionType::Param::bodyAccess(type, label, parameterFlags));
   }
 
   FunctionTypeRepresentation representation;
@@ -583,8 +598,8 @@ Type ASTBuilder::createFunctionType(
     isolation = FunctionTypeIsolation::forGlobalActor(globalActor);
   } else if (extFlags.isIsolatedAny()) {
     isolation = FunctionTypeIsolation::forErased();
-  } else if (extFlags.isNonIsolatedCaller()) {
-    isolation = FunctionTypeIsolation::forNonIsolatedCaller();
+  } else if (extFlags.isNonisolatedNonsending()) {
+    isolation = FunctionTypeIsolation::forNonisolatedNonsending();
   }
 
   auto noescape =
@@ -597,16 +612,22 @@ Type ASTBuilder::createFunctionType(
     clangFunctionType = Ctx.getClangFunctionType(funcParams, output,
                                                  representation);
 
-  // TODO: Handle LifetimeDependenceInfo here.
+  // TODO: Handle LifetimeDependenceInfo here. Until this is implemented,
+  // IRGen's debug-info round-trip check excludes types containing
+  // function types with lifetime dependencies; remove the
+  // containsFunctionTypeWithLifetimeDependencies workaround in
+  // lib/IRGen/IRGenDebugInfo.cpp when this lands.
+  // TODO: Handle coroutines here as well
   auto einfo = FunctionType::ExtInfoBuilder(
                    representation, noescape, flags.isThrowing(), thrownError,
                    resultDiffKind, clangFunctionType, isolation,
-                   /*LifetimeDependenceInfo*/ {}, extFlags.hasSendingResult())
+                   /*LifetimeDependenceInfo*/ {}, extFlags.hasSendingResult(),
+                   getExecutionSemantics(extFlags.getExecutionSemantics()))
                    .withAsync(flags.isAsync())
                    .withSendable(flags.isSendable())
                    .build();
 
-  return FunctionType::get(funcParams, output, einfo);
+  return FunctionType::get(funcParams, /* yields */ {}, output, einfo);
 }
 
 static ParameterConvention
@@ -724,6 +745,19 @@ getCoroutineKind(ImplCoroutineKind kind) {
   llvm_unreachable("unknown coroutine kind");
 }
 
+static std::optional<ExecutionSemantics>
+getExecutionSemantics(ImplFunctionExecutionSemantics semantics) {
+  switch (semantics) {
+  case ImplFunctionExecutionSemantics::None:
+    return std::nullopt;
+  case ImplFunctionExecutionSemantics::AtMostOnce:
+    return ExecutionSemantics::AtMostOnce;
+  case ImplFunctionExecutionSemantics::Once:
+    return ExecutionSemantics::Once;
+  }
+  llvm_unreachable("unknown execution semantics");
+}
+
 Type ASTBuilder::createImplFunctionType(
     Demangle::ImplParameterConvention calleeConvention,
     Demangle::ImplCoroutineKind coroutineKind,
@@ -760,10 +794,14 @@ Type ASTBuilder::createImplFunctionType(
     representation = SILFunctionTypeRepresentation::ObjCMethod;
     break;
   case ImplFunctionRepresentation::WitnessMethod:
-    representation = SILFunctionTypeRepresentation::WitnessMethod;
-    break;
+    // The mangling doesn't record the protocol conformance that a
+    // witness_method function type requires.
+    return Type();
   case ImplFunctionRepresentation::Closure:
     representation = SILFunctionTypeRepresentation::Closure;
+    break;
+  case ImplFunctionRepresentation::COMMethod:
+    representation = SILFunctionTypeRepresentation::COMMethod;
     break;
   }
 
@@ -780,9 +818,17 @@ Type ASTBuilder::createImplFunctionType(
   #undef SIMPLE_CASE
   }
 
-  auto isolation = SILFunctionTypeIsolation::forUnknown();
-  if (flags.hasErasedIsolation())
-    isolation = SILFunctionTypeIsolation::forErased();
+  SILFunctionTypeIsolation isolation = SILFunctionTypeIsolation::forUnknown();
+  switch (flags.getIsolation()) {
+#define ISOLATION(CASE)                                                        \
+  case ImplFunctionIsolation::CASE:                                            \
+    isolation = SILFunctionTypeIsolation::for##CASE();                         \
+    break;
+    ISOLATION(Unknown)
+    ISOLATION(NonisolatedNonsending)
+    ISOLATION(Erased)
+#undef ISOLATION
+  }
 
   // There's no representation of this in the mangling because it can't
   // occur in well-formed programs.
@@ -833,11 +879,16 @@ Type ASTBuilder::createImplFunctionType(
     clangFnType = getASTContext().getCanonicalClangFunctionType(
         funcParams, result, representation);
   }
+  // TODO: Handle LifetimeDependenceInfo here. Sibling of the AST-level TODO
+  // at the top of `createFunctionType` above; both must be implemented before
+  // the IRGen workaround in lib/IRGen/IRGenDebugInfo.cpp can be removed.
   auto einfo =
       SILFunctionType::ExtInfoBuilder(
           representation, flags.isPseudogeneric(), !flags.isEscaping(),
-          flags.isSendable(), flags.isAsync(), unimplementable, isolation,
-          diffKind, clangFnType, /*LifetimeDependenceInfo*/ {})
+          flags.isSendable(), flags.isAsync(), unimplementable,
+          getExecutionSemantics(flags.getExecutionSemantics()),
+          isolation, diffKind, clangFnType,
+          /*LifetimeDependenceInfo*/ {})
           .build();
 
   return SILFunctionType::get(genericSig, einfo, funcCoroutineKind,
@@ -854,7 +905,7 @@ Type ASTBuilder::createProtocolCompositionType(
   std::vector<Type> members;
   for (auto protocol : protocols)
     members.push_back(protocol->getDeclaredInterfaceType());
-  if (superclass && superclass->getClassOrBoundGenericClass())
+  if (superclass && superclass->getClassDecl())
     members.push_back(superclass);
 
   // FIXME: move-only generics
@@ -897,10 +948,33 @@ Type ASTBuilder::createExistentialMetatypeType(
                                       getMetatypeRepresentation(*repr));
 }
 
+/// Collect the inherited protocols not already present in memberProtocols into
+/// recoverableProtocols, in source order.
+static void collectRecoverableProtocols(
+    ProtocolDecl *proto,
+    const llvm::SmallDenseSet<ProtocolDecl *, 2> &memberProtocols,
+    llvm::SmallSetVector<ProtocolDecl *, 4> &recoverableProtocols,
+    llvm::SmallDenseSet<ProtocolDecl *, 4> &visitedInheritedProtocols) {
+  // Visiting inherited protocols depth-first preserves source order, where
+  // LIFO order in ProtocolDecl::walkInheritedProtocols() would cause them
+  // to be reconstructed in the wrong order.
+  for (auto *inheritedProto : proto->getInheritedProtocols()) {
+    if (!visitedInheritedProtocols.insert(inheritedProto).second)
+      continue;
+
+    if (!memberProtocols.contains(inheritedProto))
+      recoverableProtocols.insert(inheritedProto);
+
+    collectRecoverableProtocols(inheritedProto, memberProtocols,
+                                recoverableProtocols,
+                                visitedInheritedProtocols);
+  }
+}
+
 Type ASTBuilder::createConstrainedExistentialType(
     Type base, ArrayRef<BuiltRequirement> constraints,
     ArrayRef<BuiltInverseRequirement> inverseRequirements) {
-  llvm::SmallDenseMap<AssociatedTypeDecl *, Type> primaryAssociatedTypes;
+  llvm::SmallMapVector<AssociatedTypeDecl *, Type, 2> primaryAssociatedTypes;
   llvm::SmallDenseSet<AssociatedTypeDecl *> claimed;
 
   for (const auto &req : constraints) {
@@ -929,35 +1003,100 @@ Type ASTBuilder::createConstrainedExistentialType(
     return Type();
   }
 
-  auto maybeFormParameterizedProtocolType = [&](ProtocolType *protoTy) -> Type {
-    auto *proto = protoTy->getDecl();
-
-    llvm::SmallVector<Type, 4> args;
-    for (auto *assocTy : proto->getPrimaryAssociatedTypes()) {
-      auto found = primaryAssociatedTypes.find(assocTy);
-      if (found != primaryAssociatedTypes.end()) {
-        args.push_back(found->second);
-        claimed.insert(found->first);
-        continue;
-      }
+  auto getPrimaryAssociatedTypeConstraint =
+      [&](AssociatedTypeDecl *assocTy,
+          bool allowAnchoredMatch)
+          -> std::optional<std::pair<Type, AssociatedTypeDecl *>> {
+    if (auto found = primaryAssociatedTypes.find(assocTy);
+        found != primaryAssociatedTypes.end()) {
+      return std::pair<Type, AssociatedTypeDecl *>(found->second, found->first);
     }
 
-    // We may not have any arguments because the constrained existential is a
-    // plain protocol with an inverse requirement.
-    if (args.empty())
+    if (!allowAnchoredMatch)
+      return std::nullopt;
+
+    auto *assocTyAnchor = assocTy->getAssociatedTypeAnchor();
+    for (const auto &entry : primaryAssociatedTypes) {
+      if (entry.first->getAssociatedTypeAnchor() == assocTyAnchor)
+        return std::pair<Type, AssociatedTypeDecl *>(entry.second, entry.first);
+    }
+
+    return std::nullopt;
+  };
+
+  struct ParameterizedProtocolTypeMatch {
+    Type type;
+    SmallVector<AssociatedTypeDecl *, 4> matchedAssocTypes;
+  };
+
+  auto maybeGetParameterizedProtocolTypeMatch =
+      [&](ProtocolType *protoTy, bool allowAnchoredMatch)
+          -> std::optional<ParameterizedProtocolTypeMatch> {
+    auto *proto = protoTy->getDecl();
+    auto primaryAssocTypes = proto->getPrimaryAssociatedTypes();
+
+    if (primaryAssocTypes.empty())
+      return std::nullopt;
+
+    llvm::SmallVector<Type, 4> args;
+    SmallVector<AssociatedTypeDecl *, 4> matchedAssocTypes;
+    for (auto *assocTy : primaryAssocTypes) {
+      auto found =
+          getPrimaryAssociatedTypeConstraint(assocTy, allowAnchoredMatch);
+      if (!found)
+        return std::nullopt;
+
+      args.push_back(found->first);
+      matchedAssocTypes.push_back(found->second);
+    }
+
+    ParameterizedProtocolTypeMatch match{
+        ParameterizedProtocolType::get(Ctx, protoTy, args), {}};
+    match.matchedAssocTypes.append(matchedAssocTypes.begin(),
+                                   matchedAssocTypes.end());
+    return match;
+  };
+
+  auto maybeFormParameterizedProtocolType =
+      [&](ProtocolType *protoTy, bool allowAnchoredMatch) -> Type {
+    auto match =
+        maybeGetParameterizedProtocolTypeMatch(protoTy, allowAnchoredMatch);
+    if (!match)
       return protoTy;
 
-    return ParameterizedProtocolType::get(Ctx, protoTy, args);
+    for (auto *assocTy : match->matchedAssocTypes)
+      claimed.insert(assocTy);
+
+    return match->type;
   };
 
   SmallVector<Type, 2> members;
+  llvm::SmallDenseSet<ProtocolDecl *, 2> memberProtocols;
   bool hasExplicitAnyObject = false;
   InvertibleProtocolSet inverses;
+
+  auto extractProtocolDecl = [](Type member) -> ProtocolDecl * {
+    if (auto *protoTy = member->getAs<ProtocolType>())
+      return protoTy->getDecl();
+
+    if (auto *paramProtoTy = member->getAs<ParameterizedProtocolType>())
+      return paramProtoTy->getProtocol();
+
+    return nullptr;
+  };
+
+  auto addMember = [&](Type member) {
+    members.push_back(member);
+
+    if (auto *proto = extractProtocolDecl(member))
+      memberProtocols.insert(proto);
+  };
 
   // We're given either a single protocol type, or a composition of protocol
   // types. Transform each protocol type to add arguments, if necessary.
   if (auto protoTy = base->getAs<ProtocolType>()) {
-    members.push_back(maybeFormParameterizedProtocolType(protoTy));
+    addMember(
+        maybeFormParameterizedProtocolType(protoTy, /*allowAnchoredMatch=*/false));
   } else {
     auto compositionTy = base->castTo<ProtocolCompositionType>();
     hasExplicitAnyObject = compositionTy->hasExplicitAnyObject();
@@ -965,12 +1104,97 @@ Type ASTBuilder::createConstrainedExistentialType(
 
     for (auto member : compositionTy->getMembers()) {
       if (auto *protoTy = member->getAs<ProtocolType>()) {
-        members.push_back(maybeFormParameterizedProtocolType(protoTy));
+        addMember(maybeFormParameterizedProtocolType(
+            protoTy, /*allowAnchoredMatch=*/false));
         continue;
       }
-      ASSERT(member->getClassOrBoundGenericClass());
-      members.push_back(member);
+      ASSERT(member->getClassDecl());
+      addMember(member);
     }
+  }
+
+  // The mangled base type may canonicalize away an inherited protocol while the
+  // requirement list still constrains one of its primary associated types. In
+  // that case, reintroduce the inherited protocol member so we can faithfully
+  // reconstruct the original constrained existential shape.
+  llvm::SmallDenseSet<ProtocolDecl *, 2> protocolsToAdd;
+
+  // For each protocol, cache the anchors of its primary associated types so
+  // membership can be tested without rescanning the protocol on every
+  // candidate/constraint pair below.
+  llvm::DenseMap<ProtocolDecl *, llvm::SmallDenseSet<AssociatedTypeDecl *, 4>>
+      primaryAnchorSets;
+
+  auto protocolCanClaimAssociatedType =
+      [&](ProtocolDecl *proto, AssociatedTypeDecl *assocTy) {
+    auto [entry, inserted] = primaryAnchorSets.try_emplace(proto);
+    if (inserted) {
+      for (auto *primaryAssocTy : proto->getPrimaryAssociatedTypes())
+        entry->second.insert(primaryAssocTy->getAssociatedTypeAnchor());
+    }
+    return entry->second.count(assocTy->getAssociatedTypeAnchor()) != 0;
+  };
+
+  auto matchClaimsNewAssociatedType =
+      [&](const ParameterizedProtocolTypeMatch &match) {
+        return llvm::any_of(match.matchedAssocTypes,
+                            [&](AssociatedTypeDecl *assocTy) {
+                              return !claimed.contains(assocTy);
+                            });
+      };
+
+  llvm::SmallSetVector<ProtocolDecl *, 4> recoverableProtocolsInSourceOrder;
+  for (auto member : members) {
+    auto *memberProto = extractProtocolDecl(member);
+    if (!memberProto)
+      continue;
+
+    llvm::SmallDenseSet<ProtocolDecl *, 4> visitedInheritedProtocols;
+    collectRecoverableProtocols(memberProto, memberProtocols,
+                                recoverableProtocolsInSourceOrder,
+                                visitedInheritedProtocols);
+  }
+
+  for (const auto &entry : primaryAssociatedTypes) {
+    auto *assocTy = entry.first;
+    if (claimed.contains(assocTy))
+      continue;
+
+    SmallVector<ProtocolDecl *, 2> viableCandidateProtocols;
+    for (auto *candidateProto : recoverableProtocolsInSourceOrder) {
+      if (!protocolCanClaimAssociatedType(candidateProto, assocTy))
+        continue;
+
+      auto *candidateProtoTy =
+          candidateProto->getDeclaredInterfaceType()->castTo<ProtocolType>();
+      auto candidateMatch = maybeGetParameterizedProtocolTypeMatch(
+          candidateProtoTy, /*allowAnchoredMatch=*/true);
+      if (!candidateMatch || !matchClaimsNewAssociatedType(*candidateMatch))
+        continue;
+
+      viableCandidateProtocols.push_back(candidateProto);
+    }
+
+    // Keep only the most-derived candidates. canonicalizeProtocols also sorts,
+    // but order doesn't matter here: protocolsToAdd is a membership set and the
+    // members are emitted in source order below.
+    ProtocolType::canonicalizeProtocols(viableCandidateProtocols);
+    for (auto *candidateProto : viableCandidateProtocols)
+      protocolsToAdd.insert(candidateProto);
+  }
+
+  for (auto *proto : recoverableProtocolsInSourceOrder) {
+    if (!protocolsToAdd.count(proto))
+      continue;
+
+    auto claimedSize = claimed.size();
+    auto *protoTy = proto->getDeclaredInterfaceType()->castTo<ProtocolType>();
+    auto member =
+        maybeFormParameterizedProtocolType(protoTy, /*allowAnchoredMatch=*/true);
+    if (claimed.size() == claimedSize)
+      continue;
+
+    addMember(member);
   }
 
   // Make sure that all arguments were actually used.
@@ -1121,11 +1345,9 @@ Type ASTBuilder::createSILBoxTypeWithLayout(
   if (!genericTypeParams.empty()) {
     SmallVector<BuiltRequirement, 2> RequirementsVec(Requirements);
     appendInversesAsRequirements(InverseRequirements, RequirementsVec);
-    signature = swift::buildGenericSignature(Ctx,
-                                             signature,
-                                             genericTypeParams,
-                                             std::move(RequirementsVec),
-                                             /*allowInverses=*/true);
+    signature = swift::buildGenericSignature(
+        Ctx, signature, genericTypeParams, std::move(RequirementsVec),
+        ExpandDefaults);
   }
   SmallVector<SILField, 4> silFields;
   for (auto field: fields)
@@ -1171,8 +1393,7 @@ Type ASTBuilder::createBoundGenericObjCClassType(StringRef name,
     parent = dc->getDeclaredInterfaceType();
   }
 
-  return BoundGenericClassType::get(cast<ClassDecl>(typeDecl),
-                                    parent, args);
+  return ClassType::get(cast<ClassDecl>(typeDecl), parent, args, Ctx);
 }
 
 ProtocolDecl *ASTBuilder::createObjCProtocolDecl(StringRef name) {
@@ -1225,12 +1446,19 @@ Type ASTBuilder::createIntegerType(intptr_t value) {
 }
 
 Type ASTBuilder::createNegativeIntegerType(intptr_t value) {
-  return IntegerType::get(std::to_string(value), /*isNegative*/ true, Ctx);
+  // `value` is the signed (negative) value, but IntegerType stores the sign
+  // separately from the digits, so pass only the magnitude as text.
+  auto magnitude = -static_cast<uintptr_t>(value);
+  return IntegerType::get(std::to_string(magnitude), /*isNegative*/ true, Ctx);
 }
 
 Type ASTBuilder::createBuiltinFixedArrayType(Type size, Type element) {
   return BuiltinFixedArrayType::get(size->getCanonicalType(),
                                     element->getCanonicalType());
+}
+
+Type ASTBuilder::createBuiltinBorrowType(Type referent) {
+  return BuiltinBorrowType::get(referent->getCanonicalType());
 }
 
 GenericSignature
@@ -1293,6 +1521,11 @@ ASTBuilder::getAcceptableTypeDeclCandidate(ValueDecl *decl,
   } else if (kind == Demangle::Node::Kind::Protocol) {
     return dyn_cast<ProtocolDecl>(decl);
   } else if (kind == Demangle::Node::Kind::Structure) {
+    // C++ foreign reference types are imported as classes, but are mangled as
+    // structs, like any other Clang tag type.
+    if (auto classDecl = dyn_cast<ClassDecl>(decl))
+      if (classDecl->isForeignReferenceType())
+        return classDecl;
     return dyn_cast<StructDecl>(decl);
   } else {
     assert(kind == Demangle::Node::Kind::TypeAlias);
@@ -1319,19 +1552,34 @@ ASTBuilder::createTypeDecl(NodePointer node,
   return dyn_cast<GenericTypeDecl>(DC);
 }
 
-llvm::ArrayRef<ModuleDecl *>
-ASTBuilder::findPotentialModules(NodePointer node, ModuleDecl *&scratch) {
+SmallVector<ModuleDecl *, 2>
+ASTBuilder::findPotentialModules(NodePointer node) {
   assert(node->getKind() == Demangle::Node::Kind::Module);
 
-  const auto moduleName = node->getText();
+  // Round-trip the module name through getIdentifier to normalize it if a raw
+  // identifier was passed to `-module-abi-name`.
+  const auto moduleName = getIdentifier(node->getText()).str();
 
   if (moduleName == CLANG_HEADER_MODULE_NAME) {
     auto *importer = Ctx.getClangModuleLoader();
-    scratch = importer->getImportedHeaderModule();
-    return ArrayRef(&scratch, 1);
+    return {importer->getImportedHeaderModule()};
   }
 
-  return Ctx.getModulesByRealOrABIName(moduleName);
+  // Copy the modules, since looking up more modules can invalidate the
+  // returned array.
+  auto modules = Ctx.getModulesByRealOrABIName(moduleName);
+  return SmallVector<ModuleDecl *, 2>(modules.begin(), modules.end());
+}
+
+SmallVector<ModuleDecl *, 2>
+ASTBuilder::findModulesByOriginalModuleName(NodePointer node) {
+  assert(node->getKind() == Demangle::Node::Kind::Module);
+
+  // Copy the modules, since looking up more modules can invalidate the
+  // returned array.
+  auto modules =
+      Ctx.getModulesByOriginalModuleName(getIdentifier(node->getText()));
+  return SmallVector<ModuleDecl *, 2>(modules.begin(), modules.end());
 }
 
 Demangle::NodePointer
@@ -1414,7 +1662,7 @@ CanGenericSignature ASTBuilder::demangleGenericSignature(
   appendInversesAsRequirements(inverseRequirements, requirements);
 
   return buildGenericSignature(Ctx, baseGenericSig, {}, std::move(requirements),
-                               /*allowInverses=*/true)
+                               ExpandDefaults)
       .getCanonicalSignature();
 }
 
@@ -1438,8 +1686,7 @@ ASTBuilder::findDeclContext(NodePointer node) {
     // debugger or USR together with the OriginallyDefinedIn attribute for
     // example.
     assert(false && "Looked up module as decl context directly!");
-    ModuleDecl *scratch;
-    auto modules = findPotentialModules(node, scratch);
+    auto modules = findPotentialModules(node);
     return modules.empty() ? nullptr : modules[0];
   }
 
@@ -1457,18 +1704,20 @@ ASTBuilder::findDeclContext(NodePointer node) {
       if (!moduleNode)
         return nullptr;
 
-      ModuleDecl *scratch;
-      auto potentialModules = findPotentialModules(moduleNode, scratch);
-      if (potentialModules.empty())
-        return nullptr;
-
       // Look up the local type by its mangling.
       auto mangling = Demangle::mangleNode(node, ManglingFlavor);
       if (!mangling.isSuccess())
         return nullptr;
       auto mangledName = mangling.result();
 
-      for (auto *module : potentialModules)
+      // The mangled name identifies exactly one decl, so it's safe to search
+      // the modules whose decls were originally defined in the named module.
+      // Search them first, since finding the named module can load it.
+      for (auto *module : findModulesByOriginalModuleName(moduleNode))
+        if (auto *decl = module->lookupLocalType(mangledName))
+          return dyn_cast<DeclContext>(decl);
+
+      for (auto *module : findPotentialModules(moduleNode))
         if (auto *decl = module->lookupLocalType(mangledName))
           return dyn_cast<DeclContext>(decl);
 
@@ -1494,8 +1743,7 @@ ASTBuilder::findDeclContext(NodePointer node) {
 
     auto child = node->getFirstChild();
     if (child->getKind() == Node::Kind::Module) {
-      ModuleDecl *scratch;
-      auto potentialModules = findPotentialModules(child, scratch);
+      auto potentialModules = findPotentialModules(child);
       if (potentialModules.empty())
         return nullptr;
 
@@ -1518,8 +1766,7 @@ ASTBuilder::findDeclContext(NodePointer node) {
     return findDeclContext(node->getChild(0));
 
   case Demangle::Node::Kind::Extension: {
-    ModuleDecl *scratch;
-    auto moduleDecls = findPotentialModules(node->getFirstChild(), scratch);
+    auto moduleDecls = findPotentialModules(node->getFirstChild());
     if (moduleDecls.empty())
       return nullptr;
 

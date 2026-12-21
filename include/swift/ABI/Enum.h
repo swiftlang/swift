@@ -25,6 +25,18 @@ struct EnumTagCounts {
   unsigned numTags, numTagBytes;
 };
 
+inline unsigned getEnumTagBytesForTagCount(unsigned numTags) {
+  // The comparisons are intentionally `< 256` and `< 65536` rather than
+  // `<= 256` and `<= 65536`, so 256 tag values use 2 bytes and 65,536 use 4,
+  // even though they would fit into 1 or 2. This is a bug that has become ABI.
+  // In addition to the runtime, this computation is emitted into the
+  // single-payload enum tag value witnesses of every fixed-size type
+  // (GenType.cpp) and into TypeLayout value witnesses (TypeLayout.cpp).
+  return (numTags <=    1 ? 0 :
+          numTags <   256 ? 1 :
+          numTags < 65536 ? 2 : 4);
+}
+
 inline EnumTagCounts
 getEnumTagCounts(size_t size, unsigned emptyCases, unsigned payloadCases) {
   // We can use the payload area with a tag bit set somewhere outside of the
@@ -42,9 +54,7 @@ getEnumTagCounts(size_t size, unsigned emptyCases, unsigned payloadCases) {
       numTags += ((emptyCases + (casesPerTagBitValue-1U)) >> bits);
     }
   }
-  unsigned numTagBytes = (numTags <=    1 ? 0 :
-                          numTags <   256 ? 1 :
-                          numTags < 65536 ? 2 : 4);
+  unsigned numTagBytes = getEnumTagBytesForTagCount(numTags);
   return {numTags, numTagBytes};
 }
 

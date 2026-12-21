@@ -2,7 +2,7 @@
 
 // MARK: - Correct type eraser
 
-class AnyP: P1 {
+class AnyP: P1 { // expected-astgen-note {{type eraser declared here}}
   init<T: P1>(erasing t: T) {}
 }
 @_typeEraser(AnyP) // okay
@@ -32,10 +32,10 @@ protocol A1 {}
 @_typeEraser() // expected-error {{expected a type name in '@_typeEraser()'}}
 protocol A2 {}
 
-@_typeEraser(AnyP // expected-note {{to match this opening '('}}
-protocol A3 {} // expected-error {{expected ')' after type name for '@_typeEraser'}}
+@_typeEraser(AnyP // expected-note {{to match this opening '('}} expected-astgen-error {{type eraser 'AnyP' must conform to protocol 'A3'}} expected-astgen-error {{expected ')' to end attribute}}
+protocol A3 {} // expected-cparser-error {{expected ')' after type name for '@_typeEraser'}}
 
-@_typeEraser(AnyP) // expected-error {{@_typeEraser may only be used on 'protocol' declarations}}
+@_typeEraser(AnyP) // expected-error {{'@_typeEraser' may only be used on 'protocol' declarations}}
 func notAProtocol() {}
 
 // MARK: - Type eraser must be a concrete nominal type

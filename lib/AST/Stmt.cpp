@@ -24,7 +24,6 @@
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/Basic/Assertions.h"
 #include "swift/Basic/Statistic.h"
-#include "llvm/ADT/PointerUnion.h"
 
 using namespace swift;
 
@@ -89,6 +88,8 @@ StringRef Stmt::getDescriptiveKindName(StmtKind K) {
     return "discard";
   case StmtKind::PoundAssert:
     return "#assert";
+  case StmtKind::Opaque:
+    llvm_unreachable("OpaqueStmt only exists for SILGen, the type-checker should never care about it");
   }
   llvm_unreachable("Unhandled case in switch!");
 }
@@ -188,7 +189,7 @@ BraceStmt::BraceStmt(SourceLoc lbloc, ArrayRef<ASTNode> elts, SourceLoc rbloc,
 
 #ifndef NDEBUG
   for (auto elt : elts)
-    if (auto *decl = elt.dyn_cast<Decl *>())
+    if (auto *decl = dyn_cast<Decl *>(elt))
       assert(!isa<AccessorDecl>(decl) && "accessors should not be added here");
 #endif
 }
@@ -221,7 +222,7 @@ SourceLoc BraceStmt::getEndLoc() const {
 
 SourceLoc BraceStmt::getContentStartLoc() const {
   for (auto elt : getElements()) {
-    if (auto *D = elt.dyn_cast<Decl *>()) {
+    if (auto *D = dyn_cast<Decl *>(elt)) {
       // FIXME: This should really be the default behavior of Decl::getStartLoc.
       if (auto range = D->getSourceRangeIncludingAttrs())
         return range.Start;
@@ -273,12 +274,19 @@ ASTNode BraceStmt::findAsyncNode() {
     }
 
     PreWalkAction walkToDeclPre(Decl *decl) override {
-      // Do not walk into function or type declarations.
+      // Do not walk into function or type declarations (except for defer
+      // bodies).
       if (auto *patternBinding = dyn_cast<PatternBindingDecl>(decl)) {
         if (patternBinding->isAsyncLet())
           AsyncNode = patternBinding;
 
         return Action::Continue();
+      }
+
+      if (auto *fnDecl = dyn_cast<FuncDecl>(decl)) {
+        if (fnDecl->isDeferBody()) {
+          return Action::Continue();
+        }
       }
 
       return Action::SkipNode();
@@ -319,11 +327,11 @@ ASTNode BraceStmt::getSingleActiveElement() const {
 }
 
 Expr *BraceStmt::getSingleActiveExpression() const {
-  return getSingleActiveElement().dyn_cast<Expr *>();
+  return dyn_cast_if_present<Expr *>(getSingleActiveElement());
 }
 
 Stmt *BraceStmt::getSingleActiveStatement() const {
-  return getSingleActiveElement().dyn_cast<Stmt *>();
+  return dyn_cast_if_present<Stmt *>(getSingleActiveElement());
 }
 
 IsSingleValueStmtResult Stmt::mayProduceSingleValue(ASTContext &ctx) const {
@@ -402,6 +410,11 @@ BraceStmt *DeferStmt::getBodyAsWritten() const {
   return tempDecl->getBody();
 }
 
+void DeferStmt::makeAsync(ASTContext &ctx) {
+  tempDecl->setHasAsync(true);
+  setCallExpr(AwaitExpr::createImplicit(ctx, SourceLoc(), getCallExpr()));
+}
+
 bool LabeledStmt::isPossibleContinueTarget() const {
   switch (getKind()) {
 #define LABELED_STMT(ID, PARENT)
@@ -453,13 +466,6 @@ void ForEachStmt::setPattern(Pattern *p) {
   Pat->markOwnedByStatement(this);
 }
 
-Expr *ForEachStmt::getTypeCheckedSequence() const {
-  if (auto *expansion = dyn_cast<PackExpansionExpr>(getParsedSequence()))
-    return expansion;
-
-  return iteratorVar ? iteratorVar->getInit(/*index=*/0) : nullptr;
-}
-
 DoCatchStmt *DoCatchStmt::create(DeclContext *dc, LabeledStmtInfo labelInfo,
                                  SourceLoc doLoc, SourceLoc throwsLoc,
                                  TypeLoc thrownType, Stmt *body,
@@ -473,7 +479,8 @@ DoCatchStmt *DoCatchStmt::create(DeclContext *dc, LabeledStmtInfo labelInfo,
 }
 
 bool CaseLabelItem::isSyntacticallyExhaustive() const {
-  return getGuardExpr() == nullptr && !getPattern()->isRefutablePattern();
+  return getGuardExpr() == nullptr &&
+         !getPattern()->isRefutablePattern(/*allowIsPatternCoercion*/ true);
 }
 
 bool DoCatchStmt::isSyntacticallyExhaustive() const {
@@ -484,6 +491,12 @@ bool DoCatchStmt::isSyntacticallyExhaustive() const {
     }
   }
   return false;
+}
+
+BraceStmt *ForEachStmt::getDesugaredStmt() {
+  auto &ctx = DC->getASTContext();
+  return evaluateOrDefault(ctx.evaluator, DesugarForEachStmtRequest{this},
+                           nullptr);
 }
 
 Type DoCatchStmt::getExplicitCaughtType() const {
@@ -992,6 +1005,31 @@ CaseStmt *findNextCaseStmt(
   return nullptr;
 }
 
+}
+
+static bool isCatchAllPattern(const Pattern *pattern) {
+  switch (pattern->getKind()) {
+  case PatternKind::Any:
+    return true;
+  case PatternKind::Tuple: {
+    auto elements = cast<TuplePattern>(pattern)->getElements();
+    return !elements.empty() &&
+           llvm::all_of(elements, [&](const TuplePatternElt element) {
+             return isCatchAllPattern(element.getPattern());
+           });
+  }
+  case PatternKind::Paren:
+    return isCatchAllPattern(cast<ParenPattern>(pattern)->getSubPattern());
+  default:
+    return false;
+  }
+}
+
+bool CaseStmt::isCatchAll() {
+  return !isDefault() &&
+         llvm::all_of(getCaseLabelItems(), [](const CaseLabelItem &item) {
+           return !item.getGuardExpr() && isCatchAllPattern(item.getPattern());
+         });
 }
 
 CaseStmt *CaseStmt::findNextCaseStmt() const {

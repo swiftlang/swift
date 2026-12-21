@@ -4,21 +4,22 @@
 // RUN: split-file %s %t
 
 // RUN: %target-swift-frontend -emit-module \
-// RUN:     -swift-version 5 -enable-library-evolution \
+// RUN:     -enable-library-evolution \
 // RUN:     -o %t/PublicLib.swiftmodule %t/EmptyLib.swift
 // RUN: %target-swift-frontend -emit-module \
-// RUN:     -swift-version 5 -enable-library-evolution \
+// RUN:     -enable-library-evolution \
 // RUN:     -o %t/SPILib.swiftmodule %t/EmptyLib.swift
 // RUN: %target-swift-frontend -emit-module \
-// RUN:     -swift-version 5 -enable-library-evolution \
+// RUN:     -enable-library-evolution \
 // RUN:     -o %t/IOILib.swiftmodule %t/EmptyLib.swift
 
 // RUN: %target-swift-frontend -emit-module \
-// RUN:     -swift-version 5 -enable-library-evolution \
+// RUN:     -enable-library-evolution \
 // RUN:     -o %t/Client.swiftmodule \
 // RUN:     -emit-module-interface-path %t/Client.swiftinterface \
 // RUN:     -emit-private-module-interface-path %t/Client.private.swiftinterface \
 // RUN:     %t/Client.swift -I %t -experimental-spi-only-imports \
+// RUN:     -disable-module-selectors-in-module-interface \
 // RUN:     -alias-module-names-in-module-interface -parse-stdlib
 // RUN: %target-swift-typecheck-module-from-interface(%t/Client.swiftinterface) -I%t
 // RUN: %target-swift-typecheck-module-from-interface(%t/Client.private.swiftinterface) -module-name Client -I%t

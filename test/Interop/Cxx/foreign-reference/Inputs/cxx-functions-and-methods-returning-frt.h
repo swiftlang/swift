@@ -160,6 +160,12 @@ struct
       __attribute__((swift_attr("returns_unretained")));
 };
 
+// CF_RETURNS_(NOT_)RETAINED are treated like SWIFT_RETURNS_(UN)RETAINED for FRTs
+FRTStruct
+    *_Nonnull global_function_returning_FRT_with_returns_retained_cf_returns_not_retained() // expected-error {{'global_function_returning_FRT_with_returns_retained_cf_returns_not_retained' cannot be annotated with both SWIFT_RETURNS_RETAINED and SWIFT_RETURNS_UNRETAINED}}
+        __attribute__((swift_attr("returns_retained")))
+        __attribute__((cf_returns_not_retained));
+
 // A c++ struct not annotated with SWIFT_SHARED_REFERENCE,
 // SWIFT_IMMORTAL_REFERENCE or SWIFT_UNSAFE_REFERENCE
 struct NonFRTStruct {};
@@ -196,6 +202,9 @@ struct StructWithAPIsReturningNonCxxFrt {
 };
 
 NonFRTStruct *_Nonnull global_function_returning_non_cxx_frt();
+// CF_RETURNS_(NOT_)RETAINED are valid on non-FRT pointers, so no warning here
+NonFRTStruct *_Nonnull global_function_returning_non_cxx_frt_with_cf_annotation()
+    __attribute__((cf_returns_retained));
 NonFRTStruct *_Nonnull global_function_returning_non_cxx_frt_with_annotations() // expected-warning {{'global_function_returning_non_cxx_frt_with_annotations' should not be annotated with SWIFT_RETURNS_RETAINED or SWIFT_RETURNS_UNRETAINED because it is not returning a SWIFT_SHARED_REFERENCE type}}
     __attribute__((swift_attr("returns_retained")));
 
@@ -401,12 +410,16 @@ __attribute__((swift_attr("returned_as_unretained_by_default"))) BaseType {};
 
 struct __attribute__((swift_attr("import_reference")))
 __attribute__((swift_attr("retain:derivedRetain")))
-__attribute__((swift_attr("release:derivedRelease"))) DerivedType
+__attribute__((swift_attr("release:derivedRelease")))
+__attribute__((swift_attr("returned_as_unretained_by_default")))
+DerivedType
     : public BaseType {};
 
 struct __attribute__((swift_attr("import_reference")))
 __attribute__((swift_attr("retain:derivedRetain2")))
-__attribute__((swift_attr("release:derivedRelease2"))) DerivedType2
+__attribute__((swift_attr("release:derivedRelease2"))) 
+__attribute__((swift_attr("returned_as_unretained_by_default")))
+DerivedType2
     : public DerivedType {};
 
 BaseType *createBaseType() { return new BaseType(); }
@@ -450,6 +463,89 @@ void bRelease(DefaultOwnershipInheritance::BaseTypeNonDefault *v) {};
 
 void dRetain(DefaultOwnershipInheritance::DerivedTypeNonDefault *v) {};
 void dRelease(DefaultOwnershipInheritance::DerivedTypeNonDefault *v) {};
+
+namespace DefaultRetainedOwnership {
+
+struct __attribute__((swift_attr("import_reference")))
+__attribute__((swift_attr("retain:retainDefRetained")))
+__attribute__((swift_attr("release:releaseDefRetained")))
+__attribute__((swift_attr("returned_as_retained_by_default"))) RefTyDefRetained {};
+
+RefTyDefRetained *returnRefTyDefRetained() { return new RefTyDefRetained(); }
+RefTyDefRetained *returnRefTyDefRetainedAnnotatedUnretained()
+    __attribute__((swift_attr("returns_unretained"))) {
+  return new RefTyDefRetained();
+}
+
+struct __attribute__((swift_attr("import_reference")))
+__attribute__((swift_attr("retain:retainDefRetainedBase")))
+__attribute__((swift_attr("release:releaseDefRetainedBase")))
+__attribute__((swift_attr("returned_as_retained_by_default"))) RetainedBase {};
+
+struct __attribute__((swift_attr("import_reference")))
+__attribute__((swift_attr("retain:retainDefRetainedDerived")))
+__attribute__((swift_attr("release:releaseDefRetainedDerived")))
+__attribute__((swift_attr("returned_as_retained_by_default")))
+RetainedDerived : public RetainedBase {};
+
+struct __attribute__((swift_attr("import_reference")))
+__attribute__((swift_attr("retain:retainDefUnretainedBase")))
+__attribute__((swift_attr("release:releaseDefUnretainedBase")))
+__attribute__((swift_attr("returned_as_unretained_by_default"))) UnretainedBase {};
+
+struct __attribute__((swift_attr("import_reference")))
+__attribute__((swift_attr("retain:retainDefRetainedOverUnretained")))
+__attribute__((swift_attr("release:releaseDefRetainedOverUnretained")))
+__attribute__((swift_attr("returned_as_retained_by_default")))
+RetainedOverUnretained : public UnretainedBase {};
+
+RetainedBase *returnRetainedBase() { return new RetainedBase(); }
+RetainedDerived *returnRetainedDerived() { return new RetainedDerived(); }
+RetainedOverUnretained *returnRetainedOverUnretained() {
+  return new RetainedOverUnretained();
+}
+
+} // namespace DefaultRetainedOwnership
+
+void retainDefRetained(DefaultRetainedOwnership::RefTyDefRetained *v) {};
+void releaseDefRetained(DefaultRetainedOwnership::RefTyDefRetained *v) {};
+
+void retainDefRetainedBase(DefaultRetainedOwnership::RetainedBase *v) {};
+void releaseDefRetainedBase(DefaultRetainedOwnership::RetainedBase *v) {};
+
+void retainDefRetainedDerived(DefaultRetainedOwnership::RetainedDerived *v) {};
+void releaseDefRetainedDerived(DefaultRetainedOwnership::RetainedDerived *v) {};
+
+void retainDefUnretainedBase(DefaultRetainedOwnership::UnretainedBase *v) {};
+void releaseDefUnretainedBase(DefaultRetainedOwnership::UnretainedBase *v) {};
+
+void retainDefRetainedOverUnretained(
+    DefaultRetainedOwnership::RetainedOverUnretained *v) {};
+void releaseDefRetainedOverUnretained(
+    DefaultRetainedOwnership::RetainedOverUnretained *v) {};
+
+namespace ConflictingDefaultOwnership {
+
+struct __attribute__((swift_attr("import_reference")))
+__attribute__((swift_attr("retain:retainConflictingDefault")))
+__attribute__((swift_attr("release:releaseConflictingDefault")))
+__attribute__((swift_attr("returned_as_retained_by_default")))
+__attribute__((swift_attr("returned_as_unretained_by_default")))
+RetainedAndUnretained {};
+// expected-error@-1 {{multiple conflicting annotations found on 'RetainedAndUnretained'}}
+// expected-note@-4 {{SWIFT_RETURNED_AS_RETAINED_BY_DEFAULT annotation found here}}
+// expected-note@-4 {{SWIFT_RETURNED_AS_UNRETAINED_BY_DEFAULT annotation found here}}
+
+RetainedAndUnretained *returnRetainedAndUnretained() {
+  return new RetainedAndUnretained();
+}
+
+} // namespace ConflictingDefaultOwnership
+
+void retainConflictingDefault(
+    ConflictingDefaultOwnership::RetainedAndUnretained *v) {};
+void releaseConflictingDefault(
+    ConflictingDefaultOwnership::RetainedAndUnretained *v) {};
 
 namespace SourceLocationCaching {
 

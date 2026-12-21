@@ -5,11 +5,9 @@
 // RUN: %target-swift-frontend(mock-sdk: %clang-importer-sdk) -typecheck %t/src/main.swift \
 // RUN:   -import-objc-header %t/src/Test.h \
 // RUN:   -swift-version 6 \
-// RUN:   -enable-experimental-feature TildeSendable \
 // RUN:   -module-name main -I %t -verify -verify-ignore-unrelated
 
 // REQUIRES: objc_interop
-// REQUIRES: swift_feature_TildeSendable
 
 //--- Test.h
 #define SWIFT_SENDABLE __attribute__((__swift_attr__("@Sendable")))
@@ -40,7 +38,7 @@ SWIFT_NONSENDABLE_ASSUMED
 func testSendable<T: Sendable>(_: T) {}
 
 public func test(p: Parent, v: SendableValue, ns: NonSendableValue) {
-  testSendable(p) // expected-error {{type 'Parent' does not conform to the 'Sendable' protocol}}
+  testSendable(p) // expected-warning {{type 'Parent' does not conform to the 'Sendable' protocol}}
   testSendable(v) // Ok (no diagnostics unable unavailable conformance associated with `Parent`).
   testSendable(ns) // expected-error {{conformance of 'NonSendableValue' to 'Sendable' is unavailable}}
 }

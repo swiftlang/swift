@@ -19,9 +19,7 @@
 #include "swift/AST/NameLookup.h"
 #include "swift/AST/PotentialMacroExpansions.h"
 #include "swift/AST/ProtocolConformance.h"
-#include "swift/AST/SourceFile.h"
 #include "swift/AST/TypeCheckRequests.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/ClangImporter/ClangImporterRequests.h"
 #include "swift/Subsystems.h"
 
@@ -264,17 +262,25 @@ GenericParamListRequest::getCachedResult() const {
   case GenericParamsState::Parsed:
     return std::nullopt;
   }
+  llvm_unreachable("covered switch");
 }
 
 void GenericParamListRequest::cacheResult(GenericParamList *params) const {
   using GenericParamsState = GenericContext::GenericParamsState;
   auto *context = std::get<0>(getStorage());
+
+  // If we hit a cycle we may already have the value cached, make sure it's
+  // the same.
+  if (context->GenericParamsAndState.getInt() != GenericParamsState::Parsed) {
+    ASSERT(context->GenericParamsAndState.getPointer() == params);
+    return;
+  }
+
   if (params)
     params->setDeclContext(context);
 
-  assert(context->GenericParamsAndState.getInt() == GenericParamsState::Parsed);
   bool hadParsedGenericParams =
-  context->GenericParamsAndState.getPointer() != nullptr;
+      context->GenericParamsAndState.getPointer() != nullptr;
   auto newState = hadParsedGenericParams
       ? GenericParamsState::ParsedAndTypeChecked
       : GenericParamsState::TypeChecked;
@@ -488,23 +494,6 @@ void SPIGroupsRequest::cacheResult(llvm::ArrayRef<Identifier> result) const {
 // clang importer).
 
 //----------------------------------------------------------------------------//
-// ClangDirectLookupRequest computation.
-//----------------------------------------------------------------------------//
-
-void swift::simple_display(llvm::raw_ostream &out,
-                           const ClangDirectLookupDescriptor &desc) {
-  out << "Looking up ";
-  simple_display(out, desc.name);
-  out << " in ";
-  simple_display(out, desc.decl);
-}
-
-SourceLoc
-swift::extractNearestSourceLoc(const ClangDirectLookupDescriptor &desc) {
-  return extractNearestSourceLoc(desc.decl);
-}
-
-//----------------------------------------------------------------------------//
 // CXXNamespaceMemberLookup computation.
 //----------------------------------------------------------------------------//
 
@@ -539,23 +528,6 @@ void swift::simple_display(llvm::raw_ostream &out,
 SourceLoc
 swift::extractNearestSourceLoc(const ClangRecordMemberLookupDescriptor &desc) {
   return extractNearestSourceLoc(desc.recordDecl);
-}
-
-//----------------------------------------------------------------------------//
-// CustomRefCountingOperation computation.
-//----------------------------------------------------------------------------//
-
-void swift::simple_display(llvm::raw_ostream &out,
-                           CustomRefCountingOperationDescriptor desc) {
-  out << "Finding custom (foreign reference) reference counting operation '"
-      << (desc.kind == CustomRefCountingOperationKind::retain ? "retain"
-                                                              : "release")
-      << "' for '" << desc.decl->getNameStr() << "'.\n";
-}
-
-SourceLoc
-swift::extractNearestSourceLoc(CustomRefCountingOperationDescriptor desc) {
-  return SourceLoc();
 }
 
 //----------------------------------------------------------------------------//
@@ -616,12 +588,12 @@ static DirectLookupDescriptor contextualizeOptions(
 static NLOptions
 contextualizeOptions(const DeclContext *dc, SourceLoc loc,
                      NLOptions options) {
-  if (!(options & NL_ExcludeMacroExpansions)
+  if (!options.contains(NLFlags::ExcludeMacroExpansions)
       && namelookup::isInMacroArgument(dc->getParentSourceFile(), loc))
-    options |= NL_ExcludeMacroExpansions;
-  if (!(options & NL_ABIProviding)
+    options |= NLFlags::ExcludeMacroExpansions;
+  if (!options.contains(NLFlags::ABIProviding)
       && namelookup::isInABIAttr(dc->getParentSourceFile(), loc))
-    options |= NL_ABIProviding;
+    options |= NLFlags::ABIProviding;
 
   return options;
 }

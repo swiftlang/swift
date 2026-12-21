@@ -23,7 +23,6 @@
 #include "swift/Basic/LLVM.h"
 #include "swift/SIL/SILInstruction.h"
 #include "swift/SIL/SILType.h"
-#include "llvm/ADT/APInt.h"
 #include "llvm/ADT/TinyPtrVector.h"
 
 namespace swift {
@@ -54,6 +53,8 @@ struct DIElementUseInfo;
 class DIMemoryObjectInfo {
   /// The uninitialized memory that we are analyzing.
   MarkUninitializedInst *MemoryInst;
+  // The uninitialized value representing that memory
+  SingleValueInstruction *uninitializedValue;
 
   /// This is the base type of the memory allocation.
   SILType MemorySILType;

@@ -1,11 +1,13 @@
-// RUN: %target-typecheck-verify-swift -localization-path /Nonexistent_path -locale en
+// RUN: %target-typecheck-verify-swift -localization-path /Nonexistent_path -locale en %disable_astgen_if_supported
+// These tests use lexer/parser diagnostics, which ASTGen does not localize.
 
 // <unknown>:0: warning: cannot find translations for 'en' at '/Nonexistent_path/en.strings': no such file
 // <unknown>:0: warning: specified localization directory '/Nonexistent_path' does not exist, translation is disabled
 
 _ = "HI!
 // expected-error@-1{{unterminated string literal}}
-var self1 = self1
+
+struct Circular { let x = x }
 // expected-note@-1 {{through reference here}}
 // expected-error@-2 {{circular reference}}
 

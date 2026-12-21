@@ -8,17 +8,21 @@
 # See https://swift.org/LICENSE.txt for license information
 # See https://swift.org/CONTRIBUTORS.txt for the list of Swift project authors
 
+import difflib
+import hashlib
 import json
 import os
 from pathlib import Path
 import platform
 import re
+import subprocess
 import sys
 import traceback
 from typing import Any, Dict, Hashable, Optional, List, Tuple, Union
 
 from .cli_arguments import CliArguments
-from .git_command import Git, GitException, is_any_repository_locked
+from .git_command import Git, GitException, is_any_repository_locked, is_commit_hash
+from .retry import NonRetryableError, exponential_retry
 from .runner_arguments import AdditionalSwiftSourcesArguments, UpdateArguments
 from .parallel_runner import ParallelRunner
 from .commands import status
@@ -90,6 +94,173 @@ def find_rev_by_timestamp(
         raise RuntimeError("No rev in %s before timestamp %s" % (repo_name, timestamp))
 
 
+def output_prefix(repo_name: str):
+    return f"[{repo_name}] ".ljust(40)
+
+
+def get_pr_branch(
+    *,
+    repo_path: Path,
+    repo_name: str,
+    pr_id: str,
+    base_branch: str,
+):
+    prefix = output_prefix(repo_name)
+    is_shallow_repository = Git.is_shallow(repo_path=repo_path)
+    pr_merge_ref_name = f"pull/{pr_id}/merge"
+    local_pr_merge_ref = f"refs/remotes/origin/{pr_merge_ref_name}"
+
+    # 1. Fetch the PR merge ref.
+    Git.run(
+        repo_path,
+        [
+            "fetch",
+            "origin",
+            # Overwrite the ref if it already exists.
+            "--force",
+            # If we omitted the depth and the local repository was shallow, this
+            # command would effectively (and wastefully) unshallow it, so do
+            # not fetch more than necessary.
+            #
+            # If it happens that we need to update the PR merge ref, its parent
+            # commits are enough history to find a merge base between it and the
+            # PR base branch.
+            "--depth=2",
+            f"refs/{pr_merge_ref_name}:{local_pr_merge_ref}",
+        ],
+        echo=True,
+        prefix=prefix,
+    )
+
+    # 2. Check out a dedicated branch at the PR merge ref, hard-resetting the
+    #    branch if it's already checked out or exists.
+    pr_branch = "ci_pr_{0}".format(pr_id)
+    Git.run(
+        repo_path,
+        ["checkout", "--force", "-B", pr_branch, local_pr_merge_ref],
+        echo=True,
+        prefix=prefix,
+    )
+
+    # A PR merge ref is up to date if its first parent matches the remote tip
+    # of the PR base branch.
+    def is_pr_merge_ref_up_to_date():
+        # The PR merge ref's first parent is the base branch tip at the time
+        # GitHub last computed the ref. If that still matches the current remote
+        # base branch tip, the merge ref is up to date and we can skip the
+        # re-merge.
+        base_parent_object_id, _, _ = Git.run(
+            repo_path,
+            ["rev-parse", f"{local_pr_merge_ref}^1"],
+            echo=True,
+            prefix=prefix,
+        )
+        remote_base_branch_object_id_and_ref, _, _ = Git.run(
+            repo_path,
+            [
+                "ls-remote",
+                # This command should fail if no matching refs are found.
+                "--exit-code",
+                "--heads",
+                "origin",
+                # Important for disambiguation. Just 'base_branch' matches
+                # both 'base_branch' and '*/base_branch'.
+                f"refs/heads/{base_branch}",
+            ],
+            echo=True,
+            prefix=prefix,
+        )
+
+        remote_base_branch_object_id, _ = remote_base_branch_object_id_and_ref.split()
+
+        return base_parent_object_id == remote_base_branch_object_id
+
+    # 3. Check whether the merge ref is stale. If up to date, that's it.
+    if is_pr_merge_ref_up_to_date():
+        return pr_branch
+
+    # The PR merge ref is out of date. This path exists because GitHub is not
+    # consistent in keeping PR merge refs up to date.
+    #
+    # 4. If the local repository is non-shallow, fetch the base branch.
+    #    Otherwise, fetch and deepen the base branch incrementally until we
+    #    find a merge base and until a certain limit.
+    deepen_increment = 100
+    max_iterations = 10
+    for _ in range(max_iterations):
+        Git.run(
+            repo_path,
+            [
+                "fetch",
+                "origin",
+                # This matters only when the local repository is shallow, and
+                # has no effect otherwise.
+                f"--deepen={deepen_increment}",
+                base_branch,
+            ],
+            echo=True,
+            prefix=prefix,
+        )
+
+        # If the local repository is non-shallow, we should never be missing a
+        # merge base after the above fetch.
+        if not is_shallow_repository:
+            break
+
+        def merge_base_exists():
+            # Exit code 0 means true, 1 means false. Errors are signaled
+            # by other exit codes.
+            try:
+                Git.run(
+                    repo_path,
+                    ["merge-base", local_pr_merge_ref, f"origin/{base_branch}"],
+                    echo=True,
+                    prefix=prefix,
+                )
+                return True
+            except GitException as e:
+                if e.returncode == 1:
+                    return False
+                else:
+                    raise  # Pass the error up the chain.
+
+        # Do we have a merge base between .
+        if merge_base_exists():
+            break
+    else:
+        # This is probably a shallow repository, and the PR merge ref is
+        # WAY behind. Give up and ask them to rebase. This seems better than
+        # to waste traffic on unshallowing a potentially huge repository
+        # like llvm-project on a machine where the checkout is regularly
+        # wiped clean.
+        raise RuntimeError(
+            f"Could not find a merge-base between {local_pr_merge_ref} "
+            f"and origin/{base_branch} after deepening by "
+            f"{max_iterations * deepen_increment} commits. The PR may be "
+            f"too far behind the base branch; please rebase."
+        )
+
+    # 5. Merge in the freshly fetched base branch.
+    try:
+        Git.run(
+            repo_path,
+            ["merge", f"origin/{base_branch}", "--no-edit"],
+            echo=True,
+            prefix=prefix,
+        )
+    except Exception:
+        # If the merge fails, odds are there's a conflict. Either way
+        # we do not want to proceed. Abort the merge (ignoring errors) to leave
+        # a clean working directory behind, and fail with the merge error.
+        try:
+            Git.run(repo_path, ["merge", "--abort"], echo=True, prefix=prefix)
+        except Exception:
+            pass
+        raise
+
+    return pr_branch
+
+
 def get_branch_for_repo(
     repo_path: Path,
     config: Dict[str, Any],
@@ -118,31 +289,33 @@ def get_branch_for_repo(
     repo_branch = scheme_name
     if scheme_map:
         scheme_branch = scheme_map[repo_name]
-        repo_branch = scheme_branch
         remote_repo_id = config["repos"][repo_name]["remote"]["id"]
         if remote_repo_id in cross_repos_pr:
             cross_repo = True
             pr_id = cross_repos_pr[remote_repo_id]
-            repo_branch = "ci_pr_{0}".format(pr_id)
-            Git.run(repo_path, ["checkout", scheme_branch], echo=True)
-            Git.run(
-                repo_path,
-                ["branch", "-D", repo_branch],
-                echo=True,
-                allow_non_zero_exit=True,
-                fatal=True,
+            repo_branch = get_pr_branch(
+                repo_path=repo_path,
+                repo_name=repo_name,
+                pr_id=pr_id,
+                base_branch=scheme_branch,
             )
-            Git.run(
-                repo_path,
-                [
-                    "fetch",
-                    "origin",
-                    "pull/{0}/merge:{1}".format(pr_id, repo_branch),
-                    "--tags",
-                ],
-                echo=True,
-            )
+        else:
+            repo_branch = scheme_branch
+
     return repo_branch, cross_repo
+
+
+def fetch_tag_args(pool_args: UpdateArguments, need_tags: bool = True) -> List[str]:
+    """Return the tag options for a 'git fetch' in update_single_repository.
+
+    With '--skip-tags', this is '--no-tags' rather than nothing, because git
+    otherwise still fetches tags that point into the fetched history.
+    Otherwise it is '--tags' when the fetch needs tags, and nothing when it
+    doesn't.
+    """
+    if pool_args.skip_tags:
+        return ["--no-tags"]
+    return ["--tags"] if need_tags else []
 
 
 def update_single_repository(pool_args: UpdateArguments):
@@ -154,9 +327,17 @@ def update_single_repository(pool_args: UpdateArguments):
         return
 
     try:
-        prefix = f"[{repo_path.name}] ".ljust(40)
+        prefix = output_prefix(repo_name)
         if verbose:
             print(f"{prefix}Updating '{repo_path}'")
+
+        # Options for every 'git fetch' below that limit how much history
+        # and how many blobs are downloaded.
+        fetch_history_args = []
+        if pool_args.skip_history:
+            fetch_history_args.extend(["--depth", "1"])
+        if pool_args.partial_clone:
+            fetch_history_args.extend(["--filter", "blob:none"])
 
         cross_repo = False
         checkout_target = None
@@ -192,10 +373,10 @@ def update_single_repository(pool_args: UpdateArguments):
                     prefix=prefix,
                 )
 
-            if pool_args.clean:
+            if pool_args.stash:
                 # Stash tracked and untracked changes.
                 run_for_repo_and_each_submodule_rec(["stash", "-u"])
-            elif pool_args.stash:
+            elif pool_args.clean:
                 # Delete tracked changes.
                 run_for_repo_and_each_submodule_rec(["reset", "--hard", "HEAD"])
 
@@ -221,12 +402,73 @@ def update_single_repository(pool_args: UpdateArguments):
                     repo_path, ["rev-parse", "--verify", checkout_target], echo=verbose
                 )
             except Exception:
-                Git.run(
+                # The target isn't known locally. This can happen when the
+                # repo was cloned with --single-branch (e.g. via
+                # --skip-history) and we now need a different branch or tag.
+                # Fetch the ref explicitly.
+                is_tag, _, _ = Git.run(
                     repo_path,
-                    ["fetch", "--recurse-submodules=yes", "--tags"],
-                    echo=verbose,
-                    prefix=prefix,
+                    ["ls-remote", "--tags", "origin", checkout_target],
                 )
+                if is_tag:
+                    Git.run(
+                        repo_path,
+                        [
+                            "fetch",
+                            "--recurse-submodules=yes",
+                            "origin",
+                            f"+refs/tags/{checkout_target}"
+                            f":refs/tags/{checkout_target}",
+                        ]
+                        + fetch_history_args,
+                        echo=verbose,
+                        prefix=prefix,
+                    )
+                elif not is_commit_hash(checkout_target):
+                    Git.run(
+                        repo_path,
+                        [
+                            "fetch",
+                            "--recurse-submodules=yes",
+                        ]
+                        + fetch_tag_args(pool_args)
+                        + [
+                            "origin",
+                            f"+refs/heads/{checkout_target}"
+                            f":refs/remotes/origin/{checkout_target}",
+                        ]
+                        + fetch_history_args,
+                        echo=verbose,
+                        prefix=prefix,
+                    )
+                    # Shallow clones do not auto-create a local tracking branch
+                    # on checkout. Check if it exists if not set up tracking.
+                    # --list output is empty string if the branch doesn't exist,
+                    # non-empty if it does.
+                    existing_branch, _, _ = Git.run(
+                        repo_path,
+                        ["branch", "--list", checkout_target],
+                    )
+                    if not existing_branch:
+                        Git.run(
+                            repo_path,
+                            [
+                                "branch",
+                                checkout_target,
+                                f"refs/remotes/origin/{checkout_target}",
+                            ],
+                            echo=verbose,
+                            prefix=prefix,
+                        )
+                else:
+                    Git.run(
+                        repo_path,
+                        ["fetch", "--recurse-submodules=yes"]
+                        + fetch_tag_args(pool_args)
+                        + fetch_history_args,
+                        echo=verbose,
+                        prefix=prefix,
+                    )
 
             try:
                 Git.run(
@@ -246,10 +488,14 @@ def update_single_repository(pool_args: UpdateArguments):
 
         # It's important that we checkout, fetch, and rebase, in order.
         # .git/FETCH_HEAD updates the not-for-merge attributes based on
-        # which branch was checked out during the fetch.
+        # which branch was checked out during the fetch. Without history, the
+        # tags are not needed, and fetching each of them at depth 1 takes
+        # minutes in the larger repositories.
         Git.run(
             repo_path,
-            ["fetch", "--recurse-submodules=yes", "--tags"],
+            ["fetch", "--recurse-submodules=yes"]
+            + fetch_tag_args(pool_args, need_tags=not pool_args.skip_history)
+            + fetch_history_args,
             echo=verbose,
             prefix=prefix,
         )
@@ -287,6 +533,15 @@ def update_single_repository(pool_args: UpdateArguments):
         # --rebase" that respects rebase.autostash.  See
         # http://stackoverflow.com/a/30209750/125349
         if not cross_repo and not detached_head:
+            dirty, _, _ = Git.run(
+                repo_path, ["status", "--porcelain", "--untracked-files=no"]
+            )
+            if dirty.strip():
+                raise NonRetryableError(
+                    f"[{repo_name}] Cannot rebase '{repo_name}': working directory "
+                    "has uncommitted changes. Commit or stash them, or rerun with "
+                    "--stash or --clean."
+                )
             Git.run(repo_path, ["rebase", "FETCH_HEAD"], echo=verbose, prefix=prefix)
         elif detached_head and verbose:
             print(
@@ -300,6 +555,8 @@ def update_single_repository(pool_args: UpdateArguments):
             echo=verbose,
             prefix=prefix,
         )
+    except NonRetryableError:
+        raise
     except Exception:
         if verbose:
             print('Error on repo "%s": %s' % (repo_path, traceback.format_exc()))
@@ -351,44 +608,122 @@ def get_scheme_map(
     return None
 
 
-def _check_missing_clones(
+def get_scheme_map_or_exit(
+    config: Dict[str, Any], scheme_name: str
+) -> Dict[str, str]:
+    """Like `get_scheme_map`, but exits with an error if the scheme is unknown.
+
+    Args:
+        config (Dict[str, Any]): deserialized `update-checkout-config.json`
+        scheme_name (str): name of the scheme to look up in `config`
+
+    Returns:
+        Dict[str, str]: a mapping from repos to branches for the given scheme.
+    """
+
+    scheme_map = get_scheme_map(config, scheme_name)
+    if scheme_map is not None:
+        return scheme_map
+
+    print(
+        f"update-checkout error: unknown branch scheme '{scheme_name}'. "
+        "Add it to 'branch-schemes' in update-checkout-config.json, or pass "
+        "an existing scheme with --scheme."
+    )
+    aliases = [
+        alias for v in config["branch-schemes"].values() for alias in v["aliases"]
+    ]
+    close_matches = difflib.get_close_matches(scheme_name, aliases, n=5)
+    if close_matches:
+        print("Did you mean one of: " + ", ".join(close_matches) + "?")
+    sys.exit(1)
+
+
+def check_missing_clones(
+    args: CliArguments, config: Dict[str, Any], scheme_map: Dict[str, Any]
+) -> List[str]:
+    """
+    Verify that all repositories defined in the scheme map are present in the
+    source root directory.
+
+    This function respects explicitly skipped repositories and platform
+    restrictions: if the repo is skipped or the current platform is not listed
+    for a repo, that repo is ignored.
+
+    Args:
+        args (CliArguments): Parsed CLI arguments.
+        config (Dict[str, Any]): deserialized `update-checkout-config.json`.
+        scheme_map (Dict[str, str] | None): map of repo names to branches.
+
+    Returns:
+        List[str]: the names of the scheme's repositories that are not present
+            in the source root.
+    """
+
+    missing = []
+    for repo in scheme_map:
+        if should_skip_repo(args, config, repo):
+            continue
+        if not args.source_root.joinpath(repo).exists():
+            missing.append(repo)
+    return missing
+
+
+def _check_git_config(
     args: CliArguments, config: Dict[str, Any], scheme_map: Dict[str, Any]
 ):
     """
-    Verify that all repositories defined in the scheme map are present in the
-    source root directory. If a repository is missing—and not explicitly skipped—
-    the user is prompted to re-run the script with the `--clone` option.
-
-    This function also respects per-repository platform restrictions: if the
-    current platform is not listed for a repo, that repo is ignored.
+    Verify git configuration for all cloned repositories.
+    Warns if core.symlinks or core.autocrlf are not set correctly.
 
     Args:
         args (CliArguments): Parsed CLI arguments.
         config (Dict[str, Any]): deserialized `update-checkout-config.json`.
         scheme_map (Dict[str, str] | None): map of repo names to branches to check out.
-
-    Returns:
-        Prints a warning if any required repository is missing.
     """
 
-    directory_contents = {path.name for path in args.source_root.iterdir()}
-    current_platform = platform.system()
+    git_configs = {
+        "core.symlinks": "true",
+        "core.autocrlf": "false",
+    }
 
     for repo in scheme_map:
-        repo_config = config["repos"].get(repo, {})
-
-        if (
-            "platforms" in repo_config
-            and current_platform not in repo_config["platforms"]
-        ):
+        if should_skip_repo(args, config, repo):
             continue
 
-        if repo not in directory_contents and repo not in args.skip_repository_list:
-            print(
-                "You don't have all swift sources. "
-                "Call this script with --clone to get them."
-            )
-            return
+        repo_path = args.source_root.joinpath(repo)
+        if not repo_path.exists():
+            continue
+
+        for config_key, expected_value in git_configs.items():
+            try:
+                output = subprocess.check_output(
+                    ["git", "-C", str(repo_path), "config", "--get", config_key],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                )
+                if expected_value not in output:
+                    print(
+                        f"[WARNING] '{repo}' was not cloned with "
+                        f"'{config_key}={expected_value}'. "
+                        "This can cause build/tests failures."
+                    )
+            except subprocess.CalledProcessError:
+                pass
+
+
+def should_skip_repo(args: CliArguments, config: Dict[str, Any], repo: str) -> bool:
+    """Check if a repository should be skipped based on platform or skip list."""
+    if repo in args.skip_repository_list:
+        return True
+
+    repo_config = config["repos"].get(repo, {})
+    if "platforms" in repo_config:
+        current_platform = platform.system()
+        if current_platform not in repo_config["platforms"]:
+            return True
+
+    return False
 
 
 def _move_llvm_project_to_first_index(
@@ -447,6 +782,9 @@ def update_all_repositories(
             clean=args.clean,
             stash=args.stash,
             cross_repos_pr=cross_repos_pr,
+            skip_history=args.skip_history,
+            skip_tags=args.skip_tags,
+            partial_clone=args.partial_clone,
             output_prefix="Updating",
             verbose=args.verbose,
         )
@@ -459,9 +797,12 @@ def update_all_repositories(
             for repo_name in locked_repositories
         ]
     _move_llvm_project_to_first_index(pool_args)
+    retried_update = exponential_retry(max_retries=args.max_retries, base_delay=args.retry_base_delay)(
+        update_single_repository
+    )
     return (
         skipped_repositories,
-        ParallelRunner(update_single_repository, pool_args, args.n_processes).run(),
+        ParallelRunner(retried_update, pool_args, args.n_processes).run(),
     )
 
 
@@ -480,22 +821,57 @@ def obtain_additional_swift_sources(pool_args: AdditionalSwiftSourcesArguments):
         print("Cloning '" + pool_args.repo_name + "'")
 
     if args.skip_history:
-        Git.run(
-            args.source_root,
-            [
-                "clone",
-                "--recursive",
-                "--depth",
-                "1",
-                "--branch",
-                repo_branch,
-                remote,
-                repo_name,
-            ]
-            + (["--no-tags"] if skip_tags else []),
-            env=env,
-            echo=verbose,
-        )
+        filter_args = ["--filter", "blob:none"] if args.partial_clone else []
+        if is_commit_hash(repo_branch):
+            Git.run(
+                args.source_root,
+                [
+                    "clone",
+                    "--config",
+                    "core.symlinks=true",
+                    "--config",
+                    "core.autocrlf=false",
+                    "--depth",
+                    "1",
+                    remote,
+                    repo_name,
+                ]
+                + filter_args
+                + (["--no-tags"] if skip_tags else []),
+                env=env,
+                echo=verbose,
+            )
+            repo_path = args.source_root.joinpath(repo_name)
+            Git.run(
+                repo_path,
+                ["fetch", "--depth", "1", "origin", repo_branch] + filter_args,
+                env=env,
+                echo=verbose,
+            )
+            Git.run(repo_path, ["checkout", repo_branch], env=env, echo=verbose)
+        else:
+            Git.run(
+                args.source_root,
+                [
+                    "clone",
+                    "--config",
+                    "core.symlinks=true",
+                    "--config",
+                    "core.autocrlf=false",
+                    "--recursive",
+                    "--depth",
+                    "1",
+                    "--single-branch",
+                    "--branch",
+                    repo_branch,
+                    remote,
+                    repo_name,
+                ]
+                + filter_args
+                + (["--no-tags"] if skip_tags else []),
+                env=env,
+                echo=verbose,
+            )
     elif args.use_submodules:
         Git.run(
             args.source_root,
@@ -505,9 +881,20 @@ def obtain_additional_swift_sources(pool_args: AdditionalSwiftSourcesArguments):
             echo=verbose,
         )
     else:
+        filter_args = ["--filter", "blob:none"] if args.partial_clone else []
         Git.run(
             args.source_root,
-            ["clone", "--recursive", remote, repo_name]
+            [
+                "clone",
+                "--config",
+                "core.symlinks=true",
+                "--config",
+                "core.autocrlf=false",
+                "--recursive",
+                remote,
+                repo_name,
+            ]
+            + filter_args
             + (["--no-tags"] if skip_tags else []),
             env=env,
             echo=verbose,
@@ -531,6 +918,47 @@ def obtain_additional_swift_sources(pool_args: AdditionalSwiftSourcesArguments):
     Git.run(repo_path, ["submodule", "update", "--recursive"], env=env)
 
 
+def remote_url_for_repo(
+    repo_name: str,
+    remote_repo_info: Dict[str, Any],
+    config: Dict[str, Any],
+    clone_with_ssh: bool,
+) -> str:
+    """Computes the URL to clone the given repository from.
+
+    By default, the URL is interpolated from the top-level clone pattern that
+    matches the requested protocol and the repository's remote "id". A
+    repository can override that URL entirely, either per-protocol
+    ("ssh-url", "https-url") or for both protocols at once ("url"). When both
+    kinds of override are present, the one matching the requested protocol
+    wins; when only the override for the other protocol is present, it is used
+    as a last resort, since an override is always more specific than the
+    interpolated URL.
+    """
+
+    # A configuration that does not provide an https clone pattern only
+    # supports ssh, so pick the ssh overrides in that case as well.
+    use_ssh = clone_with_ssh or "https-clone-pattern" not in config
+
+    if use_ssh:
+        url_keys = ["ssh-url", "url", "https-url"]
+    else:
+        url_keys = ["https-url", "url", "ssh-url"]
+
+    for url_key in url_keys:
+        if url_key in remote_repo_info:
+            return remote_repo_info[url_key]
+
+    if "id" not in remote_repo_info:
+        raise RuntimeError(
+            "'remote' for '{0}' must have an 'id', 'url', 'ssh-url' or "
+            "'https-url' item".format(repo_name)
+        )
+
+    clone_pattern_key = "ssh-clone-pattern" if use_ssh else "https-clone-pattern"
+    return config[clone_pattern_key] % remote_repo_info["id"]
+
+
 def obtain_all_additional_swift_sources(
     args: CliArguments,
     config: Dict[str, Any],
@@ -539,6 +967,9 @@ def obtain_all_additional_swift_sources(
 ):
     skipped_repositories = []
     pool_args = []
+    retried_obtain = exponential_retry(max_retries=args.max_retries, base_delay=args.retry_base_delay)(
+        obtain_additional_swift_sources
+    )
     for repo_name, repo_info in config["repos"].items():
         repo_path = args.source_root.joinpath(repo_name)
         if repo_name in skip_repository_list:
@@ -557,7 +988,7 @@ def obtain_all_additional_swift_sources(
                         break
 
         else:
-            repo_exists = repo_path.joinpath(".git").is_dir()
+            repo_exists = repo_path.joinpath(".git").exists()
 
         if repo_exists:
             skipped_repositories.append(
@@ -565,17 +996,9 @@ def obtain_all_additional_swift_sources(
             )
             continue
 
-        # If we have a url override, use that url instead of
-        # interpolating.
-        remote_repo_info = repo_info["remote"]
-        if "url" in remote_repo_info:
-            remote = remote_repo_info["url"]
-        else:
-            remote_repo_id = remote_repo_info["id"]
-            if args.clone_with_ssh is True or "https-clone-pattern" not in config:
-                remote = config["ssh-clone-pattern"] % remote_repo_id
-            else:
-                remote = config["https-clone-pattern"] % remote_repo_id
+        remote = remote_url_for_repo(
+            repo_name, repo_info["remote"], config, args.clone_with_ssh
+        )
 
         repo_branch: Optional[str] = None
         repo_not_in_scheme = False
@@ -611,7 +1034,7 @@ def obtain_all_additional_swift_sources(
         )
 
         if args.use_submodules:
-            obtain_additional_swift_sources(new_args)
+            retried_obtain(new_args)
         else:
             pool_args.append(new_args)
 
@@ -626,9 +1049,7 @@ def obtain_all_additional_swift_sources(
     _move_llvm_project_to_first_index(pool_args)
     return (
         skipped_repositories,
-        ParallelRunner(
-            obtain_additional_swift_sources, pool_args, args.n_processes
-        ).run(),
+        ParallelRunner(retried_obtain, pool_args, args.n_processes).run(),
     )
 
 
@@ -737,18 +1158,74 @@ def validate_config(config: Dict[str, Any]):
                 seen[alias] = scheme_name
 
 
-def full_target_name(repo_path: Path, repository: str, target: str) -> str:
-    tag, _, _ = Git.run(repo_path, ["tag", "-l", target], fatal=True)
-    if tag == target:
-        return tag
+def load_config(configs: List[str]) -> Dict[str, Any]:
+    """Loads and merges update-checkout configuration files.
 
+    Args:
+        configs (List[str]): configuration file paths. When empty, the
+            update-checkout-config.json shipped alongside update-checkout is
+            used.
+
+    Returns:
+        Dict[str, Any]: the merged, validated configuration.
+    """
+
+    if not configs:
+        configs = [str(SCRIPT_DIR.parent.joinpath("update-checkout-config.json"))]
+    config: Dict[str, Any] = {}
+    for config_path in configs:
+        with open(config_path) as f:
+            config = merge_config(config, json.load(f))
+    validate_config(config)
+    return config
+
+
+def hash_files(paths: List[Path]) -> Dict[Path, Optional[str]]:
+    """Map each path to a digest of its contents (None if unreadable)."""
+    result: Dict[Path, Optional[str]] = {}
+    for path in paths:
+        try:
+            result[path] = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            result[path] = None
+    return result
+
+
+def hash_config(config: Dict[str, Any]) -> str:
+    """A digest of the contents of a loaded configuration."""
+    return hashlib.sha256(
+        json.dumps(config, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+
+
+def script_file_paths() -> List[Path]:
+    """The files that make up update-checkout itself."""
+    paths = sorted(SCRIPT_DIR.rglob("*.py"))
+    paths.append(SCRIPT_DIR.parent.parent.joinpath("update-checkout"))
+    return paths
+
+
+def restart_script():
+    """Re-exec update-checkout so that it picks up its updated sources."""
+    print("update-checkout has been updated; restarting.", flush=True)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    argv = [sys.executable] + sys.argv
+    if sys.platform == "win32":
+        # os.execv doesn't behave like a real exec on Windows.
+        sys.exit(subprocess.call(argv))
+    os.execv(sys.executable, argv)
+
+
+def full_target_name(repo_path: Path, remote: str, target: str) -> str:
     branch, _, _ = Git.run(repo_path, ["branch", "--list", target], fatal=True)
     branch = branch.replace("* ", "")
     if branch == target:
-        name = "%s/%s" % (repository, target)
+        name = "%s/%s" % (remote, target)
         return name
 
-    raise RuntimeError("Cannot determine if %s is a branch or a tag" % target)
+    # This is either a tag or commit hash -- we can use it as is
+    return target
 
 
 def skip_list_for_platform(config: Dict[str, Any], all_repos: bool) -> List[str]:
@@ -805,15 +1282,7 @@ def main() -> int:
             )
             sys.exit(1)
 
-    # Set the default config path if none are specified
-    if not args.configs:
-        default_path = SCRIPT_DIR.parent.joinpath("update-checkout-config.json")
-        args.configs.append(str(default_path))
-    config: Dict[str, Any] = {}
-    for config_path in args.configs:
-        with open(config_path) as f:
-            config = merge_config(config, json.load(f))
-    validate_config(config)
+    config = load_config(args.configs)
 
     cross_repos_pr: Dict[str, str] = {}
     if args.github_comment:
@@ -834,59 +1303,135 @@ def main() -> int:
     if scheme_name is None:
         scheme_name = config["default-branch-scheme"]
 
-    scheme_map = get_scheme_map(config, scheme_name)
+    scheme_map = get_scheme_map_or_exit(config, scheme_name)
 
-    clone_results = None
-    skip_repo_list = []
-    if args.clone or args.clone_with_ssh:
-        skip_repo_list = skip_list_for_platform(config, args.all_repositories)
-        skip_repo_list.extend(args.skip_repository_list)
-        skipped_repositories, clone_results = obtain_all_additional_swift_sources(
-            args, config, scheme_name, skip_repo_list
-        )
-        SkippedReason.print_skipped_repositories(skipped_repositories, "clone")
-
-    swift_repo_path = args.source_root.joinpath("swift")
-    if "swift" not in skip_repo_list and swift_repo_path.exists():
-        # Check if `swift` repo itself needs to switch to a cross-repo branch.
-        branch_name, cross_repo = get_branch_for_repo(
-            swift_repo_path, config, "swift", scheme_name, scheme_map, cross_repos_pr
-        )
-
-        if cross_repo:
-            Git.run(
-                swift_repo_path, ["checkout", branch_name], echo=True, prefix="[swift] "
-            )
-
-            # Re-read the config after checkout.
-            config = {}
-            for config_path in args.configs:
-                with open(config_path) as f:
-                    config = merge_config(config, json.load(f))
-            validate_config(config)
-            scheme_map = get_scheme_map(config, scheme_name)
-
-    if args.dump_hashes:
-        dump_repo_hashes(args, config)
-        return 0
-
-    if args.dump_hashes_config:
-        dump_repo_hashes(args, config, args.dump_hashes_config)
-        return 0
-
-    _check_missing_clones(args=args, config=config, scheme_map=scheme_map)
-
-    skipped_repositories, update_results = update_all_repositories(
-        args, config, scheme_name, scheme_map, cross_repos_pr
-    )
-    SkippedReason.print_skipped_repositories(skipped_repositories, "update")
+    # Updating the swift repository can change update-checkout itself or its
+    # configuration, so remember what they looked like when we started.
+    script_hashes = hash_files(script_file_paths())
 
     fail_count = 0
-    fail_count += ParallelRunner.check_results(clone_results, "CLONE")
-    fail_count += ParallelRunner.check_results(update_results, "UPDATE")
+
+    @exponential_retry(max_retries=args.max_retries, base_delay=args.retry_base_delay)
+    def do_checkout() -> int:
+        nonlocal config, scheme_map, script_hashes, fail_count
+        clone_results = None
+        skip_repo_list = []
+        if args.clone or args.clone_with_ssh:
+            skip_repo_list = skip_list_for_platform(config, args.all_repositories)
+            skip_repo_list.extend(args.skip_repository_list)
+            skipped_repositories, clone_results = obtain_all_additional_swift_sources(
+                args, config, scheme_name, skip_repo_list
+            )
+            _check_git_config(args, config, scheme_map)
+
+            SkippedReason.print_skipped_repositories(skipped_repositories, "clone")
+
+        swift_repo_path = args.source_root.joinpath("swift")
+        if "swift" not in skip_repo_list and swift_repo_path.exists():
+            # Check if `swift` repo itself needs to switch to a cross-repo branch.
+            branch_name, cross_repo = get_branch_for_repo(
+                swift_repo_path,
+                config,
+                "swift",
+                scheme_name,
+                scheme_map,
+                cross_repos_pr,
+            )
+
+            if cross_repo:
+                Git.run(
+                    swift_repo_path,
+                    ["checkout", branch_name],
+                    echo=True,
+                    prefix=output_prefix("swift"),
+                )
+
+                # Re-read the config after checkout.
+                config = load_config(args.configs)
+                scheme_map = get_scheme_map_or_exit(config, scheme_name)
+
+        if args.dump_hashes:
+            dump_repo_hashes(args, config)
+            return 0
+
+        if args.dump_hashes_config:
+            dump_repo_hashes(args, config, args.dump_hashes_config)
+            return 0
+
+        if check_missing_clones(args=args, config=config, scheme_map=scheme_map):
+            print(
+                "You don't have all swift sources. "
+                "Call this script with --clone to get them."
+            )
+
+        # If updating changes the configuration, the set of repositories and
+        # the branches/tags we want may be different, so start the update again
+        # with the new configuration.  A change to update-checkout itself means
+        # we need to restart the whole script to pick up the new code.
+        max_config_restarts = 3
+        restarts = 0
+        config_hash = hash_config(config)
+        while True:
+            skipped_repositories, update_results = update_all_repositories(
+                args, config, scheme_name, scheme_map, cross_repos_pr
+            )
+
+            if hash_files(script_file_paths()) != script_hashes:
+                if args.restart == "all":
+                    restart_script()
+                print(
+                    "update-checkout has been updated; re-run it to use the"
+                    " new version.",
+                    flush=True,
+                )
+                # Don't repeat the message on later passes.
+                script_hashes = hash_files(script_file_paths())
+
+            new_config = load_config(args.configs)
+            new_config_hash = hash_config(new_config)
+            if new_config_hash == config_hash:
+                break
+
+            if args.restart == "never":
+                print(
+                    "Configuration changed; re-run update-checkout to apply"
+                    " the changes.",
+                    flush=True,
+                )
+                break
+
+            if restarts >= max_config_restarts:
+                print(
+                    "update-checkout: configuration keeps changing; "
+                    "giving up on restarting the update."
+                )
+                break
+            restarts += 1
+            print("Configuration changed; restarting update.", flush=True)
+            config = new_config
+            config_hash = new_config_hash
+            scheme_map = get_scheme_map_or_exit(config, scheme_name)
+        SkippedReason.print_skipped_repositories(skipped_repositories, "update")
+
+        fail_count = 0
+        fail_count += ParallelRunner.check_results(clone_results, "CLONE")
+        fail_count += ParallelRunner.check_results(update_results, "UPDATE")
+        if any(
+            isinstance(r, NonRetryableError)
+            for results in (clone_results, update_results)
+            if results is not None
+            for r in results
+        ):
+            raise NonRetryableError()
+        return fail_count
+
+    try:
+        fail_count = do_checkout()
+    except NonRetryableError:
+        pass
     if fail_count > 0:
         print("update-checkout failed, fix errors and try again")
-    else:
+    elif not args.dump_hashes and not args.dump_hashes_config:
         print("update-checkout succeeded")
         print_repo_hashes(args, config)
     sys.exit(fail_count)

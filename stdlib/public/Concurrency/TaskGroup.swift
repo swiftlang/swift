@@ -46,9 +46,7 @@ import Swift
 ///
 /// - SeeAlso: ``TaskGroup``
 @available(SwiftStdlib 5.1, *)
-#if !hasFeature(Embedded)
 @backDeployed(before: SwiftStdlib 6.0)
-#endif
 @inlinable
 public func withTaskGroup<ChildTaskResult, GroupResult>(
   of childTaskResultType: ChildTaskResult.Type = ChildTaskResult.self,
@@ -172,9 +170,7 @@ public func _unsafeInheritExecutor_withTaskGroup<ChildTaskResult, GroupResult>(
 /// - SeeAlso: ``ThrowingTaskGroup``
 /// - SeeAlso: ``ThrowingDiscardingTaskGroup``
 @available(SwiftStdlib 5.1, *)
-#if !hasFeature(Embedded)
 @backDeployed(before: SwiftStdlib 6.0)
-#endif
 @inlinable
 public func withThrowingTaskGroup<ChildTaskResult, GroupResult>(
   of childTaskResultType: ChildTaskResult.Type = ChildTaskResult.self,
@@ -304,7 +300,7 @@ public func _unsafeInheritExecutor_withThrowingTaskGroup<ChildTaskResult, GroupR
 /// Rather, the child tasks need to cooperatively react to the cancellation,
 /// and return early if that's possible.
 ///
-/// To create unstructured concurrency tasks, you can use ``Task.init``, ``Task.detached`` or ``Task.immediate``.
+/// To create unstructured concurrency tasks, you can use `Task.init`, `Task.detached` or `Task.immediate`.
 ///
 /// Task Group Cancellation
 /// =======================
@@ -348,8 +344,8 @@ public func _unsafeInheritExecutor_withThrowingTaskGroup<ChildTaskResult, GroupR
 ///
 /// A canceled task group can still keep adding tasks, however they will start
 /// being immediately canceled, and might respond accordingly. To avoid adding
-/// new tasks to an already canceled task group, use ``addTaskUnlessCancelled(name:priority:body:)``
-/// rather than the plain ``addTask(name:priority:body:)`` which adds tasks unconditionally.
+/// new tasks to an already canceled task group, use ``addTaskUnlessCancelled(name:priority:operation:)``
+/// rather than the plain ``addTask(name:priority:operation:)`` which adds tasks unconditionally.
 ///
 /// For information about the language-level concurrency model that `TaskGroup` is part of,
 /// see [Concurrency][concurrency] in [The Swift Programming Language][tspl].
@@ -424,9 +420,7 @@ public struct TaskGroup<ChildTaskResult: Sendable> {
   ///
   /// - Returns: The value returned by the next child task that completes.
   @available(SwiftStdlib 5.1, *)
-  #if !hasFeature(Embedded)
   @backDeployed(before: SwiftStdlib 6.0)
-  #endif
   public mutating func next(isolation: isolated (any Actor)? = #isolation) async -> ChildTaskResult? {
     // try!-safe because this function only exists for Failure == Never,
     // and as such, it is impossible to spawn a throwing child task.
@@ -444,9 +438,7 @@ public struct TaskGroup<ChildTaskResult: Sendable> {
   /// Await all of the pending tasks added this group.
   @usableFromInline
   @available(SwiftStdlib 5.1, *)
-  #if !hasFeature(Embedded)
   @backDeployed(before: SwiftStdlib 6.0)
-  #endif
   internal mutating func awaitAllRemainingTasks(isolation: isolated (any Actor)? = #isolation) async {
     while let _ = await next(isolation: isolation) {}
   }
@@ -458,7 +450,14 @@ public struct TaskGroup<ChildTaskResult: Sendable> {
   }
 
   /// Wait for all of the group's remaining tasks to complete.
-  @_alwaysEmitIntoClient
+  @export(implementation)
+  public nonisolated(nonsending) mutating func waitForAll() async {
+    await awaitAllRemainingTasks(isolation: #isolation)
+  }
+
+  /// Wait for all of the group's remaining tasks to complete.
+  @export(implementation)
+  @available(*, deprecated, message: "Replaced by nonisolated(nonsending) overload")
   public mutating func waitForAll(isolation: isolated (any Actor)? = #isolation) async {
     await awaitAllRemainingTasks(isolation: isolation)
   }
@@ -489,10 +488,26 @@ public struct TaskGroup<ChildTaskResult: Sendable> {
   /// however one should be very careful to not keep a reference to the
   /// group longer than the `with...TaskGroup(...) { ... }` method body is executing.
   ///
-  /// - SeeAlso: `Task.isCancelled`
-  /// - SeeAlso: `TaskGroup.isCancelled`
+  /// - SeeAlso: ``Task/isCancelled-type.property``
+  /// - SeeAlso: ``TaskGroup/isCancelled``
   public func cancelAll() {
     _taskGroupCancelAll(group: _group)
+  }
+
+  /// Cancel all of the remaining tasks in the group, recording a specific
+  /// `CancellationError.Reason`.
+  ///
+  /// Semantically identical to ``cancelAll()``, but the passed `reason` is
+  /// propagated as the cancellation reason for each child task (readable via
+  /// `Task.cancellationReason` from inside those tasks). First-cancel-wins
+  /// on the reason for each child task individually.
+  ///
+  /// - SeeAlso: ``TaskGroup/cancelAll()``
+  /// - SeeAlso: ``CancellationError/Reason``
+  @available(SwiftStdlib 6.5, *)
+  @export(implementation)
+  public func cancelAll(reason: CancellationError.Reason) {
+    _taskGroupCancelAllWithFlags(group: _group, flags: UInt(reason._rawValue))
   }
 
   /// A Boolean value that indicates whether the group was canceled.
@@ -502,6 +517,17 @@ public struct TaskGroup<ChildTaskResult: Sendable> {
   /// If the task that's currently running this group is canceled,
   /// the group is also implicitly canceled,
   /// which is also reflected in this property's value.
+  ///
+  /// ### Interaction with Task Cancellation Shields
+  ///
+  /// If cancellation has been suppressed by an active task cancellation shield,
+  /// reading `isCancelled` on a cancelled task returns `false`.
+  ///
+  /// Refer to ``withTaskCancellationShield(operation:)-2lzl8`` documentation
+  /// for detailed semantics.
+  ///
+  /// - SeeAlso: ``withTaskCancellationShield(operation:)-2lzl8``
+  /// - SeeAlso: ``withTaskCancellationShield(operation:)-8zlgh``
   public var isCancelled: Bool {
     return _taskGroupIsCancelled(group: _group)
   }
@@ -557,8 +583,8 @@ extension TaskGroup: Sendable { }
 ///
 /// A canceled task group can still keep adding tasks, however they will start
 /// being immediately canceled, and may act accordingly to this. To avoid adding
-/// new tasks to an already canceled task group, use ``addTaskUnlessCancelled(priority:body:)``
-/// rather than the plain ``addTask(priority:body:)`` which adds tasks unconditionally.
+/// new tasks to an already canceled task group, use ``addTaskUnlessCancelled(priority:operation:)``
+/// rather than the plain ``addTask(priority:operation:)`` which adds tasks unconditionally.
 ///
 /// For information about the language-level concurrency model that `ThrowingTaskGroup` is part of,
 /// see [Concurrency][concurrency] in [The Swift Programming Language][tspl].
@@ -587,9 +613,7 @@ public struct ThrowingTaskGroup<ChildTaskResult: Sendable, Failure: Error> {
   /// Await all the remaining tasks on this group.
   @usableFromInline
   @available(SwiftStdlib 5.1, *)
-  #if !hasFeature(Embedded)
   @backDeployed(before: SwiftStdlib 6.0)
-  #endif
   internal mutating func awaitAllRemainingTasks(isolation: isolated (any Actor)? = #isolation) async {
     while true {
       do {
@@ -642,7 +666,29 @@ public struct ThrowingTaskGroup<ChildTaskResult: Sendable, Failure: Error> {
   ///
   /// - Throws: The *first* error that was thrown by a child task during draining all the tasks.
   ///           This first error is stored until all other tasks have completed, and is re-thrown afterwards.
-  @_alwaysEmitIntoClient
+  @export(implementation)
+  public nonisolated(nonsending) mutating func waitForAll() async throws {
+    var firstError: Error? = nil
+
+    // Make sure we loop until all child tasks have completed
+    while !isEmpty {
+      do {
+        while let _ = try await next() {}
+      } catch {
+        // Upon error throws, capture the first one
+        if firstError == nil {
+          firstError = error
+        }
+      }
+    }
+
+    if let firstError {
+      throw firstError
+    }
+  }
+
+  @export(implementation)
+  @available(*, deprecated, message: "Replaced by nonisolated(nonsending) overload")
   public mutating func waitForAll(isolation: isolated (any Actor)? = #isolation) async throws {
     var firstError: Error? = nil
 
@@ -720,11 +766,9 @@ public struct ThrowingTaskGroup<ChildTaskResult: Sendable, Failure: Error> {
   ///
   /// - Throws: The error thrown by the next child task that completes.
   ///
-  /// - SeeAlso: `nextResult()`
+  /// - SeeAlso: ``nextResult()``
   @available(SwiftStdlib 5.1, *)
-  #if !hasFeature(Embedded)
   @backDeployed(before: SwiftStdlib 6.0)
-  #endif
   public mutating func next(isolation: isolated (any Actor)? = #isolation) async throws -> ChildTaskResult? {
     return try await _taskGroupWaitNext(group: _group)
   }
@@ -782,8 +826,14 @@ public struct ThrowingTaskGroup<ChildTaskResult: Sendable, Failure: Error> {
   ///   or a `Result.failure` value
   ///   containing the error that the child task threw.
   ///
-  /// - SeeAlso: `next()`
-  @_alwaysEmitIntoClient
+  /// - SeeAlso: ``next()``
+  @export(implementation)
+  public nonisolated(nonsending) mutating func nextResult() async -> Result<ChildTaskResult, Failure>? {
+    return try! await nextResultForABI()
+  }
+
+  @export(implementation)
+  @available(*, deprecated, message: "Replaced by nonisolated(nonsending) overload")
   public mutating func nextResult(isolation: isolated (any Actor)? = #isolation) async -> Result<ChildTaskResult, Failure>? {
     return try! await nextResultForABI()
   }
@@ -815,10 +865,20 @@ public struct ThrowingTaskGroup<ChildTaskResult: Sendable, Failure: Error> {
   /// however one should be very careful to not keep a reference to the
   /// group longer than the `with...TaskGroup(...) { ... }` method body is executing.
   ///
-  /// - SeeAlso: `Task.isCancelled`
-  /// - SeeAlso: `ThrowingTaskGroup.isCancelled`
+  /// - SeeAlso: ``Task/isCancelled-type.property``
+  /// - SeeAlso: ``ThrowingTaskGroup/isCancelled``
   public func cancelAll() {
     _taskGroupCancelAll(group: _group)
+  }
+
+  /// Cancel all of the remaining tasks in the group, recording a specific
+  /// `CancellationError.Reason`.
+  ///
+  /// See ``TaskGroup/cancelAll(reason:)`` for details.
+  @available(SwiftStdlib 6.5, *)
+  @export(implementation)
+  public func cancelAll(reason: CancellationError.Reason) {
+    _taskGroupCancelAllWithFlags(group: _group, flags: UInt(reason._rawValue))
   }
 
   /// A Boolean value that indicates whether the group was canceled.
@@ -828,6 +888,17 @@ public struct ThrowingTaskGroup<ChildTaskResult: Sendable, Failure: Error> {
   /// If the task that's currently running this group is canceled,
   /// the group is also implicitly canceled,
   /// which is also reflected in this property's value.
+  ///
+  /// ### Interaction with Task Cancellation Shields
+  ///
+  /// If cancellation has been suppressed by an active task cancellation shield,
+  /// reading `isCancelled` on a cancelled task returns `false`.
+  ///
+  /// Refer to ``withTaskCancellationShield(operation:)-2lzl8`` documentation
+  /// for detailed semantics.
+  ///
+  /// - SeeAlso: ``withTaskCancellationShield(operation:)-2lzl8``
+  /// - SeeAlso: ``withTaskCancellationShield(operation:)-8zlgh``
   public var isCancelled: Bool {
     return _taskGroupIsCancelled(group: _group)
   }
@@ -868,7 +939,7 @@ extension TaskGroup: AsyncSequence {
   ///     group.addTask { 2 }
   ///     for await r in group { print(r) }
   ///
-  /// - SeeAlso: `TaskGroup.next()`
+  /// - SeeAlso: ``TaskGroup/next()``
   @available(SwiftStdlib 5.1, *)
   public struct Iterator: AsyncIteratorProtocol {
     public typealias Element = ChildTaskResult
@@ -893,7 +964,7 @@ extension TaskGroup: AsyncSequence {
     /// this iterator is guaranteed to never produce more values.
     ///
     /// For more information about the iteration order and semantics,
-    /// see `TaskGroup.next()`.
+    /// see ``TaskGroup/next()``.
     ///
     /// - Returns: The value returned by the next child task that completes,
     ///   or `nil` if there are no remaining child tasks,
@@ -915,7 +986,7 @@ extension TaskGroup: AsyncSequence {
     /// this iterator is guaranteed to never produce more values.
     ///
     /// For more information about the iteration order and semantics,
-    /// see `TaskGroup.next()`.
+    /// see ``TaskGroup/next()``.
     ///
     /// - Returns: The value returned by the next child task that completes,
     ///   or `nil` if there are no remaining child tasks,
@@ -978,7 +1049,7 @@ extension ThrowingTaskGroup: AsyncSequence {
   ///     // Assuming the child tasks complete in order, this prints "2".
   ///     for try await r in group { print(r) }
   ///
-  /// - SeeAlso: `ThrowingTaskGroup.next()`
+  /// - SeeAlso: ``ThrowingTaskGroup/next()``
   @available(SwiftStdlib 5.1, *)
   public struct Iterator: AsyncIteratorProtocol {
     public typealias Element = ChildTaskResult
@@ -1079,6 +1150,11 @@ func _taskGroupAddPendingTask(
 @_silgen_name("swift_taskGroup_cancelAll")
 func _taskGroupCancelAll(group: Builtin.RawPointer)
 
+@usableFromInline
+@available(StdlibDeploymentTarget 6.5, *)
+@_silgen_name("swift_taskGroup_cancelAllWithFlags")
+func _taskGroupCancelAllWithFlags(group: Builtin.RawPointer, flags: UInt)
+
 /// Checks ONLY if the group was specifically canceled.
 /// The task itself being canceled must be checked separately.
 @available(SwiftStdlib 5.1, *)
@@ -1144,7 +1220,7 @@ struct TaskGroupFlags {
 
 /// Form task creation flags for use with the createAsyncTask builtins.
 @available(SwiftStdlib 5.8, *)
-@_alwaysEmitIntoClient
+@export(implementation)
 func taskGroupCreateFlags(
         discardResults: Bool) -> Int {
   var bits = 0

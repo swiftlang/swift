@@ -4,9 +4,8 @@
 // RUN:   -sil-verify-all \
 // RUN:   -enable-experimental-feature Lifetimes \
 // RUN:   -enable-experimental-feature AddressableTypes \
-// RUN:   -o /dev/null
+// RUN:   | %FileCheck %s
 
-// REQUIRES: swift_in_compiler
 // REQUIRES: swift_feature_Lifetimes
 // REQUIRES: swift_feature_AddressableTypes
 
@@ -42,6 +41,13 @@ struct A {}
 struct NCWrapper : ~Copyable, ~Escapable {
   @_hasStorage let a: NE { get }
   deinit
+}
+
+struct BorrowWrapper<T: ~Copyable & ~Escapable>: ~Escapable {
+  private let ref: Builtin.Borrow<T>
+
+  @_lifetime(borrow target)
+  init(_ target: borrowing T)
 }
 
 sil @getNEPointer : $@convention(thin) (@guaranteed NE) -> Builtin.RawPointer
@@ -142,6 +148,33 @@ bb0(%0 : @owned $NCWrapper):
   dealloc_stack %1
   %17 = tuple ()
   return %17
+}
+
+sil @Holder_inlineInt_unsafeAddressor : $@convention(method) (@guaranteed Holder) -> UnsafePointer<InlineInt>
+
+// rdar://155572008 ([nonescapable] Fix dependency on unsafeAddress projection)
+//
+// OK: A dependence on an unsafeAddress projection (pointer_to_address + mark_dependence) is forwarded to the
+// addressor's 'self', so returning it is valid within the caller's borrow of %0.
+//
+// CHECK-LABEL: sil [ossa] @testUnsafeAddressProjection : {{.*}} {
+// CHECK: [[ADR:%.*]] = mark_dependence [nonescaping] %{{.*}} on %0
+// CHECK: [[SPAN:%.*]] = apply %{{.*}}([[ADR]])
+// CHECK: mark_dependence [nonescaping] [[SPAN]] on [[ADR]]
+// CHECK-LABEL: } // end sil function 'testUnsafeAddressProjection'
+sil [ossa] @testUnsafeAddressProjection : $@convention(thin) (@in_guaranteed Holder) -> @lifetime(borrow address_for_deps 0) @owned Span<Int> {
+bb0(%0 : $*Holder):
+  %1 = load_borrow %0
+  %2 = function_ref @Holder_inlineInt_unsafeAddressor : $@convention(method) (@guaranteed Holder) -> UnsafePointer<InlineInt>
+  %3 = apply %2(%1) : $@convention(method) (@guaranteed Holder) -> UnsafePointer<InlineInt>
+  %4 = struct_extract %3, #UnsafePointer._rawValue
+  %5 = pointer_to_address %4 to [strict] $*InlineInt
+  %6 = mark_dependence [unresolved] %5 on %0
+  %7 = function_ref @addressInt : $@convention(thin) (@in_guaranteed InlineInt) -> @lifetime(borrow address_for_deps 0) @owned Span<Int>
+  %8 = apply %7(%6) : $@convention(thin) (@in_guaranteed InlineInt) -> @lifetime(borrow address_for_deps 0) @owned Span<Int>
+  %9 = mark_dependence [unresolved] %8 on %6
+  end_borrow %1
+  return %9
 }
 
 // Test that LifetimeDependence.Scope recognizes a singly-initialized alloc_stack.
@@ -378,6 +411,7 @@ bb1(%void : $()):
   return %99
 
 bb2(%error : @owned $any Error):
+  destroy_value [dead_end] %error
   destroy_value [dead_end] %md
   unreachable
 }
@@ -414,9 +448,122 @@ bb3(%void : $()):
   return %99
 
 bb4(%error : @owned $any Error):
+  destroy_value [dead_end] %error
   destroy_value [dead_end] %md
   br bb5
 
 bb5:
   unreachable
+}
+
+// rdar://176564359 ([nonescapable] support Builtin.makeBorrow in lifetime diagnostics)
+//
+// Test that lifetime def-use walkers can follow the initialization of a local using init_borrow_addr.
+sil hidden [ossa] @testInitBorrowAddr : $@convention(method) <T where T : ~Copyable, T : ~Escapable> (@in_guaranteed T, @thin BorrowWrapper<T>.Type) -> @lifetime(borrow address_for_deps 0) @out BorrowWrapper<T> {
+bb0(%0 : $*BorrowWrapper<T>, %1 : $*T, %2 : $@thin BorrowWrapper<T>.Type):
+  %3 = alloc_stack [lexical] [var_decl] $BorrowWrapper<T>, var, name "self", type $BorrowWrapper<T>
+  debug_value %1, let, name "target", argno 1, expr op_deref
+  %5 = alloc_stack $Builtin.Borrow<T>
+  init_borrow_addr %5 with %1
+  %7 = begin_access [modify] [static] %3
+  %8 = struct_element_addr %7, #BorrowWrapper.ref
+  copy_addr %5 to [init] %8
+  end_access %7
+  dealloc_stack %5
+  copy_addr %3 to [init] %0
+  destroy_addr %3
+  dealloc_stack %3
+  %15 = tuple ()
+  return %15
+}
+
+sil [reabstraction_thunk] [without_actually_escaping] @noescape_to_escape_thunk : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> ()
+
+// rdar://177381648: error: lifetime-dependent variable escapes its scope
+//
+// Test that a noescape closure can be captured by an escaping closure. Normally, the DiagnoseInvalidEscapes diagnostics
+// catches cases like this, but it ignores thunks. This is required for withoutActuallyEscaping to work. Lifetime
+// diagnostics simply needs to ignore escapable values. In this example that means ignoring the result of both:
+// 1. the partial_apply which captures a noescape closure and returns an escaping closure
+// 2. the mark_dependence which forwards an escaping closure
+sil shared [serialized] [thunk] [ossa] @testNoEscapeThunkEscape : $@convention(thin) (@owned Optional<@noescape @callee_guaranteed () -> ()>) -> () {
+bb0(%0 : @owned $Optional<@noescape @callee_guaranteed () -> ()>):
+  switch_enum %0, case #Optional.some!enumelt: bb1, case #Optional.none!enumelt: bb2
+
+bb1(%2 : @owned $@noescape @callee_guaranteed () -> ()):
+  %3 = copy_value %2
+
+  %4 = function_ref @noescape_to_escape_thunk : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> ()
+  %5 = partial_apply [callee_guaranteed] %4(%3) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> ()
+  %6 = mark_dependence %5 on %2
+  %7 = enum $Optional<@callee_guaranteed () -> ()>, #Optional.some!enumelt, %6
+  destroy_value %2
+  br bb3(%7)
+
+bb2:
+  %10 = enum $Optional<@callee_guaranteed () -> ()>, #Optional.none!enumelt
+  br bb3(%10)
+
+bb3(%12 : @owned $Optional<@callee_guaranteed () -> ()>):
+  destroy_value %12
+  %14 = tuple ()
+  return %14
+}
+
+// This is the same as the above case except that mark_dependence is still [unresolved]. The diagnostic pass should
+// settle it as an escaping mark_dependence since it doesn't actually verify the escapable dependency uses.
+//
+// CHECK-LABEL: sil shared [serialized] [thunk] [ossa] @testNoEscapeThunkEscapeUnresolved : $@convention(thin) (@owned Optional<@noescape @callee_guaranteed () -> ()>) -> () {
+// CHECK: mark_dependence %{{.*}}
+// CHECK-LABEL: } // end sil function 'testNoEscapeThunkEscapeUnresolved'
+sil shared [serialized] [thunk] [ossa] @testNoEscapeThunkEscapeUnresolved : $@convention(thin) (@owned Optional<@noescape @callee_guaranteed () -> ()>) -> () {
+bb0(%0 : @owned $Optional<@noescape @callee_guaranteed () -> ()>):
+  switch_enum %0, case #Optional.some!enumelt: bb1, case #Optional.none!enumelt: bb2
+
+bb1(%2 : @owned $@noescape @callee_guaranteed () -> ()):
+  %3 = copy_value %2
+
+  %4 = function_ref @noescape_to_escape_thunk : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> ()
+  %5 = partial_apply [callee_guaranteed] %4(%3) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> ()
+  %6 = mark_dependence [unresolved] %5 on %2
+  %7 = enum $Optional<@callee_guaranteed () -> ()>, #Optional.some!enumelt, %6
+  destroy_value %2
+  br bb3(%7)
+
+bb2:
+  %10 = enum $Optional<@callee_guaranteed () -> ()>, #Optional.none!enumelt
+  br bb3(%10)
+
+bb3(%12 : @owned $Optional<@callee_guaranteed () -> ()>):
+  destroy_value %12
+  %14 = tuple ()
+  return %14
+}
+
+struct NEPairForAccessor : ~Escapable {
+  var a: NE
+  var b: NE
+}
+
+sil @yieldNEPairForAccessor : $@yield_once @convention(thin) (@inout NEPairForAccessor) -> @yields @inout NEPairForAccessor
+sil @mutateNEPairForAccessorB : $@convention(method) (@inout NEPairForAccessor) -> @inout NE
+
+// The store target is the address result of a mutate accessor whose 'self' depends on the inout argument %0. The
+// stored value depends on %1, so it escapes.
+sil [ossa] @store_to_yield_through_mutate_accessor_result : $@convention(thin) (@inout NEPairForAccessor, @guaranteed NE) -> () {
+// expected-note @-1{{it depends on the lifetime of an argument of 'store_to_yield_through_mutate_accessor_result'}}
+bb0(%0 : $*NEPairForAccessor, %1 : @guaranteed $NE):
+  %2 = function_ref @yieldNEPairForAccessor : $@yield_once @convention(thin) (@inout NEPairForAccessor) -> @yields @inout NEPairForAccessor
+  (%3, %4) = begin_apply %2(%0) : $@yield_once @convention(thin) (@inout NEPairForAccessor) -> @yields @inout NEPairForAccessor
+  %5 = mark_dependence [nonescaping] %3 : $*NEPairForAccessor on %0 : $*NEPairForAccessor
+  %6 = function_ref @mutateNEPairForAccessorB : $@convention(method) (@inout NEPairForAccessor) -> @inout NE
+  %7 = apply %6(%5) : $@convention(method) (@inout NEPairForAccessor) -> @inout NE
+  %8 = copy_value %1
+  %9 = mark_dependence [nonescaping] %8 : $NE on %1 : $NE
+  store %9 to [assign] %7
+  // expected-error @-1{{lifetime-dependent value escapes its scope}}
+  // expected-note @-2{{this use causes the lifetime-dependent value to escape}}
+  %11 = end_apply %4 as $()
+  %12 = tuple ()
+  return %12
 }

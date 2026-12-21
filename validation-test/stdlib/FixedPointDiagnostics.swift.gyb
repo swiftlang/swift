@@ -3,27 +3,27 @@
 // RUN: %line-directive %t/main.swift -- %target-swift-frontend -typecheck -verify -verify-ignore-unrelated -swift-version 4.2 %t/main.swift
 
 func testUnaryMinusInUnsigned() {
-  var a: UInt8 = -(1) // expected-error {{no '-' candidates produce the expected contextual result type 'UInt8'}} expected-note * {{}} expected-warning * {{}}
+  var a: UInt8 = -(1) // expected-error {{no '-' candidates produce the expected contextual result type 'UInt8'}}
 
-  var b: UInt16 = -(1) // expected-error {{no '-' candidates produce the expected contextual result type 'UInt16'}} expected-note * {{}} expected-warning * {{}}
+  var b: UInt16 = -(1) // expected-error {{no '-' candidates produce the expected contextual result type 'UInt16'}}
 
-  var c: UInt32 = -(1) // expected-error {{no '-' candidates produce the expected contextual result type 'UInt32'}} expected-note * {{}} expected-warning * {{}}
+  var c: UInt32 = -(1) // expected-error {{no '-' candidates produce the expected contextual result type 'UInt32'}}
 
-  var d: UInt64 = -(1) // expected-error {{no '-' candidates produce the expected contextual result type 'UInt64'}} expected-note * {{}} expected-warning * {{}}
+  var d: UInt64 = -(1) // expected-error {{no '-' candidates produce the expected contextual result type 'UInt64'}}
 }
 
 // Int and UInt are not identical to any fixed-size integer type
 var i   :  Int   = 0
-var i64 :  Int64 = i // expected-error {{}}
-var i32 :  Int32 = i // expected-error {{}}
-var i16 :  Int16 = i // expected-error {{}}
-var i8  :  Int8  = i // expected-error {{}}
+var i64 :  Int64 = i // expected-error {{cannot convert value of type 'Int' to specified type 'Int64'}}
+var i32 :  Int32 = i // expected-error {{cannot convert value of type 'Int' to specified type 'Int32'}}
+var i16 :  Int16 = i // expected-error {{cannot convert value of type 'Int' to specified type 'Int16'}}
+var i8  :  Int8  = i // expected-error {{cannot convert value of type 'Int' to specified type 'Int8'}}
 
 var u   : UInt   = 0
-var u64 : UInt64 = u // expected-error {{}}
-var u32 : UInt32 = u // expected-error {{}}
-var u16 : UInt16 = u // expected-error {{}}
-var u8  : UInt8  = u // expected-error {{}}
+var u64 : UInt64 = u // expected-error {{cannot convert value of type 'UInt' to specified type 'UInt64'}}
+var u32 : UInt32 = u // expected-error {{cannot convert value of type 'UInt' to specified type 'UInt32'}}
+var u16 : UInt16 = u // expected-error {{cannot convert value of type 'UInt' to specified type 'UInt16'}}
+var u8  : UInt8  = u // expected-error {{cannot convert value of type 'UInt' to specified type 'UInt8'}}
 
 func testMixedSignArithmetic() {
   // Ensure that the generic arithmetic operators for Strideable don't

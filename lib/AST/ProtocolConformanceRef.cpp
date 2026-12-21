@@ -18,6 +18,7 @@
 #include "swift/AST/ProtocolConformanceRef.h"
 #include "AbstractConformance.h"
 #include "swift/AST/ASTContext.h"
+#include "swift/AST/AvailabilityContext.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/GenericEnvironment.h"
@@ -25,7 +26,6 @@
 #include "swift/AST/Module.h"
 #include "swift/AST/PackConformance.h"
 #include "swift/AST/ProtocolConformance.h"
-#include "swift/AST/TypeCheckRequests.h"
 #include "swift/AST/Types.h"
 #include "swift/Basic/Assertions.h"
 
@@ -37,7 +37,7 @@ bool ProtocolConformanceRef::isInvalid() const {
   if (!Union)
     return true;
 
-  if (auto pack = Union.dyn_cast<PackConformance *>())
+  if (auto pack = dyn_cast<PackConformance *>(Union))
     return pack->isInvalid();
 
   return false;
@@ -208,7 +208,12 @@ Type ProtocolConformanceRef::getTypeWitness(AssociatedTypeDecl *assocType,
       return ErrorType::get(assocType->getASTContext());
     return witnessType;
   }
-
+  // If we have a HoleType, propagate it to the type witness, which will produce
+  // better diagnostics.
+  if (auto *holeTy = conformingType->getAs<HoleType>()) {
+    return HoleType::get(DependentMemberType::get(holeTy->getOriginator(),
+                                                  assocType));
+  }
   return DependentMemberType::get(conformingType, assocType);
 }
 
@@ -354,6 +359,18 @@ bool ProtocolConformanceRef::forEachMissingConformance(
   if (auto builtinConformance = dyn_cast<BuiltinProtocolConformance>(rootConf)){
     if (builtinConformance->isMissing() && fn(builtinConformance))
       return true;
+
+    // Builtin conformances record their conditional requirements directly
+    // rather than in a substitution map, so check those conformances here.
+    for (auto req : builtinConformance->getConditionalRequirements()) {
+      if (req.getKind() != RequirementKind::Conformance)
+        continue;
+
+      auto conformance = lookupConformance(
+          req.getFirstType(), req.getProtocolDecl(), /*allowMissing=*/true);
+      if (conformance.forEachMissingConformance(fn))
+        return true;
+    }
   }
 
   // Check conformances that are part of this conformance.

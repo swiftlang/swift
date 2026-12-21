@@ -1,7 +1,6 @@
 // RUN: %target-sil-opt -sil-print-types -enable-sil-verify-all %s -onone-simplification -simplify-instruction=destructure_tuple | %FileCheck %s --check-prefix=CHECK --check-prefix=CHECK-ONONE
 // RUN: %target-sil-opt -sil-print-types -enable-sil-verify-all %s -simplification -simplify-instruction=destructure_tuple | %FileCheck %s --check-prefix=CHECK --check-prefix=CHECK-O
 
-// REQUIRES: swift_in_compiler
 
 import Swift
 import Builtin
@@ -133,6 +132,7 @@ bb0(%0 : @owned $String, %1 : $Int):
   cond_br undef, bb1, bb2
 bb1:
   destroy_value %3
+  destroy_value [dead_end] %2
   unreachable
 bb2:
   (%4, %5) = destructure_tuple %3
@@ -166,3 +166,133 @@ bb0(%0 : @guaranteed $(String, Int)):
   return %r
 }
 
+// CHECK-LABEL: sil [ossa] @undef_trivial :
+// CHECK-NOT:     destructure_tuple
+// CHECK:         fix_lifetime undef : $Int
+// CHECK:         fix_lifetime undef : $Int
+// CHECK:       } // end sil function 'undef_trivial'
+sil [ossa] @undef_trivial : $@convention(thin) () -> () {
+bb0:
+  (%0, %1) = destructure_tuple undef : $(Int, Int)
+  fix_lifetime %0 : $Int
+  fix_lifetime %1 : $Int
+  %r = tuple ()
+  return %r : $()
+}
+
+// CHECK-LABEL: sil [ossa] @undef_nontrivial :
+// CHECK-NOT:     destructure_tuple
+// CHECK:         destroy_value undef : $String
+// CHECK:         fix_lifetime undef : $Int
+// CHECK:       } // end sil function 'undef_nontrivial'
+sil [ossa] @undef_nontrivial : $@convention(thin) () -> () {
+bb0:
+  (%0, %1) = destructure_tuple undef : $(String, Int)
+  destroy_value %0 : $String
+  fix_lifetime %1 : $Int
+  %r = tuple ()
+  return %r : $()
+}
+
+
+// An owned `tuple` can be folded with a `destructure_tuple` even if it has other uses, as long as
+// all of them end its lifetime: the `tuple` is re-created before each of them.
+// CHECK-LABEL: sil [ossa] @fold_owned_with_multiple_consuming_uses :
+// CHECK:       bb0(%0 : @owned $String, %1 : $Int):
+// CHECK-NEXT:    cond_br
+// CHECK:       bb1:
+// CHECK-NEXT:    fix_lifetime %1
+// CHECK-NEXT:    destroy_value %0
+// CHECK:       bb3:
+// CHECK-NEXT:    [[T1:%.*]] = tuple (%0 : $String, %1 : $Int)
+// CHECK-NEXT:    destroy_value [[T1]]
+// CHECK:       bb4:
+// CHECK-NEXT:    [[T2:%.*]] = tuple (%0 : $String, %1 : $Int)
+// CHECK-NEXT:    br bb5([[T2]] : $(String, Int))
+// CHECK:       bb5([[A:%.*]] : @owned $(String, Int)):
+// CHECK-NEXT:    destroy_value [[A]]
+// CHECK:       } // end sil function 'fold_owned_with_multiple_consuming_uses'
+sil [ossa] @fold_owned_with_multiple_consuming_uses : $@convention(thin) (@owned String, Int) -> () {
+bb0(%0 : @owned $String, %1 : $Int):
+  %2 = tuple (%0 : $String, %1 : $Int)
+  cond_br undef, bb1, bb2
+
+bb1:
+  (%3, %4) = destructure_tuple %2 : $(String, Int)
+  fix_lifetime %4 : $Int
+  destroy_value %3 : $String
+  br bb6
+
+bb2:
+  cond_br undef, bb3, bb4
+
+bb3:
+  destroy_value %2 : $(String, Int)
+  br bb6
+
+bb4:
+  br bb5(%2 : $(String, Int))
+
+bb5(%5 : @owned $(String, Int)):
+  destroy_value %5 : $(String, Int)
+  br bb6
+
+bb6:
+  %r = tuple ()
+  return %r : $()
+}
+
+// With a debug use, the owned `tuple` can only be folded if debug info doesn't need to be preserved.
+// CHECK-LABEL: sil [ossa] @fold_owned_with_consuming_and_debug_uses :
+// CHECK-ONONE:   destructure_tuple
+// CHECK-O-NOT:   destructure_tuple
+// CHECK-O:       bb1:
+// CHECK-O-NEXT:    destroy_value %0
+// CHECK-O:       bb2:
+// CHECK-O-NEXT:    [[T:%.*]] = tuple (%0 : $String, %1 : $Int)
+// CHECK-O-NEXT:    destroy_value [[T]]
+// CHECK:       } // end sil function 'fold_owned_with_consuming_and_debug_uses'
+sil [ossa] @fold_owned_with_consuming_and_debug_uses : $@convention(thin) (@owned String, Int) -> () {
+bb0(%0 : @owned $String, %1 : $Int):
+  %2 = tuple (%0 : $String, %1 : $Int)
+  debug_value %2 : $(String, Int), let, name "t"
+  cond_br undef, bb1, bb2
+
+bb1:
+  (%3, %4) = destructure_tuple %2 : $(String, Int)
+  destroy_value %3 : $String
+  br bb3
+
+bb2:
+  destroy_value %2 : $(String, Int)
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r : $()
+}
+
+// A non-lifetime-ending use prevents folding an owned `tuple`, even if there are other consuming uses.
+// CHECK-LABEL: sil [ossa] @dont_fold_owned_with_consuming_and_borrow_uses :
+// CHECK:         destructure_tuple
+// CHECK:       } // end sil function 'dont_fold_owned_with_consuming_and_borrow_uses'
+sil [ossa] @dont_fold_owned_with_consuming_and_borrow_uses : $@convention(thin) (@owned String, Int) -> () {
+bb0(%0 : @owned $String, %1 : $Int):
+  %2 = tuple (%0 : $String, %1 : $Int)
+  %3 = begin_borrow %2 : $(String, Int)
+  end_borrow %3 : $(String, Int)
+  cond_br undef, bb1, bb2
+
+bb1:
+  (%4, %5) = destructure_tuple %2 : $(String, Int)
+  destroy_value %4 : $String
+  br bb3
+
+bb2:
+  destroy_value %2 : $(String, Int)
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r : $()
+}

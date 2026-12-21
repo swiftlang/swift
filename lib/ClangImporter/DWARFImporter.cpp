@@ -13,7 +13,6 @@
 #include "ImporterImpl.h"
 #include "swift/AST/ImportCache.h"
 #include "swift/AST/Module.h"
-#include "swift/Basic/Assertions.h"
 
 using namespace swift;
 
@@ -73,10 +72,10 @@ public:
                      ModuleDecl::ImportFilter filter) const override {}
 
   virtual void getImportedModulesForLookup(
-      SmallVectorImpl<ImportedModule> &imports) const override {};
+      SmallVectorImpl<ImportedModule> &imports) const override {}
 
   virtual void collectLinkLibraries(
-      ModuleDecl::LinkLibraryCallback callback) const override {};
+      ModuleDecl::LinkLibraryCallback callback) const override {}
 
   Identifier
   getDiscriminatorForPrivateDecl(const Decl *D) const override {
@@ -204,11 +203,6 @@ void ClangImporter::Implementation::lookupTypeDeclDWARF(
   }
 }
 
-void ClangImporter::setDWARFImporterDelegate(DWARFImporterDelegate &delegate) {
+void ClangImporter::setDWARFImporterDelegate(DWARFImporterDelegate *delegate) {
   Impl.setDWARFImporterDelegate(delegate);
-}
-
-void ClangImporter::Implementation::setDWARFImporterDelegate(
-    DWARFImporterDelegate &delegate) {
-  DWARFImporter = &delegate;
 }

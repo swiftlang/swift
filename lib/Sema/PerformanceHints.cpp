@@ -20,13 +20,11 @@
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/ASTWalker.h"
 #include "swift/AST/Decl.h"
-#include "swift/AST/DiagnosticsFrontend.h"
 #include "swift/AST/DiagnosticGroups.h"
 #include "swift/AST/DiagnosticsSema.h"
 #include "swift/AST/Evaluator.h"
 #include "swift/AST/Expr.h"
 #include "swift/AST/TypeCheckRequests.h"
-#include "swift/AST/TypeVisitor.h"
 
 using namespace swift;
 
@@ -159,4 +157,12 @@ evaluator::SideEffect EmitPerformanceHints::evaluate(Evaluator &evaluator,
                                                      SourceFile *SF) const {
   PerformanceHintDiagnosticWalker::check(SF);
   return {};
+}
+
+void swift::diagnoseUntypedThrows(
+    const DeclContext *dc, SourceLoc throwsLoc) {
+  dc->getASTContext().Diags.diagnose(
+      throwsLoc, diag::perf_hint_untyped_throws);
+  dc->getASTContext().Diags.diagnose(throwsLoc, diag::perf_hint_add_thrown_error_type)
+    .fixItInsertAfter(throwsLoc, "(<#any Error#>)");
 }

@@ -27,12 +27,15 @@
 #include "swift/SIL/SILModule.h"
 #include "clang/AST/ASTContext.h"
 
+#include "ClassTypeInfo.h"
 #include "Explosion.h"
 #include "GenCall.h"
 #include "GenCast.h"
+#include "GenClass.h"
 #include "GenConcurrency.h"
 #include "GenDistributed.h"
 #include "GenEnum.h"
+#include "GenHeap.h"
 #include "GenPointerAuth.h"
 #include "GenIntegerLiteral.h"
 #include "GenOpaque.h"
@@ -211,6 +214,13 @@ void irgen::emitBuiltinCall(IRGenFunction &IGF, const BuiltinInfo &Builtin,
     return;
   }
 
+  case BuiltinValueKind::InitializeForeignReferenceSubclassVTables: {
+    auto self = args.claimNext();
+    emitCXXForeignReferenceSubclassVTablesInitialization(IGF, argTypes[0],
+                                                         self);
+    return;
+  }
+
   // These builtins don't care about their argument:
   case BuiltinValueKind::Sizeof: {
     (void)args.claimAll();
@@ -259,6 +269,44 @@ void irgen::emitBuiltinCall(IRGenFunction &IGF, const BuiltinInfo &Builtin,
     auto valueTy = getLoweredTypeAndTypeInfo(IGF.IGM,
                                              substitutions.getReplacementTypes()[0]);
     out.add(valueTy.second.getIsBitwiseTakable(IGF, valueTy.first));
+    return;
+  }
+
+  case BuiltinValueKind::TypedAllocationID: {
+    (void)args.claimAll();
+    // The T.Type argument is dropped in SILGen; only its substitution
+    // (read via `substitutions` below) is needed here.
+    if (!IGF.IGM.isTypedAllocationAvailable()) {
+      IGF.IGM.error(Inst->getLoc().getSourceLoc(),
+                    "MemoryLayout.typedAllocationID requires Embedded Swift "
+                    "with typed allocation enabled");
+      out.add(llvm::ConstantInt::get(IGF.IGM.Int64Ty, 0));
+      return;
+    }
+    auto boundTy = substitutions.getReplacementTypes()[0]->getCanonicalType();
+    SILType loweredTy = IGF.IGM.getLoweredType(boundTy);
+    std::optional<uint64_t> descriptor;
+    if (boundTy->getClassDecl()) {
+      // For a class, describe the heap object.
+      auto &classTI = IGF.IGM.getTypeInfo(loweredTy).as<ClassTypeInfo>();
+      auto &classLayout = classTI.getClassLayout(
+          IGF.IGM, loweredTy, /*forBackwardDeployment=*/false);
+      descriptor = classLayout.computeTypedMallocTypeDescriptor(
+          IGF.IGM, loweredTy, /*isAllocation=*/false);
+    } else {
+      SmallVector<SILType, 1> fieldTypes{loweredTy};
+      descriptor = computeTypedMallocTypeDescriptor(
+          IGF.IGM, HeapHeaderKind::None, fieldTypes, /*isAllocation=*/false);
+    }
+    if (descriptor) {
+      out.add(llvm::ConstantInt::get(IGF.IGM.Int64Ty, *descriptor));
+    } else {
+      IGF.IGM.error(
+          Inst->getLoc().getSourceLoc(),
+          "cannot compute MemoryLayout.typedAllocationID for a "
+          "non-fixed-size type");
+      out.add(llvm::ConstantInt::get(IGF.IGM.Int64Ty, 0));
+    }
     return;
   }
 
@@ -345,11 +393,6 @@ void irgen::emitBuiltinCall(IRGenFunction &IGF, const BuiltinInfo &Builtin,
 
   // Everything else cares about the (rvalue) argument.
 
-  case BuiltinValueKind::CancelAsyncTask: {
-    emitTaskCancel(IGF, args.claimNext());
-    return;
-  }
-
   case BuiltinValueKind::ConvertTaskToJob: {
     auto task = args.claimNext();
     // The job object starts at the beginning of the task.
@@ -399,6 +442,50 @@ void irgen::emitBuiltinCall(IRGenFunction &IGF, const BuiltinInfo &Builtin,
     auto continuation = args.claimNext();
     auto error = args.claimNext();
     IGF.emitResumeAsyncContinuationThrowing(continuation, error);
+    return;
+  }
+
+  case BuiltinValueKind::InitializeContinuationResult: {
+    auto continuation = args.claimNext();
+    auto valueTy = argTypes[1];
+    auto valuePtr = args.claimNext();
+    IGF.emitInitializeAsyncContinuationResult(continuation, valuePtr, valueTy);
+    return;
+  }
+
+  case BuiltinValueKind::InitializeContinuationError: {
+    auto continuation = args.claimNext();
+    auto error = args.claimNext();
+    emitInitializeContinuationError(IGF, continuation, error);
+    return;
+  }
+
+  case BuiltinValueKind::InitializeContinuationUnboxedError: {
+    auto continuation = args.claimNext();
+    auto errorTy = argTypes[1];
+    auto errorPtr = args.claimNext();
+    emitInitializeContinuationUnboxedError(IGF, continuation, errorPtr, errorTy);
+    return;
+  }
+
+  case BuiltinValueKind::ContinuationHasUnboxedError: {
+    auto continuation = args.claimNext();
+    out.add(emitContinuationHasUnboxedError(IGF, continuation));
+    return;
+  }
+
+  case BuiltinValueKind::CreateSplitContinuation:
+  case BuiltinValueKind::DestroySplitContinuation:
+    llvm_unreachable("lowered by IRGenSILFunction, which pairs the storage "
+                     "of the two");
+
+  case BuiltinValueKind::GetSplitContinuationAddr: {
+    // Binding the continuation to this frame is done by the
+    // await_async_continuation that consumes this value, which reads this
+    // builtin's operands directly. Here it is simply forwarded.
+    auto continuation = args.claimNext();
+    (void)args.claimAll();
+    out.add(continuation);
     return;
   }
 
@@ -508,6 +595,19 @@ void irgen::emitBuiltinCall(IRGenFunction &IGF, const BuiltinInfo &Builtin,
   }
   // FIXME: We could generate the code to dynamically report the overflow if the
   // third argument is true. Now, we just ignore it.
+
+#define BUILTIN_BINARY_OPERATION_RELAXED(id, name, strictID, attrs, overload)  \
+  case BuiltinValueKind::id: {                                                 \
+    llvm::Value *lhs = args.claimNext();                                       \
+    llvm::Value *rhs = args.claimNext();                                       \
+    llvm::FastMathFlags fmf;                                                   \
+    fmf.setAllowContract();                                                    \
+    fmf.setAllowReassoc();                                                     \
+    fmf.setNoSignedZeros();                                                    \
+    llvm::FMFSource source(fmf);                                               \
+    llvm::Value *v = IGF.Builder.Create##strictID##FMF(lhs, rhs, source);      \
+    return out.add(v);                                                         \
+  }
 
 #define BUILTIN_BINARY_PREDICATE(id, name, attrs, overload) \
   case BuiltinValueKind::id:                                          \
@@ -637,6 +737,86 @@ void irgen::emitBuiltinCall(IRGenFunction &IGF, const BuiltinInfo &Builtin,
     // Translate the alignment to a mask.
     auto alignMask = IGF.Builder.CreateSub(align, IGF.IGM.getSize(Size(1)));
     IGF.emitDeallocRawCall(pointer, size, alignMask);
+    return;
+  }
+
+  case BuiltinValueKind::AllocRawTyped: {
+    auto size = args.claimNext();
+    auto align = args.claimNext();
+    // The T.Type argument is dropped in SILGen; only its substitution
+    // (read via `substitutions` below) is needed here.
+    // Translate the alignment to a mask.
+    auto alignMask = IGF.Builder.CreateSub(align, IGF.IGM.getSize(Size(1)));
+    auto boundTy = substitutions.getReplacementTypes()[0]->getCanonicalType();
+    SmallVector<SILType, 1> fieldTypes{IGF.IGM.getLoweredType(boundTy)};
+    llvm::Value *alloc;
+    if (auto descriptor = computeTypedMallocTypeDescriptor(
+            IGF.IGM, HeapHeaderKind::None, fieldTypes, /*isAllocation=*/true,
+            TypedMemoryCallsiteFlags::Array)) {
+      auto descriptorConst =
+          llvm::ConstantInt::get(IGF.IGM.Int64Ty, *descriptor);
+      alloc = IGF.emitAllocRawTypedCall(size, alignMask, descriptorConst,
+                                        "builtin-allocRawTyped");
+    } else {
+      alloc = IGF.emitAllocRawCall(size, alignMask, "builtin-allocRaw");
+    }
+    out.add(alloc);
+    return;
+  }
+
+  case BuiltinValueKind::DeallocRawTyped: {
+    auto pointer = args.claimNext();
+    auto size = args.claimNext();
+    auto align = args.claimNext();
+    // The T.Type argument is dropped in SILGen; only its substitution
+    // (read via `substitutions` below) is needed here.
+    // Translate the alignment to a mask.
+    auto alignMask = IGF.Builder.CreateSub(align, IGF.IGM.getSize(Size(1)));
+    auto boundTy = substitutions.getReplacementTypes()[0]->getCanonicalType();
+    SmallVector<SILType, 1> fieldTypes{IGF.IGM.getLoweredType(boundTy)};
+    if (auto descriptor = computeTypedMallocTypeDescriptor(
+            IGF.IGM, HeapHeaderKind::None, fieldTypes, /*isAllocation=*/false,
+            TypedMemoryCallsiteFlags::Array)) {
+      auto descriptorConst =
+          llvm::ConstantInt::get(IGF.IGM.Int64Ty, *descriptor);
+      IGF.emitDeallocRawTypedCall(pointer, size, alignMask, descriptorConst);
+    } else {
+      IGF.emitDeallocRawCall(pointer, size, alignMask);
+    }
+    return;
+  }
+
+  case BuiltinValueKind::AllocErrorBoxTyped: {
+    auto metadata = args.claimNext();
+    auto size = args.claimNext();
+    auto alignMask = args.claimNext();
+    // Fixed header layout: heap object header (metadata + refcount) followed
+    // by the error box's type pointer and error conformance pointer.
+    auto rawPointerType = SILType::getRawPointerType(IGF.IGM.Context);
+    SmallVector<SILType, 2> fieldTypes{rawPointerType, rawPointerType};
+    auto *typedMetadata =
+        IGF.Builder.CreateBitCast(metadata, IGF.IGM.TypeMetadataPtrTy);
+    auto *alloc = IGF.emitAllocObjectCall(
+        typedMetadata, size, alignMask,
+        computeTypedMallocTypeDescriptor(IGF.IGM, HeapHeaderKind::Swift,
+                                         fieldTypes, /*isAllocation=*/true),
+        "builtin-allocErrorBoxTyped");
+    out.add(IGF.Builder.CreateBitCast(alloc, IGF.IGM.Int8PtrTy));
+    return;
+  }
+
+  case BuiltinValueKind::DeallocErrorBoxTyped: {
+    auto pointer = args.claimNext();
+    auto size = args.claimNext();
+    auto alignMask = args.claimNext();
+    auto rawPointerType = SILType::getRawPointerType(IGF.IGM.Context);
+    SmallVector<SILType, 2> fieldTypes{rawPointerType, rawPointerType};
+    auto *object =
+        IGF.Builder.CreateBitCast(pointer, IGF.IGM.RefCountedPtrTy);
+    emitDeallocateHeapObject(
+        IGF, object, size, alignMask,
+        computeTypedMallocTypeDescriptor(IGF.IGM, HeapHeaderKind::Swift,
+                                         fieldTypes, /*isAllocation=*/false));
     return;
   }
 
@@ -1114,7 +1294,11 @@ void irgen::emitBuiltinCall(IRGenFunction &IGF, const BuiltinInfo &Builtin,
     out.add(DebugAssert);
     return;
   }
-  
+
+  case BuiltinValueKind::InfiniteLoopTrueCondition:
+    out.add(IGF.Builder.getTrue());
+    return;
+
   case BuiltinValueKind::DestroyArray: {
     // The input type is (T.Type, Builtin.RawPointer, Builtin.Word).
     /* metatype (which may be thin) */
@@ -1204,24 +1388,26 @@ void irgen::emitBuiltinCall(IRGenFunction &IGF, const BuiltinInfo &Builtin,
     llvm::Value *src = args.claimNext();
     llvm::Value *count = args.claimNext();
 
+    auto tyPair = getLoweredTypeAndTypeInfo(
+        IGF.IGM, substitutions.getReplacementTypes()[0]);
+    SILType elemTy = tyPair.first;
+    const TypeInfo &elemTI = tyPair.second;
+
+    // Do nothing for zero-sized POD array elements. The addresses of empty
+    // values are meaningless and may be undef, so even copying one stride
+    // through them would be undefined behavior.
+    if (llvm::Constant *SizeConst = elemTI.getStaticSize(IGF.IGM)) {
+      auto *SizeInt = cast<llvm::ConstantInt>(SizeConst);
+      if (SizeInt->getSExtValue() == 0 &&
+          elemTI.isTriviallyDestroyable(ResilienceExpansion::Maximal) ==
+              IsTriviallyDestroyable)
+        return;
+    }
+
     // In Embedded Swift we don't have metadata and witness tables, so we can't
     // just use TypeInfo's initialize... and assign... APIs, which need
     // metadata to emit calls. Emit a loop to process elements directly instead.
     if (IGF.IGM.Context.LangOpts.hasFeature(Feature::Embedded)) {
-      auto tyPair = getLoweredTypeAndTypeInfo(
-          IGF.IGM, substitutions.getReplacementTypes()[0]);
-      SILType elemTy = tyPair.first;
-      const TypeInfo &elemTI = tyPair.second;
-
-      // Do nothing for zero-sized POD array elements.
-      if (llvm::Constant *SizeConst = elemTI.getStaticSize(IGF.IGM)) {
-        auto *SizeInt = cast<llvm::ConstantInt>(SizeConst);
-        if (SizeInt->getSExtValue() == 0 &&
-            elemTI.isTriviallyDestroyable(ResilienceExpansion::Maximal) ==
-                IsTriviallyDestroyable)
-          return;
-      }
-
       llvm::Value *firstSrcElem = IGF.Builder.CreatePtrToInt(
           IGF.Builder.CreateBitCast(src, IGM.PtrTy), IGF.IGM.IntPtrTy);
       llvm::Value *firstDestElem = IGF.Builder.CreatePtrToInt(
@@ -1295,46 +1481,41 @@ void irgen::emitBuiltinCall(IRGenFunction &IGF, const BuiltinInfo &Builtin,
       return;
     }
 
-    auto valueTy = getLoweredTypeAndTypeInfo(IGF.IGM,
-                                             substitutions.getReplacementTypes()[0]);
-
     dest = IGF.Builder.CreateBitCast(dest, IGM.PtrTy);
     src = IGF.Builder.CreateBitCast(src, IGM.PtrTy);
-    Address destArray = valueTy.second.getAddressForPointer(dest);
-    Address srcArray = valueTy.second.getAddressForPointer(src);
+    Address destArray = elemTI.getAddressForPointer(dest);
+    Address srcArray = elemTI.getAddressForPointer(src);
     
     switch (Builtin.ID) {
     case BuiltinValueKind::CopyArray:
-      valueTy.second.initializeArrayWithCopy(IGF, destArray, srcArray, count,
-                                             valueTy.first);
+      elemTI.initializeArrayWithCopy(IGF, destArray, srcArray, count, elemTy);
       break;
     case BuiltinValueKind::TakeArrayNoAlias:
-      valueTy.second.initializeArrayWithTakeNoAlias(IGF, destArray, srcArray,
-                                                    count, valueTy.first);
+      elemTI.initializeArrayWithTakeNoAlias(IGF, destArray, srcArray, count,
+                                            elemTy);
       break;
     case BuiltinValueKind::TakeArrayFrontToBack:
-      valueTy.second.initializeArrayWithTakeFrontToBack(IGF, destArray, srcArray,
-                                                        count, valueTy.first);
+      elemTI.initializeArrayWithTakeFrontToBack(IGF, destArray, srcArray, count,
+                                                elemTy);
       break;
     case BuiltinValueKind::TakeArrayBackToFront:
-      valueTy.second.initializeArrayWithTakeBackToFront(IGF, destArray, srcArray,
-                                                        count, valueTy.first);
+      elemTI.initializeArrayWithTakeBackToFront(IGF, destArray, srcArray, count,
+                                                elemTy);
       break;
     case BuiltinValueKind::AssignCopyArrayNoAlias:
-      valueTy.second.assignArrayWithCopyNoAlias(IGF, destArray, srcArray, count,
-                                                valueTy.first);
+      elemTI.assignArrayWithCopyNoAlias(IGF, destArray, srcArray, count,
+                                        elemTy);
       break;
     case BuiltinValueKind::AssignCopyArrayFrontToBack:
-      valueTy.second.assignArrayWithCopyFrontToBack(IGF, destArray, srcArray,
-                                                    count, valueTy.first);
+      elemTI.assignArrayWithCopyFrontToBack(IGF, destArray, srcArray, count,
+                                            elemTy);
       break;
     case BuiltinValueKind::AssignCopyArrayBackToFront:
-      valueTy.second.assignArrayWithCopyBackToFront(IGF, destArray, srcArray,
-                                                    count, valueTy.first);
+      elemTI.assignArrayWithCopyBackToFront(IGF, destArray, srcArray, count,
+                                            elemTy);
       break;
     case BuiltinValueKind::AssignTakeArray:
-      valueTy.second.assignArrayWithTake(IGF, destArray, srcArray, count,
-                                         valueTy.first);
+      elemTI.assignArrayWithTake(IGF, destArray, srcArray, count, elemTy);
       break;
     default:
       llvm_unreachable("out of sync with if condition");
@@ -1503,6 +1684,14 @@ void irgen::emitBuiltinCall(IRGenFunction &IGF, const BuiltinInfo &Builtin,
     return;
   }
 
+  case BuiltinValueKind::Dereferenceable: {
+    auto pointer = args.claimNext();
+    auto sizeValue = args.claimNext();
+    IGF.Builder.CreateDereferenceableAssumption(pointer, sizeValue);
+    out.add(pointer);
+    return;
+  }
+
   case BuiltinValueKind::AllocVector: {
     // Obsolete: only there to be able to read old Swift.interface files which still
     // contain the builtin.
@@ -1523,7 +1712,7 @@ void irgen::emitBuiltinCall(IRGenFunction &IGF, const BuiltinInfo &Builtin,
     // strategy for it. Just call the vwt function. Otherwise, we know that this
     // is at least an enum and can optimize away some of the cost of getEnumTag.
     if (!ty.is<ArchetypeType>()) {
-      assert(ty.getEnumOrBoundGenericEnum() && "expected enum type in "
+      assert(ty.getEnumDecl() && "expected enum type in "
              "getEnumTag builtin!");
 
       auto &strategy = getEnumImplStrategy(IGF.IGM, ty);
@@ -1572,21 +1761,65 @@ void irgen::emitBuiltinCall(IRGenFunction &IGF, const BuiltinInfo &Builtin,
     return;
   }
   case BuiltinValueKind::TaskAddCancellationHandler:
+  case BuiltinValueKind::TaskAddCancellationHandlerWithReason:
   case BuiltinValueKind::TaskAddPriorityEscalationHandler: {
     auto func = args.claimNext();
     auto context = args.claimNext();
     out.add(emitBuiltinTaskAddHandler(IGF, Builtin.ID, func, context));
     return;
   }
+  case BuiltinValueKind::TaskCancellationScopePush: {
+    out.add(emitBuiltinTaskCancellationScopePush(IGF));
+    return;
+  }
+  case BuiltinValueKind::TaskCancellationScopePop: {
+    auto *record = args.claimNext();
+    emitBuiltinTaskCancellationScopePop(IGF, record);
+    return;
+  }
+  case BuiltinValueKind::TaskPushDeadline: {
+    // <C, I> (clock: borrowing C, instant: borrowing I) -> UnsafeRawPointer
+    //
+    // Under `borrowing` opaque-generic operands, SIL passes the values
+    // by address ($*C, $*I), which IRGen sees as raw `i8*` pointers.
+    // Metadata comes from the generic substitutions.
+    auto *clockPtr = args.claimNext();
+    auto *instantPtr = args.claimNext();
+    auto clockTy = substitutions.getReplacementTypes()[0]->getCanonicalType();
+    auto instantTy = substitutions.getReplacementTypes()[1]->getCanonicalType();
+    auto *clockType = IGF.emitTypeMetadataRef(clockTy);
+    auto *instantType = IGF.emitTypeMetadataRef(instantTy);
+    out.add(emitBuiltinTaskPushDeadline(IGF, clockPtr, instantPtr,
+                                        clockType, instantType));
+    return;
+  }
+  case BuiltinValueKind::TaskPopDeadline: {
+    auto *record = args.claimNext();
+    emitBuiltinTaskPopDeadline(IGF, record);
+    return;
+  }
+  case BuiltinValueKind::RemoveTaskLocalValue:
   case BuiltinValueKind::TaskLocalValuePop:
+    // removeTaskLocalValue technically takes an argument, but we ignore
+    // it because it's really just an abstract token.
     return emitBuiltinTaskLocalValuePop(IGF);
+  case BuiltinValueKind::AddTaskLocalValue:
   case BuiltinValueKind::TaskLocalValuePush: {
     auto *key = args.claimNext();
     auto *value = args.claimNext();
-    // Grab T from the builtin.
-    auto *valueMetatype = IGF.emitTypeMetadataRef(argTypes[1].getASTType());
-    return emitBuiltinTaskLocalValuePush(IGF, key, value, valueMetatype);
+    auto valueTy = substitutions.getReplacementTypes()[0]->getCanonicalType();
+    auto *valueMetatype = IGF.emitTypeMetadataRef(valueTy);
+    emitBuiltinTaskLocalValuePush(IGF, key, value, valueMetatype);
+
+    // The output value is not used for anything, so we don't actually set
+    // anything.
+    return;
   }
+  case BuiltinValueKind::TaskCancellationShieldPush:
+    out.add(emitBuiltinTaskCancellationShieldPush(IGF));
+    return;
+  case BuiltinValueKind::TaskCancellationShieldPop:
+    return emitBuiltinTaskCancellationShieldPop(IGF);
 
   // Builtins without IRGen implementations.
   case BuiltinValueKind::None:
@@ -1605,8 +1838,6 @@ void irgen::emitBuiltinCall(IRGenFunction &IGF, const BuiltinInfo &Builtin,
   case BuiltinValueKind::ExtractFunctionIsolation:
   case BuiltinValueKind::DistributedActorAsAnyActor:
   case BuiltinValueKind::TypeJoin:
-  case BuiltinValueKind::TypeJoinInout:
-  case BuiltinValueKind::TypeJoinMeta:
   case BuiltinValueKind::TriggerFallbackDiagnostic:
     llvm_unreachable("IRGen unimplemented for this builtin!");
   }

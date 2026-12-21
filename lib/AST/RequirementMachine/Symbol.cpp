@@ -14,10 +14,7 @@
 #include "swift/AST/Types.h"
 #include "swift/Basic/Assertions.h"
 #include "llvm/ADT/FoldingSet.h"
-#include "llvm/ADT/PointerIntPair.h"
 #include "llvm/Support/raw_ostream.h"
-#include <algorithm>
-#include <vector>
 #include "RewriteContext.h"
 #include "Symbol.h"
 #include "Term.h"
@@ -32,10 +29,14 @@ const StringRef Symbol::Kinds[] = {
   "generic",
   "name",
   "shape",
+  "pack_element",
   "layout",
   "super",
   "concrete"
 };
+
+static_assert(static_cast<unsigned>(Symbol::Kind::ConcreteType) + 1 == Symbol::NumKinds);
+static_assert(sizeof(Symbol::Kinds) / sizeof(Symbol::Kinds[0]) == Symbol::NumKinds);
 
 /// Symbols are uniqued and immutable, stored as a single pointer;
 /// the Storage type is the allocated backing storage.
@@ -207,8 +208,8 @@ Symbol Symbol::forName(Identifier name,
   id.AddInteger(unsigned(Kind::Name));
   id.AddPointer(name.get());
 
-  void *insertPos = nullptr;
-  if (auto *symbol = ctx.Symbols.FindNodeOrInsertPos(id, insertPos))
+  llvm::FoldingSetInsertToken insertToken;
+  if (auto *symbol = ctx.Symbols.lookup(id, insertToken))
     return symbol;
 
   unsigned size = Storage::totalSizeToAlloc<unsigned, Term>(0, 0);
@@ -221,7 +222,7 @@ Symbol Symbol::forName(Identifier name,
     ASSERT(id == newID);
   }
 
-  ctx.Symbols.InsertNode(symbol, insertPos);
+  ctx.Symbols.insert(symbol, insertToken);
   ctx.SymbolHistogram.add(unsigned(Kind::Name));
 
   return symbol;
@@ -236,8 +237,8 @@ Symbol Symbol::forProtocol(const ProtocolDecl *proto,
   id.AddInteger(unsigned(Kind::Protocol));
   id.AddPointer(proto);
 
-  void *insertPos = nullptr;
-  if (auto *symbol = ctx.Symbols.FindNodeOrInsertPos(id, insertPos))
+  llvm::FoldingSetInsertToken insertToken;
+  if (auto *symbol = ctx.Symbols.lookup(id, insertToken))
     return symbol;
 
   unsigned size = Storage::totalSizeToAlloc<unsigned, Term>(0, 0);
@@ -250,7 +251,7 @@ Symbol Symbol::forProtocol(const ProtocolDecl *proto,
     ASSERT(id == newID);
   }
 
-  ctx.Symbols.InsertNode(symbol, insertPos);
+  ctx.Symbols.insert(symbol, insertToken);
   ctx.SymbolHistogram.add(unsigned(Kind::Protocol));
 
   return symbol;
@@ -265,8 +266,8 @@ Symbol Symbol::forAssociatedType(const ProtocolDecl *proto,
   id.AddPointer(proto);
   id.AddPointer(name.get());
 
-  void *insertPos = nullptr;
-  if (auto *symbol = ctx.Symbols.FindNodeOrInsertPos(id, insertPos))
+  llvm::FoldingSetInsertToken insertToken;
+  if (auto *symbol = ctx.Symbols.lookup(id, insertToken))
     return symbol;
 
   unsigned size = Storage::totalSizeToAlloc<unsigned, Term>(0, 0);
@@ -279,7 +280,7 @@ Symbol Symbol::forAssociatedType(const ProtocolDecl *proto,
     ASSERT(id == newID);
   }
 
-  ctx.Symbols.InsertNode(symbol, insertPos);
+  ctx.Symbols.insert(symbol, insertToken);
   ctx.SymbolHistogram.add(unsigned(Kind::AssociatedType));
 
   return symbol;
@@ -296,8 +297,8 @@ Symbol Symbol::forGenericParam(GenericTypeParamType *param,
   id.AddInteger(unsigned(Kind::GenericParam));
   id.AddPointer(param);
 
-  void *insertPos = nullptr;
-  if (auto *symbol = ctx.Symbols.FindNodeOrInsertPos(id, insertPos))
+  llvm::FoldingSetInsertToken insertToken;
+  if (auto *symbol = ctx.Symbols.lookup(id, insertToken))
     return symbol;
 
   unsigned size = Storage::totalSizeToAlloc<unsigned, Term>(0, 0);
@@ -310,7 +311,7 @@ Symbol Symbol::forGenericParam(GenericTypeParamType *param,
     ASSERT(id == newID);
   }
 
-  ctx.Symbols.InsertNode(symbol, insertPos);
+  ctx.Symbols.insert(symbol, insertToken);
   ctx.SymbolHistogram.add(unsigned(Kind::GenericParam));
 
   return symbol;
@@ -343,8 +344,8 @@ Symbol Symbol::forLayout(LayoutConstraint layout,
   id.AddInteger(unsigned(Kind::Layout));
   id.AddPointer(layout.getPointer());
 
-  void *insertPos = nullptr;
-  if (auto *symbol = ctx.Symbols.FindNodeOrInsertPos(id, insertPos))
+  llvm::FoldingSetInsertToken insertToken;
+  if (auto *symbol = ctx.Symbols.lookup(id, insertToken))
     return symbol;
 
   unsigned size = Storage::totalSizeToAlloc<unsigned, Term>(0, 0);
@@ -357,16 +358,26 @@ Symbol Symbol::forLayout(LayoutConstraint layout,
     ASSERT(id == newID);
   }
 
-  ctx.Symbols.InsertNode(symbol, insertPos);
+  ctx.Symbols.insert(symbol, insertToken);
   ctx.SymbolHistogram.add(unsigned(Kind::Layout));
 
   return symbol;
 }
 
+static void checkSubstitutionTerms(ArrayRef<Term> substitutions) {
+  if (substitutions.empty())
+    return;
+
+  auto *rootProtocol = substitutions[0].getRootProtocol();
+  for (unsigned i = 1, e = substitutions.size(); i < e; ++i) {
+    ASSERT(rootProtocol == substitutions[i].getRootProtocol());
+  }
+}
+
 /// Creates a superclass symbol, representing a superclass constraint.
 Symbol Symbol::forSuperclass(CanType type, ArrayRef<Term> substitutions,
                              RewriteContext &ctx) {
-  ASSERT(type.getClassOrBoundGenericClass() != nullptr);
+  ASSERT(type.getClassDecl() != nullptr);
 
   llvm::FoldingSetNodeID id;
   id.AddInteger(unsigned(Kind::Superclass));
@@ -376,8 +387,8 @@ Symbol Symbol::forSuperclass(CanType type, ArrayRef<Term> substitutions,
   for (auto substitution : substitutions)
     id.AddPointer(substitution.getOpaquePointer());
 
-  void *insertPos = nullptr;
-  if (auto *symbol = ctx.Symbols.FindNodeOrInsertPos(id, insertPos))
+  llvm::FoldingSetInsertToken insertToken;
+  if (auto *symbol = ctx.Symbols.lookup(id, insertToken))
     return symbol;
 
   unsigned size = Storage::totalSizeToAlloc<unsigned, Term>(
@@ -389,9 +400,10 @@ Symbol Symbol::forSuperclass(CanType type, ArrayRef<Term> substitutions,
     llvm::FoldingSetNodeID newID;
     symbol->Profile(newID);
     ASSERT(id == newID);
+    checkSubstitutionTerms(substitutions);
   }
 
-  ctx.Symbols.InsertNode(symbol, insertPos);
+  ctx.Symbols.insert(symbol, insertToken);
   ctx.SymbolHistogram.add(unsigned(Kind::Superclass));
 
   return symbol;
@@ -407,8 +419,8 @@ Symbol Symbol::forConcreteType(CanType type, ArrayRef<Term> substitutions,
   for (auto substitution : substitutions)
     id.AddPointer(substitution.getOpaquePointer());
 
-  void *insertPos = nullptr;
-  if (auto *symbol = ctx.Symbols.FindNodeOrInsertPos(id, insertPos))
+  llvm::FoldingSetInsertToken insertToken;
+  if (auto *symbol = ctx.Symbols.lookup(id, insertToken))
     return symbol;
 
   unsigned size = Storage::totalSizeToAlloc<unsigned, Term>(
@@ -420,9 +432,10 @@ Symbol Symbol::forConcreteType(CanType type, ArrayRef<Term> substitutions,
     llvm::FoldingSetNodeID newID;
     symbol->Profile(newID);
     ASSERT(id == newID);
+    checkSubstitutionTerms(substitutions);
   }
 
-  ctx.Symbols.InsertNode(symbol, insertPos);
+  ctx.Symbols.insert(symbol, insertToken);
   ctx.SymbolHistogram.add(unsigned(Kind::ConcreteType));
 
   return symbol;
@@ -441,8 +454,8 @@ Symbol Symbol::forConcreteConformance(CanType type,
   for (auto substitution : substitutions)
     id.AddPointer(substitution.getOpaquePointer());
 
-  void *insertPos = nullptr;
-  if (auto *symbol = ctx.Symbols.FindNodeOrInsertPos(id, insertPos))
+  llvm::FoldingSetInsertToken insertToken;
+  if (auto *symbol = ctx.Symbols.lookup(id, insertToken))
     return symbol;
 
   unsigned size = Storage::totalSizeToAlloc<unsigned, Term>(
@@ -454,9 +467,10 @@ Symbol Symbol::forConcreteConformance(CanType type,
     llvm::FoldingSetNodeID newID;
     symbol->Profile(newID);
     ASSERT(id == newID);
+    checkSubstitutionTerms(substitutions);
   }
 
-  ctx.Symbols.InsertNode(symbol, insertPos);
+  ctx.Symbols.insert(symbol, insertToken);
   ctx.SymbolHistogram.add(unsigned(Kind::ConcreteConformance));
 
   return symbol;
@@ -489,7 +503,9 @@ const ProtocolDecl *Symbol::getRootProtocol() const {
     break;
   }
 
-  llvm_unreachable("Bad root symbol");
+  ABORT([&](llvm::raw_ostream &out) {
+    out << "Bad root symbol: " << *this << "\n";
+  });
 }
 
 /// Linear order on symbols, returning -1, 0, 1 or None if the symbols are

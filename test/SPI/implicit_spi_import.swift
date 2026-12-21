@@ -2,7 +2,7 @@
 // RUN: split-file %s %t
 
 // RUN: %target-swift-frontend -emit-module %t/Lib.swift \
-// RUN:   -module-name Lib -swift-version 5 -I %t \
+// RUN:   -module-name Lib -I %t \
 // RUN:   -enable-library-evolution \
 // RUN:   -emit-module-path %t/Lib.swiftmodule \
 // RUN:   -emit-module-interface-path %t/Lib.swiftinterface \
@@ -18,17 +18,17 @@
 // RUN: %target-swift-frontend -typecheck -verify -verify-ignore-unrelated %t/ClientC.swift -I %t
 
 // RUN: %target-swift-frontend -emit-module %t/ClientA.swift \
-// RUN:   -module-name ClientA -swift-version 5 -I %t \
+// RUN:   -module-name ClientA -I %t \
 // RUN:   -enable-library-evolution \
 // RUN:   -emit-module-interface-path %t/ClientA.swiftinterface \
 // RUN:   -emit-private-module-interface-path %t/ClientA.private.swiftinterface
 // RUN: %FileCheck %s --check-prefix CHECK-A < %t/ClientA.private.swiftinterface
 // CHECK-A-NOT: @_spi(_) import Lib
 // CHECK-A: import Lib
-// CHECK-A: @_spi(_) public func useImplicit() -> Lib._Klass
+// CHECK-A: @_spi(_) public func useImplicit() -> Lib::_Klass
 
 // RUN: %target-swift-frontend -emit-module %t/ClientB.swift \
-// RUN:   -module-name ClientB -swift-version 5 -I %t \
+// RUN:   -module-name ClientB -I %t \
 // RUN:   -enable-library-evolution \
 // RUN:   -emit-module-interface-path %t/ClientB.swiftinterface \
 // RUN:   -emit-private-module-interface-path %t/ClientB.private.swiftinterface
@@ -36,17 +36,17 @@
 // CHECK-B-NOT: @_spi(_) @_spi(core) import Lib
 // CHECK-B-NOT: @_spi(core) @_spi(_) import Lib
 // CHECK-B: @_spi(core) import Lib
-// CHECK-B: @_spi(_) public func useImplicit() -> Lib._Klass
-// CHECK-B: @_spi(core) public func useSPICore() -> Lib.CoreStruct
+// CHECK-B: @_spi(_) public func useImplicit() -> Lib::_Klass
+// CHECK-B: @_spi(core) public func useSPICore() -> Lib::CoreStruct
 
 // RUN: %target-swift-frontend -emit-module %t/ClientZ.swift \
-// RUN:   -module-name ClientZ -swift-version 5 -I %t \
+// RUN:   -module-name ClientZ -I %t \
 // RUN:   -enable-library-evolution \
 // RUN:   -emit-module-interface-path %t/ClientZ.swiftinterface \
 // RUN:   -emit-private-module-interface-path %t/ClientZ.private.swiftinterface
 // RUN: %FileCheck %s --check-prefix CHECK-Z < %t/ClientZ.private.swiftinterface
 // CHECK-Z: @_spi(_) import Lib
-// CHECK-Z: @_spi(_) public func useImplicit() -> Lib._Klass
+// CHECK-Z: @_spi(_) public func useImplicit() -> Lib::_Klass
 
 
 //--- Lib.swift

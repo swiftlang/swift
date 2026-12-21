@@ -17,16 +17,10 @@
 #include "swift/IRGen/TBDGen.h"
 
 #include "swift/AST/ASTMangler.h"
-#include "swift/AST/ASTVisitor.h"
 #include "swift/AST/DiagnosticsFrontend.h"
 #include "swift/AST/Module.h"
-#include "swift/AST/ParameterList.h"
 #include "swift/AST/PropertyWrappers.h"
-#include "swift/AST/SourceFile.h"
-#include "swift/AST/SynthesizedFileUnit.h"
 #include "swift/AST/TBDGenRequests.h"
-#include "swift/Basic/Assertions.h"
-#include "swift/Basic/Defer.h"
 #include "swift/Basic/LLVM.h"
 #include "swift/Basic/SourceManager.h"
 #include "swift/ClangImporter/ClangImporter.h"
@@ -36,11 +30,8 @@
 #include "swift/SIL/SILDeclRef.h"
 #include "swift/SIL/SILModule.h"
 #include "swift/SIL/SILSymbolVisitor.h"
-#include "swift/SIL/SILVTableVisitor.h"
 #include "swift/SIL/SILWitnessTable.h"
-#include "swift/SIL/SILWitnessVisitor.h"
 #include "swift/SIL/TypeLowering.h"
-#include "clang/Basic/TargetInfo.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/IR/Mangler.h"
@@ -54,6 +45,7 @@
 #include "llvm/TextAPI/TextAPIWriter.h"
 
 #include "APIGen.h"
+#include "GenDecl.h"
 #include "TBDGenVisitor.h"
 
 using namespace swift;
@@ -209,7 +201,7 @@ TBDGenVisitor::parsePreviousModuleInstallNameMap() {
 
   // Load the input file.
   llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>> FileBufOrErr =
-    llvm::MemoryBuffer::getFile(FileName);
+      Ctx.SourceMgr.getFileSystem()->getBufferForFile(FileName);
   if (!FileBufOrErr) {
     Ctx.Diags.diagnose(SourceLoc(), diag::previous_installname_map_missing,
                        FileName);
@@ -219,7 +211,7 @@ TBDGenVisitor::parsePreviousModuleInstallNameMap() {
 
   // Use a new source manager instead of the one from ASTContext because we
   // don't want the Json file to be persistent.
-  SourceManager SM;
+  SourceManager SM(Ctx.SourceMgr.getFileSystem());
   yaml::Stream Stream(llvm::MemoryBufferRef(Buffer, FileName),
                       SM.getLLVMSourceMgr());
   for (auto DI = Stream.begin(); DI != Stream.end(); ++ DI) {
@@ -243,8 +235,6 @@ getLinkerPlatformId(OriginallyDefinedInAttr::ActiveVersion Ver,
   bool isSimulator = target ? target->isSimulatorEnvironment() : false;
 
   switch(Ver.Platform) {
-  case swift::PlatformKind::none:
-    llvm_unreachable("cannot find platform kind");
   case swift::PlatformKind::DriverKit:
     llvm_unreachable("not used for this platform");
   case swift::PlatformKind::Swift:
@@ -429,6 +419,13 @@ void TBDGenVisitor::addSymbol(StringRef name, SymbolSource source,
   }
 
   addSymbolInternal(mangled, kind, source, flags);
+
+  // When the symbols come from the SIL module, the linker directives come
+  // from the declarations instead, as IRGen emits them (see
+  // writeTBDFileFromSIL).
+  if (SILMod)
+    return;
+
   if (previousInstallNameMap) {
     addLinkerDirectiveSymbolsLdPrevious(mangled, kind);
   } else {
@@ -440,10 +437,19 @@ bool TBDGenVisitor::willVisitDecl(Decl *D) {
   if (!D->isAvailableDuringLowering())
     return false;
 
-  // A @_silgen_name("...") function without a body only exists to
+  // A @_silgen_name("...") or @_extern function without a body only exists to
   // forward-declare a symbol from another library.
   if (auto AFD = dyn_cast<AbstractFunctionDecl>(D))
-    if (!AFD->hasBody() && AFD->getAttrs().hasAttribute<SILGenNameAttr>())
+    if (!AFD->hasBody() && (AFD->getAttrs().hasAttribute<SILGenNameAttr>() ||
+                            AFD->getAttrs().hasAttribute<ExternAttr>()))
+      return false;
+
+  // Likewise for a @_silgen_name("...") or @_extern(c) global variable without
+  // an initial value. Computed properties never have one, so they don't count.
+  if (auto VD = dyn_cast<VarDecl>(D))
+    if (VD->isGlobalStorage() && !VD->hasInitialValue() &&
+        (VD->getAttrs().hasAttribute<SILGenNameAttr>() ||
+         ExternAttr::find(VD->getAttrs(), ExternKind::C)))
       return false;
 
   DeclStack.push_back(D);
@@ -474,6 +480,17 @@ void TBDGenVisitor::addFunction(StringRef name, SILDeclRef declRef) {
 }
 
 void TBDGenVisitor::addGlobalVar(VarDecl *VD) {
+  // A @_silgen_name("...") variable's storage uses that name, as in
+  // SILGenModule::getSILGlobalVariable.
+  auto silgenName = VD->getAttrs().getAttribute<SILGenNameAttr>();
+  if (silgenName && !silgenName->Name.empty()) {
+    std::string name = silgenName->Name.str();
+    if (silgenName->Raw)
+      name = "\1" + name;
+    addSymbol(name, SymbolSource::forGlobal(VD), SymbolFlags::Data);
+    return;
+  }
+
   Mangle::ASTMangler mangler(VD->getASTContext());
   addSymbol(mangler.mangleEntity(VD), SymbolSource::forGlobal(VD),
             SymbolFlags::Data);
@@ -525,6 +542,10 @@ void TBDGenVisitor::addProtocolWitnessThunk(RootProtocolConformance *C,
 }
 
 void TBDGenVisitor::addFirstFileSymbols() {
+  // Embedded Swift does not use force-load symbols.
+  if (SwiftModule->getASTContext().LangOpts.hasFeature(Feature::Embedded))
+    return;
+
   if (!Opts.ModuleLinkName.empty()) {
     // FIXME: We ought to have a symbol source for this.
     SmallString<32> buf;
@@ -541,9 +562,12 @@ void TBDGenVisitor::visit(const TBDGenDescriptor &desc) {
   opts.WitnessMethodElimination = Opts.WitnessMethodElimination;
   opts.VirtualFunctionElimination = Opts.VirtualFunctionElimination;
   opts.FragileResilientProtocols = Opts.FragileResilientProtocols;
+  opts.RelativeProtocolWitnessTables = Opts.RelativeProtocolWitnessTables;
 
   auto silVisitorCtx = SILSymbolVisitorContext(SwiftModule, opts);
-  auto visitorCtx = IRSymbolVisitorContext{UniversalLinkInfo, silVisitorCtx};
+  auto visitorCtx = IRSymbolVisitorContext{
+      UniversalLinkInfo, silVisitorCtx,
+      /*SILEntitiesFromSILModule=*/SILMod != nullptr};
 
   // Add any autolinking force_load symbols.
   addFirstFileSymbols();
@@ -552,6 +576,8 @@ void TBDGenVisitor::visit(const TBDGenDescriptor &desc) {
     assert(SwiftModule == singleFile->getParentModule() &&
            "mismatched file and module");
     visitFile(singleFile, visitorCtx);
+    if (SILMod)
+      visitSILModule(*SILMod);
     return;
   }
 
@@ -573,6 +599,115 @@ void TBDGenVisitor::visit(const TBDGenDescriptor &desc) {
 
   // Collect symbols in each module.
   visitModules(Modules, visitorCtx);
+
+  if (SILMod)
+    visitSILModule(*SILMod);
+}
+
+bool TBDGenVisitor::addLinkEntityIfExported(LinkEntity entity,
+                                            SymbolFlags flags) {
+  auto linkage =
+      LinkInfo::get(UniversalLinkInfo, SwiftModule, entity, ForDefinition);
+  if (!llvm::GlobalValue::isExternalLinkage(linkage.getLinkage()) ||
+      linkage.getVisibility() == llvm::GlobalValue::HiddenVisibility)
+    return false;
+
+  addSymbol(linkage.getName(), SymbolSource::forIRLinkEntity(entity), flags);
+  return true;
+}
+
+void TBDGenVisitor::visitSILModule(SILModule &M) {
+  // Functions, along with the async and coroutine function pointers that
+  // IRGen emits next to them.
+  for (SILFunction &F : M) {
+    if (!F.isDefinition() || isLazilyEmittedFunction(F, M))
+      continue;
+
+    auto entity = LinkEntity::forSILFunction(&F);
+    if (!addLinkEntityIfExported(entity, SymbolFlags::Text))
+      continue;
+
+    if (F.isAsync())
+      addLinkEntityIfExported(LinkEntity::forAsyncFunctionPointer(entity),
+                              SymbolFlags::Data);
+    else if (F.getLoweredFunctionType()->isCalleeAllocatedCoroutine())
+      addLinkEntityIfExported(LinkEntity::forCoroFunctionPointer(entity),
+                              SymbolFlags::Data);
+  }
+
+  // Functions that were deleted but whose symbols may still be referenced, e.g.
+  // from vtables. IRGen emits an alias to a stub for each of them, mirroring
+  // the checks in IRGenModule::emitVTableStubs.
+  for (auto I = M.zombies_begin(), E = M.zombies_end(); I != E; ++I) {
+    auto &F = const_cast<SILFunction &>(*I);
+    if (!F.isExternallyUsedSymbol() || F.hasNonUniqueDefinition())
+      continue;
+
+    auto entity = LinkEntity::forSILFunction(&F);
+    if (F.isAsync())
+      addLinkEntityIfExported(LinkEntity::forAsyncFunctionPointer(entity),
+                              SymbolFlags::Data);
+    else if (F.getLoweredFunctionType()->isCalleeAllocatedCoroutine())
+      addLinkEntityIfExported(LinkEntity::forCoroFunctionPointer(entity),
+                              SymbolFlags::Data);
+    else
+      addLinkEntityIfExported(entity, SymbolFlags::Text);
+  }
+
+  // Global variables. IRGen emits no storage for an empty one.
+  for (SILGlobalVariable &G : M.getSILGlobals()) {
+    if (!G.isDefinition() || isLazilyEmittedGlobalVariable(G, M))
+      continue;
+    if (isKnownEmptyInEmbedded(G.getLoweredType().getASTType()))
+      continue;
+
+    addLinkEntityIfExported(
+        LinkEntity::forSILGlobalVariable(&G, /*isReadOnlyObject=*/false),
+        SymbolFlags::Data);
+  }
+
+  // Witness tables. As in IRGenModule::emitSILWitnessTable, the module that
+  // owns an `@export(interface)` conformance defines its witness table, and
+  // the modules that import it only reference it.
+  for (SILWitnessTable &WT : M.getWitnessTableList()) {
+    if (WT.isDeclaration() || isAvailableExternally(WT.getLinkage()) ||
+        isEmbeddedWitnessTableEmittedLazily(&WT, M))
+      continue;
+    if (isa<NormalProtocolConformance>(WT.getConformance()) &&
+        WT.getDeclContext()->getParentModule() != M.getSwiftModule())
+      continue;
+
+    // A conformance can have both an unspecialized witness table and a
+    // specialized one, e.g. when a default implementation in a protocol
+    // extension had to be specialized for the conforming type. Both have the
+    // same symbol, and IRGen emits only the specialized one.
+    if (!WT.isSpecialized() &&
+        M.lookUpWitnessTable(WT.getConformance(), /*isSpecialized=*/true))
+      continue;
+
+    addLinkEntityIfExported(
+        LinkEntity::forProtocolWitnessTable(WT.getConformance()),
+        SymbolFlags::Data);
+  }
+
+  // The metadata of the exported type specializations that this module owns,
+  // which IRGen emits so that clients can reference it instead of emitting
+  // their own copies.
+  for (CanType type : M.getExportedTypeSpecializations()) {
+    auto *owner = SpecializedAttr::getExportedTypeSpecializationOwner(type);
+    if (owner && owner != M.getSwiftModule())
+      continue;
+
+    addLinkEntityIfExported(
+        LinkEntity::forTypeMetadata(type, TypeMetadataAddress::FullMetadata),
+        SymbolFlags::Data);
+    addLinkEntityIfExported(
+        LinkEntity::forTypeMetadata(type, TypeMetadataAddress::AddressPoint),
+        SymbolFlags::Data);
+    if (!type->getClassDecl())
+      addLinkEntityIfExported(LinkEntity::forValueWitnessTable(type),
+                              SymbolFlags::Data);
+  }
 }
 
 /// The kind of version being parsed, used for diagnostics.
@@ -622,10 +757,11 @@ static bool isApplicationExtensionSafe(const LangOptions &LangOpts) {
          llvm::sys::Process::GetEnv("LD_APPLICATION_EXTENSION_SAFE");
 }
 
-TBDFile GenerateTBDRequest::evaluate(Evaluator &evaluator,
-                                     TBDGenDescriptor desc) const {
-  auto *M = desc.getParentModule();
-  auto &opts = desc.getOptions();
+/// Creates an empty TBD file for the given module, returning the targets that
+/// its symbols should have in \p targets.
+static llvm::MachO::InterfaceFile
+createInterfaceFile(ModuleDecl *M, const TBDGenOptions &opts,
+                    llvm::MachO::TargetList &targets) {
   auto &ctx = M->getASTContext();
 
   llvm::MachO::InterfaceFile file;
@@ -647,13 +783,22 @@ TBDFile GenerateTBDRequest::evaluate(Evaluator &evaluator,
 
   llvm::MachO::Target target(ctx.LangOpts.Target);
   file.addTarget(target);
-  llvm::MachO::TargetList targets{target};
+  targets.push_back(target);
   // Add target variant
   if (ctx.LangOpts.TargetVariant.has_value()) {
     llvm::MachO::Target targetVar(*ctx.LangOpts.TargetVariant);
     file.addTarget(targetVar);
     targets.push_back(targetVar);
   }
+
+  return file;
+}
+
+TBDFile GenerateTBDRequest::evaluate(Evaluator &evaluator,
+                                     TBDGenDescriptor desc) const {
+  llvm::MachO::TargetList targets;
+  auto file = createInterfaceFile(desc.getParentModule(), desc.getOptions(),
+                                  targets);
 
   auto addSymbol = [&](StringRef symbol, EncodeKind kind, SymbolSource source,
                        Decl *decl, SymbolFlags flags) {
@@ -689,6 +834,45 @@ std::vector<std::string> swift::getPublicSymbols(TBDGenDescriptor desc) {
   auto &evaluator = desc.getParentModule()->getASTContext().evaluator;
   return evaluateOrFatal(evaluator, PublicSymbolsRequest{desc});
 }
+
+std::vector<std::string>
+swift::writeTBDFileFromSIL(SILModule &SILMod, llvm::raw_ostream *os,
+                           const TBDGenOptions &opts) {
+  auto *M = SILMod.getSwiftModule();
+  auto desc = TBDGenDescriptor::forModule(M, opts);
+
+  llvm::MachO::TargetList targets;
+  auto file = createInterfaceFile(M, opts, targets);
+
+  std::vector<std::string> symbols;
+  auto addSymbol = [&](StringRef symbol, EncodeKind kind, SymbolSource source,
+                       Decl *decl, SymbolFlags flags) {
+    file.addSymbol(kind, symbol, targets, flags);
+    if (kind == EncodeKind::GlobalSymbol)
+      symbols.push_back(symbol.str());
+  };
+  SimpleAPIRecorder recorder(addSymbol);
+  TBDGenVisitor visitor(desc, recorder);
+  visitor.setSILModule(&SILMod);
+  visitor.visit(desc);
+
+  // The linker directives, e.g. for `@_originallyDefinedIn`, which IRGen emits
+  // as computed from the declarations (IRGenDescriptor::getLinkerDirectives).
+  auto directivesDesc = TBDGenDescriptor::forModule(M, opts);
+  directivesDesc.getOptions().LinkerDirectivesOnly = true;
+  for (const auto &directive : getPublicSymbols(directivesDesc)) {
+    file.addSymbol(EncodeKind::GlobalSymbol, directive, targets,
+                   SymbolFlags::Data);
+    symbols.push_back(directive);
+  }
+
+  if (os) {
+    llvm::cantFail(llvm::MachO::TextAPIWriter::writeToStream(*os, file),
+                   "TBD writing should be error-free");
+  }
+  return symbols;
+}
+
 void swift::writeTBDFile(ModuleDecl *M, llvm::raw_ostream &os,
                          const TBDGenOptions &opts) {
   auto &evaluator = M->getASTContext().evaluator;
@@ -707,6 +891,14 @@ class APIGenRecorder final : public APIRecorder {
     if (module->getLibraryLevel() < swift::LibraryLevel::API)
       return true;
 
+    // Symbols that belong to an extension itself are SPI if the extended
+    // nominal type is SPI, e.g. the conformance descriptors, witness tables
+    // and witness thunks of the conformances it declares.
+    if (auto *ext = dyn_cast<ExtensionDecl>(decl))
+      if (auto *nominal = ext->getExtendedNominal())
+        if (isSPI(nominal))
+          return true;
+
     if (auto value = dyn_cast<ValueDecl>(decl)) {
       auto accessScope =
           value->getFormalAccessScope(/*useDC=*/nullptr,
@@ -718,7 +910,7 @@ class APIGenRecorder final : public APIRecorder {
         return true;
     }
 
-    return decl->isSPI() || getAvailability(decl).spiAvailable;
+    return decl->isSPI();
   }
 
 public:
@@ -825,15 +1017,16 @@ private:
   apigen::APIAvailability getAvailability(const Decl *decl) {
     std::optional<bool> unavailable, spiAvailable;
     std::string introduced, obsoleted;
-    bool hasFallbackUnavailability = false, hasFallbackSPIAvailability = false;
+    // `@_spi_available` requires a specific platform, so only a platform
+    // attribute can make the symbol SPI and there is no fallback for it.
+    bool hasFallbackUnavailability = false;
     auto platform = targetPlatform(module->getASTContext().LangOpts);
     const Decl *declForAvailability = decl->getInnermostDeclWithAvailability();
     if (!declForAvailability)
       return {};
     for (auto attr : declForAvailability->getSemanticAvailableAttrs()) {
-      if (!attr.isPlatformSpecific()) {
-        hasFallbackUnavailability = attr.isUnconditionallyUnavailable();
-        hasFallbackSPIAvailability = attr.isSPI();
+      if (attr.getDomain().isUniversal()) {
+        hasFallbackUnavailability |= attr.isUnconditionallyUnavailable();
         continue;
       }
       if (attr.getPlatform() != platform)
@@ -847,7 +1040,7 @@ private:
     }
     return {introduced, obsoleted,
             unavailable.value_or(hasFallbackUnavailability),
-            spiAvailable.value_or(hasFallbackSPIAvailability)};
+            spiAvailable.value_or(false)};
   }
 
   StringRef getSelectorName(SILDeclRef method, SmallString<128> &buffer) {
@@ -953,10 +1146,9 @@ apigen::API APIGenRequest::evaluate(Evaluator &evaluator,
 }
 
 void swift::writeAPIJSONFile(ModuleDecl *M, llvm::raw_ostream &os,
-                             bool PrettyPrint) {
-  TBDGenOptions opts;
+                             const TBDGenOptions &TBDOpts, bool PrettyPrint) {
   auto &evaluator = M->getASTContext().evaluator;
-  auto desc = TBDGenDescriptor::forModule(M, opts);
+  auto desc = TBDGenDescriptor::forModule(M, TBDOpts);
   auto api = evaluateOrFatal(evaluator, APIGenRequest{desc});
   api.writeAPIJSONFile(os, PrettyPrint);
 }

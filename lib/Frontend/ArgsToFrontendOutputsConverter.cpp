@@ -11,24 +11,20 @@
 
 #include "ArgsToFrontendOutputsConverter.h"
 
-#include "ArgsToFrontendInputsConverter.h"
 #include "ArgsToFrontendOptionsConverter.h"
 #include "swift/AST/DiagnosticsFrontend.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/OutputFileMap.h"
-#include "swift/Basic/Platform.h"
-#include "swift/Frontend/Frontend.h"
 #include "swift/Option/Options.h"
 #include "swift/Option/SanitizerOptions.h"
-#include "swift/Strings.h"
-#include "llvm/ADT/STLExtras.h"
 #include "llvm/TargetParser/Triple.h"
 #include "llvm/Option/Arg.h"
 #include "llvm/Option/ArgList.h"
 #include "llvm/Option/Option.h"
+#include "llvm/Remarks/RemarkFormat.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/LineIterator.h"
 #include "llvm/Support/Path.h"
+#include "llvm/Support/VirtualFileSystem.h"
 
 using namespace swift;
 using namespace llvm::opt;
@@ -40,7 +36,7 @@ bool ArgsToFrontendOutputsConverter::convert(
 
   std::optional<OutputFilesComputer> ofc = OutputFilesComputer::create(
       Args, Diags, InputsAndOutputs,
-      {"output", options::OPT_o, options::OPT_output_filelist, "-o"});
+      {"output", options::OPT_o, options::OPT_output_filelist, "-o"}, FS);
   if (!ofc)
     return true;
   std::optional<std::vector<std::string>> mains = ofc->computeOutputFiles();
@@ -54,7 +50,8 @@ bool ArgsToFrontendOutputsConverter::convert(
         Args, Diags, InputsAndOutputs,
         {"index unit output path", options::OPT_index_unit_output_path,
          options::OPT_index_unit_output_path_filelist,
-         "-index-unit-output-path"});
+         "-index-unit-output-path"},
+        FS);
     if (!iuofc)
       return true;
     indexMains = iuofc->computeOutputFiles();
@@ -65,8 +62,8 @@ bool ArgsToFrontendOutputsConverter::convert(
   }
 
   std::optional<std::vector<SupplementaryOutputPaths>> supplementaries =
-      SupplementaryOutputPathsComputer(Args, Diags, InputsAndOutputs, *mains,
-                                       ModuleName)
+      SupplementaryOutputPathsComputer(Args, Diags, FS, InputsAndOutputs,
+                                       *mains, ModuleName)
           .computeOutputPaths();
   if (!supplementaries)
     return true;
@@ -80,9 +77,10 @@ bool ArgsToFrontendOutputsConverter::convert(
 
 std::optional<std::vector<std::string>>
 ArgsToFrontendOutputsConverter::readOutputFileList(const StringRef filelistPath,
-                                                   DiagnosticEngine &diags) {
+                                                   DiagnosticEngine &diags,
+                                                   llvm::vfs::FileSystem &fs) {
   llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>> buffer =
-      llvm::MemoryBuffer::getFile(filelistPath);
+      fs.getBufferForFile(filelistPath);
   if (!buffer) {
     diags.diagnose(SourceLoc(), diag::cannot_open_file, filelistPath,
                    buffer.getError().message());
@@ -98,28 +96,33 @@ ArgsToFrontendOutputsConverter::readOutputFileList(const StringRef filelistPath,
 std::optional<std::vector<std::string>>
 OutputFilesComputer::getOutputFilenamesFromCommandLineOrFilelist(
     const ArgList &args, DiagnosticEngine &diags, options::ID singleOpt,
-    options::ID filelistOpt) {
+    options::ID filelistOpt, llvm::vfs::FileSystem &fs) {
   if (const Arg *A = args.getLastArg(filelistOpt)) {
     assert(!args.hasArg(singleOpt) &&
            "don't use -o with -output-filelist or -index-unit-output-path with "
            " -index-unit-output-filelist");
     return ArgsToFrontendOutputsConverter::readOutputFileList(A->getValue(),
-                                                              diags);
+                                                              diags, fs);
   }
   return args.getAllArgValues(singleOpt);
 }
 
-std::optional<OutputFilesComputer> OutputFilesComputer::create(
-    const llvm::opt::ArgList &args, DiagnosticEngine &diags,
-    const FrontendInputsAndOutputs &inputsAndOutputs, OutputOptInfo optInfo) {
+std::optional<OutputFilesComputer>
+OutputFilesComputer::create(const llvm::opt::ArgList &args,
+                            DiagnosticEngine &diags,
+                            const FrontendInputsAndOutputs &inputsAndOutputs,
+                            OutputOptInfo optInfo, llvm::vfs::FileSystem &fs) {
   std::optional<std::vector<std::string>> outputArguments =
       getOutputFilenamesFromCommandLineOrFilelist(args, diags, optInfo.SingleID,
-                                                  optInfo.FilelistID);
+                                                  optInfo.FilelistID, fs);
   if (!outputArguments)
     return std::nullopt;
+  auto isDirectory = [&](StringRef path) {
+    auto status = fs.status(path);
+    return status && status->isDirectory();
+  };
   const StringRef outputDirectoryArgument =
-      outputArguments->size() == 1 &&
-              llvm::sys::fs::is_directory(outputArguments->front())
+      outputArguments->size() == 1 && isDirectory(outputArguments->front())
           ? StringRef(outputArguments->front())
           : StringRef();
   ArrayRef<std::string> outputFileArguments =
@@ -256,10 +259,10 @@ OutputFilesComputer::deriveOutputFileFromParts(StringRef dir,
 }
 
 SupplementaryOutputPathsComputer::SupplementaryOutputPathsComputer(
-    const ArgList &args, DiagnosticEngine &diags,
+    const ArgList &args, DiagnosticEngine &diags, llvm::vfs::FileSystem &fs,
     const FrontendInputsAndOutputs &inputsAndOutputs,
     ArrayRef<std::string> outputFiles, StringRef moduleName)
-    : Args(args), Diags(diags), InputsAndOutputs(inputsAndOutputs),
+    : Args(args), Diags(diags), FS(fs), InputsAndOutputs(inputsAndOutputs),
       OutputFiles(outputFiles), ModuleName(moduleName),
       RequestedAction(
           ArgsToFrontendOptionsConverter::determineRequestedAction(Args)) {}
@@ -336,20 +339,14 @@ SupplementaryOutputPathsComputer::computeOutputPaths() const {
             deriveDefaultSupplementaryOutputPathExcludingExtension(
               OutputFiles[i], input);
 
-        auto YAMLOptRecordPath = determineSupplementaryOutputFilename(
-          options::OPT_save_optimization_record,
-          "",
-          file_types::TY_YAMLOptRecord, "",
-          defaultSupplementaryOutputPathExcludingExtension, true);
-        outputs.YAMLOptRecordPath = YAMLOptRecordPath;
-
-        auto bitstreamOptRecordPath = determineSupplementaryOutputFilename(
-          options::OPT_save_optimization_record,
-          "",
-          file_types::TY_BitstreamOptRecord, "",
-          defaultSupplementaryOutputPathExcludingExtension, true);
-
-        outputs.BitstreamOptRecordPath = bitstreamOptRecordPath;
+        const file_types::ID optRecordType = getOptRecordType();
+        auto optRecordPath = determineSupplementaryOutputFilename(
+            options::OPT_save_optimization_record, "", optRecordType, "",
+            defaultSupplementaryOutputPathExcludingExtension, true);
+        if (optRecordType == file_types::TY_YAMLOptRecord)
+          outputs.YAMLOptRecordPath = optRecordPath;
+        else
+          outputs.BitstreamOptRecordPath = optRecordPath;
       }
 
       outputPaths.emplace_back(std::move(outputs));
@@ -376,6 +373,8 @@ SupplementaryOutputPathsComputer::getSupplementaryOutputPathsFromArguments()
       options::OPT_emit_reference_dependencies_path);
   auto serializedDiagnostics = getSupplementaryFilenamesFromArguments(
       options::OPT_serialize_diagnostics_path);
+  auto sarifDiagnostics = getSupplementaryFilenamesFromArguments(
+      options::OPT_serialize_diagnostics_sarif_path);
   auto loadedModuleTrace = getSupplementaryFilenamesFromArguments(
       options::OPT_emit_loaded_module_trace_path);
   auto TBD = getSupplementaryFilenamesFromArguments(options::OPT_emit_tbd_path);
@@ -404,8 +403,8 @@ SupplementaryOutputPathsComputer::getSupplementaryOutputPathsFromArguments()
       getSupplementaryFilenamesFromArguments(options::OPT_ir_output_path);
   if (!clangHeaderOutput || !moduleOutput || !moduleDocOutput ||
       !dependenciesFile || !referenceDependenciesFile ||
-      !serializedDiagnostics || !loadedModuleTrace || !TBD ||
-      !moduleInterfaceOutput || !privateModuleInterfaceOutput ||
+      !serializedDiagnostics || !sarifDiagnostics || !loadedModuleTrace ||
+      !TBD || !moduleInterfaceOutput || !privateModuleInterfaceOutput ||
       !packageModuleInterfaceOutput || !moduleSourceInfoOutput ||
       !moduleSummaryOutput || !abiDescriptorOutput ||
       !moduleSemanticInfoOutput || !optRecordOutput || !silOutput ||
@@ -444,6 +443,14 @@ SupplementaryOutputPathsComputer::getSupplementaryOutputPathsFromArguments()
 
   unsigned silOutputIndex = findSILIndexForModuleName();
 
+  // In multi-threaded WMO, N is the number of inputs, but the per-file outputs
+  // can have fewer paths, for example no optimization record path when only IR
+  // is requested. Use an empty path for the inputs that have none.
+  auto getPerFilePath = [](const std::vector<std::string> &paths,
+                           unsigned index) -> std::string {
+    return index < paths.size() ? paths[index] : std::string();
+  };
+
   for (unsigned i = 0; i < N; ++i) {
     SupplementaryOutputPaths sop;
     // In multi-threaded WMO with multiple IR outputs, most supplementary outputs
@@ -454,7 +461,8 @@ SupplementaryOutputPathsComputer::getSupplementaryOutputPathsFromArguments()
     sop.ModuleDocOutputPath = (*moduleDocOutput)[moduleIndex];
     sop.DependenciesFilePath = (*dependenciesFile)[moduleIndex];
     sop.ReferenceDependenciesFilePath = (*referenceDependenciesFile)[moduleIndex];
-    sop.SerializedDiagnosticsPath = (*serializedDiagnostics)[moduleIndex];
+    sop.LLVMBitcodeDiagnosticsPath = (*serializedDiagnostics)[moduleIndex];
+    sop.SARIFDiagnosticsPath = (*sarifDiagnostics)[moduleIndex];
     sop.LoadedModuleTracePath = (*loadedModuleTrace)[moduleIndex];
     sop.TBDPath = (*TBD)[moduleIndex];
     sop.ModuleInterfaceOutputPath = (*moduleInterfaceOutput)[moduleIndex];
@@ -467,10 +475,10 @@ SupplementaryOutputPathsComputer::getSupplementaryOutputPathsFromArguments()
     sop.ConstValuesOutputPath = (*constValuesOutput)[moduleIndex];
     sop.ModuleSemanticInfoOutputPath = (*moduleSemanticInfoOutput)[moduleIndex];
     // Optimization record paths are per-file in multi-threaded WMO, like IR
-    sop.YAMLOptRecordPath = (*optRecordOutput)[i];
-    sop.BitstreamOptRecordPath = (*optRecordOutput)[i];
+    sop.YAMLOptRecordPath = getPerFilePath(*optRecordOutput, i);
+    sop.BitstreamOptRecordPath = getPerFilePath(*optRecordOutput, i);
     sop.SILOutputPath = (*silOutput)[silOutputIndex];
-    sop.LLVMIROutputPath = (*irOutput)[i];
+    sop.LLVMIROutputPath = getPerFilePath(*irOutput, i);
     result.push_back(sop);
   }
   return result;
@@ -533,6 +541,7 @@ static bool shouldEmitFineModuleTrace(FrontendOptions::ActionType action) {
   switch(action) {
   case swift::FrontendOptions::ActionType::Typecheck:
   case swift::FrontendOptions::ActionType::EmitSILGen:
+  case swift::FrontendOptions::ActionType::EmitSILGenOSSA:
   case swift::FrontendOptions::ActionType::EmitSIL:
   case swift::FrontendOptions::ActionType::EmitAssembly:
   case swift::FrontendOptions::ActionType::EmitLoweredSIL:
@@ -566,8 +575,10 @@ static bool shouldEmitFineModuleTrace(FrontendOptions::ActionType action) {
   case swift::FrontendOptions::ActionType::ScanDependencies:
   case swift::FrontendOptions::ActionType::PrintVersion:
   case swift::FrontendOptions::ActionType::PrintArguments:
+  case swift::FrontendOptions::ActionType::EmitPolyglotAST:
     return false;
   }
+  llvm_unreachable("covered switch");
 }
 
 std::optional<SupplementaryOutputPaths>
@@ -597,8 +608,13 @@ SupplementaryOutputPathsComputer::computeOutputPathsForOneInput(
       defaultSupplementaryOutputPathExcludingExtension);
 
   auto serializedDiagnosticsPath = determineSupplementaryOutputFilename(
-      OPT_serialize_diagnostics, pathsFromArguments.SerializedDiagnosticsPath,
+      OPT_serialize_diagnostics, pathsFromArguments.LLVMBitcodeDiagnosticsPath,
       file_types::TY_SerializedDiagnostics, "",
+      defaultSupplementaryOutputPathExcludingExtension);
+
+  auto sarifDiagnosticsPath = determineSupplementaryOutputFilename(
+      OPT_serialize_diagnostics_sarif, pathsFromArguments.SARIFDiagnosticsPath,
+      file_types::TY_SARIFDiagnostics, "",
       defaultSupplementaryOutputPathExcludingExtension);
 
   // There is no non-path form of -emit-fixits-path
@@ -681,14 +697,13 @@ SupplementaryOutputPathsComputer::computeOutputPathsForOneInput(
       file_types::TY_SwiftModuleFile, mainOutputIfUsableForModule,
       defaultSupplementaryOutputPathExcludingExtension);
 
-  auto YAMLOptRecordPath = determineSupplementaryOutputFilename(
-      OPT_save_optimization_record, pathsFromArguments.YAMLOptRecordPath,
-      file_types::TY_YAMLOptRecord, "",
-      defaultSupplementaryOutputPathExcludingExtension);
-  auto bitstreamOptRecordPath = determineSupplementaryOutputFilename(
-      OPT_save_optimization_record, pathsFromArguments.BitstreamOptRecordPath,
-      file_types::TY_BitstreamOptRecord, "",
-      defaultSupplementaryOutputPathExcludingExtension);
+  const file_types::ID optRecordType = getOptRecordType();
+  const bool isYAMLOptRecord = optRecordType == file_types::TY_YAMLOptRecord;
+  auto optRecordPath = determineSupplementaryOutputFilename(
+      OPT_save_optimization_record,
+      isYAMLOptRecord ? pathsFromArguments.YAMLOptRecordPath
+                      : pathsFromArguments.BitstreamOptRecordPath,
+      optRecordType, "", defaultSupplementaryOutputPathExcludingExtension);
 
   auto SILOutputPath = pathsFromArguments.SILOutputPath;
   auto LLVMIROutputPath = pathsFromArguments.LLVMIROutputPath;
@@ -699,7 +714,8 @@ SupplementaryOutputPathsComputer::computeOutputPathsForOneInput(
   sop.ModuleDocOutputPath = moduleDocOutputPath;
   sop.DependenciesFilePath = dependenciesFilePath;
   sop.ReferenceDependenciesFilePath = referenceDependenciesFilePath;
-  sop.SerializedDiagnosticsPath = serializedDiagnosticsPath;
+  sop.LLVMBitcodeDiagnosticsPath = serializedDiagnosticsPath;
+  sop.SARIFDiagnosticsPath = sarifDiagnosticsPath;
   sop.FixItsOutputPath = fixItsOutputPath;
   sop.LoadedModuleTracePath = loadedModuleTracePath;
   sop.FineModuleTracePath = FineModuleTracePath.str().str();
@@ -713,8 +729,10 @@ SupplementaryOutputPathsComputer::computeOutputPathsForOneInput(
   sop.APIDescriptorOutputPath = APIDescriptorOutputPath;
   sop.ConstValuesOutputPath = constValuesOutputPath;
   sop.ModuleSemanticInfoOutputPath = ModuleSemanticInfoOutputPath;
-  sop.YAMLOptRecordPath = YAMLOptRecordPath;
-  sop.BitstreamOptRecordPath = bitstreamOptRecordPath;
+  if (isYAMLOptRecord)
+    sop.YAMLOptRecordPath = optRecordPath;
+  else
+    sop.BitstreamOptRecordPath = optRecordPath;
   sop.SILOutputPath = SILOutputPath;
   sop.LLVMIROutputPath = LLVMIROutputPath;
   return sop;
@@ -731,6 +749,22 @@ StringRef SupplementaryOutputPathsComputer::
     return llvm::sys::path::filename(input.getFileName());
 
   return ModuleName;
+}
+
+file_types::ID SupplementaryOutputPathsComputer::getOptRecordType() const {
+  // Same as performCompileStepsPostSema(), which writes the YAML record only
+  // for the YAML format. An invalid format is diagnosed with the SIL options.
+  if (const Arg *A =
+          Args.getLastArg(options::OPT_save_optimization_record_EQ)) {
+    auto format = llvm::remarks::parseFormat(A->getValue());
+    if (!format) {
+      llvm::consumeError(format.takeError());
+      return file_types::TY_YAMLOptRecord;
+    }
+    if (*format != llvm::remarks::Format::YAML)
+      return file_types::TY_BitstreamOptRecord;
+  }
+  return file_types::TY_YAMLOptRecord;
 }
 
 std::string
@@ -829,6 +863,7 @@ SupplementaryOutputPathsComputer::readSupplementaryOutputFileMap() const {
           options::OPT_emit_dependencies_path,
           options::OPT_emit_reference_dependencies_path,
           options::OPT_serialize_diagnostics_path,
+          options::OPT_serialize_diagnostics_sarif_path,
           options::OPT_emit_loaded_module_trace_path,
           options::OPT_emit_module_interface_path,
           options::OPT_emit_private_module_interface_path,
@@ -854,7 +889,7 @@ SupplementaryOutputPathsComputer::readSupplementaryOutputFileMap() const {
 
   llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>> buffer = nullptr;
   for (unsigned I = 0; I < BadFileDescriptorRetryCount + 1; ++I) {
-    buffer = llvm::MemoryBuffer::getFile(supplementaryFileMapPath);
+    buffer = FS.getBufferForFile(supplementaryFileMapPath);
     if (buffer)
       break;
     if (buffer.getError().value() != EBADF)

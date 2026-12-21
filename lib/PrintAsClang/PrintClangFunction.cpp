@@ -21,18 +21,17 @@
 #include "swift/ABI/MetadataValues.h"
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/Decl.h"
-#include "swift/AST/GenericParamList.h"
+#include "swift/AST/ExistentialLayout.h"
+#include "swift/AST/LifetimeDependence.h"
 #include "swift/AST/Module.h"
 #include "swift/AST/ParameterList.h"
 #include "swift/AST/SwiftNameTranslation.h"
 #include "swift/AST/Type.h"
 #include "swift/AST/TypeVisitor.h"
 #include "swift/AST/Types.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/ClangImporter/ClangImporter.h"
 #include "swift/IRGen/IRABIDetailsProvider.h"
 #include "clang/AST/ASTContext.h"
-#include "clang/AST/Attr.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/DeclObjC.h"
 #include "llvm/ADT/STLExtras.h"
@@ -66,14 +65,15 @@ KnownTypeKind isKnownType(Type t, PrimitiveTypeMapping &typeMapping,
   }
 
   const TypeDecl *typeDecl;
-  auto *tPtr = t->isOptional() ? t->getOptionalObjectType()->getDesugaredType()
-                               : t->getDesugaredType();
-  if (auto *bgt = dyn_cast<BoundGenericStructType>(tPtr)) {
-    return (bgt->isUnsafePointer() || bgt->isUnsafeMutablePointer())
-               ? KnownTypeKind::Known
-               : KnownTypeKind::Unknown;
-  }
+  auto *tPtr = t->lookThroughSingleOptionalType()->getDesugaredType();
   if (auto *structType = dyn_cast<StructType>(tPtr)) {
+    if (structType->hasGenericArgs()) {
+      return (structType->isUnsafePointer() ||
+              structType->isUnsafeMutablePointer())
+                ? KnownTypeKind::Known
+                : KnownTypeKind::Unknown;
+    }
+
     auto nullableInfo =
         getKnownTypeInfo(structType->getDecl(), typeMapping, languageMode);
     if (nullableInfo && nullableInfo->canBeNullable)
@@ -81,9 +81,7 @@ KnownTypeKind isKnownType(Type t, PrimitiveTypeMapping &typeMapping,
                                 : KnownTypeKind::Known;
   }
   if (auto *classType = dyn_cast<ClassType>(tPtr)) {
-    return (classType->getClassOrBoundGenericClass()->hasClangNode() &&
-            isa<clang::ObjCInterfaceDecl>(
-                classType->getClassOrBoundGenericClass()->getClangDecl()))
+    return (classType->getClassDecl()->hasClangNode())
                ? KnownTypeKind::Known
                : KnownTypeKind::Unknown;
   }
@@ -91,7 +89,7 @@ KnownTypeKind isKnownType(Type t, PrimitiveTypeMapping &typeMapping,
     return typeMapping.getKnownSIMDTypeInfo(t, ctx) ? KnownTypeKind::KnownSIMD
                                                     : KnownTypeKind::Unknown;
 
-  if (auto *structDecl = t->getStructOrBoundGenericStruct())
+  if (auto *structDecl = t->getStructDecl())
     typeDecl = structDecl;
   else
     return KnownTypeKind::Unknown;
@@ -115,6 +113,7 @@ struct CFunctionSignatureTypePrinterModifierDelegate {
   std::optional<llvm::function_ref<ClangValueTypePrinter::TypeUseKind(
       ClangValueTypePrinter::TypeUseKind)>>
       mapValueTypeUseKind = std::nullopt;
+  bool printParamAsRValueReference = false;
 };
 
 class ClangTypeHandler {
@@ -236,10 +235,24 @@ public:
         moduleContext(moduleContext), declPrinter(declPrinter),
         typeUseKind(typeUseKind) {}
 
-  void printInoutTypeModifier() {
-    os << (languageMode == swift::OutputLanguageMode::Cxx ? " &"
-                                                          : " * _Nonnull");
+  /// Print the '&' of a parameter that is passed as a C++ reference, i.e. one
+  /// for which the callee sees the caller's object rather than a copy of it.
+  void printReferenceTypeModifier() {
+    os << '&';
+    printedParamAsReference = true;
   }
+
+  void printInoutTypeModifier() {
+    if (languageMode == swift::OutputLanguageMode::Cxx) {
+      os << " ";
+      printReferenceTypeModifier();
+      return;
+    }
+    os << " * _Nonnull";
+  }
+
+  /// Whether the type just printed for a parameter is a C++ reference.
+  bool didPrintParamAsReference() const { return printedParamAsReference; }
 
   bool printIfKnownSimpleType(const TypeDecl *typeDecl,
                               std::optional<OptionalTypeKind> optionalKind,
@@ -259,8 +272,9 @@ public:
       }
     });
     if (!isInOutParam && shouldPrintOptional &&
-        typeUseKind == FunctionSignatureTypeUse::ParamType)
-      os << '&';
+        typeUseKind == FunctionSignatureTypeUse::ParamType) {
+      printReferenceTypeModifier();
+    }
     if (isInOutParam)
       printInoutTypeModifier();
     return true;
@@ -290,7 +304,13 @@ public:
   visitExistentialType(ExistentialType *ty,
                        std::optional<OptionalTypeKind> optionalKind,
                        bool isInOutParam) {
-    if (ty->isObjCExistentialType()) {
+    bool hasSwiftSuperClass = false;
+    if (auto superClass = ty->getExistentialLayout()
+          .getExplicitSuperclassOrProtocolSuperclass()) {
+      auto *CD = superClass->getClassDecl();
+      hasSwiftSuperClass = !CD->isObjC();
+    }
+    if (ty->isObjCExistentialType() && !hasSwiftSuperClass) {
       declPrinter.withOutputStream(os).print(ty, optionalKind);
       if (isInOutParam) {
         os << " __strong";
@@ -310,6 +330,9 @@ public:
       return ClangRepresentation::unsupported;
     // FIXME: how to support `()` parameters.
     if (typeUseKind != FunctionSignatureTypeUse::ReturnType)
+      return ClangRepresentation::unsupported;
+    // FIXME: `()?` would need a C++ optional of void.
+    if (optionalKind && *optionalKind != OTK_None)
       return ClangRepresentation::unsupported;
     os << "void";
     return ClangRepresentation::representable;
@@ -338,6 +361,8 @@ public:
   visitClassType(ClassType *CT, std::optional<OptionalTypeKind> optionalKind,
                  bool isInOutParam) {
     auto *cd = CT->getDecl();
+    if (cd->isGenericContext() && !cd->hasClangNode())
+      return ClangRepresentation::unsupported;
     if (cd->hasClangNode()) {
       const auto *clangDecl = cd->getClangDecl();
       ClangSyntaxPrinter(cd->getASTContext(), os)
@@ -370,6 +395,8 @@ public:
         os << " * _Nonnull";
       return ClangRepresentation::representable;
     }
+    if (!declPrinter.shouldInclude(cd))
+      return ClangRepresentation::unsupported;
     if (typeUseKind == FunctionSignatureTypeUse::ParamType && !isInOutParam)
       os << "const ";
     printOptional(optionalKind, [&]() {
@@ -377,27 +404,42 @@ public:
           .printPrimaryCxxTypeName(cd, moduleContext);
     });
     if (typeUseKind == FunctionSignatureTypeUse::ParamType)
-      os << "&";
+      printReferenceTypeModifier();
     return ClangRepresentation::representable;
   }
 
   ClangRepresentation
   visitEnumType(EnumType *ET, std::optional<OptionalTypeKind> optionalKind,
                 bool isInOutParam) {
-    return visitValueType(ET, ET->getNominalOrBoundGenericNominal(),
+    if (ET->hasGenericArgs())
+      return visitBoundGenericEnumType(ET, optionalKind, isInOutParam);
+
+    return visitValueType(ET, ET->getNominalDecl(),
                           optionalKind, isInOutParam);
   }
 
   ClangRepresentation
   visitStructType(StructType *ST, std::optional<OptionalTypeKind> optionalKind,
                   bool isInOutParam) {
-    return visitValueType(ST, ST->getNominalOrBoundGenericNominal(),
+    if (ST->hasGenericArgs())
+      return visitBoundGenericStructType(ST, optionalKind, isInOutParam);
+
+    return visitValueType(ST, ST->getNominalDecl(),
                           optionalKind, isInOutParam);
   }
 
   ClangRepresentation visitGenericArgs(ArrayRef<Type> genericArgs) {
     if (genericArgs.empty())
       return ClangRepresentation::representable;
+    // A noncopyable argument would make the generic type conditionally
+    // noncopyable.
+    for (Type arg : genericArgs) {
+      if (cxx_translation::isNoncopyableValueTypeExposableToCxx(arg))
+        return ClangRepresentation::unsupported;
+      // Only OpaquePointer has the C++ type traits a generic argument needs.
+      if (arg->getAnyPointerElementType())
+        return ClangRepresentation::unsupported;
+    }
     os << '<';
     llvm::SaveAndRestore<FunctionSignatureTypeUse> typeUseNormal(
         typeUseKind, FunctionSignatureTypeUse::TypeReference);
@@ -416,7 +458,7 @@ public:
   visitValueType(TypeBase *type, const NominalTypeDecl *decl,
                  std::optional<OptionalTypeKind> optionalKind,
                  bool isInOutParam, ArrayRef<Type> genericArgs = {}) {
-    assert(isa<StructDecl>(decl) || isa<EnumDecl>(decl));
+    assert((isa<StructDecl, EnumDecl>(decl)));
 
     // Handle known type names.
     if (printIfKnownSimpleType(decl, optionalKind, isInOutParam))
@@ -424,6 +466,10 @@ public:
     if (!declPrinter.shouldInclude(decl))
       return ClangRepresentation::unsupported; // FIXME: propagate why it's not
                                                // exposed.
+    // 'Optional' of a noncopyable type is conditionally noncopyable.
+    if (optionalKind && *optionalKind != OTK_None &&
+        cxx_translation::isNoncopyableValueTypeExposableToCxx(decl))
+      return ClangRepresentation::unsupported;
     // Only C++ mode supports struct types.
     if (languageMode != OutputLanguageMode::Cxx)
       return ClangRepresentation::unsupported;
@@ -437,13 +483,14 @@ public:
           !isInOutParam)
         os << "const ";
       printOptional(optionalKind, [&]() { handler.printTypeName(decl->getASTContext(), os); });
-      if (typeUseKind == FunctionSignatureTypeUse::ParamType)
-        os << '&';
+      if (typeUseKind == FunctionSignatureTypeUse::ParamType) {
+        printReferenceTypeModifier();
+      }
       return ClangRepresentation::representable;
     }
 
     if (typeUseKind == FunctionSignatureTypeUse::ParamType) {
-      if (!isInOutParam) {
+      if (!isInOutParam && !modifiersDelegate.printParamAsRValueReference) {
         os << "const ";
       }
       ClangRepresentation result = ClangRepresentation::representable;
@@ -451,7 +498,10 @@ public:
         ClangSyntaxPrinter(decl->getASTContext(), os).printPrimaryCxxTypeName(decl, moduleContext);
         result = visitGenericArgs(genericArgs);
       });
-      os << '&';
+      printReferenceTypeModifier();
+      // A second '&' makes it an rvalue reference.
+      if (modifiersDelegate.printParamAsRValueReference)
+        os << '&';
       return result;
     }
 
@@ -471,10 +521,10 @@ public:
   }
 
   std::optional<ClangRepresentation>
-  printIfKnownGenericStruct(const BoundGenericStructType *BGT,
+  printIfKnownGenericStruct(const StructType *BGT,
                             std::optional<OptionalTypeKind> optionalKind,
                             bool isInOutParam) {
-    auto bgsTy = Type(const_cast<BoundGenericStructType *>(BGT));
+    auto bgsTy = Type(const_cast<StructType *>(BGT));
     bool isConst;
     if (bgsTy->isUnsafePointer())
       isConst = true;
@@ -485,15 +535,23 @@ public:
 
     auto args = BGT->getGenericArgs();
     assert(args.size() == 1);
-    llvm::SaveAndRestore<FunctionSignatureTypeUse> typeUseNormal(
-        typeUseKind, FunctionSignatureTypeUse::TypeReference);
-    // FIXME: We can definitely support pointers to known Clang types.
-    if (isKnownCType(args.front(), typeMapping, BGT->getASTContext()) ==
-        KnownTypeKind::Unknown)
-      return ClangRepresentation(ClangRepresentation::unsupported);
-    auto partRepr = visitPart(args.front(), OTK_None, /*isInOutParam=*/false);
-    if (partRepr.isUnsupported())
-      return partRepr;
+    auto arg = args.front();
+    if (const auto *structDecl = arg->getStructDecl();
+        structDecl && structDecl->getClangDecl()) {
+      ClangTypeHandler handler(structDecl->getClangDecl());
+      if (!handler.isRepresentable())
+        return ClangRepresentation::unsupported;
+      handler.printTypeName(structDecl->getASTContext(), os);
+    } else {
+      llvm::SaveAndRestore<FunctionSignatureTypeUse> typeUseNormal(
+          typeUseKind, FunctionSignatureTypeUse::TypeReference);
+      if (isKnownCType(arg, typeMapping, BGT->getASTContext()) ==
+          KnownTypeKind::Unknown)
+        return ClangRepresentation(ClangRepresentation::unsupported);
+      auto partRepr = visitPart(arg, OTK_None, /*isInOutParam=*/false);
+      if (partRepr.isUnsupported())
+        return partRepr;
+    }
     if (isConst)
       os << " const";
     os << " *";
@@ -504,7 +562,7 @@ public:
   }
 
   ClangRepresentation
-  visitBoundGenericStructType(BoundGenericStructType *BGT,
+  visitBoundGenericStructType(StructType *BGT,
                               std::optional<OptionalTypeKind> optionalKind,
                               bool isInOutParam) {
     if (auto result =
@@ -515,9 +573,13 @@ public:
   }
 
   ClangRepresentation
-  visitBoundGenericEnumType(BoundGenericEnumType *BGT,
+  visitBoundGenericEnumType(EnumType *BGT,
                             std::optional<OptionalTypeKind> optionalKind,
                             bool isInOutParam) {
+    if (optionalKind == OTK_None) {
+      if (auto objTy = BGT->getOptionalObjectType())
+        return visitPart(objTy, OTK_Optional, isInOutParam);
+    }
     return visitValueType(BGT, BGT->getDecl(), optionalKind, isInOutParam,
                           BGT->getGenericArgs());
   }
@@ -543,8 +605,9 @@ public:
       ClangSyntaxPrinter(genericTpt->getASTContext(), os).printGenericTypeParamTypeName(genericTpt);
     });
     // Pass a reference to the template type.
-    if (isParam)
-      os << '&';
+    if (isParam) {
+      printReferenceTypeModifier();
+    }
     return ClangRepresentation::representable;
   }
 
@@ -579,6 +642,7 @@ private:
   const ModuleDecl *moduleContext;
   DeclAndTypePrinter &declPrinter;
   FunctionSignatureTypeUse typeUseKind;
+  bool printedParamAsReference = false;
 };
 
 } // end namespace
@@ -602,7 +666,7 @@ static void addABIRecordToTypeEncoding(llvm::raw_ostream &typeEncodingOS,
                                        ASTContext &ctx) {
   auto info = typeMapping.getKnownSIMDTypeInfo(t, ctx);
   if (!info)
-    info = typeMapping.getKnownCTypeInfo(t->getNominalOrBoundGenericNominal());
+    info = typeMapping.getKnownCTypeInfo(t->getNominalDecl());
   assert(info);
   typeEncodingOS << '_';
   for (char c : info->name) {
@@ -636,7 +700,7 @@ static std::string encodeTypeInfo(const T &abiTypeInfo,
         addABIRecordToTypeEncoding(typeEncodingOS, offset, end, t, typeMapping,
                                    moduleContext->getASTContext());
       });
-  return std::move(typeEncodingOS.str());
+  return typeEncoding;
 }
 
 static bool isOptionalObjCExistential(Type ty) {
@@ -650,7 +714,7 @@ static bool isOptionalObjCExistential(Type ty) {
 static bool isOptionalForeignReferenceType(Type ty) {
   if (auto obj = ty->getOptionalObjectType()) {
     if (const auto *cd =
-            dyn_cast_or_null<ClassDecl>(obj->getNominalOrBoundGenericNominal()))
+            dyn_cast_or_null<ClassDecl>(obj->getNominalDecl()))
       return cd->isForeignReferenceType() ||
              cd->getForeignClassKind() == ClassDecl::ForeignKind::CFType;
   }
@@ -712,17 +776,51 @@ static bool printDirectReturnOrParamCType(
     os << "// Stub struct to be used to pass/return values to/from Swift "
           "functions.\n";
     os << "struct " << stubName << " {\n";
+
+    uint64_t chunkSize = emittedModule->getASTContext()
+                             .LangOpts.Target.getArchPointerBitWidth() /
+                         8;
+    uint64_t cEnd = 0;
+    uint64_t swiftEnd = 0;
+
     abiTypeInfo.enumerateRecordMembers([&](clang::CharUnits offset,
                                            clang::CharUnits end, Type t) {
       auto info =
           typeMapping.getKnownSIMDTypeInfo(t, emittedModule->getASTContext());
       if (!info)
         info =
-            typeMapping.getKnownCTypeInfo(t->getNominalOrBoundGenericNominal());
+            typeMapping.getKnownCTypeInfo(t->getNominalDecl());
       os << "  " << info->name;
       if (info->canBeNullable)
         os << " _Nullable";
-      os << " _" << (fields.size() + 1) << ";\n";
+      os << " _" << (fields.size() + 1);
+
+      // The generated stub has one field per swiftcc component. Clang lowers
+      // the stub for swiftcc by merging integer fields that share a
+      // pointer-sized chunk. When the C layout places a field in an earlier
+      // chunk than swiftcc expects, the fields arrive with the wrong value. Use
+      // `aligned` in these cases to ensure each field belongs in the chunk that
+      // swiftcc expects.
+      uint64_t cSize = llvm::PowerOf2Ceil((end - offset).getQuantity());
+      uint64_t cOffset = llvm::alignTo(cEnd, std::min(cSize, chunkSize));
+      if (!fields.empty()) {
+        // Whether this field starts in a new chunk in Swift.
+        bool isSwiftNewChunk =
+            offset.getQuantity() / chunkSize != swiftEnd / chunkSize;
+
+        // Whether this field starts in a new chunk in C.
+        bool isCNewChunk = cOffset / chunkSize != (cEnd - 1) / chunkSize;
+
+        if ((isSwiftNewChunk && !isCNewChunk) || cOffset % cSize != 0) {
+          uint64_t alignment = std::max(cSize, chunkSize);
+          os << " __attribute__((aligned(" << alignment << ")))";
+          cOffset = llvm::alignTo(cEnd, alignment);
+        }
+      }
+
+      cEnd = cOffset + cSize;
+      swiftEnd = end.getQuantity() - 1;
+      os << ";\n";
       fields.push_back(std::make_pair(offset, end));
     });
     os << "};\n\n";
@@ -773,18 +871,48 @@ static void renameCxxParameterIfNeeded(const AbstractFunctionDecl *FD,
     return;
   // Rename a parameter in an enum method that shadows an existing case name,
   // to avoid a -Wshadow warning in Clang.
-  for (const auto *Case : enumDecl->getAllElements()) {
-    if (Case->getNameStr() == paramName) {
-      paramName = (llvm::Twine(paramName) + "_").str();
-      return;
-    }
-  }
+  if (llvm::any_of(enumDecl->getAllElements(), [&](const auto *Case) {
+        return Case->getNameStr() == paramName;
+      }))
+    paramName = (llvm::Twine(paramName) + "_").str();
+}
+
+/// The lifetime dependency of `FD`'s result, if it has one.
+///
+/// The sources of that dependency are the arguments whose lifetime the returned
+/// value is tied to; they are indexed by the function's parameter indices, with
+/// 'self' following the last parameter.
+static std::optional<LifetimeDependenceInfo>
+getResultLifetimeDependence(const AbstractFunctionDecl *FD) {
+  auto dependencies = FD->getLifetimeDependencies();
+  if (!dependencies)
+    return std::nullopt;
+  unsigned resultIndex =
+      FD->getParameters()->size() + (FD->isInstanceMethod() ? 1 : 0);
+  return getLifetimeDependenceFor(*dependencies, resultIndex);
 }
 
 ClangRepresentation DeclAndTypeClangFunctionPrinter::printFunctionSignature(
     const AbstractFunctionDecl *FD, const LoweredFunctionSignature &signature,
     StringRef name, Type resultTy, FunctionSignatureKind kind,
     FunctionSignatureModifiers modifiers) {
+  // Swift takes ownership of a consumed parameter, so C++ hands over a value
+  // it owns: a copy, or a move for a move-only type.
+  llvm::SmallPtrSet<const ParamDecl *, 4> consumedParams;
+  collectConsumedParameters(signature, consumedParams);
+  llvm::SmallPtrSet<const ParamDecl *, 4> movedParams;
+  for (const auto *param : consumedParams) {
+    const auto *nominal =
+        param->getInterfaceType()->getNominalDecl();
+    if (!nominal || nominal->canBeCopyable())
+      continue;
+    // Moving out of a parameter needs a move-only C++ class; moving out of
+    // 'self' would additionally need an rvalue-reference-qualified method.
+    if (param->isSelfParameter() ||
+        !cxx_translation::isNoncopyableValueTypeExposableToCxx(nominal))
+      return ClangRepresentation::unsupported;
+    movedParams.insert(param);
+  }
   std::string functionSignature;
   llvm::raw_string_ostream functionSignatureOS(functionSignature);
   // Print any template and requires clauses for the
@@ -822,14 +950,16 @@ ClangRepresentation DeclAndTypeClangFunctionPrinter::printFunctionSignature(
   auto print =
       [&, this](Type ty, std::optional<OptionalTypeKind> optionalKind,
                 StringRef name, bool isInOutParam,
-                CFunctionSignatureTypePrinterModifierDelegate delegate = {})
-      -> ClangRepresentation {
+                CFunctionSignatureTypePrinterModifierDelegate delegate = {},
+                bool *printedAsReference = nullptr) -> ClangRepresentation {
     // FIXME: add support for noescape and PrintMultiPartType,
     // see DeclAndTypePrinter::print.
     CFunctionSignatureTypePrinter typePrinter(
         functionSignatureOS, cPrologueOS, typeMapping, outputLang,
         interopContext, delegate, emittedModule, declPrinter);
     auto result = typePrinter.visit(ty, optionalKind, isInOutParam);
+    if (printedAsReference)
+      *printedAsReference = typePrinter.didPrintParamAsReference();
 
     if (!name.empty()) {
       functionSignatureOS << ' ';
@@ -877,6 +1007,11 @@ ClangRepresentation DeclAndTypeClangFunctionPrinter::printFunctionSignature(
     // FIXME: support multiple indirect results.
     if (signature.getNumIndirectResultValues() > 1)
       return ClangRepresentation::unsupported;
+    // An uninhabited result is printed as `void`, but a resilient one is still
+    // returned indirectly.
+    // FIXME: support uninhabited results returned indirectly.
+    if (resultTy->isVoid() && signature.getNumIndirectResultValues() > 0)
+      return ClangRepresentation::unsupported;
 
     if (!directResultType) {
       functionSignatureOS << "void";
@@ -916,8 +1051,6 @@ ClangRepresentation DeclAndTypeClangFunctionPrinter::printFunctionSignature(
         .printNominalTypeQualifier(typeDecl, typeDecl->getModuleContext());
   ClangSyntaxPrinter(FD->getASTContext(), functionSignatureOS).printIdentifier(name);
   functionSignatureOS << '(';
-
-  bool HasParams = false;
 
   if (kind == FunctionSignatureKind::CFunctionProto) {
     // First, verify that the C++ param types are representable.
@@ -1033,7 +1166,7 @@ ClangRepresentation DeclAndTypeClangFunctionPrinter::printFunctionSignature(
           functionSignatureOS
               << "SWIFT_ERROR_RESULT void * _Nullable * _Nullable _error";
         });
-    if (needsComma == false)
+    if (!needsComma)
       // Emit 'void' in an empty parameter list for C function declarations.
       functionSignatureOS << "void";
     functionSignatureOS << ')';
@@ -1048,10 +1181,26 @@ ClangRepresentation DeclAndTypeClangFunctionPrinter::printFunctionSignature(
 
   // Print out the C++ parameter types.
   auto params = FD->getParameters();
+  // Mark the arguments that the result's lifetime depends on, so that Clang's
+  // lifetime analyses can check the calls to this thunk.
+  auto resultLifetimeDependence = getResultLifetimeDependence(FD);
+  auto isLifetimeSource = [&](unsigned index, bool isPassedByReference) {
+    if (!resultLifetimeDependence)
+      return false;
+    // A scoped dependency borrows the argument's storage, which is what
+    // 'lifetimebound' means, but only if the callee sees the caller's object.
+    if (resultLifetimeDependence->checkScope(index))
+      return isPassedByReference;
+    // An inherited dependency ties the result to the lifetime the argument
+    // itself depends on, rather than to the argument's storage. That is what
+    // 'lifetimebound' means for an argument passed by value; for one passed by
+    // reference there is no way to spell it, so leave the parameter
+    // unannotated.
+    if (resultLifetimeDependence->checkInherit(index))
+      return !isPassedByReference;
+    return false;
+  };
   if (params->size()) {
-    if (HasParams)
-      functionSignatureOS << ", ";
-    HasParams = true;
     size_t paramIndex = 1;
     llvm::interleaveComma(
         *params, functionSignatureOS, [&](const ParamDecl *param) {
@@ -1070,8 +1219,14 @@ ClangRepresentation DeclAndTypeClangFunctionPrinter::printFunctionSignature(
             llvm::raw_string_ostream os(paramName);
             os << "_" << paramIndex;
           }
-          resultingRepresentation.merge(
-              print(objTy, argKind, paramName, param->isInOut()));
+          bool printedAsReference = false;
+          CFunctionSignatureTypePrinterModifierDelegate delegate;
+          delegate.printParamAsRValueReference = movedParams.contains(param);
+          resultingRepresentation.merge(print(objTy, argKind, paramName,
+                                              param->isInOut(), delegate,
+                                              &printedAsReference));
+          if (isLifetimeSource(paramIndex - 1, printedAsReference))
+            functionSignatureOS << " SWIFT_LIFETIMEBOUND";
           ++paramIndex;
         });
     if (resultingRepresentation.isUnsupported()) {
@@ -1083,6 +1238,12 @@ ClangRepresentation DeclAndTypeClangFunctionPrinter::printFunctionSignature(
     functionSignatureOS << " const";
   if (modifiers.isNoexcept)
     functionSignatureOS << " noexcept";
+  // 'self' is the implicit object parameter of a member thunk, which always
+  // refers to the caller's object, so its annotation goes after the parameter
+  // list.
+  if (FD->isInstanceMethod() &&
+      isLifetimeSource(params->size(), /*isPassedByReference=*/true))
+    functionSignatureOS << " SWIFT_SELF_LIFETIMEBOUND";
   if (modifiers.hasSymbolUSR)
     ClangSyntaxPrinter(FD->getASTContext(), functionSignatureOS)
         .printSymbolUSRAttribute(
@@ -1132,7 +1293,7 @@ void DeclAndTypeClangFunctionPrinter::printCxxToCFunctionParameterUse(
       namePrinter();
       return;
     }
-    if (auto *classDecl = type->getClassOrBoundGenericClass()) {
+    if (auto *classDecl = type->getClassDecl()) {
       if (classDecl->hasClangNode()) {
         if (isInOut)
           os << '&';
@@ -1144,8 +1305,8 @@ void DeclAndTypeClangFunctionPrinter::printCxxToCFunctionParameterUse(
       return;
     }
 
-    if (auto *decl = type->getNominalOrBoundGenericNominal()) {
-      if ((isa<StructDecl>(decl) || isa<EnumDecl>(decl))) {
+    if (auto *decl = type->getNominalDecl()) {
+      if (isa<StructDecl, EnumDecl>(decl)) {
         if (!directTypeEncoding.empty()) {
           ClangSyntaxPrinter(moduleContext->getASTContext(), os).printBaseName(moduleContext);
           os << "::" << cxx_synthesis::getCxxImplNamespaceName()
@@ -1263,7 +1424,23 @@ void DeclAndTypeClangFunctionPrinter::printCxxThunkBody(
   }
   if (hasThrows) {
     os << "  void* opaqueError = nullptr;\n";
-    os << "  void* _ctx = nullptr;\n";
+    // The lowered signature only has a synthesized context parameter when
+    // there is no self parameter that already acts as the context (e.g. for
+    // free functions). Only emit the placeholder context variable when it's
+    // actually passed to the call, to avoid an unused variable in the thunk.
+    bool hasContextParam = false;
+    signature.visitParameterList(
+        [](const LoweredFunctionSignature::IndirectResultValue &) {},
+        [](const LoweredFunctionSignature::DirectParameter &) {},
+        [](const LoweredFunctionSignature::IndirectParameter &) {},
+        [](const LoweredFunctionSignature::GenericRequirementParameter &) {},
+        [](const LoweredFunctionSignature::MetadataSourceParameter &) {},
+        [&](const LoweredFunctionSignature::ContextParameter &) {
+          hasContextParam = true;
+        },
+        [](const LoweredFunctionSignature::ErrorResultValue &) {});
+    if (hasContextParam)
+      os << "  void* _ctx = nullptr;\n";
   }
   std::optional<StringRef> indirectFunctionVar;
   using DispatchKindTy = IRABIDetailsProvider::MethodDispatchInfo::Kind;
@@ -1340,11 +1517,11 @@ void DeclAndTypeClangFunctionPrinter::printCxxThunkBody(
     return paramName;
   };
 
-  // Check if we need to copy any parameters that are consumed by Swift,
-  // to ensure that Swift does not destroy the value that's owned by C++.
-  // FIXME: Support non-copyable types here as well between C++ -> Swift.
+  // Hand Swift its own value, so that it does not destroy the one C++ owns.
   // FIXME: class types can be optimized down to an additional retain right
   // here.
+  llvm::SmallPtrSet<const ParamDecl *, 4> consumedParams;
+  collectConsumedParameters(signature, consumedParams);
   size_t paramIndex = 1;
   auto emitParamCopyForConsume = [&](const ParamDecl &param) {
     auto name = getParamName(param, paramIndex, /*isConsumed=*/false);
@@ -1365,7 +1542,13 @@ void DeclAndTypeClangFunctionPrinter::printCxxThunkBody(
     os << "  alignas(alignof(" << paramType << ")) char copyBuffer_"
        << consumedName << "[sizeof(" << paramType << ")];\n";
     os << "  auto &" << consumedName << " = *(new(copyBuffer_" << consumedName
-       << ") " << paramType << "(" << name << "));\n";
+       << ") " << paramType << "(";
+    if (cxx_translation::isNoncopyableValueTypeExposableToCxx(
+            param.getInterfaceType()))
+      os << "static_cast<" << paramType << " &&>(" << name << ")";
+    else
+      os << name;
+    os << "));\n";
     os << "  swift::" << cxx_synthesis::getCxxImplNamespaceName()
        << "::ConsumedValueStorageDestroyer<" << paramType << "> storageGuard_"
        << consumedName << "(" << consumedName << ");\n";
@@ -1373,14 +1556,12 @@ void DeclAndTypeClangFunctionPrinter::printCxxThunkBody(
   signature.visitParameterList(
       [&](const LoweredFunctionSignature::IndirectResultValue &) {},
       [&](const LoweredFunctionSignature::DirectParameter &param) {
-        if (isConsumedParameterInCaller(param.getConvention()) &&
-            !hasKnownOptionalNullableCxxMapping(
-                param.getParamDecl().getInterfaceType()))
+        if (consumedParams.contains(&param.getParamDecl()))
           emitParamCopyForConsume(param.getParamDecl());
         ++paramIndex;
       },
       [&](const LoweredFunctionSignature::IndirectParameter &param) {
-        if (isConsumedParameterInCaller(param.getConvention()))
+        if (consumedParams.contains(&param.getParamDecl()))
           emitParamCopyForConsume(param.getParamDecl());
         ++paramIndex;
       },
@@ -1447,14 +1628,12 @@ void DeclAndTypeClangFunctionPrinter::printCxxThunkBody(
         },
         [&](const LoweredFunctionSignature::DirectParameter &param) {
           printParamUse(param.getParamDecl(), /*isIndirect=*/false,
-                        isConsumedParameterInCaller(param.getConvention()) &&
-                            !hasKnownOptionalNullableCxxMapping(
-                                param.getParamDecl().getInterfaceType()),
+                        consumedParams.contains(&param.getParamDecl()),
                         encodeTypeInfo(param, moduleContext, typeMapping));
         },
         [&](const LoweredFunctionSignature::IndirectParameter &param) {
           printParamUse(param.getParamDecl(), /*isIndirect=*/true,
-                        isConsumedParameterInCaller(param.getConvention()),
+                        consumedParams.contains(&param.getParamDecl()),
                         /*directTypeEncoding=*/"");
         },
         [&](const LoweredFunctionSignature::GenericRequirementParameter
@@ -1508,7 +1687,7 @@ void DeclAndTypeClangFunctionPrinter::printCxxThunkBody(
       printGenericReturnSequence(os, gtpt, printCallToCFunc);
       return;
     }
-    if (auto *classDecl = resultTy->getClassOrBoundGenericClass()) {
+    if (auto *classDecl = resultTy->getClassDecl()) {
       if (classDecl->hasClangNode()) {
         assert(!isa<clang::ObjCContainerDecl>(classDecl->getClangDecl()));
         os << "return ";
@@ -1521,7 +1700,7 @@ void DeclAndTypeClangFunctionPrinter::printCxxThunkBody(
           [&]() { printCallToCFunc(/*additionalParam=*/std::nullopt); });
       return;
     }
-    if (auto *decl = resultTy->getNominalOrBoundGenericNominal();
+    if (auto *decl = resultTy->getNominalDecl();
         decl && !resultTy->isObjCExistentialType() &&
         !isOptionalObjCExistential(resultTy)) {
       auto valueTypeReturnThunker = [&](StringRef resultPointerName) {
@@ -1568,7 +1747,7 @@ void DeclAndTypeClangFunctionPrinter::printCxxThunkBody(
   auto nonOptResultType = resultTy->getOptionalObjectType();
   if (!nonOptResultType)
     nonOptResultType = resultTy;
-  if (auto *classDecl = nonOptResultType->getClassOrBoundGenericClass();
+  if (auto *classDecl = nonOptResultType->getClassDecl();
       (classDecl && isa<clang::ObjCContainerDecl>(classDecl->getClangDecl())) ||
       nonOptResultType->isObjCExistentialType()) {
     assert(!classDecl || classDecl->hasClangNode());
@@ -1601,8 +1780,15 @@ void DeclAndTypeClangFunctionPrinter::printCxxThunkBody(
     if (resultTy->isVoid()) {
       os << "    return swift::Expected<void>(swift::Error(opaqueError));\n";
       os << "#endif\n";
-      if (FD->getInterfaceType()->castTo<FunctionType>()->getResult()->isUninhabited())
+      const auto *funcDecl = dyn_cast<FuncDecl>(FD);
+      if (funcDecl &&
+          funcDecl->getResultInterfaceType()->isUninhabitedInDefiningModule()) {
         os << "  abort();\n";
+      } else {
+        os << "#ifndef __cpp_exceptions\n";
+        os << "  return swift::Expected<void>();\n";
+        os << "#endif\n";
+      }
     } else {
       auto directResultType = signature.getDirectResultType();
       printDirectReturnOrParamCType(
@@ -1636,27 +1822,6 @@ void DeclAndTypeClangFunctionPrinter::printCxxThunkBody(
   }
 }
 
-static bool checkDuplicatedMethodName(StringRef funcName,
-                                      const AccessorDecl *AD,
-                                      DeclAndTypePrinter &declAndTypePrinter,
-                                      raw_ostream &os) {
-  auto *&decl = declAndTypePrinter.getCxxDeclEmissionScope()
-                    .emittedAccessorMethodNames[funcName];
-
-  if (!decl) {
-    // This is the first time an accessor with this name has been emitted.
-    decl = AD;
-  } else if (decl != AD) {
-    // An accessor for another property had the same name.
-    os << "  // skip emitting accessor method for \'"
-       << AD->getStorage()->getBaseIdentifier().str() << "\'. \'" << funcName
-       << "\' already declared.\n";
-    return false;
-  }
-
-  return true;
-}
-
 void DeclAndTypeClangFunctionPrinter::printCxxMethod(
     DeclAndTypePrinter &declAndTypePrinter,
     const NominalTypeDecl *typeDeclContext, const AbstractFunctionDecl *FD,
@@ -1671,8 +1836,9 @@ void DeclAndTypeClangFunctionPrinter::printCxxMethod(
     modifiers.qualifierContext = typeDeclContext;
   modifiers.isStatic = (isStatic || isConstructor) && !isDefinition;
   modifiers.isInline = true;
-  bool isMutating =
-      isa<FuncDecl>(FD) ? cast<FuncDecl>(FD)->isMutating() : false;
+  modifiers.isNoexcept = !FD->hasThrows();
+  auto *funcDecl = dyn_cast<FuncDecl>(FD);
+  bool isMutating = funcDecl && funcDecl->isMutating();
   modifiers.isConst = !isa<ClassDecl>(typeDeclContext) && !isMutating &&
                       !isConstructor && !isStatic;
   modifiers.hasSymbolUSR = !isDefinition;
@@ -1682,6 +1848,12 @@ void DeclAndTypeClangFunctionPrinter::printCxxMethod(
   if (result.isUnsupported())
     return;
 
+  if (funcDecl) {
+    if (funcDecl->hasThrows() &&
+        funcDecl->getResultInterfaceType()->isUninhabitedInDefiningModule())
+      os << " SWIFT_NORETURN_EXCEPT_ERRORS";
+  }
+  printCxxReturnsRetainedAttribute(os, resultTy);
   declAndTypePrinter.printAvailability(os, FD);
   if (!isDefinition) {
     os << ";\n";
@@ -1711,7 +1883,7 @@ static bool canRemapBoolPropertyNameDirectly(StringRef name) {
   return startsWithAndLonger("is") || startsWithAndLonger("has");
 }
 
-static std::string remapPropertyName(const AccessorDecl *accessor,
+std::string swift::remapPropertyName(const AccessorDecl *accessor,
                                      Type resultTy) {
   // For a getter or setter, go through the variable or subscript decl.
   StringRef propertyName =
@@ -1740,10 +1912,6 @@ void DeclAndTypeClangFunctionPrinter::printCxxPropertyAccessorMethod(
   assert(accessor->isSetter() || accessor->getParameters()->size() == 0);
   std::string accessorName = remapPropertyName(accessor, resultTy);
 
-  if (!checkDuplicatedMethodName(accessorName, accessor, declAndTypePrinter,
-                                 os))
-    return;
-
   os << "  ";
 
   FunctionSignatureModifiers modifiers;
@@ -1751,6 +1919,7 @@ void DeclAndTypeClangFunctionPrinter::printCxxPropertyAccessorMethod(
     modifiers.qualifierContext = typeDeclContext;
   modifiers.isStatic = isStatic && !isDefinition;
   modifiers.isInline = true;
+  modifiers.isNoexcept = !accessor->hasThrows();
   modifiers.isConst =
       !isStatic && accessor->isGetter() && !isa<ClassDecl>(typeDeclContext);
   modifiers.hasSymbolUSR = !isDefinition;
@@ -1759,6 +1928,7 @@ void DeclAndTypeClangFunctionPrinter::printCxxPropertyAccessorMethod(
       printFunctionSignature(accessor, signature, accessorName, resultTy,
                              FunctionSignatureKind::CxxInlineThunk, modifiers);
   assert(!result.isUnsupported() && "C signature should be unsupported too!");
+  printCxxReturnsRetainedAttribute(os, resultTy);
   declAndTypePrinter.printAvailability(os, accessor->getStorage());
   if (!isDefinition) {
     os << ";\n";
@@ -1792,11 +1962,13 @@ void DeclAndTypeClangFunctionPrinter::printCxxSubscriptAccessorMethod(
   if (isDefinition)
     modifiers.qualifierContext = typeDeclContext;
   modifiers.isInline = true;
+  modifiers.isNoexcept = !accessor->hasThrows();
   modifiers.isConst = true;
   auto result =
       printFunctionSignature(accessor, signature, "operator []", resultTy,
                              FunctionSignatureKind::CxxInlineThunk, modifiers);
   assert(!result.isUnsupported() && "C signature should be unsupported too!");
+  printCxxReturnsRetainedAttribute(os, resultTy);
   declAndTypePrinter.printAvailability(os, accessor->getStorage());
   if (!isDefinition) {
     os << ";\n";
@@ -1823,9 +1995,9 @@ bool DeclAndTypeClangFunctionPrinter::hasKnownOptionalNullableCxxMapping(
     Type type) {
   if (auto optionalObjectType = type->getOptionalObjectType()) {
     if (const auto *nominal =
-            optionalObjectType->getNominalOrBoundGenericNominal()) {
+            optionalObjectType->getNominalDecl()) {
       if (auto typeInfo = typeMapping.getKnownCxxTypeInfo(
-              optionalObjectType->getNominalOrBoundGenericNominal())) {
+              optionalObjectType->getNominalDecl())) {
         return typeInfo->canBeNullable;
       }
       if (const auto *cd = dyn_cast<ClassDecl>(nominal))
@@ -1838,8 +2010,29 @@ bool DeclAndTypeClangFunctionPrinter::hasKnownOptionalNullableCxxMapping(
   return false;
 }
 
+void DeclAndTypeClangFunctionPrinter::collectConsumedParameters(
+    const LoweredFunctionSignature &signature,
+    llvm::SmallPtrSetImpl<const ParamDecl *> &consumed) {
+  signature.visitParameterList(
+      [](const LoweredFunctionSignature::IndirectResultValue &) {},
+      [&](const LoweredFunctionSignature::DirectParameter &param) {
+        if (isConsumedParameterInCaller(param.getConvention()) &&
+            !hasKnownOptionalNullableCxxMapping(
+                param.getParamDecl().getInterfaceType()))
+          consumed.insert(&param.getParamDecl());
+      },
+      [&](const LoweredFunctionSignature::IndirectParameter &param) {
+        if (isConsumedParameterInCaller(param.getConvention()))
+          consumed.insert(&param.getParamDecl());
+      },
+      [](const LoweredFunctionSignature::GenericRequirementParameter &) {},
+      [](const LoweredFunctionSignature::MetadataSourceParameter &) {},
+      [](const LoweredFunctionSignature::ContextParameter &) {},
+      [](const LoweredFunctionSignature::ErrorResultValue &) {});
+}
+
 void DeclAndTypeClangFunctionPrinter::printCustomCxxFunction(
-    const SmallVector<Type> &neededTypes, bool NeedsReturnTypes,
+    ArrayRef<Type> neededTypes, bool NeedsReturnTypes,
     PrinterTy retTypeAndNamePrinter, PrinterTy paramPrinter, bool isConstFunc,
     PrinterTy bodyPrinter, ValueDecl *valueDecl, ModuleDecl *emittedModule,
     raw_ostream &outOfLineOS) {
@@ -1926,4 +2119,41 @@ void DeclAndTypeClangFunctionPrinter::printTypeName(
       delegate, moduleContext, declPrinter,
       FunctionSignatureTypeUse::TypeReference);
   typePrinter.visit(ty, std::nullopt, /*isInOut=*/false);
+}
+
+void DeclAndTypeClangFunctionPrinter::printCxxReturnsRetainedAttribute(
+    raw_ostream &os, Type resultTy) {
+  if (resultTy->isVoid())
+    return;
+
+  // A function returning NSString? generates a thunk returning `NSString
+  // *_Nullable`.
+  Type unwrapped = resultTy->lookThroughSingleOptionalType();
+
+  if (auto *classDecl = unwrapped->getClassDecl()) {
+    if (classDecl->hasClangNode()) {
+      if (isa<clang::ObjCContainerDecl>(classDecl->getClangDecl())) {
+        os << " NS_RETURNS_RETAINED";
+        return;
+      }
+      if (classDecl->getForeignClassKind() == ClassDecl::ForeignKind::CFType) {
+        os << " CF_RETURNS_RETAINED";
+        return;
+      }
+      if (classDecl->isForeignReferenceType()) {
+        os << " SWIFT_RETURNS_RETAINED";
+        return;
+      }
+    }
+
+    // Swift class, no annotation.
+    return;
+  }
+
+  // ObjC existential types (id, etc.), the thunks use __bridge_transfer just
+  // like ObjC classes, so emit NS_RETURNS_RETAINED too.
+  if (unwrapped->isObjCExistentialType()) {
+    os << " NS_RETURNS_RETAINED";
+    return;
+  }
 }

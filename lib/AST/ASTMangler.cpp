@@ -19,8 +19,10 @@
 #include "swift/AST/ASTVisitor.h"
 #include "swift/AST/AutoDiff.h"
 #include "swift/AST/Decl.h"
+#include "swift/AST/DistributedDecl.h"
 #include "swift/AST/ExistentialLayout.h"
 #include "swift/AST/Expr.h"
+#include "swift/AST/ExtInfo.h"
 #include "swift/AST/FileUnit.h"
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/GenericSignature.h"
@@ -54,11 +56,9 @@
 #include "clang/AST/DeclTemplate.h"
 #include "clang/AST/Mangle.h"
 #include "clang/Basic/CharInfo.h"
-#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringRef.h"
-#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/SaveAndRestore.h"
 #include "llvm/Support/raw_ostream.h"
@@ -105,18 +105,27 @@ bool ASTMangler::tryMangleSubstitution(const Decl *decl) {
   return Mangler::tryMangleSubstitution(decl);
 }
 
-bool ASTMangler::inversesAllowed(const Decl *decl) {
+InvertibleProtocolSet ASTMangler::inversesAllowed(const Decl *decl) const {
   if (!decl)
-    return true;
+    return InvertibleProtocolSet::allKnown();
 
   if (auto accessor = dyn_cast<AccessorDecl>(decl))
     if (auto *storage = accessor->getStorage())
       decl = storage;
 
-  return !decl->getAttrs().hasAttribute<PreInverseGenericsAttr>();
+  // The ABI-only decl determines the mangling, so honor the attribute on it
+  // rather than on its API counterpart.
+  if (auto *abiDecl = getABIDecl(decl))
+    decl = abiDecl;
+
+  if (auto *attr = decl->getAttrs().getAttribute<PreInverseGenericsAttr>())
+    return attr->getAllowedInverses(decl);
+
+  return InvertibleProtocolSet::allKnown();
 }
 
-bool ASTMangler::inversesAllowedIn(const DeclContext *ctx) {
+InvertibleProtocolSet
+ASTMangler::inversesAllowedIn(const DeclContext *ctx) const {
   assert(ctx);
   return inversesAllowed(ctx->getInnermostDeclarationDeclContext());
 }
@@ -160,7 +169,7 @@ static StringRef getCodeForAccessorKind(AccessorKind kind) {
 
 std::string ASTMangler::mangleClosureEntity(const AbstractClosureExpr *closure,
                                             SymbolKind SKind) {
-  llvm::SaveAndRestore X(AllowInverses, inversesAllowedIn(closure));
+  llvm::SaveAndRestore X(AllowedInverses, inversesAllowedIn(closure));
   beginMangling();
   appendClosureEntity(closure);
   appendSymbolKind(SKind);
@@ -168,7 +177,7 @@ std::string ASTMangler::mangleClosureEntity(const AbstractClosureExpr *closure,
 }
 
 std::string ASTMangler::mangleEntity(const ValueDecl *decl, SymbolKind SKind) {
-  llvm::SaveAndRestore X(AllowInverses, inversesAllowed(decl));
+  llvm::SaveAndRestore X(AllowedInverses, inversesAllowed(decl));
   beginMangling();
   appendEntity(decl);
   appendSymbolKind(SKind);
@@ -178,7 +187,7 @@ std::string ASTMangler::mangleEntity(const ValueDecl *decl, SymbolKind SKind) {
 std::string ASTMangler::mangleDestructorEntity(const DestructorDecl *decl,
                                                DestructorKind kind,
                                                SymbolKind SKind) {
-  llvm::SaveAndRestore X(AllowInverses, inversesAllowed(decl));
+  llvm::SaveAndRestore X(AllowedInverses, inversesAllowed(decl));
   beginMangling();
   appendDestructorEntity(decl, kind);
   appendSymbolKind(SKind);
@@ -188,7 +197,7 @@ std::string ASTMangler::mangleDestructorEntity(const DestructorDecl *decl,
 std::string ASTMangler::mangleConstructorEntity(const ConstructorDecl *ctor,
                                                 bool isAllocating,
                                                 SymbolKind SKind) {
-  llvm::SaveAndRestore X(AllowInverses, inversesAllowed(ctor));
+  llvm::SaveAndRestore X(AllowedInverses, inversesAllowed(ctor));
   beginMangling();
   appendConstructorEntity(ctor, isAllocating);
   appendSymbolKind(SKind);
@@ -198,7 +207,7 @@ std::string ASTMangler::mangleConstructorEntity(const ConstructorDecl *ctor,
 std::string ASTMangler::mangleIVarInitDestroyEntity(const ClassDecl *decl,
                                                     bool isDestroyer,
                                                     SymbolKind SKind) {
-  llvm::SaveAndRestore X(AllowInverses, inversesAllowed(decl));
+  llvm::SaveAndRestore X(AllowedInverses, inversesAllowed(decl));
   beginMangling();
   BaseEntitySignature base(decl);
   appendContext(decl, base, decl->getAlternateModuleName());
@@ -211,7 +220,7 @@ std::string ASTMangler::mangleAccessorEntity(AccessorKind kind,
                                              const AbstractStorageDecl *decl,
                                              bool isStatic,
                                              SymbolKind SKind) {
-  llvm::SaveAndRestore X(AllowInverses, inversesAllowed(decl));
+  llvm::SaveAndRestore X(AllowedInverses, inversesAllowed(decl));
   beginMangling();
   appendAccessorEntity(getCodeForAccessorKind(kind), decl, isStatic);
   appendSymbolKind(SKind);
@@ -221,7 +230,7 @@ std::string ASTMangler::mangleAccessorEntity(AccessorKind kind,
 std::string ASTMangler::mangleDefaultArgumentEntity(const DeclContext *func,
                                                     unsigned index,
                                                     SymbolKind SKind) {
-  llvm::SaveAndRestore X(AllowInverses, inversesAllowedIn(func));
+  llvm::SaveAndRestore X(AllowedInverses, inversesAllowedIn(func));
   beginMangling();
   appendDefaultArgumentEntity(func, index);
   appendSymbolKind(SKind);
@@ -230,7 +239,7 @@ std::string ASTMangler::mangleDefaultArgumentEntity(const DeclContext *func,
 
 std::string ASTMangler::mangleInitializerEntity(const VarDecl *var,
                                                 SymbolKind SKind) {
-  llvm::SaveAndRestore X(AllowInverses, inversesAllowed(var));
+  llvm::SaveAndRestore X(AllowedInverses, inversesAllowed(var));
   beginMangling();
   appendInitializerEntity(var);
   appendSymbolKind(SKind);
@@ -239,7 +248,7 @@ std::string ASTMangler::mangleInitializerEntity(const VarDecl *var,
 
 std::string ASTMangler::mangleBackingInitializerEntity(const VarDecl *var,
                                                        SymbolKind SKind) {
-  llvm::SaveAndRestore X(AllowInverses, inversesAllowed(var));
+  llvm::SaveAndRestore X(AllowedInverses, inversesAllowed(var));
   beginMangling();
   appendBackingInitializerEntity(var);
   appendSymbolKind(SKind);
@@ -249,7 +258,7 @@ std::string ASTMangler::mangleBackingInitializerEntity(const VarDecl *var,
 std::string
 ASTMangler::manglePropertyWrappedFieldInitAccessorEntity(const VarDecl *var,
                                                          SymbolKind SKind) {
-  llvm::SaveAndRestore X(AllowInverses, inversesAllowed(var));
+  llvm::SaveAndRestore X(AllowedInverses, inversesAllowed(var));
   beginMangling();
   appendPropertyWrappedFieldInitAccessorEntity(var);
   appendSymbolKind(SKind);
@@ -258,7 +267,7 @@ ASTMangler::manglePropertyWrappedFieldInitAccessorEntity(const VarDecl *var,
 
 std::string ASTMangler::mangleInitFromProjectedValueEntity(const VarDecl *var,
                                                            SymbolKind SKind) {
-  llvm::SaveAndRestore X(AllowInverses, inversesAllowed(var));
+  llvm::SaveAndRestore X(AllowedInverses, inversesAllowed(var));
   beginMangling();
   appendInitFromProjectedValueEntity(var);
   appendSymbolKind(SKind);
@@ -296,7 +305,7 @@ std::string ASTMangler::mangleConstructorVTableThunk(
 }
 
 std::string ASTMangler::mangleWitnessTable(const ProtocolConformance *C) {
-  llvm::SaveAndRestore X(AllowInverses,
+  llvm::SaveAndRestore X(AllowedInverses,
                          inversesAllowedIn(C->getDeclContext()));
 
   beginMangling();
@@ -607,18 +616,37 @@ std::string ASTMangler::mangleReabstractionThunkHelper(
   return finalize();
 }
 
+std::string ASTMangler::mangleConversionThunk(CanSILFunctionType ThunkType,
+                                              Type FromType, Type ToType,
+                                              ModuleDecl *Module) {
+  Mod = Module;
+  assert(ThunkType->getPatternSubstitutions().empty() && "not implemented");
+  GenericSignature GenSig = ThunkType->getInvocationGenericSignature();
+
+  beginMangling();
+  appendType(FromType, GenSig);
+  appendType(ToType, GenSig);
+
+  if (GenSig)
+    appendGenericSignature(GenSig);
+
+  appendOperator("TTv");
+
+  return finalize();
+}
+
 std::string ASTMangler::mangleObjCAsyncCompletionHandlerImpl(
     CanSILFunctionType BlockType, CanType ResultType, CanGenericSignature Sig,
-    std::optional<bool> ErrorOnZero, bool predefined) {
+    std::optional<bool> ErrorOnZero, bool checked) {
   beginMangling();
   appendType(BlockType, Sig);
   appendType(ResultType, Sig);
   if (Sig)
     appendGenericSignature(Sig);
   if (ErrorOnZero)
-    appendOperator(predefined ? "TZ" : "Tz", Index(*ErrorOnZero + 1));
+    appendOperator(checked ? "TZ" : "Tz", Index(*ErrorOnZero + 1));
   else
-    appendOperator(predefined ? "TZ" : "Tz", Index(0));
+    appendOperator(checked ? "TZ" : "Tz", Index(0));
   return finalize();
 }
 
@@ -952,7 +980,9 @@ std::string ASTMangler::mangleObjCRuntimeName(const NominalTypeDecl *Nominal) {
   NewGlobal->addChild(TyMangling, Dem);
   auto mangling = mangleNodeOld(NewGlobal);
   if (!mangling.isSuccess()) {
-    llvm_unreachable("unexpected mangling failure");
+    // The old mangler doesn't support every kind of type (e.g. opaque types).
+    // Fall back to the new mangling in those cases.
+    return NewName;
   }
   return mangling.result();
 #endif
@@ -1012,6 +1042,9 @@ std::string ASTMangler::mangleAnyDecl(const ValueDecl *decl, bool addPrefix) {
     beginManglingWithoutPrefix();
   }
   llvm::SaveAndRestore<bool> allowUnnamedRAII(AllowNamelessEntities, true);
+  // Honor @_preInverseGenerics, matching mangleEntity.
+  llvm::SaveAndRestore<InvertibleProtocolSet> inversesRAII(
+      AllowedInverses, inversesAllowed(decl));
 
   appendAnyDecl(decl);
 
@@ -1398,13 +1431,22 @@ void ASTMangler::appendType(Type type, GenericSignature sig,
   TypeBase *tybase = type.getPointer();
   switch (type->getKind()) {
     case TypeKind::TypeVariable:
-      llvm_unreachable("mangling type variable");
-
+    case TypeKind::Join:
+    case TypeKind::Meet:
     case TypeKind::ErrorUnion:
-      llvm_unreachable("Error unions should not persist to mangling");
-
+    case TypeKind::Hole:
     case TypeKind::Module:
-      llvm_unreachable("Cannot mangle module type yet");
+    case TypeKind::BuiltinUnboundGeneric:
+    case TypeKind::PrimaryArchetype:
+    case TypeKind::PackArchetype:
+    case TypeKind::ElementArchetype:
+    case TypeKind::ExistentialArchetype:
+    case TypeKind::SILMoveOnlyWrapped:
+    case TypeKind::SILBlockStorage:
+      ABORT([&](llvm::raw_ostream &out) {
+        out << "Cannot mangle this kind of type:\n";
+        type->dump(out);
+      });
 
     case TypeKind::Error:
     case TypeKind::Placeholder:
@@ -1455,8 +1497,6 @@ void ASTMangler::appendType(Type type, GenericSignature sig,
       return appendOperator("Bb");
     case TypeKind::BuiltinUnsafeValueBuffer:
       return appendOperator("BB");
-    case TypeKind::BuiltinUnboundGeneric:
-      ABORT("Don't know how to mangle a BuiltinUnboundGenericType");
     case TypeKind::Locatable: {
       auto loc = cast<LocatableType>(tybase);
       return appendType(loc->getSinglyDesugaredType(), sig, forDecl);
@@ -1468,6 +1508,11 @@ void ASTMangler::appendType(Type type, GenericSignature sig,
       appendType(bfa->getSize(), sig, forDecl);
       appendType(bfa->getElementType(), sig, forDecl);
       return appendOperator("BV");
+    }
+    case TypeKind::BuiltinBorrow: {
+      auto bfa = cast<BuiltinBorrowType>(tybase);
+      appendType(bfa->getReferentType(), sig, forDecl);
+      return appendOperator("BW");
     }
     
     case TypeKind::SILToken:
@@ -1624,7 +1669,7 @@ void ASTMangler::appendType(Type type, GenericSignature sig,
       // ExtendedExistentialTypeShapes consider existential metatypes to
       // be part of the existential, so if we're symbolically referencing
       // shapes, we need to handle that at this level.
-      if (EMT->getExistentialLayout().needsExtendedShape(AllowInverses)) {
+      if (EMT->getExistentialLayout().needsExtendedShape(AllowedInverses)) {
         auto referent = SymbolicReferent::forExtendedExistentialTypeShape(EMT);
         if (canSymbolicReference(referent)) {
           appendSymbolicExtendedExistentialType(referent, EMT, sig, forDecl);
@@ -1633,7 +1678,7 @@ void ASTMangler::appendType(Type type, GenericSignature sig,
       }
 
       if (EMT->getInstanceType()->isExistentialType() &&
-          EMT->getExistentialLayout().needsExtendedShape(AllowInverses))
+          EMT->getExistentialLayout().needsExtendedShape(AllowedInverses))
         appendConstrainedExistential(EMT->getInstanceType(), sig, forDecl);
       else
         appendType(EMT->getInstanceType(), sig, forDecl);
@@ -1689,7 +1734,7 @@ void ASTMangler::appendType(Type type, GenericSignature sig,
           return appendType(strippedTy, sig, forDecl);
       }
 
-      if (PCT->getExistentialLayout().needsExtendedShape(AllowInverses))
+      if (PCT->getExistentialLayout().needsExtendedShape(AllowedInverses))
         return appendConstrainedExistential(PCT, sig, forDecl);
 
       // We mangle ProtocolType and ProtocolCompositionType using the
@@ -1704,7 +1749,7 @@ void ASTMangler::appendType(Type type, GenericSignature sig,
     case TypeKind::Existential: {
       auto *ET = cast<ExistentialType>(tybase);
 
-      if (ET->getExistentialLayout().needsExtendedShape(AllowInverses)) {
+      if (ET->getExistentialLayout().needsExtendedShape(AllowedInverses)) {
         auto referent = SymbolicReferent::forExtendedExistentialTypeShape(ET);
         if (canSymbolicReference(referent)) {
           appendSymbolicExtendedExistentialType(referent, ET, sig, forDecl);
@@ -1722,9 +1767,6 @@ void ASTMangler::appendType(Type type, GenericSignature sig,
     case TypeKind::Class:
     case TypeKind::Enum:
     case TypeKind::Struct:
-    case TypeKind::BoundGenericClass:
-    case TypeKind::BoundGenericEnum:
-    case TypeKind::BoundGenericStruct:
     case TypeKind::BuiltinTuple: {
       GenericTypeDecl *Decl;
       if (auto typeAlias = dyn_cast<TypeAliasType>(type.getPointer()))
@@ -1740,7 +1782,7 @@ void ASTMangler::appendType(Type type, GenericSignature sig,
           return;
 
         if (Decl->isStdlibDecl() && Decl->getName().str() == "Optional") {
-          auto GenArgs = type->castTo<BoundGenericType>()->getGenericArgs();
+          auto GenArgs = type->castTo<NominalType>()->getGenericArgs();
           assert(GenArgs.size() == 1);
           appendType(GenArgs[0], sig, forDecl);
           appendOperator("Sg");
@@ -1763,15 +1805,6 @@ void ASTMangler::appendType(Type type, GenericSignature sig,
                                     forDecl);
 
       // type ::= archetype
-    case TypeKind::PrimaryArchetype:
-    case TypeKind::PackArchetype:
-    case TypeKind::ElementArchetype:
-    case TypeKind::ExistentialArchetype:
-      ABORT([&](auto &out) {
-        out << "Cannot mangle free-standing archetype: ";
-        tybase->dump(out);
-      });
-
     case TypeKind::OpaqueTypeArchetype: {
       auto opaqueType = cast<OpaqueTypeArchetypeType>(tybase);
       auto opaqueDecl = opaqueType->getDecl();
@@ -1892,11 +1925,19 @@ void ASTMangler::appendType(Type type, GenericSignature sig,
       return;
     }
 
-    case TypeKind::SILMoveOnlyWrapped:
-      // If we hit this, we just mangle the underlying name and move on.
-      llvm_unreachable("should never be mangled?");
-    case TypeKind::SILBlockStorage:
-      llvm_unreachable("should never be mangled");
+    case TypeKind::Hidden: {
+      // A HiddenType is a placeholder for a real type whose mangled name is
+      // carried in the HiddenType itself. Emit that mangled name so that the
+      // surrounding symbol mangles as if the real type had been used.
+      // The stored name is a complete symbol starting with "$s"; strip the
+      // prefix since we are already mangling inside a larger symbol.
+      auto hidden = cast<HiddenType>(tybase);
+      StringRef name = hidden->getMangledName();
+      if (name.starts_with(MANGLING_PREFIX_STR))
+        name = name.drop_front(StringRef(MANGLING_PREFIX_STR).size());
+      Buffer << name;
+      return;
+    }
   }
   llvm_unreachable("bad type kind");
 }
@@ -2048,14 +2089,9 @@ void ASTMangler::appendBoundGenericArgs(Type type, GenericSignature sig,
       appendBoundGenericArgs(parent->getDesugaredType(), sig, isFirstArgList,
                              forDecl);
   } else if (auto *nominalType = dyn_cast<NominalType>(typePtr)) {
-    if (Type parent = nominalType->getParent())
-      appendBoundGenericArgs(parent->getDesugaredType(), sig, isFirstArgList,
-                             forDecl);
-  } else {
-    auto boundType = cast<BoundGenericType>(typePtr);
-    genericArgs = boundType->getGenericArgs();
-    if (Type parent = boundType->getParent()) {
-      GenericTypeDecl *decl = boundType->getAnyGeneric();
+    genericArgs = nominalType->getGenericArgs();
+    if (Type parent = nominalType->getParent()) {
+      GenericTypeDecl *decl = nominalType->getAnyGeneric();
       if (!getSpecialManglingContext(decl, UseObjCRuntimeNames))
         appendBoundGenericArgs(parent->getDesugaredType(), sig, isFirstArgList,
                                forDecl);
@@ -2112,6 +2148,7 @@ static bool isRetroactiveConformance(const RootProtocolConformance *root) {
 
 template<typename Fn>
 static bool forEachConditionalConformance(const ProtocolConformance *conformance,
+                                          bool allowMarkerProtocols,
                                           Fn fn) {
   auto *rootConformance = conformance->getRootConformance();
 
@@ -2139,6 +2176,10 @@ static bool forEachConditionalConformance(const ProtocolConformance *conformance
       continue;
 
     ProtocolDecl *proto = req.getProtocolDecl();
+
+    if (!allowMarkerProtocols && proto->isMarkerProtocol())
+      continue;
+
     auto conformance = subMap.lookupConformance(
         req.getFirstType()->getCanonicalType(), proto);
     if (fn(req.getFirstType().subst(subMap), conformance))
@@ -2150,7 +2191,7 @@ static bool forEachConditionalConformance(const ProtocolConformance *conformance
 
 /// Determine whether the given protocol conformance contains a retroactive
 /// protocol conformance anywhere in it.
-static bool containsRetroactiveConformance(
+bool ASTMangler::containsRetroactiveConformance(
                                       ProtocolConformanceRef conformanceRef) {
   if (!conformanceRef.isPack() && !conformanceRef.isConcrete())
     return false;
@@ -2175,7 +2216,8 @@ static bool containsRetroactiveConformance(
 
   // If the conformance is conditional and any of the substitutions used to
   // satisfy the conditions are retroactive, it's retroactive.
-  return forEachConditionalConformance(conformance,
+  return forEachConditionalConformance(
+    conformance, /*allowMarkerProtocols=*/false,
     [&](Type substType, ProtocolConformanceRef substConf) -> bool {
       return containsRetroactiveConformance(substConf);
     });
@@ -2318,10 +2360,19 @@ void ASTMangler::appendImplFunctionType(SILFunctionType *fn,
   switch (fn->getIsolation().getKind()) {
   case SILFunctionTypeIsolation::Unknown:
     break;
+  case SILFunctionTypeIsolation::NonisolatedNonsending:
+    OpArgs.push_back('N');
+    break;
   case SILFunctionTypeIsolation::Erased:
     if (AllowIsolatedAny)
       OpArgs.push_back('A');
     break;
+  }
+
+  if (auto semantics = fn->getExecutionSemantics()) {
+    OpArgs.push_back('O');
+    if (*semantics == ExecutionSemantics::AtMostOnce)
+      OpArgs.push_back('o');
   }
 
   // Differentiability kind.
@@ -2379,6 +2430,9 @@ void ASTMangler::appendImplFunctionType(SILFunctionType *fn,
       break;
     case SILFunctionTypeRepresentation::WitnessMethod:
       OpArgs.push_back('W');
+      break;
+    case SILFunctionTypeRepresentation::COMMethod:
+      OpArgs.push_back('V');
       break;
     case SILFunctionTypeRepresentation::KeyPathAccessorGetter:
     case SILFunctionTypeRepresentation::KeyPathAccessorSetter:
@@ -2634,60 +2688,6 @@ void ASTMangler::appendContextOf(const ValueDecl *decl,
   appendContext(decl->getDeclContext(), base, decl->getAlternateModuleName());
 }
 
-namespace {
-  class FindFirstVariable :
-    public PatternVisitor<FindFirstVariable, VarDecl *> {
-  public:
-    VarDecl *visitNamedPattern(NamedPattern *P) {
-      return P->getDecl();
-    }
-
-    VarDecl *visitTuplePattern(TuplePattern *P) {
-      for (auto &elt : P->getElements()) {
-        VarDecl *var = visit(elt.getPattern());
-        if (var) return var;
-      }
-      return nullptr;
-    }
-
-    VarDecl *visitParenPattern(ParenPattern *P) {
-      return visit(P->getSubPattern());
-    }
-    VarDecl *visitBindingPattern(BindingPattern *P) {
-      return visit(P->getSubPattern());
-    }
-    VarDecl *visitTypedPattern(TypedPattern *P) {
-      return visit(P->getSubPattern());
-    }
-    VarDecl *visitAnyPattern(AnyPattern *P) {
-      return nullptr;
-    }
-
-    // Refutable patterns shouldn't ever come up.
-#define REFUTABLE_PATTERN(ID, BASE)                                        \
-    VarDecl *visit##ID##Pattern(ID##Pattern *P) {                          \
-      llvm_unreachable("shouldn't be visiting a refutable pattern here!"); \
-    }
-#define PATTERN(ID, BASE)
-#include "swift/AST/PatternNodes.def"
-  };
-} // end anonymous namespace
-
-/// Find the first identifier bound by the given binding.  This
-/// assumes that field and global-variable bindings always bind at
-/// least one name, which is probably a reasonable assumption but may
-/// not be adequately enforced.
-static std::optional<VarDecl *> findFirstVariable(PatternBindingDecl *binding) {
-  for (auto idx : range(binding->getNumPatternEntries())) {
-    auto var = FindFirstVariable().visit(binding->getPattern(idx));
-    if (var)
-      return var;
-  }
-  // Pattern-binding bound without variables exists in erroneous code, e.g.
-  // during code completion.
-  return std::nullopt;
-}
-
 void ASTMangler::appendContext(const DeclContext *ctx,
                                BaseEntitySignature &base,
                                StringRef useModuleName) {
@@ -2754,8 +2754,9 @@ void ASTMangler::appendContext(const DeclContext *ctx,
 
     case InitializerKind::PatternBinding: {
       auto patternInit = cast<PatternBindingInitializer>(ctx);
-      if (auto var = findFirstVariable(patternInit->getBinding())) {
-        appendInitializerEntity(var.value());
+      auto idx = patternInit->getBindingIndex();
+      if (auto *var = patternInit->getBinding()->getAnchoringVarDecl(idx)) {
+        appendInitializerEntity(var);
       } else {
         BaseEntitySignature nullBase(nullptr);
         // This is incorrect in that it does not produce a /unique/ mangling,
@@ -2874,6 +2875,12 @@ void ASTMangler::appendProtocolName(const ProtocolDecl *protocol,
     return;
   }
 
+  // As we're mangling a plain (non-symbolic) name for this protocol,
+  // the enclosing context mangled below must not use a symbolic
+  // reference either so that it will be resolvable at
+  // runtime. Temporarily disable symbolic references.
+  llvm::SaveAndRestore<bool> X(AllowSymbolicReferences, false);
+
   BaseEntitySignature base(protocol);
   appendContextOf(protocol, base);
   auto *clangDecl = protocol->getClangDecl();
@@ -2943,20 +2950,29 @@ void ASTMangler::appendSymbolicReference(SymbolicReferent referent) {
 static void reconcileInverses(
            SmallVector<InverseRequirement, 2> &inverses,
            GenericSignature sig,
+           InvertibleProtocolSet allowedInverses,
            std::optional<unsigned> inversesAlreadyMangledDepth,
            std::optional<unsigned> suppressedInnermostDepth) {
+  if (inverses.empty())
+    return;
+
   CanGenericSignature baseSig;
   if (sig)
     baseSig = sig.getCanonicalSignature();
 
-  if (baseSig || inversesAlreadyMangledDepth || suppressedInnermostDepth)
-    llvm::erase_if(inverses, [&](InverseRequirement const& inv) -> bool {
+  if (baseSig || inversesAlreadyMangledDepth || suppressedInnermostDepth ||
+      allowedInverses != InvertibleProtocolSet::allKnown()) {
+    llvm::erase_if(inverses, [&](InverseRequirement const &inv) -> bool {
+      // Drop inverses that aren't to be mangled due to @_preInverseGenerics.
+      if (!allowedInverses.contains(inv.getKind()))
+        return true;
+
       // Drop inverses that aren't applicable in the nested / child signature,
       // because of an added requirement.
       if (baseSig && baseSig->requiresProtocol(inv.subject, inv.protocol))
         return true;
 
-      auto gp = inv.subject->castTo<GenericTypeParamType>();
+      auto gp = inv.subject->getRootGenericParam();
 
       // Remove inverses that were either already mangled for this entity,
       // or chosen not to be included in the output.
@@ -2970,6 +2986,7 @@ static void reconcileInverses(
 
       return false;
     });
+  }
 
   // Sort inverse requirements for stability.
   llvm::array_pod_sort(
@@ -3159,7 +3176,6 @@ void ASTMangler::appendAnyGenericType(const GenericTypeDecl *decl,
         return false;
     }
 
-    auto *nominal = dyn_cast<NominalTypeDecl>(decl);
     auto namedDecl = getClangDeclForMangling(decl);
     if (!namedDecl) {
       if (auto typedefType = getTypeDefForCXXCFOptionsDefinition(decl)) {
@@ -3196,7 +3212,7 @@ void ASTMangler::appendAnyGenericType(const GenericTypeDecl *decl,
       // `ClassTemplateSpecializationDecl`'s name does not include information about
       // template arguments, and in order to prevent name clashes we use the
       // name of the Swift decl which does include template arguments.
-      appendIdentifier(nominal->getName().str(),
+      appendIdentifier(decl->getName().str(),
                        /*allowRawIdentifiers=*/false);
     } else {
       appendIdentifier(namedDecl->getName());
@@ -3215,14 +3231,15 @@ void ASTMangler::appendAnyGenericType(const GenericTypeDecl *decl,
       // imported as a Swift enum.
       appendOperator("V");
     } else if (isa<clang::TypedefNameDecl>(namedDecl) ||
-               isa<clang::ObjCCompatibleAliasDecl>(namedDecl)) {
+               isa<clang::ObjCCompatibleAliasDecl>(namedDecl) ||
+               isa<clang::NamespaceAliasDecl>(namedDecl)) {
       appendOperator("a");
     } else if (isa<clang::NamespaceDecl>(namedDecl)) {
       // Note: Namespaces are not really enums, but since namespaces are
       // imported as enums, be consistent.
       appendOperator("O");
     } else if (isa<clang::ClassTemplateDecl>(namedDecl)) {
-      appendIdentifier(nominal->getName().str(),
+      appendIdentifier(decl->getName().str(),
                        /*allowRawIdentifiers=*/false);
     } else {
       llvm_unreachable("unknown imported Clang type");
@@ -3329,16 +3346,21 @@ void ASTMangler::appendFunctionType(AnyFunctionType *fn, GenericSignature sig,
     return appendOperator("XB");
   case AnyFunctionType::Representation::Thin:
     return appendOperator("Xf");
-  case AnyFunctionType::Representation::Swift:
-    if (isAutoClosure) {
-      if (fn->isNoEscape())
-        return appendOperator("XK");
-      else
-        return appendOperator("XA");
-    } else if (fn->isNoEscape()) {
-      return appendOperator("XE");
-    }
+  case AnyFunctionType::Representation::Swift: {
+    // Execution semantics are a suffix of the function kind, except for
+    // escaping closures, where they are the function kind.
+    StringRef semantics;
+    if (auto fnSemantics = fn->getExecutionSemantics())
+      semantics = *fnSemantics == ExecutionSemantics::AtMostOnce ? "Oo" : "O";
+
+    if (isAutoClosure)
+      return appendOperator(fn->isNoEscape() ? "XK" : "XA", semantics);
+    if (fn->isNoEscape())
+      return appendOperator("XE", semantics);
+    if (!semantics.empty())
+      return appendOperator("X", semantics);
     return appendOperator("c");
+  }
 
   case AnyFunctionType::Representation::CFunctionPointer:
     if (mangleClangType) {
@@ -3375,7 +3397,12 @@ void ASTMangler::appendFunctionSignature(AnyFunctionType *fn,
                            forDecl ? fn->getLifetimeDependenceForResult(forDecl)
                                    : std::nullopt,
                            forDecl);
+  if (fn->isCoroutine()) {
+    appendFunctionYieldTypes(fn, fn->getYields(), sig, forDecl, isRecursedInto);
+    appendOperator("Xy");
+  }
   appendFunctionInputType(fn, fn->getParams(), sig, forDecl, isRecursedInto);
+
   if (fn->isAsync())
     appendOperator("Ya");
   if (fn->isSendable())
@@ -3432,32 +3459,6 @@ void ASTMangler::appendFunctionSignature(AnyFunctionType *fn,
   }
 }
 
-ParamSpecifier swift::getDefaultParamSpecifier(const ValueDecl *forDecl) {
-  // `consuming` is the default ownership for initializers and setters.
-  // Everything else defaults to borrowing.
-  if (!forDecl) {
-    return ParamSpecifier::Borrowing;
-  }
-  auto forFuncDecl = dyn_cast<AbstractFunctionDecl>(forDecl);
-  if (!forFuncDecl) {
-    return ParamSpecifier::Borrowing;
-  }
-  
-  if (isa<ConstructorDecl>(forFuncDecl)) {
-    return ParamSpecifier::Consuming;
-  } else if (auto accessor = dyn_cast<AccessorDecl>(forFuncDecl)) {
-    switch (accessor->getAccessorKind()) {
-    case AccessorKind::Modify:
-    case AccessorKind::Set:
-      return ParamSpecifier::Consuming;
-    default:
-      return ParamSpecifier::Borrowing;
-    }
-  }
-  
-  return ParamSpecifier::Borrowing;
-}
-
 static ParameterTypeFlags
 getParameterFlagsForMangling(ParameterTypeFlags flags,
                              ParamSpecifier defaultSpecifier,
@@ -3498,6 +3499,7 @@ getParameterFlagsForMangling(ParameterTypeFlags flags,
       return flags.withOwnershipSpecifier(ParamSpecifier::Default);
     return flags;
   }
+  llvm_unreachable("covered switch");
 }
 
 void ASTMangler::appendFunctionInputType(
@@ -3553,6 +3555,48 @@ void ASTMangler::appendFunctionInputType(
           sig, nullptr);
       appendListSeparator(isFirstParam);
       paramIndex++;
+    }
+    appendOperator("t");
+    break;
+  }
+}
+
+void ASTMangler::appendFunctionYieldTypes(
+    AnyFunctionType *fnType, ArrayRef<AnyFunctionType::Yield> yields,
+    GenericSignature sig, const ValueDecl *forDecl, bool isRecursedInto) {
+  auto defaultSpecifier = getDefaultParamSpecifier(forDecl);
+
+  switch (yields.size()) {
+  case 0:
+    appendOperator("y");
+    break;
+
+  case 1: {
+    const auto &yield = yields.front();
+    auto type = yield.getType();
+
+    // TODO: decide on lifetime dependencies for yields
+    if (!type->is<TupleType>()) {
+      appendParameterTypeListElement(
+          Identifier(), type,
+          getParameterFlagsForMangling(yield.getFlags().asParamFlags(),
+                                       defaultSpecifier, isRecursedInto),
+          std::nullopt, sig, nullptr);
+      break;
+    }
+
+    LLVM_FALLTHROUGH;
+  }
+
+  default:
+    bool isFirstYield = true;
+    for (auto [index, yield] : llvm::enumerate(yields)) {
+      appendParameterTypeListElement(
+          Identifier(), yield.getType(),
+          getParameterFlagsForMangling(yield.getFlags().asParamFlags(),
+                                       defaultSpecifier, isRecursedInto),
+          std::nullopt, sig, nullptr);
+      appendListSeparator(isFirstYield);
     }
     appendOperator("t");
     break;
@@ -3702,14 +3746,10 @@ void ASTMangler::gatherGenericSignatureParts(GenericSignature sig,
   auto &inverseReqs = parts.inverses;
   canSig->getRequirementsWithInverses(reqs, inverseReqs);
 
-  // Process inverses relative to the base entity's signature.
-  if (AllowInverses) {
-    // Simplify and canonicalize inverses.
-    reconcileInverses(inverseReqs, base.getSignature(), base.getDepth(),
-                      base.getSuppressedInnermostInversesDepth());
-  } else {
-    inverseReqs.clear();
-  }
+  // Simplify and canonicalize the inverses.
+  reconcileInverses(inverseReqs, base.getSignature(), AllowedInverses,
+                    base.getDepth(),
+                    base.getSuppressedInnermostInversesDepth());
   base.setDepth(canSig->getMaxDepth());
 
   unsigned &initialParamDepth = parts.initialParamDepth;
@@ -3807,6 +3847,11 @@ void ASTMangler::appendRequirement(const Requirement &reqt,
 
   switch (reqt.getKind()) {
   case RequirementKind::Layout:
+    // For now, we erase AnyReference at runtime,
+    // just like we do for marker protocols.
+    if (!AllowMarkerProtocols &&
+        reqt.getLayoutConstraint()->isObjectReference())
+      return;
     break;
   case RequirementKind::Conformance: {
     // If we don't allow marker protocols but we have one here, skip it.
@@ -4034,7 +4079,7 @@ ASTMangler::dropProtocolsFromAssociatedTypes(Type type,
   if (!OptimizeProtocolNames || !sig)
     return type;
 
-  if (!type->hasDependentMember())
+  if (!type->hasTypeParameter())
     return type;
 
   return type.transformRec([&](TypeBase *t) -> std::optional<Type> {
@@ -4126,14 +4171,14 @@ void ASTMangler::appendDefaultArgumentEntity(const DeclContext *func,
 }
 
 void ASTMangler::appendInitializerEntity(const VarDecl *var) {
-  llvm::SaveAndRestore X(AllowInverses, inversesAllowed(var));
+  llvm::SaveAndRestore X(AllowedInverses, inversesAllowed(var));
   BaseEntitySignature base(var);
   appendEntity(var, base, "vp", var->isStatic());
   appendOperator("fi");
 }
 
 void ASTMangler::appendBackingInitializerEntity(const VarDecl *var) {
-  llvm::SaveAndRestore X(AllowInverses, inversesAllowed(var));
+  llvm::SaveAndRestore X(AllowedInverses, inversesAllowed(var));
   BaseEntitySignature base(var);
   appendEntity(var, base, "vp", var->isStatic());
   appendOperator("fP");
@@ -4141,14 +4186,14 @@ void ASTMangler::appendBackingInitializerEntity(const VarDecl *var) {
 
 void ASTMangler::appendPropertyWrappedFieldInitAccessorEntity(
     const VarDecl *var) {
-  llvm::SaveAndRestore X(AllowInverses, inversesAllowed(var));
+  llvm::SaveAndRestore X(AllowedInverses, inversesAllowed(var));
   BaseEntitySignature base(var);
   appendEntity(var, base, "vp", var->isStatic());
   appendOperator("fF");
 }
 
 void ASTMangler::appendInitFromProjectedValueEntity(const VarDecl *var) {
-  llvm::SaveAndRestore X(AllowInverses, inversesAllowed(var));
+  llvm::SaveAndRestore X(AllowedInverses, inversesAllowed(var));
   BaseEntitySignature base(var);
   appendEntity(var, base, "vp", var->isStatic());
   appendOperator("fW");
@@ -4217,8 +4262,9 @@ CanType ASTMangler::getDeclTypeForMangling(
         isa<SubscriptDecl>(decl)) {
       // FIXME: Verify ExtInfo state is correct, not working by accident.
       CanFunctionType::ExtInfo info;
-      return CanFunctionType::get({AnyFunctionType::Param(C.TheErrorType)},
-                                  C.TheErrorType, info);
+      return CanFunctionType::get(
+          {AnyFunctionType::Param::bodyAccess(C.TheErrorType)},
+          /* yields */ {}, C.TheErrorType, info);
     }
     return C.TheErrorType;
   }
@@ -4226,8 +4272,12 @@ CanType ASTMangler::getDeclTypeForMangling(
   // If this declaration predates concurrency, adjust its type to not
   // contain type features that were not available pre-concurrency. This
   // cannot alter the ABI in any way.
-  if (decl->preconcurrency()) {
-    ty = ty->stripConcurrency(/*recurse=*/true, /*dropGlobalActor=*/true);
+  //
+  // `dropIsolation` is set here as a workaround because `dropGlobalActor`
+  // used to call `withoutIsolation` unconditionally before.
+  if (decl->preconcurrencyIncludingInferred()) {
+    ty = ty->stripConcurrency(/*recurse=*/true, /*dropGlobalActor=*/true,
+                              /*dropIsolation=*/true);
   }
 
   // Map any local archetypes out of context.
@@ -4238,8 +4288,8 @@ CanType ASTMangler::getDeclTypeForMangling(
   if (auto gft = dyn_cast<GenericFunctionType>(canTy)) {
     genericSig = gft.getGenericSignature();
 
-    canTy = CanFunctionType::get(gft.getParams(), gft.getResult(),
-                                 gft->getExtInfo());
+    canTy = CanFunctionType::get(gft.getParams(), gft.getYields(),
+                                 gft.getResult(), gft->getExtInfo());
   }
 
   if (!canTy->hasError()) {
@@ -4441,7 +4491,17 @@ ASTMangler::appendProtocolConformance(const ProtocolConformance *conformance) {
       conformance->getDeclContext()->getModuleScopeContext();
   Mod = topLevelSubcontext->getParentModule();
 
-  auto conformingType = conformance->getType();
+  Type conformingType;
+  if (isa<NormalProtocolConformance>(conformance) &&
+      conformance->isReparented()) {
+    // Note: The conforming type of a reparented conformance used to be the
+    // protocol, but that interacted badly with type substitution. Instead
+    // we set the conforming type to be the Self type parameter, but that
+    // requires a special case here to maintain the previous mangling.
+    conformingType = conformance->getDeclContext()->getDeclaredInterfaceType();
+  } else {
+    conformingType = conformance->getType();
+  }
   appendType(conformingType->getCanonicalType(), nullptr);
 
   appendProtocolName(conformance->getProtocol());
@@ -4587,10 +4647,10 @@ void ASTMangler::appendAnyProtocolConformance(
                                            CanType conformingType,
                                            ProtocolConformanceRef conformance) {
   // If we have a conformance to a marker protocol but we aren't allowed to
-  // emit marker protocols, skip it.
-  if (!AllowMarkerProtocols &&
-      conformance.getProtocol()->isMarkerProtocol())
-    return;
+  // emit marker protocols, it's too late. The caller should have handled this,
+  // because otherwise they don't know if they should emit a list separator or
+  // not.
+  ASSERT(AllowMarkerProtocols || !conformance.getProtocol()->isMarkerProtocol());
 
   // While all invertible protocols are marker protocols, do not mangle them
   // as a dependent conformance. See `conformanceRequirementIndex` which skips
@@ -4651,7 +4711,7 @@ void ASTMangler::appendConcreteProtocolConformance(
 
   // Conditional conformance requirements.
   bool firstRequirement = true;
-  forEachConditionalConformance(conformance,
+  forEachConditionalConformance(conformance, AllowMarkerProtocols,
     [&](Type substType, ProtocolConformanceRef substConf) -> bool {
       if (substType->hasArchetype())
         substType = substType->mapTypeOutOfEnvironment();
@@ -4704,6 +4764,9 @@ void ASTMangler::appendOpParamForLayoutConstraint(LayoutConstraint layout) {
     break;
   case LayoutConstraintKind::NativeRefCountedObject:
     appendOperatorParam("N");
+    break;
+  case LayoutConstraintKind::ObjectReference:
+    appendOperatorParam("O");
     break;
   case LayoutConstraintKind::Class:
     appendOperatorParam("C");
@@ -4813,7 +4876,8 @@ void ASTMangler::appendDistributedThunk(
     auto M = thunk->getModuleContext();
 
     SmallVector<ValueDecl *, 1> stubClassLookupResults;
-    Context.lookupInModule(M, llvm::Twine("$", P->getNameStr()).str(), stubClassLookupResults);
+    Context.lookupInModule(M, getDistributedResolvableProtocolStubName(P).str(),
+                           stubClassLookupResults);
 
     assert(stubClassLookupResults.size() <= 1 && "Found multiple distributed stub types!");
     if (stubClassLookupResults.size() > 0) {
@@ -4919,6 +4983,7 @@ void ASTMangler::appendMacroExpansionContext(
   }
 
   SourceManager &sourceMgr = Context.SourceMgr;
+  auto bufferID = sourceMgr.findBufferContainingLoc(loc);
 
   auto appendMacroExpansionLoc = [&]() {
     appendIdentifier(origDC->getParentModule()->getName().str());
@@ -4926,11 +4991,10 @@ void ASTMangler::appendMacroExpansionContext(
     auto *SF = origDC->getParentSourceFile();
     appendIdentifier(llvm::sys::path::filename(SF->getFilename()), /*allowRawIdentifiers=*/false);
 
-    auto lineColumn = sourceMgr.getLineAndColumnInBuffer(loc);
+    auto lineColumn = sourceMgr.getLineAndColumnInBuffer(loc, bufferID);
     appendOperator("fMX", Index(lineColumn.first), Index(lineColumn.second));
   };
 
-  auto bufferID = sourceMgr.findBufferContainingLoc(loc);
   auto generatedSourceInfo = sourceMgr.getGeneratedSourceInfo(bufferID);
   if (!generatedSourceInfo) {
     return appendMacroExpansionLoc();
@@ -4954,6 +5018,7 @@ void ASTMangler::appendMacroExpansionContext(
   case GeneratedSourceInfo::ReplacedFunctionBody:
   case GeneratedSourceInfo::DefaultArgument:
   case GeneratedSourceInfo::AttributeFromClang:
+  case GeneratedSourceInfo::SyntheticMacro:
     return appendMacroExpansionLoc();
   }
   
@@ -4966,7 +5031,7 @@ void ASTMangler::appendMacroExpansionContext(
   {
     auto parent = ASTNode::getFromOpaqueValue(generatedSourceInfo->astNode);
     if (auto expr =
-            cast_or_null<MacroExpansionExpr>(parent.dyn_cast<Expr *>())) {
+            cast_or_null<MacroExpansionExpr>(dyn_cast<Expr *>(parent))) {
       outerExpansionLoc = expr->getLoc();
       baseName = expr->getMacroName().getBaseName();
       discriminator = expr->getDiscriminator();
@@ -5006,6 +5071,7 @@ void ASTMangler::appendMacroExpansionContext(
   case GeneratedSourceInfo::ReplacedFunctionBody:
   case GeneratedSourceInfo::DefaultArgument:
   case GeneratedSourceInfo::AttributeFromClang:
+  case GeneratedSourceInfo::SyntheticMacro:
     llvm_unreachable("Exited above");
   }
 
@@ -5085,6 +5151,7 @@ static StringRef getPrivateDiscriminatorIfNecessary(
     return getPrivateDiscriminatorIfNecessary(
         cast<Decl>(cast<MacroExpansionDecl>(expansion)));
   }
+  llvm_unreachable("covered switch");
 }
 
 void
@@ -5174,7 +5241,7 @@ struct CastInfo<To, const DeclOrEnclosingContext>
 } // end namespace llvm
 
 const DeclContext *DeclOrEnclosingContext::getEnclosingContext() const {
-  if (auto decl = dyn_cast<const Decl *>()) {
+  if (auto decl = llvm::dyn_cast<const Decl *>(*this)) {
     return decl->getDeclContext();
   }
 
@@ -5227,7 +5294,7 @@ std::string ASTMangler::mangleAttachedMacroExpansion(
     auto precheckedMangleContext =
         getPrecheckedLocalContextDiscriminator(Context, decl, name);
     if (auto mangleDecl = dyn_cast_or_null<ValueDecl>(
-            precheckedMangleContext.first.dyn_cast<const Decl *>())) {
+            dyn_cast<const Decl *>(precheckedMangleContext.first))) {
       appendContextOf(mangleDecl, nullBase);
     } else {
       appendContext(
@@ -5326,6 +5393,9 @@ void ASTMangler::extractExistentialInverseRequirements(
     return;
 
   for (auto ip : PCT->getInverses()) {
+    if (!AllowedInverses.contains(ip))
+      continue;
+
     auto *proto = Context.getProtocol(getKnownProtocolKind(ip));
     assert(proto);
     ASSERT(!getABIDecl(proto) && "can't use @abi on inverse protocols");
@@ -5345,8 +5415,7 @@ void ASTMangler::gatherExistentialRequirements(
     for (auto memberTy : compositionTy->getMembers())
       gatherExistentialRequirements(reqs, inverses, memberTy);
 
-    if (AllowInverses)
-      extractExistentialInverseRequirements(inverses, compositionTy);
+    extractExistentialInverseRequirements(inverses, compositionTy);
   }
 }
 
@@ -5484,7 +5553,8 @@ ASTMangler::BaseEntitySignature::BaseEntitySignature(const Decl *decl)
     case DeclKind::PrefixOperator:
     case DeclKind::PostfixOperator:
     case DeclKind::MacroExpansion:
-    case DeclKind::Using:
+    case DeclKind::FileDefault:
+    case DeclKind::HiddenTypeLayoutInfo:
       break;
     };
   }

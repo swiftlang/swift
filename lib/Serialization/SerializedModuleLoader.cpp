@@ -14,20 +14,19 @@
 #include "ModuleFile.h"
 #include "ModuleFileSharedCore.h"
 #include "swift/AST/ASTContext.h"
+#include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/DiagnosticsSema.h"
 #include "swift/AST/ImportCache.h"
 #include "swift/AST/Module.h"
 #include "swift/AST/ModuleDependencies.h"
 #include "swift/AST/PluginLoader.h"
-#include "swift/Basic/Assertions.h"
-#include "swift/Basic/Defer.h"
 #include "swift/Basic/FileTypes.h"
 #include "swift/Basic/Platform.h"
-#include "swift/Basic/STLExtras.h"
 #include "swift/Basic/SourceManager.h"
 #include "swift/Basic/Version.h"
 #include "swift/Frontend/ModuleInterfaceLoader.h"
 #include "swift/Option/Options.h"
+#include "swift/Parse/ParseVersion.h"
 #include "swift/Serialization/Validation.h"
 
 #include "llvm/Option/OptTable.h"
@@ -35,7 +34,6 @@
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/Support/Debug.h"
-#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/VersionTuple.h"
 #include "llvm/TargetParser/Host.h"
 #include "llvm/Support/MemoryBuffer.h"
@@ -333,6 +331,8 @@ std::optional<std::string> SerializedModuleLoaderBase::invalidModuleReason(seria
     return "target platform newer than current platform";
   case Status::SDKMismatch:
     return "SDK does not match";
+  case Status::EmbeddedMismatch:
+      return "mixes Embedded Swift and non-embedded Swift";
   case Status::Valid:
     return std::nullopt;
   }
@@ -342,7 +342,8 @@ std::optional<std::string> SerializedModuleLoaderBase::invalidModuleReason(seria
 llvm::ErrorOr<std::vector<ScannerImportStatementInfo>>
 SerializedModuleLoaderBase::getMatchingPackageOnlyImportsOfModule(
     Twine modulePath, bool isFramework,
-    StringRef SDKName, const llvm::Triple &target, StringRef packageName,
+    StringRef SDKName, const llvm::Triple &target, bool isEmbedded,
+    StringRef packageName,
     llvm::vfs::FileSystem *fileSystem, PathObfuscator &recoverer) {
   auto moduleBuf = fileSystem->getBufferForFile(modulePath);
   if (!moduleBuf)
@@ -353,7 +354,7 @@ SerializedModuleLoaderBase::getMatchingPackageOnlyImportsOfModule(
   std::shared_ptr<const ModuleFileSharedCore> loadedModuleFile;
   serialization::ValidationInfo loadInfo = ModuleFileSharedCore::load(
       "", "", std::move(moduleBuf.get()), nullptr, nullptr, isFramework,
-      SDKName, target, recoverer, loadedModuleFile);
+      SDKName, target, isEmbedded, recoverer, loadedModuleFile);
 
   if (loadedModuleFile->getModulePackageName() != packageName)
     return importedModuleNames;
@@ -733,7 +734,8 @@ bool SerializedModuleLoaderBase::findModule(
     std::unique_ptr<llvm::MemoryBuffer> *moduleDocBuffer,
     std::unique_ptr<llvm::MemoryBuffer> *moduleSourceInfoBuffer,
     std::string *cacheKey, bool isCanImportLookup,
-    bool isTestableDependencyLookup, bool &isFramework, bool &isSystemModule) {
+    bool isTestableDependencyLookup, bool &isFramework, bool &isSystemModule,
+    bool isSourceCanImport) {
   // Find a module with an actual, physical name on disk, in case
   // -module-alias is used (otherwise same).
   //
@@ -790,7 +792,12 @@ bool SerializedModuleLoaderBase::findModule(
 
     // We can only get here if all targetFileNamePairs failed with
     // 'std::errc::no_such_file_or_directory'.
-    if (firstAbsoluteBaseName &&
+    //
+    // A side-effect-free `canImport` probe (e.g. the secondary `#if`-region
+    // walk that resolves `@diagnose`) isn't the canonical source `canImport` so
+    // don't diagnose for it. Emitting was recursing through `#if` evaluation.
+    const bool isCanImportProbe = isCanImportLookup && !isSourceCanImport;
+    if (firstAbsoluteBaseName && !isCanImportProbe &&
         handlePossibleTargetMismatch(moduleID.Loc, moduleName,
                                      *firstAbsoluteBaseName, isCanImportLookup))
       return SearchResult::Error;
@@ -952,6 +959,7 @@ LoadedFile *SerializedModuleLoaderBase::loadAST(
       std::move(moduleInputBuffer), std::move(moduleDocInputBuffer),
       std::move(moduleSourceInfoInputBuffer), isFramework,
       Ctx.LangOpts.SDKName, Ctx.LangOpts.Target,
+      Ctx.LangOpts.hasFeature(Feature::Embedded),
       Ctx.SearchPathOpts.DeserializedPathRecoverer, loadedModuleFileCore);
   SerializedASTFile *fileUnit = nullptr;
 
@@ -983,12 +991,16 @@ LoadedFile *SerializedModuleLoaderBase::loadAST(
       M.setABIName(Ctx.getIdentifier(loadedModuleFile->getModuleABIName()));
     if (!loadedModuleFile->getPublicModuleName().empty())
       M.setPublicModuleName(Ctx.getIdentifier(loadedModuleFile->getPublicModuleName()));
+    if (!loadedModuleFile->getOSLogStringSectionName().empty())
+      Ctx.LangOpts.OSLogStringSectionName = loadedModuleFile->getOSLogStringSectionName();
     if (loadedModuleFile->isConcurrencyChecked())
       M.setIsConcurrencyChecked();
     if (loadedModuleFile->strictMemorySafety())
       M.setStrictMemorySafety();
-    if (loadedModuleFile->deferredCodeGen())
-      M.setDeferredCodeGen();
+    M.setCodeGenerationModel(loadedModuleFile->codeGenerationModel());
+    if (loadedModuleFile->isAggressiveCMOEnabled())
+      M.setAggressiveCMOEnabled();
+    M.setStoredLibraryLevel(loadedModuleFile->getLibraryLevel());
     if (loadedModuleFile->hasCxxInteroperability()) {
       M.setHasCxxInteroperability();
       M.setCXXStdlibKind(loadedModuleFile->getCXXStdlibKind());
@@ -1067,18 +1079,6 @@ LoadedFile *SerializedModuleLoaderBase::loadAST(
   if (M.hasHermeticSealAtLink() && !Ctx.LangOpts.HermeticSealAtLink) {
     Ctx.Diags.diagnose(diagLoc.value_or(SourceLoc()),
                        diag::need_hermetic_seal_to_import_module, M.getName());
-  }
-
-  if (M.isEmbeddedSwiftModule() &&
-      !Ctx.LangOpts.hasFeature(Feature::Embedded)) {
-    Ctx.Diags.diagnose(diagLoc.value_or(SourceLoc()),
-                       diag::cannot_import_embedded_module, M.getName());
-  }
-
-  if (!M.isEmbeddedSwiftModule() &&
-      Ctx.LangOpts.hasFeature(Feature::Embedded)) {
-    Ctx.Diags.diagnose(diagLoc.value_or(SourceLoc()),
-                       diag::cannot_import_non_embedded_module, M.getName());
   }
 
   // Non-resilient modules built with C++ interoperability enabled
@@ -1225,11 +1225,20 @@ void swift::serialization::diagnoseSerializedASTLoadFailure(
     break;
   }
 
-  case serialization::Status::SDKMismatch:
+  case serialization::Status::SDKMismatch: {
     auto currentSDK = Ctx.LangOpts.SDKName;
     auto moduleSDK = loadInfo.sdkName;
     Ctx.Diags.diagnose(diagLoc, diag::serialization_sdk_mismatch,
                        ModuleName, moduleSDK, currentSDK, moduleBufferID);
+    break;
+  }
+
+  case serialization::Status::EmbeddedMismatch:
+    Ctx.Diags.diagnose(diagLoc,
+                       Ctx.LangOpts.hasFeature(Feature::Embedded)
+                         ? diag::cannot_import_non_embedded_module
+                         : diag::cannot_import_embedded_module,
+                       ModuleName);
     break;
   }
 }
@@ -1250,6 +1259,7 @@ void swift::serialization::diagnoseSerializedASTLoadFailureTransitive(
   case serialization::Status::TargetIncompatible:
   case serialization::Status::TargetTooNew:
   case serialization::Status::SDKMismatch:
+  case serialization::Status::EmbeddedMismatch:
     llvm_unreachable("status not handled by "
         "diagnoseSerializedASTLoadFailureTransitive");
 
@@ -1451,10 +1461,11 @@ bool swift::extractCompilerFlagsFromInterface(
 }
 
 llvm::VersionTuple
-swift::extractUserModuleVersionFromInterface(StringRef moduleInterfacePath) {
+swift::extractUserModuleVersionFromInterface(StringRef moduleInterfacePath,
+                                             llvm::vfs::FileSystem &FS) {
   llvm::VersionTuple result;
   // Read the interface file and extract its compiler arguments line
-  if (auto file = llvm::MemoryBuffer::getFile(moduleInterfacePath)) {
+  if (auto file = FS.getBufferForFile(moduleInterfacePath)) {
     llvm::BumpPtrAllocator alloc;
     llvm::StringSaver argSaver(alloc);
     SmallVector<const char*, 8> args;
@@ -1464,11 +1475,8 @@ swift::extractUserModuleVersionFromInterface(StringRef moduleInterfacePath) {
       // Check the version number specified via -user-module-version.
       StringRef current(args[I]), next(args[I + 1]);
       if (current == "-user-module-version") {
-        // Sanitize versions that are too long
-        while(next.count('.') > 3) {
-          next = next.rsplit('.').first;
-        }
-        result.tryParse(next);
+        if (auto version = VersionParser::parseUserModuleVersion(next))
+          result = *version;
         break;
       }
     }
@@ -1484,6 +1492,7 @@ std::unique_ptr<llvm::MemoryBuffer> swift::extractEmbeddedBridgingHeaderContent(
       "", "", std::move(file), nullptr, nullptr, false,
       Context.LangOpts.SDKName,
       Context.LangOpts.Target,
+      Context.LangOpts.hasFeature(Feature::Embedded),
       Context.SearchPathOpts.DeserializedPathRecoverer,
       loadedModuleFile);
 
@@ -1496,7 +1505,7 @@ std::unique_ptr<llvm::MemoryBuffer> swift::extractEmbeddedBridgingHeaderContent(
 
 bool SerializedModuleLoaderBase::canImportModule(
     ImportPath::Module path, SourceLoc loc, ModuleVersionInfo *versionInfo,
-    bool isTestableDependencyLookup) {
+    bool isTestableDependencyLookup, bool isSourceCanImport) {
   // FIXME: Swift submodules?
   if (path.hasSubmodule())
     return false;
@@ -1514,7 +1523,7 @@ bool SerializedModuleLoaderBase::canImportModule(
                  /*moduleDocBuffer=*/nullptr,
                  /*moduleSourceInfoBuffer=*/nullptr, /*cacheKey=*/nullptr,
                  /*isCanImportLookup=*/true, isTestableDependencyLookup,
-                 isFramework, isSystemModule);
+                 isFramework, isSystemModule, isSourceCanImport);
   // If we cannot find the module, don't continue.
   if (!found)
     return false;
@@ -1524,8 +1533,8 @@ bool SerializedModuleLoaderBase::canImportModule(
     if (!versionInfo)
       return true;
 
-    auto moduleVersion =
-        extractUserModuleVersionFromInterface(moduleInterfaceSourcePath);
+    auto moduleVersion = extractUserModuleVersionFromInterface(
+        moduleInterfaceSourcePath, *Ctx.SourceMgr.getFileSystem());
 
     // If version is requested and found in interface, return the version.
     // Otherwise fallback to binary module handling.
@@ -1537,9 +1546,11 @@ bool SerializedModuleLoaderBase::canImportModule(
   }
 
   if (moduleInputBuffer) {
+    serialization::ExtendedValidationInfo extInfo;
     auto metaData = serialization::validateSerializedAST(
         moduleInputBuffer->getBuffer(),
-        Ctx.LangOpts.SDKName);
+        Ctx.LangOpts.SDKName, &extInfo, nullptr, nullptr, nullptr, nullptr,
+        std::nullopt, Ctx.LangOpts.hasFeature(Feature::Embedded));
 
     // If we only found binary module, make sure that is valid.
     if (metaData.status != serialization::Status::Valid &&
@@ -1568,7 +1579,7 @@ bool SerializedModuleLoaderBase::canImportModule(
 
 bool MemoryBufferSerializedModuleLoader::canImportModule(
     ImportPath::Module path, SourceLoc loc, ModuleVersionInfo *versionInfo,
-    bool isTestableDependencyLookup) {
+    bool isTestableDependencyLookup, bool isSourceCanImport) {
   // FIXME: Swift submodules?
   if (path.hasSubmodule())
     return false;
@@ -1586,6 +1597,34 @@ bool MemoryBufferSerializedModuleLoader::canImportModule(
   return true;
 }
 
+bool SerializedModuleLoaderBase::shouldSkipNonEmbeddedModuleWithClangModule(
+    ImportPath::Module path, const llvm::MemoryBuffer &moduleBuffer) {
+  if (!Ctx.LangOpts.hasFeature(Feature::Embedded))
+    return false;
+
+  // Only skip modules that were built without Embedded Swift.
+  serialization::ExtendedValidationInfo extendedInfo;
+  auto info = serialization::validateSerializedAST(
+      moduleBuffer.getBuffer(), Ctx.LangOpts.SDKName, &extendedInfo,
+      /*dependencies=*/nullptr, /*searchPaths=*/nullptr,
+      /*explicitSwiftModuleMap=*/nullptr, /*explicitClangModuleMap=*/nullptr,
+      /*target=*/std::nullopt, /*isEmbedded=*/true);
+  if (info.status != serialization::Status::EmbeddedMismatch)
+    return false;
+
+  // A non-embedded Swift module can never be imported in Embedded Swift. If
+  // there is a Clang module with the same name, the Swift module is an overlay
+  // on it, so ignore the overlay and use the Clang module by itself.
+  auto clangLoader = Ctx.getClangModuleLoader();
+  if (!clangLoader)
+    return false;
+
+  return clangLoader->canImportModule(path, SourceLoc(),
+                                      /*versionInfo=*/nullptr,
+                                      /*isTestableImport=*/false,
+                                      /*isSourceCanImport=*/false);
+}
+
 ModuleDecl *
 SerializedModuleLoaderBase::loadModule(SourceLoc importLoc,
                                        ImportPath::Module path,
@@ -1595,6 +1634,9 @@ SerializedModuleLoaderBase::loadModule(SourceLoc importLoc,
     return nullptr;
 
   auto moduleID = path[0];
+  if (SkippedNonEmbeddedModules.contains(moduleID.Item))
+    return nullptr;
+
   bool isFramework = false;
   bool isSystemModule = false;
 
@@ -1611,11 +1653,19 @@ SerializedModuleLoaderBase::loadModule(SourceLoc importLoc,
                   &moduleSourceInfoInputBuffer, &cacheKey,
                   /*isCanImportLookup=*/false,
                   /*isTestableDependencyLookup=*/false, isFramework,
-                  isSystemModule)) {
+                  isSystemModule, /*isSourceCanImport=*/false)) {
     return nullptr;
   }
 
   assert(moduleInputBuffer);
+
+  if (shouldSkipNonEmbeddedModuleWithClangModule(path, *moduleInputBuffer)) {
+    SkippedNonEmbeddedModules.insert(moduleID.Item);
+    Ctx.Diags.diagnose(moduleID.Loc,
+                       diag::skipping_non_embedded_module_for_clang_module,
+                       moduleID.Item);
+    return nullptr;
+  }
 
   LoadedFile *file = nullptr;
   auto *M = ModuleDecl::create(moduleID.Item, Ctx,

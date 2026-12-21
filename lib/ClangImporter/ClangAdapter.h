@@ -20,7 +20,6 @@
 
 #include "swift/Basic/StringExtras.h"
 #include "clang/Basic/Specifiers.h"
-#include "llvm/ADT/SmallBitVector.h"
 #include <optional>
 
 #include "ImportName.h"
@@ -29,6 +28,7 @@ namespace clang {
 class ASTContext;
 class Decl;
 class DeclContext;
+class FunctionDecl;
 class MacroInfo;
 class Module;
 class NamedDecl;
@@ -41,7 +41,7 @@ class Sema;
 class SwiftNewTypeAttr;
 class Type;
 class TypedefNameDecl;
-}
+} // namespace clang
 
 // TODO: pull more off of the ImportImpl
 
@@ -87,6 +87,34 @@ getDefinitionForClangTypeDecl(const clang::Decl *D);
 /// returns \p D itself.
 const clang::Decl *
 getFirstNonLocalDecl(const clang::Decl *D);
+
+/// Among all redeclarations of \p fn, returns the one whose imported Swift
+/// signature is the most refined — i.e. carries the most nullability
+/// (\c _Nonnull) and bounds-safety (\c __sized_by / \c CountAttributedType)
+/// annotations across its return type and parameters.
+///
+/// A C function can have redeclarations across modules that import to different
+/// Swift signatures (e.g. a plain and a bounds-safe \c memcpy sharing one
+/// redeclaration chain). ClangImporter collapses the chain to a single Swift
+/// decl keyed by the canonical decl, so the choice of which redecl supplies the
+/// signature must be stable. Clang's "most recent" redecl is sensitive to
+/// module visitation order; selecting the most refined redecl instead is
+/// order-independent and matches the annotated signature that prebuilt
+/// \c .swiftinterface XRefs record.
+///
+/// Ties (including the common single-redecl case) resolve to \p fn itself.
+const clang::FunctionDecl *
+mostRefinedFunctionRedecl(const clang::FunctionDecl *fn);
+
+/// If \p D is instantiated from a template, returns the declaration it is
+/// instantiated from: the templated declaration for a specialization, or the
+/// member of the class template for a member of a specialization. Returns
+/// \c nullptr otherwise.
+///
+/// Unlike \c getTemplateInstantiationPattern() on the individual declaration
+/// kinds, this also handles class template specializations that are not
+/// instantiated yet and function templates that are not defined.
+const clang::Decl *getTemplateInstantiationPattern(const clang::Decl *D);
 
 /// Returns the module \p D comes from, or \c None if \p D does not have
 /// a valid associated module.
@@ -174,7 +202,7 @@ bool isUnavailableInSwift(const clang::Decl *decl, const PlatformAvailability *,
 /// applies to this parameter.
 OptionalTypeKind getParamOptionality(const clang::ParmVarDecl *param,
                                      bool knownNonNull);
-}
-}
+} // namespace importer
+} // namespace swift
 
 #endif

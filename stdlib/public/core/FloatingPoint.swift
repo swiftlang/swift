@@ -196,8 +196,8 @@ public protocol FloatingPoint: SignedNumeric, Strideable, Hashable
   /// - If the value you pass to `significand` is NaN, the result is NaN.
   ///
   /// For any floating-point value `x` of type `F`, the result of the following
-  /// is equal to `x`, with the distinction that the result is canonicalized
-  /// if `x` is in a noncanonical encoding:
+  /// is interchangeable with `x`, with the distinction that the result is
+  /// canonicalized if `x` is in a noncanonical encoding:
   ///
   ///     let x0 = F(sign: x.sign, exponent: x.exponent, significand: x.significand)
   ///
@@ -332,13 +332,17 @@ public protocol FloatingPoint: SignedNumeric, Strideable, Hashable
   /// 
   /// When measuring an angle in radians, π is equivalent to a half-turn.
   ///
-  /// This value is rounded toward zero to keep user computations with angles
-  /// from inadvertently ending up in the wrong quadrant. A type that conforms
-  /// to the `FloatingPoint` protocol provides the value for `pi` at its best
-  /// possible precision.
+  /// A type that conforms to the `FloatingPoint` protocol provides the
+  /// value for `pi` at its best possible precision.
+  ///
+  /// In older versions of the standard library (prior to Swift 6.5), this
+  /// value was documented to be rounded toward zero, rather than to nearest.
+  /// This was revised in SE-0552 Rounding of `Float.pi` (note that the only
+  /// concrete type in the standard library for which this distinction matters
+  /// is Float).
   ///
   ///     print(Double.pi)
-  ///     // Prints "3.14159265358979"
+  ///     // Prints "3.141592653589793"
   static var pi: Self { get }
 
   // NOTE: Rationale for "ulp" instead of "epsilon":
@@ -1098,7 +1102,7 @@ public protocol FloatingPoint: SignedNumeric, Strideable, Hashable
   /// [spec]: http://ieeexplore.ieee.org/servlet/opac?punumber=4610933
   ///
   /// - Parameter other: The value to compare with this value.
-  /// - Returns: `true` if `other` is greater than this value; otherwise,
+  /// - Returns: `true` if this value is less than or equal to `other`; otherwise,
   ///   `false`. If either this value or `other` is NaN, the result of this
   ///   method is `false`.
   func isLessThanOrEqualTo(_ other: Self) -> Bool
@@ -1263,6 +1267,11 @@ public enum FloatingPointSign: Int, Sendable {
     }
   }
 
+  /// Returns a Boolean value that indicates whether two values are equal.
+  ///
+  /// - Parameters:
+  ///   - a: A value to compare.
+  ///   - b: Another value to compare.
   @_transparent
   @inlinable
   public static func ==(a: FloatingPointSign, b: FloatingPointSign) -> Bool {
@@ -1522,7 +1531,7 @@ public protocol BinaryFloatingPoint: FloatingPoint, ExpressibleByFloatLiteral {
   /// - Parameter value: A floating-point value to be converted.
   init(_ value: Double)
 
-#if !(os(Windows) || os(Android) || ($Embedded && !os(Linux) && !(os(macOS) || os(iOS) || os(watchOS) || os(tvOS)))) && (arch(i386) || arch(x86_64))
+#if !(os(Windows) || os(Android) || ($Embedded && !os(Linux) && !os(anyAppleOS))) && (arch(i386) || arch(x86_64))
   /// Creates a new instance from the given value, rounded to the closest
   /// possible representation.
   ///
@@ -1933,7 +1942,7 @@ extension BinaryFloatingPoint {
         significandBitPattern:
           UInt64(truncatingIfNeeded: value.significandBitPattern))
       self = Self(value_)
-#if !(os(Windows) || os(Android) || ($Embedded && !os(Linux) && !(os(macOS) || os(iOS) || os(watchOS) || os(tvOS)))) && (arch(i386) || arch(x86_64))
+#if !(os(Windows) || os(Android) || ($Embedded && !os(Linux) && !os(anyAppleOS))) && (arch(i386) || arch(x86_64))
     case (15, 63):
       let value_ = value as? Float80 ?? Float80(
         sign: value.sign,

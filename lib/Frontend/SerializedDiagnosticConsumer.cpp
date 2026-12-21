@@ -19,7 +19,6 @@
 #include "swift/Frontend/SerializedDiagnosticConsumer.h"
 #include "swift/AST/DiagnosticConsumer.h"
 #include "swift/AST/DiagnosticsFrontend.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/LLVM.h"
 #include "swift/Basic/SourceManager.h"
 #include "swift/Frontend/PrintingDiagnosticConsumer.h"
@@ -33,6 +32,7 @@
 #include "llvm/ADT/SmallString.h"
 #include "llvm/Bitstream/BitstreamWriter.h"
 #include "llvm/Support/Mutex.h"
+#include "llvm/Support/VirtualFileSystem.h"
 
 using namespace swift;
 using namespace clang::serialized_diags;
@@ -138,7 +138,8 @@ public:
                                       llvm::sys::fs::OF_None));
     if (EC) {
       // Create a temporary diagnostics engine to print the error to stderr.
-      SourceManager dummyMgr;
+      SourceManager dummyMgr(
+          llvm::makeIntrusiveRefCnt<llvm::vfs::InMemoryFileSystem>());
       DiagnosticEngine DE(dummyMgr);
       PrintingDiagnosticConsumer PDC;
       DE.addConsumer(PDC);
@@ -376,10 +377,10 @@ unsigned SerializedDiagnosticConsumer::getEmitCategory(
 
 unsigned
 SerializedDiagnosticConsumer::emitDocumentationURL(const DiagnosticInfo &Info) {
-  if (Info.CategoryDocumentationURL.empty())
+  if (Info.getCategoryDocumentationURL().empty())
     return 0;
 
-  unsigned &recordID = State->Flags[Info.CategoryDocumentationURL];
+  unsigned &recordID = State->Flags[Info.getCategoryDocumentationURL()];
   if (recordID)
     return recordID;
 
@@ -388,9 +389,9 @@ SerializedDiagnosticConsumer::emitDocumentationURL(const DiagnosticInfo &Info) {
   RecordData Record;
   Record.push_back(RECORD_DIAG_FLAG);
   Record.push_back(recordID);
-  Record.push_back(Info.CategoryDocumentationURL.size());
+  Record.push_back(Info.getCategoryDocumentationURL().size());
   State->Stream.EmitRecordWithBlob(State->Abbrevs.get(RECORD_DIAG_FLAG), Record,
-                                   Info.CategoryDocumentationURL);
+                                   Info.getCategoryDocumentationURL());
   return recordID;
 }
 
@@ -641,9 +642,10 @@ emitDiagnosticMessage(SourceManager &SM,
   addLocToRecord(Loc, SM, filename, Record);
 
   // Emit the category.
-  if (!Info.Category.empty()) {
+  if (!Info.getCategoryName().empty()) {
     Record.push_back(
-        getEmitCategory(Info.Category, Info.CategoryDocumentationURL));
+        getEmitCategory(Info.getCategoryName(),
+                        Info.getCategoryDocumentationURL()));
   } else {
     Record.push_back(0);
   }

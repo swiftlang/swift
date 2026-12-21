@@ -10,6 +10,7 @@
 //
 //===----------------------------------------------------------------------===//
 // RUN: %target-run-simple-swiftgyb
+// RUN: %target-run-simple-swiftgyb(-language-mode 4)
 // REQUIRES: executable_test
 // REQUIRES: reflection
 
@@ -77,9 +78,7 @@ LazyTestSuite.test("Repeated")
 //===----------------------------------------------------------------------===//
 
 // Check that the generic parameter is called 'Element'.
-// FIXME: this should be extension CollectionOfOne.Iterator, but this needs
-// a fix to the compiler.
-extension IteratorOverOne where Element : TestProtocol1 {
+extension CollectionOfOne.Iterator where Element : TestProtocol1 {
   var _elementIsTestProtocol1: Bool {
     fatalError("not implemented")
   }
@@ -369,7 +368,7 @@ LazyTestSuite.test("EmptyCollection/_failEarlyRangeCheck/NoTrap") {
 //===----------------------------------------------------------------------===//
 
 // Check that the generic parameter is called 'Element'.
-extension EmptyIterator where Element : TestProtocol1 {
+extension EmptyCollection.Iterator where Element : TestProtocol1 {
   var _elementIsTestProtocol1: Bool {
     fatalError("not implemented")
   }
@@ -564,6 +563,7 @@ LazyTestSuite.test("Lazy${TraversalCollection}.reversed") {
   check${Traversal}Collection(expected, reversed) { $0.value == $1.value }
 
   var reversedTwice = reversed.reversed()
+#if swift(<5)
   expectType(
     ${ReversedType}<${ReversedType}<LazyCollection<
       Minimal${TraversalCollection}<OpaqueValue<Int>>
@@ -572,6 +572,16 @@ LazyTestSuite.test("Lazy${TraversalCollection}.reversed") {
   check${Traversal}Collection(
     [ 0, 30, 10, 90 ].map(OpaqueValue.init) as [OpaqueValue<Int>],
     reversedTwice) { $0.value == $1.value }
+#else
+  // Reversing a ReversedCollection returns its base, whose
+  // underestimatedCount is intentionally wrong, so do not use
+  // check${Traversal}Collection here.
+  expectType(
+    LazyCollection<Minimal${TraversalCollection}<OpaqueValue<Int>>>.self,
+    &reversedTwice)
+
+  expectEqualSequence([ 0, 30, 10, 90 ], reversedTwice.map { $0.value })
+#endif
 }
 
 %  end

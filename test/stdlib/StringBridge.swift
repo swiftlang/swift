@@ -105,6 +105,45 @@ StringBridgeTests.test("Shared String SPI")
     test(literal: "abcdëfghijklmnopqrstuvwxyz", isASCII: false)
 }
 
+// Foundation promises the buffers it passes to this SPI are NUL-terminated, and
+// the String this produces claims isTailAllocated on the strength of that
+// promise, so a violation has to trap rather than produce a String that lies
+// about being NUL-terminated.
+@available(SwiftStdlib 6.2, *)
+func expectRejectsNonTerminated(_ contents: [UInt8], isASCII: Bool) {
+  let n = contents.count
+  let buf = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: n + 1)
+  for i in 0..<n { buf[i] = contents[i] }
+  buf[n] = 0xFF
+  let base = UnsafePointer(buf.baseAddress!)
+  expectCrashLater()
+  _ = _SwiftCreateImmortalString_ForFoundation(
+    buffer: UnsafeBufferPointer(start: base, count: n),
+    isASCII: isASCII
+  )
+}
+
+StringBridgeTests.test("Shared String SPI/rejects non-terminated buffer/ASCII")
+  .require(.stdlib_6_2)
+  .code {
+    guard #available(SwiftStdlib 6.2, *) else { return }
+    expectRejectsNonTerminated(
+      Array("abcdefghijklmnopqrstuvwxyz".utf8),
+      isASCII: true
+    )
+}
+
+StringBridgeTests.test("Shared String SPI/rejects non-terminated buffer/UTF8")
+  .require(.stdlib_6_2)
+  .code {
+    guard #available(SwiftStdlib 6.2, *) else { return }
+    // Valid UTF-8, so the missing terminator is the only reason to reject it
+    expectRejectsNonTerminated(
+      Array("abcdëfghijklmnopqrstuvwxyz".utf8),
+      isASCII: false
+    )
+}
+
 StringBridgeTests.test("Bridging") {
   // Test bridging retains small string form
   func bridge(_ small: _SmallString) -> String {
@@ -128,6 +167,7 @@ StringBridgeTests.test("Bridging") {
     expectDoesNotThrow({ try runTestSmall("abc") })
     expectDoesNotThrow({ try runTestSmall("defghijk") })
     expectDoesNotThrow({ try runTestSmall("aaaaaaaaaaa") })
+    expectDoesNotThrow({ try runTestSmall("\u{0}") })
   } else if #available(macOS 10.10, iOS 9, *) {
     // FIXME: tests temporarily disabled on these OS versions
     // due to failing in CI. rdar://problem/54875979
@@ -141,7 +181,6 @@ StringBridgeTests.test("Bridging") {
 
   // Fail tests
   //
-  expectThrows("Didn't fit", { try runTestSmall("\u{0}") })
   expectThrows("Didn't fit", { try runTestSmall("0123456789abcde") })
   expectThrows("Didn't fit", { try runTestSmall("👨‍👦abcd") })
   expectThrows("Didn't fit", { try runTestSmall("👨‍👦") })
@@ -172,6 +211,28 @@ StringBridgeTests.test("Character from NSString") {
   expectEqual("𓁹͇͈͉͍͎͊͋͌ͧͨͩͪͫͬͭͮ͏̛͓͔͕͖͙͚̗̘̙̜̹̺̻̼͐͑͒͗͛ͣͤͥͦ̽̾̿̀́͂̓̈́͆ͧͨͩͪͫͬͭͮ͘̚͜͟͢͝͞͠͡ͅ", String(c3))
   expectNotNil(String(c3).utf8.withContiguousStorageIfAvailable(returnOne))
   expectNil((ns3 as String).utf8.withContiguousStorageIfAvailable(returnOne))
+}
+
+StringBridgeTests.test("Characters of NSString with unpaired surrogates") {
+  // Unpaired surrogates at the start, middle, and end, plus one valid pair.
+  let units: [UInt16] = [
+    0xDC00, 0x0041, 0xD800, 0x0042, 0xDC01, 0x00E9, 0xD83D, 0xDE00, 0xD801,
+  ]
+  let s = NSString(characters: units, length: units.count) as String
+  expectTrue(s._guts.isForeign)
+
+  let expected: [Character] = [
+    "\u{FFFD}", "A", "\u{FFFD}", "B", "\u{FFFD}", "\u{E9}", "\u{1F600}",
+    "\u{FFFD}",
+  ]
+  expectEqual(expected, Array(s))
+  expectEqual(expected, s.indices.map { s[$0] })
+  expectEqual(Array(expected.reversed()), Array(s.reversed()))
+
+  let sub = s.dropFirst().dropLast()
+  let expectedSub = Array(expected.dropFirst().dropLast())
+  expectEqual(expectedSub, Array(sub))
+  expectEqual(expectedSub, sub.indices.map { sub[$0] })
 }
 
 StringBridgeTests.test("lengthOfBytes(using:)") {

@@ -145,6 +145,12 @@ enum class ENUM_EXTENSIBILITY_ATTR(closed) NonexhaustiveMode : uint8_t {
   Last_NonexhaustiveMode = Warning
 };
 
+enum class ENUM_EXTENSIBILITY_ATTR(closed) ExecutionSemantics : uint8_t {
+  AtMostOnce SWIFT_NAME("atMostOnce") = 0,
+  Once SWIFT_NAME("once") = 1,
+  Last_ExecutionSemantics = Once
+};
+
 enum class ENUM_EXTENSIBILITY_ATTR(closed) DeclAttrKind : unsigned {
 #define DECL_ATTR(_, CLASS, ...) CLASS,
 #define LAST_DECL_ATTR(CLASS) Last_DeclAttr = CLASS,

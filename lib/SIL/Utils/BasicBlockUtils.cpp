@@ -11,9 +11,6 @@
 //===----------------------------------------------------------------------===//
 
 #include "swift/SIL/BasicBlockUtils.h"
-#include "swift/Basic/Assertions.h"
-#include "swift/Basic/Defer.h"
-#include "swift/Basic/STLExtras.h"
 #include "swift/SIL/BasicBlockDatastructures.h"
 #include "swift/SIL/Dominance.h"
 #include "swift/SIL/LoopInfo.h"
@@ -24,7 +21,6 @@
 #include "swift/SIL/SILFunction.h"
 #include "swift/SIL/TerminatorUtils.h"
 #include "swift/SIL/Test.h"
-#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SCCIterator.h"
 
 using namespace swift;
@@ -34,12 +30,6 @@ static bool hasBranchArguments(TermInst *T, unsigned edgeIdx) {
     assert(edgeIdx == 0);
     return BI->getNumArgs() != 0;
   }
-  if (auto CBI = dyn_cast<CondBranchInst>(T)) {
-    assert(edgeIdx <= 1);
-    return edgeIdx == CondBranchInst::TrueIdx ? !CBI->getTrueArgs().empty()
-                                              : !CBI->getFalseArgs().empty();
-  }
-  // No other terminator have branch arguments.
   return false;
 }
 
@@ -74,21 +64,13 @@ void swift::changeBranchTarget(TermInst *T, unsigned edgeIdx,
     SILBasicBlock *trueDest = CBI->getTrueBB();
     SILBasicBlock *falseDest = CBI->getFalseBB();
 
-    SmallVector<SILValue, 8> trueArgs;
-    SmallVector<SILValue, 8> falseArgs;
-    if (edgeIdx == CondBranchInst::FalseIdx) {
+    if (edgeIdx == CondBranchInst::FalseIdx)
       falseDest = newDest;
-      for (auto arg : CBI->getTrueArgs())
-        trueArgs.push_back(arg);
-    } else {
+    else
       trueDest = newDest;
-      for (auto arg : CBI->getFalseArgs())
-        falseArgs.push_back(arg);
-    }
 
-    B.createCondBranch(CBI->getLoc(), CBI->getCondition(), trueDest, trueArgs,
-                       falseDest, falseArgs, CBI->getTrueBBCount(),
-                       CBI->getFalseBBCount());
+    B.createCondBranch(CBI->getLoc(), CBI->getCondition(), trueDest, falseDest,
+                       CBI->getTrueBBCount(), CBI->getFalseBBCount());
     CBI->dropAllReferences();
     CBI->eraseFromParent();
     return;
@@ -123,11 +105,8 @@ void swift::getEdgeArgs(TermInst *T, unsigned edgeIdx, SILBasicBlock *newEdgeBB,
   }
 
   case SILInstructionKind::CondBranchInst: {
-    auto CBI = cast<CondBranchInst>(T);
+    // A cond_br passes no branch arguments (SIL has no critical edges).
     assert(edgeIdx < 2);
-    auto OpdArgs = edgeIdx ? CBI->getFalseArgs() : CBI->getTrueArgs();
-    for (auto V : OpdArgs)
-      args.push_back(V);
     return;
   }
       
@@ -147,6 +126,9 @@ void swift::getEdgeArgs(TermInst *T, unsigned edgeIdx, SILBasicBlock *newEdgeBB,
         
     case 1: {
       assert(AACI->getErrorBB());
+      // A split continuation delivers the error into a buffer.
+      if (AACI->isSplitContinuation())
+        return;
       auto &C = AACI->getFunction()->getASTContext();
       auto errorTy = C.getErrorExistentialType();
       auto errorSILTy = SILType::getPrimitiveObjectType(errorTy);
@@ -227,6 +209,15 @@ void swift::getEdgeArgs(TermInst *T, unsigned edgeIdx, SILBasicBlock *newEdgeBB,
     args.push_back(newEdgeBB->createPhiArgument(
         succBB->getArgument(0)->getType(),
         succBB->getArgument(0)->getOwnershipKind()));
+    return;
+  }
+
+  case SILInstructionKind::TryBeginApplyInst: {
+    // The normal block must have the try_begin_apply as its only predecessor.
+    ASSERT(edgeIdx == 1 && "cannot split the normal edge of try_begin_apply");
+    auto *errorArg = cast<TryBeginApplyInst>(T)->getErrorBB()->getArgument(0);
+    args.push_back(newEdgeBB->createPhiArgument(errorArg->getType(),
+                                                errorArg->getOwnershipKind()));
     return;
   }
 
@@ -364,7 +355,11 @@ void swift::mergeBasicBlockWithSingleSuccessor(SILBasicBlock *BB,
   // Move the instruction from the successor block to the current block.
   BB->spliceAtEnd(succBB);
 
+  bool needBreakInfiniteLoops = BB->getParent()->needBreakInfiniteLoops();
   succBB->eraseFromParent();
+  // Don't unnecessarily trigger infinite-loop breaking because we know that
+  // merging two basic blocks cannot create an infinite loop.
+  BB->getParent()->setNeedBreakInfiniteLoops(needBreakInfiniteLoops);
 }
 
 //===----------------------------------------------------------------------===//
@@ -724,11 +719,8 @@ void swift::findJointPostDominatingSet(
           if (!visitedBlocks.contains(succBlock) &&
               // For this purpose also the initial blocks count as "visited",
               // although they are not added to the visitedBlocks set.
-              !initialBlocks.contains(succBlock) &&
-              // Ignore blocks which end in an unreachable. This is a very
-              // simple check, but covers most of the cases, e.g. block which
-              // calls fatalError().
-              !DeadEndBlocks::triviallyEndsInUnreachable(succBlock)) {
+              !initialBlocks.contains(succBlock)
+            ) {
             assert(succBlock->getSinglePredecessorBlock() == predBlock &&
                    "CFG must not contain critical edge");
             // Note that since there are no critical edges in the CFG, we are
@@ -785,3 +777,39 @@ swift::checkDominates(SILBasicBlock *sourceBlock, SILBasicBlock *destBlock) {
   return reaches;
 }
 #endif
+
+//===----------------------------------------------------------------------===//
+//                             findLoopHeaders
+//===----------------------------------------------------------------------===//
+
+void swift::findLoopHeaders(
+    SILFunction &Fn,
+    llvm::SmallPtrSet<SILBasicBlock *, 32> &LoopHeaders) {
+  LoopHeaders.clear();
+  BasicBlockSet Visited(&Fn);
+  BasicBlockSet InDFSStack(&Fn);
+  SmallVector<std::pair<SILBasicBlock *, SILBasicBlock::succ_iterator>, 16>
+      DFSStack;
+
+  auto *EntryBB = &Fn.front();
+  DFSStack.push_back(std::make_pair(EntryBB, EntryBB->succ_begin()));
+  Visited.insert(EntryBB);
+  InDFSStack.insert(EntryBB);
+
+  while (!DFSStack.empty()) {
+    auto &D = DFSStack.back();
+    if (D.second == D.first->succ_end()) {
+      DFSStack.pop_back();
+      InDFSStack.erase(D.first);
+    } else {
+      SILBasicBlock *NextSucc = *(D.second);
+      ++D.second;
+      if (Visited.insert(NextSucc)) {
+        InDFSStack.insert(NextSucc);
+        DFSStack.push_back(std::make_pair(NextSucc, NextSucc->succ_begin()));
+      } else if (InDFSStack.contains(NextSucc)) {
+        LoopHeaders.insert(NextSucc);
+      }
+    }
+  }
+}

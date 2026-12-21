@@ -1,8 +1,8 @@
 // RUN: %empty-directory(%t)
-// RUN: %target-swift-frontend -emit-module -swift-version 5 -enable-implicit-dynamic %S/Inputs/dynamicReplacementA.swift -o %t -module-name A
-// RUN: %target-swift-frontend -emit-module -swift-version 5 -enable-implicit-dynamic -c %S/Inputs/dynamicReplacementB.swift -o %t -I %t -module-name B
-// RUN: %target-swift-frontend -emit-module -swift-version 5 -enable-implicit-dynamic -c %S/Inputs/dynamicReplacementC.swift -o %t -I %t -module-name C
-// RUN: %target-typecheck-verify-swift -verify-ignore-unrelated -swift-version 5 -enable-implicit-dynamic  -I %t
+// RUN: %target-swift-frontend -emit-module -enable-implicit-dynamic %S/Inputs/dynamicReplacementA.swift -o %t -module-name A
+// RUN: %target-swift-frontend -emit-module -enable-implicit-dynamic -c %S/Inputs/dynamicReplacementB.swift -o %t -I %t -module-name B
+// RUN: %target-swift-frontend -emit-module -enable-implicit-dynamic -c %S/Inputs/dynamicReplacementC.swift -o %t -I %t -module-name C
+// RUN: %target-typecheck-verify-swift -verify-ignore-unrelated -enable-implicit-dynamic  -I %t
 import A
 import B
 import C
@@ -54,7 +54,7 @@ extension undeclared { // expected-error{{cannot find type 'undeclared' in scope
   @_dynamicReplacement(for: property)
   var replacement_property: Int { return 2 }
 
-  @_dynamicReplacement(for: func)
+  @_dynamicReplacement(for: func) // expected-error {{replaced function 'func' could not be found}}
   func func2() -> Int { return 2 }
 }
 
@@ -74,6 +74,40 @@ extension P {
   @_dynamicReplacement(for: f())
   func replacement_f() {
   }
+}
+
+struct VariadicReplaceables {
+  dynamic func foo(_ x: Int) {}
+  dynamic func bar(_ fn: (Int) -> Void) {}
+  dynamic func baz(_ fn: (Int...) -> Void) {}
+  dynamic init(fn: (Int) -> Void) {}
+  dynamic var prop: (Int) -> Void { { _ in } }
+  dynamic subscript(fn: (Int) -> Void) -> Int { 0 }
+}
+
+extension VariadicReplaceables {
+  @_dynamicReplacement(for: foo(_:)) // expected-error {{could not be found}}
+  func replacement_foo(_ x: Int...) {}
+
+  @_dynamicReplacement(for: bar(_:)) // expected-error {{could not be found}}
+  func replacement_bar(_ fn: (Int...) -> Void) {}
+
+  @_dynamicReplacement(for: baz(_:))
+  func replacement_baz(_ fn: (Int...) -> Void) {}
+
+  @_dynamicReplacement(for: init(fn:)) // expected-error {{could not be found}}
+  init(replacement_fn: (Int...) -> Void) {}
+
+}
+
+// FIXME: These should be diagnosed.
+// https://github.com/swiftlang/swift/issues/93937
+extension VariadicReplaceables {
+  @_dynamicReplacement(for: prop)
+  var replacement_prop: (Int...) -> Void { { _ in } }
+
+  @_dynamicReplacement(for: subscript(_:))
+  subscript(replacement fn: (Int...) -> Void) -> Int { 0 }
 }
 
 struct ImplicitModifier {

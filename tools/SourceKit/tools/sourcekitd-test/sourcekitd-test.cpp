@@ -12,9 +12,8 @@
 
 #include "sourcekitd/sourcekitd.h"
 
-#include "SourceKit/Support/Concurrency.h"
 #include "TestOptions.h"
-#include "swift/Demangling/ManglingMacros.h"
+#include "swift/Basic/Defer.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/IntrusiveRefCntPtr.h"
 #include "llvm/ADT/StringSwitch.h"
@@ -28,6 +27,7 @@
 #include "llvm/Support/Program.h"
 #include "llvm/Support/Regex.h"
 #include "llvm/Support/Signals.h"
+#include "llvm/Support/VirtualFileSystem.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Support/thread.h"
 #include <fstream>
@@ -43,6 +43,38 @@
 
 // FIXME: Platform compatibility.
 #include <dispatch/dispatch.h>
+
+namespace {
+
+class Semaphore {
+  dispatch_semaphore_t sem;
+
+public:
+  Semaphore() : sem(dispatch_semaphore_create(0)) {}
+  ~Semaphore() {
+    if (sem)
+      dispatch_release(sem);
+  }
+  void signal() { dispatch_semaphore_signal(sem); }
+  bool wait(long milliseconds) {
+    return dispatch_semaphore_wait(
+        sem, dispatch_time(DISPATCH_TIME_NOW, milliseconds * NSEC_PER_MSEC));
+  }
+  Semaphore(Semaphore &&other) : sem(other.sem) { other.sem = nullptr; }
+  Semaphore(const Semaphore &) = delete;
+  Semaphore &operator=(const Semaphore &) = delete;
+};
+
+struct AsyncResponseInfo {
+  Semaphore semaphore;
+  sourcekitd_response_t response = nullptr;
+  sourcekitd_test::TestOptions options;
+  std::string sourceFilename;
+  std::unique_ptr<llvm::MemoryBuffer> sourceBuffer;
+  sourcekitd_request_handle_t requestHandle;
+};
+
+} // anonymous namespace
 
 using namespace llvm;
 
@@ -122,8 +154,6 @@ getBufferForFilename(StringRef Filename,
 
 static void notification_receiver(sourcekitd_response_t resp);
 
-static SourceKitRequest ActiveRequest = SourceKitRequest::None;
-
 #define KEY(NAME, CONTENT) static sourcekitd_uid_t Key##NAME;
 #define REQUEST(NAME, CONTENT) static sourcekitd_uid_t Request##NAME;
 #define KIND(NAME, CONTENT) static sourcekitd_uid_t Kind##NAME;
@@ -135,23 +165,12 @@ static SourceKitRequest ActiveRequest = SourceKitRequest::None;
 static sourcekitd_uid_t SemaDiagnosticStage;
 
 static sourcekitd_uid_t NoteDocUpdate;
-static SourceKit::Semaphore semaSemaphore(0);
+static Semaphore semaSemaphore;
 static sourcekitd_response_t semaResponse;
 static const char *semaName;
 
 static sourcekitd_uid_t NoteTest;
-static SourceKit::Semaphore noteSyncSemaphore(0);
-
-namespace {
-struct AsyncResponseInfo {
-  SourceKit::Semaphore semaphore{0};
-  sourcekitd_response_t response = nullptr;
-  TestOptions options;
-  std::string sourceFilename;
-  std::unique_ptr<llvm::MemoryBuffer> sourceBuffer;
-  sourcekitd_request_handle_t requestHandle;
-};
-} // end anonymous namespace
+static Semaphore noteSyncSemaphore;
 
 static std::vector<AsyncResponseInfo> asyncResponses;
 
@@ -235,6 +254,47 @@ static void skt_main(skt_args *args) {
   int argc = args->argc;
   const char **argv = args->argv;
   llvm::sys::PrintStackTraceOnErrorSignal(argv[0]);
+
+  // We should never set the current working directory for the process in
+  // SourceKit, since that would causes races for concurrent requests and breaks
+  // LSP when in-process. To enforce this, set the current working dir to a new
+  // temporary directory and make sure it's preserved.
+  auto realFS = llvm::vfs::getRealFileSystem();
+  auto origWorkingDir = realFS->getCurrentWorkingDirectory().get();
+  llvm::SmallString<256> tmpWorkingDir;
+  {
+    llvm::SmallString<256> tmpDir;
+    auto errCode = llvm::sys::fs::createUniqueDirectory("sourcekitd-test-cwd",
+                                                        tmpDir);
+    if (errCode) {
+      llvm::report_fatal_error(
+          llvm::Twine("Failed to create temporary dir for sourcekitd-test: ") +
+          errCode.message());
+    }
+    errCode = realFS->getRealPath(tmpDir, tmpWorkingDir);
+    if (errCode) {
+      llvm::report_fatal_error(
+          llvm::Twine("Failed to resolve temporary dir real path: ") +
+          errCode.message());
+    }
+    if (tmpWorkingDir.empty()) {
+      llvm::report_fatal_error(
+          "Failed to resolve temporary dir real path: empty path");
+    }
+    realFS->setCurrentWorkingDirectory(tmpWorkingDir);
+  }
+  SWIFT_DEFER {
+    auto cwd = realFS->getCurrentWorkingDirectory().get();
+    if (tmpWorkingDir != cwd) {
+      llvm::report_fatal_error(
+          llvm::Twine("Working directory of the *process* was set to '") + cwd +
+          "'; SourceKit does not support this. " +
+          "Make sure to use `llvm::vfs::createPhysicalFileSystem` " +
+          "instead of `llvm::vfs::getRealFileSystem`.");
+    }
+    realFS->setCurrentWorkingDirectory(origWorkingDir);
+    llvm::sys::fs::remove_directories(tmpWorkingDir);
+  };
 
   sourcekitd_initialize();
 
@@ -666,7 +726,6 @@ static int handleTestInvocation(TestOptions Opts, TestOptions &InitOpts) {
 
   sourcekitd_object_t Req = sourcekitd_request_dictionary_create(nullptr,
                                                                  nullptr, 0);
-  ActiveRequest = Opts.Request;
   switch (Opts.Request) {
   case SourceKitRequest::None:
     llvm::errs() << "request is not set\n";
@@ -1174,6 +1233,10 @@ static int handleTestInvocation(TestOptions Opts, TestOptions &InitOpts) {
     sourcekitd_request_dictionary_set_uid(Req, KeyRequest, RequestIndexToStore);
     addRequestOptionsDirect(Req, Opts);
     break;
+
+  case SourceKitRequest::PolyglotAST:
+    sourcekitd_request_dictionary_set_uid(Req, KeyRequest, RequestPolyglotAST);
+    break;
   }
 
   if (!Opts.SourceFile.empty()) {
@@ -1293,7 +1356,7 @@ static int handleTestInvocation(TestOptions Opts, TestOptions &InitOpts) {
     sourcekitd_request_release(files);
   }
 
-  int64_t BeforeInstructions;
+  int64_t BeforeInstructions = 0;
   if (Opts.measureInstructions)
     BeforeInstructions = getSourceKitInstructionCount();
 
@@ -1354,7 +1417,14 @@ static bool handleResponse(sourcekitd_response_t Resp, const TestOptions &Opts,
                            TestOptions *InitOpts) {
   bool KeepResponseAlive = false;
   bool IsError = sourcekitd_response_is_error(Resp);
-  if (IsError) {
+  if (IsError && Opts.AllowErrorResponse) {
+    // An allowed error response is an expected result of the request, so print
+    // it to stdout in order with the other responses.
+    char *Desc = sourcekitd_response_description_copy(Resp);
+    llvm::outs() << Desc << '\n';
+    free(Desc);
+
+  } else if (IsError) {
     sourcekitd_response_description_dump(Resp);
 
   } else if (!Opts.PrintResponse) {
@@ -1596,12 +1666,19 @@ static bool handleResponse(sourcekitd_response_t Resp, const TestOptions &Opts,
       case SourceKitRequest::IndexToStore:
         printRawResponse(Resp);
         break;
+      case SourceKitRequest::PolyglotAST: {
+        const char *value =
+            sourcekitd_variant_dictionary_get_string(Info, KeyFilePath);
+        if (value)
+          llvm::outs() << value << '\n';
+        break;
+      }
     }
   }
 
   if (!KeepResponseAlive)
     sourcekitd_response_dispose(Resp);
-  return IsError;
+  return IsError && !Opts.AllowErrorResponse;
 }
 
 sourcekitd_variant_t LatestSemaAnnotations = {{0,0,0}};

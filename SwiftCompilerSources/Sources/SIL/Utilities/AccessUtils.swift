@@ -29,6 +29,8 @@
 // ```
 //===----------------------------------------------------------------------===//
 
+import AST
+
 /// AccessBase describes the base address of a memory access (e.g. of a `load` or `store``).
 /// The "base address" is defined as the address which is obtained from the access address by
 /// looking through all address projections.
@@ -69,9 +71,13 @@ public enum AccessBase : CustomStringConvertible, Hashable {
 
   /// An indirect function argument, like `@inout`.
   case argument(FunctionArgument)
+
+  /// A `value_to_address`. With opaque values, an address-only value or an indirect argument is an object until
+  /// AddressLowering.
+  case valueToAddress(ValueToAddressInst)
   
-  /// An indirect result of a `begin_apply`.
-  case yield(MultipleValueInstructionResult)
+  /// An address yielded by a `begin_apply` or a `try_begin_apply`.
+  case yield(YieldedAddress)
 
   /// store_borrow is never the base of a formal access, but calling Value.enclosingScope on an arbitrary address will
   /// return it as the accessBase. A store_borrow always stores into an alloc_stack, but it is handled separately
@@ -81,6 +87,9 @@ public enum AccessBase : CustomStringConvertible, Hashable {
 
   /// An address which is derived from a `Builtin.RawPointer`.
   case pointer(PointerToAddressInst)
+
+  /// The address result of a borrow or mutate accessor.
+  case borrowMutateAccessor(ApplyInst)
 
   // The result of an `index_addr` with a non-constant index.
   // This can only occur in access paths returned by `Value.constantAccessPath`.
@@ -101,12 +110,14 @@ public enum AccessBase : CustomStringConvertible, Hashable {
     case let asi as AllocStackInst       : self = .stack(asi)
     case let arg as FunctionArgument     : self = .argument(arg)
     case let ga as GlobalAddrInst        : self = .global(ga.global)
-    case let mvr as MultipleValueInstructionResult:
-      if mvr.parentInstruction is BeginApplyInst && baseAddress.type.isAddress {
-        self = .yield(mvr)
+    case is MultipleValueInstructionResult, is Argument:
+      if let yield = YieldedAddress(baseAddress) {
+        self = .yield(yield)
       } else {
         self = .unidentified
       }
+    case let vta as ValueToAddressInst:
+      self = .valueToAddress(vta)
     case let sb as StoreBorrowInst:
       self = .storeBorrow(sb)
     case let p2a as PointerToAddressInst:
@@ -115,6 +126,8 @@ public enum AccessBase : CustomStringConvertible, Hashable {
       } else {
         self = .pointer(p2a)
       }
+    case let apply as ApplyInst where apply.selfOfBorrowMutateAccessorAddressResult != nil:
+      self = .borrowMutateAccessor(apply)
     default:
       self = .unidentified
     }
@@ -129,9 +142,11 @@ public enum AccessBase : CustomStringConvertible, Hashable {
       case .class(let rea):      return rea
       case .tail(let rta):       return rta
       case .argument(let arg):   return arg
-      case .yield(let result):   return result
+      case .valueToAddress(let vta): return vta
+      case .yield(let result):   return result.value
       case .storeBorrow(let sb): return sb
       case .pointer(let p):      return p
+      case .borrowMutateAccessor(let apply): return apply
       case .index(let ia):       return ia
     }
   }
@@ -145,9 +160,11 @@ public enum AccessBase : CustomStringConvertible, Hashable {
       case .class(let rea):    return "class  - \(rea)"
       case .tail(let rta):     return "tail - \(rta.instance)"
       case .argument(let arg): return "argument - \(arg)"
-      case .yield(let result): return "yield - \(result)"
+      case .valueToAddress(let vta): return "valueToAddress - \(vta)"
+      case .yield(let result): return "yield - \(result.value)"
       case .storeBorrow(let sb): return "storeBorrow - \(sb)"
       case .pointer(let p):    return "pointer - \(p)"
+      case .borrowMutateAccessor(let apply): return "borrowMutateAccessor - \(apply)"
       case .index(let ia):     return "index - \(ia)"
     }
   }
@@ -157,7 +174,8 @@ public enum AccessBase : CustomStringConvertible, Hashable {
     switch self {
       case .class, .tail:
         return true
-      case .box, .stack, .global, .argument, .yield, .storeBorrow, .pointer, .index, .unidentified:
+      case .box, .stack, .global, .argument, .valueToAddress, .yield, .storeBorrow, .pointer, .borrowMutateAccessor,
+           .index, .unidentified:
         return false
     }
   }
@@ -168,7 +186,8 @@ public enum AccessBase : CustomStringConvertible, Hashable {
       case .box(let pbi):      return pbi.box
       case .class(let rea):    return rea.instance
       case .tail(let rta):     return rta.instance
-      case .stack, .global, .argument, .yield, .storeBorrow, .pointer, .index, .unidentified:
+      case .stack, .global, .argument, .valueToAddress, .yield, .storeBorrow, .pointer, .borrowMutateAccessor, .index,
+           .unidentified:
         return nil
     }
   }
@@ -196,7 +215,9 @@ public enum AccessBase : CustomStringConvertible, Hashable {
     switch self {
       case .class(let rea):    return rea.fieldIsLet
       case .global(let g):     return g.isLet
-      case .box, .stack, .tail, .argument, .yield, .storeBorrow, .pointer, .index, .unidentified:
+      case .pointer(let p2a):  return p2a.isResultOfGlobalLetAddressorCall
+      case .box, .stack, .tail, .argument, .valueToAddress, .yield, .storeBorrow, .borrowMutateAccessor, .index,
+           .unidentified:
         return false
     }
   }
@@ -208,7 +229,7 @@ public enum AccessBase : CustomStringConvertible, Hashable {
     case .class(let rea):    return rea.instance.referenceRoot is AllocRefInstBase
     case .tail(let rta):     return rta.instance.referenceRoot is AllocRefInstBase
     case .stack, .storeBorrow: return true
-    case .global, .argument, .yield, .pointer, .index, .unidentified:
+    case .global, .argument, .valueToAddress, .yield, .pointer, .borrowMutateAccessor, .index, .unidentified:
       return false
     }
   }
@@ -218,7 +239,7 @@ public enum AccessBase : CustomStringConvertible, Hashable {
     switch self {
       case .box, .class, .tail, .stack, .storeBorrow, .global:
         return true
-      case .argument, .yield, .pointer, .index, .unidentified:
+      case .argument, .valueToAddress, .yield, .pointer, .borrowMutateAccessor, .index, .unidentified:
         return false
     }
   }
@@ -227,13 +248,15 @@ public enum AccessBase : CustomStringConvertible, Hashable {
     switch self {
     case .argument(let arg):
       return arg.isLexical
+    case .valueToAddress(let vta):
+      return (vta.storageValue as? FunctionArgument)?.isLexical ?? false
     case .stack(let allocStack):
       return allocStack.isLexical
     case .global:
       return true
     case .box, .class, .tail:
       return reference!.referenceRoot.isLexical
-    case .yield, .pointer, .index, .storeBorrow, .unidentified:
+    case .yield, .pointer, .borrowMutateAccessor, .index, .storeBorrow, .unidentified:
       return false
     }
   }
@@ -248,7 +271,10 @@ public enum AccessBase : CustomStringConvertible, Hashable {
     case (.box(let pb1), .box(let pb2)):
       return pb1.box.referenceRoot == pb2.box.referenceRoot
     case (.class(let rea1), .class(let rea2)):
-      return rea1.fieldIndex == rea2.fieldIndex &&
+      // Comparing the field index is not sufficient: `referenceRoot` looks through casts, e.g.
+      // `unconditional_checked_cast`. Two fields of different (e.g. sibling) classes can have the same
+      // field index, but are different properties.
+      return rea1.varDecl == rea2.varDecl &&
              rea1.instance.referenceRoot == rea2.instance.referenceRoot
     case (.tail(let rta1), .tail(let rta2)):
       return rta1.instance.referenceRoot == rta2.instance.referenceRoot &&
@@ -259,12 +285,17 @@ public enum AccessBase : CustomStringConvertible, Hashable {
       return gl1 == gl2
     case (.argument(let arg1), .argument(let arg2)):
       return arg1 == arg2
+    case (.valueToAddress(let vta1), .valueToAddress(let vta2)):
+      // AddressLowering guarantees that `value_to_address` of the same operand always resolves to the same address.
+      return vta1.storageValue == vta2.storageValue
     case (.yield(let baResult1), .yield(let baResult2)):
       return baResult1 == baResult2
     case (.storeBorrow(let sb1), .storeBorrow(let sb2)):
       return sb1 == sb2
     case (.pointer(let p1), .pointer(let p2)):
       return p1 == p2
+    case (.borrowMutateAccessor(let apply1), .borrowMutateAccessor(let apply2)):
+      return apply1 == apply2
     case (.index(let ia1), .index(let ia2)):
       return ia1 == ia2
     default:
@@ -309,7 +340,7 @@ public enum AccessBase : CustomStringConvertible, Hashable {
 
     switch (self, other) {
     
-    // First handle all pairs of the same kind (except `yield`, `pointer` and `index`).
+    // First handle all pairs of the same kind (except `yield`, `pointer`, `borrowMutateAccessor` and `index`).
     case (.box(let pb), .box(let otherPb)):
       return pb.fieldIndex != otherPb.fieldIndex ||
         isDifferentAllocation(pb.box.referenceRoot, otherPb.box.referenceRoot) ||
@@ -338,12 +369,35 @@ public enum AccessBase : CustomStringConvertible, Hashable {
       return false
     case (.argument(let arg), .argument(let otherArg)):
       return (arg.convention.isExclusiveIndirect || otherArg.convention.isExclusiveIndirect) && arg != otherArg
+    case (.argument(let arg), .valueToAddress(let vta)), (.valueToAddress(let vta), .argument(let arg)):
+      if let otherArg = vta.storageValue as? FunctionArgument {
+        return (arg.convention.isExclusiveIndirect || otherArg.convention.isExclusiveIndirect) && arg != otherArg
+      }
+      return false
       
     // Handle arguments vs non-arguments
     case (.argument(let arg), _):
       return argIsDistinct(arg, from: other)
     case (_, .argument(let otherArg)):
       return argIsDistinct(otherArg, from: self)
+
+    // Before AddressLowering, only an argument's storage is known. Any other value may end up in memory that another
+    // base addresses: a callee's returned or yielded address, an enclosing aggregate, or an indirect result.
+    case (.valueToAddress(let vta), .valueToAddress(let otherVta)):
+      if let arg = vta.storageValue as? FunctionArgument, let otherArg = otherVta.storageValue as? FunctionArgument {
+        return (arg.convention.isExclusiveIndirect || otherArg.convention.isExclusiveIndirect) && arg != otherArg
+      }
+      return false
+    case (.valueToAddress(let vta), _):
+      if let arg = vta.storageValue as? FunctionArgument {
+        return argIsDistinct(arg, from: other)
+      }
+      return false
+    case (_, .valueToAddress(let otherVta)):
+      if let otherArg = otherVta.storageValue as? FunctionArgument {
+        return argIsDistinct(otherArg, from: self)
+      }
+      return false
 
     case (.storeBorrow(let arg), .storeBorrow(let otherArg)):
       return arg.allocStack != otherArg.allocStack
@@ -360,6 +414,18 @@ public enum AccessBase : CustomStringConvertible, Hashable {
       // E.g. a class property address cannot alias with a global variable address.
       return hasKnownStorageKind && other.hasKnownStorageKind
     }
+  }
+}
+
+extension ValueToAddressInst {
+  /// The variable whose storage this addresses. The verifier also accepts a `begin_borrow` of it that is not a
+  /// variable.
+  public var storageValue: Value {
+    var value = operand.value
+    while let borrow = value as? BeginBorrowInst, !borrow.isFromVarDecl {
+      value = borrow.borrowedValue
+    }
+    return value
   }
 }
 
@@ -403,7 +469,14 @@ public struct AccessPath : CustomStringConvertible, Hashable {
   public func isEqualOrContains(_ other: AccessPath) -> Bool {
     return getProjection(to: other) != nil
   }
-  
+
+  public func isEqual(to other: AccessPath) -> Bool {
+    if let diff = getProjection(to: other), diff.isEmpty {
+      return true
+    }
+    return false
+  }
+
   /// Returns true if this access contains `other` access and is not equal.
   public func contains(_ other: AccessPath) -> Bool {
     return !(getProjection(to: other)?.isEmpty ?? true)
@@ -428,7 +501,7 @@ public struct AccessPath : CustomStringConvertible, Hashable {
     }
     if let resultPath = projectionPath.subtract(from: other.projectionPath),
        // Indexing is not a projection where the base overlaps the projected address.
-       !resultPath.pop().kind.isIndexedElement
+       !resultPath.pop().kind.mayBeIndexedElement
     {
       return resultPath
     }
@@ -442,15 +515,6 @@ public struct AccessPath : CustomStringConvertible, Hashable {
       return projectionPath
     }
     return nil
-  }
-}
-
-private func canBeOperandOfIndexAddr(_ value: Value) -> Bool {
-  switch value {
-  case is IndexAddrInst, is RefTailAddrInst, is PointerToAddressInst, is VectorBaseAddrInst:
-    return true
-  default:
-    return false
   }
 }
 
@@ -513,20 +577,17 @@ public extension PointerToAddressInst {
     return nil
   }
 
-  // If this address is the result of a call to unsafe[Mutable]Address, return the 'self' operand of the apply. This
-  // represents the base value into which this address projects.
-  func isResultOfUnsafeAddressor() -> Operand? {
+  /// True if this is the result of a call to the addressor of a global `let` variable.
+  /// Other than `resultOfGlobalAddressorCall` this also works if the global's `GlobalVariable` is
+  /// not known, e.g. if the addressor is defined in another module.
+  var isResultOfGlobalLetAddressorCall: Bool {
     if isStrict,
-       let extract = pointer as? StructExtractInst,
-       extract.`struct`.type.isAnyUnsafePointer,
-       let addressorApply = extract.`struct` as? ApplyInst,
-       let addressorFunc = addressorApply.referencedFunction,
-       addressorFunc.isAddressor
+       let apply = pointer as? ApplyInst,
+       let callee = apply.referencedFunction
     {
-      let selfArgIdx = addressorFunc.selfArgumentIndex!
-      return addressorApply.argumentOperands[selfArgIdx]
+      return callee.isAddressorOfGlobalLet
     }
-    return nil
+    return false
   }
 }
 
@@ -705,70 +766,58 @@ private struct AccessPathWalker : AddressUseDefWalker {
   }
 
   mutating func walk(startAt address: Value, initialPath: SmallProjectionPath = SmallProjectionPath()) {
-    if walkUp(address: address, path: Path(projectionPath: initialPath)) == .abortWalk {
+    if walkUp(address: address, path: initialPath) == .abortWalk {
       assert(result.base == .unidentified,
              "shouldn't have set an access base in an aborted walk")
     }
   }
 
-  struct Path : SmallProjectionWalkingPath {
-    let projectionPath: SmallProjectionPath
-
-    // Tracks whether an `index_addr` instruction was crossed.
-    // It should be (FIXME: check if it's enforced) that operands
-    // of `index_addr` must be `tail_addr` or other `index_addr` results.
-    let indexAddr: Bool
-
-    init(projectionPath: SmallProjectionPath = SmallProjectionPath(), indexAddr: Bool = false) {
-      self.projectionPath = projectionPath
-      self.indexAddr = indexAddr
-    }
-
-    func with(projectionPath: SmallProjectionPath) -> Self {
-      return Self(projectionPath: projectionPath, indexAddr: indexAddr)
-    }
-
-    func with(indexAddr: Bool) -> Self {
-      return Self(projectionPath: projectionPath, indexAddr: indexAddr)
-    }
-
-    func merge(with other: Self) -> Self {
-      return Self(
-        projectionPath: projectionPath.merge(with: other.projectionPath),
-        indexAddr: indexAddr || other.indexAddr
-      )
-    }
-  }
-
-  mutating func rootDef(address: Value, path: Path) -> WalkResult {
+  mutating func rootDef(address: Value, path: SmallProjectionPath) -> WalkResult {
     assert(result.base == .unidentified, "rootDef should only called once")
     // Try identifying the address a pointer originates from
     if let p2ai = address as? PointerToAddressInst, let originatingAddr = p2ai.originatingAddress {
       return walkUp(address: originatingAddr, path: path)
     }
     let base = AccessBase(baseAddress: address)
-    self.result = AccessPath(base: base, projectionPath: path.projectionPath)
+    self.result = AccessPath(base: base, projectionPath: path)
     return .continueWalk
   }
 
-  mutating func walkUp(address: Value, path: Path) -> WalkResult {
-    if let indexAddr = address as? IndexAddrInst {
-      if !(indexAddr.index is IntegerLiteralInst) && enforceConstantProjectionPath {
-        self.result = AccessPath(base: .index(indexAddr), projectionPath: path.projectionPath)
+  mutating func walkUp(address: Value, path: SmallProjectionPath) -> WalkResult {
+    switch address {
+    case let indexAddr as IndexAddrInst:
+      if indexAddr.constantIndex == nil && enforceConstantProjectionPath {
+        self.result = AccessPath(base: .index(indexAddr), projectionPath: path)
         return .continueWalk
       }
-      // Track that we crossed an `index_addr` during the walk-up
-      return walkUpDefault(address: indexAddr, path: path.with(indexAddr: true))
-    } else if path.indexAddr && !canBeOperandOfIndexAddr(address) {
-      // An `index_addr` instruction cannot be derived from an address
-      // projection. Bail out
-      return .abortWalk
-    } else if let ba = address as? BeginAccessInst {
+      // Handle `pointer_to_address` - `index_addr` (without the `[projection]` flag).
+      // This is a special case which the address-walkers cannot handle. But for access paths this
+      // is okay because the `pointer_to_address` is the access base. And we can ignore the use-def
+      // chain above the access base - even if it contains another chained `index_addr`.
+      if !indexAddr.isProjection,
+         let ptr2addr = indexAddr.base as? PointerToAddressInst,
+         !path.pop().kind.isIndexedElement
+      {
+        let finalPath: SmallProjectionPath
+        if let idx = indexAddr.constantIndex {
+          finalPath = path.push(.indexedElement, index: idx)
+        } else {
+          finalPath = path.push(.anyIndexedElement, index: 0)
+        }
+        let base = AccessBase(baseAddress: ptr2addr)
+        self.result = AccessPath(base: base, projectionPath: finalPath)
+        return .continueWalk
+      }
+      return walkUpDefault(address: indexAddr, path: path)
+    case let ba as BeginAccessInst:
       foundEnclosingScopes.push(.access(ba))
-    } else if let md = address as? MarkDependenceInst {
+      return walkUpDefault(address: address, path: path)
+    case let md as MarkDependenceInst:
       foundEnclosingScopes.push(.dependence(md))
+      return walkUpDefault(address: address, path: path)
+    default:
+      return walkUpDefault(address: address, path: path)
     }
-    return walkUpDefault(address: address, path: path.with(indexAddr: false))
   }
 }
 
@@ -818,6 +867,18 @@ extension Value {
   /// Computes the access path of this address value and also returns the scope.
   public var accessPathWithScope: (AccessPath, scope: BeginAccessInst?) {
     var walker = AccessPathWalker()
+    walker.walk(startAt: self)
+    let baseAndScopes = AccessBaseAndScopes(base: walker.result.base, scopes: walker.foundEnclosingScopes)
+    return (walker.result, baseAndScopes.innermostAccess)
+  }
+
+  /// Like `accessPathWithScope`, but with a "constant" projection path (see `constantAccessPath`).
+  ///
+  /// Note that the scope is the one enclosing the access path's `base`. If the base is an
+  /// `AccessBase.index` - i.e. the walk stopped at an `index_addr` with a non-constant index -
+  /// a `begin_access` above that `index_addr` is _not_ returned.
+  public var constantAccessPathWithScope: (AccessPath, scope: BeginAccessInst?) {
+    var walker = AccessPathWalker(enforceConstantProjectionPath: true)
     walker.walk(startAt: self)
     let baseAndScopes = AccessBaseAndScopes(base: walker.result.base, scopes: walker.foundEnclosingScopes)
     return (walker.result, baseAndScopes.innermostAccess)
@@ -885,7 +946,8 @@ extension ValueUseDefWalker where Path == SmallProjectionPath {
         return walkUp(value: rea.instance, path: path.push(.classField, index: rea.fieldIndex)) != .abortWalk
       case .tail(let rta):
         return walkUp(value: rta.instance, path: path.push(.tailElements, index: 0)) != .abortWalk
-      case .stack, .global, .argument, .yield, .storeBorrow, .pointer, .index, .unidentified:
+      case .stack, .global, .argument, .valueToAddress, .yield, .storeBorrow, .pointer, .borrowMutateAccessor, .index,
+           .unidentified:
         return false
     }
   }
@@ -900,6 +962,17 @@ extension Function {
       return ga.global
     }
     return nil
+  }
+
+  /// True if this is a `[global_init]` function (= addressor) of a global `let` variable.
+  ///
+  /// Other than `globalOfGlobalInitFunction` this also works if the function is only a declaration,
+  /// e.g. the addressor of a global which is defined in another module.
+  public var isAddressorOfGlobalLet: Bool {
+    guard isGlobalInitFunction, let varDecl = declRef.location.decl as? VarDecl else {
+      return false
+    }
+    return varDecl.isLet
   }
 }
 

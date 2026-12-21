@@ -46,9 +46,13 @@ public:
     TextRange Range;
 
     TextReference(const ValueDecl *D, unsigned Offset, unsigned Length)
-      : Dcl(D), Mod(), Range{Offset, Length} {}
+        : Dcl(D), Mod(), Range{Offset, Length} {
+      CONDITIONAL_ASSERT(D);
+    }
     TextReference(const ModuleEntity Mod, unsigned Offset, unsigned Length)
-    : Mod(Mod), Range{Offset, Length} {}
+        : Mod(Mod), Range{Offset, Length} {
+      CONDITIONAL_ASSERT(Mod);
+    }
   };
 
   struct TextDecl {
@@ -266,7 +270,7 @@ static void reportSemanticAnnotations(const SourceTextInfo &IFaceInfo,
     if (Ref.Mod) {
       Kind = SwiftLangSupport::getUIDForModuleRef();
       IsSystem = Ref.Mod.isNonUserModule();
-    } else if (Ref.Dcl) {
+    } else {
       Kind = SwiftLangSupport::getUIDForDecl(Ref.Dcl, /*IsRef=*/true);
       IsSystem = Ref.Dcl->getModuleContext()->isNonUserModule();
     }
@@ -477,7 +481,6 @@ SwiftInterfaceGenContextRef SwiftInterfaceGenContext::create(
   }
 
   ASTContext &Ctx = CI.getASTContext();
-  CloseClangModuleFiles scopedCloseFiles(*Ctx.getClangModuleLoader());
 
   // Load implicit imports so that Clang importer can use them.
   for (auto unloadedImport :
@@ -535,7 +538,6 @@ SwiftInterfaceGenContext::createForTypeInterface(CompilerInvocation Invocation,
   registerIDETypeCheckRequestFunctions(CI.getASTContext().evaluator);
   CI.performSema();
   ASTContext &Ctx = CI.getASTContext();
-  CloseClangModuleFiles scopedCloseFiles(*Ctx.getClangModuleLoader());
 
   // Load standard library so that Clang importer can use it.
   auto *Stdlib = Ctx.getModuleByIdentifier(Ctx.StdlibModuleName);
@@ -850,7 +852,7 @@ void SwiftLangSupport::editorOpenSwiftSourceInterface(
   const void *Once = CancelOnSubsequentRequest ? &OncePerASTToken : nullptr;
   getASTManager()->processASTAsync(Invocation, AstConsumer, Once,
                                    CancellationToken,
-                                   llvm::vfs::getRealFileSystem());
+                                   llvm::vfs::createPhysicalFileSystem());
 }
 
 void SwiftLangSupport::editorOpenHeaderInterface(EditorConsumer &Consumer,

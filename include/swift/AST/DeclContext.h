@@ -44,6 +44,7 @@ namespace llvm {
 
 namespace swift {
   class AbstractFunctionDecl;
+  enum class CodeGenerationModel : uint8_t;
   class GenericEnvironment;
   class ASTContext;
   class ASTWalker;
@@ -339,6 +340,11 @@ public:
   /// Returns whether this context is an extension constrained to a class type.
   bool isClassConstrainedProtocolExtension() const;
 
+  /// Returns whether this context is a protocol metatype extension
+  /// (`extension P.Protocol { ... }`), i.e. an \c ExtensionDecl whose members
+  /// attach to the extended protocol's metatype.
+  bool isMetatypeExtension() const;
+
   /// Determines whether this context is itself a local scope in a
   /// code block.  A context that appears in such a scope, like a
   /// local type declaration, does not itself become a local context.
@@ -575,6 +581,10 @@ public:
   /// returns \c this.
   DeclContext *getImplementedObjCContext() const;
 
+  /// Is this DeclContext marked `@c @implementation` or an implementation
+  /// function in an `@objc @implementation` extension.
+  bool isInObjCImplementationContext() const;
+
   /// Returns the source file that contains this context, or null if this
   /// is not within a source file.
   LLVM_READONLY
@@ -591,9 +601,19 @@ public:
   LLVM_READONLY
   bool isInSwiftinterface() const;
 
+  /// Returns true if the context is in a SourceFile, excluding
+  /// `.swiftinterface` files.
+  bool isInSwiftSourceFile() const;
+
   /// Determine whether this declaration context is generic, meaning that it or
   /// any of its parents have generic parameters.
   bool isGenericContext() const;
+
+  /// Determine whether this declaration context is generic and at least one of
+  /// its generic parameters is not fixed to a concrete type. For example, an
+  /// 'extension Array where Element == UInt8' is a generic context but is not
+  /// effectively generic.
+  bool isEffectivelyGenericContext() const;
 
   /// Determine whether the innermost context is generic.
   bool isInnermostContextGeneric() const;
@@ -606,6 +626,10 @@ public:
   /// context.
   bool isUnsupportedNestedProtocol() const;
 
+  /// Returns whether this declaration context is a nominal type in an unsupported
+  /// context.
+  bool isUnsupportedNestedNominal() const;
+
   /// Get the most optimal resilience expansion for code in this context.
   /// If the body is able to be inlined into functions in other resilience
   /// domains, this ensures that only sufficiently-conservative access patterns
@@ -615,6 +639,21 @@ public:
   /// Get the fragile function kind for the code in this context, which
   /// is used for diagnostics.
   FragileFunctionKind getFragileFunctionKind() const;
+
+  /// Get the effective code generation model for the code in this context.
+  ///
+  /// Code in a local context, such as a closure or local function, is emitted
+  /// along with the outermost declaration whose body contains it, and code in
+  /// an initializer expression along with its variable. Default arguments are
+  /// always emitted into clients. If \p decl is non-null, it is set to the
+  /// declaration whose model applies.
+  CodeGenerationModel
+  getCodeGenerationModelOfCode(const ValueDecl **decl = nullptr) const;
+
+  /// Determine whether the code in this context has no unique definition, so
+  /// that every module that uses it emits its own copy, as for a closure in a
+  /// generic function in Embedded Swift.
+  bool hasNonUniqueCode() const;
 
   /// Returns true if this context may possibly contain members visible to
   /// AnyObject dynamic lookup.
@@ -638,7 +677,7 @@ public:
   /// \param member The member to search for.
   ///
   /// \param options Options that control name lookup, based on the
-  /// \c NL_* constants in \c NameLookupOptions.
+  /// \c * constants in \c NLOptions.
   ///
   /// \param[out] decls Will be populated with the declarations found by name
   /// lookup.
@@ -656,7 +695,7 @@ public:
   /// \param member The member to search for.
   ///
   /// \param options Options that control name lookup, based on the
-  /// \c NL_* constants in \c NameLookupOptions.
+  /// \c * constants in \c NLOptions.
   ///
   /// \param[out] decls Will be populated with the declarations found by name
   /// lookup.
@@ -721,6 +760,10 @@ public:
   /// with additional symbols.
   void getSeparatelyImportedOverlays(
       ModuleDecl *declaring, SmallVectorImpl<ModuleDecl *> &overlays) const;
+
+  /// Assign local discriminators for the context. Must only be called after
+  /// type-checking.
+  void assignLocalDiscriminators();
 
   /// Retrieve the syntactic depth of this declaration context, i.e.,
   /// the number of non-module-scoped contexts.
@@ -800,9 +843,16 @@ enum class IterableDeclContextKind : uint8_t {
 /// Note that an iterable declaration context must inherit from both
 /// \c IterableDeclContext and \c DeclContext.
 class IterableDeclContext {
+  enum class LazyMemberStatus {
+    AllLoaded,
+    StorageLoaded,
+    NotLoaded,
+  };
+
   /// The first declaration in this context along with a bit indicating whether
   /// the members of this context will be lazily produced.
-  mutable llvm::PointerIntPair<Decl *, 1, bool> FirstDeclAndLazyMembers;
+  mutable llvm::PointerIntPair<Decl *, 2, LazyMemberStatus>
+      FirstDeclAndLazyMembers;
 
   /// The last declaration in this context, used for efficient insertion,
   /// along with the kind of iterable declaration context.
@@ -863,7 +913,8 @@ class IterableDeclContext {
 
 public:
   IterableDeclContext(IterableDeclContextKind kind)
-    : LastDeclAndKind(nullptr, kind) {
+      : FirstDeclAndLazyMembers(nullptr, LazyMemberStatus::AllLoaded),
+        LastDeclAndKind(nullptr, kind) {
     AddedParsedMembers = 0;
     HasOperatorDeclarations = 0;
     HasDerivativeDeclarations = 0;
@@ -989,18 +1040,30 @@ public:
   /// only be called from the code completion delayed parsing path.
   void addMemberPreservingSourceOrder(Decl *member);
 
-  /// Check whether there are lazily-loaded members.
+  /// Whether there are lazy members to load.
   bool hasLazyMembers() const {
-    return FirstDeclAndLazyMembers.getInt();
+    return FirstDeclAndLazyMembers.getInt() != LazyMemberStatus::AllLoaded;
+  }
+
+  /// Externally tell this context that it has more lazy members,
+  /// i.e., lazy member loading is incomplete.
+  ///
+  /// Be aware that setting this may lead to the same member being added twice,
+  /// which it should never be!
+  void forceSetHasLazyMembers() const {
+    FirstDeclAndLazyMembers.setInt(LazyMemberStatus::NotLoaded);
   }
 
   /// Setup the loader for lazily-loaded members.
   void setMemberLoader(LazyMemberLoader *loader, uint64_t contextData);
 
-  /// Externally tell this context that it has no more lazy members, i.e. all lazy member loading is complete.
-  void setHasLazyMembers(bool hasLazyMembers) const;
+  /// Ensure parsed members of this context are added, if they aren't already.
+  void addParsedMembers() const;
 
-  /// Load all of the members of this context.
+  /// Ensure storage members of this context are loaded, if they aren't already.
+  void loadStorageMembers() const;
+
+  /// Ensure all members of this context are loaded, if they aren't already.
   void loadAllMembers() const;
 
   /// Determine whether this was deserialized (and thus SerialID is

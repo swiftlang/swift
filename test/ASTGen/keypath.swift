@@ -8,6 +8,7 @@
 // should end up with the same type-checked AST.
 
 // RUN: %empty-directory(%t)
+// RUN: %target-typecheck-verify-swift -enable-experimental-feature ParserASTGen -solver-disable-enumerate-supertypes
 // RUN: %target-swift-frontend-dump-ast -enable-experimental-feature ParserASTGen -verify \
 // RUN:   | %sanitize-address > %t/astgen.ast
 // RUN: not %target-swift-frontend-dump-ast \
@@ -136,7 +137,7 @@ func testKeyPath(sub: Sub, optSub: OptSub,
   // expected-error@+1{{generic parameter 'T' could not be inferred}}
   _ = \C.value
 
-  // expected-error@+1{{}}
+  // expected-error@+1{{value of type '() -> ()' has no member 'noMember'}}
   _ = \(() -> ()).noMember
 
   let _: (A) -> Prop = \.property

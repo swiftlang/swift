@@ -2,7 +2,7 @@
 //
 // This source file is part of the Swift.org open source project
 //
-// Copyright (c) 2014 - 2018 Apple Inc. and the Swift project authors
+// Copyright (c) 2014 - 2026 Apple Inc. and the Swift project authors
 // Licensed under Apache License v2.0 with Runtime Library Exception
 //
 // See https://swift.org/LICENSE.txt for license information
@@ -62,7 +62,7 @@ extension _UnsafeBitset {
   @inlinable
   @inline(__always)
   internal static func split(_ element: Int) -> (word: Int, bit: Int) {
-    return unsafe (word(for: element), bit(for: element))
+    return (word(for: element), bit(for: element))
   }
 
   @inlinable
@@ -77,7 +77,7 @@ extension _UnsafeBitset {
   @inlinable
   @inline(__always)
   internal static func wordCount(forCapacity capacity: Int) -> Int {
-    return unsafe word(for: capacity &+ Word.capacity &- 1)
+    return word(for: capacity &+ Word.capacity &- 1)
   }
 
   @inlinable
@@ -98,7 +98,7 @@ extension _UnsafeBitset {
   @inline(__always)
   internal func uncheckedContains(_ element: Int) -> Bool {
     unsafe _internalInvariant(isValid(element))
-    let (word, bit) = unsafe _UnsafeBitset.split(element)
+    let (word, bit) = _UnsafeBitset.split(element)
     return unsafe words[word].uncheckedContains(bit)
   }
 
@@ -107,7 +107,7 @@ extension _UnsafeBitset {
   @discardableResult
   internal func uncheckedInsert(_ element: Int) -> Bool {
     unsafe _internalInvariant(isValid(element))
-    let (word, bit) = unsafe _UnsafeBitset.split(element)
+    let (word, bit) = _UnsafeBitset.split(element)
     return unsafe words[word].uncheckedInsert(bit)
   }
 
@@ -116,7 +116,7 @@ extension _UnsafeBitset {
   @discardableResult
   internal func uncheckedRemove(_ element: Int) -> Bool {
     unsafe _internalInvariant(isValid(element))
-    let (word, bit) = unsafe _UnsafeBitset.split(element)
+    let (word, bit) = _UnsafeBitset.split(element)
     return unsafe words[word].uncheckedRemove(bit)
   }
 
@@ -352,31 +352,36 @@ extension _UnsafeBitset.Word: @unsafe Sequence, @unsafe IteratorProtocol {
 }
 
 extension _UnsafeBitset {
-  @_alwaysEmitIntoClient
+  @export(implementation)
+#if os(Windows)
+  // Workaround for a mis-compile: https://github.com/swiftlang/swift/issues/92465
+  @inline(never)
+#else
   @inline(__always)
-  internal static func _withTemporaryUninitializedBitset<R>(
+#endif
+  internal static func _withTemporaryUninitializedBitset<R, E: Error>(
     wordCount: Int,
-    body: (_UnsafeBitset) throws -> R
-  ) rethrows -> R {
-    try unsafe withUnsafeTemporaryAllocation(
+    body: (_UnsafeBitset) throws(E) -> R
+  ) throws(E) -> R {
+    try withUnsafeTemporaryAllocation(
       of: _UnsafeBitset.Word.self, capacity: wordCount
-    ) { buffer in
+    ) { (buffer: UnsafeMutableBufferPointer<_UnsafeBitset.Word>) throws(E) -> R in
       let bitset = unsafe _UnsafeBitset(
         words: buffer.baseAddress!, wordCount: buffer.count)
       return try unsafe body(bitset)
     }
   }
 
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @inline(__always)
-  internal static func withTemporaryBitset<R>(
+  internal static func withTemporaryBitset<R, E: Error>(
     capacity: Int,
-    body: (_UnsafeBitset) throws -> R
-  ) rethrows -> R {
-    let wordCount = unsafe Swift.max(1, Self.wordCount(forCapacity: capacity))
+    body: (_UnsafeBitset) throws(E) -> R
+  ) throws(E) -> R {
+    let wordCount = Swift.max(1, Self.wordCount(forCapacity: capacity))
     return try unsafe _withTemporaryUninitializedBitset(
       wordCount: wordCount
-    ) { bitset in
+    ) { (bitset: _UnsafeBitset) throws(E) -> R in
       unsafe bitset.clear()
       return try unsafe body(bitset)
     }
@@ -384,15 +389,15 @@ extension _UnsafeBitset {
 }
 
 extension _UnsafeBitset {
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @inline(__always)
-  internal static func withTemporaryCopy<R>(
+  internal static func withTemporaryCopy<R, E: Error>(
     of original: _UnsafeBitset,
-    body: (_UnsafeBitset) throws -> R
-  ) rethrows -> R {
+    body: (_UnsafeBitset) throws(E) -> R
+  ) throws(E) -> R {
     try unsafe _withTemporaryUninitializedBitset(
       wordCount: original.wordCount
-    ) { bitset in
+    ) { (bitset: _UnsafeBitset) throws(E) -> R in
       unsafe bitset.words.initialize(from: original.words, count: original.wordCount)
       return try unsafe body(bitset)
     }

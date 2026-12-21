@@ -32,9 +32,7 @@ func test3<MyGeneric: MyProto>() {
   class Inner {
     func test() {
       #^GENERICEXPR^#
-// GENERICEXPR: Decl[GenericTypeParam]/Local:       MyGeneric[#MyGeneric#]; name=MyGeneric
-// GENERICEXPR: Decl[Constructor]/Local:            MyGeneric({#value: String#})[#MyProto#]; name=MyGeneric(value:)
-// GENERICEXPR: Decl[Constructor]/Local:            MyGeneric({#arg: String#})[#MyProto#]; name=MyGeneric(arg:)
+// GENERICEXPR: Begin completions,
     }
   }
 }

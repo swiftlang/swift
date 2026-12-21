@@ -31,11 +31,13 @@
 #ifdef NOT_COMPILED_WITH_SWIFT_PURE_BRIDGING_MODE
 
 #include "swift/Basic/EditorPlaceholder.h"
+#include "swift/Basic/Assertions.h"
 #include "swift/Basic/Debug.h"
 #include "swift/Basic/LLVM.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/FoldingSet.h"
 #include "llvm/ADT/PointerUnion.h"
+#include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/TrailingObjects.h"
 
 #endif // #ifdef NOT_COMPILED_WITH_SWIFT_PURE_BRIDGING_MODE
@@ -165,12 +167,20 @@ public:
     return is("+") || is("-") || is("*") || is("/") || is("%");
   }
 
+  bool isOverflowArithmeticOperator() const {
+    return is("&+") || is("&-") || is("&*");
+  }
+
   bool isBitwiseOperator() const {
     return is("~") || is("&") || is("|") || is("^");
   }
 
   bool isShiftOperator() const {
     return is("<<") || is(">>");
+  }
+
+  bool isMaskingShiftOperator() const {
+    return is("&<<") || is("&>>");
   }
 
   // Returns whether this is a standard comparison operator,
@@ -250,24 +260,12 @@ public:
     return llvm::hash_value(ident.getAsOpaquePointer());
   }
 
+#endif // #ifdef NOT_COMPILED_WITH_SWIFT_PURE_BRIDGING_MODE
+
   bool operator==(Identifier RHS) const { return Pointer == RHS.Pointer; }
   bool operator!=(Identifier RHS) const { return !(*this==RHS); }
 
   bool operator<(Identifier RHS) const { return Pointer < RHS.Pointer; }
-  
-  static Identifier getEmptyKey() {
-    uintptr_t Val = static_cast<uintptr_t>(-1);
-    Val <<= NumLowBitsAvailable;
-    return Identifier((const char*)Val);
-  }
-
-  static Identifier getTombstoneKey() {
-    uintptr_t Val = static_cast<uintptr_t>(-2);
-    Val <<= NumLowBitsAvailable;
-    return Identifier((const char*)Val);
-  }
-
-#endif // #ifdef NOT_COMPILED_WITH_SWIFT_PURE_BRIDGING_MODE
 
 private:
   bool isOperatorSlow() const;
@@ -290,12 +288,6 @@ namespace llvm {
 
   // Identifiers hash just like pointers.
   template<> struct DenseMapInfo<swift::Identifier> {
-    static swift::Identifier getEmptyKey() {
-      return swift::Identifier::getEmptyKey();
-    }
-    static swift::Identifier getTombstoneKey() {
-      return swift::Identifier::getTombstoneKey();
-    }
     static unsigned getHashValue(swift::Identifier Val) {
       return DenseMapInfo<const void*>::getHashValue(Val.get());
     }
@@ -389,7 +381,7 @@ public:
   /// Return the identifier backing the name. Assumes that the name is not
   /// special.
   Identifier getIdentifier() const {
-    assert(!isSpecial() && "Cannot retrieve identifier from special names");
+    ASSERT(!isSpecial() && "Cannot retrieve identifier from special names");
     return Ident;
   }
 
@@ -470,12 +462,6 @@ raw_ostream &operator<<(raw_ostream &OS, swift::DeclBaseName D);
 
 // DeclBaseNames hash just like pointers.
 template<> struct DenseMapInfo<swift::DeclBaseName> {
-  static swift::DeclBaseName getEmptyKey() {
-    return swift::Identifier::getEmptyKey();
-  }
-  static swift::DeclBaseName getTombstoneKey() {
-    return swift::Identifier::getTombstoneKey();
-  }
   static unsigned getHashValue(swift::DeclBaseName Val) {
     return DenseMapInfo<const void *>::getHashValue(Val.getAsOpaquePointer());
   }
@@ -504,10 +490,17 @@ namespace swift {
 /// A declaration name, which may comprise one or more identifier pieces.
 class DeclName {
   friend class ASTContext;
+  friend struct llvm::PointerLikeTypeTraits<DeclName>;
 
   /// Represents a compound declaration name.
-  struct alignas(Identifier) CompoundDeclName final : llvm::FoldingSetNode,
-      private llvm::TrailingObjects<CompoundDeclName, Identifier> {
+  ///
+  /// \c Storage packs a \c CompoundDeclName pointer next to a
+  /// \c DeclBaseName. Align it like the identifier's storage, not
+  /// \c alignof(Identifier), which is only 4 on 32-bit hosts, so that both
+  /// leave the same number of low bits free.
+  struct alignas(Identifier::RequiredAlignment) CompoundDeclName final
+      : llvm::FoldingSetNode,
+        private llvm::TrailingObjects<CompoundDeclName, Identifier> {
     friend TrailingObjects;
     friend class DeclName;
 
@@ -535,7 +528,11 @@ class DeclName {
 
   /// Either a single identifier piece stored inline, or a reference to a
   /// compound declaration name.
-  llvm::PointerUnion<DeclBaseName, CompoundDeclName *> BaseNameOrCompound;
+  using Storage = llvm::PointerUnion<DeclBaseName, CompoundDeclName *>;
+  Storage BaseNameOrCompound;
+
+  static_assert(alignof(CompoundDeclName) >= Identifier::RequiredAlignment,
+                "CompoundDeclName must leave Identifier's spare bits free");
 
   explicit DeclName(void *_Nullable Opaque)
       : BaseNameOrCompound(
@@ -570,7 +567,8 @@ public:
   /// such as the 'foo' in 'func foo(x:Int, y:Int)' or the 'bar' in
   /// 'var bar: Int'.
   DeclBaseName getBaseName() const {
-    if (auto compound = BaseNameOrCompound.dyn_cast<CompoundDeclName*>())
+    if (auto compound =
+            dyn_cast_if_present<CompoundDeclName *>(BaseNameOrCompound))
       return compound->BaseName;
 
     return cast<DeclBaseName>(BaseNameOrCompound);
@@ -578,15 +576,13 @@ public:
 
   /// Assert that the base name is not special and return its identifier.
   Identifier getBaseIdentifier() const {
-    auto baseName = getBaseName();
-    assert(!baseName.isSpecial() &&
-           "Can't retrieve the identifier of a special base name");
-    return baseName.getIdentifier();
+    return getBaseName().getIdentifier();
   }
 
   /// Retrieve the names of the arguments, if there are any.
   ArrayRef<Identifier> getArgumentNames() const {
-    if (auto compound = BaseNameOrCompound.dyn_cast<CompoundDeclName*>())
+    if (auto compound =
+            dyn_cast_if_present<CompoundDeclName *>(BaseNameOrCompound))
       return compound->getArgumentNames();
 
     return { };
@@ -595,7 +591,7 @@ public:
   bool isSpecial() const { return getBaseName().isSpecial(); }
 
   explicit operator bool() const {
-    if (BaseNameOrCompound.dyn_cast<CompoundDeclName*>())
+    if (dyn_cast_if_present<CompoundDeclName *>(BaseNameOrCompound))
       return true;
     return !cast<DeclBaseName>(BaseNameOrCompound).empty();
   }
@@ -742,7 +738,11 @@ class DeclNameRef {
   friend struct llvm::PointerLikeTypeTraits<DeclNameRef>;
 
   /// Contains the name and module for a DeclNameRef with a module selector.
-  struct alignas(Identifier) SelectiveDeclNameRef : llvm::FoldingSetNode {
+  ///
+  /// Aligned like \c DeclName::CompoundDeclName, because \c Storage packs a
+  /// pointer to it next to a \c DeclName.
+  struct alignas(Identifier::RequiredAlignment) SelectiveDeclNameRef
+      : llvm::FoldingSetNode {
     Identifier moduleSelector;   // Note: currently can never be empty().
     DeclName fullName;
 
@@ -760,6 +760,9 @@ class DeclNameRef {
 
   using Storage = llvm::PointerUnion<DeclName, SelectiveDeclNameRef *>;
   Storage storage;
+
+  static_assert(alignof(SelectiveDeclNameRef) >= Identifier::RequiredAlignment,
+                "SelectiveDeclNameRef must leave Identifier's spare bits free");
 
   explicit DeclNameRef(void *_Nullable Opaque)
     : storage(decltype(storage)::getFromOpaqueValue(Opaque)) { }
@@ -950,6 +953,22 @@ enum class ObjCSelectorFamily : unsigned {
 #include "swift/AST/ObjCSelectorFamily.def"
 };
 
+/// Is a result returned at +1 by a method in this selector family?
+/// The spelling-based form of the rule Clang applies via NSReturnsRetained.
+inline bool isPlusOneSelectorFamily(ObjCSelectorFamily family) {
+  switch (family) {
+  case ObjCSelectorFamily::Alloc:
+  case ObjCSelectorFamily::Copy:
+  case ObjCSelectorFamily::Init:
+  case ObjCSelectorFamily::MutableCopy:
+  case ObjCSelectorFamily::New:
+    return true;
+  case ObjCSelectorFamily::None:
+    return false;
+  }
+  llvm_unreachable("bad selector family");
+}
+
 /// Represents an Objective-C selector.
 class ObjCSelector {
   /// The storage for an Objective-C selector.
@@ -1076,17 +1095,11 @@ namespace llvm {
     static inline swift::DeclName getFromVoidPointer(void *_Nullable ptr) {
       return swift::DeclName::getFromOpaqueValue(ptr);
     }
-    enum { NumLowBitsAvailable = PointerLikeTypeTraits<swift::DeclBaseName>::NumLowBitsAvailable - 1 };
+    enum { NumLowBitsAvailable = PointerLikeTypeTraits<swift::DeclName::Storage>::NumLowBitsAvailable };
   };
 
   // DeclNames hash just like pointers.
   template<> struct DenseMapInfo<swift::DeclName> {
-    static swift::DeclName getEmptyKey() {
-      return swift::Identifier::getEmptyKey();
-    }
-    static swift::DeclName getTombstoneKey() {
-      return swift::Identifier::getTombstoneKey();
-    }
     static unsigned getHashValue(swift::DeclName Val) {
       return DenseMapInfo<void*>::getHashValue(Val.getOpaqueValue());
     }
@@ -1110,12 +1123,6 @@ namespace llvm {
 
   // DeclNameRefs hash just like DeclNames.
   template<> struct DenseMapInfo<swift::DeclNameRef> {
-    static swift::DeclNameRef getEmptyKey() {
-      return swift::DeclNameRef(DenseMapInfo<swift::DeclName>::getEmptyKey());
-    }
-    static swift::DeclNameRef getTombstoneKey() {
-      return swift::DeclNameRef(DenseMapInfo<swift::DeclName>::getTombstoneKey());
-    }
     static unsigned getHashValue(swift::DeclNameRef Val) {
       return DenseMapInfo<swift::DeclName>::getHashValue(Val.getFullName());
     }
@@ -1141,13 +1148,6 @@ namespace llvm {
 
   // ObjCSelectors hash just like pointers.
   template<> struct DenseMapInfo<swift::ObjCSelector> {
-    static swift::ObjCSelector getEmptyKey() {
-      return swift::ObjCSelector(DenseMapInfo<swift::DeclName>::getEmptyKey());
-    }
-    static swift::ObjCSelector getTombstoneKey() {
-      return swift::ObjCSelector(
-               DenseMapInfo<swift::DeclName>::getTombstoneKey());
-    }
     static unsigned getHashValue(swift::ObjCSelector Val) {
       return DenseMapInfo<void*>::getHashValue(Val.getOpaqueValue());
     }

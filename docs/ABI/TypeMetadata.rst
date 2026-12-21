@@ -239,6 +239,14 @@ classes.
   beginning of the instance.
 - The **instance size** is a 32-bit field following the instance address point.
   This is the number of bytes of storage present in every object of this type.
+  A native class whose instance address point is nonzero can carry an optional
+  instance-prefix record in its nominal type descriptor. The record contains a
+  16-bit version, a 16-bit template size in pointer words, and a relative
+  reference to the template. The allocator copies those words immediately
+  before the instance address point. Any difference between the template size
+  and the address point is leading padding used to preserve instance
+  alignment. Generic metadata patterns carry the unpadded template size and
+  compute the aligned address point during field layout.
 - The **instance alignment mask** is a 16-bit field following the instance size.
   This is a set of low bits which must not be set in a pointer to an instance
   of this class.
@@ -278,6 +286,16 @@ classes.
 
   Note that none of these fields are present for Objective-C base classes in
   the inheritance hierarchy.
+
+- Optionally, witness table pointers for fast existential casts are stored at
+  negative offsets, starting at **offset -4**. If a class conforms to a
+  protocol at the given index, the entry points to the corresponding witness
+  table. If the class does _not_ conform to the protocol, the entry is null.
+  The list of protocols for fast existential checks is managed by the SIL
+  optimizer and the information about it is kept in the SILVTable.
+  This is currently only used for metadata which is built at compile time,
+  but not for metadata which is built at runtime, e.g. for generic classes.
+
 
 Objective C class wrapper metadata
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

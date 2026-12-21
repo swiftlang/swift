@@ -14,13 +14,20 @@
 #include "clang/Basic/Module.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "swift/AST/ASTContext.h"
+#include "swift/AST/CArrayProjection.h"
 #include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/Module.h"
 #include "swift/AST/ProtocolConformance.h"
+#include "swift/AST/USRGeneration.h"
 #include "swift/Serialization/SerializedModuleLoader.h"
 #include "swift/SymbolGraphGen/SymbolGraphGen.h"
+#include "clang/AST/DeclObjC.h"
+#include "clang/Basic/Module.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/StringSwitch.h"
 
+#include "ClangExportCompat.h"
 #include "SymbolGraphASTWalker.h"
 
 using namespace swift;
@@ -64,9 +71,9 @@ bool clangModuleExports(const clang::Module *ClangParent, const clang::Module *C
   if (!ClangParent || !CM) return false;
   if (ClangParent == CM) return true;
 
-  for (auto ClangExport : ClangParent->Exports) {
-    auto *ExportedModule = ClangExport.getPointer();
-    if (ClangExport.getInt()) {
+  for (const auto &ClangExport : ClangParent->Exports) {
+    clang::Module *ExportedModule = getExportedClangModule(ClangExport);
+    if (isWildcardClangExport(ClangExport)) {
       if (!ExportedModule && CM->isSubModuleOf(ClangParent)) {
         return true;
       } else if (ExportedModule && CM->isSubModuleOf(ExportedModule)) {
@@ -98,8 +105,8 @@ SymbolGraphASTWalker::SymbolGraphASTWalker(ModuleDecl &M,
 
 SymbolGraphASTWalker::SymbolGraphASTWalker(
     ModuleDecl &M,
-    const SmallPtrSet<const ModuleDecl *, 4> ExportedImportedModules,
-    const llvm::SmallDenseMap<const ModuleDecl *, SmallPtrSet<Decl *, 4>, 4>
+    const ModuleDecl::ImportCollector::ImportSet ExportedImportedModules,
+    const ModuleDecl::ImportCollector::QualifiedImportMap
         QualifiedExportedImports,
     const SymbolGraphOptions &Options)
     : Options(Options), M(M), ExportedImportedModules(ExportedImportedModules),
@@ -188,10 +195,9 @@ SymbolGraph *SymbolGraphASTWalker::getModuleSymbolGraph(const Decl *D) {
 }
 
 static bool isUnavailableOrObsoletedOnPlatform(const Decl *D) {
-  if (const auto Avail = D->getUnavailableAttr()) {
-    if (Avail->getPlatform() != PlatformKind::none)
-      return true;
-  }
+  if (const auto Avail = D->getUnavailableAttr())
+    return Avail->getPlatform().has_value();
+
   return false;
 }
 
@@ -230,7 +236,11 @@ bool SymbolGraphASTWalker::walkToDeclPre(Decl *D, CharSourceRange Range) {
   // If this is an extension, let's check that it implies some new conformances,
   // potentially with generic requirements.
   if (const auto *Extension = dyn_cast<ExtensionDecl>(D)) {
+    // Ignore extensions with no nominal.
     const auto *ExtendedNominal = Extension->getExtendedNominal();
+    if (!ExtendedNominal)
+      return false;
+
     auto ExtendedSG = getModuleSymbolGraph(ExtendedNominal);
     // Ignore effectively private decls.
     if (ExtendedSG->isImplicitlyPrivate(Extension)) {
@@ -276,15 +286,26 @@ bool SymbolGraphASTWalker::walkToDeclPre(Decl *D, CharSourceRange Range) {
       // composed protocol type alias) with `getInheritedProtocols`. Each new
       // protocol is added to `UnexpandedProtocols` until there are no new
       // protocols to add. At that point, all direct and indirect conformances
-      // are stored in `Protocols`.
+      // are stored in `Protocols`, except for those to the invertible
+      // protocols, which SymbolGraph leaves out of conformance relationships.
 
       SmallPtrSet<const ProtocolDecl *, 4> Protocols;
       SmallVector<const ProtocolDecl *, 4> UnexpandedProtocols;
 
+      auto addUnexpanded = [&](const ProtocolDecl *Proto) {
+        // FIXME(noncopyable_generics): Figure out what we want here. This
+        // matches behavior in `SymbolGraph::recordConformanceRelationships`
+        // that ignores invertible protocol conformances.
+        if (Proto->getInvertibleProtocolKind())
+          return;
+
+        UnexpandedProtocols.push_back(Proto);
+      };
+
       // Start the process with the conformances stated
       // explicitly on the extension.
       for (const auto *Conformance : Extension->getLocalConformances()) {
-        UnexpandedProtocols.push_back(Conformance->getProtocol());
+        addUnexpanded(Conformance->getProtocol());
       }
 
       // "Recursively" expand the unexpanded list and populate
@@ -293,14 +314,29 @@ bool SymbolGraphASTWalker::walkToDeclPre(Decl *D, CharSourceRange Range) {
         const auto *Proto = UnexpandedProtocols.pop_back_val();
         if (!Protocols.contains(Proto)) {
           for (const auto *InheritedProtocol : Proto->getInheritedProtocols()) {
-            UnexpandedProtocols.push_back(InheritedProtocol);
+            addUnexpanded(InheritedProtocol);
           }
           Protocols.insert(Proto);
         }
       }
 
       // Record the expanded list of protocols.
+      // The iteration order of the set is not stable as it is keyed on
+      // pointers, so sort by USR to make the order of emitted edges
+      // deterministic.
+      SmallVector<std::pair<std::string, const ProtocolDecl *>, 4>
+          SortedProtocols;
       for (const auto *Proto : Protocols) {
+        SmallString<128> USR;
+        llvm::raw_svector_ostream OS(USR);
+        ide::printDeclUSR(Proto, OS);
+        SortedProtocols.emplace_back(std::string(USR.str()), Proto);
+      }
+      llvm::sort(SortedProtocols, [](const auto &LHS, const auto &RHS) {
+        return LHS.first < RHS.first;
+      });
+
+      for (const auto &[USR, Proto] : SortedProtocols) {
         Symbol Target(&MainGraph, Proto, nullptr);
         ExtendedSG->recordEdge(Source, Target, RelationshipKind::ConformsTo(),
                                Extension);
@@ -319,8 +355,22 @@ bool SymbolGraphASTWalker::walkToDeclPre(Decl *D, CharSourceRange Range) {
 
   auto *VD = cast<ValueDecl>(D);
 
+  // Children folded into a typedef skip the check below, so hidden C array
+  // projections have to be filtered out separately.
+  if (BaseDecl && isHiddenCArrayProjection(VD))
+    return false;
+
   if (!BaseDecl && !SG->canIncludeDeclAsNode(VD)) {
     return false;
+  }
+
+  // An implicit Objective-C protocol requirement that is inherited onto a
+  // conforming type keeps the protocol requirement's own USR, regardless of
+  // the type it appears on. That requirement is already explicitly documented
+  // under the protocol itself. Skip the inherited copies.
+  if (VD->isImplicit() && VD->getClangDecl() &&
+      isa<clang::ObjCProtocolDecl>(VD->getClangDecl()->getDeclContext())) {
+    return true;
   }
 
   // If this symbol extends a type from another module, record it in that
@@ -427,7 +477,7 @@ bool SymbolGraphASTWalker::isFromExportedImportedModule(const Decl* D, bool coun
 
 bool SymbolGraphASTWalker::isQualifiedExportedImport(const Decl *D) const {
   return llvm::any_of(QualifiedExportedImports, [&D](const auto &QI) {
-    return QI.getSecond().contains(D);
+    return QI.second.contains(D);
   });
 }
 

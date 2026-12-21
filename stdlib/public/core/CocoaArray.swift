@@ -119,7 +119,7 @@ internal struct _CocoaArrayWrapper: RandomAccessCollection {
     // subRange.upperBound items are stored contiguously.  This is an
     // acceptable conservative behavior, but could potentially be
     // optimized for other cases.
-    let contiguousCount = unsafe withUnsafeMutablePointer(to: &enumerationState) {
+    let contiguousCount = withUnsafeMutablePointer(to: &enumerationState) {
       unsafe core.countByEnumerating(with: $0, objects: nil, count: 0)
     }
 
@@ -153,7 +153,7 @@ internal struct _CocoaArrayWrapper: RandomAccessCollection {
     }
   }
 
-  @_alwaysEmitIntoClient
+  @export(implementation)
   internal __consuming func _copyContents(
     initializing buffer: UnsafeMutableBufferPointer<Element>
   ) -> (Iterator, UnsafeMutableBufferPointer<Element>.Index) {

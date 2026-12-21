@@ -12,10 +12,8 @@ fileprivate protocol FilePrivateProtocol {}
 
 extension FilePrivateProtocol {
   public func publicFPExtensionMember() {}
-  // expected-note@-1 {{'publicFPExtensionMember' declared here}}
 
   internal func internalFPExtensionMember() {}
-  // expected-note@-1 {{'internalFPExtensionMember' declared here}}
 }
 
 

@@ -159,7 +159,6 @@
 #include "swift/AST/TypeMatcher.h"
 #include "swift/AST/TypeRepr.h"
 #include "swift/Basic/Assertions.h"
-#include "swift/Basic/Defer.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/SetVector.h"
 #include "Diagnostics.h"
@@ -417,6 +416,10 @@ static void desugarConformanceRequirement(
       subReqs.emplace_back(RequirementKind::Layout, req.getFirstType(),
                            LayoutConstraint::getLayoutConstraint(
                              LayoutConstraintKind::Class));
+    } else if (compositionType->hasExplicitAnyReference()) {
+      subReqs.emplace_back(RequirementKind::Layout, req.getFirstType(),
+                           LayoutConstraint::getLayoutConstraint(
+                               LayoutConstraintKind::ObjectReference));
     }
 
     for (auto memberType : compositionType->getMembers()) {
@@ -580,7 +583,7 @@ void swift::rewriting::realizeTypeRequirement(DeclContext *dc,
     result.push_back({Requirement(RequirementKind::Conformance,
                                   subjectType, constraintType),
                       loc});
-  } else if (constraintType->getClassOrBoundGenericClass()) {
+  } else if (constraintType->getClassDecl()) {
     result.push_back({Requirement(RequirementKind::Superclass,
                                   subjectType, constraintType),
                       loc});
@@ -744,7 +747,7 @@ struct InferRequirementsWalker : public TypeWalker {
 
 }
 
-/// Infer requirements from applications of BoundGenericTypes to type
+/// Infer requirements from applications of generic types to type
 /// parameters. For example, given a function declaration
 ///
 ///     func union<T>(_ x: Set<T>, _ y: Set<T>)
@@ -928,7 +931,7 @@ StructuralRequirementsRequest::evaluate(Evaluator &evaluator,
     InverseRequirement::expandDefaults(ctx, needsDefaultRequirements, result,
                                        defaults, expandedGPs);
     applyInverses(ctx, expandedGPs, inverses, result,
-                  defaults, errors);
+                  DefaultRequirementOptions(), defaults, errors);
     result.append(defaults);
 
     diagnoseRequirementErrors(ctx, errors,
@@ -1009,7 +1012,7 @@ StructuralRequirementsRequest::evaluate(Evaluator &evaluator,
   }
 
   applyInverses(ctx, expandedGPs, inverses, result,
-                defaults, errors);
+                DefaultRequirementOptions(), defaults, errors);
   result.append(defaults);
 
   diagnoseRequirementErrors(ctx, errors,
@@ -1101,8 +1104,17 @@ TypeAliasRequirementsRequest::evaluate(Evaluator &evaluator,
     if (auto trailing = proto->getTrailingWhereClause())
       return { ", ", trailing->getRequirements().back().getSourceRange().End };
 
+    auto const &inheritedTys = proto->getInherited();
+
     // Inheritance clause.
-    return { " where ", proto->getInherited().getEndLoc() };
+    if (!inheritedTys.empty())
+      return { " where ", inheritedTys.getEndLoc() };
+
+    // Otherwise, there's no nice way to find the end of the protocol's name or
+    // the opening '{', so just give a close approximation.
+    SourceLoc Loc = proto->getNameLoc();
+    Loc = Loc.getAdvancedLocOrInvalid(proto->getName().str().size());
+    return { " where ",  Loc};
   };
 
   // Retrieve the set of requirements that a given associated type declaration
@@ -1241,6 +1253,12 @@ TypeAliasRequirementsRequest::evaluate(Evaluator &evaluator,
           //
           // FIXME: Protocol extensions with noncopyable generics can!
           if (ext->getTrailingWhereClause()) continue;
+
+          // Also ignore extensions defining a reparenting, this request will
+          // infer a same-type requirement upon the entire protocol, whereas
+          // reparented extensions only want the same-type requirement within
+          // the extension's generic environment.
+          if (ext->isForReparenting()) continue;
         }
 
         // We found something.

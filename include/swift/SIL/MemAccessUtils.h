@@ -164,7 +164,7 @@ inline SILValue stripAccessMarkers(SILValue v) {
   return v;
 }
 
-inline bool isGuaranteedAddressReturn(SILValue value) {
+inline bool isAddressReturn(SILValue value) {
   auto *defInst = dyn_cast_or_null<ApplyInst>(value->getDefiningInstruction());
   if (!defInst) {
     return false;
@@ -245,25 +245,6 @@ inline bool accessKindMayConflict(SILAccessKind a, SILAccessKind b) {
   return !(a == SILAccessKind::Read && b == SILAccessKind::Read);
 }
 
-/// Whether \p instruction accesses storage whose representation is either (1)
-/// unidentified such as by reading a pointer or (2) global.
-bool mayAccessPointer(SILInstruction *instruction);
-
-/// Whether this instruction loads or copies a value whose storage does not
-/// increment the stored value's reference count.
-bool mayLoadWeakOrUnowned(SILInstruction* instruction);
-
-/// Conservatively, whether this instruction could involve a synchronization
-/// point like a memory barrier, lock or syscall.
-bool maySynchronize(SILInstruction* instruction);
-
-/// Conservatively, whether this instruction could be a barrier to hoisting
-/// destroys.
-///
-/// Does not consider function so effects, so every apply is treated as a
-/// barrier.
-bool mayBeDeinitBarrierNotConsideringSideEffects(SILInstruction *instruction);
-
 } // end namespace swift
 
 //===----------------------------------------------------------------------===//
@@ -285,6 +266,18 @@ enum class NestedAccessType { StopAtAccessBegin, IgnoreAccessBegin };
 /// The enum values are ordered. Each successive use type is a superset of the
 /// previous.
 enum class AccessUseType { Exact, Inner, Overlapping };
+
+/// The variable whose storage \p vta addresses. The verifier also accepts a
+/// begin_borrow of it that is not a variable.
+inline SILValue getValueToAddressStorage(ValueToAddressInst *vta) {
+  SILValue value = vta->getOperand();
+  while (auto *borrow = dyn_cast<BeginBorrowInst>(value)) {
+    if (borrow->isFromVarDecl())
+      break;
+    value = borrow->getOperand();
+  }
+  return value;
+}
 
 /// When walking from a value to its storage, casts may be encountered.  The
 /// cases describe variety of encountered casts, categorized by the kind of
@@ -337,7 +330,10 @@ public:
     Class,
     Tail,
     Argument, // Address or RawPointer argument
+    ValueToAddress,
     Yield,
+    // Address result of a borrow or mutate accessor.
+    BorrowMutateAccessor,
     Nested,
     Unidentified,
     NumKindBits = countBitsUsed(static_cast<unsigned>(Unidentified))
@@ -417,6 +413,8 @@ protected:
     // For AccessStorage:
     // - For Global, 'global' refers to the global variable
     // - For Class and Tail, 'value' contains the object root
+    // - For ValueToAddress, 'value' contains the value_to_address operand,
+    //   looking through begin_borrows that are not variables
     // - For other access kinds, 'value' contains the base address
     SILValue value;
     SILGlobalVariable *global;
@@ -477,6 +475,15 @@ public:
     return cast<SILFunctionArgument>(value);
   }
 
+  /// The value whose storage a ValueToAddress access addresses.
+  SILValue getStorageValue() const {
+    assert(getKind() == ValueToAddress);
+    // An AccessBase of ValueToAddress kind holds the value_to_address.
+    if (auto *vta = dyn_cast<ValueToAddressInst>(value))
+      return getValueToAddressStorage(vta);
+    return value;
+  }
+
   /// Return true if this access is based on a reference-counted object.
   bool isReference() const {
     return getKind() == Box || getKind() == Class || getKind() == Tail;
@@ -507,7 +514,9 @@ public:
     case Stack:
     case Tail:
     case Argument:
+    case ValueToAddress:
     case Yield:
+    case BorrowMutateAccessor:
     case Nested:
     case Unidentified:
       return value == other.value;
@@ -530,7 +539,9 @@ public:
     case Class:
     case Tail:
     case Argument:
+    case ValueToAddress:
     case Yield:
+    case BorrowMutateAccessor:
     case Nested:
     case Unidentified:
       return false;
@@ -550,9 +561,18 @@ public:
     case Argument:
       return
         getArgument()->getArgumentConvention().isExclusiveIndirectParameter();
+    case ValueToAddress:
+      // Before AddressLowering, only an argument's storage is known. Any other
+      // value may end up in memory that another access addresses: a callee's
+      // returned or yielded address, an enclosing aggregate, or an indirect
+      // result.
+      if (auto *arg = dyn_cast<SILFunctionArgument>(getStorageValue()))
+        return arg->getArgumentConvention().isExclusiveIndirectParameter();
+      return false;
     case Class:
     case Tail:
     case Yield:
+    case BorrowMutateAccessor:
     case Nested:
     case Unidentified:
       return false;
@@ -778,7 +798,9 @@ public:
     case AccessStorage::Stack:
     case AccessStorage::Nested:
     case AccessStorage::Argument:
+    case AccessStorage::ValueToAddress:
     case AccessStorage::Yield:
+    case AccessStorage::BorrowMutateAccessor:
     case AccessStorage::Unidentified:
       return getValue();
     case AccessStorage::Global:
@@ -793,9 +815,11 @@ public:
   /// Visit all access roots. If any roots are visited then the original memory
   /// operation access must be reachable from one of those roots. Unidentified
   /// storage might not have any root. Identified storage always has at least
-  /// one root. Identified non-global storage always has a single root. For
-  /// Global storage, this visits all global_addr instructions in the function
-  /// that reference the same SILGlobalVariable.
+  /// one root. Identified storage other than Global and ValueToAddress always
+  /// has a single root. For Global storage, this visits all global_addr
+  /// instructions in the function that reference the same SILGlobalVariable.
+  /// For ValueToAddress storage, it visits all value_to_address instructions
+  /// of the storage value and of its nested borrows.
   ///
   /// \p function must be non-null for Global storage (global_addr cannot
   /// occur in a static initializer).
@@ -852,18 +876,6 @@ namespace llvm {
 /// AccessStorage values are distinct. Inequality does, however, guarantee that
 /// two *uniquely* identified AccessStorage values are distinct.
 template <> struct DenseMapInfo<swift::AccessStorage> {
-  static swift::AccessStorage getEmptyKey() {
-    return swift::AccessStorage(swift::SILValue::getFromOpaqueValue(
-                               llvm::DenseMapInfo<void *>::getEmptyKey()),
-                           swift::AccessStorage::Unidentified);
-  }
-
-  static swift::AccessStorage getTombstoneKey() {
-    return swift::AccessStorage(swift::SILValue::getFromOpaqueValue(
-                               llvm::DenseMapInfo<void *>::getTombstoneKey()),
-                           swift::AccessStorage::Unidentified);
-  }
-
   static unsigned getHashValue(swift::AccessStorage storage) {
     switch (storage.getKind()) {
     case swift::AccessStorage::Unidentified:
@@ -874,6 +886,8 @@ template <> struct DenseMapInfo<swift::AccessStorage> {
     case swift::AccessStorage::Stack:
     case swift::AccessStorage::Nested:
     case swift::AccessStorage::Yield:
+    case swift::AccessStorage::BorrowMutateAccessor:
+    case swift::AccessStorage::ValueToAddress:
       return DenseMapInfo<swift::SILValue>::getHashValue(storage.getValue());
     case swift::AccessStorage::Argument:
       return storage.getParamIndex();
@@ -909,7 +923,8 @@ struct AccessStorageWithBase {
   AccessStorage storage;
   // The base of the formal access. For class storage, it is the
   // ref_element_addr. For global storage it is the global_addr or initializer
-  // apply. For other storage, it is the same as accessPath.getRoot().
+  // apply. For ValueToAddress storage, it is the value_to_address. For other
+  // storage, it is the same as accessPath.getRoot().
   //
   // Base may be invalid for global_addr -> address_to_pointer -> phi patterns.
   // FIXME: add a structural requirement to SIL so base is always valid in OSSA.
@@ -1304,18 +1319,6 @@ namespace llvm {
 
 /// Allow AccessPath to be used in DenseMap.
 template <> struct DenseMapInfo<swift::AccessPath> {
-  static inline swift::AccessPath getEmptyKey() {
-    return swift::AccessPath(
-        DenseMapInfo<swift::AccessStorage>::getEmptyKey(),
-        swift::AccessPath::PathNode(
-          DenseMapInfo<swift::IndexTrieNode *>::getEmptyKey()), 0);
-  }
-  static inline swift::AccessPath getTombstoneKey() {
-    return swift::AccessPath(
-        DenseMapInfo<swift::AccessStorage>::getTombstoneKey(),
-        swift::AccessPath::PathNode(
-          DenseMapInfo<swift::IndexTrieNode *>::getTombstoneKey()), 0);
-  }
   static inline unsigned getHashValue(const swift::AccessPath &val) {
     return llvm::hash_combine(
         DenseMapInfo<swift::AccessStorage>::getHashValue(val.getStorage()),
@@ -1327,16 +1330,6 @@ template <> struct DenseMapInfo<swift::AccessPath> {
   }
 };
 template <> struct DenseMapInfo<swift::AccessPathWithBase> {
-  static inline swift::AccessPathWithBase getEmptyKey() {
-    return swift::AccessPathWithBase(
-        DenseMapInfo<swift::AccessPath>::getEmptyKey(),
-        DenseMapInfo<swift::SILValue>::getEmptyKey());
-  }
-  static inline swift::AccessPathWithBase getTombstoneKey() {
-    return swift::AccessPathWithBase(
-        DenseMapInfo<swift::AccessPath>::getTombstoneKey(),
-        DenseMapInfo<swift::SILValue>::getTombstoneKey());
-  }
   static inline unsigned getHashValue(const swift::AccessPathWithBase &val) {
     return llvm::hash_combine(
         DenseMapInfo<swift::AccessPath>::getHashValue(val.accessPath),
@@ -1574,6 +1567,8 @@ inline Operand *getAccessProjectionOperand(SingleValueInstruction *svi) {
   case SILInstructionKind::IndexAddrInst:
   case SILInstructionKind::TailAddrInst:
   case SILInstructionKind::InitEnumDataAddrInst:
+  case SILInstructionKind::UncheckedInPlaceEnumDataAddrInst:
+  case SILInstructionKind::UncheckedBorrowEnumDataAddrInst:
   // open_existential_addr and unchecked_take_enum_data_addr are problematic
   // because they both modify memory and are access projections. Ideally, they
   // would not be casts, but will likely be eliminated with opaque values.
@@ -1730,6 +1725,9 @@ public:
   Result visitArgumentAccess(SILFunctionArgument *arg) {
     return asImpl().visitBase(arg, AccessStorage::Argument);
   }
+  Result visitValueToAddressAccess(ValueToAddressInst *vta) {
+    return asImpl().visitBase(vta, AccessStorage::ValueToAddress);
+  }
   Result visitBoxAccess(ProjectBoxInst *box) {
     return asImpl().visitBase(box, AccessStorage::Box);
   }
@@ -1738,8 +1736,11 @@ public:
   Result visitGlobalAccess(SILValue global) {
     return asImpl().visitBase(global, AccessStorage::Global);
   }
-  Result visitYieldAccess(MultipleValueInstructionResult *yield) {
+  Result visitYieldAccess(SILValue yield) {
     return asImpl().visitBase(yield, AccessStorage::Yield);
+  }
+  Result visitBorrowMutateAccessorAccess(ApplyInst *apply) {
+    return asImpl().visitBase(apply, AccessStorage::BorrowMutateAccessor);
   }
   Result visitStackAccess(AllocStackInst *stack) {
     return asImpl().visitBase(stack, AccessStorage::Stack);
@@ -1808,12 +1809,12 @@ Result AccessUseDefChainVisitor<Impl, Result>::visit(SILValue sourceAddr) {
     if (isExternalGlobalAddressor(cast<ApplyInst>(sourceAddr)))
       return asImpl().visitUnidentified(sourceAddr);
 
-    if (isGuaranteedAddressReturn(sourceAddr)) {
-      auto *selfOp = &cast<ApplyInst>(sourceAddr)->getSelfArgumentOperand();
-      if (selfOp->get()->getType().isObject()) {
-        return asImpl().visitUnidentified(sourceAddr);
+    if (isAddressReturn(sourceAddr)) {
+      auto *apply = cast<ApplyInst>(sourceAddr);
+      if (!apply->hasSelfArgument()) {
+        return asImpl().visitUnidentified(apply);
       }
-      return asImpl().visitAccessProjection(cast<ApplyInst>(sourceAddr), selfOp);
+      return asImpl().visitBorrowMutateAccessorAccess(apply);
     }
 
     // Don't currently allow any other calls to return an accessed address.
@@ -1831,8 +1832,9 @@ Result AccessUseDefChainVisitor<Impl, Result>::visit(SILValue sourceAddr) {
   // A yield is effectively a nested access, enforced independently in
   // the caller and callee.
   case ValueKind::MultipleValueInstructionResult:
-    if (auto *baResult = isaResultOf<BeginApplyInst>(sourceAddr))
-      return asImpl().visitYieldAccess(baResult);
+    if (CoroutineApplySite::forYieldedValue(sourceAddr)) {
+      return asImpl().visitYieldAccess(sourceAddr);
+    }
     break;
 
   // A function argument is effectively a nested access, enforced
@@ -1840,6 +1842,10 @@ Result AccessUseDefChainVisitor<Impl, Result>::visit(SILValue sourceAddr) {
   case ValueKind::SILFunctionArgument:
     return asImpl().visitArgumentAccess(
       cast<SILFunctionArgument>(sourceAddr));
+
+  case ValueKind::ValueToAddressInst:
+    return asImpl().visitValueToAddressAccess(
+        cast<ValueToAddressInst>(sourceAddr));
 
   // View the outer begin_access as a separate location because nested
   // accesses do not conflict with each other.
@@ -1867,6 +1873,12 @@ Result AccessUseDefChainVisitor<Impl, Result>::visit(SILValue sourceAddr) {
     auto *phiArg = cast<SILPhiArgument>(sourceAddr);
     if (phiArg->isPhi()) {
       return asImpl().visitPhi(phiArg);
+    }
+
+    // A yield is effectively a nested access, enforced independently in
+    // the caller and callee.
+    if (CoroutineApplySite::forYieldedValue(phiArg)) {
+      return asImpl().visitYieldAccess(phiArg);
     }
 
     // A non-phi block argument may be a box value projected out of
@@ -1958,7 +1970,8 @@ public:
   }
 
   SILValue visitPhi(SILPhiArgument *phi) {
-    assert(false && "unexpected phi on access path");
+    // "Address" phis can happen because we look through `pointer_to_address`
+    // instructions and a phi can be a `Builtin.RawPointer`.
     return SILValue();
   }
 

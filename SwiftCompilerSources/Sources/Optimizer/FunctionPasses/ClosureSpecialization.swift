@@ -58,18 +58,47 @@ private func log(prefix: Bool = true, _ message: @autoclosure () -> String) {
 let closureSpecialization = FunctionPass(name: "closure-specialization") {
   (function: Function, context: FunctionPassContext) in
 
+  runClosureSpecialization(function: function, isRootInvocation: true, context: context)
+}
+
+func runClosureSpecialization(function: Function, isRootInvocation: Bool, context: FunctionPassContext) {
   guard function.hasOwnership else {
     return
   }
 
-  for inst in function.instructions {
-    if let apply = inst as? FullApplySite {
-      _ = trySpecialize(apply: apply, context)
+  var remainingSpecializationRounds = 5
+
+  repeat {
+    var changed = false
+
+    // Keep differentiable_function specialization logic in closure-specialization pass rather than in autodiff-closure-specialization
+    // pass since ordering of the latter pass does not allow for full specialization in some cases. See test8 in
+    // test/AutoDiff/validation-test/differentiable_function_specialization.swift
+    for inst in function.instructions {
+      if let apply = inst as? FullApplySite {
+        if trySpecializeDifferentiableFunction(apply: apply, isRootInvocation: isRootInvocation, context) {
+          changed = true
+        }
+      }
     }
-  }
-  if context.needFixStackNesting {
-    context.fixStackNesting(in: function)
-  }
+
+    for inst in function.instructions {
+      if let apply = inst as? FullApplySite {
+        if trySpecialize(apply: apply, isRootInvocation: isRootInvocation, context) {
+          changed = true
+        }
+      }
+    }
+
+    if context.needFixStackNesting {
+      context.fixStackNesting(in: function)
+    }
+    if !changed {
+      break
+    }
+
+    remainingSpecializationRounds -= 1
+  } while remainingSpecializationRounds > 0
 }
 
 /// AutoDiff Closure Specialization
@@ -172,15 +201,20 @@ let autodiffClosureSpecialization = FunctionPass(name: "autodiff-closure-special
 
   repeat {
     var changed = false
-    for inst in function.instructions {
-      if let partialApply = inst as? PartialApplyInst,
-         partialApply.isPullbackInResultOfAutodiffVJP
-      {
-        if trySpecialize(apply: partialApply, context) {
-          changed = true
-        }
-      }
+
+    guard let returnInst = function.returnInstruction,
+      let tupleInst = returnInst.returnedValue.definingInstruction as? TupleInst,
+      let lastTupleOp = tupleInst.operands.last,
+      let partialApplyInst = lastTupleOp.value.definingInstruction as? PartialApplyInst,
+      partialApplyInst.uses.singleUse?.instruction == tupleInst
+    else {
+      break
     }
+
+    if trySpecialize(apply: partialApplyInst, isRootInvocation: true, context) {
+      changed = true
+    }
+
     if context.needFixStackNesting {
       context.fixStackNesting(in: function)
     }
@@ -194,10 +228,17 @@ let autodiffClosureSpecialization = FunctionPass(name: "autodiff-closure-special
 
 // ===================== Utility functions and extensions ===================== //
 
-private func trySpecialize(apply: ApplySite, _ context: FunctionPassContext) -> Bool {
+private func trySpecialize(apply: ApplySite, isRootInvocation: Bool, _ context: FunctionPassContext) -> Bool {
   guard isCalleeSpecializable(of: apply),
         let specialization = analyzeArguments(of: apply, context)
   else {
+    return false
+  }
+
+  let specializedParameters = specialization.getSpecializedParameters()
+
+  // A function cannot have more than one "isolated" parameter.
+  guard numberOfIsolatedParameters(specializedParameters) <= 1 else {
     return false
   }
 
@@ -217,13 +258,110 @@ private func trySpecialize(apply: ApplySite, _ context: FunctionPassContext) -> 
   //
   specialization.uniqueCaptureArguments(context)
 
-  let specializedFunction = specialization.getOrCreateSpecializedFunction(context)
+  let (specializedFunction, isNewFunction) = specialization.getOrCreateSpecializedFunction(specializedParameters, context)
 
   specialization.unUniqueCaptureArguments(context)
 
+  let closureArgumentValues = specialization.closureArguments.map { $0.0.value }
+
   specialization.rewriteApply(for: specializedFunction, context)
 
-  specialization.deleteDeadClosures(context)
+  specialization.deleteDeadClosures(passedAs: closureArgumentValues, context)
+
+  if isNewFunction && isRootInvocation {
+    /// Further specialization rounds can leave the cloned callee holding a specializable closure and an `apply` which
+    /// takes this closure as an argument. Consider the case when this specializable closure captures an argument from
+    /// the cloned callee, and this argument by itself is a specializable closure constructed in caller and passed to
+    /// the cloned callee as a parameter. Since the applied-check stops at `partial_apply` operands, a closure still
+    /// sitting in the caller (`partial_apply` of `closure0` in example) only becomes specializable once the callee it
+    /// is passed to has itself been specialized deeply enough for that closure to appear transitively full-applied.
+    ///
+    /// We specialze now rather than defer to separate closure specialization run: the caller's specialization loop does
+    /// revisit its apply each round, but unless we mutate the cloned callee now the applied-check still fails and the
+    /// loop makes no progress. So, by the time the closure specialization pass reaches the specialized callee (it's
+    /// added to pass manager worklist via `notifyNewFunction`) and does specialization for it, the caller's specialization
+    /// has already finished and its apply of callee is never revisited at all - stranding the `partial_apply` of `closure0`.
+    ///
+    /// Running `runClosureSpecialization` synchronously on the cloned callee we've just produced fully specializes it
+    /// before the caller's next specialization round, so the caller re-inspects the same apply, now sees `closure0` as
+    /// transitively applied, and specializes it - leaving no `partial_apply` of a specializable closure in the caller.
+    /// This recursion terminates: recursive specialization run on the just-specialized callee is only triggered from the
+    /// actual pass invocation (`isRootInvocation`), so we won't trigger specialization of callees nested deeper.
+    ///
+    /// Round 2 for caller: specialize apply of specialized_callee_r1.
+    ///
+    ///   caller(%0 : Float, %1 : Float) -> Float:
+    ///     %9  = partial_apply @closure0(%0)  : (Float) -> Float
+    ///     return apply @specialized_callee_r2(%1, %9)
+    ///
+    ///   specialized_callee_r2(%0 : Float, %1 : (Float) -> Float) -> Float:
+    ///     %15 = partial_apply @closure1(%1) : (Float) -> Float
+    ///     return apply @closure2(%0, %15)
+    ///
+    /// Recursive round 1 for specialized_callee_r2: specialize apply of closure2.
+    ///
+    ///   specialized_callee_r2(%0 : Float, %1 : (Float) -> Float) -> Float:
+    ///     return apply @specialized_closure2_r1(%0, %1)
+    ///
+    ///   specialized_closure2_r1(%0 : Float, %1 : (Float) -> Float) -> Float:
+    ///     %9 = apply @closure1(%0, %1) // <-- folded from _/ %3 = partial_apply @closure1(%1)
+    ///                                  //                  \ %9 = apply %3(%0)
+    ///     return %9
+    ///
+    /// Now `%9 = partial_apply @closure0(%0)` in caller is recognized as transitively applied in
+    /// `specialized_callee_r2`->`closure1`, making it subject for specialization during the 3rd round.
+    ///
+    /// Round 3 for caller: specialize apply of specialized_callee_r2.
+    ///
+    ///   caller(%0 : Float, %1 : Float) -> Float:
+    ///     return apply @specialized_callee_r3(%1, %0)
+    ///
+    ///   specialized_callee_r3(%0 : Float, %1 : Float) -> Float:
+    ///     %9  = partial_apply @closure0(%1)  : (Float) -> Float
+    ///     return apply @specialized_closure2_r1(%0, %9)
+    ///
+    /// Further specialization rounds of `specialized_callee_r3` and other functions are omitted.
+    /// Final specialization result contains no `partial_apply` left:
+    ///
+    ///   caller(%0 : Float, %1 : Float) -> Float:
+    ///     return apply @specialized_callee_final(%1, %0)
+    ///   specialized_callee_final(%0 : Float, %1 : Float) -> Float:
+    ///     return apply @specialized_closure2_final(%0, %1)
+    ///   specialized_closure2_final(%0 : Float, %1 : Float) -> Float:
+    ///     return apply @specialized_closure1_final(%0, %1)
+    ///   specialized_closure1_final(%0 : Float, %1 : Float) -> Float:
+    ///     return apply @closure0(%0, %1)
+
+    context.buildSpecializedFunction(specializedFunction: specializedFunction) {
+      (specializedFunction, specializedContext) in
+      runClosureSpecialization(function: specializedFunction, isRootInvocation: false, context: specializedContext)
+    }
+  }
+
+  return true
+}
+
+private func trySpecializeDifferentiableFunction(apply: ApplySite, isRootInvocation: Bool, _ context: FunctionPassContext) -> Bool {
+  guard isCalleeSpecializable(of: apply),
+        let (specialization, argumentManglings) = analyzeDifferentiableFunctionArguments(of: apply, context)
+  else {
+    return false
+  }
+
+  let specializedParameters = specialization.getSpecializedParameters()
+  let name = context.mangle(withDifferentiableFunctionArguments: argumentManglings,
+                            from: apply.referencedFunction!)
+  let (specializedFunction, isNewFunction) = specialization.getOrCreateSpecializedFunction(
+    specializedParameters, context, named: name)
+
+  specialization.rewriteApply(for: specializedFunction, context)
+
+  if isNewFunction && isRootInvocation {
+    context.buildSpecializedFunction(specializedFunction: specializedFunction) {
+      (specializedFunction, specializedContext) in
+      runClosureSpecialization(function: specializedFunction, isRootInvocation: false, context: specializedContext)
+    }
+  }
 
   return true
 }
@@ -253,7 +391,21 @@ private func isCalleeSpecializable(of apply: ApplySite) -> Bool {
      !callee.mayBindDynamicSelf,
 
      // Don't support self-recursive functions because that would result in duplicate mapping of values when cloning.
-     callee != apply.parentFunction
+     callee != apply.parentFunction,
+
+     // Avoid an infinite specialization loop: if a closure is called and also captured in another
+     // closure which is passed to a recursive call, each specialization of the callee contains a call
+     // which can be specialized again, with even more propagated closures. E.g.
+     //
+     //   func foo(_ c: @escaping () -> ()) {
+     //     c()
+     //     foo({ c() })
+     //   }
+     //
+     // Note that specializing nested closures in multiple rounds legitimately creates closure
+     // specializations of closure specializations, e.g. three levels in closure_specialization_nested.sil.
+     // A limit of 2 for the callee is good enough and will not be exceeded in "regular" optimization scenarios.
+     callee.closureSpecializationLevel <= 2
   {
     return true
   }
@@ -263,19 +415,25 @@ private func isCalleeSpecializable(of apply: ApplySite) -> Bool {
 private func analyzeArguments(of apply: ApplySite, _ context: FunctionPassContext) -> SpecializationInfo? {
   var argumentsToSpecialize = [(Operand, Closure)]()
   var rootClosures = [PartialApplyInst]()
+  var capturedDependencies = [CapturedDependency]()
   var rootClosuresAdded = InstructionSet(context)
   defer { rootClosuresAdded.deinitialize() }
 
   for argOp in apply.argumentOperands {
     var visited = ValueSet(context)
     defer { visited.deinitialize() }
-    if let closure = findSpecializableClosure(of: argOp.value, &visited),
+    var argumentDependencies = [CapturedDependency]()
+    if let closure = findSpecializableClosure(of: argOp.value, &visited, &argumentDependencies),
        // Ok, we know that we can perform the optimization but not whether or not the optimization
        // is profitable. Check if the closure is actually called in the callee (or in a function
        // called by the callee). This opens optimization opportunities, like inlining.
-       isClosureApplied(apply.calleeArgument(of: argOp, in: apply.referencedFunction!)!)
+       isClosureApplied(apply.calleeArgument(of: argOp, in: apply.referencedFunction!)!),
+       // Specializing must not leave a trapping destroy behind, or move a capture that
+       // another use still needs.
+       isOnlyForwarded(to: argOp, from: closure)
     {
       argumentsToSpecialize.append((argOp, closure))
+      capturedDependencies.append(contentsOf: argumentDependencies)
       if let partialApply = closure as? PartialApplyInst,
          rootClosuresAdded.insert(partialApply)
       {
@@ -286,32 +444,55 @@ private func analyzeArguments(of apply: ApplySite, _ context: FunctionPassContex
   if argumentsToSpecialize.isEmpty {
     return nil
   }
-  return SpecializationInfo(apply: apply, closureArguments: argumentsToSpecialize, rootClosures: rootClosures)
+  return SpecializationInfo(apply: apply, closureArguments: argumentsToSpecialize, rootClosures: rootClosures,
+                            capturedDependencies: capturedDependencies)
+}
+
+private func analyzeDifferentiableFunctionArguments(of apply: ApplySite, _ context: FunctionPassContext)
+  -> (SpecializationInfo, [FunctionPassContext.DifferentiableFunctionArgumentMangling])? {
+  var argumentsToSpecialize = [(Operand, Closure)]()
+  var argumentManglings = [FunctionPassContext.DifferentiableFunctionArgumentMangling]()
+
+  for argOp in apply.argumentOperands {
+    if let functionInfo = findSpecializableDifferentiableFunction(of: argOp.value, context),
+       isClosureApplied(apply.calleeArgument(of: argOp, in: apply.referencedFunction!)!)
+    {
+      argumentsToSpecialize.append((argOp, functionInfo.function))
+      argumentManglings.append((apply.calleeArgumentIndex(of: argOp)!, functionInfo.function,
+                                functionInfo.originalRoot, functionInfo.jvpRoot, functionInfo.vjpRoot))
+    }
+  }
+  if argumentsToSpecialize.isEmpty {
+    return nil
+  }
+
+  return (SpecializationInfo(apply: apply, closureArguments: argumentsToSpecialize,
+                             rootClosures: [], capturedDependencies: []), argumentManglings)
 }
 
 // Walks down the use-def chain of a function argument, recursively, to find a rootClosure.
-private func findSpecializableClosure(of value: Value, _ visited: inout ValueSet) -> Closure? {
+private func findSpecializableClosure(of value: Value, _ visited: inout ValueSet,
+                                      _ capturedDependencies: inout [CapturedDependency]) -> Closure? {
   visited.insert(value)
 
   let specializationLevelLimit = 2
 
   switch value {
-  case is ConvertFunctionInst,
-       is ConvertEscapeToNoEscapeInst,
-       is MoveValueInst,
-       is CopyValueInst:
-    return findSpecializableClosure(of: (value as! UnaryInstruction).operand.value, &visited)
-
   case let mdi as MarkDependenceInst:
     guard mdi.value.type.isNoEscapeFunction, mdi.value.type.isThickFunction else {
       return nil
     }
-    guard let operandClosure = findSpecializableClosure(of: mdi.value, &visited) else {
+    guard let operandClosure = findSpecializableClosure(of: mdi.value, &visited, &capturedDependencies) else {
       return nil
     }
-    // Make sure that the mark_dependence's base is part of the use-def chain and will therefore be cloned as well.
+    // A base not in the closure's use-def chain must be a root-closure capture; record it for `uniqueCaptureArguments`.
     if !visited.contains(mdi.base) {
-      return nil
+      guard let rootClosure = operandClosure as? PartialApplyInst,
+            rootClosure.arguments.contains(where: { $0 == mdi.base })
+      else {
+        return nil
+      }
+      capturedDependencies.append((closure: rootClosure, markDependence: mdi))
     }
     return operandClosure
 
@@ -324,13 +505,34 @@ private func findSpecializableClosure(of value: Value, _ visited: inout ValueSet
     //   %3 = partial_apply %2(%1)      // re-abstraction
     //   apply %f(%3)
     // ```
+    // The thunk's partial_apply is cloned into the specialized function. 
+    // It may have substitutions that reference archetypes of the caller, bailout.
     if partialApply.isPartialApplyOfThunk,
-       let argumentClosure = findSpecializableClosure(of: partialApply.arguments[0], &visited)
+       !partialApply.substitutionMap.replacementTypes.contains(where: { $0.hasArchetype })
     {
-      return argumentClosure
+      // Keep the recorded dependencies only if the thunk's argument provides the root closure;
+      // otherwise the thunk's partial_apply itself is tried as the root, below.
+      var argumentDependencies = [CapturedDependency]()
+      if let argumentClosure = findSpecializableClosure(of: partialApply.arguments[0], &visited,
+                                                        &argumentDependencies) {
+        capturedDependencies.append(contentsOf: argumentDependencies)
+        return argumentClosure
+      }
     }
     guard let callee = partialApply.referencedFunction,
           !partialApply.hasSubstitutions,
+
+          // Captures are appended to the specialized function's parameters. A
+          // dynamic-Self metadata argument must remain the last parameter.
+          (!callee.isDefinition || !callee.mayBindDynamicSelf),
+
+          // The specialized function re-creates the closure. If the closure's function type contains dynamic
+          // Self, e.g. because the closure captures the `@thick @dynamic_self C.Type` metadata, the re-created
+          // closure needs the dynamic-Self metadata of the specialized function. But the specialized function
+          // only has such metadata if the capture happens to be its last parameter.
+          // The check above doesn't catch this if the closure body doesn't use the metadata (anymore), e.g.
+          // after a call through `Self` was inlined and constant folded.
+          !partialApply.callee.type.hasDynamicSelf,
 
           // Avoid an infinite specialization loop caused by repeated runs of ClosureSpecialization and
           // ConstantCapturePropagation.
@@ -351,7 +553,7 @@ private func findSpecializableClosure(of value: Value, _ visited: inout ValueSet
           (partialApply.isOnStack || callee.effectAllowsSpecialization),
 
           // TODO: handle other kind of indirect arguments
-          partialApply.hasOnlyInoutIndirectArguments,
+          partialApply.hasOnlySupportedIndirectArguments,
 
           (partialApply.isOnStack || partialApply.allArgumentsCanBeCopied)
     else {
@@ -368,12 +570,52 @@ private func findSpecializableClosure(of value: Value, _ visited: inout ValueSet
     return tttfi
 
   default:
+    // A conversion of a closure.
+    guard let operand = forwardedClosureOperand(of: value) else {
+      return nil
+    }
+    return findSpecializableClosure(of: operand.value, &visited, &capturedDependencies)
+  }
+}
+
+private func findSpecializableDifferentiableFunction(of value: Value, _ context: FunctionPassContext)
+  -> (function: DifferentiableFunctionInst, originalRoot: ThinToThickFunctionInst,
+      jvpRoot: ThinToThickFunctionInst, vjpRoot: ThinToThickFunctionInst)? {
+  switch value {
+  case is ConvertFunctionInst,
+       is ConvertEscapeToNoEscapeInst,
+       is MoveValueInst,
+       is CopyValueInst:
+    return findSpecializableDifferentiableFunction(of: (value as! UnaryInstruction).operand.value, context)
+
+  case let differentiableFunction as DifferentiableFunctionInst:
+    func findComponentRoot(_ component: DifferentiableFunctionTypeComponent) -> ThinToThickFunctionInst? {
+      guard let value = differentiableFunction.getExtractee(extractee: component) else {
+        return nil
+      }
+      var visited = ValueSet(context)
+      defer { visited.deinitialize() }
+      var capturedDependencies = [CapturedDependency]()
+      return findSpecializableClosure(of: value, &visited, &capturedDependencies) as? ThinToThickFunctionInst
+    }
+    guard let originalRoot = findComponentRoot(.original),
+          let jvpRoot = findComponentRoot(.jvp),
+          let vjpRoot = findComponentRoot(.vjp)
+    else {
+      return nil
+    }
+    return (differentiableFunction, originalRoot, jvpRoot, vjpRoot)
+
+  default:
     return nil
   }
 }
 
 /// Either a `partial_apply` or a `thin_to_thick_function`
 private typealias Closure = SingleValueInstruction
+
+/// A `mark_dependence` whose base is a root-closure capture, paired with that capturing closure.
+private typealias CapturedDependency = (closure: PartialApplyInst, markDependence: MarkDependenceInst)
 
 /// Information about the function to be specialized and for which closure arguments.
 private struct SpecializationInfo {
@@ -397,19 +639,29 @@ private struct SpecializationInfo {
   // appears multiple times in `closureArguments`, it's only added a single time here.
   let rootClosures: [PartialApplyInst]
 
+  // `mark_dependence`s whose base is a root-closure capture. The base is redirected onto the
+  // capture's cast in `uniqueCaptureArguments`.
+  let capturedDependencies: [CapturedDependency]
+
   // The function to specialize
   var callee: Function { apply.referencedFunction! }
 
   private typealias Cloner = SIL.Cloner<FunctionPassContext>
 
-  func getOrCreateSpecializedFunction(_ context: FunctionPassContext) -> Function {
-    let specializedFunctionName = getSpecializedFunctionName(context)
+  func getOrCreateSpecializedFunction(_ specializedParameters: [ParameterInfo],
+                                      _ context: FunctionPassContext
+  ) -> (Function, isNewFunction: Bool) {
+    return getOrCreateSpecializedFunction(
+      specializedParameters, context, named: getSpecializedFunctionName(context))
+  }
 
+  func getOrCreateSpecializedFunction(_ specializedParameters: [ParameterInfo],
+                                      _ context: FunctionPassContext,
+                                      named specializedFunctionName: String
+  ) -> (Function, isNewFunction: Bool) {
     if let existingSpecializedFunction = context.lookupFunction(name: specializedFunctionName) {
-      return existingSpecializedFunction
+      return (existingSpecializedFunction, false)
     }
-
-    let specializedParameters = getSpecializedParameters()
 
     let specializedFunction =
       context.createSpecializedFunctionDeclaration(
@@ -427,13 +679,14 @@ private struct SpecializationInfo {
         defer { cloner.deinitialize() }
 
         cloneAndSpecializeFunctionBody(using: &cloner)
+        // Cloning a whole function, even if it contains an `unreachable`, doesn't require lifetime completion.
+        specializedContext.setNeedCompleteLifetimes(to: false)
       })
 
     context.notifyNewFunction(function: specializedFunction, derivedFrom: callee)
 
-    return specializedFunction
+    return (specializedFunction, true)
   }
-
 
   private func getSpecializedFunctionName(_ context: FunctionPassContext) -> String {
     var visited = Dictionary<Closure, Int>()
@@ -468,7 +721,7 @@ private struct SpecializationInfo {
     return context.mangle(withClosureArguments: argumentManglings, from: callee)
   }
 
-  private func getSpecializedParameters() -> [ParameterInfo] {
+  func getSpecializedParameters() -> [ParameterInfo] {
     var specializedParamInfoList: [ParameterInfo] = []
 
     // Start by adding all original parameters except for the closure parameters.
@@ -485,8 +738,9 @@ private struct SpecializationInfo {
       let closureConvention = partialApply.functionConvention
       let unappliedArgumentCount = partialApply.unappliedArgumentCount - closureConvention.indirectSILResultCount
 
-      for paramInfo in closureConvention.parameters[unappliedArgumentCount...] {
-        let newParamInfo = paramInfo.withSpecializedConvention(for: partialApply, in: callee)
+      for (argOp, paramInfo) in zip(partialApply.argumentOperands,
+                                     closureConvention.parameters[unappliedArgumentCount...]) {
+        let newParamInfo = paramInfo.withSpecializedConvention(for: argOp, in: partialApply, callee: callee)
         specializedParamInfoList.append(newParamInfo)
       }
     }
@@ -506,6 +760,68 @@ private struct SpecializationInfo {
     cloner.cloneFunctionBody(from: callee)
 
     addMissingDestroysAtFunctionExits(for: clonedClosureArguments, cloner.context)
+
+    /// When we have several partial_apply instructions capturing each other in a chain,
+    /// we might be able to perform several specialization rounds. See also test/SILOptimizer/closure_specialization_nested.sil.
+    ///
+    /// Whether a closure gets specialized depends on whether it is fully applied, possibly
+    /// transitively, in the callee (the gate is in `analyzeArguments` via `isClosureApplied`).
+    /// The goal across all rounds is to leave no specializable closures left in the caller.
+    ///
+    /// When `%15 = partial_apply @closure2(%12)` from caller is cloned into the specialized callee it comes back as a
+    /// `partial_apply @closure2(%1)` serving as a callee of the further `apply`, so specialized callee argument `%1`
+    /// which is by itself a closure `%12 = partial_apply @closure1(%9)` coming from caller is only a `partial_apply`
+    /// operand and is therefore invisible to the applied-check.
+    ///
+    /// Folding `partial_apply`+`apply` into a single `apply` (via `tryOptimizeApplyOfPartialApply`) turns `partial_apply`
+    /// of `closure1` in caller into a direct full-apply operand, so the next specialization round on `caller` can see
+    /// that this closure is transitively applied in `closure2`. Without the fold the `partial_apply` of `closure1`
+    /// closure is never recognized as applied and its `partial_apply` stays behind.
+    ///
+    /// We fold now rather than defer to separate sil-combiner run: the caller's specialization loop does revisit its
+    /// apply each round, but unless we mutate the cloned callee now the applied-check still fails and the loop makes no
+    /// progress. So, by the time the sil-combiner reaches the specialized callee (it's added to pass manager worklist
+    /// via `notifyNewFunction`) and does the fold inside it, the caller's specialization has already finished and its
+    /// apply of callee is never revisited at all - stranding the `partial_apply` of `closure1`.
+    ///
+    ///   sil @closure0 : (Float, Float) -> Float             // leaf
+    ///   sil @closure1 : (Float, (Float) -> Float) -> Float  // bb0(%x, %f): return apply %f(%x)
+    ///   sil @closure2 : (Float, (Float) -> Float) -> Float  // bb0(%x, %f): return apply %f(%x)
+    ///   sil @callee   : (Float, (Float) -> Float) -> Float  // bb0(%x, %f): return apply %f(%x)
+    ///
+    ///   caller(%0 : Float, %1 : Float) -> Float:
+    ///     %9  = partial_apply @closure0(%0)  : (Float) -> Float
+    ///     %12 = partial_apply @closure1(%9)  : (Float) -> Float
+    ///     %15 = partial_apply @closure2(%12) : (Float) -> Float
+    ///     return apply @callee(%1, %15)
+    ///
+    /// Round 1 for caller: specialize apply of callee
+    ///
+    ///   caller(%0 : Float, %1 : Float) -> Float:
+    ///     %9  = partial_apply @closure0(%0)  : (Float) -> Float
+    ///     %12 = partial_apply @closure1(%9)  : (Float) -> Float
+    ///     return apply @specialized_callee_r1(%1, %12)
+    ///
+    ///   specialized_callee_r1(%0 : Float, %1 : (Float) -> Float) -> Float:
+    ///     return apply @closure2(%0, %1) // <-- folded from _/ %3 = partial_apply @closure2(%1)
+    ///                                    //                  \ %9 = apply %3(%0)
+    ///
+    /// Now `%12 = partial_apply @closure1(%9)` in caller is recognized as transitively applied in
+    /// `specialized_callee_r1`->`closure2`, making it subject for specialization during the 2nd round.
+
+    for rootClosure in rootClosures {
+      let clonedRootClosure = cloner.getClonedValue(of: rootClosure) as! PartialApplyInst
+      let argsAreKeptAlive = cloner.context.tryOptimizeApplyOfPartialApply(closure: clonedRootClosure)
+      // Unlike a regular closure (which only ever borrows, or independently copies, its captures),
+      // a noncopyable closure can have consuming captures. When the fold above transfers a
+      // non-Copyable capture to the new direct call, it can't copy it, so it leaves `Undef` in
+      // `clonedRootClosure`'s own operand instead. Leaving such a closure's `partial_apply` behind
+      // would still run its destructor at runtime, which would release whatever garbage is left
+      // in that now-`Undef`'d capture slot. (The fold deletes a closure whose call consumes it.)
+      if !clonedRootClosure.isDeleted && clonedRootClosure.isNoncopyable {
+        _ = cloner.context.tryDeleteDeadClosure(closure: clonedRootClosure, needKeepArgsAlive: !argsAreKeptAlive)
+      }
+    }
   }
 
   private func addFunctionArgumentsWithoutClosures(using cloner: inout Cloner) {
@@ -535,9 +851,18 @@ private struct SpecializationInfo {
       let clonedArg = cloner.cloneRecursively(value: closureArgOp.value)
 
       let originalArg = apply.calleeArgument(of: closureArgOp, in: callee)!
-      cloner.recordFoldedValue(originalArg, mappedTo: clonedArg)
 
-      return clonedArg
+      let clonedValue: Value
+      if clonedArg.ownership == .owned && apply.convention(of: closureArgOp) == .directGuaranteed {
+        let block = cloner.targetFunction.entryBlock
+        let builder = Builder(atEndOf: block, location: block.instructions.last!.location, cloner.context)
+        clonedValue = builder.createBeginBorrow(of: clonedArg)
+      } else {
+        clonedValue = clonedArg
+      }
+      cloner.recordFoldedValue(originalArg, mappedTo: clonedValue)
+
+      return clonedValue
     }
   }
 
@@ -558,17 +883,32 @@ private struct SpecializationInfo {
 
   private func getNewApplyArguments(_ context: FunctionPassContext) -> [Value] {
     let newCapturedArguments = rootClosures.flatMap { partialApply in
-      partialApply.arguments.map { capturedArg in
+      partialApply.argumentOperands.map { argOp -> Value in
+        let capturedArg = argOp.value
+        if partialApply.isNoncopyable {
+          // A noncopyable closure can consume its captures and always gets a destructor even
+          // if it's stack-promoted. So all of the arguments that are consumed have to be passed
+          // the same way to the specialized version.
+          if partialApply.isTransferredToSpecializedApply(argOp) {
+            // A move-only value cannot be copied. Transfer it directly to the specialized
+            // call instead. `deleteDeadClosures` then takes it from the `partial_apply`.
+            return capturedArg
+          }
+          if capturedArg.ownership != .none && argOp.endsLifetime {
+            return capturedArg.copy(at: partialApply, andMakeAvailableIn: apply.parentBlock, context)
+          }
+          return capturedArg
+        }
         if partialApply.isOnStack || capturedArg.ownership == .none {
           // Non-escaping closures don't consume their captures. Therefore we pass them also as "guaranteed"
           // arguments to the specialized function.
           // Note that because the non-escaping closure was passed to the original function, this guarantees
           // that the lifetime of the captured arguments also extend to at least the apply of the function.
-          capturedArg
+          return capturedArg
         } else {
           // Escaping closures consume their captures. Therefore we pass them as "owned" arguments to the
           // specialized function.
-          capturedArg.copy(at: partialApply, andMakeAvailableIn: apply.parentBlock, context)
+          return capturedArg.copy(at: partialApply, andMakeAvailableIn: apply.parentBlock, context)
         }
       }
     }
@@ -589,8 +929,16 @@ private struct SpecializationInfo {
     //
     for closure in rootClosures {
       for argOp in closure.argumentOperands {
-        let cast = builder.createUncheckedValueCast(from: argOp.value, to: argOp.value.type)
+        let capturedValue = argOp.value
+        let cast = builder.createUncheckedValueCast(from: capturedValue, to: capturedValue.type)
         argOp.set(to: cast, context)
+
+        // Redirect the mark_dependence base onto the same cast: the cloner only maps the cast to
+        // the capture argument, and a shared base must follow its own closure's capture.
+        for dependency in capturedDependencies
+        where dependency.closure == closure && dependency.markDependence.base == capturedValue {
+          dependency.markDependence.baseOperand.set(to: cast, context)
+        }
       }
     }
   }
@@ -605,11 +953,44 @@ private struct SpecializationInfo {
     }
   }
 
-  func deleteDeadClosures(_ context: FunctionPassContext) {
-    for  (_, closure) in closureArguments where !closure.isDeleted {
-      if context.tryDeleteDeadClosure(closure: closure) {
+  /// Deletes the closures that were passed for `closureArguments`, whose values were `argumentValues`.
+  func deleteDeadClosures(passedAs argumentValues: [Value], _ context: FunctionPassContext) {
+    // Find all thunks before deleting any: two arguments can share a thunk, which deleting the thunks
+    // of the first one deletes.
+    let thunksOfArguments = zip(closureArguments, argumentValues).map { (closureArgument, argumentValue) in
+      thunks(from: argumentValue, to: closureArgument.1)
+    }
+    let mustDeleteArguments = zip(closureArguments, argumentValues).map { (closureArgument, argumentValue) in
+      mustDelete(from: argumentValue, to: closureArgument.1)
+    }
+    for (((_, closure), thunks), mustDelete) in zip(zip(closureArguments, thunksOfArguments), mustDeleteArguments)
+    where !closure.isDeleted {
+      // A nondeinitable closure traps when it's destroyed, so the compensating destroy of the argument
+      // must not survive: delete the re-abstraction thunks that forward the root closure, which can
+      // then be deleted.
+      let deletedThunks = deleteDeadThunks(thunks, context)
+      if let partialApply = closure as? PartialApplyInst {
+        takeTransferredCaptures(from: partialApply, context)
+      }
+      let deletedClosure = context.tryDeleteDeadClosure(closure: closure)
+      if deletedClosure {
         context.notifyInvalidatedStackNesting()
       }
+      // `isOnlyForwarded` checked that the chain can be deleted.
+      assert(!mustDelete || (deletedThunks && deletedClosure), "closure argument wasn't deleted")
+    }
+  }
+
+  /// Takes the captures that were transferred to the specialized apply, which consumes them, from
+  /// `closure`, so that deleting `closure` doesn't destroy them again.
+  private func takeTransferredCaptures(from closure: PartialApplyInst, _ context: FunctionPassContext) {
+    guard closure.isNoncopyable, !closure.allArgumentsCanBeCopied else {
+      return
+    }
+    for argOp in closure.argumentOperands where closure.isTransferredToSpecializedApply(argOp) {
+      let capture = argOp.value
+      argOp.set(to: Undef.get(type: capture.type, context), context)
+      completeLifetime(of: capture, context)
     }
   }
 
@@ -628,14 +1009,59 @@ private func isClosureApplied(_ closure: Value) -> Bool {
 }
 
 private func checkRecursivelyIfClosureIsApplied(_ closure: Value, _ handledFuncs: inout Set<Function>) -> Bool {
+  let recursionBudget = 8
   for use in closure.uses {
     switch use.instruction {
+
+    case is ConvertFunctionInst,
+         is ConvertEscapeToNoEscapeInst,
+         is MoveValueInst,
+         is CopyValueInst,
+         is BeginBorrowInst,
+         is DifferentiableFunctionExtractInst:
+      if checkRecursivelyIfClosureIsApplied(use.instruction as! SingleValueInstruction, &handledFuncs) {
+        return true
+      }
+
+    case let pai as PartialApplyInst:
+      if pai.isPartialApplyOfThunk {
+        // `pai.isPartialApplyOfThunk` implies that the captured closure (`closure` here) is applied in the thunk.
+        // If the thunk closure (`pai` here) is applied by itself as well, the closure captured by
+        // the thunk closure also becomes effectively applied transitively.
+        if checkRecursivelyIfClosureIsApplied(pai, &handledFuncs) {
+          return true
+        }
+        continue
+      }
+
+      guard let callee = pai.referencedFunction,
+            callee.isDefinition,
+            handledFuncs.insert(callee).inserted,
+            handledFuncs.count <= recursionBudget,
+            let calleeArg = pai.calleeArgument(of: use, in: callee)
+      else {
+        continue
+      }
+
+      // Check if the captured closure (`closure` here) is applied in context of wrapper closure (`pai` here).
+      if checkRecursivelyIfClosureIsApplied(calleeArg, &handledFuncs) {
+        // If the wrapper closure (`pai` here) is applied by itself complementary to the captured closure applied
+        // in context of wrapper closure, the captured closure also becomes effectively applied transitively.
+        // For example, treat `%closure1` as applied in `@foo`:
+        //   sil @wrapper(%0, %1, %closure) { apply %closure(%1, %0) }
+        //   sil @foo(%closure1, %arg1, %arg2) {
+        //     %closure2 = partial_apply @wrapper(%closure1)
+        //     apply %closure2(%arg1, %arg2)
+        //   }
+        if checkRecursivelyIfClosureIsApplied(pai, &handledFuncs) {
+          return true
+        }
+      }
 
     case let apply as FullApplySite:
       if apply.callee == closure {
         return true
       }
-      let recursionBudget = 8
 
       // Recurse into called function
       if let callee = apply.referencedFunction,
@@ -649,10 +1075,9 @@ private func checkRecursivelyIfClosureIsApplied(_ closure: Value, _ handledFuncs
         }
       }
 
-    case is CopyValueInst, is MoveValueInst:
-      if checkRecursivelyIfClosureIsApplied(use.instruction as! SingleValueInstruction, &handledFuncs) {
-        return true
-      }
+    // Assume the closure is applied if its set as a differentiable_function component.
+    case is DifferentiableFunctionInst:
+      return true
 
     default:
       break
@@ -687,12 +1112,41 @@ private func addMissingDestroysAtFunctionExits(for clonedArguments: [Value], _ c
   defer { needDestroy.deinitialize() }
 
   for clonedArg in clonedArguments {
+    addMissingEndBorrowsRecursively(value: clonedArg, context)
     findValuesWhichNeedDestroyRecursively(value: clonedArg, needDestroy: &needDestroy)
   }
 
   while let valueToDestroy = needDestroy.pop() {
     Builder.insertCleanupAtFunctionExits(of: valueToDestroy.parentFunction, context) { builder in
       builder.createDestroyValue(operand: valueToDestroy)
+    }
+    completeLifetime(of: valueToDestroy, context)
+  }
+}
+
+/// Adds end_borrows for the begin_borrow which is created for an owned closure argument, but also
+/// for begin_borrows inside the cloned closure value chain. The latter can come from a previous
+/// round of closure specialization, e.g.
+/// ```
+///   %1 = partial_apply %closure
+///   %2 = begin_borrow %1           // created by the previous specialization round
+///   %3 = convert_function %2
+///   apply %function(%3) : (@guaranteed () -> ()) -> ()
+/// ```
+/// The cloner only clones the value chain and not the end_borrows of the begin_borrow.
+///
+/// Inner borrow scopes are visited first so that their end_borrows are inserted before the end_borrows
+/// of outer scopes.
+private func addMissingEndBorrowsRecursively(value: Value, _ context: FunctionPassContext) {
+  if let beginBorrow = value as? BeginBorrowInst, beginBorrow.scopeEndingOperands.isEmpty {
+    Builder.insertCleanupAtFunctionExits(of: beginBorrow.parentFunction, context) { builder in
+      builder.createEndBorrow(of: beginBorrow)
+    }
+    completeLifetime(of: beginBorrow, context)
+  }
+  if let svi = value as? SingleValueInstruction {
+    for op in svi.operands {
+      addMissingEndBorrowsRecursively(value: op.value, context)
     }
   }
 }
@@ -709,10 +1163,18 @@ private func findValuesWhichNeedDestroyRecursively(value: Value, needDestroy: in
 }
 
 private extension ParameterInfo {
-  func withSpecializedConvention(for partialApply: PartialApplyInst, in callee: Function) -> Self {
+  func withSpecializedConvention(for argOp: Operand, in partialApply: PartialApplyInst, callee: Function) -> Self {
     let argType = type.loweredType(in: partialApply.parentFunction)
     let specializedParamConvention = if self.convention.isIndirect {
       self.convention
+    } else if partialApply.isNoncopyable {
+      if argType.isTrivial(in: callee) {
+        ArgumentConvention.directUnowned
+      } else if argOp.endsLifetime {
+        ArgumentConvention.directOwned
+      } else {
+        ArgumentConvention.directGuaranteed
+      }
     } else {
       if argType.isTrivial(in: callee) {
         ArgumentConvention.directUnowned
@@ -731,26 +1193,19 @@ private extension ParameterInfo {
   }
 }
 
-private extension PartialApplyInst {
-  /// True, if the closure obtained from this partial_apply is the
-  /// pullback returned from an autodiff VJP
-  var isPullbackInResultOfAutodiffVJP: Bool {
-    if self.parentFunction.isAutodiffVJP,
-      let use = self.uses.singleUse,
-      let tupleInst = use.instruction as? TupleInst,
-      let returnInst = self.parentFunction.returnInstruction,
-      tupleInst == returnInst.returnedValue
-    {
-      return true
-    }
-
-    return false
+private func numberOfIsolatedParameters(_ params: [ParameterInfo]) -> Int {
+  var count = 0
+  for param in params where param.hasOption(.isolated) {
+    count += 1
   }
+  return count
+}
 
+private extension PartialApplyInst {
   var isPartialApplyOfThunk: Bool {
     if self.numArguments == 1,
       let fun = self.referencedFunction,
-      fun.thunkKind == .reabstractionThunk || fun.thunkKind == .thunk,
+      fun.thunkKind == .reabstractionThunk || fun.isAutodiffSubsetParametersThunk,
       self.arguments[0].type.isLoweredFunction,
       self.arguments[0].type.isReferenceCounted(in: self.parentFunction) || self.callee.type.isThickFunction
     {
@@ -759,14 +1214,172 @@ private extension PartialApplyInst {
     return false
   }
 
-  var hasOnlyInoutIndirectArguments: Bool {
+  var hasOnlySupportedIndirectArguments: Bool {
     self.argumentOperands
       .filter { !$0.value.type.isObject }
-      .allSatisfy { self.convention(of: $0)!.isInout }
+      .allSatisfy {
+        let conv = self.convention(of: $0)!
+        return conv.isInout || (self.isOnStack && conv == .indirectInGuaranteed)
+      }
   }
 
   var allArgumentsCanBeCopied: Bool {
     arguments.allSatisfy { !$0.type.isMoveOnly }
+  }
+}
+
+/// Returns the operand from which `value` forwards a closure, if `value` is a conversion or a
+/// re-abstraction thunk of a closure. `findSpecializableClosure` uses this to look through
+/// conversions, and adds checks of its own for `mark_dependence` and thunks. `isOnlyForwarded` and
+/// `thunks(from:to:)` use it to walk the chain that `findSpecializableClosure` found.
+private func forwardedClosureOperand(of value: Value) -> Operand? {
+  switch value {
+  case let conversion as ConvertFunctionInst:
+    return conversion.operand
+  case let conversion as ConvertEscapeToNoEscapeInst:
+    return conversion.operand
+  case let move as MoveValueInst:
+    return move.operand
+  case let copy as CopyValueInst:
+    return copy.operand
+  // In OSSA a closure can be wrapped in a `begin_borrow` before it is passed as a `@guaranteed`
+  // argument to an apply. This is e.g. the case for a closure which is re-created in a
+  // previously specialized function.
+  case let borrow as BeginBorrowInst:
+    return borrow.operand
+  case let mdi as MarkDependenceInst:
+    return mdi.valueOperand
+  case let thunk as PartialApplyInst where thunk.isPartialApplyOfThunk:
+    return thunk.argumentOperands[0]
+  default:
+    return nil
+  }
+}
+
+/// Specializing for a closure argument replaces the argument with a destroy of it, and then
+/// `deleteDeadThunks` and `tryDeleteDeadClosure` delete the chain of conversions and re-abstraction
+/// thunks from `closure` to `argOp`. If the chain contains a nondeinitable closure, or `closure` has
+/// a move-only capture, each noncopyable value in the chain must not have any other use, and the
+/// deletion must be able to reach `closure`. Otherwise a nondeinitable closure would be destroyed on
+/// the path to the specialized apply, which traps, or deleted together with a destroy on another
+/// path, which skips a trap. And a move-only capture would be transferred to the specialized apply
+/// while another use still needs it.
+private func isOnlyForwarded(to argOp: Operand, from closure: Closure) -> Bool {
+  var hasNondeinitableClosure = false
+  // True if each noncopyable value in the chain has no other use and the deletion can reach
+  // `closure`.
+  var canDelete = true
+  // True if a lexical move of a noncopyable value forwards the next closure in the chain.
+  var hasLexicalMove = false
+  var use = argOp
+  while true {
+    let value = use.value
+    // The context of a nondeinitable closure traps when it's destroyed.
+    if value is PartialApplyInst, !value.type.isImplicitlyDestroyable(in: value.parentFunction) {
+      hasNondeinitableClosure = true
+    }
+    // A value without ownership is never destroyed.
+    if value.type.isMoveOnly, value.ownership != .none,
+       !use.endsLifetime || !value.uses.ignoreDebugUses.allSatisfy({ $0 == use || $0.isDeadEndDestroy })
+    {
+      canDelete = false
+    }
+    if let move = value as? MoveValueInst, move.isLexical, move.type.isMoveOnly {
+      hasLexicalMove = true
+    }
+    if let partialApply = value as? PartialApplyInst {
+      // `tryDeleteDeadClosure` doesn't delete an on-stack closure behind a lexical move.
+      if partialApply.isOnStack, hasLexicalMove {
+        canDelete = false
+      }
+      hasLexicalMove = false
+    }
+    if value == closure {
+      break
+    }
+    guard let operand = forwardedClosureOperand(of: value) else {
+      return false
+    }
+    if value.type.isMoveOnly, !forwardingEndsLifetime(operand) {
+      canDelete = false
+    }
+    use = operand
+  }
+  let hasMoveOnlyCapture = (closure as? PartialApplyInst).map { !$0.allArgumentsCanBeCopied } ?? false
+  return canDelete || !(hasNondeinitableClosure || hasMoveOnlyCapture)
+}
+
+/// True if the destroys of the value that `operand`'s instruction forwards end the lifetime of
+/// `operand`'s value, because the instruction consumes it or it has no ownership. Then deleting the
+/// instruction with those destroys doesn't leak `operand`'s value.
+private func forwardingEndsLifetime(_ operand: Operand) -> Bool {
+  operand.endsLifetime || operand.value.ownership == .none
+}
+
+/// Returns the noncopyable re-abstraction thunks in the chain of conversions and thunks from
+/// `closure` to `value`, outermost first. A copyable thunk is left to later passes, as before
+/// specialization.
+private func thunks(from value: Value, to closure: Closure) -> [PartialApplyInst] {
+  var thunks: [PartialApplyInst] = []
+  var value = value
+  while value != closure, let operand = forwardedClosureOperand(of: value) {
+    if let thunk = value as? PartialApplyInst, thunk.isNoncopyable {
+      thunks.append(thunk)
+    }
+    value = operand.value
+  }
+  return thunks
+}
+
+/// True if the closures in the chain from `closure` to `value` must be deleted after specializing for
+/// `value`: the chain contains a nondeinitable closure, or `closure` is noncopyable and has a
+/// move-only capture, which is transferred to the specialized apply. See `isOnlyForwarded`.
+private func mustDelete(from value: Value, to closure: Closure) -> Bool {
+  if let partialApply = closure as? PartialApplyInst, partialApply.isNoncopyable,
+     !partialApply.allArgumentsCanBeCopied
+  {
+    return true
+  }
+  var value = value
+  while true {
+    if value is PartialApplyInst, !value.type.isImplicitlyDestroyable(in: value.parentFunction) {
+      return true
+    }
+    guard value != closure, let operand = forwardedClosureOperand(of: value) else {
+      return false
+    }
+    value = operand.value
+  }
+}
+
+/// Deletes `thunks`, which `thunks(from:to:)` returned, so that the root closure can be deleted.
+/// Deleting a thunk destroys the closure that it captures where the thunk was destroyed. Skips a
+/// thunk that's already deleted. Returns false if a thunk isn't dead, and stops there.
+private func deleteDeadThunks(_ thunks: [PartialApplyInst], _ context: FunctionPassContext) -> Bool {
+  for thunk in thunks where !thunk.isDeleted {
+    // Deleting a heap-allocated thunk can move an address capture to a stack temporary.
+    let mayChangeStackNesting = thunk.isOnStack || thunk.arguments.contains { $0.type.isAddress }
+    guard context.tryDeleteDeadClosure(closure: thunk) else {
+      return false
+    }
+    if mayChangeStackNesting {
+      context.notifyInvalidatedStackNesting()
+    }
+  }
+  return true
+}
+
+private extension PartialApplyInst {
+  /// True if the specialized apply takes the capture at `argOp` from this closure instead of a copy
+  /// of it: a move-only value that a noncopyable closure consumes.
+  func isTransferredToSpecializedApply(_ argOp: Operand) -> Bool {
+    isNoncopyable && argOp.value.type.isMoveOnly && argOp.value.ownership != .none && argOp.endsLifetime
+  }
+}
+
+private extension Operand {
+  var isDeadEndDestroy: Bool {
+    (instruction as? DestroyValueInst)?.isDeadEnd ?? false
   }
 }
 
@@ -1058,7 +1671,7 @@ private extension Instruction {
     // TODO: figure out what to do with non-inout indirect arguments
     // https://forums.swift.org/t/non-inout-indirect-types-not-supported-in-closure-specialization-optimization/70826
     case let pai as PartialApplyInst
-    where pai.callee is FunctionRefInst && pai.hasOnlyInoutIndirectArguments:
+    where pai.callee is FunctionRefInst && pai.hasOnlySupportedIndirectArguments:
       return pai
     default:
       return nil
@@ -1069,7 +1682,7 @@ private extension Instruction {
     guard let pai = self as? PartialApplyInst,
           pai.argumentOperands.singleElement != nil,
           let function = pai.referencedFunction,
-          function.bridged.isAutodiffSubsetParametersThunk()
+          function.isAutodiffSubsetParametersThunk
     else {
       return nil
     }

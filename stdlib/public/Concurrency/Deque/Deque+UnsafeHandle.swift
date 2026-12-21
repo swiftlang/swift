@@ -57,7 +57,7 @@ extension _Deque._UnsafeHandle {
   }
 
   var count: Int {
-    get { unsafe _header.pointee.count }
+    get { unsafe _assumeNonNegative(_header.pointee.count) }
     nonmutating set { unsafe _header.pointee.count = newValue }
   }
 
@@ -316,7 +316,7 @@ extension _Deque._UnsafeHandle {
 }
 
 extension _Deque._UnsafeHandle {
-  internal func withUnsafeSegment<R>(
+  @safe internal func withUnsafeSegment<R>(
     startingAt start: Int,
     maximumCount: Int?,
     _ body: (UnsafeBufferPointer<Element>) throws -> R

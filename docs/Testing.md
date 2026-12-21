@@ -23,8 +23,6 @@ We use multiple approaches to test the Swift toolchain.
   locally before committing.  (Usually on a single platform, and not necessarily
   all tests.)
 * Buildbots run all tests, on all supported platforms.
-  [Smoke testing](ContinuousIntegration.md#smoke-testing)
-  skips the iOS, tvOS, and watchOS platforms.
 
 ### Testsuite subsets
 
@@ -124,8 +122,8 @@ out with ``lit.py -h``. We document some of the more useful ones below:
 
 * ``--param gmalloc`` will run all tests under Guard Malloc (macOS only). See
   ``man libgmalloc`` for more information.
-* ``--param swift-version=<MAJOR>`` overrides the default Swift language
-  version used by swift/swiftc and swift-ide-test.
+* ``--param swift-version=<MAJOR>`` overrides the language mode that the test
+  suite passes to swift, swiftc, and swift-ide-test.
 * ``--param interpret`` is an experimental option for running execution tests
   using Swift's interpreter rather than compiling them first. Note that this
   does not affect all substitutions.
@@ -134,6 +132,18 @@ out with ``lit.py -h``. We document some of the more useful ones below:
   build system targets and modify it rather than constructing it yourself.
 * ``--param use_os_stdlib`` will run all tests with the standard libraries
   coming from the OS.
+* ``--param swift_parser_astgen`` passes
+  ``-enable-experimental-feature ParserASTGen`` to every ``swift-frontend``
+  invocation, so that the suite runs against the swift-syntax-based parser
+  (ASTGen) rather than the C++ parser. It requires a compiler built with
+  swift-syntax and assertions. Only substitutions derived from
+  ``%target-swift-frontend`` are affected; tests that build through the driver,
+  and the ``swift-ide-test``/``sourcekitd-test``/``swift-refactor`` tools, still
+  parse with C++. Tests that ``shouldParseViaASTGen()``
+  (``lib/Parse/ParseRequests.cpp``) would refuse anyway are reported as
+  unsupported rather than silently falling back; a test can opt out explicitly
+  with ``UNSUPPORTED: parser_astgen``. Failures in this mode are not retried,
+  since they are deterministic.
 
 ##### Remote testing options
 
@@ -282,6 +292,15 @@ code for the target that is not the build machine:
   ``%target-run-simple-swift``, but enables specifying compiler arguments when
   compiling the Swift program.
 
+  Add ``REQUIRES: executable_test`` to the test.
+
+* ``%target-run-simple-swift-split-file(`` *source-file* [*compiler arguments*] ``)``:
+  like ``%target-run-simple-swift()``, but for tests whose
+  source lives in ``%s`` as ``split-file``.
+
+  Runs ``split-file %s %t`` before building. The *source-file* is the bare filename 
+  produced by ``split-file`` (no ``%t/`` prefix).
+ 
   Add ``REQUIRES: executable_test`` to the test.
 
 * ``%target-run-simple-swiftgyb``: build a one-file Swift `.gyb` program and
@@ -541,6 +560,12 @@ FIXME: full list.
 * ``XFAIL: linux``: tests that need to be adapted for Linux, for example parts
   that depend on Objective-C interop need to be split out.
 
+* ``parser_astgen``: present only when the suite is run with
+  ``--param swift_parser_astgen``. Use ``UNSUPPORTED: parser_astgen`` for a test
+  that cannot say anything about ASTGen in that mode -- most often because the
+  test compares the two parsers against each other, or because it drives the
+  frontend into a configuration ``shouldParseViaASTGen()`` refuses.
+
 #### Features ``REQUIRES: swift_feature_...``
 
 Each of the Swift compiler features defined in `include/swift/Basic/Features.def`
@@ -561,6 +586,41 @@ fail otherwise.
 Do NOT add `REQUIRES: asserts` for experimental features anymore. The correct
 usage of `REQUIRES: swift_feature_...` will take care of testing the feature as
 it evolves from experimental, to upcoming, to language feature.
+
+#### Testing the future language mode
+
+Source-breaking changes that are planned for the next language mode are
+usually staged as warnings until that mode (for example, with
+`warnUntilLanguageMode(LanguageMode::future)`) or as upcoming features that are
+enabled in `LanguageMode::future`. To test the behavior of the future language
+mode, pass `-language-mode future` (or `-swift-version future`).
+
+The `future` language mode identifier is only accepted by compilers built with assertions.
+Gate each RUN line that uses it with the `swift_future` feature using `%if`,
+rather than adding `REQUIRES: swift_future` to the whole file, so that the rest
+of the test still runs with compilers built without assertions.
+
+Test the current and the future language modes in the same file, using
+`-verify-additional-prefix` to distinguish the diagnostics that differ between
+them. Don't split the future language mode test cases into a separate file
+(such as `my_feature_swift7.swift`):
+
+```swift
+// RUN: %target-typecheck-verify-swift -swift-version 6 -verify-additional-prefix swift6-
+// RUN: %if swift_future %{ %target-typecheck-verify-swift -swift-version future -verify-additional-prefix future- %}
+
+func test() {
+  someStagedDiagnostic()
+  // expected-swift6-warning@-1 {{some diagnostic; this will be an error in a future Swift language mode}}
+  // expected-future-error@-2 {{some diagnostic}}
+
+  someDiagnostic() // expected-error {{some other diagnostic}}
+}
+```
+
+For tests that use `FileCheck`, use `--check-prefixes` with a common prefix and
+a prefix for each language mode, for example
+`--check-prefixes=CHECK,CHECK-SWIFT6` and `--check-prefixes=CHECK,CHECK-FUTURE`.
 
 #### Feature ``REQUIRES: executable_test``
 

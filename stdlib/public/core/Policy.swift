@@ -168,7 +168,7 @@ public typealias StringLiteralType = String
 //===----------------------------------------------------------------------===//
 // Default types for unconstrained number literals
 //===----------------------------------------------------------------------===//
-#if !(os(Windows) || os(Android) || ($Embedded && !os(Linux) && !(os(macOS) || os(iOS) || os(watchOS) || os(tvOS)))) && (arch(i386) || arch(x86_64))
+#if !(os(Windows) || os(Android) || ($Embedded && !os(Linux) && !os(anyAppleOS))) && (arch(i386) || arch(x86_64))
 public typealias _MaxBuiltinFloatType = Builtin.FPIEEE80
 #else
 public typealias _MaxBuiltinFloatType = Builtin.FPIEEE64
@@ -177,6 +177,12 @@ public typealias _MaxBuiltinFloatType = Builtin.FPIEEE64
 //===----------------------------------------------------------------------===//
 // Standard protocols
 //===----------------------------------------------------------------------===//
+
+/// The protocol to which all classes and foreign reference types implicitly conform to. 
+/// Every AnyObject is also a AnyReference, but the opposite is not true.
+///
+/// This is an experimental feature. To use it, pass '-enable-experimental-feature AnyReference'.
+public typealias _AnyReference = Builtin._AnyReference
 
 #if _runtime(_ObjC)
 /// The protocol to which all classes implicitly conform.
@@ -376,8 +382,8 @@ public typealias AnyClass = AnyObject.Type
 ///   primarily intended to enable `case` statement pattern matching.
 ///
 /// - Parameters:
-///   - lhs: A value to compare.
-///   - rhs: Another value to compare.
+///   - a: A value to compare.
+///   - b: Another value to compare.
 @_transparent
 public func ~= <T: Equatable>(a: T, b: T) -> Bool {
   return a == b

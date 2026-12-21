@@ -2,7 +2,7 @@
 //
 // This source file is part of the Swift.org open source project
 //
-// Copyright (c) 2014 - 2025 Apple Inc. and the Swift project authors
+// Copyright (c) 2014 - 2026 Apple Inc. and the Swift project authors
 // Licensed under Apache License v2.0 with Runtime Library Exception
 //
 // See https://swift.org/LICENSE.txt for license information
@@ -29,6 +29,7 @@
 #include "swift/AST/SubstitutionMap.h"
 #include "swift/AST/Types.h"
 #include "swift/Basic/Assertions.h"
+#include "swift/Basic/CodeGenerationModel.h"
 #include "swift/Basic/Mangler.h"
 #include "swift/ClangImporter/ClangModule.h"
 #include "swift/IRGen/Linking.h"
@@ -39,7 +40,6 @@
 #include "swift/Strings.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/DeclObjC.h"
-#include "clang/Basic/TargetInfo.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
@@ -53,6 +53,7 @@
 #include "ClassTypeInfo.h"
 #include "ConstantBuilder.h"
 #include "EnumMetadataVisitor.h"
+#include "ExistentialMetadataVisitor.h"
 #include "ExtendedExistential.h"
 #include "Field.h"
 #include "FixedTypeInfo.h"
@@ -65,14 +66,13 @@
 #include "GenStruct.h"
 #include "GenValueWitness.h"
 #include "GenericArguments.h"
-#include "HeapTypeInfo.h"
 #include "IRGenDebugInfo.h"
 #include "IRGenMangler.h"
 #include "IRGenModule.h"
 #include "MetadataLayout.h"
 #include "MetadataRequest.h"
+#include "MetatypeMetadataVisitor.h"
 #include "ProtocolInfo.h"
-#include "ScalarTypeInfo.h"
 #include "StructLayout.h"
 #include "StructMetadataVisitor.h"
 #include "TupleMetadataVisitor.h"
@@ -120,6 +120,11 @@ static Address createPointerSizedGEP(IRGenFunction &IGF,
 }
 
 void IRGenModule::setTrueConstGlobal(llvm::GlobalVariable *var) {
+  // Callers should mark the global constant where possible: on ELF, a mutable
+  // global placed in a read-only section is emitted into a writable .rodata
+  // section. This is not asserted because some globals are only finalized
+  // later in the LLVM pipeline (e.g. async function pointers, whose context
+  // size is updated by CoroSplit) and so cannot be marked constant here.
   disableAddressSanitizer(*this, var);
   
   switch (TargetInfo.OutputObjectFormat) {
@@ -259,8 +264,19 @@ static Flags getMethodDescriptorFlags(ValueDecl *fn) {
   auto kindAndIsCalleeAllocatedCoroutine =
       [&]() -> std::pair<typename Flags::Kind, bool> {
     auto accessor = dyn_cast<AccessorDecl>(fn);
-    if (!accessor)
+    if (!accessor) {
+      // A single-yield function is described like the yielding accessor with
+      // the same kind of yield.
+      if (auto *func = dyn_cast<FuncDecl>(fn)) {
+        if (func->isSingleYieldFunction()) {
+          if (func->getSingleYieldType().isInOut()) {
+            return {Flags::Kind::ModifyCoroutine, true};
+          }
+          return {Flags::Kind::ReadCoroutine, true};
+        }
+      }
       return {Flags::Kind::Method, false};
+    }
     switch (accessor->getAccessorKind()) {
     case AccessorKind::Get:
       return {Flags::Kind::Getter, false};
@@ -276,6 +292,9 @@ static Flags getMethodDescriptorFlags(ValueDecl *fn) {
       return {Flags::Kind::ModifyCoroutine, true};
     case AccessorKind::DistributedGet:
       return {Flags::Kind::Getter, false};
+    case AccessorKind::Borrow:
+    case AccessorKind::Mutate:
+      return {Flags::Kind::Method, false};
 #define OPAQUE_ACCESSOR(ID, KEYWORD)
 #define ACCESSOR(ID, KEYWORD) case AccessorKind::ID:
 #include "swift/AST/AccessorKinds.def"
@@ -314,13 +333,10 @@ static void buildMethodDescriptorFields(IRGenModule &IGM,
   if (func->shouldUseObjCDispatch())
     flags = flags.withIsDynamic(true);
 
-  auto *accessor = dyn_cast<AccessorDecl>(func);
-
   // Include the pointer-auth discriminator.
   if (auto &schema =
           func->hasAsync() ? IGM.getOptions().PointerAuth.AsyncSwiftClassMethods
-          : accessor &&
-                  requiresFeatureCoroutineAccessors(accessor->getAccessorKind())
+          : fn.isCalleeAllocatedCoroutine()
               ? IGM.getOptions().PointerAuth.CoroSwiftClassMethods
               : IGM.getOptions().PointerAuth.SwiftClassMethods) {
     auto discriminator =
@@ -793,10 +809,10 @@ namespace {
     PointerUnion<DeclContext *, VarDecl *> Name;
   
     DeclContext *getInnermostDeclContext() {
-      if (auto DC = Name.dyn_cast<DeclContext *>()) {
+      if (auto DC = dyn_cast<DeclContext *>(Name)) {
         return DC;
       }
-      if (auto VD = Name.dyn_cast<VarDecl *>()) {
+      if (auto VD = dyn_cast<VarDecl *>(Name)) {
         return VD->getInnermostDeclContext();
       }
       llvm_unreachable("unknown name kind");
@@ -878,9 +894,10 @@ namespace {
 
   public:
     ProtocolDescriptorBuilder(IRGenModule &IGM, ProtocolDecl *Proto,
-                                     SILDefaultWitnessTable *defaultWitnesses)
-      : super(IGM), Proto(Proto), DefaultWitnesses(defaultWitnesses),
-        Resilient(IGM.getSwiftModule()->isResilient()) {}
+                              SILDefaultWitnessTable *defaultWitnesses)
+        : super(IGM), Proto(Proto), DefaultWitnesses(defaultWitnesses),
+          Resilient(IGM.getSwiftModule()->isResilient() &&
+                    !Proto->isCOMInterface()) {}
 
     void layout() {
       super::layout();
@@ -919,6 +936,7 @@ namespace {
       NumRequirementsInSignature = B.addPlaceholderWithSize(IGM.Int32Ty);
       NumRequirements = B.addPlaceholderWithSize(IGM.Int32Ty);
       asImpl().addAssociatedTypeNames();
+      asImpl().addCOMInterfaceID();
       asImpl().addRequirementSignature();
       asImpl().addRequirements();
       auto addr = IGM.getAddrOfProtocolDescriptor(Proto,
@@ -933,6 +951,16 @@ namespace {
       auto nameStr = IGM.getAddrOfGlobalIdentifierString(Proto->getName().str(),
                                            /*willBeRelativelyAddressed*/ true);
       B.addRelativeAddress(nameStr);
+    }
+
+    void addCOMInterfaceID() {
+      if (!Proto->isCOMInterface())
+        return;
+
+      const COMDeclInfo *info = Proto->getCOMDeclInfo();
+      ASSERT(info && info->isInterface());
+
+      B.add(IGM.getCOMIdentityConstant(info->getInterfaceID()));
     }
 
     void addRequirementSignature() {
@@ -959,7 +987,8 @@ namespace {
       if (entry.isBase()) {
         assert(entry.isOutOfLineBase());
         auto flags = Flags(Flags::Kind::BaseProtocol);
-        return { flags, nullptr };
+        auto *defltImpl = findDefaultAssocConformanceForBase(entry.getBase());
+        return {flags, defltImpl};
       }
 
       if (entry.isAssociatedType()) {
@@ -1026,7 +1055,7 @@ namespace {
               entry.getFunction().getAutoDiffDerivativeFunctionIdentifier());
         if (entry.getFunction().isDistributedThunk()) {
           flags = flags.withIsAsync(true);
-          declRef = declRef.asDistributed();
+          declRef = declRef.getDistributedThunkDeclRef();
         }
         addDiscriminator(flags, schema, declRef);
       }
@@ -1061,7 +1090,8 @@ namespace {
         auto address =
           B.getAddrOfCurrentPosition(IGM.ProtocolRequirementStructTy);
         int offset = WitnessTableFirstRequirementOffset;
-        auto firstReqAdjustment = llvm::ConstantInt::get(IGM.Int32Ty, -offset);
+        auto firstReqAdjustment =
+            llvm::ConstantInt::getSigned(IGM.Int32Ty, -offset);
         address = llvm::ConstantExpr::getGetElementPtr(
             IGM.ProtocolRequirementStructTy, address, firstReqAdjustment);
 
@@ -1173,6 +1203,43 @@ namespace {
       return nullptr;
     }
 
+    llvm::Constant *findDefaultAssocConformanceForBase(ProtocolDecl *base) {
+      if (!DefaultWitnesses) return nullptr;
+
+      for (auto &entry : DefaultWitnesses->getEntries()) {
+        if (!entry.isValid() ||
+            entry.getKind() != SILWitnessTable::BaseProtocol)
+          continue;
+
+        auto &baseWitness = entry.getBaseProtocolWitness();
+        if (baseWitness.Requirement != base)
+          continue;
+
+        ProtocolConformance *conf = baseWitness.Witness;
+        if (!cast<NormalProtocolConformance>(conf)->isReparented()) {
+          ASSERT(false &&
+                 "non-reparented conformances have not yet been considered");
+          return nullptr;
+        }
+
+        // A reparented conformance is a protocol-to-protocol conformance whose
+        // witness table can't be fully resolved statically, as we do not know
+        // which nominal type is conforming (in other words, it's dependent).
+        //
+        // The associated conformance emission is used here, as the witness
+        // table for Self: RefiningProto needs to be used to build a
+        // default witness table for Self: Base. That default witness table
+        // will be instantiated at runtime by a conformance access function.
+        auto selfType = Proto->getASTContext().TheSelfType;
+        AssociatedConformance assocConf(Proto, selfType, conf->getProtocol());
+        defineDefaultAssociatedConformanceAccessFunction(
+            assocConf, ProtocolConformanceRef(conf));
+        return IGM.getMangledAssociatedConformance(nullptr, assocConf);
+      }
+
+      return nullptr;
+    }
+
     llvm::Constant *findDefaultAssociatedConformanceWitness(
                                                   CanType association,
                                                   ProtocolDecl *requirement) {
@@ -1195,6 +1262,67 @@ namespace {
       }
 
       return nullptr;
+    }
+
+    void emitReparentedAssociatedConformanceAccessBody(
+        IRGenFunction &IGF, ProtocolConformance *conf,
+        llvm::Value *selfMetadata, llvm::Value *wtable) {
+      assert(conf->isReparented());
+      assert(conf->getDeclContext()->getSelfProtocolDecl() == Proto);
+      assert(conf->getProtocol() != Proto);
+
+      // This is similar to emitWitnessTableAccessorCall, but with one fixed
+      // instantiation argument: the witness table passed to the accessor.
+
+      // Get the protocol conformance descriptor.
+      llvm::Value *descriptor = IGM.getAddrOfProtocolConformanceDescriptor(
+          conf->getRootConformance());
+
+      // Sign the descriptor.
+      auto schema = IGF.IGM.getOptions()
+                        .PointerAuth.ProtocolConformanceDescriptorsAsArguments;
+      if (schema) {
+        auto authInfo =
+            PointerAuthInfo::emit(IGF, schema, nullptr,
+                                  PointerAuthEntity::Special::
+                                      ProtocolConformanceDescriptorAsArgument);
+        descriptor = emitPointerAuthSign(IGF, descriptor, authInfo);
+      }
+
+      unsigned argumentCount = 0;
+      SILWitnessTable::enumerateWitnessTableConditionalConformances(
+          conf, [&](unsigned, CanType, ProtocolDecl *condProto) {
+            ASSERT(condProto == Proto && "only expected Self: Proto");
+            argumentCount++;
+            return false; // finished?
+          });
+      ASSERT(argumentCount == 1 && "unexpected number of instantiation args!");
+
+      // This conformance of Proto: Base, where Base is the new parent, depends
+      // solely on the witness table for Self: Proto being present. Thus, that
+      // witness table is the only expected instantiation argument to create
+      // the witness table of Proto: Base. It'll be present in the private
+      // area at wt[-1].
+
+      // void* instantationArgs = wtable;
+      auto alloca = IGF.createAlloca(
+          wtable->getType(), IGM.getPointerAlignment(), "instantiationArgs");
+      IGF.Builder.CreateStore(wtable, alloca);
+
+      // swift_getWitnessTable(descriptor,
+      //                       associatedTypeMetadata,
+      //                       &instantiationArgs)
+      auto call = IGF.IGM.IRGen.Opts.UseRelativeProtocolWitnessTables ?
+      IGF.Builder.CreateCall(
+        IGF.IGM.getGetWitnessTableRelativeFunctionPointer(),
+        {descriptor, selfMetadata, alloca.getAddress()}) :
+      IGF.Builder.CreateCall(
+        IGF.IGM.getGetWitnessTableFunctionPointer(),
+        {descriptor, selfMetadata, alloca.getAddress()});
+
+      call->setCallingConv(IGF.IGM.DefaultCC);
+      call->setDoesNotThrow();
+      IGF.Builder.CreateRet(call);
     }
 
     void defineDefaultAssociatedConformanceAccessFunction(
@@ -1236,8 +1364,14 @@ namespace {
       // For a concrete witness table, call it.
       ProtocolDecl *associatedProtocol = requirement.getAssociatedRequirement();
       if (conformance.isConcrete()) {
-        auto conformanceI = &IGM.getConformanceInfo(associatedProtocol,
-                                                    conformance.getConcrete());
+        ProtocolConformance *concConf = conformance.getConcrete();
+        // Reparented conformances get special emission.
+        if (concConf->isReparented())
+          return emitReparentedAssociatedConformanceAccessBody(
+              IGF, concConf, associatedTypeMetadata, wtable);
+
+        auto conformanceI =
+            &IGM.getConformanceInfo(associatedProtocol, concConf);
         auto returnValue = conformanceI->getTable(IGF, &associatedTypeMetadata);
         IGF.Builder.CreateRet(returnValue);
         return;
@@ -1362,6 +1496,17 @@ namespace {
       if (!nominal)
         return result;
 
+      // GenericContextDescriptorFlags must be zero for descriptors that might
+      // be seen by a pre-5.8 runtime, so omit this on pre-5.8 targets unless
+      // we're building the runtime itself.
+      auto deploymentAvailability =
+          AvailabilityRange::forDeploymentTarget(IGM.Context);
+      if (!IGM.Context.LangOpts.DisableAvailabilityChecking &&
+          !deploymentAvailability.isContainedIn(
+              IGM.Context.getSwift58Availability()) &&
+          !IGM.getSwiftModule()->isStdlibModule())
+        return result;
+
       auto checkProtocol = [&](InvertibleProtocolKind kind) {
         switch (nominal->canConformTo(kind)) {
         case TypeDecl::CanBeInvertible::Never:
@@ -1441,6 +1586,18 @@ namespace {
       }
     }
 
+    /// Returns the qualified name for a class template specialization, which
+    /// includes both the namespace and template arguments.
+    static std::string getQualifiedNameForCxxTemplateSpecialization(
+        const clang::ClassTemplateSpecializationDecl *spec,
+        StringRef swiftName) {
+      std::string result;
+      llvm::raw_string_ostream os(result);
+      spec->printNestedNameSpecifier(os);
+      os << swiftName;
+      return result;
+    }
+
     /// Fill out all the aspects of the type identity.
     void computeIdentity() {
       // Remember the user-facing name.
@@ -1462,13 +1619,10 @@ namespace {
         // declaration's name as the ABI name.
       } else if (auto clangDecl =
                      Mangle::ASTMangler::getClangDeclForMangling(Type)) {
-        // Class template specializations need to use their mangled name so
-        // that each specialization gets its own metadata. A class template
-        // specialization's Swift name will always be the mangled name, so just
-        // use that.
         if (auto spec =
                 dyn_cast<clang::ClassTemplateSpecializationDecl>(clangDecl)) {
-          abiName = Type->getName().str();
+          abiName = getQualifiedNameForCxxTemplateSpecialization(
+              spec, Type->getName().str());
           IsCxxSpecializedTemplate = true;
         } else
           abiName = clangDecl->getQualifiedNameAsString();
@@ -1601,7 +1755,8 @@ namespace {
     }
       
     bool isUniqueDescriptor() {
-      return !isa<ClangModuleUnit>(Type->getModuleScopeContext());
+      return !isa<ClangModuleUnit>(Type->getModuleScopeContext()) &&
+             !Type->isBackDeployedIntoClient();
     }
     
     llvm::Constant *emit() {
@@ -1675,6 +1830,12 @@ namespace {
 
     bool hasSingletonMetadataPointer() {
       if (!IGM.IRGen.Opts.EmitSingletonMetadataPointers)
+        return false;
+
+      // Older runtimes don't check isGeneric() before treating this flag as
+      // HasCanonicalMetadataPrespecializations, so they would misread the
+      // pointer as a list of prespecializations.
+      if (!IGM.isSingletonMetadataPointerFeatureAvailable())
         return false;
 
       bool isGeneric = Type->isGenericContext();
@@ -1975,6 +2136,14 @@ namespace {
       return cast<ClassDecl>(Type);
     }
 
+    /// Whether the class has foreign metadata rather than Swift class metadata,
+    /// which is also the case for a Swift subclass of a C++ foreign reference
+    /// type.
+    bool hasForeignMetadata() {
+      return getType()->isForeign() ||
+             getType()->getForeignReferenceSuperclassOrSelf();
+    }
+
     // Non-null unless the type is foreign.
     ClassMetadataLayout *MetadataLayout = nullptr;
 
@@ -1999,7 +2168,7 @@ namespace {
         VTable(IGM.getSILModule().lookUpVTable(getType())),
         Resilient(IGM.hasResilientMetadata(Type, ResilienceExpansion::Minimal)) {
 
-      if (getType()->isForeign())
+      if (hasForeignMetadata())
         return;
 
       MetadataLayout = &IGM.getClassMetadataLayout(Type);
@@ -2060,7 +2229,7 @@ namespace {
 
       setCommonFlags(flags);
 
-      if (!getType()->isForeign()) {
+      if (!hasForeignMetadata()) {
         if (MetadataLayout->areImmediateMembersNegative())
           flags.class_setAreImmediateMembersNegative(true);
 
@@ -2104,7 +2273,7 @@ namespace {
       // is a foreign class.
       if ((IGM.IRGen.Opts.ReflectionMetadata !=
            ReflectionMetadataMode::Runtime) ||
-          getType()->isForeign()) {
+          hasForeignMetadata()) {
         B.addInt32(0);
         return;
       }
@@ -2169,10 +2338,12 @@ namespace {
       buildMethodDescriptorFields(IGM, VTable, fn, descriptor, getType());
       descriptor.finishAndAddTo(B);
 
-      // Emit method dispatch thunk if the class is resilient.
+      // Emit method dispatch thunk if the class is resilient. The generated
+      // C++ header calls the thunks of the methods it may dispatch to.
       auto *func = cast<AbstractFunctionDecl>(fn.getDecl());
 
-      if ((Resilient && func->getEffectiveAccess() >= AccessLevel::Package) ||
+      if ((Resilient && (func->getEffectiveAccess() >= AccessLevel::Package ||
+                         IGM.IRGen.mayDispatchFromCxxHeader(fn))) ||
           IGM.getOptions().VirtualFunctionElimination) {
         IGM.emitDispatchThunk(fn);
       }
@@ -2199,7 +2370,9 @@ namespace {
       
       // Emit method dispatch thunk.
      if (hasPublicVisibility(fn.getLinkage(NotForDefinition)) ||
-         IGM.getOptions().VirtualFunctionElimination) {
+         IGM.getOptions().VirtualFunctionElimination ||
+         (IGM.hasResilientMetadata(getType(), ResilienceExpansion::Minimal) &&
+          IGM.IRGen.mayDispatchFromCxxHeader(fn))) {
        IGM.emitDispatchThunk(fn);
      }
 
@@ -2740,8 +2913,7 @@ namespace {
               if (isUnavailability) {
                 // Invert the result of "at least" check by xor'ing resulting
                 // boolean with `-1`.
-                success =
-                    IGF.Builder.CreateXor(success, IGF.Builder.getIntN(1, -1));
+                success = IGF.Builder.CreateXor(success, IGF.Builder.getTrue());
               }
 
               auto nextCondOrRet = queryIndex == queries.size() - 1
@@ -2944,13 +3116,14 @@ void irgen::emitLazyTypeContextDescriptor(IRGenModule &IGM,
   if (layoutStringsEnabled(IGM)) {
 
     auto genericSig =
-        lowered.getNominalOrBoundGenericNominal()->getGenericSignature();
+        lowered.getNominalDecl()->getGenericSignature();
     hasLayoutString = !!typeLayoutEntry->layoutString(IGM, genericSig);
 
     if (!hasLayoutString &&
         IGM.Context.LangOpts.hasFeature(
             Feature::LayoutStringValueWitnessesInstantiation) &&
-        IGM.getOptions().EnableLayoutStringValueWitnessesInstantiation) {
+        IGM.getOptions().EnableLayoutStringValueWitnessesInstantiation &&
+        ti.isCopyable(ResilienceExpansion::Maximal)) {
       hasLayoutString |= needsSingletonMetadataInitialization(IGM, type) ||
                          (type->isGenericContext() && !isa<FixedTypeInfo>(ti));
     }
@@ -3038,19 +3211,16 @@ void irgen::emitLazySpecializedGenericTypeMetadata(IRGenModule &IGM,
                                                    CanType type) {
   switch (type->getKind()) {
   case TypeKind::Struct:
-  case TypeKind::BoundGenericStruct:
     emitSpecializedGenericStructMetadata(IGM, type,
-                                         *type.getStructOrBoundGenericStruct());
+                                         *type.getStructDecl());
     break;
   case TypeKind::Enum:
-  case TypeKind::BoundGenericEnum:
     emitSpecializedGenericEnumMetadata(IGM, type,
-                                       *type.getEnumOrBoundGenericEnum());
+                                       *type.getEnumDecl());
     break;
   case TypeKind::Class:
-  case TypeKind::BoundGenericClass:
     emitSpecializedGenericClassMetadata(IGM, type,
-                                        *type.getClassOrBoundGenericClass());
+                                        *type.getClassDecl());
     break;
   default:
     llvm_unreachable(
@@ -3145,7 +3315,7 @@ void IRGenFunction::
 emitInitializeFieldOffsetVector(SILType T, llvm::Value *metadata,
                                 bool isVWTMutable,
                                 MetadataDependencyCollector *collector) {
-  auto *target = T.getNominalOrBoundGenericNominal();
+  auto *target = T.getNominalDecl();
 
   llvm::Value *fieldVector = nullptr;
   // @objc @implementation classes don't actually have a field vector; for them,
@@ -3274,7 +3444,7 @@ static void emitInitializeFieldOffsetVectorWithLayoutString(
       Feature::LayoutStringValueWitnessesInstantiation) &&
       IGM.getOptions().EnableLayoutStringValueWitnesses);
 
-  auto *target = T.getStructOrBoundGenericStruct();
+  auto *target = T.getStructDecl();
 
   llvm::Value *fieldVector =
       emitAddressOfFieldOffsetVector(IGF, metadata, target).getAddress();
@@ -3481,7 +3651,7 @@ static void emitInitializeRawLayoutOld(IRGenFunction &IGF, SILType likeType,
   // If we don't have a count, then we're the 'like:' variant and we need to
   // pass '-1' to the runtime call.
   if (!count) {
-    count = llvm::ConstantInt::get(IGF.IGM.Int32Ty, -1);
+    count = llvm::ConstantInt::getAllOnesValue(IGF.IGM.Int32Ty);
   }
 
   // Call swift_initRawStructMetadata().
@@ -3511,17 +3681,36 @@ static void emitInitializeRawLayout(IRGenFunction &IGF, SILType likeType,
   auto rawLayout = T.getRawLayout();
   auto likeTypeLayout = emitTypeLayoutRef(IGF, likeType, collector);
   auto structLayoutflags = StructLayoutFlags::Swift5Algorithm;
-  auto rawLayoutFlags = (RawLayoutFlags) 0;
+  llvm::Value *rawLayoutFlags = IGM.getSize(Size(0));
 
-  if (rawLayout->shouldMoveAsLikeType())
-    rawLayoutFlags |= RawLayoutFlags::MovesAsLike;
+  if (rawLayout->shouldMoveAsLikeType()) {
+    rawLayoutFlags = IGF.Builder.CreateOr(rawLayoutFlags,
+                      IGM.getSize(Size((uint8_t) RawLayoutFlags::MovesAsLike)));
+
+    // PODness comes directly from the like type if we 'movesAsLike'. A custom
+    // deinit on the raw layout type however automatically forces non-pod.
+    if (T.getStructDecl()->hasValueTypeDestructor()) {
+      rawLayoutFlags = IGF.Builder.CreateOr(rawLayoutFlags,
+                          IGM.getSize(Size((uint8_t) RawLayoutFlags::IsNonPOD)));
+    } else {
+      auto &likeTypeInfo = IGM.getTypeInfo(likeType);
+      auto isPOD = likeTypeInfo.getIsTriviallyDestroyable(IGF, likeType);
+      auto isNonPODFlags = IGF.Builder.CreateOr(rawLayoutFlags,
+                            IGM.getSize(Size((uint8_t) RawLayoutFlags::IsNonPOD)));
+      rawLayoutFlags = IGF.Builder.CreateSelect(isPOD, rawLayoutFlags, isNonPODFlags);
+    }
+  } else if (T.getStructDecl()->hasValueTypeDestructor()) {
+    rawLayoutFlags = IGF.Builder.CreateOr(rawLayoutFlags,
+                            IGM.getSize(Size((uint8_t) RawLayoutFlags::IsNonPOD)));
+  }
 
   // If we don't have a count, then we're the 'like:' variant so just pass some
   // 0 to the runtime call.
   if (!count) {
     count = IGM.getSize(Size(0));
   } else {
-    rawLayoutFlags |= RawLayoutFlags::IsArray;
+    rawLayoutFlags = IGF.Builder.CreateOr(rawLayoutFlags,
+                          IGM.getSize(Size((uint8_t) RawLayoutFlags::IsArray)));
   }
 
   // Call swift_initRawStructMetadata2().
@@ -3530,7 +3719,7 @@ static void emitInitializeRawLayout(IRGenFunction &IGF, SILType likeType,
                           IGM.getSize(Size(uintptr_t(structLayoutflags))),
                           likeTypeLayout,
                           count,
-                          IGM.getSize(Size(uintptr_t(rawLayoutFlags)))});
+                          rawLayoutFlags});
 }
 
 static void emitInitializeValueMetadata(IRGenFunction &IGF,
@@ -3705,7 +3894,7 @@ namespace {
       auto *typeLayoutEntry =
           ti.buildTypeLayoutEntry(IGM, lowered, /*useStructLayouts*/ true);
       auto genericSig =
-          lowered.getNominalOrBoundGenericNominal()->getGenericSignature();
+          lowered.getNominalDecl()->getGenericSignature();
 
       return typeLayoutEntry->layoutString(IGM, genericSig);
     }
@@ -4018,8 +4207,12 @@ static void createNonGenericMetadataAccessFunction(IRGenModule &IGM,
   }
 
   // Otherwise, use the lazy pattern, which should be emitted using a
-  // direct reference to the metadata.
-  createDirectTypeMetadataAccessFunction(IGM, type, /*allow existing*/ false);
+  // direct reference to the metadata. A back-deployed type from another
+  // module has a non-unique accessor, which might already be emitted on
+  // demand.
+  createDirectTypeMetadataAccessFunction(
+      IGM, type,
+      /*allow existing*/ typeDecl->isBackDeployedIntoClient());
 }
 
 // Classes
@@ -4397,13 +4590,18 @@ namespace {
       auto *typeLayoutEntry =
           ti.buildTypeLayoutEntry(IGM, lowered, /*useStructLayouts*/ true);
       auto genericSig =
-          lowered.getNominalOrBoundGenericNominal()->getGenericSignature();
+          lowered.getNominalDecl()->getGenericSignature();
 
       return typeLayoutEntry->layoutString(IGM, genericSig);
     }
 
     llvm::Constant *getLayoutString() {
       return emitLayoutString();
+    }
+
+    void addConformanceTable() {
+      ASSERT(VTable->getConformances().empty() &&
+             "conformance tables unsupport for this kind of class metadata");
     }
 
     void addLayoutStringPointer() {
@@ -4617,15 +4815,13 @@ namespace {
                                          NotForDefinition);
         }
       } else {
-        auto *accessor = dyn_cast<AccessorDecl>(afd);
         // The method is removed by dead method elimination.
         // It should be never called. We add a pointer to an error function.
         if (afd->hasAsync()) {
           ptr = llvm::ConstantExpr::getBitCast(
-              IGM.getDeletedAsyncMethodErrorAsyncFunctionPointer(),
+              IGM.getOrCreateDeadAsyncMethodErrorFunctionPointer(),
               IGM.FunctionPtrTy);
-        } else if (accessor && requiresFeatureCoroutineAccessors(
-                                   accessor->getAccessorKind())) {
+        } else if (fn.isCalleeAllocatedCoroutine()) {
           ptr = llvm::ConstantExpr::getBitCast(
               IGM.getDeletedCalleeAllocatedCoroutineMethodErrorCoroFunctionPointer(),
               IGM.FunctionPtrTy);
@@ -4640,11 +4836,9 @@ namespace {
         VTableEntriesForVFE.push_back(std::pair<Size, SILDeclRef>(offset, fn));
       }
 
-      auto *accessor = dyn_cast<AccessorDecl>(afd);
       PointerAuthSchema schema =
           afd->hasAsync() ? IGM.getOptions().PointerAuth.AsyncSwiftClassMethods
-          : accessor &&
-                  requiresFeatureCoroutineAccessors(accessor->getAccessorKind())
+          : fn.isCalleeAllocatedCoroutine()
               ? IGM.getOptions().PointerAuth.CoroSwiftClassMethods
               : IGM.getOptions().PointerAuth.SwiftClassMethods;
       B.addSignedPointer(ptr, schema, fn);
@@ -4710,6 +4904,23 @@ namespace {
                               const ClassLayout &fieldLayout,
                               SILVTable *vtable)
       : super(IGM, theClass, builder, fieldLayout, vtable) {}
+
+    void addConformanceTable() {
+      // Add conformance entries at negative offsets (i.e. at the very beginning) for fast
+      // existential casts.
+      auto conformances = VTable->getConformances();
+      for (auto iter = conformances.rbegin(); iter != conformances.rend(); ++iter) {
+        auto confEntry = *iter;
+        if (confEntry.hasConformance()) {
+          auto *wtable = IGM.getAddrOfWitnessTable(confEntry.getConformance()->getRootConformance());
+          ASSERT(isa<llvm::Constant>(wtable) &&
+                 "need a constant witness table in the vtable's conformance table");
+          B.add(wtable);
+        } else {
+          B.addNullPointer(IGM.Int8PtrTy);
+        }
+      }
+    }
 
     void addFieldOffset(VarDecl *var) {
       assert(!isPureObjC());
@@ -5121,7 +5332,7 @@ namespace {
       auto *typeLayoutEntry =
           ti.buildTypeLayoutEntry(IGM, lowered, /*useStructLayouts*/ true);
       auto genericSig =
-          lowered.getNominalOrBoundGenericNominal()->getGenericSignature();
+          lowered.getNominalDecl()->getGenericSignature();
 
       return typeLayoutEntry->layoutString(IGM, genericSig);
     }
@@ -5268,7 +5479,7 @@ namespace {
     bool shouldAddNullSuperclass() { return false; }
 
     CanType getSuperclassTypeForMetadata() {
-      return getSuperclassForMetadata(IGM, type, /*useArchetypes=*/false);
+      return getSuperclassForMetadata(IGM, type);
     }
 
     llvm::Constant *getSuperclassMetadata(CanType superclass) {
@@ -5416,6 +5627,8 @@ void irgen::emitClassMetadata(IRGenModule &IGM, ClassDecl *classDecl,
   auto strategy = IGM.getClassMetadataStrategy(classDecl);
   SmallVector<std::pair<Size, SILDeclRef>, 8> vtableEntries;
 
+  unsigned numConformanceEntries = 0;
+
   switch (strategy) {
   case ClassMetadataStrategy::Resilient: {
     if (classDecl->isGenericContext()) {
@@ -5459,6 +5672,9 @@ void irgen::emitClassMetadata(IRGenModule &IGM, ClassDecl *classDecl,
     if (IGM.getOptions().VirtualFunctionElimination) {
       vtableEntries = builder.getVTableEntriesForVFE();
     }
+    if (builder.getVTable()) {
+      numConformanceEntries = builder.getVTable()->getConformances().size();
+    }
     break;
   }
   }
@@ -5473,7 +5689,7 @@ void irgen::emitClassMetadata(IRGenModule &IGM, ClassDecl *classDecl,
   bool isPattern = (strategy == ClassMetadataStrategy::Resilient);
   auto var = IGM.defineTypeMetadata(declaredType, isPattern, canBeConstant,
                                     init.finishAndCreateFuture(), section,
-                                    vtableEntries);
+                                    vtableEntries, numConformanceEntries);
 
   // If the class does not require dynamic initialization, or if it only
   // requires dynamic initialization on a newer Objective-C runtime, add it
@@ -5543,7 +5759,7 @@ static void emitEmbeddedVTable(IRGenModule &IGM, CanType classTy,
   auto &fragileLayout =
       classTI.getClassLayout(IGM, classType, /*forBackwardDeployment=*/true);
 
-  ClassDecl *classDecl = classType.getClassOrBoundGenericClass();
+  ClassDecl *classDecl = classType.getClassDecl();
   auto strategy = IGM.getClassMetadataStrategy(classDecl);
   assert(strategy == ClassMetadataStrategy::FixedOrUpdate ||
          strategy == ClassMetadataStrategy::Fixed);
@@ -5557,7 +5773,7 @@ static void emitEmbeddedVTable(IRGenModule &IGM, CanType classTy,
   FixedClassMetadataBuilder builder(IGM, classDecl, init, fragileLayout,
                                     vtable);
   builder.layoutEmbedded(classTy);
-  bool canBeConstant = builder.canBeConstant();
+  bool canBeConstant = true;
 
   StringRef section{};
   auto var = IGM.defineTypeMetadata(classTy, /*isPattern*/ false, canBeConstant,
@@ -5574,6 +5790,17 @@ void irgen::emitEmbeddedClassMetadata(IRGenModule &IGM, ClassDecl *classDecl) {
 }
 
 void irgen::emitLazyClassMetadata(IRGenModule &IGM, CanType classTy) {
+  // @export(interface) classes have a unique definition in their defining
+  // module; importing modules reference them as external symbols rather than
+  // lazily emitting their own copy.
+  if (IGM.isEmbeddedWithExistentials()) {
+    if (auto *classDecl = classTy->getClassDecl()) {
+      if (classDecl->getEffectiveCodeGenerationModel()
+              == CodeGenerationModel::Interface)
+        return;
+    }
+  }
+
   // Might already be emitted, skip if that's the case.
   auto entity =
       LinkEntity::forTypeMetadata(classTy, TypeMetadataAddress::AddressPoint);
@@ -5588,23 +5815,23 @@ void irgen::emitLazyClassMetadata(IRGenModule &IGM, CanType classTy) {
   }
 
   if (hasEmbeddedWithExistentials) {
-    emitEmbeddedClassMetadata(IGM, classTy->getClassOrBoundGenericClass());
+    emitEmbeddedClassMetadata(IGM, classTy->getClassDecl());
     return;
   }
 
-  auto &context = classTy->getNominalOrBoundGenericNominal()->getASTContext();
+  auto &context = classTy->getNominalDecl()->getASTContext();
   PrettyStackTraceType stackTraceRAII(
     context, "emitting lazy class metadata for", classTy);
 
   SILType classType = SILType::getPrimitiveObjectType(classTy);
-  ClassDecl *classDecl = classType.getClassOrBoundGenericClass();
+  ClassDecl *classDecl = classType.getClassDecl();
   SILVTable *vtable = IGM.getSILModule().lookUpVTable(classDecl);
   emitEmbeddedVTable(IGM, classTy, vtable);
 }
 
 void irgen::emitLazySpecializedClassMetadata(IRGenModule &IGM,
                                              CanType classTy) {
-  auto &context = classTy->getNominalOrBoundGenericNominal()->getASTContext();
+  auto &context = classTy->getNominalDecl()->getASTContext();
   PrettyStackTraceType stackTraceRAII(
     context, "emitting lazy specialized class metadata for", classTy);
 
@@ -5623,12 +5850,17 @@ void irgen::emitLazySpecializedValueMetadata(IRGenModule &IGM,
     emitLazyTupleMetadata(IGM, valueTy);
   } else if (isa<FunctionType>(valueTy)) {
     emitLazyFunctionMetadata(IGM, valueTy);
-  } else if (valueTy->getStructOrBoundGenericStruct()) {
+  } else if (valueTy->getStructDecl()) {
     emitSpecializedGenericStructMetadata(IGM, valueTy,
-                                         *valueTy.getStructOrBoundGenericStruct());
+                                         *valueTy.getStructDecl());
+  } else if (auto enumTy = valueTy->getEnumDecl()) {
+    emitSpecializedGenericEnumMetadata(IGM, valueTy, *enumTy);
+  } else if (valueTy->isAnyExistentialType()) {
+    emitLazyExistentialMetadata(IGM, valueTy);
+  } else if (isa<MetatypeType>(valueTy)) {
+    emitLazyMetatypeMetadata(IGM, valueTy);
   } else {
-    emitSpecializedGenericEnumMetadata(IGM, valueTy,
-                                       *valueTy.getEnumOrBoundGenericEnum());
+    llvm_unreachable("unhandled specialized value metadata");
   }
 }
 
@@ -5637,7 +5869,7 @@ void irgen::emitSpecializedGenericClassMetadata(IRGenModule &IGM, CanType type,
   assert(decl.isGenericContext());
   assert(IGM.getClassMetadataStrategy(&decl) ==
          ClassMetadataStrategy::Resilient);
-  auto &context = type->getNominalOrBoundGenericNominal()->getASTContext();
+  auto &context = type->getNominalDecl()->getASTContext();
   auto ty = type.getPointer();
   PrettyStackTraceType stackTraceRAII(
       context, "emitting prespecialized class metadata for", ty);
@@ -5898,7 +6130,7 @@ namespace {
       auto *typeLayoutEntry =
           ti.buildTypeLayoutEntry(IGM, lowered, /*useStructLayouts*/ true);
       auto genericSig =
-          lowered.getNominalOrBoundGenericNominal()->getGenericSignature();
+          lowered.getNominalDecl()->getGenericSignature();
 
       return typeLayoutEntry->layoutString(IGM, genericSig);
     }
@@ -6224,7 +6456,8 @@ void irgen::emitStructMetadata(IRGenModule &IGM, StructDecl *structDecl) {
 
   bool isPattern;
   bool canBeConstant;
-  bool hasEmbeddedExistentialFeature = IGM.isEmbeddedWithExistentials();
+  bool hasEmbeddedExistentialFeature =
+      IGM.Context.LangOpts.hasFeature(Feature::Embedded);
   if (structDecl->isGenericContext()) {
     assert(!hasEmbeddedExistentialFeature);
     GenericStructMetadataBuilder builder(IGM, structDecl, init);
@@ -6256,7 +6489,7 @@ void irgen::emitStructMetadata(IRGenModule &IGM, StructDecl *structDecl) {
 void irgen::emitSpecializedGenericStructMetadata(IRGenModule &IGM, CanType type,
                                                  StructDecl &decl) {
   Type ty = type.getPointer();
-  auto &context = type->getNominalOrBoundGenericNominal()->getASTContext();
+  auto &context = type->getNominalDecl()->getASTContext();
   PrettyStackTraceType stackTraceRAII(
       context, "emitting prespecialized metadata for", ty);
   ConstantInitBuilder initBuilder(IGM);
@@ -6277,7 +6510,7 @@ void irgen::emitSpecializedGenericStructMetadata(IRGenModule &IGM, CanType type,
                          init.finishAndCreateFuture());
 }
 
-// Tuples (currently only used in embedded existentials mode)
+// Tuples (currently only used in Embedded Swift)
 //
 namespace {
 class TupleMetadataBuilder : public TupleMetadataVisitor<TupleMetadataBuilder> {
@@ -6335,7 +6568,7 @@ void irgen::emitLazyTupleMetadata(IRGenModule &IGM, CanType tupleTy) {
                          init.finishAndCreateFuture());
 }
 
-// Functions (only used in embedded existentials mode)
+// Functions (only used in Embedded Swift)
 //
 namespace {
 class FunctionMetadataBuilder : public FunctionMetadataVisitor<FunctionMetadataBuilder> {
@@ -6394,6 +6627,146 @@ void irgen::emitLazyFunctionMetadata(IRGenModule &IGM, CanType funTy) {
                          init.finishAndCreateFuture());
 
 }
+
+// Existentials (currently only used in Embedded Swift)
+//
+namespace {
+class ExistentialMetadataBuilder : public ExistentialMetadataVisitor<ExistentialMetadataBuilder> {
+  using super = ExistentialMetadataVisitor<ExistentialMetadataBuilder>;
+
+  ConstantStructBuilder &B;
+
+protected:
+
+  using super::asImpl;
+  using super::IGM;
+  using super::Target;
+
+public:
+  ExistentialMetadataBuilder(IRGenModule &IGM, CanType existentialTy, ConstantStructBuilder &B) :
+    super(IGM, existentialTy), B(B) {}
+
+  ConstantReference emitValueWitnessTable(bool relativeReference) {
+    return irgen::emitValueWitnessTable(IGM, Target->getCanonicalType(),
+                                        false, relativeReference);
+  }
+
+  void addMetadataFlags() {
+    B.addInt(IGM.MetadataKindTy,
+             unsigned(Target->isExistentialType()
+                        ? MetadataKind::Existential
+                        : MetadataKind::ExistentialMetatype));
+  }
+
+  void addEmbeddedRepresentation() {
+    unsigned representation;
+    auto layout = Target->getExistentialLayout();
+    switch (layout.getKind()) {
+    case ExistentialLayout::Class:
+      representation = 1;
+      break;
+
+    case ExistentialLayout::Error:
+      representation = 2;
+      break;
+
+    case ExistentialLayout::Opaque:
+      representation = 0;
+      break;
+    }
+    B.addInt(IGM.MetadataKindTy, representation);
+  }
+
+  void addValueWitnessTable() {
+    auto vwtPointer = emitValueWitnessTable(false).getValue();
+    B.addSignedPointer(vwtPointer,
+                       IGM.getOptions().PointerAuth.ValueWitnessTable,
+                       PointerAuthEntity());
+  }
+};
+} // end anonymous namespace
+
+void irgen::emitLazyExistentialMetadata(IRGenModule &IGM, CanType existentialTy) {
+  assert(IGM.isEmbeddedWithExistentials());
+  assert(existentialTy.isAnyExistentialType());
+
+  auto &context = existentialTy->getASTContext();
+  PrettyStackTraceType stackTraceRAII(
+      context, "emitting prespecialized metadata for", existentialTy);
+
+  ConstantInitBuilder initBuilder(IGM);
+  auto init = initBuilder.beginStruct();
+  init.setPacked(true);
+
+  bool isPattern = false;
+  bool canBeConstant = true;
+
+  ExistentialMetadataBuilder builder(IGM, existentialTy, init);
+  builder.embeddedLayout();
+
+  IGM.defineTypeMetadata(existentialTy, isPattern, canBeConstant,
+                         init.finishAndCreateFuture());
+}
+
+// Metatypes (currently only used in embedded Swift)
+//
+namespace {
+class MetatypeMetadataBuilder : public MetatypeMetadataVisitor<MetatypeMetadataBuilder> {
+  using super = MetatypeMetadataVisitor<MetatypeMetadataBuilder>;
+
+  ConstantStructBuilder &B;
+
+protected:
+
+  using super::asImpl;
+  using super::IGM;
+  using super::Target;
+
+public:
+  MetatypeMetadataBuilder(IRGenModule &IGM, MetatypeType *const metatypeTy, ConstantStructBuilder &B) :
+    super(IGM, metatypeTy), B(B) {}
+
+  ConstantReference emitValueWitnessTable(bool relativeReference) {
+    return irgen::emitValueWitnessTable(IGM, Target->getCanonicalType(),
+                                        false, relativeReference);
+  }
+
+  void addMetadataFlags() {
+    B.addInt(IGM.MetadataKindTy, unsigned(MetadataKind::Metatype));
+  }
+
+  void addValueWitnessTable() {
+    auto vwtPointer = emitValueWitnessTable(false).getValue();
+    B.addSignedPointer(vwtPointer,
+                       IGM.getOptions().PointerAuth.ValueWitnessTable,
+                       PointerAuthEntity());
+  }
+};
+} // end anonymous namespace
+
+void irgen::emitLazyMetatypeMetadata(IRGenModule &IGM, CanType metatypeTy) {
+  assert(IGM.isEmbeddedWithExistentials());
+  assert(isa<MetatypeType>(metatypeTy));
+
+  auto &context = metatypeTy->getASTContext();
+  PrettyStackTraceType stackTraceRAII(
+      context, "emitting prespecialized metadata for", metatypeTy);
+
+  ConstantInitBuilder initBuilder(IGM);
+  auto init = initBuilder.beginStruct();
+  init.setPacked(true);
+
+  bool isPattern = false;
+  bool canBeConstant = true;
+
+  MetatypeMetadataBuilder builder(IGM, cast<MetatypeType>(metatypeTy), init);
+  builder.embeddedLayout();
+
+  IGM.defineTypeMetadata(metatypeTy, isPattern, canBeConstant,
+                         init.finishAndCreateFuture());
+}
+
+
 // Enums
 
 static std::optional<Size>
@@ -6480,7 +6853,7 @@ namespace {
       auto *typeLayoutEntry =
           ti.buildTypeLayoutEntry(IGM, lowered, /*useStructLayouts*/ true);
       auto genericSig =
-          lowered.getNominalOrBoundGenericNominal()->getGenericSignature();
+          lowered.getNominalDecl()->getGenericSignature();
 
       return typeLayoutEntry->layoutString(IGM, genericSig);
     }
@@ -6598,6 +6971,10 @@ namespace {
 
     std::optional<Size> getPayloadSize() {
       return getConstantPayloadSize(IGM, Target, type);
+    }
+
+    void addEmbeddedOptionalPayload() {
+      B.add(IGM.getAddrOfTypeMetadata(type.getOptionalObjectType()));
     }
   };
 
@@ -6769,7 +7146,8 @@ void irgen::emitEnumMetadata(IRGenModule &IGM, EnumDecl *theEnum) {
   
   bool isPattern;
   bool canBeConstant;
-  bool hasEmbeddedExistentialFeature = IGM.isEmbeddedWithExistentials();
+  bool hasEmbeddedExistentialFeature =
+      IGM.Context.LangOpts.hasFeature(Feature::Embedded);
   if (theEnum->isGenericContext()) {
     assert(!hasEmbeddedExistentialFeature);
     GenericEnumMetadataBuilder builder(IGM, theEnum, init);
@@ -6802,7 +7180,7 @@ void irgen::emitSpecializedGenericEnumMetadata(IRGenModule &IGM, CanType type,
                                                EnumDecl &decl) {
   assert(decl.isGenericContext());
   Type ty = type.getPointer();
-  auto &context = type->getNominalOrBoundGenericNominal()->getASTContext();
+  auto &context = type->getNominalDecl()->getASTContext();
   PrettyStackTraceType stackTraceRAII(
       context, "emitting prespecialized metadata for", ty);
   ConstantInitBuilder initBuilder(IGM);
@@ -7054,8 +7432,9 @@ namespace {
     ForeignReferenceTypeMetadataBuilder(IRGenModule &IGM, ClassDecl *target,
                                         ConstantStructBuilder &B)
         : ForeignMetadataBuilderBase(IGM, target, B) {
-      assert(getTargetType()->isForeignReferenceType() &&
-             "foreign reference type metadata build must be used on foreign reference types.");
+      assert(Target->getForeignReferenceSuperclassOrSelf() &&
+             "foreign reference type metadata build must be used on foreign "
+             "reference types and their subclasses");
 
       if (IGM.getOptions().LazyInitializeClassMetadata)
         CanBeConstant = false;
@@ -7192,6 +7571,188 @@ bool irgen::requiresForeignTypeMetadata(NominalTypeDecl *decl) {
     !isa<ProtocolDecl>(decl);
 }
 
+void irgen::emitForeignReferenceSubclassMetadata(IRGenModule &IGM,
+                                                 ClassDecl *classDecl) {
+  assert(!classDecl->isForeignReferenceType() &&
+         classDecl->getForeignReferenceSuperclassOrSelf() &&
+         "not a Swift subclass of a foreign reference type");
+  auto type = classDecl->getDeclaredType()->getCanonicalType();
+
+  // The metadata has the layout of foreign reference type metadata.
+  ConstantInitBuilder builder(IGM);
+  auto init = builder.beginStruct();
+  init.setPacked(true);
+
+  ForeignReferenceTypeMetadataBuilder metadataBuilder(IGM, classDecl, init);
+  metadataBuilder.layout();
+
+  IGM.defineTypeMetadata(type, /*isPattern=*/false,
+                         metadataBuilder.canBeConstant(),
+                         init.finishAndCreateFuture());
+  createDirectTypeMetadataAccessFunction(IGM, type, /*allow existing*/ false);
+}
+
+llvm::Function *
+irgen::getDefiningModuleTypeMetadataAccessFunction(IRGenModule &IGM,
+                                                   NominalTypeDecl *decl,
+                                                   llvm::FunctionType *fnType) {
+  // This module's copy of the access function has a different name.
+  IRGenMangler mangler(IGM.Context);
+  auto name = mangler.mangleTypeMetadataAccessFunction(
+      decl->getDeclaredType()->getCanonicalType());
+  if (auto existing = IGM.Module.getFunction(name))
+    return existing;
+
+  auto fn = llvm::Function::Create(fnType, llvm::GlobalValue::ExternalWeakLinkage,
+                                   name, IGM.Module);
+  fn->setCallingConv(IGM.SwiftCC);
+  return fn;
+}
+
+/// Emit the "anchor" used to unique the copies of a back-deployed type.
+///
+/// The anchor is a non-generic foreign struct metadata candidate whose
+/// trailing payload word is the address of this image's type context
+/// descriptor. Passing it to swift_getForeignTypeMetadata returns the first
+/// candidate registered with that identity in the process, whose payload is
+/// then the canonical descriptor for the type.
+///
+/// The foreign metadata cache identifies a type by its name plus its import
+/// info, ignoring the parent context. The anchor's name is the mangled
+/// symbol of the type's descriptor, and it carries a symbol namespace that no
+/// imported C type uses, so it cannot collide with a real foreign type.
+static llvm::Constant *getBackDeploymentCopyAnchor(IRGenModule &IGM,
+                                              NominalTypeDecl *decl) {
+  // Name the helpers after the defining module's descriptor, which is the
+  // same in every image.
+  auto descriptorName =
+      IRGenMangler(IGM.Context).mangleNominalTypeDescriptor(decl);
+  auto anchorName = "__swift_back_deployment_anchor_" + descriptorName;
+  if (auto existing = IGM.Module.getNamedGlobal(anchorName))
+    return llvm::ConstantExpr::getInBoundsGetElementPtr(
+        existing->getValueType(), existing,
+        llvm::ArrayRef<llvm::Constant *>{
+            llvm::ConstantInt::get(IGM.Int32Ty, 0),
+            llvm::ConstantInt::get(IGM.Int32Ty, 1)});
+
+  // The name, followed by the import info: a symbol namespace component and
+  // the terminating empty string.
+  SmallString<64> nameBytes(descriptorName);
+  nameBytes.push_back('\0');
+  nameBytes.push_back(char(TypeImportComponent::SymbolNamespace));
+  nameBytes.append("swift.back_deployment");
+  nameBytes.push_back('\0');
+  auto nameInit =
+      llvm::ConstantDataArray::getString(IGM.getLLVMContext(), nameBytes,
+                                         /*AddNull=*/true);
+  auto nameVar = new llvm::GlobalVariable(
+      IGM.Module, nameInit->getType(), /*constant*/ true,
+      llvm::GlobalValue::PrivateLinkage, nameInit,
+      "__swift_back_deployment_anchor_name_" + descriptorName);
+  nameVar->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+
+  // The anchor's type context descriptor.
+  ConstantInitBuilder descBuilder(IGM);
+  auto desc = descBuilder.beginStruct();
+  TypeContextDescriptorFlags typeFlags;
+  typeFlags.setMetadataInitialization(
+      TypeContextDescriptorFlags::ForeignMetadataInitialization);
+  typeFlags.setHasImportInfo(true);
+  desc.addInt32(ContextDescriptorFlags(ContextDescriptorKind::Struct,
+                                       /*generic*/ false, /*unique*/ false,
+                                       /*hasInvertibleProtocols*/ false,
+                                       typeFlags.getOpaqueValue())
+                    .getIntValue());
+  desc.addRelativeAddress(
+      IGM.getAddrOfModuleContextDescriptor(decl->getParentModule()));
+  desc.addRelativeAddress(nameVar);
+  desc.addInt32(0); // access function
+  desc.addInt32(0); // field descriptor
+  desc.addInt32(0); // number of fields
+  desc.addInt32(0); // field offset vector offset
+  desc.addInt32(0); // foreign metadata initialization: completion function
+  auto descVar = desc.finishAndCreateGlobal(
+      "__swift_back_deployment_anchor_descriptor_" + descriptorName,
+      Alignment(4), /*constant*/ true, llvm::GlobalValue::PrivateLinkage);
+
+  // The anchor's metadata candidate.
+  ConstantInitBuilder mdBuilder(IGM);
+  auto md = mdBuilder.beginStruct();
+  auto emptyTuple = TupleType::getEmpty(IGM.Context)->getCanonicalType();
+  md.addSignedPointer(IGM.getAddrOfValueWitnessTable(emptyTuple),
+                      IGM.getOptions().PointerAuth.ValueWitnessTable,
+                      PointerAuthEntity());
+  md.addInt(IGM.MetadataKindTy, unsigned(MetadataKind::Struct));
+  md.addSignedPointer(descVar, IGM.getOptions().PointerAuth.TypeDescriptors,
+                      PointerAuthEntity::Special::TypeDescriptor);
+  md.add(IGM.getAddrOfTypeContextDescriptor(decl, RequireMetadata));
+  (void)md.finishAndCreateGlobal(anchorName, IGM.getPointerAlignment(),
+                                 /*constant*/ false,
+                                 llvm::GlobalValue::PrivateLinkage);
+  return getBackDeploymentCopyAnchor(IGM, decl);
+}
+
+llvm::Value *irgen::emitCanonicalBackDeploymentCopyDescriptor(IRGenFunction &IGF,
+                                                         NominalTypeDecl *decl) {
+  assert(decl->isBackDeployedIntoClient());
+  auto &IGM = IGF.IGM;
+  // Name the helpers after the defining module's descriptor, which is the
+  // same in every image.
+  auto descriptorName =
+      IRGenMangler(IGM.Context).mangleNominalTypeDescriptor(decl);
+  auto helper = IGM.getOrCreateHelperFunction(
+      "__swift_back_deployment_canonical_descriptor_" + descriptorName,
+      IGM.TypeContextDescriptorPtrTy, {},
+      [&](IRGenFunction &subIGF) {
+        auto &Builder = subIGF.Builder;
+        auto cacheName =
+            "__swift_back_deployment_canonical_descriptor_cache_" + descriptorName;
+        auto cache = new llvm::GlobalVariable(
+            IGM.Module, IGM.TypeContextDescriptorPtrTy, /*constant*/ false,
+            llvm::GlobalValue::PrivateLinkage,
+            llvm::ConstantPointerNull::get(IGM.TypeContextDescriptorPtrTy),
+            cacheName);
+        Address cacheAddr(cache, IGM.TypeContextDescriptorPtrTy,
+                          IGM.getPointerAlignment());
+
+        auto cached = Builder.CreateLoad(cacheAddr);
+        cached->setAtomic(llvm::AtomicOrdering::Acquire);
+        auto isNull = Builder.CreateIsNull(cached);
+        auto missBB = subIGF.createBasicBlock("miss");
+        auto hitBB = subIGF.createBasicBlock("hit");
+        Builder.CreateCondBr(isNull, missBB, hitBB);
+
+        Builder.emitBlock(hitBB);
+        Builder.CreateRet(cached);
+
+        // On a miss, ask the runtime which anchor is canonical and read the
+        // descriptor out of its payload.
+        Builder.emitBlock(missBB);
+        auto request =
+            DynamicMetadataRequest(MetadataState::Complete).get(subIGF);
+        auto call = Builder.CreateCall(
+            IGM.getGetForeignTypeMetadataFunctionPointer(),
+            {request, getBackDeploymentCopyAnchor(IGM, decl)});
+        call->setDoesNotThrow();
+        call->setCallingConv(IGM.SwiftCC);
+        auto anchor = Builder.CreateExtractValue(call, 0);
+        auto payloadAddr = Builder.CreateConstInBoundsGEP1_32(
+            IGM.Int8PtrTy, anchor, 2);
+        auto canonical = Builder.CreateLoad(
+            Address(payloadAddr, IGM.TypeContextDescriptorPtrTy,
+                    IGM.getPointerAlignment()));
+        auto store = Builder.CreateStore(canonical, cacheAddr);
+        store->setAtomic(llvm::AtomicOrdering::Release);
+        Builder.CreateRet(canonical);
+      },
+      /*setIsNoInline*/ true);
+
+  auto call = IGF.Builder.CreateCall(
+      cast<llvm::Function>(helper)->getFunctionType(), helper, {});
+  call->setDoesNotThrow();
+  return call;
+}
+
 void irgen::emitForeignTypeMetadata(IRGenModule &IGM, NominalTypeDecl *decl) {
   auto type = decl->getDeclaredType()->getCanonicalType();
 
@@ -7204,9 +7765,11 @@ void irgen::emitForeignTypeMetadata(IRGenModule &IGM, NominalTypeDecl *decl) {
 
   if (auto classDecl = dyn_cast<ClassDecl>(decl)) {
     if (classDecl->isForeignReferenceType()) {
-      assert(!isEmbedded && "emitting foregin reference type not supported");
       ForeignReferenceTypeMetadataBuilder builder(IGM, classDecl, init);
-      builder.layout();
+      if (isEmbedded)
+        builder.embeddedLayout();
+      else
+        builder.layout();
 
       IGM.defineTypeMetadata(type, /*isPattern=*/false,
                              builder.canBeConstant(),
@@ -7263,6 +7826,9 @@ void irgen::emitForeignTypeMetadata(IRGenModule &IGM, NominalTypeDecl *decl) {
 
 /// Get the runtime identifier for a special protocol, if any.
 SpecialProtocol irgen::getSpecialProtocolID(ProtocolDecl *P) {
+  if (P->isCOMInterface())
+    return SpecialProtocol::COM;
+
   auto known = P->getKnownProtocolKind();
   if (!known)
     return SpecialProtocol::None;
@@ -7272,8 +7838,10 @@ SpecialProtocol irgen::getSpecialProtocolID(ProtocolDecl *P) {
     
   // The other known protocols aren't special at runtime.
   case KnownProtocolKind::Sequence:
+  case KnownProtocolKind::Iterable:
   case KnownProtocolKind::AsyncSequence:
   case KnownProtocolKind::IteratorProtocol:
+  case KnownProtocolKind::BorrowingIteratorProtocol:
   case KnownProtocolKind::AsyncIteratorProtocol:
   case KnownProtocolKind::RawRepresentable:
   case KnownProtocolKind::Equatable:
@@ -7335,6 +7903,7 @@ SpecialProtocol irgen::getSpecialProtocolID(ProtocolDecl *P) {
   case KnownProtocolKind::CxxMutableRandomAccessCollection:
   case KnownProtocolKind::CxxSet:
   case KnownProtocolKind::CxxSequence:
+  case KnownProtocolKind::CxxIterable:
   case KnownProtocolKind::CxxUniqueSet:
   case KnownProtocolKind::CxxVector:
   case KnownProtocolKind::CxxSpan:
@@ -7348,6 +7917,7 @@ SpecialProtocol irgen::getSpecialProtocolID(ProtocolDecl *P) {
   case KnownProtocolKind::Executor:
   case KnownProtocolKind::SerialExecutor:
   case KnownProtocolKind::TaskExecutor:
+  case KnownProtocolKind::Clock:
   case KnownProtocolKind::ExecutorFactory:
   case KnownProtocolKind::Sendable:
   case KnownProtocolKind::UnsafeSendable:
@@ -7355,8 +7925,16 @@ SpecialProtocol irgen::getSpecialProtocolID(ProtocolDecl *P) {
   case KnownProtocolKind::GlobalActor:
   case KnownProtocolKind::Copyable:
   case KnownProtocolKind::Escapable:
+  case KnownProtocolKind::Deinitable:
   case KnownProtocolKind::BitwiseCopyable:
   case KnownProtocolKind::SendableMetatype:
+  case KnownProtocolKind::ConvertibleToBytes:
+  case KnownProtocolKind::ConvertibleFromBytes:
+  case KnownProtocolKind::IUnknown:
+  case KnownProtocolKind::ISwiftObject:
+  case KnownProtocolKind::COMInterface:
+  case KnownProtocolKind::COMActivatable:
+  case KnownProtocolKind::COMAggregatable:
     return SpecialProtocol::None;
   }
 
@@ -7571,6 +8149,9 @@ GenericArgumentMetadata irgen::addGenericRequirements(
 
     switch (kind) {
     case RequirementKind::Layout:
+      // For now, we skip emitting metadata for ObjectReference.
+      if (requirement.getLayoutConstraint()->isObjectReference())
+        break;
       ++metadata.NumRequirements;
 
       switch (requirement.getLayoutConstraint()->getKind()) {
@@ -7600,8 +8181,7 @@ GenericArgumentMetadata irgen::addGenericRequirements(
       if (auto invertible = protocol->getInvertibleProtocolKind()) {
         ++metadata.NumRequirements;
 
-        InvertibleProtocolSet mask(0xFFFF);
-        mask.remove(*invertible);
+        auto mask = InvertibleProtocolSet::allExcept(*invertible);
 
         auto flags = GenericRequirementFlags(
             GenericRequirementKind::InvertedProtocols,
@@ -7654,9 +8234,23 @@ GenericArgumentMetadata irgen::addGenericRequirements(
                                            /*key argument*/false,
                                            isPackRequirement,
                                            isValueRequirement);
+      // Pass along the generic signature so that, if the runtime demangler is
+      // too old to understand this type's mangled name and we fall back to a
+      // dangling metadata-accessor function, the accessor can map the
+      // type-parameter-dependent type into a generic environment and bind it
+      // from the generic requirements buffer at runtime.
+      //
+      // Use the CanType overload rather than the Type overload: the latter
+      // reduces the type against the signature, which would collapse the RHS
+      // of a same-type requirement onto its equivalence-class representative
+      // (e.g. `T.A == T.B` would be recorded as `T.A == T.A`) and corrupt the
+      // requirement. We want the original RHS, just mangled with the signature
+      // available for the dangling-accessor fallback.
       auto typeName =
-          IGM.getTypeRef(requirement.getSecondType(), nullptr,
-                         MangledTypeRefRole::Metadata).first;
+          IGM.getTypeRef(requirement.getSecondType()->getCanonicalType(),
+                         sig.getCanonicalSignature(),
+                         MangledTypeRefRole::Metadata)
+              .first;
 
       addGenericRequirement(IGM, B, metadata, sig, flags,
                             requirement.getFirstType(),
@@ -7772,6 +8366,11 @@ llvm::Value *irgen::emitMetatypeInstanceType(IRGenFunction &IGF,
 }
 
 void IRGenModule::emitOpaqueTypeDecl(OpaqueTypeDecl *D) {
+  // Defer to emitLazyDefinitions() if the descriptor belongs to another IGM.
+  if (IRGen.getGenModuleForOpaqueType(D) != this) {
+    IRGen.DeferredOpaqueTypeDecls.push_back(D);
+    return;
+  }
   // Emit the opaque type descriptor.
   OpaqueTypeDescriptorBuilder(*this, D).emit();
 }
@@ -7857,6 +8456,32 @@ llvm::GlobalValue *irgen::emitAsyncFunctionPointer(IRGenModule &IGM,
       entity, builder.finishAndCreateFuture()));
 }
 
+// AsyncFunctionPointer wrapping getOrCreateDeadMethodErrorAsyncStub(), used
+// to fill dead async-method vtable/witness slots.
+llvm::Constant *IRGenModule::getOrCreateDeadAsyncMethodErrorFunctionPointer() {
+  if (DeadAsyncMethodErrorFunctionPointer)
+    return DeadAsyncMethodErrorFunctionPointer;
+  auto *asyncStub = getOrCreateDeadMethodErrorAsyncStub();
+  // Set up the AsyncFunctionPointer struct, roughly following
+  // emitAsyncFunctionPointer() and getOrCreateDeadMethodErrorStub()
+  ConstantInitBuilder initBuilder(*this);
+  ConstantStructBuilder builder(
+      initBuilder.beginStruct(AsyncFunctionPointerTy));
+  builder.addCompactFunctionReference(asyncStub);
+  builder.addInt32((NumWords_AsyncLet * getPointerSize()).getValue());
+  bool canLinkOnce = !Module.getTargetTriple().isOSBinFormatCOFF();
+  auto *afp = builder.finishAndCreateGlobal(
+      "_swift_dead_async_method_error_afp", getPointerAlignment(),
+      /*constant*/ true,
+      canLinkOnce ? llvm::GlobalValue::LinkOnceODRLinkage
+                  : llvm::GlobalValue::InternalLinkage);
+  ApplyIRLinkage(canLinkOnce ? IRLinkage::InternalLinkOnceODR
+                             : IRLinkage::Internal)
+      .to(afp, /* nonAliasedDefinition */ false);
+  DeadAsyncMethodErrorFunctionPointer = afp;
+  return afp;
+}
+
 llvm::GlobalValue *irgen::emitCoroFunctionPointer(IRGenModule &IGM,
                                                   llvm::Function *function,
                                                   LinkEntity entity,
@@ -7871,6 +8496,27 @@ llvm::GlobalValue *irgen::emitCoroFunctionPointer(IRGenModule &IGM,
   builder.addInt64(typeId->getLimitedValue());
   return cast<llvm::GlobalValue>(
       IGM.defineCoroFunctionPointer(entity, builder.finishAndCreateFuture()));
+}
+
+// Same as above, but can be used for synthetic functions that
+// don't have a matching SIL function.
+llvm::Constant *irgen::emitLocalCoroFunctionPointer(IRGenModule &IGM,
+                                                    llvm::Function *function,
+                                                    llvm::StringRef name) {
+  ConstantInitBuilder initBuilder(IGM);
+  ConstantStructBuilder builder(
+      initBuilder.beginStruct(IGM.CoroFunctionPointerTy));
+  builder.addCompactFunctionReference(function);
+  builder.addInt32(0);
+  auto *typeId = IGM.getMallocTypeId(function);
+  ASSERT(typeId->getIntegerType() == IGM.Int64Ty);
+  builder.addInt64(typeId->getLimitedValue());
+  // Internal linkage: each module that needs it gets its own copy, so there is
+  // no external symbol to resolve.
+  auto *var = builder.finishAndCreateGlobal(name, IGM.getPointerAlignment(),
+                                            /*constant*/ true,
+                                            llvm::GlobalValue::InternalLinkage);
+  return var;
 }
 
 static FormalLinkage getExistentialShapeLinkage(CanGenericSignature genSig,

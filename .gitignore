@@ -55,6 +55,9 @@ docs/_build
 .index-build
 .swiftpm
 
+# Xcode
+DerivedData
+
 #==============================================================================#
 # Ignore CMake temporary files
 #==============================================================================#
@@ -99,5 +102,6 @@ Runtimes/**/*.inc
 Runtimes/**/*.json
 Runtimes/**/*.modulemap
 Runtimes/**/*.in
+Runtimes/**/*.lnk
 !Runtimes/**/*.cmake.in
 !Runtimes/**/CMakeConfig.h.in

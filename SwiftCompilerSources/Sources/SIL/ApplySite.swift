@@ -114,6 +114,7 @@ public struct ApplyOperandConventions : Collection {
   }
 }
 
+@_semantics("fast_cast")
 public protocol ApplySite : Instruction {
   var operands: OperandArray { get }
   var numArguments: Int { get }
@@ -142,7 +143,7 @@ extension ApplySite {
   public var callee: Value { operands[ApplyOperandConventions.calleeIndex].value }
 
   public var hasSubstitutions: Bool {
-    return substitutionMap.hasAnySubstitutableParams
+    return substitutionMap.isEffectivelyGeneric
   }
 
   public var isAsync: Bool {
@@ -194,6 +195,41 @@ extension ApplySite {
   /// This does not include the callee function operand.
   public var arguments: LazyMapSequence<OperandArray, Value> {
     argumentOperands.values
+  }
+
+  /// The `self` argument value, or nil if the callee has no `self` parameter.
+  /// `self` is always the last argument.
+  public var selfArgument: Value? {
+    functionConvention.hasSelfParameter ? arguments.last : nil
+  }
+
+  /// The `self` argument operand, or nil if the callee has no `self` parameter.
+  public var selfArgumentOperand: Operand? {
+    functionConvention.hasSelfParameter ? argumentOperands.last : nil
+  }
+
+  /// Returns true when this apply has per-argument SILLocations stored on it.
+  ///
+  /// Per-argument locations are reserved today for the IsolationHistory
+  /// diagnostic feature: they are filled in by SILGen for functions opted
+  /// in to isolation-history (frontend flag or
+  /// `@diagnose(RegionIsolationIsolationHistory, ...)`). Other producers do
+  /// not currently fill them in. See `getArgumentLocation(operand:)` for the
+  /// anchor-fallback semantics callers should rely on.
+  public var hasArgumentLocations: Bool {
+    bridged.ApplySite_hasArgumentLocations()
+  }
+
+  /// Returns the SILLocation associated with the given apply argument
+  /// operand. Falls back to the apply's anchor location when no
+  /// per-argument override has been stored, so callers that don't need to
+  /// distinguish stored-vs-anchor can use this directly.
+  ///
+  /// `operand` must be one of this apply's argument operands (i.e., come
+  /// from `argumentOperands`); it must not be the callee operand or a
+  /// type-dependent operand.
+  public func getArgumentLocation(operand: Operand) -> Location {
+    Location(bridged: bridged.ApplySite_getArgumentLocation(operand.bridged))
   }
 
   /// Indirect results including the error result.
@@ -255,6 +291,10 @@ extension ApplySite {
     functionConvention.resultDependencies != nil
   }
 
+  public var captureDependence: LifetimeDependenceConvention? {
+    (functionConvention.resultDependencies?.hasCaptures ?? false) ? .inherit : nil
+  }
+
   public func isAddressable(operand: Operand) -> Bool {
     for targetOperand in argumentOperands {
       guard !targetOperand.value.isEscapable else {
@@ -287,7 +327,7 @@ extension ApplySite {
   /// Returns .value if this apply fully assigns 'operand' (via @out).
   ///
   /// Returns .lifetime if this 'operand' is a non-Escapable inout argument and its lifetime is not propagated by the
-  /// call ('@lifetime(param: copy param)' is not present).
+  /// call ('@_lifetime(param: copy param)' is not present).
   public func fullyAssigns(operand: Operand) -> IsFullyAssigned {
     switch convention(of: operand) {
     case .indirectOut:
@@ -360,6 +400,10 @@ extension ApplySite {
   public var hasGuaranteedResult: Bool {
     functionConvention.hasGuaranteedResult
   }
+
+  public var hasGuaranteedAddressResult: Bool {
+    functionConvention.hasGuaranteedAddressResult
+  }
 }
 
 extension ApplySite {
@@ -372,6 +416,7 @@ extension ApplySite {
   }
 }
 
+@_semantics("fast_cast")
 public protocol FullApplySite : ApplySite {
   var singleDirectResult: Value? { get }
   var singleDirectErrorResult: Value? { get }
@@ -396,8 +441,8 @@ extension FullApplySite {
   /// (end_apply results).
   public var resultOrYields: SingleInlineArray<Value> {
     var values = SingleInlineArray<Value>()
-    if let beginApply = self as? BeginApplyInst {
-      beginApply.yieldedValues.forEach { values.push($0) }
+    if let coroutine = self as? any CoroutineApplySite {
+      coroutine.yieldedValues.forEach { values.push($0) }
     } else {
       let result = singleDirectResult!
       if !result.type.isVoid {
@@ -406,6 +451,30 @@ extension FullApplySite {
     }
     return values
   }
+}
+
+extension Instruction {
+  /// To be used for fast type casting to `FullApplySite` in time critical code.
+  /// This is a workaround for the slow runtime type casts. After toolchain builders are
+  /// upgraded to a compiler version which includes the fix for this problem
+  /// (https://github.com/swiftlang/swift/pull/88270), we don't need this anymore and
+  /// the regular `as FullApplySite` casts can be used instead.
+  public var isFullApplySite: Bool {
+    switch self {
+    case is ApplyInst, is TryApplyInst, is BeginApplyInst, is TryBeginApplyInst:
+      return true
+    default:
+      return false
+    }
+  }
+}
+
+/// For pattern matching in switch statements.
+public struct IsFullApplySite {}
+public let isFullApplySite = IsFullApplySite()
+
+public func ~= (pattern: IsFullApplySite, value: Instruction) -> Bool {
+  return value.isFullApplySite
 }
 
 let addressableTest = Test("addressable_arguments") {

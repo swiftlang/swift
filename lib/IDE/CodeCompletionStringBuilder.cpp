@@ -35,8 +35,14 @@ Type ide::eraseArchetypes(Type type, GenericSignature genericSig) {
       auto erasedTy = eraseArchetypes(param.getPlainType(), genericSig);
       erasedParams.emplace_back(param.withType(erasedTy));
     }
+    SmallVector<AnyFunctionType::Yield, 1> erasedYields;
+    for (const auto &yield : genericFuncType->getYields()) {
+      auto erasedTy = eraseArchetypes(yield.getType(), genericSig);
+      erasedYields.emplace_back(erasedTy, yield.getFlags());
+    }
+
     return GenericFunctionType::get(
-        genericSig, erasedParams,
+        genericSig, erasedParams, erasedYields,
         eraseArchetypes(genericFuncType->getResult(), genericSig),
         genericFuncType->getExtInfo());
   }
@@ -48,7 +54,7 @@ Type ide::eraseArchetypes(Type type, GenericSignature genericSig) {
       // Don't erase opaque archetype.
       if (isa<OpaqueTypeArchetypeType>(archetypeType) &&
           archetypeType->isRoot())
-        return std::nullopt;
+        return archetypeType;
 
       auto genericSig =
           archetypeType->getGenericEnvironment()->getGenericSignature();
@@ -163,6 +169,7 @@ bool swift::ide::hasInterestingDefaultValue(const ParamDecl *param) {
   case DefaultArgumentKind::ExpressionMacro:
     return false;
   }
+  llvm_unreachable("covered switch");
 }
 
 void CodeCompletionStringBuilder::addChunkWithText(
@@ -241,7 +248,7 @@ void CodeCompletionStringBuilder::addCallArgument(
     }
   } else {
     llvm::SmallString<16> stash;
-    ChunkKind nameKind;
+    std::optional<ChunkKind> nameKind;
     StringRef nameStr;
     if (!Name.empty()) {
       nameKind = ChunkKind::CallArgumentName;
@@ -253,14 +260,14 @@ void CodeCompletionStringBuilder::addCallArgument(
       nameKind = ChunkKind::CallArgumentInternalName;
       nameStr = escapeKeyword(LocalName.str(), false, stash);
     }
-    if (!nameStr.empty()) {
+    if (nameKind) {
       if (UnderscoreEmptyArgumentLabel &&
           nameKind == ChunkKind::CallArgumentInternalName) {
         addChunkWithTextNoCopy(ChunkKind::CallArgumentName, "_");
         addChunkWithTextNoCopy(ChunkKind::Text, " ");
       }
 
-      addChunkWithText(nameKind, nameStr);
+      addChunkWithText(nameKind.value(), nameStr);
       addChunkWithTextNoCopy(ChunkKind::CallArgumentColon, ": ");
     }
   }
@@ -449,7 +456,10 @@ bool CodeCompletionStringBuilder::addCallArgumentPatterns(
     ArrayRef<const ParamDecl *> declParams, const DeclContext *DC,
     GenericSignature genericSig, DefaultArgumentOutputMode defaultArgsMode,
     bool includeDefaultValues) {
-  assert(declParams.empty() || typeParams.size() == declParams.size());
+  // 'declParams' may be empty, or shorter than 'typeParams': a variadic generic
+  // parameter pack is a single 'ParamDecl' that expands to multiple substituted
+  // function type parameters, and error recovery can leave the decl and its type
+  // disagreeing. Index 'declParams' defensively rather than in lockstep.
 
   bool modifiedBuilder = false;
   bool needComma = false;
@@ -466,7 +476,7 @@ bool CodeCompletionStringBuilder::addCallArgumentPatterns(
     SmallString<32> Scratch;
     StringRef defaultValue;
 
-    if (!declParams.empty()) {
+    if (i < declParams.size()) {
       const ParamDecl *PD = declParams[i];
       hasDefault =
           PD->isDefaultArgument() && !isNonDesirableImportedDefaultArg(PD);

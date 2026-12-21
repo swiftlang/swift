@@ -22,11 +22,11 @@
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/AST/TypeRepr.h"
 #include "swift/AST/Types.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/Defer.h"
 #include "swift/Basic/SourceManager.h"
 #include "swift/IDE/SourceEntityWalker.h"
 #include "swift/IDE/Utils.h"
+#include "swift/Parse/Lexer.h"
 #include "swift/Sema/IDETypeChecking.h"
 #include "clang/Basic/Module.h"
 
@@ -59,8 +59,17 @@ private:
     return false;
   }
 
+  bool shouldWalkIntoForEachDesugaredStmt() override {
+    return SEWalker.shouldWalkIntoForEachDesugaredStmt();
+  }
+
   MacroWalking getMacroWalkingBehavior() const override {
     return SEWalker.getMacroWalkingBehavior();
+  }
+
+  bool shouldWalkTopLevelAuxiliaryDecls() const override {
+    // Walk top-level expansions whenever we're walking expansions.
+    return shouldWalkMacroArgumentsAndExpansion().second;
   }
 
   QualifiedIdentTypeReprWalkingScheme
@@ -240,8 +249,10 @@ ASTWalker::PostWalkAction SemaAnnotator::walkToDeclPost(Decl *D) {
   if (Action.Action == PostWalkAction::Stop)
     return Action;
 
-  // Walk into peer and conformance expansions if walking expansions
-  if (shouldWalkMacroArgumentsAndExpansion().second) {
+  // Walk into peer and conformance expansions if walking expansions. Avoid
+  // doing this for top-level decls since their auxiliary decls are walked
+  // separately by `SourceFile::walk`.
+  if (shouldWalkMacroArgumentsAndExpansion().second && !Parent.getAsModule()) {
     D->visitAuxiliaryDecls([&](Decl *auxDecl) {
       if (Action.Action == PostWalkAction::Stop)
         return;
@@ -270,29 +281,31 @@ ASTWalker::PostWalkAction SemaAnnotator::walkToDeclPostProper(Decl *D) {
 
 ASTWalker::PreWalkResult<Stmt *> SemaAnnotator::walkToStmtPre(Stmt *S) {
   bool TraverseChildren = SEWalker.walkToStmtPre(S);
-  if (TraverseChildren) {
-    if (auto *DeferS = dyn_cast<DeferStmt>(S)) {
-      // Since 'DeferStmt::getTempDecl()' is marked as implicit, we manually
-      // walk into the body.
-      if (auto *FD = DeferS->getTempDecl()) {
-        auto *Body = FD->getBody();
-        if (!Body)
-          return Action::Stop();
+  if (!TraverseChildren)
+    return Action::SkipNode(S);
 
-        auto *RetS = Body->walk(*this);
-        if (!RetS)
-          return Action::Stop();
-        assert(RetS == Body);
-      }
-      bool Continue = SEWalker.walkToStmtPost(DeferS);
-      if (!Continue)
+  if (auto *DeferS = dyn_cast<DeferStmt>(S)) {
+    // Since 'DeferStmt::getTempDecl()' is marked as implicit, we manually
+    // walk into the body.
+    if (auto *FD = DeferS->getTempDecl()) {
+      auto *Body = FD->getBody();
+      if (!Body)
         return Action::Stop();
 
-      // Already walked children.
-      return Action::SkipNode(DeferS);
+      auto *RetS = Body->walk(*this);
+      if (!RetS)
+        return Action::Stop();
+      assert(RetS == Body);
     }
+    bool Continue = SEWalker.walkToStmtPost(DeferS);
+    if (!Continue)
+      return Action::Stop();
+
+    // Already walked children.
+    return Action::SkipNode(DeferS);
   }
-  return Action::VisitNodeIf(TraverseChildren, S);
+
+  return Action::Continue(S);
 }
 
 ASTWalker::PostWalkResult<Stmt *> SemaAnnotator::walkToStmtPost(Stmt *S) {
@@ -371,7 +384,8 @@ ASTWalker::PreWalkResult<Expr *> SemaAnnotator::walkToExprPre(Expr *E) {
   if (!isa<InOutExpr>(E) && !isa<LoadExpr>(E) && !isa<OpenExistentialExpr>(E) &&
       !isa<MakeTemporarilyEscapableExpr>(E) &&
       !isa<CollectionUpcastConversionExpr>(E) && !isa<OpaqueValueExpr>(E) &&
-      !isa<SubscriptExpr>(E) && !isa<KeyPathExpr>(E) && !isa<LiteralExpr>(E) &&
+      !isa<SubscriptExpr>(E) && !isa<DynamicSubscriptExpr>(E) &&
+      !isa<KeyPathExpr>(E) && !isa<LiteralExpr>(E) &&
       !isa<CollectionExpr>(E) && !isa<DeclRefExpr>(E) && !isa<MemberRefExpr>(E) &&
       E->isImplicit())
     return Action::Continue(E);
@@ -470,7 +484,8 @@ ASTWalker::PreWalkResult<Expr *> SemaAnnotator::walkToExprPre(Expr *E) {
       if (baseType) {
         baseType = baseType->getWithoutSpecifierType();
         if (baseType->hasDynamicMemberLookupAttribute() &&
-            isValidKeyPathDynamicMemberLookup(SD)) {
+            SD->getDynamicMemberLookupKind() ==
+                SubscriptDecl::DynamicMemberLookupKind::KeyPath) {
           isKeyPathDynamicMemberLookup = true;
         }
       }
@@ -494,6 +509,37 @@ ASTWalker::PreWalkResult<Expr *> SemaAnnotator::walkToExprPre(Expr *E) {
     // We already visited the children.
     return Action::SkipChildren(E);
 
+  } else if (auto *DSE = dyn_cast<DynamicSubscriptExpr>(E)) {
+    // Visit in source order.
+    if (!DSE->getBase()->walk(*this))
+      return Action::Stop();
+
+    ValueDecl *SubscrD = DSE->getMember().getDecl();
+
+    ReferenceMetaData data(SemaReferenceKind::SubscriptRef, OpAccess,
+                           DSE->isImplicit());
+
+    if (SubscrD) {
+      if (!passSubscriptReference(SubscrD, E->getLoc(), data, true))
+        return Action::Stop();
+    }
+
+    // The index expressions are always read.
+    {
+      llvm::SaveAndRestore<std::optional<AccessKind>> C(this->OpAccess,
+                                                        std::nullopt);
+      if (!DSE->getArgs()->walk(*this))
+        return Action::Stop();
+    }
+
+    if (SubscrD) {
+      if (!passSubscriptReference(SubscrD, E->getEndLoc(), data, false))
+        return Action::Stop();
+    }
+
+    // We already visited the children.
+    return Action::SkipChildren(E);
+
   } else if (auto *KPE = dyn_cast<KeyPathExpr>(E)) {
     for (auto &component : KPE->getComponents()) {
       switch (component.getKind()) {
@@ -502,12 +548,14 @@ ASTWalker::PreWalkResult<Expr *> SemaAnnotator::walkToExprPre(Expr *E) {
         auto *decl = component.getDeclRef().getDecl();
         auto loc = component.getLoc();
         SourceRange range(loc, loc);
+        auto *args = component.getArgs();
+        bool isImplicit = args && args->isImplicit();
         auto Continue = passReference(
             decl, component.getComponentType(), loc, range,
             ReferenceMetaData((isa<SubscriptDecl>(decl)
                                    ? SemaReferenceKind::SubscriptRef
                                    : SemaReferenceKind::DeclMemberRef),
-                              OpAccess));
+                              OpAccess, isImplicit));
         if (!Continue)
           return Action::Stop();
         break;
@@ -892,7 +940,22 @@ bool SemaAnnotator::passCallAsFunctionReference(ValueDecl *D, SourceLoc Loc,
 
 bool SemaAnnotator::
 passReference(ValueDecl *D, Type Ty, DeclNameLoc Loc, ReferenceMetaData Data) {
-  return passReference(D, Ty, Loc.getBaseNameLoc(), Loc.getSourceRange(), Data);
+  if (auto SelectorLoc = Loc.getModuleSelectorLoc(); SelectorLoc.isValid()) {
+    auto &Ctx = D->getASTContext();
+    auto SelectorToken = Lexer::getTokenAtLocation(Ctx.SourceMgr, SelectorLoc);
+    auto Selector = Ctx.getIdentifier(SelectorToken.getText());
+    // Resolve the written selector, which may re-export the declaration's
+    // module.
+    auto *Mod = Ctx.getLoadedModule(Selector);
+    if (!Mod && Selector == Ctx.TheBuiltinModule->getName())
+      Mod = Ctx.TheBuiltinModule;
+    // Include backticks in the reference range for an escaped selector.
+    if (Mod && !SEWalker.visitModuleReference(Mod, SelectorToken.getRange()))
+      return false;
+  }
+  return passReference(D, Ty, Loc.getBaseNameLoc(),
+                       SourceRange(Loc.getBaseNameLoc(), Loc.getEndLoc()),
+                       Data);
 }
 
 bool SemaAnnotator::
@@ -1028,11 +1091,11 @@ bool SourceEntityWalker::walk(DeclContext *DC) {
 }
 
 bool SourceEntityWalker::walk(ASTNode N) {
-  if (auto *E = N.dyn_cast<Expr*>())
+  if (auto *E = dyn_cast<Expr *>(N))
     return walk(E);
-  if (auto *S = N.dyn_cast<Stmt*>())
+  if (auto *S = dyn_cast<Stmt *>(N))
     return walk(S);
-  if (auto *D = N.dyn_cast<Decl*>())
+  if (auto *D = dyn_cast<Decl *>(N))
     return walk(D);
 
   llvm_unreachable("unsupported AST node");

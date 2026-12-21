@@ -3,7 +3,7 @@
 // https://github.com/apple/swift/issues/45110
 // Call arguments did not match up assertion
 
-func f_45110(_ a: Any) {} // expected-note {{}}
+func f_45110(_ a: Any) {} // expected-note {{'f_45110' declared here}}
 do {
   f_45110()        // expected-error {{missing argument for parameter #1 in call}}
   f_45110(a: 1)    // expected-error {{extraneous argument label 'a:' in call}}

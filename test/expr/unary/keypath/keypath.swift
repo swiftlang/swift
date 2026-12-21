@@ -1,4 +1,5 @@
-// RUN: %target-swift-frontend -enable-experimental-feature KeyPathWithMethodMembers -typecheck -parse-as-library %s -verify
+// RUN: %target-swift-frontend -enable-experimental-feature KeyPathWithMethodMembers -typecheck -parse-as-library %s -verify -solver-disable-enumerate-supertypes -language-mode 4 -verify-additional-prefix swift4-
+// RUN: %target-swift-frontend -enable-experimental-feature KeyPathWithMethodMembers -typecheck -parse-as-library %s -verify -solver-disable-enumerate-supertypes -verify-additional-prefix swift%language_mode-
 // REQUIRES: swift_feature_KeyPathWithMethodMembers
 
 struct Sub: Hashable {
@@ -50,11 +51,11 @@ struct C<T> { // expected-note 4 {{'T' declared as parameter to type 'C'}}
 struct Unavailable {
   @available(*, unavailable)
   var unavailableProperty: Int { 0 }
-  // expected-note@-1 {{'unavailableProperty' has been explicitly marked unavailable here}}
+  // expected-note@-2 {{'unavailableProperty' has been explicitly marked unavailable here}}
 
   @available(*, unavailable)
   subscript(x: Sub) -> Int { get { } set { } }
-  // expected-note@-1 {{'subscript(_:)' has been explicitly marked unavailable here}}
+  // expected-note@-2 {{'subscript(_:)' has been explicitly marked unavailable here}}
 }
 
 struct Deprecated {
@@ -77,7 +78,7 @@ extension Array where Element == A {
 protocol P { var member: String { get } }
 extension B : P { var member : String { return "Member Value" } }
 
-struct Exactly<T> {}
+struct Exactly<T> {} // expected-swift5-note 2 {{arguments to generic parameter 'T' ('WritableKeyPath<VisibilityTesting, Int>' and 'KeyPath<VisibilityTesting, Int>') are expected to be equal}}
 
 func expect<T>(_ x: inout T, toHaveType _: Exactly<T>.Type) {}
 
@@ -127,7 +128,7 @@ func testKeyPath(sub: Sub, optSub: OptSub,
   // expected-error@+1{{generic parameter 'T' could not be inferred}}
   _ = \C.value
 
-  // expected-error@+1{{}}
+  // expected-error@+1{{value of type '() -> ()' has no member 'noMember'}}
   _ = \(() -> ()).noMember
 
   let _: (A) -> Prop = \.property
@@ -236,14 +237,14 @@ func testKeyPathInGenericContext<H: Hashable, X>(hashable: H, anything: X) {
 
 func testDisembodiedStringInterpolation(x: Int) {
   \(x) // expected-error{{string interpolation can only appear inside a string literal}}
-  \(x, radix: 16) // expected-error{{string interpolation can only appear inside a string literal}}
+  \(x, radix: 16) // expected-cparser-error{{string interpolation can only appear inside a string literal}} expected-astgen-error {{expected type in tuple type}} expected-astgen-error {{unexpected code '16' in tuple type}}
 }
 
 func testNoComponents() {
-  let _: KeyPath<A, A> = \A // expected-error{{must have at least one component}}
-  let _: KeyPath<C, A> = \C // expected-error{{must have at least one component}}
+  let _: KeyPath<A, A> = \A // expected-error {{must have at least one component}}
+  let _: KeyPath<C, A> = \C // expected-error {{must have at least one component}}
   // expected-error@-1 {{generic parameter 'T' could not be inferred}}
-  let _: KeyPath<A, C> = \A // expected-error{{must have at least one component}}
+  let _: KeyPath<A, C> = \A // expected-error {{must have at least one component}}
   // expected-error@-1 {{generic parameter 'T' could not be inferred}}
   _ = \A // expected-error {{key path must have at least one component}}
 }
@@ -302,9 +303,10 @@ func tupleGeneric<T, U>(_ v: (T, U)) {
   _ = v[keyPath: tuple_el_1()]
 
   _ = ("tuple", "too", "big")[keyPath: tuple_el_1()]
-  // expected-note@-12 {{}}
+  // expected-note@-12 {{in call to function 'tuple_el_1()'}}
   // expected-error@-2 {{generic parameter 'T' could not be inferred}}
   // expected-error@-3 {{generic parameter 'U' could not be inferred}}
+  // expected-error@-4 {{key path with root type '(T, U)' cannot be applied to a base of type '(String, String, String)'}}
 }
 
 struct Z { }
@@ -466,7 +468,7 @@ func testKeyPathSubscriptExistentialBase(concreteBase: inout B,
   _ = concreteBase[keyPath: pkp]
 
   concreteBase[keyPath: kp] = s // expected-error {{cannot assign through subscript: 'kp' is a read-only key path}}
-  concreteBase[keyPath: wkp] = s // expected-error {{key path with root type 'any P' cannot be applied to a base of type 'B'}}
+  concreteBase[keyPath: wkp] = s // expected-error {{cannot assign through subscript: 'concreteBase' is immutable}}
   concreteBase[keyPath: rkp] = s
   concreteBase[keyPath: pkp] = s // expected-error {{cannot assign through subscript: 'pkp' is a read-only key path}}
 
@@ -597,8 +599,8 @@ func useUnambiguousSubscript(_ sub: Sub) {
 }
 
 struct BothUnavailableSubscript {
-  @available(*, unavailable)
-  subscript(sub: Sub) -> Int { get { } set { } } // expected-note {{'subscript(_:)' has been explicitly marked unavailable here}}
+  @available(*, unavailable) // expected-note {{'subscript(_:)' has been explicitly marked unavailable here}}
+  subscript(sub: Sub) -> Int { get { } set { } }
 
   @available(*, unavailable)
   subscript(y y: Sub) -> Int { get { } set { } }
@@ -690,7 +692,7 @@ struct VisibilityTesting {
       toHaveType: Exactly<WritableKeyPath<VisibilityTesting, Int>>.self)
     // Allow WritableKeyPath for Swift 3/4 only.
     expect(&zRef,
-      toHaveType: Exactly<WritableKeyPath<VisibilityTesting, Int>>.self)
+      toHaveType: Exactly<WritableKeyPath<VisibilityTesting, Int>>.self) // expected-swift5-error {{cannot convert value of type 'Exactly<WritableKeyPath<VisibilityTesting, Int>>.Type' to expected argument type 'Exactly<KeyPath<VisibilityTesting, Int>>.Type'}}
   }
 
   func inPrivateContext() {
@@ -713,7 +715,7 @@ struct VisibilityTesting2 {
     var zRef = \VisibilityTesting.z
     // Allow WritableKeyPath for Swift 3/4 only.
     expect(&xRef,
-      toHaveType: Exactly<WritableKeyPath<VisibilityTesting, Int>>.self)
+      toHaveType: Exactly<WritableKeyPath<VisibilityTesting, Int>>.self) // expected-swift5-error {{cannot convert value of type 'Exactly<WritableKeyPath<VisibilityTesting, Int>>.Type' to expected argument type 'Exactly<KeyPath<VisibilityTesting, Int>>.Type'}}
     expect(&yRef,
       toHaveType: Exactly<WritableKeyPath<VisibilityTesting, Int>>.self)
     expect(&zRef,
@@ -839,8 +841,8 @@ func test_keypath_with_method_refs() {
     init(val value: Int = 2024) { year = value }
     
     var add: (Int, Int) -> Int { return { $0 + $1 } }
-    func add(this: Int) -> Int { this + this}
-    func add(that: Int) -> Int { that + that }
+    func add(this: Int) -> Int { this + this} // expected-note 2 {{candidate has partially matching parameter list (this: Int)}}
+    func add(that: Int) -> Int { that + that } // expected-note 2 {{candidate has partially matching parameter list (that: Int)}}
     static func subtract(_ val: Int) -> Int { return millenium - val }
     nonisolated func nonisolatedNextYear() -> Int { return year + 1 }
     consuming func consume() { print(year) }
@@ -862,10 +864,10 @@ func test_keypath_with_method_refs() {
   }
 
   let _: KeyPath<S, (Int, Int) -> Int> = \.add
-  let _: KeyPath<S, (Int, Int) -> Int> = \.add()
+  let _: KeyPath<S, (Int, Int) -> Int> = \.add() // expected-error {{no exact matches in call to instance method 'add'}}
   // expected-error@-1 {{cannot assign value of type 'KeyPath<S, Int>' to type 'KeyPath<S, (Int, Int) -> Int>'}}
   // expected-note@-2 {{arguments to generic parameter 'Value' ('Int' and '(Int, Int) -> Int') are expected to be equal}}
-  let _: KeyPath<S, Int> = \.add() // expected-error {{failed to produce diagnostic for expression}}
+  let _: KeyPath<S, Int> = \.add() // expected-error {{no exact matches in call to instance method 'add'}}
   let _: KeyPath<S, (Int) -> Int> = \.add(this:)
   let _: KeyPath<S, Int> = \.add(that: 1)
   let _: KeyPath<S, (Int) -> Int> = \.subtract // expected-error {{static member 'subtract' cannot be used on instance of type 'S'}}
@@ -1007,17 +1009,17 @@ func f_53967() {
 // Ban keypaths with contextual root and without a leading dot.
 struct S_54718 {
   let property: [Int] = []
-  let kp1: KeyPath<S_54718, Int> = \property.count // expected-error {{a Swift key path with contextual root must begin with a leading dot}}{{37-37=.}}
+  let kp1: KeyPath<S_54718, Int> = \property.count // expected-cparser-error {{a Swift key path with contextual root must begin with a leading dot}}{{37-37=.}} expected-astgen-error {{cannot find type 'property' in scope}}
   let kp2: KeyPath<S_54718, Int> = \.property.count // Ok
   let kp3: KeyPath<S_54718, Int> = \S_54718.property.count // Ok
 
-  func foo1(_: KeyPath<S_54718, Int> = \property.count) {} // expected-error {{a Swift key path with contextual root must begin with a leading dot}}{{41-41=.}}
+  func foo1(_: KeyPath<S_54718, Int> = \property.count) {} // expected-cparser-error {{a Swift key path with contextual root must begin with a leading dot}}{{41-41=.}} expected-astgen-error {{cannot find type 'property' in scope}}
   func foo2(_: KeyPath<S_54718, Int> = \.property.count) {} // Ok
   func foo3(_: KeyPath<S_54718, Int> = \S_54718.property.count) {} // Ok
 
   func foo4<T>(_: KeyPath<S_54718, T>) {}
   func useFoo4() {
-    foo4(\property.count) // expected-error {{a Swift key path with contextual root must begin with a leading dot}}{{11-11=.}}
+    foo4(\property.count) // expected-cparser-error {{a Swift key path with contextual root must begin with a leading dot}}{{11-11=.}} expected-astgen-error {{cannot find type 'property' in scope}}
     foo4(\.property.count) // Ok
     foo4(\S_54718.property.count) // Ok
   }
@@ -1090,12 +1092,14 @@ func testMemberAccessOnOptionalKeyPathComponent() {
   _ = \S1a.b_opt.c.d
   // expected-error@-1 {{value of optional type 'S1b?' must be unwrapped to refer to member 'c' of wrapped base type 'S1b'}}
   // expected-note@-2 {{chain the optional using '?' to access member 'c' only for non-'nil' base values}} {{17-17=?}}
+  // expected-note@-3 {{force-unwrap using '!' to abort execution if the optional value contains 'nil'}} {{17-17=!}}
   let _: KeyPath<S1a, Int> = \S1a.b_opt.c.d
   // expected-error@-1 {{value of optional type 'S1b?' must be unwrapped to refer to member 'c' of wrapped base type 'S1b'}}
   // expected-note@-2 {{chain the optional using '?' to access member 'c' only for non-'nil' base values}} {{40-40=?}}
-  // expected-error@-3 {{value of optional type 'S1c?' must be unwrapped to refer to member 'd' of wrapped base type 'S1c'}}
-  // expected-note@-4 {{chain the optional using '?' to access member 'd' only for non-'nil' base values}} {{42-42=?}}
-  // expected-note@-5 {{force-unwrap using '!' to abort execution if the optional value contains 'nil'}} {{42-42=!}}
+  // expected-note@-3 {{force-unwrap using '!' to abort execution if the optional value contains 'nil'}} {{40-40=!}}
+  // expected-error@-4 {{value of optional type 'S1c?' must be unwrapped to refer to member 'd' of wrapped base type 'S1c'}}
+  // expected-note@-5 {{chain the optional using '?' to access member 'd' only for non-'nil' base values}} {{42-42=?}}
+  // expected-note@-6 {{force-unwrap using '!' to abort execution if the optional value contains 'nil'}} {{42-42=!}}
   _ = \S1a.b_opt?.c.d
   // expected-error@-1 {{value of optional type 'S1c?' must be unwrapped to refer to member 'd' of wrapped base type 'S1c'}}
   // expected-note@-2 {{chain the optional using '?' to access member 'd' only for non-'nil' base values}} {{20-20=?}}
@@ -1147,37 +1151,37 @@ func testMemberAccessOnOptionalKeyPathComponent() {
 }
 
 func testSyntaxErrors() {
-  _ = \.  ; // expected-error{{expected member name following '.'}}
-  _ = \.a ;
-  _ = \[a ;
+  _ = \.  ; // expected-cparser-error{{expected member name following '.'}} expected-astgen-error {{expected identifier in key path property component}}
+  _ = \.a ; // expected-astgen-error {{cannot infer key path type from context; consider explicitly specifying a root type}}
+  _ = \[a ; // expected-astgen-note {{to match this opening '['}} expected-astgen-error {{expected ']' to end array type}}
   _ = \[a];
-  _ = \?  ;
-  _ = \!  ;
-  _ = \.  ; // expected-error{{expected member name following '.'}}
-  _ = \.a ;
-  _ = \[a ;
-  _ = \[a,;
-  _ = \[a:;
+  _ = \?  ; // expected-astgen-error {{expected root in key path}}
+  _ = \!  ; // expected-astgen-error {{cannot infer key path type from context; consider explicitly specifying a root type}} expected-astgen-error {{expected root in key path}}
+  _ = \.  ; // expected-cparser-error{{expected member name following '.'}} expected-astgen-error {{expected identifier in key path property component}}
+  _ = \.a ; // expected-astgen-error {{cannot infer key path type from context; consider explicitly specifying a root type}}
+  _ = \[a ; // expected-astgen-note {{to match this opening '['}} expected-astgen-error {{expected ']' to end array type}}
+  _ = \[a,; // expected-astgen-note {{to match this opening '['}} expected-astgen-error {{expected ']' to end array type}} expected-astgen-error {{unexpected code ',' in function}}
+  _ = \[a:; // expected-astgen-error {{expected value type and ']' to end dictionary type}}
   _ = \[a];
-  _ = \.a?;
-  _ = \.a!;
-  _ = \A     ;
-  _ = \A,    ;
-  _ = \A<    ;
-  _ = \A.  ; // expected-error{{expected member name following '.'}}
-  _ = \A.a ;
-  _ = \A[a ;
-  _ = \A[a];
+  _ = \.a?; // expected-astgen-error {{cannot infer key path type from context; consider explicitly specifying a root type}}
+  _ = \.a!; // expected-astgen-error {{cannot infer key path type from context; consider explicitly specifying a root type}}
+  _ = \A     ; // expected-astgen-error {{key path must have at least one component}}
+  _ = \A,    ; // expected-astgen-error {{key path must have at least one component}} expected-astgen-error {{unexpected code ',' in function}}
+  _ = \A<    ; // expected-astgen-note {{to match this opening '<'}} expected-astgen-error {{expected '>' to end generic argument clause}}
+  _ = \A.  ; // expected-cparser-error{{expected member name following '.'}} expected-astgen-error {{expected identifier in key path property component}}
+  _ = \A.a ; // expected-astgen-error {{value of type 'A' has no member 'a'}}
+  _ = \A[a ; // expected-astgen-error {{failed to produce diagnostic for expression; please submit a bug report (https://swift.org/contributing/#reporting-bugs)}} expected-astgen-note {{to match this opening '['}} expected-astgen-error {{cannot find 'a' in scope}} expected-astgen-error {{expected ']' to end key path subscript component}}
+  _ = \A[a]; // expected-astgen-error {{failed to produce diagnostic for expression; please submit a bug report (https://swift.org/contributing/#reporting-bugs)}} expected-astgen-error {{cannot find 'a' in scope}}
   _ = \A?  ;
   _ = \A!  ;
-  _ = \A.  ; // expected-error{{expected member name following '.'}}
-  _ = \A.a ;
-  _ = \A[a ;
-  _ = \A[a,;
-  _ = \A[a:;
-  _ = \A[a];
-  _ = \A.a?;
-  _ = \A.a!;
+  _ = \A.  ; // expected-cparser-error{{expected member name following '.'}} expected-astgen-error {{expected identifier in key path property component}}
+  _ = \A.a ; // expected-astgen-error {{value of type 'A' has no member 'a'}}
+  _ = \A[a ; // expected-astgen-error {{failed to produce diagnostic for expression; please submit a bug report (https://swift.org/contributing/#reporting-bugs)}} expected-astgen-note {{to match this opening '['}} expected-astgen-error {{cannot find 'a' in scope}} expected-astgen-error {{expected ']' to end key path subscript component}}
+  _ = \A[a,; // expected-astgen-error {{failed to produce diagnostic for expression; please submit a bug report (https://swift.org/contributing/#reporting-bugs)}} expected-astgen-note {{to match this opening '['}} expected-astgen-error {{cannot find 'a' in scope}} expected-astgen-error {{expected value in key path subscript component}} expected-astgen-error {{expected ']' to end key path subscript component}}
+  _ = \A[a:; // expected-astgen-error {{failed to produce diagnostic for expression; please submit a bug report (https://swift.org/contributing/#reporting-bugs)}} expected-astgen-note {{to match this opening '['}} expected-astgen-error {{expected value in key path subscript component}} expected-astgen-error {{expected ']' to end key path subscript component}}
+  _ = \A[a]; // expected-astgen-error {{failed to produce diagnostic for expression; please submit a bug report (https://swift.org/contributing/#reporting-bugs)}} expected-astgen-error {{cannot find 'a' in scope}}
+  _ = \A.a?; // expected-astgen-error {{value of type 'A' has no member 'a'}}
+  _ = \A.a!; // expected-astgen-error {{value of type 'A' has no member 'a'}}
 }
 
 // https://github.com/apple/swift/issues/56996
@@ -1185,8 +1189,8 @@ func f_56996() {
   _ = \Int.byteSwapped.signum()
   _ = \Int.byteSwapped.init() // expected-error {{static member 'init()' cannot be used on instance of type 'Int'}}
   _ = \Int // expected-error {{key path must have at least one component}}
-  _ = \Int? // expected-error {{key path must have at least one component}}
-  _ = \Int. // expected-error {{expected member name following '.'}}
+  _ = \Int? // expected-cparser-error {{key path must have at least one component}}
+  _ = \Int. // expected-cparser-error {{expected member name following '.'}} expected-astgen-error {{expected identifier in key path property component}}
 }
 
 // https://github.com/apple/swift/issues/55805
@@ -1438,4 +1442,24 @@ func testKeypathWithTypeReference() {
   _ = \S.Q.Type.i // okay
 
   _ = \S.Type.Q // expected-error {{key path cannot refer to type 'Q'}}
+}
+
+// Invalid reference combined with a missing member shouldn't prevent key path from being resolved.
+protocol P1 {
+  subscript(name: String) -> Int { get }
+}
+
+protocol P2 {
+  func access<T>(keyPath: KeyPath<Self, T>)
+}
+
+extension P1 {
+  subscript(name: String) -> Int {
+    get {
+      (self as? any P2)?.access(keyPath: \.[name: name])
+      // expected-error@-1 {{member 'access' cannot be used on value of type 'any P2'; consider using a generic constraint instead}}
+      // expected-error@-2 {{value of type 'any P2' has no subscripts}}
+      return 1
+    }
+  }
 }

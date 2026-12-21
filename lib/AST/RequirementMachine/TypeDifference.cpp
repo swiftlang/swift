@@ -157,18 +157,29 @@ namespace {
 
     bool mismatch(TypeBase *lhsType, TypeBase *rhsType,
                   Type sugaredFirstType) {
+      // FIXME: do the right thing when matching tuple and pack types that
+      // contain pack expansions.
+      if (lhsType->is<PackExpansionType>() ||
+          rhsType->is<PackExpansionType>()) {
+        ConcreteConflicts.emplace_back(CanType(lhsType), CanType(rhsType));
+        return true;
+      }
+
       bool lhsAbstract = lhsType->isTypeParameter();
       bool rhsAbstract = rhsType->isTypeParameter();
 
       if (lhsAbstract && rhsAbstract) {
-        // FIXME: same-element requirements
-        ASSERT(lhsType->isParameterPack() == rhsType->isParameterPack());
-
         unsigned lhsIndex = RewriteContext::getGenericParamIndex(lhsType);
         unsigned rhsIndex = RewriteContext::getGenericParamIndex(rhsType);
 
         auto lhsTerm = LHSSubstitutions[lhsIndex];
         auto rhsTerm = RHSSubstitutions[rhsIndex];
+
+        // FIXME: same-element requirements.
+        if (lhsTerm.isParameterPack() != lhsTerm.isParameterPack()) {
+          ConcreteConflicts.emplace_back(CanType(lhsType), CanType(rhsType));
+          return true;
+        }
 
         std::optional<int> compare = lhsTerm.compare(rhsTerm, Context);
         if (*compare < 0) {
@@ -182,8 +193,16 @@ namespace {
       }
 
       if (lhsAbstract) {
-        ASSERT(!rhsAbstract);
         unsigned lhsIndex = RewriteContext::getGenericParamIndex(lhsType);
+        auto lhsTerm = LHSSubstitutions[lhsIndex];
+
+        // FIXME: concrete same-pack requirements.
+        if (lhsTerm.isParameterPack()) {
+          ConcreteConflicts.emplace_back(CanType(lhsType), CanType(rhsType));
+          return true;
+        }
+
+        ASSERT(!rhsAbstract);
 
         SmallVector<Term, 2> result;
         auto rhsSchema = Context.getRelativeSubstitutionSchemaFromType(
@@ -195,8 +214,16 @@ namespace {
       }
 
       if (rhsAbstract) {
-        ASSERT(!lhsAbstract);
         unsigned rhsIndex = RewriteContext::getGenericParamIndex(rhsType);
+        auto rhsTerm = RHSSubstitutions[rhsIndex];
+
+        // FIXME: concrete same-pack requirements.
+        if (rhsTerm.isParameterPack()) {
+          ConcreteConflicts.emplace_back(CanType(lhsType), CanType(rhsType));
+          return true;
+        }
+
+        ASSERT(!lhsAbstract);
 
         SmallVector<Term, 2> result;
         auto lhsSchema = Context.getRelativeSubstitutionSchemaFromType(

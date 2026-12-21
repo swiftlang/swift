@@ -572,6 +572,7 @@ Added: _swift_clearSensitive
 Added: _swift_updatePureObjCClassMetadata
 Added: _swift_initRawStructMetadata2
 Added: _swift_getFixedArrayTypeMetadata
+Added: _swift_getObjCMetatypeFromMetadata
 
 // Runtime bincompat functions for Concurrency runtime to detect legacy mode
 Added: _swift_bincompat_useLegacyNonCrashingExecutorChecks
@@ -753,6 +754,8 @@ Added: _$sSo19_SwiftStdlibVersionasE6v6_1_0ABvpZMV
 Added: _$sSo19_SwiftStdlibVersionasE6v6_2_0ABvpZMV
 Added: _$sSo19_SwiftStdlibVersionasE6v6_3_0ABvpZMV
 Added: _$sSo19_SwiftStdlibVersionasE6v6_4_0ABvpZMV
+Added: _$sSo19_SwiftStdlibVersionasE6v6_5_0ABvpZMV
+Added: _$sSo19_SwiftStdlibVersionasE6v6_6_0ABvpZMV
 Added: _$ss7Float80V12signalingNaNABvpZMV
 Added: _$ss7Float80V13_exponentBiasSuvpZMV
 Added: _$ss7Float80V13_quietNaNMasks6UInt64VvpZMV
@@ -958,7 +961,11 @@ Added: _$ss13_SwiftifyInfoO11nonescapingyABs01_A4ExprO_tcABmFWC
 Added: _$ss13_SwiftifyInfoO7endedByyABs01_A4ExprO_SitcABmFWC
 Added: _$ss13_SwiftifyInfoO7sizedByyABs01_A4ExprO_SStcABmFWC
 Added: _$ss13_SwiftifyInfoO9countedByyABs01_A4ExprO_SStcABmFWC
+Added: _$ss13_SwiftifyInfoO13sizedByOrNullyABs01_A4ExprO_SStcABmFWC
+Added: _$ss13_SwiftifyInfoO15countedByOrNullyABs01_A4ExprO_SStcABmFWC
 Added: _$ss13_SwiftifyInfoO18lifetimeDependenceyABs01_A4ExprO_AEs01_D4TypeOtcABmFWC
+Added: _$ss13_SwiftifyInfoO9referenceyABs01_A4ExprO_tcABmFWC
+Added: _$ss13_SwiftifyInfoO8cellSpanyABs01_A4ExprO_tcABmFWC
 Added: _$ss13_SwiftifyInfoOMa
 Added: _$ss13_SwiftifyInfoOMn
 Added: _$ss13_SwiftifyInfoON
@@ -1167,3 +1174,218 @@ Added: _$sSS9UTF16ViewV20isTriviallyIdentical2toSbAB_tF
 Added: _$sSs17UnicodeScalarViewV20isTriviallyIdentical2toSbAB_tF
 Added: _$sSs8UTF8ViewV20isTriviallyIdentical2toSbAB_tF
 Added: _$sSs9UTF16ViewV20isTriviallyIdentical2toSbAB_tF
+
+// SE-0498: Add Runtime.demangle function
+Added: __swift_runtime_demangle
+Added: __swift_runtime_demangle_allocate
+
+// Runtime support for `Builtin.Borrow`
+Added: _swift_dereferenceBorrow
+Added: _swift_getBorrowTypeMetadata
+Added: _swift_initBorrow
+
+// Iterable + supporting symbols
+Added: _$s17BorrowingIterators8IterablePTl
+Added: _$s7Elements25BorrowingIteratorProtocolPTl
+Added: _$s7Elements8IterablePTl
+Added: _$s7Failures25BorrowingIteratorProtocolPTl
+Added: _$s7Failures8IterablePTl
+Added: _$sSTss8IterableRzrlE19underestimatedCountSivpMV
+Added: _$sSTss8IterableRzrlE21makeBorrowingIterators0cD7AdapterVy0D0STQzGyF
+Added: _$sSlss8IterableRzrlE19underestimatedCountSivpMV
+Added: _$ss10OutputSpanVyxGs8IterablesRi_zrlMc
+Added: _$ss11InlineArrayVyxq_Gs8IterablesRi__rlMc
+Added: _$ss11InlineArrayVsRi__rlE19underestimatedCountSivpMV
+Added: _$ss11MutableSpanVyxGs8IterablesRi_zrlMc
+Added: _$ss13OutputRawSpanVs8IterablesMc
+Added: _$ss13OutputRawSpanVs8IterablesWP
+Added: _$ss14MutableRawSpanVs8IterablesMc
+Added: _$ss14MutableRawSpanVs8IterablesWP
+Added: _$ss24BorrowingIteratorAdapterV13_currentValue7ElementQzSgvM
+Added: _$ss24BorrowingIteratorAdapterV13_currentValue7ElementQzSgvg
+Added: _$ss24BorrowingIteratorAdapterV13_currentValue7ElementQzSgvpMV
+Added: _$ss24BorrowingIteratorAdapterV13_currentValue7ElementQzSgvs
+Added: _$ss24BorrowingIteratorAdapterV8iteratorAByxGx_tcfC
+Added: _$ss24BorrowingIteratorAdapterV8nextSpan8maxCounts0E0Vy7ElementQzGSi_tF
+Added: _$ss24BorrowingIteratorAdapterV9_iteratorxvM
+Added: _$ss24BorrowingIteratorAdapterV9_iteratorxvg
+Added: _$ss24BorrowingIteratorAdapterV9_iteratorxvpMV
+Added: _$ss24BorrowingIteratorAdapterV9_iteratorxvs
+Added: _$ss24BorrowingIteratorAdapterVMa
+Added: _$ss24BorrowingIteratorAdapterVMn
+Added: _$ss24BorrowingIteratorAdapterVyxGs0aB8ProtocolsMc
+Added: _$ss25BorrowingIteratorProtocolMp
+Added: _$ss25BorrowingIteratorProtocolP4skip2byS2i_t7FailureQzYKFTj
+Added: _$ss25BorrowingIteratorProtocolP4skip2byS2i_t7FailureQzYKFTq
+Added: _$ss25BorrowingIteratorProtocolP4skip2byS2iz_t7FailureQzYKFTj
+Added: _$ss25BorrowingIteratorProtocolP4skip2byS2iz_t7FailureQzYKFTq
+Added: _$ss25BorrowingIteratorProtocolP7FailureAB_s5ErrorTn
+Added: _$ss25BorrowingIteratorProtocolP8nextSpan8maxCounts0E0Vy7ElementQzGSi_t7FailureQzYKFTj
+Added: _$ss25BorrowingIteratorProtocolP8nextSpan8maxCounts0E0Vy7ElementQzGSi_t7FailureQzYKFTq
+Added: _$ss25BorrowingIteratorProtocolTL
+Added: _$ss4SpanVsRi_zrlE17BorrowingIteratorV5_spanAByxGvM
+Added: _$ss4SpanVsRi_zrlE17BorrowingIteratorV5_spanAByxGvg
+Added: _$ss4SpanVsRi_zrlE17BorrowingIteratorV5_spanAByxGvs
+Added: _$ss4SpanVsRi_zrlE17BorrowingIteratorV6_countSivM
+Added: _$ss4SpanVsRi_zrlE17BorrowingIteratorV6_countSivg
+Added: _$ss4SpanVsRi_zrlE17BorrowingIteratorV6_countSivs
+Added: _$ss4SpanVsRi_zrlE17BorrowingIteratorV6_startSivM
+Added: _$ss4SpanVsRi_zrlE17BorrowingIteratorV6_startSivg
+Added: _$ss4SpanVsRi_zrlE17BorrowingIteratorV6_startSivs
+Added: _$ss4SpanVsRi_zrlE17BorrowingIteratorVMa
+Added: _$ss4SpanVsRi_zrlE17BorrowingIteratorVMn
+Added: _$ss4SpanVsRi_zrlE17BorrowingIteratorVyADyx_GAByxGcfC
+Added: _$ss4SpanVsRi_zrlE17BorrowingIteratorVyx_Gs0bC8ProtocolsRi_zrlMc
+Added: _$ss4SpanVyxGs8IterablesRi_zrlMc
+Added: _$ss7RawSpanV5_spans0B0Vys5UInt8VGvg
+Added: _$ss7RawSpanVs8IterablesMc
+Added: _$ss7RawSpanVs8IterablesWP
+Added: _$ss8IterableMp
+Added: _$ss8IterableP17BorrowingIteratorAB_s0bC8ProtocolTn
+Added: _$ss8IterableP19underestimatedCountSivgTj
+Added: _$ss8IterableP19underestimatedCountSivgTq
+Added: _$ss8IterableP21makeBorrowingIterator0cD0QzyFTj
+Added: _$ss8IterableP21makeBorrowingIterator0cD0QzyFTq
+Added: _$ss8IterableP31_customContainsEquatableElementySbSg0E0QzFTj
+Added: _$ss8IterableP31_customContainsEquatableElementySbSg0E0QzFTq
+Added: _$ss8IterablePs17BorrowingIteratorABQzRszs8Copyable7Elements0bC8ProtocolPRpzRi0_zrlE04makebC0xyF
+Added: _$ss8IterablePsRi_zRi0_z7ElementRj_zrlE024_customContainsEquatableB0ySbSgADF
+Added: _$ss8IterablePsRi_zRi0_z7ElementRj_zrlE19underestimatedCountSivg
+Added: _$ss8IterablePsRi_zRi0_z7ElementRj_zrlE19underestimatedCountSivpMV
+Added: _$ss8IterableTL
+Added: _$ss11UniqueArrayVyxGs8IterablesRi_zrlMc
+
+// Necessary for Distributed to compute distributed remote reference object size
+Added: __ZN5swift26getResilientMetadataBoundsEPKNS_21TargetClassDescriptorINS_9InProcessEEE
+
+// Ref
+Added: _$ss3RefVMa
+Added: _$ss3RefVMn
+Added: _$ss3RefVsRi_zrlE7builtinxBWvg
+
+// MutableRef
+Added: _$ss10MutableRefVMa
+Added: _$ss10MutableRefVMn
+Added: _$ss10MutableRefVsRi_zrlE7pointerSpyxGvg
+
+// SE-0514 Hashable Conformance for Dictionary.Keys, CollectionOfOne and EmptyCollection
+Added: _$sSD4KeysV9hashValueSivpMV
+Added: _$sSD4KeysVyxq__GSHsMc
+Added: _$sSD4KeysVyxq__GSHsWP
+Added: _$ss15CollectionOfOneVsSHRzlE9hashValueSivpMV
+Added: _$ss15CollectionOfOneVyxGSHsSHRzlMc
+Added: _$ss15CollectionOfOneVyxGSQsSQRzlMc
+Added: _$ss15EmptyCollectionV9hashValueSivpMV
+Added: _$ss15EmptyCollectionVyxGSHsMc
+Added: _$ss15EmptyCollectionVyxGSHsWP
+
+// SE-0525 RawSpan and safe-loading API
+Added: _$ss9ByteOrderO2eeoiySbAB_ABtFZ
+Added: _$ss9ByteOrderO4hash4intoys6HasherVz_tF
+Added: _$ss9ByteOrderO6nativeABvgZ
+Added: _$ss9ByteOrderO6nativeABvpZMV
+Added: _$ss9ByteOrderO6nativeABvpZMV
+Added: _$ss9ByteOrderO9hashValueSivg
+Added: _$ss9ByteOrderO9hashValueSivpMV
+Added: _$ss9ByteOrderOMa
+Added: _$ss9ByteOrderOMn
+Added: _$ss9ByteOrderON
+Added: _$ss9ByteOrderOSHsMc
+Added: _$ss9ByteOrderOSHsWP
+Added: _$ss9ByteOrderOSQsMc
+Added: _$ss9ByteOrderOSQsWP
+
+// Wrapper for SWIFT_CONCURRENCY_TRACING_SUBSYSTEM environment variable
+Added: _concurrencyTracingSubsystem
+
+// UniqueBox type metadata accessor
+Added: _$ss9UniqueBoxVMa
+// UniqueBox type descriptor
+Added: _$ss9UniqueBoxVMn
+// UniqueBox.pointer getter
+Added: _$ss9UniqueBoxVsRi_zrlE7pointerSpyxGvg
+
+// Cross-encoding strcmp for Foundation
+Added: __swift_unicodeBuffersEqual_nonNormalizing
+
+// Debug variable for metadata allocator back pointer
+Added: __swift_debug_allocationPoolBackPointerOffset
+// _RigidArray
+Added: _$ss11_RigidArrayVMa
+Added: _$ss11_RigidArrayVMn
+Added: _$ss11_RigidArrayVsRi_zrlE6_countSivM
+Added: _$ss11_RigidArrayVsRi_zrlE6_countSivg
+Added: _$ss11_RigidArrayVsRi_zrlE6_countSivs
+Added: _$ss11_RigidArrayVsRi_zrlE4_ptrSpyxGvM
+Added: _$ss11_RigidArrayVsRi_zrlE4_ptrSpyxGvg
+Added: _$ss11_RigidArrayVsRi_zrlE4_ptrSpyxGvs
+Added: _$ss11_RigidArrayVsRi_zrlE9_capacitySivM
+Added: _$ss11_RigidArrayVsRi_zrlE9_capacitySivg
+Added: _$ss11_RigidArrayVsRi_zrlE9_capacitySivs
+Added: _$ss11_RigidArrayVsSHRzRi_zrlE9hashValueSivg
+Added: _$ss11_RigidArrayVyxGSHsSHRzRi_zrlMc
+Added: _$ss11_RigidArrayVyxGSQsSQRzRi_zrlMc
+
+// UniqueArray
+Added: _$ss11UniqueArrayVMa
+Added: _$ss11UniqueArrayVMn
+Added: _$ss11UniqueArrayVsRi_zrlE8_storages06_RigidB0VyxGvM
+Added: _$ss11UniqueArrayVsRi_zrlE8_storages06_RigidB0VyxGvr
+Added: _$ss11UniqueArrayVsRi_zrlE8_storages06_RigidB0VyxGvs
+Added: _$ss11UniqueArrayVsSHRzRi_zrlE9hashValueSivg
+Added: _$ss11UniqueArrayVyxGSHsSHRzRi_zrlMc
+Added: _$ss11UniqueArrayVyxGSQsSQRzRi_zrlMc
+Added: _$ss11UniqueArrayVsRi_zrlE11descriptionSSvg
+Added: _$ss11UniqueArrayVsRi_zrlE16debugDescriptionSSvg
+
+// Reference counting
+Added: _swift_releaseReturningCount
+Added: _swift_retainReturningCount
+
+// String.UTF16View / Substring.UTF16View bulk _copyContents
+Added: _$sSS9UTF16ViewV13_copyContents12initializingAB8IteratorV_SitSrys6UInt16VG_tF
+Added: _$sSs9UTF16ViewV13_copyContents12initializings16IndexingIteratorVyABG_SitSrys6UInt16VG_tF
+
+// Changing the ABI of _SwiftCreateBridgedString
+Removed: _$ss35_SwiftCreateBridgedString_DoNotCall5bytes6length8encodings9UnmanagedVyyXlGSPys5UInt8VG_Sis6UInt32VtF
+Added: _$ss35_SwiftCreateBridgedString_DoNotCall5bytes6length8encodings9UnmanagedVyyXlGSgSPys5UInt8VG_Sis6UInt32VtF
+
+// Distributed runtime: query key-argument count for the target's generic env
+Added: _swift_distributed_getGenericEnvironmentKeyArgumentCount
+
+// Task Registry
+Added: _concurrencyEnableTaskRegistry
+Added: __swift_concurrency_task_registry_addr
+
+// InlineArray: Equatable, Hashable (SE-0543)
+Added: _$ss11InlineArrayVsSHR_Ri__rlE9hashValueSivg
+Added: _$ss11InlineArrayVsSHR_Ri__rlE9hashValueSivpMV
+Added: _$ss11InlineArrayVyxq_GSHsSHR_Ri__rlMc
+Added: _$ss11InlineArrayVyxq_GSQsSQR_Ri__rlMc
+
+// Privilege gating for environment variables
+Added: __swift_isRestrictedProcess
+
+// Setter for typed willThrow hook.
+Added: __swift_setWillThrowTypedHandler
+
+// Separate runtime for `is` tests
+Added: _swift_dynamicCastTest
+
+// Crash when an exactly-once closure is destroyed without being called.
+Added: _swift_onceClosureDestroyedError
+
+// Prespecialized tuple metadata witness tables
+Added: _swift_tupleWitnesses_nonpod_inline
+Added: _swift_tupleWitnesses_nonpod_noninline
+Added: _swift_tupleWitnesses_pod_inline
+Added: _swift_tupleWitnesses_pod_noninline
+
+// Recover the dynamic type of a COM interface through ISwiftObject.
+Added: _swift_getCOMDynamicType
+
+// Cell and MutableCell
+Added: _$ss4CellVMa
+Added: _$ss4CellVMn
+Added: _$ss11MutableCellVMa
+Added: _$ss11MutableCellVMn

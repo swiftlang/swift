@@ -27,9 +27,9 @@ bb0(%0 : $Builtin.Int1):
 }
 
 // CHECK-LABEL: sil @test_unconditional_checked_cast_addr_fail
-// CHECK: bb0
-// CHECK: unreachable
-// CHECK: }
+// CHECK:         cond_fail
+// CHECK-NEXT:    unconditional_checked_cast_addr
+// CHECK:       } // end sil function 'test_unconditional_checked_cast_addr_fail'
 sil @test_unconditional_checked_cast_addr_fail : $@convention(thin) (@in E, @in D) -> @out D {
 bb0(%0 : $*D, %1 : $*E, %2 : $*D):
   unconditional_checked_cast_addr E in %1 : $*E to D in %0 : $*D
@@ -47,7 +47,7 @@ bb0(%0 : $*D, %1 : $*E, %2 : $*D):
 sil @test_unconditional_checked_cast_other_use : $@convention(thin) (@owned C) -> @owned C {
 bb0(%0 : $C):
   strong_retain %0 : $C
-  %3 = unconditional_checked_cast %0 : $C to C
+  %3 = unconditional_checked_cast C in %0 : $C to C
   strong_release %0 : $C
   return %3 : $C
 }

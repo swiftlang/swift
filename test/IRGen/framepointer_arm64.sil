@@ -4,6 +4,7 @@
 // RUN: %target-swift-frontend -target arm64-apple-ios8.0 -primary-file %s -S -Xcc -mno-omit-leaf-frame-pointer | %FileCheck %s --check-prefix=CHECKASM-ALL
 
 // REQUIRES: CODEGENERATOR=AArch64
+// REQUIRES: SWIFT_STDLIB_ARCH=arm64
 // REQUIRES: OS=ios
 
 sil_stage canonical
@@ -33,7 +34,7 @@ entry(%i : $Int32):
 // CHECK:   ret i32 %1
 // CHECK: }
 
-// CHECK: attributes [[ATTR]] = {{{.*}}"frame-pointer"="non-leaf"
+// CHECK: attributes [[ATTR]] = {{{.*}}"frame-pointer"="non-leaf-no-reserve"
 
 // CHECK-ALL: define{{.*}} swiftcc i32 @leaf_function_no_frame_pointer(i32 %0) [[ATTR:#.*]] {
 // CHECK-ALL: entry:

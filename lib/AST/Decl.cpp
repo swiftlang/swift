@@ -21,10 +21,14 @@
 #include "swift/AST/ASTWalker.h"
 #include "swift/AST/AccessRequests.h"
 #include "swift/AST/AccessScope.h"
+#include "swift/AST/AccessorKind.h"
 #include "swift/AST/Attr.h"
 #include "swift/AST/AvailabilityContext.h"
 #include "swift/AST/AvailabilityInference.h"
+#include "swift/AST/PlatformKindUtils.h"
+#include "swift/AST/AvailabilityQuery.h"
 #include "swift/AST/CaptureInfo.h"
+#include "swift/AST/CArrayProjection.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/DeclExportabilityVisitor.h"
 #include "swift/AST/DiagnosticEngine.h"
@@ -35,6 +39,8 @@
 #include "swift/AST/GenericSignature.h"
 #include "swift/AST/ImportCache.h"
 #include "swift/AST/Initializer.h"
+#include "swift/AST/InlinableText.h"
+#include "swift/AST/InternalMacro.h"
 #include "swift/AST/LazyResolver.h"
 #include "swift/AST/LookupKinds.h"
 #include "swift/AST/MacroDefinition.h"
@@ -50,20 +56,21 @@
 #include "swift/AST/ResilienceExpansion.h"
 #include "swift/AST/SourceFile.h"
 #include "swift/AST/Stmt.h"
+#include "swift/AST/StorageImpl.h"
 #include "swift/AST/SwiftNameTranslation.h"
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/AST/TypeLoc.h"
+#include "swift/AST/YieldList.h"
 #include "swift/Basic/Assertions.h"
+#include "swift/Basic/CodeGenerationModel.h"
 #include "swift/Basic/Defer.h"
 #include "swift/Basic/Range.h"
 #include "swift/Basic/Statistic.h"
 #include "swift/Basic/StringExtras.h"
-#include "swift/Basic/TypeID.h"
+#include "swift/ClangImporter/ClangImporter.h"
 #include "swift/ClangImporter/ClangImporterRequests.h"
 #include "swift/ClangImporter/ClangModule.h"
-#include "swift/Demangling/ManglingMacros.h"
 #include "swift/Parse/Lexer.h" // FIXME: Bad dependency
-#include "swift/Strings.h"
 #include "clang/Lex/MacroInfo.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -73,13 +80,11 @@
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/raw_ostream.h"
 
-#include "clang/Basic/CharInfo.h"
 #include "clang/Basic/Module.h"
-#include "clang/Basic/TargetInfo.h"
 #include "clang/AST/Attr.h"
+#include "clang/AST/DeclCXX.h"
 #include "clang/AST/DeclObjC.h"
 
-#include "InlinableText.h"
 #include <algorithm>
 
 using namespace swift;
@@ -189,12 +194,15 @@ DescriptiveDeclKind Decl::getDescriptiveKind() const {
   TRIVIAL_KIND(MissingMember);
   TRIVIAL_KIND(Macro);
   TRIVIAL_KIND(MacroExpansion);
-  TRIVIAL_KIND(Using);
+  TRIVIAL_KIND(FileDefault);
+
+  case DeclKind::HiddenTypeLayoutInfo:
+    llvm_unreachable("hidden layout declarations are not diagnostic entities");
 
   case DeclKind::TypeAlias:
-    return cast<TypeAliasDecl>(this)->getGenericParams()
-             ? DescriptiveDeclKind::GenericTypeAlias
-             : DescriptiveDeclKind::TypeAlias;
+    return cast<TypeAliasDecl>(this)->hasParsedGenericParamList()
+               ? DescriptiveDeclKind::GenericTypeAlias
+               : DescriptiveDeclKind::TypeAlias;
 
    case DeclKind::Enum:
      return cast<EnumDecl>(this)->getGenericParams()
@@ -407,7 +415,7 @@ StringRef Decl::getDescriptiveKindName(DescriptiveDeclKind K) {
   ENTRY(OpaqueVarType, "type");
   ENTRY(Macro, "macro");
   ENTRY(MacroExpansion, "pound literal");
-  ENTRY(Using, "using");
+  ENTRY(FileDefault, "file-level default");
   ENTRY(BorrowAccessor, "borrow accessor");
   ENTRY(MutateAccessor, "mutate accessor");
   ENTRY(YieldingBorrowAccessor, "yielding borrow accessor");
@@ -435,6 +443,13 @@ DeclAttributes Decl::getSemanticAttrs() const {
   return getAttrs();
 }
 
+void Decl::applyFileDefaults() {
+  if (!ApplyFileDefaultsRequest::appliesTo(this))
+    return;
+  (void)evaluateOrDefault(getASTContext().evaluator,
+                          ApplyFileDefaultsRequest{this}, {});
+}
+
 void Decl::attachParsedAttrs(DeclAttributes attrs) {
   ASSERT(getAttrs().isEmpty() && "attaching when there are already attrs?");
 
@@ -457,14 +472,21 @@ void Decl::attachParsedAttrs(DeclAttributes attrs) {
   getAttrs() = attrs;
 }
 
-void Decl::visitAuxiliaryDecls(
-    AuxiliaryDeclCallback callback,
-    bool visitFreestandingExpanded
-) const {
+void Decl::visitAuxiliaryDecls(AuxiliaryDeclCallback callback,
+                               bool visitFreestandingExpanded,
+                               bool visitExtensions, bool recursive) const {
   auto &ctx = getASTContext();
   auto *mutableThis = const_cast<Decl *>(this);
   SourceManager &sourceMgr = ctx.SourceMgr;
   auto *moduleDecl = getModuleContext();
+
+  auto visit = [&](Decl *aux) {
+    callback(aux);
+    if (recursive) {
+      aux->visitAuxiliaryDecls(callback, visitFreestandingExpanded,
+                               visitExtensions, recursive);
+    }
+  };
 
   auto peerBuffers =
       evaluateOrDefault(ctx.evaluator,
@@ -475,7 +497,7 @@ void Decl::visitAuxiliaryDecls(
     auto startLoc = sourceMgr.getLocForBufferStart(bufferID);
     auto *sourceFile = moduleDecl->getSourceFileContainingLocation(startLoc);
     for (auto *peer : sourceFile->getTopLevelDecls()) {
-      callback(peer);
+      visit(peer);
     }
   }
 
@@ -488,7 +510,7 @@ void Decl::visitAuxiliaryDecls(
     if (auto *tlcd = dyn_cast<TopLevelCodeDecl>(thisDecl)) {
       if (auto body = tlcd->getBody()) {
         if (body->getNumElements() == 1) {
-          if (auto expr = body->getFirstElement().dyn_cast<Expr *>()) {
+          if (auto expr = dyn_cast<Expr *>(body->getFirstElement())) {
             if (auto expansion = dyn_cast<MacroExpansionExpr>(expr)) {
               if (auto substitute = expansion->getSubstituteDecl())
                 thisDecl = substitute;
@@ -504,12 +526,43 @@ void Decl::visitAuxiliaryDecls(
         auto startLoc = sourceMgr.getLocForBufferStart(*bufferID);
         auto *sourceFile = moduleDecl->getSourceFileContainingLocation(startLoc);
         for (auto *decl : sourceFile->getTopLevelDecls())
-          callback(decl);
+          visit(decl);
       }
     }
   }
 
+  if (visitExtensions) {
+    if (auto *NTD = dyn_cast<NominalTypeDecl>(this))
+      NTD->visitAuxiliaryExtensions(visit);
+  }
+
   // FIXME: fold VarDecl::visitAuxiliaryVars into this.
+}
+
+void NominalTypeDecl::visitAuxiliaryExtensions(
+    llvm::function_ref<void(Decl *)> visit) const {
+  auto &ctx = getASTContext();
+  auto &eval = ctx.evaluator;
+  auto *M = getParentModule();
+  auto *mutableNTD = const_cast<NominalTypeDecl *>(this);
+  auto buffers = evaluateOrDefault(eval, ExpandExtensionMacros{mutableNTD}, {});
+  for (auto buffer : buffers) {
+    auto startLoc = ctx.SourceMgr.getLocForBufferStart(buffer);
+    auto *SF = M->getSourceFileContainingLocation(startLoc);
+    for (auto *D : SF->getTopLevelDecls()) {
+      if (auto *ext = dyn_cast<ExtensionDecl>(D))
+        visit(ext);
+    }
+  }
+  // The synthesized IID property for COM interop is added with an extension.
+  if (ctx.LangOpts.EnableCOMInterop && mutableNTD->isInSwiftSourceFile()) {
+    if (auto *PD = dyn_cast<ProtocolDecl>(mutableNTD)) {
+      auto *IDVar =
+          evaluateOrDefault(eval, SynthesizeCOMInterfaceIDRequest{PD}, nullptr);
+      if (IDVar)
+        visit(IDVar->getDeclContext()->getAsDecl());
+    }
+  }
 }
 
 void Decl::forEachAttachedMacro(MacroRole role,
@@ -521,6 +574,36 @@ void Decl::forEachAttachedMacro(MacroRole role,
 
     macroCallback(customAttr, macroDecl);
   }
+}
+
+void Decl::attachInternalMacro(MacroDecl *macro, MacroRole role) {
+  ASTContext &ctx = getASTContext();
+
+  // Build an implicit `@<macro>` custom attribute owned by this decl. A valid
+  // source location is required for the attribute to be expanded, so anchor it
+  // at this decl's location.
+  SourceLoc attrLoc = getLoc();
+  DeclNameRef macroName(macro->getBaseIdentifier());
+  auto *typeRepr =
+      UnqualifiedIdentTypeRepr::create(ctx, DeclNameLoc(attrLoc), macroName);
+  auto *typeExpr = new (ctx) TypeExpr(typeRepr);
+  auto *customAttr = CustomAttr::create(ctx, /*atLoc=*/attrLoc, typeExpr,
+                                        /*owner=*/this, /*implicit=*/true);
+  ASSERT(customAttr->AtLoc.isValid() &&
+         "macros with invalid source locations are not expanded");
+  addAttribute(customAttr);
+
+  // The macro is synthesized and never declared in source, so bind the
+  // attribute directly to it instead of relying on name lookup.
+  ctx.evaluator.cacheOutput(
+      ResolveMacroRequest{UnresolvedMacroReference(customAttr)},
+      ConcreteDeclRef(macro));
+
+  // Internal macros are attached during type checking, after the module's
+  // source lookup cache may already have been populated. The normal
+  // cache-population path won't find it; register the names it introduces
+  // explicitly so unqualified lookup of those names finds the expanded peer.
+  getModuleContext()->recordMacroIntroducedNames(this, customAttr, macro, role);
 }
 
 unsigned Decl::getAttachedMacroDiscriminator(DeclBaseName macroName,
@@ -540,8 +623,24 @@ unsigned Decl::getAttachedMacroDiscriminator(DeclBaseName macroName,
             foundDiscriminator = discriminator;
         });
 
-    if (foundDiscriminator)
+    if (foundDiscriminator) {
       return *foundDiscriminator;
+    }
+
+    // For computed properties with only an implicit get,
+    // the attr is on the parent VarDecl.
+    if (role == MacroRole::Body) {
+      if (auto *accessor = dyn_cast<AccessorDecl>(this)) {
+        if (auto *var = dyn_cast<VarDecl>(accessor->getStorage())) {
+          if (!var->hasStorage() && !var->isSettable(/*useDC=*/nullptr)) {
+            auto *getter = var->getParsedAccessor(AccessorKind::Get);
+            if (!getter || getter->isImplicitGetter()) {
+              return var->getAttachedMacroDiscriminator(macroName, role, attr);
+            }
+          }
+        }
+      }
+    }
   }
 
   // If that failed, conjure up a discriminator.
@@ -617,10 +716,143 @@ Decl::getBackDeployedAttrAndRange(bool forTargetVariant) const {
   }
 
   // Accessors may inherit `@backDeployed`.
-  if (auto *AD = dyn_cast<AccessorDecl>(this))
-    return AD->getStorage()->getBackDeployedAttrAndRange(forTargetVariant);
+  if (auto *AD = dyn_cast<AccessorDecl>(this)) {
+    // An accessor that is always emitted into clients doesn't inherit back
+    // deployment that its storage inherits from a back-deployed type.
+    auto *storage = AD->getStorage();
+    if (!storage->getAttrs().getBackDeployed(ctx, forTargetVariant) &&
+        (AD->isAlwaysEmittedIntoClient() ||
+         AD->getAttrs().hasAttribute<TransparentAttr>()))
+      return std::nullopt;
+
+    return storage->getBackDeployedAttrAndRange(forTargetVariant);
+  }
+
+  // A struct or enum nested in a back-deployed struct or enum is back-deployed
+  // along with it, unless it is only available where the outer type's
+  // defining module provides it.
+  if (isa<StructDecl>(this) || isa<EnumDecl>(this)) {
+    auto *outer = getDeclContext()->getSelfNominalTypeDecl();
+    if (outer && (isa<StructDecl>(outer) || isa<EnumDecl>(outer)) &&
+        outer->getModuleContext() == getModuleContext()) {
+      auto attrAndRange = outer->getBackDeployedAttrAndRange(forTargetVariant);
+      if (attrAndRange &&
+          isOnlyAvailableWithinBackDeployedRange(attrAndRange->second,
+                                                 forTargetVariant))
+        return std::nullopt;
+      return attrAndRange;
+    }
+    return std::nullopt;
+  }
+
+  // Members of a back-deployed struct or enum are back-deployed along with
+  // it, unless they have storage or are always emitted into clients anyway.
+  if (isa<AbstractFunctionDecl>(this) || isa<AbstractStorageDecl>(this)) {
+    // Clients can't reference members that aren't part of the type's
+    // interface, so they never need a back-deployed copy.
+    if (!cast<ValueDecl>(this)
+             ->getFormalAccessScope(/*useDC=*/nullptr,
+                                    /*treatUsableFromInlineAsPublic=*/true)
+             .isPublic())
+      return std::nullopt;
+
+    if (auto *var = dyn_cast<VarDecl>(this))
+      if (var->hasStorageOrWrapsStorage())
+        return std::nullopt;
+
+    if (isAlwaysEmittedIntoClient() ||
+        getAttrs().hasAttribute<TransparentAttr>())
+      return std::nullopt;
+
+    // A member that is only available where the type's defining module
+    // provides the type doesn't need to be back-deployed.
+    auto *nominal = getDeclContext()->getSelfNominalTypeDecl();
+    if (nominal && (isa<StructDecl>(nominal) || isa<EnumDecl>(nominal)) &&
+        nominal->getModuleContext() == getModuleContext()) {
+      auto attrAndRange = nominal->getBackDeployedAttrAndRange(forTargetVariant);
+      if (attrAndRange &&
+          isOnlyAvailableWithinBackDeployedRange(attrAndRange->second,
+                                                 forTargetVariant))
+        return std::nullopt;
+      return attrAndRange;
+    }
+  }
 
   return std::nullopt;
+}
+
+/// The range of versions of the primary target's platform, or of the target
+/// variant's, in which the declaration itself is annotated as available.
+static std::optional<AvailabilityRange>
+getAnnotatedAvailableRange(const Decl *decl, bool forTargetVariant) {
+  auto &ctx = decl->getASTContext();
+  if (!forTargetVariant) {
+    if (auto attr = decl->getAvailableAttrForPlatformIntroduction(
+            /*checkExtension=*/false))
+      return attr->getIntroducedRange(ctx);
+    return std::nullopt;
+  }
+
+  // Find the most specific attribute for the target variant's platform, e.g.
+  // macCatalyst rather than iOS.
+  std::optional<SemanticAvailableAttr> best;
+  for (auto attr : decl->getAbstractSyntaxDeclForAttributes()
+                       ->getSemanticAvailableAttrs(/*includingInactive=*/true)) {
+    if (!attr.isPlatformSpecific() || !attr.getIntroduced() ||
+        !attr.getDomain().isActive(ctx, /*forTargetVariant=*/true))
+      continue;
+
+    if (!best ||
+        inheritsAvailabilityFromPlatform(*attr.getPlatform(),
+                                         *best->getPlatform()) ||
+        (attr.getPlatform() == best->getPlatform() &&
+         *best->getIntroduced() < *attr.getIntroduced()))
+      best.emplace(attr);
+  }
+
+  if (!best)
+    return std::nullopt;
+  return best->getIntroducedRange(ctx);
+}
+
+bool Decl::isOnlyAvailableWithinBackDeployedRange(
+    AvailabilityRange backDeployedRange, bool forTargetVariant) const {
+  // Look at the declaration's own availability, and then at that of its
+  // enclosing extension, if any.
+  const Decl *decl = this;
+  while (decl) {
+    if (auto range = getAnnotatedAvailableRange(decl, forTargetVariant))
+      return range->isContainedIn(backDeployedRange);
+
+    decl = dyn_cast<ExtensionDecl>(decl->getDeclContext());
+  }
+  return false;
+}
+
+std::optional<AvailabilityQuery>
+Decl::getBackDeploymentAvailabilityQuery() const {
+  auto &ctx = getASTContext();
+  auto primaryAttrAndRange = getBackDeployedAttrAndRange();
+  std::optional<std::pair<const BackDeployedAttr *, AvailabilityRange>>
+      variantAttrAndRange;
+  if (ctx.LangOpts.TargetVariant)
+    variantAttrAndRange =
+        getBackDeployedAttrAndRange(/*forTargetVariant=*/true);
+
+  if (!primaryAttrAndRange && !variantAttrAndRange)
+    return std::nullopt;
+
+  auto *attr = primaryAttrAndRange ? primaryAttrAndRange->first
+                                   : variantAttrAndRange->first;
+  std::optional<AvailabilityRange> primaryRange;
+  if (primaryAttrAndRange)
+    primaryRange = primaryAttrAndRange->second;
+  std::optional<AvailabilityRange> variantRange;
+  if (variantAttrAndRange)
+    variantRange = variantAttrAndRange->second;
+
+  return AvailabilityQuery::dynamic(attr->getAvailabilityDomain(),
+                                    primaryRange, variantRange);
 }
 
 bool Decl::isBackDeployed() const {
@@ -632,7 +864,8 @@ bool Decl::isBackDeployed() const {
   if (auto VD = dyn_cast<ValueDecl>(this)) {
     auto access =
         VD->getFormalAccessScope(/*useDC=*/nullptr,
-                                 /*treatUsableFromInlineAsPublic=*/true);
+                                 /*treatUsableFromInlineAsPublic=*/true,
+                                 /*ignoreImportAccessLevel=*/false);
     if (!access.isPublic())
       return false;
   }
@@ -713,7 +946,7 @@ void Decl::forEachDeclToHoist(llvm::function_ref<void(Decl *)> callback) const {
     auto *TLCD = cast<TopLevelCodeDecl>(this);
     if (TLCD->getBody()) {
       for (auto node : TLCD->getBody()->getElements())
-        if (auto *d = node.dyn_cast<Decl *>())
+        if (auto *d = dyn_cast<Decl *>(node))
           d->forEachDeclToHoist(callback);
     }
     break;
@@ -902,6 +1135,22 @@ ModuleDecl *Decl::getModuleContext() const {
   return getDeclContext()->getParentModule();
 }
 
+/// Returns the module that wraps the top-level Clang module owning `node`, or
+/// null if `node` has no owning module.
+static ModuleDecl *
+getWrapperForClangOwningModule(ClangModuleLoader *clangImporter,
+                               ClangNode node) {
+  auto clangModule = clangImporter->getClangOwningModule(node);
+  if (!clangModule)
+    return nullptr;
+
+  // Swift groups all submodules of a Clang module together, and imports them as
+  // a single top-level module.
+  clangModule = clangModule->getTopLevelModule();
+
+  return clangImporter->getWrapperForModule(clangModule);
+}
+
 /// If `decl` is an imported Cxx decl, returns the actual module that the decl
 /// was imported from. This is necessary to compensate for the way that
 /// Cxx `namespace` declarations are imported. Since namespaces can span
@@ -934,21 +1183,13 @@ static ModuleDecl *getModuleContextForNameLookupForCxxDecl(const Decl *decl) {
 
   // We only need to look for the real parent module when the existing parent
   // is the imported header module.
-  if (!parentModule->isClangHeaderImportModule()) {
+  if (!parentModule->isClangBridgingHeaderImportModule()) {
     if (isClonedMember)
       return parentModule;
     return nullptr;
   }
 
-  auto clangModule = clangImporter->getClangOwningModule(decl->getClangDecl());
-  if (!clangModule)
-    return nullptr;
-
-  // Swift groups all submodules of a Clang module together, and imports them as
-  // a single top-level module.
-  clangModule = clangModule->getTopLevelModule();
-
-  return clangImporter->getWrapperForModule(clangModule);
+  return getWrapperForClangOwningModule(clangImporter, decl->getClangNode());
 }
 
 ModuleDecl *Decl::getModuleContextForNameLookup() const {
@@ -956,6 +1197,28 @@ ModuleDecl *Decl::getModuleContextForNameLookup() const {
     return parentModule;
 
   return getModuleContext();
+}
+
+void Decl::getModuleContextsForNameLookup(
+    SmallVectorImpl<ModuleDecl *> &modules) const {
+  // The Clang node of a namespace is just one of its redeclarations, and the
+  // other redeclarations may belong to other Clang modules.
+  auto namespaceDecl = dyn_cast_or_null<clang::NamespaceDecl>(getClangDecl());
+  if (!namespaceDecl ||
+      !getModuleContext()->isClangBridgingHeaderImportModule()) {
+    modules.push_back(getModuleContextForNameLookup());
+    return;
+  }
+
+  auto clangImporter = getASTContext().getClangModuleLoader();
+  for (auto redecl : namespaceDecl->redecls()) {
+    auto module = getWrapperForClangOwningModule(clangImporter, redecl);
+    if (!module)
+      module = getModuleContext();
+
+    if (!llvm::is_contained(modules, module))
+      modules.push_back(module);
+  }
 }
 
 /// Retrieve the diagnostic engine for diagnostics emission.
@@ -1016,9 +1279,7 @@ SourceRange Decl::getSourceRangeIncludingAttrs() const {
 
 bool Decl::isInMacroExpansionInContext() const {
   auto *mod = getModuleContext();
-  auto *file = mod->getSourceFileContainingLocation(getStartLoc());
-
-  auto parentFile = [&]() {
+  auto *parentSF = [&]() {
     // For accessors, the storage decl is the more accurate thing to check
     // since the entire property/subscript could be macro-generated, in which
     // case the accessor shouldn't be considered "added by macro expansion".
@@ -1029,17 +1290,19 @@ bool Decl::isInMacroExpansionInContext() const {
     }
     return getDeclContext()->getParentSourceFile();
   }();
+  return swift::isMacroExpansionInContext(getStartLoc(), parentSF);
+}
 
-  // Decls in macro expansions always have a source file. The source
-  // file can be null if the decl is implicit or has an invalid
-  // source location.
-  if (!parentFile || !file)
-    return false;
+bool Decl::isFromSyntheticMacroExpansion() const {
+  return ::isFromSyntheticMacroExpansion(getModuleContext(), getStartLoc());
+}
 
-  if (file->getBufferID() == parentFile->getBufferID())
-    return false;
-
-  return file->getFulfilledMacroRole() != std::nullopt;
+Decl *Decl::getMacroExpansionOriginatingDecl() const {
+  SourceLoc loc = getLoc();
+  auto *sf = getModuleContext()->getSourceFileContainingLocation(loc);
+  if (!sf || sf->Kind != SourceFileKind::MacroExpansion)
+    return nullptr;
+  return dyn_cast<Decl *>(sf->getMacroExpansion());
 }
 
 bool Decl::isInMacroExpansionFromClangHeader() const {
@@ -1215,6 +1478,11 @@ bool Decl::hasExplicitIsolationAttribute() const {
     }
   }
 
+  if (auto concurrentAttr = getAttrs().getAttribute<ConcurrentAttr>()) {
+    if (!concurrentAttr->isImplicit())
+      return true;
+  }
+
   if (auto globalActorAttr = getGlobalActorAttr()) {
     if (!globalActorAttr->first->isImplicit())
       return true;
@@ -1233,11 +1501,29 @@ bool Decl::preconcurrency() const {
 
   // Variables declared in top-level code are @_predatesConcurrency
   if (const VarDecl *var = dyn_cast<VarDecl>(this)) {
-    return !getASTContext().isLanguageModeAtLeast(6) &&
+    return !getASTContext().isLanguageModeAtLeast(LanguageMode::v6) &&
            var->isTopLevelGlobal() && var->getDeclContext()->isAsyncContext();
   }
 
   return false;
+}
+
+bool Decl::preconcurrencyIncludingInferred() const {
+  if (preconcurrency())
+    return true;
+
+  // An inferred `@preconcurrency` is recorded as an implicit attribute when
+  // the isolation of a source decl is computed. Don't compute it for other
+  // decls: their attributes are already complete, and doing so can be cyclic
+  // (e.g. looking up the source location of a deserialized decl mangles it).
+  auto *value = dyn_cast<ValueDecl>(this);
+  if (!value || !getDeclContext()->getParentSourceFile() ||
+      !DeclAttribute::canAttributeAppearOnDecl(DeclAttrKind::Preconcurrency,
+                                               this))
+    return false;
+
+  (void)getActorIsolation(const_cast<ValueDecl *>(value));
+  return getAttrs().hasAttribute<PreconcurrencyAttr>();
 }
 
 /// Look at the attributes to determine whether they involve an attribute
@@ -1251,6 +1537,18 @@ getExplicitSafetyFromAttrs(const Decl *decl) {
   // If it's marked @safe, it's safe.
   if (decl->getAttrs().hasAttribute<SafeAttr>())
     return ExplicitSafety::Safe;
+
+  return std::nullopt;
+}
+
+/// Look at the attributes to determine whether uses of the declaration must
+/// always be acknowledged, if the attributes specify its safety at all.
+static std::optional<bool> isAlwaysUnsafeFromAttrs(const Decl *decl) {
+  if (auto *attr = decl->getAttrs().getAttribute<UnsafeAttr>())
+    return attr->isAlways();
+
+  if (decl->getAttrs().hasAttribute<SafeAttr>())
+    return false;
 
   return std::nullopt;
 }
@@ -1296,6 +1594,46 @@ ExplicitSafety Decl::getExplicitSafety() const {
   }
 
   return ExplicitSafety::Unspecified;
+}
+
+bool Decl::isAlwaysUnsafe() const {
+  // Check the attributes on the declaration itself.
+  if (auto always = isAlwaysUnsafeFromAttrs(this))
+    return *always;
+
+  // A declaration imported from C is only ever always-unsafe by way of an
+  // explicit swift_attr("unsafe(always)"), which the ClangImporter turns into
+  // an '@unsafe(always)' attribute handled above. Unsafety that the importer
+  // infers (e.g., from a record's fields) is never always-unsafe.
+  if (getClangDecl())
+    return false;
+
+  // Inference: Check the enclosing context, unless this is a type.
+  if (!isa<TypeDecl>(this)) {
+    if (auto enclosingDC = getDeclContext()) {
+      // Is this an extension with @safe or @unsafe on it?
+      if (auto ext = dyn_cast<ExtensionDecl>(enclosingDC)) {
+        if (auto extAlways = isAlwaysUnsafeFromAttrs(ext))
+          return *extAlways;
+      }
+    }
+  }
+
+  // An extension of an unsafe nominal type inherits its strength.
+  if (auto ext = dyn_cast<ExtensionDecl>(this)) {
+    if (auto nominal = ext->getExtendedNominal())
+      if (nominal->getExplicitSafety() == ExplicitSafety::Unsafe)
+        return nominal->isAlwaysUnsafe();
+  }
+
+  // If this is a pattern binding declaration, check the first variable we find.
+  if (auto patternBinding = dyn_cast<PatternBindingDecl>(this)) {
+    for (auto index : range(patternBinding->getNumPatternEntries()))
+      if (auto var = patternBinding->getAnchoringVarDecl(index))
+        return var->isAlwaysUnsafe();
+  }
+
+  return false;
 }
 
 Type AbstractFunctionDecl::getThrownInterfaceType() const {
@@ -1365,6 +1703,50 @@ bool AbstractFunctionDecl::isTransparent() const {
 
   return false;
 }
+
+bool AbstractFunctionDecl::isCoroutine() const {
+  // If this is an accessor, then check if its a coroutine.
+  if (const auto *AD = dyn_cast<AccessorDecl>(this))
+    return AD->isCoroutine();
+
+  // Check if the declaration had the attribute.
+  if (getAttrs().hasAttribute<CoroutineAttr>())
+    return true;
+
+  if (auto *FD = dyn_cast<FuncDecl>(this)) {
+    return FD->isSingleYieldFunction();
+  }
+
+  return false;
+}
+
+ArrayRef<AnyFunctionType::Yield>
+AnyFunctionRef::getYieldResultsImpl(SmallVectorImpl<AnyFunctionType::Yield> &buffer,
+                                    bool mapIntoContext) const {
+  assert(buffer.empty());
+  if (auto *AFD = getAbstractFunctionDecl()) {
+    if (AFD->isCoroutine()) {
+      auto fnType = AFD->getInterfaceType()->castTo<AnyFunctionType>();
+      if (fnType->hasError())
+        return {};
+
+      auto resType = fnType->getResult();
+      if (auto *resFnType = resType->getAs<AnyFunctionType>())
+        fnType = resFnType;
+
+      for (const auto &yield : fnType->getYields()) {
+        Type yieldTy = yield.getType();
+        if (mapIntoContext)
+          yieldTy = AFD->mapTypeIntoEnvironment(yieldTy);
+        buffer.emplace_back(yieldTy, yield.getFlags());
+      }
+
+      return buffer;
+    }
+  }
+  return {};
+}
+
 
 bool ParameterList::hasInternalParameter(StringRef Prefix) const {
   for (auto param : *this) {
@@ -1477,46 +1859,89 @@ LifetimeAnnotation Decl::getLifetimeAnnotation() const {
   return getLifetimeAnnotationFromAttributes();
 }
 
-AvailabilityRange Decl::getAvailabilityForLinkage() const {
-  ASTContext &ctx = getASTContext();
+/// Returns the lower bound for linkage availability of \p decl since it may be
+/// different than the decl's annotated availability in some rare circumstances.
+static std::optional<AvailabilityRange>
+minimumAvailabilityForLinkage(const Decl *decl) {
+  ASTContext &ctx = decl->getASTContext();
 
+  if (ctx.LangOpts.hasFeature(Feature::Embedded))
+    return std::nullopt;
+
+  // If this entity comes from the concurrency module, adjust its availability
+  // for linkage purposes up to Swift 5.5, so that we use weak references any
+  // time we reference those symbols when back-deploying concurrency.
+  if (decl->getModuleContext()->isConcurrencyModule())
+    return ctx.getConcurrencyAvailability();
+
+  if (!decl->getModuleContext()->isStdlibModule())
+    return std::nullopt;
+
+  // If the decl belongs to the Span back deployment compatibility library and
+  // weak linkage of that library's symbols was requested, adjust the
+  // availability for linkage to Swift 6.2 to force weak linkage for any
+  // deployment target prior to the introduction of these symbols in the
+  // operating system.
+  if (ctx.LangOpts.WeakLinkSpanCompatibilityLib) {
+    for (auto *attr :
+         decl->getAttrs().getAttributes<OriginallyDefinedInAttr>()) {
+      auto activePlatform = attr->isActivePlatform(ctx);
+      if (activePlatform &&
+          activePlatform->LinkerModuleName == "CompatibilitySpan")
+        return AvailabilityRange{activePlatform->Version};
+    }
+  }
+
+  return std::nullopt;
+}
+
+/// Computes the availability of \p decl for linkage purposes.
+///
+/// \p honorBackDeployment says whether to use the "before" version of a
+/// \c \@backDeployed attribute on \p decl or on the declarations it inherits
+/// availability from.
+static AvailabilityRange availabilityForLinkage(const Decl *decl,
+                                                bool honorBackDeployment) {
   // When computing availability for linkage, use the "before" version from
   // the @backDeployed attribute, if present.
-  if (auto backDeployedAttrAndRange = getBackDeployedAttrAndRange())
-    return backDeployedAttrAndRange->second;
+  if (honorBackDeployment)
+    if (auto backDeployedAttrAndRange = decl->getBackDeployedAttrAndRange())
+      return backDeployedAttrAndRange->second;
 
-  auto containingContext = AvailabilityInference::annotatedAvailableRange(this);
-  if (containingContext.has_value()) {
-    // If this entity comes from the concurrency module, adjust its
-    // availability for linkage purposes up to Swift 5.5, so that we use
-    // weak references any time we reference those symbols when back-deploying
-    // concurrency.
-    if (getModuleContext()->getName() == ctx.Id_Concurrency) {
-      containingContext->intersectWith(ctx.getConcurrencyAvailability());
-    }
+  auto annotatedRange = AvailabilityInference::annotatedAvailableRange(decl);
+  if (annotatedRange.has_value()) {
+    if (auto minRange = minimumAvailabilityForLinkage(decl))
+      annotatedRange->intersectWith(*minRange);
 
-    return *containingContext;
+    return *annotatedRange;
   }
 
   // FIXME: Adopt Decl::parentDeclForAvailability()
   // here instead of duplicating the logic.
-  if (auto *accessor = dyn_cast<AccessorDecl>(this))
-    return accessor->getStorage()->getAvailabilityForLinkage();
+  if (auto *accessor = dyn_cast<AccessorDecl>(decl))
+    return availabilityForLinkage(accessor->getStorage(), honorBackDeployment);
 
-  if (auto *opaqueTypeDecl = dyn_cast<OpaqueTypeDecl>(this))
-    return opaqueTypeDecl->getNamingDecl()->getAvailabilityForLinkage();
+  if (auto *opaqueTypeDecl = dyn_cast<OpaqueTypeDecl>(decl))
+    return availabilityForLinkage(opaqueTypeDecl->getNamingDecl(),
+                                  honorBackDeployment);
 
-  if (auto *ext = dyn_cast<ExtensionDecl>(this))
+  if (auto *ext = dyn_cast<ExtensionDecl>(decl))
     if (auto *nominal = ext->getExtendedNominal())
-      return nominal->getAvailabilityForLinkage();
+      return availabilityForLinkage(
+          nominal, honorBackDeployment &&
+                       nominal->getModuleContext() == ext->getModuleContext());
 
-  auto *dc = getDeclContext();
+  auto *dc = decl->getDeclContext();
   if (auto *ext = dyn_cast<ExtensionDecl>(dc))
-    return ext->getAvailabilityForLinkage();
+    return availabilityForLinkage(ext, honorBackDeployment);
   else if (auto *nominal = dyn_cast<NominalTypeDecl>(dc))
-    return nominal->getAvailabilityForLinkage();
+    return availabilityForLinkage(nominal, honorBackDeployment);
 
   return AvailabilityRange::alwaysAvailable();
+}
+
+AvailabilityRange Decl::getAvailabilityForLinkage() const {
+  return availabilityForLinkage(this, /*honorBackDeployment=*/true);
 }
 
 bool Decl::isAlwaysWeakImported() const {
@@ -1534,6 +1959,21 @@ bool Decl::isAlwaysWeakImported() const {
     return true;
 
   if (isUnavailable())
+    return true;
+
+  // A declaration that is introduced in a dynamic custom availability domain
+  // may be missing at runtime, regardless of how the client is deployed, since
+  // custom domains don't have deployment targets. This matches how Clang weak
+  // imports declarations in dynamic domains.
+  // FIXME: [availability] Compare with a deployment target for the domain.
+  auto &ctx = getASTContext();
+  if (hasAnyMatchingActiveAvailableAttr([&](SemanticAvailableAttr attr) {
+        auto *customDomain = attr.getDomain().getCustomDomain();
+        return customDomain &&
+               customDomain->getKind() ==
+                   CustomAvailabilityDomain::Kind::Dynamic &&
+               attr.getIntroducedDomainAndRange(ctx);
+      }))
     return true;
 
   if (auto *accessor = dyn_cast<AccessorDecl>(this))
@@ -1617,6 +2057,7 @@ GenericParamList *GenericContext::getParsedGenericParams() const {
   case GenericParamsState::TypeChecked:
     return nullptr;
   }
+  llvm_unreachable("covered switch");
 }
 
 bool GenericContext::hasComputedGenericSignature() const {
@@ -1725,7 +2166,8 @@ ImportKind ImportDecl::getBestImportKind(const ValueDecl *VD) {
   case DeclKind::Missing:
   case DeclKind::MissingMember:
   case DeclKind::MacroExpansion:
-  case DeclKind::Using:
+  case DeclKind::FileDefault:
+  case DeclKind::HiddenTypeLayoutInfo:
     llvm_unreachable("not a ValueDecl");
 
   case DeclKind::AssociatedType:
@@ -1853,28 +2295,16 @@ bool ImportDecl::isAccessLevelImplicit() const {
   return true;
 }
 
-UsingDecl::UsingDecl(SourceLoc usingLoc, SourceLoc specifierLoc,
-                     UsingSpecifier specifier, DeclContext *parent)
-    : Decl(DeclKind::Using, parent), UsingLoc(usingLoc),
-      SpecifierLoc(specifierLoc) {
-  Bits.UsingDecl.Specifier = static_cast<unsigned>(specifier);
-  assert(getSpecifier() == specifier &&
-         "not enough bits in UsingDecl flags for specifier");
-}
+FileDefaultDecl::FileDefaultDecl(SourceLoc defaultLoc,
+                                 DeclAttributes specifiedAttributes,
+                                 DeclContext *parent)
+    : Decl(DeclKind::FileDefault, parent), DefaultLoc(defaultLoc),
+      SpecifiedAttributes(specifiedAttributes) {}
 
-std::string UsingDecl::getSpecifierName() const {
-  switch (getSpecifier()) {
-  case UsingSpecifier::MainActor:
-    return "@MainActor";
-  case UsingSpecifier::Nonisolated:
-    return "nonisolated";
-  }
-}
-
-UsingDecl *UsingDecl::create(ASTContext &ctx, SourceLoc usingLoc,
-                             SourceLoc specifierLoc, UsingSpecifier specifier,
-                             DeclContext *parent) {
-  return new (ctx) UsingDecl(usingLoc, specifierLoc, specifier, parent);
+FileDefaultDecl *FileDefaultDecl::create(ASTContext &ctx, SourceLoc defaultLoc,
+                                         DeclAttributes specifiedAttributes,
+                                         DeclContext *parent) {
+  return new (ctx) FileDefaultDecl(defaultLoc, specifiedAttributes, parent);
 }
 
 void NominalTypeDecl::setConformanceLoader(LazyMemberLoader *lazyLoader,
@@ -1910,6 +2340,8 @@ InheritedEntry::InheritedEntry(const TypeLoc &typeLoc)
       setOption(ProtocolConformanceFlags::Preconcurrency);
     if (typeRepr->findAttrLoc(TypeAttrKind::Nonisolated).isValid())
       setOption(ProtocolConformanceFlags::Nonisolated);
+    if (typeRepr->findAttrLoc(TypeAttrKind::Reparented).isValid())
+      setOption(ProtocolConformanceFlags::Reparented);
 
     // Dig out the custom attribute that should be the global actor isolation.
     if (auto customAttr = typeRepr->findCustomAttr()) {
@@ -1936,7 +2368,7 @@ InheritedTypes::InheritedTypes(const ExtensionDecl *extensionDecl)
 InheritedTypes::InheritedTypes(
     llvm::PointerUnion<const TypeDecl *, const ExtensionDecl *> decl)
     : Decl(decl) {
-  if (auto *typeDecl = decl.dyn_cast<const TypeDecl *>()) {
+  if (auto *typeDecl = dyn_cast<const TypeDecl *>(decl)) {
     Entries = typeDecl->Inherited;
   } else {
     Entries = cast<const ExtensionDecl *>(decl)->Inherited;
@@ -1957,7 +2389,7 @@ InheritedTypes::InheritedTypes(const class Decl *decl) {
 }
 
 ASTContext &InheritedTypes::getASTContext() const {
-  if (auto typeDecl = Decl.dyn_cast<const TypeDecl *>()) {
+  if (auto typeDecl = dyn_cast<const TypeDecl *>(Decl)) {
     return typeDecl->getASTContext();
   } else {
     return cast<const ExtensionDecl *>(Decl)->getASTContext();
@@ -1969,7 +2401,7 @@ SourceLoc InheritedTypes::getColonLoc() const {
     return SourceLoc();
 
   SourceLoc precedingTok;
-  if (auto typeDecl = Decl.dyn_cast<const TypeDecl *>()) {
+  if (auto typeDecl = dyn_cast<const TypeDecl *>(Decl)) {
     precedingTok = typeDecl->getNameLoc();
   } else {
     auto *ext = cast<const ExtensionDecl *>(Decl);
@@ -2049,6 +2481,7 @@ ExtensionDecl::ExtensionDecl(SourceLoc extensionLoc,
 {
   Bits.ExtensionDecl.DefaultAndMaxAccessLevel = 0;
   Bits.ExtensionDecl.HasLazyConformances = false;
+
   setTrailingWhereClause(trailingWhereClause);
 }
 
@@ -2071,6 +2504,16 @@ ExtensionDecl *ExtensionDecl::create(ASTContext &ctx, SourceLoc extensionLoc,
     result->setClangNode(clangNode);
 
   return result;
+}
+
+bool ExtensionDecl::isMetatypeExtension() const {
+  // A parsed `extension P.Protocol` keeps its `ProtocolTypeRepr`; recognize the
+  // form from that without forcing type resolution.  Deserialized and
+  // compiler-synthesized extensions have no representation, but their extended
+  // type is the protocol metatype `(any P).Type`, so recognize it from there.
+  if (auto *repr = getExtendedTypeRepr())
+    return isa<ProtocolTypeRepr>(repr);
+  return getExtendedType()->is<MetatypeType>();
 }
 
 void ExtensionDecl::setConformanceLoader(LazyMemberLoader *lazyLoader,
@@ -2259,6 +2702,71 @@ ExtensionDecl::isAddingConformanceToInvertible() const {
   return std::nullopt;
 }
 
+bool ExtensionDecl::isForReparenting() const {
+  // Must be a protocol extension
+  if (!getExtendedProtocolDecl())
+    return false;
+
+  // Must be at least one @reparented inherited entry.
+  for (auto const& entry : getInherited().getEntries()) {
+    if (entry.isReparented())
+      return true;
+  }
+
+  return false;
+}
+
+/// Whether \p ty (looking through optional sugar) is one of the
+/// standard-library types that `@_SwiftifyImport` generates for a safe wrapper:
+/// a `*Span` or a `Unsafe*BufferPointer`.
+static bool isSafeInteropType(Type ty) {
+  if (!ty || ty->hasError())
+    return false;
+
+  auto *nominal = ty->lookThroughAllOptionalTypes()->getAnyNominal();
+  if (!nominal)
+    return false;
+
+  // Only types the forward transform actually produces belong here.
+  ASTContext &ctx = nominal->getASTContext();
+  const NominalTypeDecl *safeInteropTypes[] = {
+      ctx.getSpanDecl(),
+      ctx.getRawSpanDecl(),
+      ctx.getMutableSpanDecl(),
+      ctx.getMutableRawSpanDecl(),
+      ctx.getUnsafeBufferPointerDecl(),
+      ctx.getUnsafeMutableBufferPointerDecl(),
+      ctx.getUnsafeRawBufferPointerDecl(),
+      ctx.getUnsafeMutableRawBufferPointerDecl(),
+  };
+  return llvm::is_contained(safeInteropTypes, nominal);
+}
+
+bool AbstractFunctionDecl::hasSafeInteropSignature() const {
+  if (auto *params = getParameters()) {
+    for (auto *param : *params) {
+      if (isSafeInteropType(param->getInterfaceType()))
+        return true;
+    }
+  }
+  // FIXME: add support for safe return value
+  return false;
+}
+
+bool AbstractFunctionDecl::hasSafeInteropResultType() const {
+  auto *fd = dyn_cast<FuncDecl>(this);
+  return fd && isSafeInteropType(fd->getResultInterfaceType());
+}
+
+bool AbstractFunctionDecl::isSafeFFImpl() const {
+  // Note: This deliberately doesn't check whether the
+  // `SafeForeignFunctionImpl` feature is enabled. `hasOnlyCEntryPoint()`
+  // and `checkAccess()` use it to decide the function's mangling, calling
+  // convention and visibility, which must be the same in every compile job,
+  // including clients built without the feature.
+  return isObjCImplementation() && hasSafeInteropSignature();
+}
+
 bool Decl::hasOnlyCEntryPoint() const {
   if (ExternAttr::find(getAttrs(), ExternKind::C))
     return true;
@@ -2266,7 +2774,26 @@ bool Decl::hasOnlyCEntryPoint() const {
   if (auto cdeclAttr = getAttrs().getAttribute<CDeclAttr>()) {
     // The @c syntax only provides C entrypoints, not Swift ones. The historical
     // @_cdecl introduces both Swift and C entrypoints.
-    if (!cdeclAttr->Underscored)
+    if (!cdeclAttr->Underscored) {
+      // A Safe Foreign Function Implementation (SafeFFImpl) is annotated with
+      // `@c`, but it doesn't provide a C entry point itself, so return false
+      // in this case. Instead, a peer function generated by the
+      // `@_AddSafeFFImplPeer` macro provides the C entry point.
+      auto *AFD = dyn_cast<AbstractFunctionDecl>(this);
+      if (AFD && AFD->isSafeFFImpl())
+        return false;
+
+      return true;
+    }
+  }
+
+  if (getAttrs().hasAttribute<CxxDeclAttr>())
+    return true;
+
+  // @objc global function with a C-compatible signature uses the @c model
+  // (single C entry point, no Swift symbol or bridging thunk).
+  if (auto *AFD = dyn_cast<AbstractFunctionDecl>(this)) {
+    if (AFD->isObjCGlobalFunction() && !AFD->signatureRequiresObjCBridging())
       return true;
   }
 
@@ -2278,31 +2805,212 @@ bool Decl::isObjCImplementation() const {
 }
 
 bool Decl::isAlwaysEmittedIntoClient() const {
-  // @export(implementation)
-  if (auto exportAttr = getAttrs().getAttribute<ExportAttr>()) {
-    if (exportAttr->exportKind == ExportKind::Implementation)
-      return true;
-  }
-
-  // @_alwaysEmitIntoClient
-  if (getAttrs().hasAttribute<AlwaysEmitIntoClientAttr>())
-    return true;
+  if (auto codeGenModel = getExplicitCodeGenerationModel())
+    return *codeGenModel == CodeGenerationModel::Implementation;
 
   return false;
 }
 
 bool Decl::isNeverEmittedIntoClient() const {
-  // @export(interface)
-  if (auto exportAttr = getAttrs().getAttribute<ExportAttr>()) {
-    if (exportAttr->exportKind == ExportKind::Interface)
-      return true;
-  }
-
-  // @_neverEmitIntoClient
-  if (getAttrs().hasAttribute<NeverEmitIntoClientAttr>())
-    return true;
+  if (auto codeGenModel = getExplicitCodeGenerationModel())
+    return *codeGenModel == CodeGenerationModel::Interface;
 
   return false;
+}
+
+std::optional<CodeGenerationModel>
+Decl::getExplicitCodeGenerationModel() const {
+  bool sawInlinable = false;
+  for (auto attr : getAttrs()) {
+    // @export
+    if (auto exportAttr = dyn_cast<ExportAttr>(attr)) {
+      switch (exportAttr->exportKind) {
+        case ExportKind::Interface:
+          return CodeGenerationModel::Interface;
+
+        case ExportKind::Implementation:
+          return CodeGenerationModel::Implementation;
+      }
+    }
+
+    // @_alwaysEmitIntoClient - historical spelling for @export(implementation)
+    if (isa<AlwaysEmitIntoClientAttr>(attr))
+      return CodeGenerationModel::Implementation;
+
+    // @_neverEmitIntoClient - historical spelling for @export(interface)
+    if (isa<NeverEmitIntoClientAttr>(attr))
+      return CodeGenerationModel::Interface;
+
+    // @inlinable
+    if (isa<InlinableAttr>(attr)) {
+      sawInlinable = true;
+      continue;
+    }
+
+    // @inline(always) implies @inlinable on "public"
+    // (open, public, package) declarations.
+    if (auto inlineAttr = dyn_cast<InlineAttr>(attr)) {
+      if (inlineAttr->getKind() == InlineKind::Always) {
+        if (auto valueDecl = dyn_cast<ValueDecl>(this)) {
+          AccessScope access =
+                valueDecl->getFormalAccessScope(
+                    nullptr, /*treatUsableFromInlineAsPublic*/false,
+                    /*ignoreImportAccessLevel*/false);
+          if (access.isPublicOrPackage()) {
+            sawInlinable = true;
+          }
+        }
+      }
+      continue;
+    }
+  }
+
+  // If we saw an inlinable attribute but no other explicit attribute,
+  // treat as inlinable.
+  if (sawInlinable)
+    return CodeGenerationModel::Inlinable;
+
+  // An accessor inherits its code generation model from the variable or
+  // subscript it implements, so that `@export(...)` on a var or subscript
+  // controls the linkage of its accessors as well as its storage.
+  //
+  // We only inherit when the storage has effective public visibility.
+  if (auto accessor = dyn_cast<AccessorDecl>(this)) {
+    if (auto storage = accessor->getStorage()) {
+      AccessScope access =
+          storage->getFormalAccessScope(
+              nullptr, /*treatUsableFromInlineAsPublic*/false,
+              /*ignoreImportAccessLevel*/false);
+      if (access.isPublic())
+        return storage->getExplicitCodeGenerationModel();
+    }
+  }
+
+  return std::nullopt;
+}
+
+/// Determine the code generation model that is required by the given
+/// declaration.
+///
+/// This accounts for limitations of the code generation model. For example,
+/// a generic declaration can only be treated as @export(implementation) in
+/// Embedded Swift, because there are no unspecialized generics.
+std::optional<CodeGenerationModel>
+Decl::getRequiredCodeGenerationModel() const {
+  bool isEmbedded = getASTContext().LangOpts.hasFeature(Feature::Embedded);
+
+  // A @_transparent function or storage must be @export(implementation).
+  if (auto func = dyn_cast<AbstractFunctionDecl>(this)) {
+    if (func->isTransparent())
+      return CodeGenerationModel::Implementation;
+  } else if (auto storage = dyn_cast<AbstractStorageDecl>(this)) {
+    if (storage->isTransparent())
+      return CodeGenerationModel::Implementation;
+  }
+
+  // A generic declaration must be @export(implementation) in Embedded Swift.
+  if (isEmbedded && getInnermostDeclContext()->isEffectivelyGenericContext())
+    return CodeGenerationModel::Implementation;
+
+  // Foreign types are always @export(implementation).
+  if (auto nominal = dyn_cast<NominalTypeDecl>(this)) {
+    if (isa<ClangModuleUnit>(nominal->getModuleScopeContext()))
+      return CodeGenerationModel::Implementation;
+  }
+
+  // Types must be @export(interface) in non-Embedded Swift, because the type
+  // metadata symbols need to be unique.
+  if (isa<TypeDecl>(this) && !isEmbedded)
+    return CodeGenerationModel::Interface;
+
+  return std::nullopt;
+}
+
+CodeGenerationModel
+Decl::getEffectiveCodeGenerationModel() const {
+  // If there is a required code generation model, return that. This overrides
+  // any explicitly-written model, which is diagnosed in attribute checking.
+  if (auto required = getRequiredCodeGenerationModel())
+    return *required;
+
+  // If there is an explicit attribute that specifies the model for this
+  // declaration, use it.
+  if (auto explicitModel = getExplicitCodeGenerationModel())
+    return *explicitModel;
+
+  // A *synthesized* member of a nominal type or extension inherits its code
+  // generation model from the enclosing type/extension's *explicit* model,
+  // so that `@export(...)` on a type or extension controls the linkage of
+  // its compiler-synthesized members (e.g. derived `Equatable.==`, the
+  // implicit memberwise initializer). We deliberately do *not* propagate
+  // to user-written members — those can carry `@export(...)` directly if
+  // the author wants that linkage, and inheriting silently would surprise
+  // users who expect their explicit members to keep the default linkage.
+  //
+  // We only inherit when the member itself has effective public visibility,
+  // to avoid promoting internal/private members to public symbols in
+  // importing modules.
+  if (auto *valueDecl = dyn_cast<ValueDecl>(this)) {
+    if (valueDecl->isSynthesized()) {
+      AccessScope access =
+          valueDecl->getFormalAccessScope(
+              nullptr, /*treatUsableFromInlineAsPublic*/false,
+              /*ignoreImportAccessLevel*/false);
+      if (access.isPublic()) {
+        if (auto *parent = getDeclContext()->getAsDecl()) {
+          if (isa<NominalTypeDecl>(parent) || isa<ExtensionDecl>(parent)) {
+            if (auto parentModel = parent->getExplicitCodeGenerationModel())
+              return *parentModel;
+          }
+        }
+      }
+    }
+  }
+
+  // Otherwise, apply the module-level default.
+  return getModuleContext()->codeGenerationModel();
+}
+
+std::optional<StringRef> Decl::getSection() const {
+  return evaluateOrDefault(getASTContext().evaluator,
+                           SectionForDeclRequest{this}, std::nullopt);
+}
+
+/// Determine whether code with the given code generation model, from the
+/// given module, has no unique definition, so that every module that uses it
+/// emits its own copy.
+static bool hasNonUniqueDefinition(CodeGenerationModel model,
+                                   const ModuleDecl *module) {
+  // This only forces the issue in embedded Swift.
+  auto &ctx = module->getASTContext();
+  if (!ctx.LangOpts.hasFeature(Feature::Embedded))
+    return false;
+
+  switch (model) {
+  case CodeGenerationModel::Implementation:
+    // When deferring all code generation, declarations are emitted as late
+    // as possible, so they must have non-unique definitions.
+    return true;
+
+  case CodeGenerationModel::Inlinable:
+    // If the declaration is not from the main module, treat its definition as
+    // non-unique.
+    return module != ctx.MainModule && ctx.MainModule;
+
+  case CodeGenerationModel::Interface:
+    return false;
+  }
+  llvm_unreachable("covered switch");
+}
+
+bool ValueDecl::hasNonUniqueDefinition() const {
+  return ::hasNonUniqueDefinition(getEffectiveCodeGenerationModel(),
+                                  getModuleContext());
+}
+
+bool DeclContext::hasNonUniqueCode() const {
+  return ::hasNonUniqueDefinition(getCodeGenerationModelOfCode(),
+                                  getParentModule());
 }
 
 PatternBindingDecl::PatternBindingDecl(SourceLoc StaticLoc,
@@ -2769,17 +3477,66 @@ VarDecl *PatternBindingDecl::getAnchoringVarDecl(unsigned i) const {
   return getPatternList()[i].getAnchoringVarDecl();
 }
 
-bool VarDecl::isInitExposedToClients() const {
+/// Whether the downstream compile-time-values evaluator owns validation and
+/// static initialization of every '@const'/'@section' initializer.
+static bool constValuesSILEvaluatorFoldsInitializers(const ASTContext &ctx) {
+  return ctx.LangOpts.hasFeature(Feature::CompileTimeValues) ||
+         ctx.LangOpts.hasFeature(Feature::CompileTimeValuesPreview);
+}
+
+bool PatternBindingDecl::hasSingleVarConstantFoldedInit() const {
+  auto &ctx = getASTContext();
+  auto *singleVar = getSingleVar();
+  if (!singleVar || !singleVar->isConstValue() ||
+      !ctx.LangOpts.hasFeature(Feature::LiteralExpressions))
+    return false;
+  // When the downstream compile-time evaluator is in play, the
+  // literal-expression folder must be disabled. The two accept overlapping but
+  // different grammars: the evaluator takes 'Int(17.0 / 3.5)', which the folder
+  // rejects, and the folder takes a Clang-imported constant, which the
+  // evaluator rejects. So folding here can reject a valid compile-time value,
+  // and that error sets 'ASTContext::hadError()', which makes
+  // 'DiagnoseUnknownConstValues' bail before emitting its own diagnostic,
+  // hiding the real error behind a spurious one.
+  if (constValuesSILEvaluatorFoldsInitializers(ctx))
+    return false;
+
+  // Only stdlib integer constants participate in literal-expression folding.
+  // Other constant initializers (tuples, arrays, strings, etc) are left as
+  // written.
+  Type type = singleVar->getInterfaceType();
+  return type && type->isStdlibInteger();
+}
+
+Expr *PatternBindingDecl::getExecutableInit(unsigned i) const {
+  auto idxInit = getPatternList()[i].getExecutableInit();
+  if (auto &ctx = getASTContext(); idxInit && hasSingleVarConstantFoldedInit())
+    return evaluateOrDefault(ctx.evaluator,
+                             ConstantFoldExpression{idxInit, &ctx}, {});
+  return idxInit;
+}
+
+ExportedLevel VarDecl::getInitExposedLevel() const {
   // 'lazy' initializers are emitted inside the getter, which is never
   // @inlinable.
   if (getAttrs().hasAttribute<LazyAttr>())
-    return false;
+    return ExportedLevel::None;
 
-  return hasInitialValue() &&
-         isLayoutExposedToClients() == ExportedLevel::Exported;
+  if (!hasInitialValue())
+    return ExportedLevel::None;
+
+  return isLayoutExposedToClients(/*forceCheckClasses=*/true);
 }
 
-ExportedLevel VarDecl::isLayoutExposedToClients() const {
+bool VarDecl::isInitExposedToClients() const {
+  auto level = getInitExposedLevel();
+  auto minToBeExported = getASTContext().LangOpts.hasFeature(Feature::Embedded)
+                         ? ExportedLevel::ImplicitlyExported
+                         : ExportedLevel::Exported;
+  return level >= minToBeExported;
+}
+
+ExportedLevel VarDecl::isLayoutExposedToClients(bool forceCheckClasses) const {
   auto parent = dyn_cast<NominalTypeDecl>(getDeclContext());
   if (!parent) return ExportedLevel::None;
   if (isStatic()) return ExportedLevel::None;
@@ -2794,7 +3551,8 @@ ExportedLevel VarDecl::isLayoutExposedToClients() const {
   // Is it a member of a frozen type?
   auto nominalAccess =
     parent->getFormalAccessScope(/*useDC=*/nullptr,
-                                 /*treatUsableFromInlineAsPublic=*/true);
+                                 /*treatUsableFromInlineAsPublic=*/true,
+                                 /*ignoreImportAccessLevel=*/false);
   if (nominalAccess.isPublic() &&
       (parent->getAttrs().hasAttribute<FrozenAttr>() ||
        parent->getAttrs().hasAttribute<FixedLayoutAttr>()))
@@ -2805,13 +3563,25 @@ ExportedLevel VarDecl::isLayoutExposedToClients() const {
     return ExportedLevel::None;
 
   // Class layouts are not exposed to clients, except for subclassing.
-  if (isa<ClassDecl>(parent) &&
-      !parent->hasOpenAccess(getDeclContext()))
-    return ExportedLevel::None;
+  auto parentClass = dyn_cast<ClassDecl>(parent);
+  if (parentClass && !forceCheckClasses &&
+      !parentClass->hasOpenAccess(getDeclContext())) {
+
+    if (!parent->getASTContext().LangOpts.hasFeature(Feature::Embedded))
+      return ExportedLevel::None;
+
+    bool hasDeinit = false;
+    if (auto *destructor = parentClass->getDestructor())
+      if (destructor->isNeverEmittedIntoClient())
+        hasDeinit = true;
+
+    if (hasDeinit &&
+        getAttrs().hasAttribute<ImplementationOnlyAttr>())
+      return ExportedLevel::None;
+  }
 
   auto M = getDeclContext()->getParentModule();
-  if (getASTContext().LangOpts.hasFeature(Feature::CheckImplementationOnly) &&
-      M->getResilienceStrategy() != ResilienceStrategy::Resilient) {
+  if (M->getResilienceStrategy() != ResilienceStrategy::Resilient) {
     // Non-resilient module expose layouts by default.
     return ExportedLevel::ImplicitlyExported;
   } else {
@@ -2841,7 +3611,7 @@ static bool isDefaultInitializable(const TypeRepr *typeRepr, ASTContext &ctx) {
     return true;
 
   // Also support the desugared 'Optional<T>' spelling.
-  if (!ctx.isLanguageModeAtLeast(5)) {
+  if (!ctx.isLanguageModeAtLeast(LanguageMode::v5)) {
     if (typeRepr->isSimpleUnqualifiedIdentifier(ctx.Id_Void)) {
       return true;
     }
@@ -3022,7 +3792,7 @@ static bool deferMatchesEnclosingAccess(const FuncDecl *defer) {
   assert(defer->isDeferBody());
 
   // In Swift 6+, then yes.
-  if (defer->getASTContext().isLanguageModeAtLeast(6))
+  if (defer->getASTContext().isLanguageModeAtLeast(LanguageMode::v6))
     return true;
 
   // If the defer is part of a function that is a member of an actor or
@@ -3036,6 +3806,7 @@ static bool deferMatchesEnclosingAccess(const FuncDecl *defer) {
         auto isolation = getActorIsolation(type);
         switch (isolation) {
           case ActorIsolation::Unspecified:
+          case ActorIsolation::Nonisolated:
           case ActorIsolation::NonisolatedUnsafe:
             break;
 
@@ -3045,9 +3816,9 @@ static bool deferMatchesEnclosingAccess(const FuncDecl *defer) {
 
             return true;
 
-          case ActorIsolation::CallerIsolationInheriting:
+          case ActorIsolation::NonisolatedNonsending:
           case ActorIsolation::ActorInstance:
-          case ActorIsolation::Nonisolated:
+          case ActorIsolation::NonisolatedConcurrent:
           case ActorIsolation::Erased: // really can't happen
             return true;
         }
@@ -3096,7 +3867,7 @@ static bool isDirectToStorageAccess(const DeclContext *UseDC,
     // In Swift 5 and later, the access must also be a member access on 'self'.
     if (!isAccessOnSelf &&
         var->getDeclContext()->isTypeContext() &&
-        var->getASTContext().isLanguageModeAtLeast(5))
+        var->getASTContext().isLanguageModeAtLeast(LanguageMode::v5))
       return false;
 
     // As a special case, 'read' and 'modify' coroutines with forced static
@@ -3281,21 +4052,23 @@ static bool mayReferenceUseCoroutineAccessorOnStorage(
   if (!resilient)
     return true;
 
-  // Without knowing where the storage is referenced, it can't be known that
-  // a coroutine accessor is available.
-  if (!reference) {
-    return false;
-  }
+  // A resilient access may use the new (yield_once_2) coroutine accessor only
+  // if the caller is guaranteed to run at or after the feature's availability.
+  // With a source location, use the (possibly `if #available`-refined)
+  // availability there; without one, fall back to the caller's deployment
+  // target.  If the caller's deployment target predates the feature we must call
+  // the old ABI -- such a target may run against pre-feature frameworks that
+  // only have it -- and the emission policy guarantees that any accessor
+  // reachable from pre-feature code (i.e. itself available before the feature)
+  // has that old ABI, so this can never select a missing symbol.
+  auto callerAvailability =
+      reference ? AvailabilityContext::forLocation(reference->first.Start,
+                                                   reference->second)
+                      .getPlatformRange()
+                : AvailabilityContext::forDeploymentTarget(ctx).getPlatformRange();
+  auto featureAvailability = ctx.getCoroutineAccessorsAvailability();
 
-  // A resilient access to storage may only use a coroutine accessor if the
-  // storage became available no earlier than the feature.
-  auto referenceAvailability = AvailabilityContext::forLocation(
-                                   reference->first.Start, reference->second)
-                                   .getPlatformRange();
-  auto featureAvailability =
-      storage->getASTContext().getCoroutineAccessorsAvailability();
-
-  return referenceAvailability.isContainedIn(featureAvailability);
+  return callerAvailability.isContainedIn(featureAvailability);
 }
 
 static AccessStrategy getOpaqueReadAccessStrategy(
@@ -3314,10 +4087,8 @@ static AccessStrategy getOpaqueReadAccessStrategy(
     return AccessStrategy::getAccessor(AccessorKind::YieldingBorrow, dispatch);
   if (storage->requiresOpaqueReadCoroutine())
     return AccessStrategy::getAccessor(AccessorKind::Read, dispatch);
-
-  if (storage->getParsedAccessor(AccessorKind::Borrow)) {
+  if (storage->requiresOpaqueBorrowAccessor())
     return AccessStrategy::getAccessor(AccessorKind::Borrow, dispatch);
-  }
   return AccessStrategy::getAccessor(AccessorKind::Get, dispatch);
 }
 
@@ -3325,6 +4096,13 @@ static AccessStrategy
 getOpaqueWriteAccessStrategy(const AbstractStorageDecl *storage, bool dispatch) {
   if (storage->hasInitAccessor() && !storage->getAccessor(AccessorKind::Set))
     return AccessStrategy::getAccessor(AccessorKind::Init, dispatch);
+  if (storage->requiresOpaqueMutateAccessor())
+    return AccessStrategy::getAccessor(AccessorKind::Mutate, dispatch);
+  // A 'yielding mutate' requirement with no plain setter of its own (e.g. a
+  // protocol requirement spelled without 'set') has no setter to fall back to.
+  if (storage->requiresOpaqueYieldingMutateCoroutine() &&
+      !storage->requiresOpaqueSetter())
+    return AccessStrategy::getAccessor(AccessorKind::YieldingMutate, dispatch);
   return AccessStrategy::getAccessor(AccessorKind::Set, dispatch);
 }
 
@@ -3344,6 +4122,8 @@ static AccessStrategy getOpaqueReadWriteAccessStrategy(
     return AccessStrategy::getAccessor(AccessorKind::YieldingMutate, dispatch);
   if (storage->requiresOpaqueModifyCoroutine())
     return AccessStrategy::getAccessor(AccessorKind::Modify, dispatch);
+  if (storage->requiresOpaqueMutateAccessor())
+    return AccessStrategy::getAccessor(AccessorKind::Mutate, dispatch);
   return AccessStrategy::getMaterializeToTemporary(
       getOpaqueReadAccessStrategy(storage, dispatch, nullptr,
                                   ResilienceExpansion::Minimal, location,
@@ -3475,8 +4255,11 @@ bool AbstractStorageDecl::requiresOpaqueAccessor(AccessorKind kind) const {
     return requiresOpaqueModifyCoroutine();
   case AccessorKind::YieldingMutate:
     return requiresOpaqueYieldingMutateCoroutine();
-
-  // Other accessors are never part of the opaque-accessors set.
+  case AccessorKind::Borrow:
+    return requiresOpaqueBorrowAccessor();
+  case AccessorKind::Mutate:
+    return requiresOpaqueMutateAccessor();
+    // Other accessors are never part of the opaque-accessors set.
 #define OPAQUE_ACCESSOR(ID, KEYWORD)
 #define ACCESSOR(ID, KEYWORD) case AccessorKind::ID:
 #include "swift/AST/AccessorKinds.def"
@@ -3489,20 +4272,28 @@ bool AbstractStorageDecl::requiresOpaqueSetter() const {
   if (!supportsMutation()) {
     return false;
   }
+  if (getParsedAccessor(AccessorKind::Mutate)) {
+    return false;
+  }
+  if (getParsedAccessor(AccessorKind::YieldingMutate) &&
+      !getParsedAccessor(AccessorKind::Set) &&
+      isa<ProtocolDecl>(getDeclContext())) {
+    // In a protocol, `yielding mutate` by itself suffices
+    // to provide write support and we don't need `set` unless
+    // the protocol explicitly specifies it.
+    return false;
+  }
   return true;
 }
 
 bool AbstractStorageDecl::requiresOpaqueReadCoroutine() const {
   ASTContext &ctx = getASTContext();
   if (ctx.LangOpts.hasFeature(Feature::CoroutineAccessors))
-    return requiresCorrespondingUnderscoredCoroutineAccessor(
+    return requiresCorrespondingLegacyCoroutineAccessor(
         AccessorKind::YieldingBorrow);
 
-  // If a borrow accessor is present, we don't need a read coroutine.
-  if (getParsedAccessor(AccessorKind::Borrow)) {
-    return false;
-  }
-  return getOpaqueReadOwnership() != OpaqueReadOwnership::Owned;
+  return getOpaqueReadOwnership() == OpaqueReadOwnership::YieldingBorrow ||
+         getOpaqueReadOwnership() == OpaqueReadOwnership::OwnedOrBorrowed;
 }
 
 bool AbstractStorageDecl::requiresOpaqueYieldingBorrowCoroutine() const {
@@ -3510,11 +4301,28 @@ bool AbstractStorageDecl::requiresOpaqueYieldingBorrowCoroutine() const {
   if (!ctx.LangOpts.hasFeature(Feature::CoroutineAccessors))
     return false;
 
+  // If a `_read` accessor is explicitly present and the CoroutineAccessors
+  // feature is enabled, we need to synthesize a `yielding borrow`.
+  // This is because we assume that with introduction of the feature we can
+  // call it.
+  assert(ctx.LangOpts.hasFeature(Feature::CoroutineAccessors));
+  if (getParsedAccessor(AccessorKind::Read) &&
+      this->getModuleContext()->getResilienceStrategy() ==
+        ResilienceStrategy::Resilient &&
+      isExported(this) != ExportedLevel::None) {
+    return true;
+  }
+  
   // If a borrow accessor is present, we don't need a read coroutine.
   if (getParsedAccessor(AccessorKind::Borrow)) {
     return false;
   }
-  return getOpaqueReadOwnership() != OpaqueReadOwnership::Owned;
+
+  return getOpaqueReadOwnership() !=  OpaqueReadOwnership::Owned;
+}
+
+bool AbstractStorageDecl::requiresOpaqueBorrowAccessor() const {
+  return getOpaqueReadOwnership() == OpaqueReadOwnership::Borrow;
 }
 
 bool AbstractStorageDecl::requiresOpaqueModifyCoroutine() const {
@@ -3533,6 +4341,10 @@ bool AbstractStorageDecl::requiresOpaqueYieldingMutateCoroutine() const {
       RequiresOpaqueModifyCoroutineRequest{
           const_cast<AbstractStorageDecl *>(this), /*isUnderscored=*/false},
       false);
+}
+
+bool AbstractStorageDecl::requiresOpaqueMutateAccessor() const {
+  return getParsedAccessor(AccessorKind::Mutate) != nullptr;
 }
 
 AccessorDecl *
@@ -3642,6 +4454,12 @@ void AbstractStorageDecl::visitExpectedOpaqueAccessors(
 
   if (requiresOpaqueYieldingMutateCoroutine())
     visit(AccessorKind::YieldingMutate);
+
+  if (requiresOpaqueBorrowAccessor())
+    visit(AccessorKind::Borrow);
+
+  if (requiresOpaqueMutateAccessor())
+    visit(AccessorKind::Mutate);
 }
 
 void AbstractStorageDecl::visitOpaqueAccessors(
@@ -3701,7 +4519,8 @@ bool AbstractStorageDecl::isResilient() const {
   // Non-public global and static variables always have a
   // fixed layout.
   auto accessScope = getFormalAccessScope(/*useDC=*/nullptr,
-                                          /*treatUsableFromInlineAsPublic=*/true);
+                                          /*treatUsableFromInlineAsPublic=*/true,
+                                          /*ignoreImportAccessLevel=*/false);
   if (!accessScope.isPublicOrPackage())
     return false;
 
@@ -3798,7 +4617,8 @@ bool ValueDecl::isInstanceMember() const {
   case DeclKind::Missing:
   case DeclKind::MissingMember:
   case DeclKind::MacroExpansion:
-  case DeclKind::Using:
+  case DeclKind::FileDefault:
+  case DeclKind::HiddenTypeLayoutInfo:
     llvm_unreachable("Not a ValueDecl");
 
   case DeclKind::Class:
@@ -3886,16 +4706,17 @@ unsigned ValueDecl::getLocalDiscriminator() const {
     return 0;
 
   // Assign local discriminators in this context.
-  ASTContext &ctx = getASTContext();
-  evaluateOrDefault(
-      ctx.evaluator,
-      LocalDiscriminatorsRequest{getDeclContext()}, InvalidDiscriminator);
+  // FIXME: If this a ParamDecl in a secondary file, this will assign
+  // discriminators for the function body too. We ought to be more granular
+  // here.
+  getDeclContext()->assignLocalDiscriminators();
 
   // If we don't have a discriminator, and either
   //   1. We have ill-formed code and we're able to assign a discriminator, or
   //   2. We are in a macro expansion buffer
   //
   // then assign the next discriminator now.
+  ASTContext &ctx = getASTContext();
   if (LocalDiscriminator == InvalidDiscriminator &&
       (ctx.Diags.hadAnyError() ||
        (getLoc().isValid() &&
@@ -4064,7 +4885,7 @@ bool swift::conflicting(ASTContext &ctx,
     // Prior to Swift 5, we permitted redeclarations of variables as different
     // declarations if the variable was declared in an extension of a generic
     // type. Make sure we maintain this behaviour in versions < 5.
-    if (!ctx.isLanguageModeAtLeast(5)) {
+    if (!ctx.isLanguageModeAtLeast(LanguageMode::v5)) {
       if ((sig1.IsVariable && sig1.InExtensionOfGenericType) ||
           (sig2.IsVariable && sig2.InExtensionOfGenericType)) {
         if (wouldConflictInSwift5)
@@ -4088,7 +4909,7 @@ bool swift::conflicting(ASTContext &ctx,
   // Swift 5, a variable not in an extension of a generic type got a null
   // overload type instead of a function type as it does now, so we really
   // follow that behaviour and warn if there's going to be a conflict in future.
-  if (!ctx.isLanguageModeAtLeast(5)) {
+  if (!ctx.isLanguageModeAtLeast(LanguageMode::v5)) {
     auto swift4Sig1Type = sig1.IsVariable && !sig1.InExtensionOfGenericType
                               ? CanType()
                               : sig1Type;
@@ -4120,12 +4941,24 @@ static Type mapSignatureType(ASTContext &ctx, Type type) {
         return mapSignatureFunctionType(ctx, type, false, false, false, 1);
       }
 
+      if (auto *nominal = dyn_cast<NominalType>(type.getPointer());
+          nominal && nominal->hasScopeArgs())
+        return mapSignatureType(ctx, nominal->withoutScopeArgs());
+
       return std::nullopt;
     });
 }
 
 /// Map a signature type for a parameter.
 static Type mapSignatureParamType(ASTContext &ctx, Type type) {
+  return mapSignatureType(ctx, type);
+}
+
+/// Map a signature type for a yield.
+static Type mapSignatureYieldType(ASTContext &ctx, Type type) {
+  // TODO: Do we really need something like here as mapSignatureType
+  // transforms only function types? Are we supposed to be able to
+  // yield *a function*?
   return mapSignatureType(ctx, type);
 }
 
@@ -4145,13 +4978,16 @@ static AnyFunctionType::ExtInfo
 mapSignatureExtInfo(AnyFunctionType::ExtInfo info,
                     bool topLevelFunction) {
   if (topLevelFunction)
-    return AnyFunctionType::ExtInfo();
+    return AnyFunctionType::ExtInfoBuilder()
+        .withCoroutine(info.isCoroutine())
+        .build();
   return AnyFunctionType::ExtInfoBuilder()
       .withRepresentation(info.getRepresentation())
       .withSendable(info.isSendable())
       .withAsync(info.isAsync())
       .withThrows(info.isThrowing(), info.getThrownError())
       .withClangFunctionType(info.getClangTypeInfo().getType())
+      .withCoroutine(info.isCoroutine())
       .build();
 }
 
@@ -4200,9 +5036,17 @@ static Type mapSignatureFunctionType(ASTContext &ctx, Type type,
       newFlags = newFlags.withInOut(false);
     }
 
-    AnyFunctionType::Param newParam(newParamType, param.getLabel(), newFlags,
-                                    param.getInternalLabel());
+    // Don't allow overloading by access scopes either.
+    auto newParam = AnyFunctionType::Param::bodyAccess(
+        newParamType, param.getLabel(), newFlags, param.getInternalLabel());
     newParams.push_back(newParam);
+  }
+
+  // Map yields
+  SmallVector<AnyFunctionType::Yield, 4> newYields;
+  for (const auto &yield : funcTy->getYields()) {
+    auto newYieldType = mapSignatureYieldType(ctx, yield.getType());
+    newYields.emplace_back(newYieldType, yield.getFlags());
   }
 
   // Map the result type.
@@ -4218,9 +5062,9 @@ static Type mapSignatureFunctionType(ASTContext &ctx, Type type,
   // Rebuild the resulting function type.
   if (auto genericFuncTy = dyn_cast<GenericFunctionType>(funcTy))
     return GenericFunctionType::get(genericFuncTy->getGenericSignature(),
-                                    newParams, resultTy, info);
+                                    newParams, newYields, resultTy, info);
 
-  return FunctionType::get(newParams, resultTy, info);
+  return FunctionType::get(newParams, newYields, resultTy, info);
 }
 
 OverloadSignature ValueDecl::getOverloadSignature() const {
@@ -4427,9 +5271,8 @@ void ValueDecl::setIsObjC(bool value) {
 }
 
 Identifier ExtensionDecl::getObjCCategoryName() const {
-  auto abiRole = ABIRoleInfo(this);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return abiRole.getCounterpart()->getObjCCategoryName();
+  if (auto *api = ABIRoleInfo(this).getAPICounterpart())
+    return api->getObjCCategoryName();
 
   // If there's an @objc attribute, it's authoritative. (ClangImporter
   // attaches one automatically.)
@@ -4601,9 +5444,11 @@ bool ValueDecl::isLocalCapture() const {
 }
 
 ArrayRef<ValueDecl *>
-ValueDecl::getSatisfiedProtocolRequirements(bool Sorted) const {
-  // Dig out the nominal type.
-  NominalTypeDecl *NTD = getDeclContext()->getSelfNominalTypeDecl();
+ValueDecl::getSatisfiedProtocolRequirements(bool Sorted,
+                                            NominalTypeDecl *NTD) const {
+  // Dig out the nominal type if needed.
+  if (!NTD)
+    NTD = getDeclContext()->getSelfNominalTypeDecl();
   if (!NTD || isa<ProtocolDecl>(NTD))
     return {};
 
@@ -4677,23 +5522,47 @@ void ValueDecl::setInterfaceType(Type type) {
 }
 
 StringRef ValueDecl::getCDeclName() const {
-  // Treat imported C functions as implicitly @_cdecl.
+  // Treat imported C and C++ functions as implicitly @_cdecl / @cxx.
   if (auto clangDecl = dyn_cast_or_null<clang::FunctionDecl>(getClangDecl())) {
-    if (clangDecl->getLanguageLinkage() == clang::CLanguageLinkage
+    if ((clangDecl->getLanguageLinkage() == clang::CLanguageLinkage ||
+         clangDecl->getLanguageLinkage() == clang::CXXLanguageLinkage)
           && clangDecl->getIdentifier())
       return clangDecl->getName();
+    // Operators have no identifier; use e.g. `operator==`.
+    if (clangDecl->getLanguageLinkage() == clang::CXXLanguageLinkage &&
+        clangDecl->isOverloadedOperator())
+      return importer::getCxxOperatorName(clangDecl->getOverloadedOperator());
   }
 
-  auto abiRole = ABIRoleInfo(this);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return abiRole.getCounterpart()->getCDeclName();
+  if (auto *api = ABIRoleInfo(this).getAPICounterpart())
+    return api->getCDeclName();
 
-  // Handle explicit cdecl attributes.
-  if (auto cdeclAttr = getAttrs().getAttribute<CDeclAttr>()) {
-    if (!cdeclAttr->Name.empty())
-      return cdeclAttr->Name;
-    else
-      return getBaseIdentifier().str();
+  // Handle explicit @c/@_cdecl and @cxx attributes. Both store an optional
+  // explicit name and fall back to the base identifier when it is empty.
+  auto nameOrBaseIdentifier = [&](StringRef name) -> StringRef {
+    return name.empty() ? getBaseIdentifier().str() : name;
+  };
+  if (auto cdeclAttr = getAttrs().getAttribute<CDeclAttr>())
+    return nameOrBaseIdentifier(cdeclAttr->Name);
+  if (auto cxxAttr = getAttrs().getAttribute<CxxDeclAttr>()) {
+    // A Swift operator implements the C++ operator of the same spelling.
+    if (cxxAttr->Name.empty() && isOperator())
+      return getASTContext()
+          .getIdentifier(("operator" + getBaseIdentifier().str()).str())
+          .str();
+    return nameOrBaseIdentifier(cxxAttr->Name);
+  }
+
+  // Handle @objc on a top-level function (SE-0495). The C symbol name is the
+  // optional @objc(name) argument, or the base identifier when omitted.
+  if (auto *FD = dyn_cast<FuncDecl>(this)) {
+    if (FD->isObjCGlobalFunction()) {
+      if (auto objcAttr = getAttrs().getAttribute<ObjCAttr>()) {
+        if (auto name = objcAttr->getName())
+          return name->getSelectorPieces().front().str();
+        return getBaseIdentifier().str();
+      }
+    }
   }
 
   return "";
@@ -4729,9 +5598,8 @@ ValueDecl::getObjCRuntimeName(bool skipIsObjCResolution) const {
 
 std::optional<ObjCSelector>
 Decl::getExplicitObjCName(bool allowInvalid) const {
-  auto abiRole = ABIRoleInfo(this);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return abiRole.getCounterpart()->getExplicitObjCName();
+  if (auto *api = ABIRoleInfo(this).getAPICounterpart())
+    return api->getExplicitObjCName();
 
   auto objcAttr = getAttrs().getAttribute<ObjCAttr>(allowInvalid);
   if (objcAttr && !objcAttr->isNameImplicit())
@@ -4816,6 +5684,11 @@ DeclABIRoleInfoRequest::evaluate(Evaluator &evaluator, Decl *decl) const {
 abi_role_detail::Storage abi_role_detail::computeStorage(Decl *decl) {
   ASSERT(decl);
 
+  // Imported declarations can't have an `@abi` attribute or be the ABI-only
+  // counterpart of one, so don't fill the request cache with them.
+  if (decl->hasClangNode())
+    return Storage(decl, ABIRole::Either);
+
   auto &ctx = decl->getASTContext();
 
   auto result = evaluateOrDefault(ctx.evaluator, DeclABIRoleInfoRequest{decl},
@@ -4834,7 +5707,7 @@ abi_role_detail::Storage abi_role_detail::computeStorage(Decl *decl) {
 }
 
 ABIRole::ABIRole(NLOptions opts)
-  : value(opts & NL_ABIProviding ? ProvidesABI : ProvidesAPI)
+  : value(opts.contains(NLFlags::ABIProviding) ? ProvidesABI : ProvidesAPI)
 { }
 
 VarDecl *PatternBindingDecl::
@@ -4888,7 +5761,8 @@ SourceLoc Decl::getAttributeInsertionLoc(bool forModifier) const {
   case DeclKind::MissingMember:
   case DeclKind::MacroExpansion:
   case DeclKind::BuiltinTuple:
-  case DeclKind::Using:
+  case DeclKind::FileDefault:
+  case DeclKind::HiddenTypeLayoutInfo:
     // These don't take attributes.
     return SourceLoc();
 
@@ -4963,20 +5837,8 @@ SourceLoc Decl::getAttributeInsertionLoc(bool forModifier) const {
 }
 
 bool ValueDecl::hasAttributeWithInlinableSemantics() const {
-  if (getAttrs().hasAttribute<InlinableAttr>())
-    return true;
-
-  // @inline(always) implies @inlinable on "public" (open, public, package)
-  // declarations.
-  AccessScope access =
-        getFormalAccessScope(nullptr, /*treatUsableFromInlineAsPublic*/false);
-  if (!access.isPublicOrPackage())
-    return false;
-
-  if (auto *inlineAttr = getAttrs().getAttribute<InlineAttr>()) {
-    if (inlineAttr && inlineAttr->getKind() == InlineKind::Always)
-      return true;
-  }
+  if (auto codeGenModel = getExplicitCodeGenerationModel())
+    return *codeGenModel == CodeGenerationModel::Inlinable;
 
   return false;
 }
@@ -4987,9 +5849,8 @@ bool ValueDecl::isUsableFromInline() const {
   assert(getFormalAccess() < AccessLevel::Public);
 
   // ABI decls share the access level of their API decl.
-  auto abiRole = ABIRoleInfo(this);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return abiRole.getCounterpart()->isUsableFromInline();
+  if (auto *api = ABIRoleInfo(this).getAPICounterpart())
+    return api->isUsableFromInline();
 
   if (getAttrs().hasAttribute<UsableFromInlineAttr>() ||
       isAlwaysEmittedIntoClient() ||
@@ -5273,10 +6134,37 @@ static AccessScope
 getAccessScopeForFormalAccess(const ValueDecl *VD,
                               AccessLevel formalAccess,
                               const DeclContext *useDC,
-                              bool treatUsableFromInlineAsPublic) {
+                              bool treatUsableFromInlineAsPublic,
+                              bool ignoreImportAccessLevel) {
   AccessLevel access = getAdjustedFormalAccess(VD, formalAccess, useDC,
                                                treatUsableFromInlineAsPublic);
   const DeclContext *resultDC = VD->getDeclContext();
+
+  // For a DeclContext that introduces a type or extends one,
+  // restrict `access` by that type's adjusted formal access and return
+  // the type's own enclosing DeclContext to continue walking. Returns
+  // nullptr for any other kind of context.
+  auto adjustForEnclosingType =
+      [&](const DeclContext *dc) -> const DeclContext * {
+    if (auto enclosing = dyn_cast<GenericTypeDecl>(dc)) {
+      access = std::min(access,
+                        getAdjustedFormalAccess(enclosing, useDC,
+                                                treatUsableFromInlineAsPublic));
+      return enclosing->getDeclContext();
+    }
+    if (auto ext = dyn_cast<ExtensionDecl>(dc)) {
+      // Just check the base type. If it's a constrained extension, Sema
+      // should have already enforced access more strictly.
+      auto *nominal = ext->getExtendedNominal();
+      if (!nominal || nominal->getParentModule() != ext->getParentModule())
+        return nullptr;
+      access =
+          std::min(access, getAdjustedFormalAccess(
+                               nominal, useDC, treatUsableFromInlineAsPublic));
+      return nominal->getDeclContext();
+    }
+    return nullptr;
+  };
 
   while (!resultDC->isModuleScopeContext()) {
     if (isa<TopLevelCodeDecl>(resultDC)) {
@@ -5287,24 +6175,20 @@ getAccessScopeForFormalAccess(const ValueDecl *VD,
     if (resultDC->isLocalContext() || access == AccessLevel::Private)
       return AccessScope(resultDC, /*private*/ true);
 
-    if (auto enclosingNominal = dyn_cast<GenericTypeDecl>(resultDC)) {
-      auto enclosingAccess =
-          getAdjustedFormalAccess(enclosingNominal, useDC,
-                                  treatUsableFromInlineAsPublic);
-      access = std::min(access, enclosingAccess);
-
-    } else if (auto enclosingExt = dyn_cast<ExtensionDecl>(resultDC)) {
-      // Just check the base type. If it's a constrained extension, Sema should
-      // have already enforced access more strictly.
-      if (auto nominal = enclosingExt->getExtendedNominal()) {
-        if (nominal->getParentModule() == enclosingExt->getParentModule()) {
-          auto nominalAccess =
-              getAdjustedFormalAccess(nominal, useDC,
-                                      treatUsableFromInlineAsPublic);
-          access = std::min(access, nominalAccess);
-        }
+    if (isa<GenericTypeDecl>(resultDC)) {
+      // Restrict by this nominal's access. The outer parent walk below
+      // will pick up any types that enclose it.
+      adjustForEnclosingType(resultDC);
+    } else if (isa<ExtensionDecl>(resultDC)) {
+      // Restrict by the extended nominal and any types that enclose it.
+      // Extensions are always at file scope, so the parent walk below would
+      // otherwise skip those types entirely. We don't redirect `resultDC` here,
+      // because `fileprivate` and `private` scopes must continue to resolve to
+      // the file containing the declaration, which may differ from the file
+      // containing the extended type.
+      for (const DeclContext *dc = adjustForEnclosingType(resultDC);
+           dc != nullptr; dc = adjustForEnclosingType(dc)) {
       }
-
     } else {
       llvm_unreachable("unknown DeclContext kind");
     }
@@ -5312,17 +6196,19 @@ getAccessScopeForFormalAccess(const ValueDecl *VD,
     resultDC = resultDC->getParent();
   }
 
-  auto localImportRestriction = VD->getImportAccessFrom(useDC);
-  if (localImportRestriction.has_value()) {
-    AccessLevel importAccessLevel =
-      localImportRestriction.value().accessLevel;
-    auto isVisible = access >= AccessLevel::Public ||
-      (access == AccessLevel::Package &&
-       useDC->getParentModule()->inSamePackage(resultDC->getParentModule()));
+  if (!ignoreImportAccessLevel) {
+    auto localImportRestriction = VD->getImportAccessFrom(useDC);
+    if (localImportRestriction.has_value()) {
+      AccessLevel importAccessLevel =
+        localImportRestriction.value().accessLevel;
+      auto isVisible = access >= AccessLevel::Public ||
+        (access == AccessLevel::Package &&
+         useDC->getParentModule()->inSamePackage(resultDC->getParentModule()));
 
-    if (access > importAccessLevel && isVisible) {
-      access = std::min(access, importAccessLevel);
-      resultDC = useDC->getParentSourceFile();
+      if (access > importAccessLevel && isVisible) {
+        access = std::min(access, importAccessLevel);
+        resultDC = useDC->getOutermostParentSourceFile();
+      }
     }
   }
 
@@ -5353,9 +6239,11 @@ getAccessScopeForFormalAccess(const ValueDecl *VD,
 
 AccessScope
 ValueDecl::getFormalAccessScope(const DeclContext *useDC,
-                                bool treatUsableFromInlineAsPublic) const {
+                                bool treatUsableFromInlineAsPublic,
+                                bool ignoreImportAccessLevel) const {
   return getAccessScopeForFormalAccess(this, getFormalAccess(), useDC,
-                                       treatUsableFromInlineAsPublic);
+                                       treatUsableFromInlineAsPublic,
+                                       ignoreImportAccessLevel);
 }
 
 /// Checks if \p VD may be used from \p useDC, taking \@testable imports into
@@ -5401,7 +6289,8 @@ static bool checkAccessUsingAccessScopes(const DeclContext *useDC,
 
   AccessScope accessScope = getAccessScopeForFormalAccess(
       VD, access, useDC,
-      /*treatUsableFromInlineAsPublic*/ includeInlineable);
+      /*treatUsableFromInlineAsPublic*/ includeInlineable,
+      /*ignoreImportAccessLevel*/ false);
   if (accessScope.getDeclContext() == useDC)
     return true;
   if (!AccessScope(useDC).isChildOf(accessScope))
@@ -5425,9 +6314,8 @@ static bool checkAccessUsingAccessScopes(const DeclContext *useDC,
 static bool
 isObjCMemberImplementation(const ValueDecl *VD,
                            llvm::function_ref<AccessLevel()> getAccessLevel) {
-  auto abiRole = ABIRoleInfo(VD);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return isObjCMemberImplementation(abiRole.getCounterpart(), getAccessLevel);
+  if (auto *api = ABIRoleInfo(VD).getAPICounterpart())
+    return isObjCMemberImplementation(api, getAccessLevel);
 
   if (auto ED = dyn_cast<ExtensionDecl>(VD->getDeclContext()))
     if (ED->isObjCImplementation() && !isa<TypeDecl>(VD)) {
@@ -5465,11 +6353,23 @@ static bool checkAccess(const DeclContext *useDC, const ValueDecl *VD,
   // If this is an @_objcImplementation member implementation, and we aren't in
   // a context where we would access its storage directly, forbid access. Name
   // lookups will instead find and use the matching interface decl.
+  //
+  // Exception: a Safe Foreign Function Implementation (SafeFFImpl) remains
+  // callable from Swift. Its C entry point is a separate, generated
+  // `@_AddSafeFFImplPeer` peer that calls into the Swift function.
+  //
   // FIXME: Passing `true` for `isAccessOnSelf` may cause false positives.
+  //
+  // `isSafeFFImpl()` can only be true for an `@implementation`, so test it
+  // *after* the `@implementation` guards: in the common case it is never
+  // evaluated, avoiding a redundant walk of the attribute list on every lookup
+  // result.
+  auto *AFD = dyn_cast<AbstractFunctionDecl>(VD);
   if ((VD->isObjCImplementation() ||
-         isObjCMemberImplementation(VD, getAccessLevel)) &&
-      VD->getAccessSemanticsFromContext(useDC, /*isAccessOnSelf=*/true)
-          != AccessSemantics::DirectToStorage)
+       isObjCMemberImplementation(VD, getAccessLevel)) &&
+      !(AFD && AFD->isSafeFFImpl()) &&
+      VD->getAccessSemanticsFromContext(useDC, /*isAccessOnSelf=*/true) !=
+          AccessSemantics::DirectToStorage)
     return false;
 
   if (VD->getASTContext().isAccessControlDisabled())
@@ -5560,7 +6460,8 @@ static bool checkAccess(const DeclContext *useDC, const ValueDecl *VD,
 
 bool ValueDecl::isMoreVisibleThan(ValueDecl *other) const {
   auto scope = getFormalAccessScope(/*UseDC=*/nullptr,
-                                    /*treatUsableFromInlineAsPublic=*/true);
+                                    /*treatUsableFromInlineAsPublic=*/true,
+                                    /*ignoreImportAccessLevel=*/false);
 
   // 'other' may have come from a @testable import, so we need to upgrade it's
   // visibility to public here. That is not the same as whether 'other' is
@@ -5568,7 +6469,8 @@ bool ValueDecl::isMoreVisibleThan(ValueDecl *other) const {
   // differently in that case.
   auto otherScope =
       other->getFormalAccessScope(getDeclContext(),
-                                  /*treatUsableFromInlineAsPublic=*/true);
+                                  /*treatUsableFromInlineAsPublic=*/true,
+                                  /*ignoreImportAccessLevel=*/false);
 
   if (scope.isPublic())
     return !otherScope.isPublic();
@@ -5587,8 +6489,16 @@ bool ValueDecl::isAccessibleFrom(const DeclContext *useDC,
                      [&]() { return getFormalAccess(); });
 }
 
+ModuleDecl *Decl::getModuleContextForImportAccess() const {
+  auto *module = getModuleContext();
+  if (!module->isClangBridgingHeaderImportModule() ||
+      isa_and_nonnull<clang::NamespaceDecl>(getClangDecl()))
+    return module;
+  return getModuleContextForNameLookup();
+}
+
 ImportAccessLevel Decl::getImportAccessFrom(const DeclContext *useDC) const {
-  ModuleDecl *Mod = getModuleContext();
+  ModuleDecl *Mod = getModuleContextForImportAccess();
   if (useDC && useDC->getParentModule() != Mod) {
     if (auto useSF = useDC->getParentSourceFile()) {
       return useSF->getImportAccessLevel(Mod);
@@ -5755,6 +6665,16 @@ int TypeDecl::compare(const TypeDecl *type1, const TypeDecl *type2) {
       return result;
   }
 
+  // Prefer non-reparentable protocols.
+  if (auto *proto1 = dyn_cast<ProtocolDecl>(type1)) {
+    if (auto *proto2 = dyn_cast<ProtocolDecl>(type2)) {
+      auto rp1 = proto1->getAttrs().hasAttribute<ReparentableAttr>();
+      auto rp2 = proto2->getAttrs().hasAttribute<ReparentableAttr>();
+      if (rp1 != rp2)
+        return int(rp1) < int(rp2) ? -1 : +1;
+    }
+  }
+
   if (int result = type1->getBaseIdentifier().str().compare(
                                   type2->getBaseIdentifier().str()))
     return result;
@@ -5771,7 +6691,8 @@ bool NominalTypeDecl::isFormallyResilient() const {
   // Private and (unversioned) internal types always have a
   // fixed layout.
   if (!getFormalAccessScope(/*useDC=*/nullptr,
-                            /*treatUsableFromInlineAsPublic=*/true).isPublicOrPackage())
+                            /*treatUsableFromInlineAsPublic=*/true,
+                            /*ignoreImportAccessLevel=*/false).isPublicOrPackage())
     return false;
 
   // Check for an explicit @_fixed_layout or @frozen attribute.
@@ -5789,6 +6710,11 @@ bool NominalTypeDecl::isFormallyResilient() const {
   if ((isa<EnumDecl>(this) || isa<ProtocolDecl>(this)) && isObjC())
     return false;
 
+  // A COM interface's IID fixes its requirements across module versions.
+  if (auto *protocol = dyn_cast<ProtocolDecl>(this);
+      protocol && protocol->isCOMInterface())
+    return false;
+
   // Otherwise, the declaration behaves as if it was accessed via indirect
   // "resilient" interfaces, even if the module is not built with resilience.
   return true;
@@ -5800,20 +6726,82 @@ bool NominalTypeDecl::isResilient() const {
   return getModuleContext()->isResilient();
 }
 
+bool NominalTypeDecl::isBackDeployedIntoClient() const {
+  if (!isa<StructDecl>(this) && !isa<EnumDecl>(this))
+    return false;
+
+  // The module being compiled provides its own types. This checks the
+  // module itself rather than ASTContext::MainModule, which isn't set by every
+  // client of the compiler that generates code, such as LLDB's expression
+  // evaluator.
+  if (getModuleContext()->isMainModule())
+    return false;
+
+  if (!isBackDeployed())
+    return false;
+
+  // If the deployment targets guarantee that the type's module provides the
+  // type, on the primary target and on any target variant, use that module's
+  // definition.
+  auto query = getBackDeploymentAvailabilityQuery();
+  return query && !query->isAlwaysTrueForDeploymentTargets(getASTContext());
+}
+
+bool NominalTypeDecl::emitsConformanceIntoClient(
+    const DeclContext *conformanceDC) const {
+  if (!isBackDeployedIntoClient())
+    return false;
+
+  if (conformanceDC->getParentModule() != getParentModule())
+    return false;
+
+  // A conformance in an extension that is only available where the type's
+  // module provides the type isn't back-deployed with the type.
+  if (auto *ext = dyn_cast<ExtensionDecl>(conformanceDC))
+    if (auto attrAndRange = getBackDeployedAttrAndRange())
+      if (ext->isOnlyAvailableWithinBackDeployedRange(attrAndRange->second))
+        return false;
+
+  return true;
+}
+
 bool NominalTypeDecl::isStrictlyResilient() const {
   return isResilient() && !getModuleContext()->allowNonResilientAccess();
 }
 
-DestructorDecl *NominalTypeDecl::getValueTypeDestructor() {
-  if (!isa<StructDecl>(this) && !isa<EnumDecl>(this)) {
-    return nullptr;
+bool NominalTypeDecl::hasValueTypeDestructor() const {
+  // Fast path: we already checked.
+  if (auto cached = getCachedValueTypeDestructor())
+    return *cached;
+
+  // Otherwise, do the lookup, which updates the cached bit for next time.
+  return getValueTypeDestructor() != nullptr;
+}
+
+DestructorDecl *NominalTypeDecl::getValueTypeDestructor() const {
+  bool needsUpdate = true;
+
+  if (auto cached = getCachedValueTypeDestructor()) {
+    // Skip everything else if we know we don't have a destructor.
+    if (!*cached)
+      return nullptr;
+
+    needsUpdate = false;
   }
-  
-  auto found = lookupDirect(DeclBaseName::createDestructor());
-  if (found.size() != 1) {
-    return nullptr;
-  }
-  return cast<DestructorDecl>(found[0]);
+
+  NominalTypeDecl *nominalDecl = const_cast<NominalTypeDecl *>(this);
+
+  // We might have a destructor, go check.
+  DestructorDecl *result = nullptr;
+  auto found = nominalDecl->lookupDirect(DeclBaseName::createDestructor());
+  if (found.size() == 1)
+    result = cast<DestructorDecl>(found[0]);
+
+  ASSERT(needsUpdate || result != nullptr && "Where did my destructor go?");
+  if (needsUpdate)
+    nominalDecl->setCachedValueTypeDestructor(result != nullptr);
+
+  return result;
 }
 
 static bool isOriginallyDefinedIn(const Decl *D, const ModuleDecl* MD) {
@@ -5910,7 +6898,7 @@ static Type computeNominalType(NominalTypeDecl *decl, DeclTypeKind kind) {
         args.push_back(argTy);
       }
 
-      return BoundGenericType::get(decl, ParentTy, args);
+      return NominalType::get(decl, ParentTy, args, ctx);
     }
     }
 
@@ -6087,6 +7075,16 @@ GenericTypeDecl::GenericTypeDecl(DeclKind K, DeclContext *DC,
                                  GenericParamList *GenericParams) :
     GenericContext(DeclContextKind::GenericTypeDecl, DC, GenericParams),
     TypeDecl(K, DC, name, nameLoc, inherited) {}
+
+bool GenericTypeDecl::isGenericOrUnboundTypeAlias() const {
+  if (hasGenericParamList())
+    return true;
+
+  if (auto *typeAliasDecl = dyn_cast<TypeAliasDecl>(this))
+    return typeAliasDecl->getUnderlyingType()->is<UnboundGenericType>();
+
+  return false;
+}
 
 TypeAliasDecl::TypeAliasDecl(SourceLoc TypeAliasLoc, SourceLoc EqualLoc,
                              Identifier Name, SourceLoc NameLoc,
@@ -6369,7 +7367,6 @@ AssociatedTypeDecl::getOverriddenDecls() const {
   return assocTypes;
 }
 
-namespace {
 static AssociatedTypeDecl *getAssociatedTypeAnchor(
                       const AssociatedTypeDecl *ATD,
                       llvm::SmallSet<const AssociatedTypeDecl *, 8> &searched) {
@@ -6393,7 +7390,6 @@ static AssociatedTypeDecl *getAssociatedTypeAnchor(
   }
 
   return bestAnchor;
-}
 }
 
 AssociatedTypeDecl *AssociatedTypeDecl::getAssociatedTypeAnchor() const {
@@ -6507,13 +7503,6 @@ void NominalTypeDecl::synthesizeSemanticMembersIfNeeded(DeclName member) {
   auto baseName = member.getBaseName();
   auto &Context = getASTContext();
 
-  // For a distributed actor `id` and `actorSystem` can be synthesized without
-  // causing cycles so do them above the cycle guard.
-  if (member.isSimpleName(Context.Id_id))
-    (void)getDistributedActorIDProperty();
-  if (member.isSimpleName(Context.Id_actorSystem))
-    (void)getDistributedActorSystemProperty();
-
   // Silently break cycles here because we can't be sure when and where a
   // request to synthesize will come from yet.
   // FIXME: rdar://56844567
@@ -6529,7 +7518,10 @@ void NominalTypeDecl::synthesizeSemanticMembersIfNeeded(DeclName member) {
 
   if (member.isSimpleName() && !baseName.isSpecial()) {
     if (baseName.getIdentifier() == Context.Id_CodingKeys) {
-      action.emplace(ImplicitMemberAction::ResolveCodingKeys);
+      // Only request CodingKeys synthesis if no explicit CodingKeys exists.
+      // lookupDirect does not trigger synthesis, so this is safe from cycles.
+      if (lookupDirect(DeclName(Context.Id_CodingKeys)).empty())
+        action.emplace(ImplicitMemberAction::ResolveCodingKeys);
     }
   } else {
     auto argumentNames = member.getArgumentNames();
@@ -6574,7 +7566,7 @@ NominalTypeDecl::getExecutorOwnedEnqueueFunction() const {
   llvm::SmallVector<ValueDecl *, 2> results;
   lookupQualified(getSelfNominalTypeDecl(),
                   DeclNameRef(C.Id_enqueue),
-                  getLoc(), NL_ProtocolMembers,
+                  getLoc(), NLFlags::ProtocolMembers,
                   results);
 
   for (auto candidate: results) {
@@ -6613,7 +7605,7 @@ NominalTypeDecl::getExecutorLegacyOwnedEnqueueFunction() const {
   llvm::SmallVector<ValueDecl *, 2> results;
   lookupQualified(getSelfNominalTypeDecl(),
                   DeclNameRef(C.Id_enqueue),
-                  getLoc(), NL_ProtocolMembers,
+                  getLoc(), NLFlags::ProtocolMembers,
                   results);
 
   for (auto candidate: results) {
@@ -6652,7 +7644,7 @@ NominalTypeDecl::getExecutorLegacyUnownedEnqueueFunction() const {
   llvm::SmallVector<ValueDecl *, 2> results;
   lookupQualified(getSelfNominalTypeDecl(),
                   DeclNameRef(C.Id_enqueue),
-                  getLoc(), NL_ProtocolMembers,
+                  getLoc(), NLFlags::ProtocolMembers,
                   results);
 
   for (auto candidate: results) {
@@ -6674,6 +7666,29 @@ NominalTypeDecl::getExecutorLegacyUnownedEnqueueFunction() const {
   }
 
   return nullptr;
+}
+
+bool AbstractFunctionDecl::isUnstructuredTaskFactory() const {
+  auto &C = getASTContext();
+
+  auto *dc = getDeclContext();
+  if (!dc)
+    return false;
+  auto *nominal = dc->getSelfNominalTypeDecl();
+  if (!nominal)
+    return false;
+
+  if (nominal->getName() != C.Id_Task ||
+      dc->getParentModule()->getName() != C.Id_Concurrency)
+    return false;
+
+  if (isa<ConstructorDecl>(this)) // Task.init
+    return true;
+
+  auto baseName = getBaseName();
+  return baseName.getIdentifier() == C.Id_detached ||
+         baseName.getIdentifier() == C.Id_immediate ||
+         baseName.getIdentifier() == C.Id_immediateDetached;
 }
 
 ClassDecl::ClassDecl(SourceLoc ClassLoc, Identifier Name, SourceLoc NameLoc,
@@ -6816,6 +7831,17 @@ bool ClassDecl::isIncompatibleWithWeakReferences() const {
   return false;
 }
 
+bool ClassDecl::canSuppressInvertible(InvertibleProtocolKind ip) const {
+  switch (ip) {
+  case InvertibleProtocolKind::Copyable:
+    return getASTContext().LangOpts.hasFeature(Feature::MoveOnlyClasses);
+  case InvertibleProtocolKind::Escapable:
+  case InvertibleProtocolKind::Deinitable:
+    return false;
+  }
+  llvm_unreachable("unhandled InvertibleProtocolKind");
+}
+
 bool ClassDecl::inheritsSuperclassInitializers() const {
   // If there's no superclass, there's nothing to inherit.
   if (!getSuperclassDecl())
@@ -6954,9 +7980,8 @@ static StringRef mangleObjCRuntimeName(const NominalTypeDecl *nominal,
 
 StringRef ClassDecl::getObjCRuntimeName(
                        llvm::SmallVectorImpl<char> &buffer) const {
-   auto abiRole = ABIRoleInfo(this);
-   if (!abiRole.providesAPI() && abiRole.getCounterpart())
-     return abiRole.getCounterpart()->getObjCRuntimeName(buffer);
+  if (auto *api = ABIRoleInfo(this).getAPICounterpart())
+    return api->getObjCRuntimeName(buffer);
 
   // If there is a Clang declaration, use it's runtime name.
   if (auto objcClass
@@ -6983,6 +8008,20 @@ ArtificialMainKind Decl::getArtificialMainKind() const {
   if (isa<FuncDecl>(this))
     return ArtificialMainKind::TypeMain;
   llvm_unreachable("type has no @Main attr?!");
+}
+
+bool Decl::canSupportBorrowAccessors() const {
+  if (isa<StructDecl>(this) || isa<EnumDecl>(this) || isa<ClassDecl>(this)) {
+    return true;
+  }
+  if (auto *extension = dyn_cast<ExtensionDecl>(this)) {
+    auto *extendedNominal = extension->getExtendedNominal();
+    if (extendedNominal && extendedNominal->canSupportBorrowAccessors()) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 static bool isOverridingDecl(const ValueDecl *Derived,
@@ -7066,31 +8105,64 @@ bool ClassDecl::isForeignReferenceType() const {
   if (!clangRecordDecl)
     return false;
 
-  // `importerImpl` is set to nullptr here to avoid diagnostics during this
-  // CxxRecordSemantics evaluation.
-  CxxRecordSemanticsKind kind = evaluateOrDefault(
-      getASTContext().evaluator,
-      CxxRecordSemantics({clangRecordDecl, getASTContext(), nullptr}), {});
-  return kind == CxxRecordSemanticsKind::Reference;
+  auto info =
+      evaluateOrDefault(getASTContext().evaluator,
+                        ForeignReferenceTypeInfoRequest({clangRecordDecl}), {});
+  return info.isReference();
 }
 
 bool ClassDecl::hasRefCountingAnnotations() const {
-  return evaluateOrDefault(getASTContext().evaluator,
-                           CustomRefCountingOperation(
-                               {this, CustomRefCountingOperationKind::release}),
-                           {})
-             .kind != CustomRefCountingOperationResult::immortal;
+  auto *RD = dyn_cast_or_null<clang::RecordDecl>(getClangDecl());
+  if (!RD)
+    return false;
+
+  // A shared (non-immortal) reference type uses custom retain/release.
+  auto info =
+      evaluateOrDefault(getASTContext().evaluator,
+                        ForeignReferenceTypeInfoRequest({RD}), {});
+  return info.isReference() && !info.isImmortal();
+}
+
+ClassDecl *ClassDecl::getForeignReferenceSuperclassOrSelf() const {
+  for (auto cls = const_cast<ClassDecl *>(this); cls;
+       cls = cls->getSuperclassDecl()) {
+    if (cls->isForeignReferenceType())
+      return cls;
+  }
+  return nullptr;
 }
 
 ReferenceCounting ClassDecl::getObjectModel() const {
-  if (isForeignReferenceType())
-    return hasRefCountingAnnotations() ? ReferenceCounting::Custom
-                                       : ReferenceCounting::None;
+  if (auto frtBase = getForeignReferenceSuperclassOrSelf())
+    return frtBase->hasRefCountingAnnotations() ? ReferenceCounting::Custom
+                                                : ReferenceCounting::None;
 
   if (checkAncestry(AncestryFlags::ObjCObjectModel))
     return ReferenceCounting::ObjC;
 
   return ReferenceCounting::Native;
+}
+
+const COMDeclInfo *NominalTypeDecl::getCOMDeclInfo() const {
+  // COM is only in play when the experimental interop is enabled; keep the
+  // common case free and never touch the evaluator cache for it.
+  if (!getASTContext().LangOpts.EnableCOMInterop)
+    return nullptr;
+
+  auto *mutableThis = const_cast<NominalTypeDecl *>(this);
+  return evaluateOrDefault(getASTContext().evaluator,
+                           COMDeclInfoRequest{mutableThis}, nullptr);
+}
+
+const COMInterfaceHierarchy *ProtocolDecl::getCOMInterfaceHierarchy() const {
+  // Preserve the non-COM fast path and, in particular, do not make early COM
+  // identity lookup resolve protocol inheritance.
+  if (!isCOMInterface())
+    return nullptr;
+
+  auto *mutableThis = const_cast<ProtocolDecl *>(this);
+  return evaluateOrDefault(getASTContext().evaluator,
+                           COMInterfaceHierarchyRequest{mutableThis}, nullptr);
 }
 
 EnumCaseDecl *EnumCaseDecl::create(SourceLoc CaseLoc,
@@ -7187,7 +8259,8 @@ bool EnumDecl::isFormallyExhaustive(const DeclContext *useDC) const {
 
   // Non-public, non-versioned enums are always exhaustive.
   AccessScope accessScope = getFormalAccessScope(/*useDC*/ nullptr,
-                                                 /*respectVersioned*/ true);
+                                                 /*treatUsableFromInlineAsPublic*/ true,
+                                                 /*ignoreImportAccessLevel*/ false);
   if (!accessScope.isPublicOrPackage())
     return true;
 
@@ -7305,6 +8378,13 @@ ArrayRef<ProtocolDecl *> ProtocolDecl::getAllInheritedProtocols() const {
   return evaluateOrDefault(getASTContext().evaluator,
                            AllInheritedProtocolsRequest{mutThis},
                            {});
+}
+
+ArrayRef<ReparentingProtocolsRequest::Result>
+ProtocolDecl::getReparentingProtocols() const {
+  auto *mutThis = const_cast<ProtocolDecl *>(this);
+  return evaluateOrDefault(getASTContext().evaluator,
+                           ReparentingProtocolsRequest{mutThis}, {});
 }
 
 ArrayRef<AssociatedTypeDecl *>
@@ -7457,14 +8537,13 @@ ArrayRef<AssociatedTypeDecl *>
 ProtocolDecl::getPrimaryAssociatedTypes() const {
   return evaluateOrDefault(getASTContext().evaluator,
     PrimaryAssociatedTypesRequest{const_cast<ProtocolDecl *>(this)},
-    nullptr);
+    ArrayRef<AssociatedTypeDecl *>());
 }
 
 StringRef ProtocolDecl::getObjCRuntimeName(
                           llvm::SmallVectorImpl<char> &buffer) const {
-   auto abiRole = ABIRoleInfo(this);
-   if (!abiRole.providesAPI() && abiRole.getCounterpart())
-     return abiRole.getCounterpart()->getObjCRuntimeName(buffer);
+  if (auto *api = ABIRoleInfo(this).getAPICounterpart())
+    return api->getObjCRuntimeName(buffer);
 
   // If there is an 'objc' attribute with a name, use that name.
   if (auto objc = getAttrs().getAttribute<ObjCAttr>()) {
@@ -7569,7 +8648,9 @@ void ProtocolDecl::computeKnownProtocolKind() const {
       !module->getName().is("Foundation") &&
       !module->getName().is("_Differentiation") &&
       !module->getName().is("_Concurrency") &&
-      !module->getName().is("Distributed")) {
+      !module->getName().is("Distributed") && 
+      !module->getName().is("Cxx") &&
+      !module->getName().is("COM")) {
     const_cast<ProtocolDecl *>(this)->Bits.ProtocolDecl.KnownProtocol = 1;
     return;
   }
@@ -7635,7 +8716,7 @@ bool ProtocolDecl::hasCircularInheritedProtocols() const {
 
 /// Returns a descriptive name for the given accessor/addressor kind.
 StringRef swift::getAccessorNameForDiagnostic(AccessorKind accessorKind,
-                                              bool article, bool underscored) {
+                                              bool article, bool legacy) {
   switch (accessorKind) {
   case AccessorKind::Get:
     return article ? "a getter" : "getter";
@@ -7671,10 +8752,20 @@ StringRef swift::getAccessorNameForDiagnostic(AccessorKind accessorKind,
 
 StringRef swift::getAccessorNameForDiagnostic(AccessorDecl *accessor,
                                               bool article,
-                                              std::optional<bool> underscored) {
+                                              std::optional<bool> legacy) {
+  auto kind = accessor->getAccessorKind();
+  // A yield_once_2 coroutine accessor that the user spelled with the
+  // underscored keyword (`_read`/`_modify`) should be named with that spelling
+  // in diagnostics rather than as `yielding borrow`/`yielding mutate`.
+  if (accessor->isSpelledWithLegacyCoroutineSyntax()) {
+    if (kind == AccessorKind::YieldingBorrow)
+      kind = AccessorKind::Read;
+    else if (kind == AccessorKind::YieldingMutate)
+      kind = AccessorKind::Modify;
+  }
   return getAccessorNameForDiagnostic(
-      accessor->getAccessorKind(), article,
-      underscored.value_or(accessor->getASTContext().LangOpts.hasFeature(
+      kind, article,
+      legacy.value_or(accessor->getASTContext().LangOpts.hasFeature(
           Feature::CoroutineAccessors)));
 }
 
@@ -7702,8 +8793,7 @@ void AbstractStorageDecl::setImplInfo(StorageImplInfo implInfo) {
 
   if (isImplicit()) {
     if (!LazySemanticInfo.HasStorageComputed) {
-      LazySemanticInfo.HasStorageComputed = true;
-      LazySemanticInfo.HasStorage = implInfo.hasStorage();
+      setHasStorage(implInfo.hasStorage());
     } else {
       assert(LazySemanticInfo.HasStorage == implInfo.hasStorage());
     }
@@ -7886,7 +8976,8 @@ AccessScope
 AbstractStorageDecl::getSetterFormalAccessScope(const DeclContext *useDC,
                                     bool treatUsableFromInlineAsPublic) const {
   return getAccessScopeForFormalAccess(this, getSetterFormalAccess(), useDC,
-                                       treatUsableFromInlineAsPublic);
+                                       treatUsableFromInlineAsPublic,
+                                       /*ignoreImportAccessLevel*/ false);
 }
 
 void AbstractStorageDecl::setComputedSetter(AccessorDecl *setter) {
@@ -7940,9 +9031,8 @@ getNameFromObjcAttribute(const ObjCAttr *attr, DeclName preferredName) {
 
 ObjCSelector
 AbstractStorageDecl::getObjCGetterSelector(Identifier preferredName) const {
-   auto abiRole = ABIRoleInfo(this);
-   if (!abiRole.providesAPI() && abiRole.getCounterpart())
-     return abiRole.getCounterpart()->getObjCGetterSelector(preferredName);
+  if (auto *api = ABIRoleInfo(this).getAPICounterpart())
+    return api->getObjCGetterSelector(preferredName);
 
   // If the getter has an @objc attribute with a name, use that.
   if (auto getter = getAccessor(AccessorKind::Get)) {
@@ -7974,9 +9064,8 @@ AbstractStorageDecl::getObjCGetterSelector(Identifier preferredName) const {
 
 ObjCSelector
 AbstractStorageDecl::getObjCSetterSelector(Identifier preferredName) const {
-   auto abiRole = ABIRoleInfo(this);
-   if (!abiRole.providesAPI() && abiRole.getCounterpart())
-     return abiRole.getCounterpart()->getObjCSetterSelector(preferredName);
+  if (auto *api = ABIRoleInfo(this).getAPICounterpart())
+    return api->getObjCSetterSelector(preferredName);
 
   // If the setter has an @objc attribute with a name, use that.
   auto setter = getAccessor(AccessorKind::Set);
@@ -8071,13 +9160,14 @@ static StorageMutability storageIsMutable(bool isMutable) {
 StorageMutability
 VarDecl::mutability(const DeclContext *UseDC,
                     std::optional<const DeclRefExpr *> base) const {
-  // Parameters are settable or not depending on their ownership convention.
-  if (auto *PD = dyn_cast<ParamDecl>(this))
-    return storageIsMutable(!PD->isImmutableInFunctionBody());
+  // Parameters are settable or not depending on their ownership convention
+  // and their type.
+  if (isa<ParamDecl>(this))
+    return storageIsMutable(!isImmutable());
 
   // If this is a 'var' decl, then we're settable if we have storage or a
   // setter.
-  if (!isLet()) {
+  if (!isImmutable()) {
     if (hasInitAccessor()) {
       if (auto *ctor = dyn_cast_or_null<ConstructorDecl>(UseDC)) {
         // If we're referencing 'self.', it's mutable.
@@ -8478,16 +9568,12 @@ static bool isMemberwiseInitExcludedVar(const VarDecl *VD,
   auto &ctx = VD->getASTContext();
 
   // For property wrappers, the property must be at least internal. This
-  // predates 'ExcludePrivateFromMemberwiseInit'.
+  // predates SE-0502.
   if (VD->hasAttachedPropertyWrapper()) {
     minAccess.emplace(AccessLevel::Internal);
-  } else {
+  } else if (initKind == MemberwiseInitKind::Compatibility) {
     // We don't exclude private VarDecls for the compatibility overload.
-    if (initKind == MemberwiseInitKind::Compatibility)
-      return false;
-    // Must have the feature enabled.
-    if (!ctx.LangOpts.hasFeature(Feature::ExcludePrivateFromMemberwiseInit))
-      return false;
+    return false;
   }
 
   if (!minAccess) {
@@ -8561,15 +9647,33 @@ bool VarDecl::isMemberwiseInitialized(
   return true;
 }
 
+bool VarDecl::isNonEscapingFunction() const {
+  if (auto *PD = dyn_cast<ParamDecl>(this); PD && PD->isInOut())
+    return false;
+  auto *fnType = getInterfaceType()->getAs<AnyFunctionType>();
+  return fnType && fnType->isNoEscape();
+}
+
+bool VarDecl::isImmutable() const {
+  if (isLet())
+    return true;
+
+  // A parameter that holds a non-escaping noncopyable function is implicitly
+  // consuming. However, a binding holding a non-escaping closure may not be
+  // re-assigned, so the parameter is still immutable in this case.
+  auto *PD = dyn_cast<ParamDecl>(this);
+  if (!PD || !PD->isNonEscapingFunction())
+    return false;
+  return PD->getInterfaceType()
+      ->castTo<AnyFunctionType>()
+      ->hasCalledAtMostOnceSemantics();
+}
+
 bool VarDecl::isLet() const {
-  // An awful hack that stabilizes the value of 'isLet' for ParamDecl instances.
-  //
-  // All of the callers in SIL are actually looking for the semantic
-  // "is immutable" predicate (present on ParamDecl) and should be migrated to
-  // a high-level request. Once this is done, all callers of the introducer and
-  // specifier setters can be removed.
+  // The introducer of a ParamDecl is only updated once its specifier is
+  // computed, so ask for the specifier instead.
   if (auto *PD = dyn_cast<ParamDecl>(this)) {
-    return PD->isImmutableInFunctionBody();
+    return ParamDecl::isSpecifierImmutableInFunctionBody(PD->getSpecifier());
   }
   return getIntroducer() == Introducer::Let
     || getIntroducer() == Introducer::Borrowing;
@@ -8654,6 +9758,52 @@ ParamDecl::Specifier ParamDecl::getSpecifier() const {
   return evaluateOrDefault(ctx.evaluator,
                            ParamSpecifierRequest{mutableThis},
                            ParamDecl::Specifier::Default);
+}
+
+std::optional<LoweredOwnership> VarDecl::getBindingOwnership() const {
+  switch (getIntroducer()) {
+  case Introducer::Let:
+    // `let` defaults to the prevailing ownership of the match.
+    return std::nullopt;
+
+  case Introducer::Var:
+    // If the variable's type is copyable, then we can bind the variable by
+    // copying without requiring more than a borrow of the original.
+    // FIXME: An explicit `consuming` binding kind consumes regardless of
+    // type.
+    if (!hasInterfaceType() || getTypeInContext()->isCopyable())
+      return std::nullopt;
+
+    // Noncopyable `var` consumes the bound value to move it into a new
+    // independent variable.
+    return LoweredOwnership::Owned;
+
+  case Introducer::InOut:
+    // `inout` bindings modify the value in-place.
+    return LoweredOwnership::InOut;
+
+  case Introducer::Borrowing:
+    // `borrow` bindings borrow parts of the value in-place.
+    return LoweredOwnership::Shared;
+  }
+  llvm_unreachable("bad introducer");
+}
+
+LoweredOwnership ParamDecl::getLoweredOwnership() const {
+  auto *dc = getDeclContext();
+  auto ownership = getValueOwnership();
+  if (auto *closure = dyn_cast<AbstractClosureExpr>(dc)) {
+    auto params = closure->getParameters()->getArray();
+    auto found = llvm::find(params, this);
+    auto closureType = closure->getType();
+    if (auto *fnType =
+            closureType ? closureType->getAs<AnyFunctionType>() : nullptr;
+        fnType && found != params.end())
+      ownership =
+          fnType->getParams()[found - params.begin()].getValueOwnership();
+  }
+  return swift::getLoweredOwnership(
+      ownership, dyn_cast<AbstractFunctionDecl>(dc), isSelfParameter());
 }
 
 LifetimeAnnotation ParamDecl::getLifetimeAnnotation() const {
@@ -8963,9 +10113,8 @@ Type VarDecl::getPropertyWrapperInitValueInterfaceType() const {
 }
 
 Identifier VarDecl::getObjCPropertyName() const {
-   auto abiRole = ABIRoleInfo(this);
-   if (!abiRole.providesAPI() && abiRole.getCounterpart())
-     return abiRole.getCounterpart()->getObjCPropertyName();
+  if (auto *api = ABIRoleInfo(this).getAPICounterpart())
+    return api->getObjCPropertyName();
 
   if (auto attr = getAttrs().getAttribute<ObjCAttr>()) {
     if (auto name = attr->getName())
@@ -9248,9 +10397,9 @@ void ParamDecl::setTypeRepr(TypeRepr *repr) {
         continue;
       }
 
-      if (auto *callerIsolated =
-              dyn_cast<CallerIsolatedTypeRepr>(unwrappedType)) {
-        unwrappedType = callerIsolated->getBase();
+      if (auto *nonsending =
+              dyn_cast<NonisolatedNonsendingTypeRepr>(unwrappedType)) {
+        unwrappedType = nonsending->getBase();
         continue;
       }
 
@@ -9304,7 +10453,17 @@ Type DeclContext::getSelfInterfaceType() const {
     if (auto *builtinTupleDecl = dyn_cast<BuiltinTupleDecl>(nominalDecl))
       return builtinTupleDecl->getTupleSelfType(dyn_cast<ExtensionDecl>(this));
 
-    if (isa<ProtocolDecl>(nominalDecl)) {
+    if (auto *proto = dyn_cast<ProtocolDecl>(nominalDecl)) {
+      // For metatype extensions, Self is the metatype of the existential
+      // type.  Members are instance members of the metatype, so their self
+      // parameter has type (any P).Type.
+      for (auto *dc = this; dc; dc = dc->getParent()) {
+        if (dc->isMetatypeExtension())
+          return MetatypeType::get(proto->getDeclaredExistentialType());
+        if (isa<ExtensionDecl>(dc) || isa<NominalTypeDecl>(dc))
+          break;
+      }
+
       auto *genericParams = nominalDecl->getGenericParams();
       return genericParams->getParams().front()
           ->getDeclaredInterfaceType();
@@ -9389,10 +10548,8 @@ Type ParamDecl::getVarargBaseTy(Type VarArgT) {
   TypeBase *T = VarArgT.getPointer();
   if (auto *AT = dyn_cast<VariadicSequenceType>(T))
     return AT->getBaseType();
-  if (auto *BGT = dyn_cast<BoundGenericType>(T)) {
-    // It's the stdlib Array<T>.
-    return BGT->getGenericArgs()[0];
-  }
+  if (T->isArray())
+    return T->castTo<NominalType>()->getGenericArgs()[0];
   return T;
 }
 
@@ -9416,7 +10573,8 @@ AnyFunctionType::Param ParamDecl::toFunctionParam(Type type) const {
       type, isVariadic(), isAutoClosure(), isNonEphemeral(), getSpecifier(),
       isIsolated(), /*isNoDerivative*/ false, isCompileTimeLiteral(),
       isSending(), isAddressable(), isConstVal());
-  return AnyFunctionType::Param(type, label, flags, internalLabel);
+  // The access scopes of a function's parameters only appear in its type.
+  return AnyFunctionType::Param::bodyAccess(type, label, flags, internalLabel);
 }
 
 std::optional<DefaultArgumentInitializer *>
@@ -9479,6 +10637,25 @@ bool ParamDecl::hasCallerSideDefaultExpr() const {
   llvm_unreachable("invalid default argument kind");
 }
 
+bool ParamDecl::hasDefaultArgumentGenerator() const {
+  switch (getDefaultArgumentKind()) {
+  case DefaultArgumentKind::Normal:
+  case DefaultArgumentKind::StoredProperty:
+    return true;
+  case DefaultArgumentKind::None:
+  case DefaultArgumentKind::Inherited:
+#define MAGIC_IDENTIFIER(NAME, STRING)                                         \
+  case DefaultArgumentKind::NAME:
+#include "swift/AST/MagicIdentifierKinds.def"
+  case DefaultArgumentKind::NilLiteral:
+  case DefaultArgumentKind::EmptyArray:
+  case DefaultArgumentKind::EmptyDictionary:
+  case DefaultArgumentKind::ExpressionMacro:
+    return false;
+  }
+  llvm_unreachable("invalid default argument kind");
+}
+
 Expr *ParamDecl::getTypeCheckedDefaultExpr() const {
   // Don't kick off a request if we know there's no default expr. The only
   // exception is for inherited default args which we need to perform a couple
@@ -9519,7 +10696,7 @@ void ParamDecl::setDefaultExpr(Expr *E) {
     assert(defaultInfo->DefaultArg.isNull() ||
            isa<Expr *>(defaultInfo->DefaultArg));
 
-    auto *const oldE = defaultInfo->DefaultArg.dyn_cast<Expr *>();
+    auto *const oldE = dyn_cast_if_present<Expr *>(defaultInfo->DefaultArg);
     assert((bool)E == (bool)oldE && "Overwrite of non-null default with null");
     assert((!oldE || !oldE->getType() || (bool)E->getType()) &&
            "Overwrite of type-checked default with non-type-checked default");
@@ -9883,6 +11060,36 @@ void SubscriptDecl::setElementInterfaceType(Type type) {
                                         std::move(type));
 }
 
+NominalType *
+SubscriptDecl::getDynamicMemberParamTypeAsKeyPathType(Type paramTy) {
+  // Allow composing a key path type with a `Sendable` protocol as a way to
+  // express sendability requirements.
+  if (auto *existential = paramTy->getAs<ExistentialType>()) {
+    auto layout = existential->getExistentialLayout();
+
+    auto protocols = layout.getProtocols();
+    if (!llvm::all_of(protocols, [](ProtocolDecl *proto) {
+          return proto->isSpecificProtocol(KnownProtocolKind::Sendable) ||
+                 proto->getInvertibleProtocolKind();
+        })) {
+      return nullptr;
+    }
+
+    paramTy = layout.explicitSuperclass;
+    if (!paramTy) {
+      return nullptr;
+    }
+  }
+
+  if (!paramTy->isKeyPath() &&
+      !paramTy->isWritableKeyPath() &&
+      !paramTy->isReferenceWritableKeyPath()) {
+    return nullptr;
+  }
+
+  return paramTy->getAs<NominalType>();
+}
+
 SubscriptDecl *
 SubscriptDecl::createDeserialized(ASTContext &Context, DeclName Name,
                                   StaticSpellingKind StaticSpelling,
@@ -9981,6 +11188,28 @@ SourceRange SubscriptDecl::getSignatureSourceRange() const {
   return getSubscriptLoc();
 }
 
+std::optional<SubscriptDecl::DynamicMemberLookupKind>
+SubscriptDecl::getDynamicMemberLookupKind() const {
+  auto &ctx = getASTContext();
+  auto eligibility = evaluateOrFatal(
+      ctx.evaluator,
+      DynamicMemberLookupSubscriptRequest{this});
+
+  // `getDynamicMemberKind()` checks `isValid()`
+  return eligibility.getDynamicMemberKind();
+}
+
+NominalType *SubscriptDecl::getDynamicMemberLookupKeyPathType() const {
+  if (getDynamicMemberLookupKind() != DynamicMemberLookupKind::KeyPath) {
+    return nullptr;
+  }
+
+  auto *indices = getIndices();
+  ASSERT(indices->size() > 0 && "subscript must have at least one arg");
+  return getDynamicMemberParamTypeAsKeyPathType(
+      indices->get(0)->getInterfaceType());
+}
+
 DeclName AbstractFunctionDecl::getEffectiveFullName() const {
   if (getName())
     return getName();
@@ -10065,6 +11294,23 @@ const ParamDecl *swift::getParameterAt(const DeclContext *source,
   return nullptr;
 }
 
+bool swift::isMacroExpansionInContext(SourceLoc loc, SourceFile *parentSF) {
+  if (!parentSF)
+    return false;
+
+  // Macro expansions always have a source file. The source file can be null if
+  // the loc is for an implicit decl or is invalid.
+  auto *mod = parentSF->getParentModule();
+  auto *file = mod->getSourceFileContainingLocation(loc);
+  if (!file)
+    return false;
+
+  if (file->getBufferID() == parentSF->getBufferID())
+    return false;
+
+  return file->getFulfilledMacroRole() != std::nullopt;
+}
+
 CaptureInfo AbstractFunctionDecl::getCaptureInfo() const {
   auto &ctx = getASTContext();
   return evaluateOrDefault(ctx.evaluator,
@@ -10105,7 +11351,7 @@ AbstractFunctionDecl *AbstractFunctionDecl::getAsyncAlternative() const {
     }
   }
 
-  return alternative;
+  return getDeclForCArrayProjectionMatching(alternative, this);
 }
 
 static bool isPotentialCompletionHandler(const ParamDecl *param) {
@@ -10245,6 +11491,7 @@ bool AbstractFunctionDecl::hasBody() const {
   case BodyKind::TypeChecked:
     return BodyAndFP.getBody() != nullptr;
   }
+  llvm_unreachable("covered switch");
 }
 
 bool AbstractFunctionDecl::bodyHasExplicitReturnStmt() const {
@@ -10290,7 +11537,7 @@ static BraceStmt *expandBodyMacro(AbstractFunctionDecl *fn) {
     auto macroSourceFile = module->getSourceFileContainingLocation(bufferStart);
 
     if (macroSourceFile->getTopLevelItems().size() == 1) {
-      auto stmt = macroSourceFile->getTopLevelItems()[0].dyn_cast<Stmt *>();
+      auto stmt = dyn_cast<Stmt *>(macroSourceFile->getTopLevelItems()[0]);
       macroExpandedBody = dyn_cast<BraceStmt>(stmt);
     }
   }
@@ -10359,6 +11606,7 @@ BraceStmt *AbstractFunctionDecl::getMacroExpandedBody() const {
   case BodyKind::Deserialized:
     return getBody(/*canSynthesize=*/true);
   }
+  llvm_unreachable("covered switch");
 }
 
 BraceStmt *AbstractFunctionDecl::getBody(bool canSynthesize) const {
@@ -10417,23 +11665,61 @@ bool AbstractFunctionDecl::isBodySkipped() const {
                            IsFunctionBodySkippedRequest{this}, false);
 }
 
-/// Determines whether typechecking can be skipped for a function body. Bodies
-/// are skipped as a performance optimization when an
-/// `-experimental-skip-*-function-bodies` flag is specified and the body meets
-/// the criteria for skipping. If a body is skipped during typechecking, it is
-/// also skipped during SILGen. Some bodies cannot be skipped, even when they
-/// otherwise meet the criteria, because typechecking them has essential
-/// side-effects that are required for correctness of the AST.
-bool IsFunctionBodySkippedRequest::evaluate(
-    Evaluator &evaluator, const AbstractFunctionDecl *afd) const {
-  auto &Ctx = afd->getASTContext();
-  auto skippingMode = Ctx.TypeCheckerOpts.SkipFunctionBodies;
-  if (skippingMode == FunctionBodySkipping::None)
+static bool isInSecondaryFile(const AbstractFunctionDecl *AFD) {
+  auto *SF = AFD->getOutermostParentSourceFile();
+  if (!SF || SF->isPrimary())
     return false;
 
+  switch (SF->Kind) {
+  case SourceFileKind::Main:
+  case SourceFileKind::Library: {
+    auto *M = SF->getParentModule();
+    return M->isMainModule() && !M->getPrimarySourceFiles().empty();
+  }
+  case SourceFileKind::Interface:
+  case SourceFileKind::SIL:
+    // These are always effectively primary files.
+    return false;
+  case SourceFileKind::SyntheticMacro:
+  case SourceFileKind::MacroExpansion:
+  case SourceFileKind::DefaultArgument:
+    ABORT("Not outermost files");
+  }
+  llvm_unreachable("bad SourceFileKind");
+}
+
+/// Determines whether typechecking can be skipped for a function body. Bodies
+/// are generally skipped when:
+/// - They are in secondary source files.
+/// - When the `-experimental-skip-*-function-bodies` flag is specified and the
+///   body meets the criteria for skipping.
+///
+/// If a body is skipped during typechecking, it is also skipped during SILGen.
+/// Some bodies cannot be skipped, even when they otherwise meet the criteria,
+/// because typechecking them has essential side-effects that are required for
+/// correctness of the AST.
+bool IsFunctionBodySkippedRequest::evaluate(
+    Evaluator &evaluator, const AbstractFunctionDecl *afd) const {
   // Functions that have been synthesized for clang modules will be serialized
-  // because they have shared linkage.
+  // because they have shared linkage. Check this first since
+  // `isInSecondaryFile` assumes macros always have outermost files.
   if (isa<ClangModuleUnit>(afd->getDeclContext()->getModuleScopeContext()))
+    return false;
+
+  bool inSecondary = isInSecondaryFile(afd);
+  if (auto *fd = dyn_cast<FuncDecl>(afd)) {
+    // HACK: Top-level functions in script-mode files can capture top-level
+    // vars, so they need to be type-checked to get their captures correct. Once
+    // we fix top-level code to consistently treat top-level vars as local or
+    // global we can remove this.
+    if (fd->hasTopLevelLocalContextCaptures())
+      inSecondary = false;
+  }
+
+  auto &Ctx = afd->getASTContext();
+  auto skippingMode = Ctx.TypeCheckerOpts.SkipFunctionBodies;
+
+  if (skippingMode == FunctionBodySkipping::None && !inSecondary)
     return false;
 
   if (auto *accessor = dyn_cast<AccessorDecl>(afd)) {
@@ -10456,8 +11742,8 @@ bool IsFunctionBodySkippedRequest::evaluate(
         return false;
 
   // Skipping all bodies won't serialize anything, so we can skip everything
-  // else.
-  if (skippingMode == FunctionBodySkipping::All)
+  // else. Same goes for secondaries.
+  if (skippingMode == FunctionBodySkipping::All || inSecondary)
     return true;
 
   // If we want all types (for LLDB) then we can't skip functions with nested
@@ -10480,6 +11766,7 @@ void AbstractFunctionDecl::setBodyToBeReparsed(SourceRange bodyRange) {
   keepOriginalBodySourceRange();
   BodyRange = bodyRange;
   setBodyKind(BodyKind::Unparsed);
+  setBodyHasDiscriminators(false);
 
   if (auto SF = getParentSourceFile()) {
     SF->getASTContext().evaluator.clearCachedOutput(LocalTypeDeclsRequest{SF});
@@ -10583,10 +11870,8 @@ AbstractFunctionDecl::getBodyFingerprintIncludingLocalTypeMembers() const {
 ObjCSelector
 AbstractFunctionDecl::getObjCSelector(DeclName preferredName,
                                       bool skipIsObjCResolution) const {
-   auto abiRole = ABIRoleInfo(this);
-   if (!abiRole.providesAPI() && abiRole.getCounterpart())
-     return abiRole.getCounterpart()->getObjCSelector(preferredName,
-                                                      skipIsObjCResolution);
+  if (auto *api = ABIRoleInfo(this).getAPICounterpart())
+    return api->getObjCSelector(preferredName, skipIsObjCResolution);
 
   // FIXME: Forces computation of the Objective-C selector.
   if (!skipIsObjCResolution)
@@ -10754,13 +12039,56 @@ bool AbstractFunctionDecl::isObjCInstanceMethod() const {
   return isInstanceMember() || isa<ConstructorDecl>(this);
 }
 
-std::optional<ForeignLanguage> AbstractFunctionDecl::getCDeclKind() const {
-  auto attr = getAttrs().getAttribute<CDeclAttr>();
-  if (!attr)
-    return std::nullopt;
+bool AbstractFunctionDecl::isObjCGlobalFunction() const {
+  return getDeclContext()->isModuleScopeContext() &&
+         !isa<AccessorDecl>(this) && getAttrs().hasAttribute<ObjCAttr>();
+}
 
-  return attr->Underscored ? ForeignLanguage::ObjectiveC
-                           : ForeignLanguage::C;
+std::optional<ForeignLanguage> AbstractFunctionDecl::getCDeclKind() const {
+  if (getAttrs().hasAttribute<CxxDeclAttr>())
+    return ForeignLanguage::Cxx;
+
+  if (auto attr = getAttrs().getAttribute<CDeclAttr>())
+    return attr->Underscored ? ForeignLanguage::ObjectiveC
+                             : ForeignLanguage::C;
+
+  // @objc on a top-level function (SE-0495) is a C export accepting
+  // Objective-C types. The single-vs-thunk symbol model is decided by
+  // signatureRequiresObjCBridging().
+  if (isObjCGlobalFunction())
+    return ForeignLanguage::ObjectiveC;
+
+  return std::nullopt;
+}
+
+bool AbstractFunctionDecl::signatureRequiresObjCBridging() const {
+  auto *dc = getDeclContext();
+
+  // Inspect interface types, not types substituted into a particular
+  // reference: a substitution cannot turn a bridged declaration into a
+  // single-C-entry-point declaration.
+  //
+  // Types trivially representable in ObjC (Int, NSObject, pointers) need no
+  // thunk; bridged types (String <-> NSString, Array <-> NSArray) do.
+
+  // Check return type.
+  if (auto *FD = dyn_cast<FuncDecl>(this)) {
+    auto resultTy = FD->getResultInterfaceType();
+    if (resultTy && !resultTy->isVoid() &&
+        !resultTy->isTriviallyRepresentableIn(ForeignLanguage::ObjectiveC, dc))
+      return true;
+  }
+
+  // Check parameter types.
+  if (auto *params = getParameters()) {
+    for (auto *param : *params) {
+      if (!param->getInterfaceType()
+              ->isTriviallyRepresentableIn(ForeignLanguage::ObjectiveC, dc))
+        return true;
+    }
+  }
+
+  return false;
 }
 
 bool AbstractFunctionDecl::needsNewVTableEntry() const {
@@ -10769,6 +12097,32 @@ bool AbstractFunctionDecl::needsNewVTableEntry() const {
       ctx.evaluator,
       NeedsNewVTableEntryRequest{const_cast<AbstractFunctionDecl *>(this)},
       false);
+}
+
+bool AbstractFunctionDecl::mustBeStaticallyDispatchedInEmbedded() const {
+  if (!getASTContext().LangOpts.hasFeature(Feature::Embedded))
+    return false;
+
+  // Only members written directly in a class are dispatched through a vtable.
+  auto *classDecl = dyn_cast<ClassDecl>(getDeclContext());
+  if (!classDecl)
+    return false;
+
+  // A `final` method (or a method of a `final` class) is already statically
+  // dispatched and never has a vtable entry, so there is nothing to decide.
+  if (classDecl->isSemanticallyFinal() || isSemanticallyFinal())
+    return false;
+
+  // Initializers are reached through the metatype rather than an instance, and
+  // a `required` generic initializer genuinely cannot be dispatched; that is
+  // diagnosed separately rather than silently made static.
+  if (isa<ConstructorDecl>(this))
+    return false;
+
+  // Only generic methods are a problem: a non-generic method of a generic class
+  // still has one implementation per specialization.
+  return getGenericSignature().isABIMoreGenericThan(
+      classDecl->getGenericSignature());
 }
 
 ParamDecl *AbstractFunctionDecl::getImplicitSelfDecl(bool createIfNeeded) {
@@ -10797,6 +12151,19 @@ ParamDecl *AbstractFunctionDecl::getImplicitSelfDecl(bool createIfNeeded) {
   return *selfDecl;
 }
 
+bool AbstractFunctionDecl::hasSelfInLifetimeDependenceIndices() const {
+  // A constructor template's Clang node is its FunctionTemplateDecl.
+  auto *clangDecl = getClangDecl();
+  return isInstanceMethod() &&
+         !isa_and_nonnull<clang::CXXConstructorDecl>(
+             clangDecl ? clangDecl->getAsFunction() : nullptr);
+}
+
+unsigned AbstractFunctionDecl::getLifetimeDependenceResultIndex() const {
+  return getParameters()->size() +
+         (hasSelfInLifetimeDependenceIndices() ? 1 : 0);
+}
+
 void AbstractFunctionDecl::setParameters(ParameterList *BodyParams) {
 #ifndef NDEBUG
   const auto Name = getName();
@@ -10807,6 +12174,10 @@ void AbstractFunctionDecl::setParameters(ParameterList *BodyParams) {
 
   Params = BodyParams;
   BodyParams->setDeclContextOfParamDecls(this);
+}
+
+void AbstractFunctionDecl::setYields(YieldList *BodyYields) {
+  Yields = BodyYields;
 }
 
 bool AbstractFunctionDecl::isValidKeyPathComponent() const {
@@ -10833,7 +12204,8 @@ bool AbstractFunctionDecl::isResilient() const {
   // Functions in non-public access scopes are not resilient.
   auto accessScope =
       getFormalAccessScope(/*useDC=*/nullptr,
-                           /*treatUsableFromInlineAsPublic=*/true);
+                           /*treatUsableFromInlineAsPublic=*/true,
+                           /*ignoreImportAccessLevel=*/false);
   if (!accessScope.isPublicOrPackage())
     return false;
 
@@ -11200,15 +12572,23 @@ FuncDecl *FuncDecl::create(ASTContext &Context, SourceLoc StaticLoc,
                            StaticSpellingKind StaticSpelling, SourceLoc FuncLoc,
                            DeclName Name, SourceLoc NameLoc, bool Async,
                            SourceLoc AsyncLoc, bool Throws, SourceLoc ThrowsLoc,
-                           TypeRepr *ThrownTyR,
-                           GenericParamList *GenericParams,
-                           ParameterList *BodyParams, TypeRepr *ResultTyR,
-                           DeclContext *Parent) {
+                           TypeRepr *ThrownTyR, GenericParamList *GenericParams,
+                           ParameterList *BodyParams, YieldList *BodyYields,
+                           TypeRepr *ResultTyR, DeclContext *Parent) {
   auto *const FD = FuncDecl::createImpl(
       Context, StaticLoc, StaticSpelling, FuncLoc, Name, NameLoc, Async,
       AsyncLoc, Throws, ThrowsLoc, ThrownTyR, GenericParams, Parent,
       ClangNode());
   FD->setParameters(BodyParams);
+  if (auto *yieldRepr = dyn_cast_or_null<YieldTypeRepr>(ResultTyR)) {
+    if (!BodyYields) {
+      BodyYields = YieldList::create(
+          Context, Yield(yieldRepr, YieldTypeFlags(yieldRepr->getSpecifier())),
+          YieldListKind::YieldResult);
+      ResultTyR = nullptr;
+    }
+  }
+  FD->setYields(BodyYields);
   FD->FnRetType = TypeLoc(ResultTyR);
   if (llvm::isa_and_nonnull<SendingTypeRepr>(ResultTyR))
     FD->setSendingResult();
@@ -11221,14 +12601,16 @@ FuncDecl *FuncDecl::createImplicit(ASTContext &Context,
                                    bool Throws, Type ThrownType,
                                    GenericParamList *GenericParams,
                                    ParameterList *BodyParams, Type FnRetType,
-                                   DeclContext *Parent) {
+                                   DeclContext *Parent, bool isSynthesized) {
   assert(FnRetType);
   auto *const FD = FuncDecl::createImpl(
       Context, SourceLoc(), StaticSpelling, SourceLoc(), Name, NameLoc, Async,
       SourceLoc(), Throws, SourceLoc(), TypeLoc::withoutLoc(ThrownType),
       GenericParams, Parent, ClangNode());
   FD->setImplicit();
+  FD->setSynthesized(isSynthesized);
   FD->setParameters(BodyParams);
+  assert(!FD->isCoroutine() && "not expecting implicit coroutine decls");
   FD->setResultInterfaceType(FnRetType);
   return FD;
 }
@@ -11240,12 +12622,14 @@ FuncDecl *FuncDecl::createImported(ASTContext &Context, SourceLoc FuncLoc,
                                    Type FnRetType,
                                    GenericParamList *GenericParams,
                                    DeclContext *Parent, ClangNode ClangN) {
-  assert(ClangN);
+  ASSERT(ClangN);
+  ASSERT(FnRetType && "Imported result type must not be null");
   auto *const FD = FuncDecl::createImpl(
       Context, SourceLoc(), StaticSpellingKind::None, FuncLoc, Name, NameLoc,
       Async, SourceLoc(), Throws, SourceLoc(), TypeLoc::withoutLoc(ThrownType),
       GenericParams, Parent, ClangN);
   FD->setParameters(BodyParams);
+  assert(!FD->isCoroutine() && "not expecting imported coroutine decls");
   FD->setResultInterfaceType(FnRetType);
   return FD;
 }
@@ -11267,6 +12651,17 @@ bool FuncDecl::isStatic() const {
   return evaluateOrDefault(ctx.evaluator,
     IsStaticRequest{const_cast<FuncDecl *>(this)},
     false);
+}
+
+void AccessorDecl::inferYieldType() {
+  if (!isYieldingAccessor(getAccessorKind()))
+    return;
+
+  ASTContext &ctx = getASTContext();
+  YieldTypeFlags flags;
+  flags = flags.withInOut(isYieldingMutableAccessor(getAccessorKind()));
+  setYields(
+    YieldList::create(ctx, Yield(getStorage()->getValueInterfaceType(), flags)));
 }
 
 AccessorDecl *AccessorDecl::createImpl(
@@ -11303,6 +12698,8 @@ AccessorDecl *AccessorDecl::createDeserialized(ASTContext &ctx,
       throws, SourceLoc(), TypeLoc::withoutLoc(thrownType), parent,
       ClangNode());
   D->setResultInterfaceType(fnRetType);
+  D->inferYieldType();
+
   return D;
 }
 
@@ -11319,6 +12716,7 @@ AccessorDecl *AccessorDecl::create(ASTContext &ctx, SourceLoc declLoc,
       throws, throwsLoc, thrownType, parent, clangNode);
   D->setParameters(bodyParams);
   D->setResultInterfaceType(fnRetType);
+  D->inferYieldType();
   return D;
 }
 
@@ -11338,6 +12736,7 @@ AccessorDecl *AccessorDecl::createImplicit(ASTContext &ctx,
       /*clangNode=*/ClangNode());
   D->setImplicit();
   D->setResultInterfaceType(fnRetType);
+  D->inferYieldType();
   return D;
 }
 
@@ -11396,7 +12795,32 @@ AccessorDecl *AccessorDecl::createParsed(
   }
   accessor->setParameters(
       ParameterList::create(ctx, paramsStart, newParams, paramsEnd));
+  // Note that we do not use inferYieldType() here as we do not want to
+  // trigger type-checking request yet.
+  if (isYieldingAccessor(accessorKind)) {
+    YieldTypeFlags flags;
+    flags = flags.withInOut(isYieldingMutableAccessor(accessorKind));
+    accessor->setYields(
+        YieldList::create(ctx, Yield(storage->getResultTypeRepr(), flags)));
+  }
+
   return accessor;
+}
+
+void AccessorDecl::changeLegacyCoroutineAccessorToYielding() {
+  // The yielding counterpart has the same signature (parameters and yielded
+  // type) as the underscored one, so only the kind changes.
+  switch (getAccessorKind()) {
+  case AccessorKind::Read:
+    Bits.AccessorDecl.AccessorKind = unsigned(AccessorKind::YieldingBorrow);
+    break;
+  case AccessorKind::Modify:
+    Bits.AccessorDecl.AccessorKind = unsigned(AccessorKind::YieldingMutate);
+    break;
+  default:
+    llvm_unreachable("not an underscored coroutine accessor");
+  }
+  SpelledWithLegacyCoroutineSyntax = true;
 }
 
 StringRef AccessorDecl::implicitParameterNameFor(AccessorKind kind) {
@@ -11419,6 +12843,7 @@ StringRef AccessorDecl::implicitParameterNameFor(AccessorKind kind) {
   case AccessorKind::Mutate:
     return StringRef();
   }
+  llvm_unreachable("covered switch");
 }
 
 bool AccessorDecl::isAssumedNonMutating() const {
@@ -11513,7 +12938,7 @@ bool AccessorDecl::isRequirementWithSynthesizedDefaultImplementation() const {
   if (!requiresNewWitnessTableEntry()) {
     return false;
   }
-  return getStorage()->requiresCorrespondingUnderscoredCoroutineAccessor(
+  return getStorage()->requiresCorrespondingLegacyCoroutineAccessor(
       getAccessorKind(), this);
 }
 
@@ -11556,6 +12981,40 @@ Type FuncDecl::getResultInterfaceType() const {
 std::optional<Type> FuncDecl::getCachedResultInterfaceType() const {
   auto mutableThis = const_cast<FuncDecl *>(this);
   return ResultTypeRequest{mutableThis}.getCachedResult();
+}
+
+void FuncDecl::getYieldInterfaceTypes(
+    SmallVectorImpl<AnyFunctionType::Yield> &yields) const {
+  if (!isCoroutine())
+    return;
+
+  auto &ctx = getASTContext();
+  auto mutableThis = const_cast<FuncDecl *>(this);
+  auto *yieldList = getYields();
+  ASSERT(yieldList && "coroutines should specify yield list");
+  for (auto [idx, yield] : llvm::enumerate(*yieldList)) {
+    auto type = ctx.evaluator(YieldsTypeRequest{mutableThis, unsigned(idx)},
+                              [&ctx]() { return ErrorType::get(ctx); });
+    YieldTypeFlags flags = yieldList->get(idx).getFlags();
+    if (auto *inoutType = type->getAs<InOutType>()) {
+      type = inoutType->getObjectType();
+      flags = flags.withInOut(true);
+    }
+
+    yields.emplace_back(type, flags);
+  }
+}
+
+bool FuncDecl::isSingleYieldFunction() const {
+  auto *yields = getYields();
+  return yields && yields->getKind() == YieldListKind::YieldResult;
+}
+
+AnyFunctionType::Yield FuncDecl::getSingleYieldType() const {
+  ASSERT(getYields() && getYields()->size() == 1);
+  SmallVector<AnyFunctionType::Yield, 1> yields;
+  getYieldInterfaceTypes(yields);
+  return yields.front();
 }
 
 bool FuncDecl::isUnaryOperator() const {
@@ -11734,6 +13193,13 @@ SourceLoc FuncDecl::getEndLoc() const {
   if (resultTyEnd)
     return resultTyEnd;
 
+  if (isSingleYieldFunction()) {
+    auto yieldEnd = getYields()->getSourceRange().End;
+    if (yieldEnd) {
+      return yieldEnd;
+    }
+  }
+
   auto sigEnd = getSignatureSourceRange().End;
   if (sigEnd)
     return sigEnd;
@@ -11752,7 +13218,7 @@ SourceRange FuncDecl::getSourceRange() const {
 EnumElementDecl::EnumElementDecl(SourceLoc IdentifierLoc, DeclName Name,
                                  ParameterList *Params,
                                  SourceLoc EqualsLoc,
-                                 LiteralExpr *RawValueExpr,
+                                 Expr *RawValueExpr,
                                  DeclContext *DC)
   : DeclContext(DeclContextKind::EnumElementDecl, DC),
     ValueDecl(DeclKind::EnumElement, DC, Name, IdentifierLoc),
@@ -11801,8 +13267,16 @@ Type EnumElementDecl::getPayloadInterfaceType() const {
 void EnumElementDecl::setParameterList(ParameterList *params) {
   Params = params;
 
-  if (params)
+  if (params) {
     params->setDeclContextOfParamDecls(this);
+
+    // An enum case payload cannot be isolated, and 'isolated' is diagnosed
+    // during type resolution. ParamDecl::setTypeRepr still derives the flag
+    // from the specifier, so clear it here; otherwise the case constructor's
+    // type would carry an isolated parameter that its ExtInfo can't record.
+    for (auto *param : *params)
+      param->setIsolated(false);
+  }
 }
 
 EnumCaseDecl *EnumElementDecl::getParentCase() const {
@@ -11816,29 +13290,38 @@ EnumCaseDecl *EnumElementDecl::getParentCase() const {
 
   llvm_unreachable("enum element not in case of parent enum");
 }
-      
+
+Expr *EnumElementDecl::getOriginalRawValueExpr() const {
+  // The return value of this request is irrelevant - it exists as
+  // a cache-warmer.
+  (void)evaluateOrDefault(
+      getASTContext().evaluator,
+      EnumRawValuesRequest{getParentEnum()},
+      {});
+  return RawValueExpr;
+}
+
 LiteralExpr *EnumElementDecl::getRawValueExpr() const {
   // The return value of this request is irrelevant - it exists as
   // a cache-warmer.
-  (void)evaluateOrDefault(
-      getASTContext().evaluator,
-      EnumRawValuesRequest{getParentEnum(), TypeResolutionStage::Interface},
-      {});
-  return RawValueExpr;
+  (void)evaluateOrDefault(getASTContext().evaluator,
+                          EnumRawValuesRequest{getParentEnum()}, {});
+  // This request will have been evaluated during the above
+  // 'EnumRawValuesRequest' so this is meant to return the
+  // cached result, if the above request was successful.
+  if (RawValueExpr)
+    if (getASTContext().LangOpts.hasFeature(Feature::LiteralExpressions))
+      return dyn_cast<LiteralExpr>(evaluateOrDefault(
+            getASTContext().evaluator,
+            ConstantFoldExpression{RawValueExpr, &getASTContext()}, {}));
+    else
+      return dyn_cast<LiteralExpr>(RawValueExpr);
+  else
+    return nullptr;
 }
 
-LiteralExpr *EnumElementDecl::getStructuralRawValueExpr() const {
-  // The return value of this request is irrelevant - it exists as
-  // a cache-warmer.
-  (void)evaluateOrDefault(
-      getASTContext().evaluator,
-      EnumRawValuesRequest{getParentEnum(), TypeResolutionStage::Structural},
-      {});
-  return RawValueExpr;
-}
-
-void EnumElementDecl::setRawValueExpr(LiteralExpr *e) {
-  assert((!RawValueExpr || e == RawValueExpr || e->getType()) &&
+void EnumElementDecl::setRawValueExpr(Expr *e) {
+  assert((!RawValueExpr || e == RawValueExpr || !e || e->getType()) &&
          "Illegal mutation of raw value expr");
   RawValueExpr = e;
 }
@@ -11897,30 +13380,26 @@ Type ConstructorDecl::getInitializerInterfaceType() {
 
   Type initFuncTy;
   if (auto sig = getGenericSignature()) {
-    initFuncTy = GenericFunctionType::get(sig, {initSelfParam}, funcTy, info);
+    initFuncTy = GenericFunctionType::get(sig, {initSelfParam}, /* yields */ {},
+                                          funcTy, info);
   } else {
-    initFuncTy = FunctionType::get({initSelfParam}, funcTy, info);
+    initFuncTy =
+        FunctionType::get({initSelfParam}, /* yields */ {}, funcTy, info);
   }
   InitializerInterfaceType = initFuncTy;
 
   return InitializerInterfaceType;
 }
 
-CtorInitializerKind ConstructorDecl::getInitKind() const {
-  const auto *ED =
-      dyn_cast_or_null<ExtensionDecl>(getDeclContext()->getAsDecl());
-  if (ED && !ED->hasBeenBound()) {
-    // When the declaration context is an extension and this is called when the
-    // extended nominal hasn't be bound yet, e.g. dumping pre-typechecked AST,
-    // there is not enough information about extended nominal to use for
-    // computing init kind on InitKindRequest as bindExtensions is done at
-    // typechecking, so in that case just look to parsed attribute in init
-    // declaration.
-    return getAttrs().hasAttribute<ConvenienceAttr>()
-               ? CtorInitializerKind::Convenience
-               : CtorInitializerKind::Designated;
-  }
+std::optional<CtorInitializerKind> ConstructorDecl::getCachedInitKind() const {
+  auto &eval = getASTContext().evaluator;
+  auto *mutableThis = const_cast<ConstructorDecl *>(this);
+  if (!eval.hasCachedResult(InitKindRequest{mutableThis}))
+    return std::nullopt;
+  return getInitKind();
+}
 
+CtorInitializerKind ConstructorDecl::getInitKind() const {
   return evaluateOrDefault(getASTContext().evaluator,
     InitKindRequest{const_cast<ConstructorDecl *>(this)},
     CtorInitializerKind::Designated);
@@ -12049,7 +13528,7 @@ void FuncDecl::setHasTopLevelLocalContextCaptures(bool hasCaptures) {
 }
 
 Type TypeBase::getSwiftNewtypeUnderlyingType() {
-  auto structDecl = getStructOrBoundGenericStruct();
+  auto structDecl = getStructDecl();
   if (!structDecl)
     return {};
 
@@ -12058,11 +13537,11 @@ Type TypeBase::getSwiftNewtypeUnderlyingType() {
   if (!clangNode || !clangNode->hasAttr<clang::SwiftNewTypeAttr>())
     return {};
 
-  // Underlying type is the type of rawValue
+  // Underlying type is the type of RawValue
   for (auto member : structDecl->getMembers())
-    if (auto varDecl = dyn_cast<VarDecl>(member))
-      if (varDecl->getName() == getASTContext().Id_rawValue)
-        return varDecl->getInterfaceType();
+    if (auto typealiasDecl = dyn_cast<TypeAliasDecl>(member))
+      if (typealiasDecl->getName() == getASTContext().Id_RawValue)
+        return typealiasDecl->getUnderlyingType();
 
   return {};
 }
@@ -12076,7 +13555,7 @@ const VarDecl *ClassDecl::getUnownedExecutorProperty() const {
   llvm::SmallVector<ValueDecl *, 2> results;
   this->lookupQualified(getSelfNominalTypeDecl(),
                         DeclNameRef(C.Id_unownedExecutor),
-                        getLoc(), NL_ProtocolMembers,
+                        getLoc(), NLFlags::ProtocolMembers,
                         results);
 
   for (auto candidate: results) {
@@ -12114,9 +13593,8 @@ bool ClassDecl::isNativeNSObjectSubclass() const {
   // @objc actors implicitly inherit from NSObject.
   if (isActor()) {
     DeclAttributes attrs = getAttrs();
-    auto abiRole = ABIRoleInfo(this);
-    if (!abiRole.providesAPI() && abiRole.getCounterpart())
-      attrs = abiRole.getCounterpart()->getAttrs();
+    if (auto *api = ABIRoleInfo(this).getAPICounterpart())
+      attrs = api->getAttrs();
 
     if (attrs.hasAttribute<ObjCAttr>()) {
       return true;
@@ -12147,6 +13625,16 @@ Type ClassDecl::getSuperclass() const {
     Type());
 }
 
+std::pair<TailAllocatedAttr *, ClassDecl *>
+ClassDecl::getTailAllocatedAttr() const {
+  for (auto *cls = const_cast<ClassDecl *>(this); cls;
+       cls = cls->getSuperclassDecl()) {
+    if (auto *attr = cls->getAttrs().getAttribute<TailAllocatedAttr>())
+      return {attr, cls};
+  }
+  return {nullptr, nullptr};
+}
+
 ClassDecl *ClassDecl::getSuperclassDecl() const {
   ASTContext &ctx = getASTContext();
   auto result = evaluateOrDefault(ctx.evaluator,
@@ -12164,7 +13652,7 @@ void ClassDecl::setSuperclass(Type superclass) {
          && "superclass must be interface type");
   LazySemanticInfo.SuperclassType.setPointerAndInt(superclass, true);
   LazySemanticInfo.SuperclassDecl.setPointerAndInt(
-    superclass ? superclass->getClassOrBoundGenericClass() : nullptr,
+    superclass ? superclass->getClassDecl() : nullptr,
     true);
 }
 
@@ -12187,16 +13675,17 @@ bool VarDecl::isSelfParamCaptureIsolated() const {
       switch (auto isolation = closure->getActorIsolation()) {
       case ActorIsolation::Unspecified:
       case ActorIsolation::Nonisolated:
+      case ActorIsolation::NonisolatedConcurrent:
       case ActorIsolation::NonisolatedUnsafe:
       case ActorIsolation::GlobalActor:
       case ActorIsolation::Erased:
-      case ActorIsolation::CallerIsolationInheriting:
+      case ActorIsolation::NonisolatedNonsending:
         return false;
 
       case ActorIsolation::ActorInstance:
         auto isolatedVar = isolation.getActorInstance();
         return isolatedVar->isSelfParameter() ||
-            isolatedVar-isSelfParamCapture();
+               isolatedVar->isSelfParamCapture();
       }
     }
 
@@ -12211,12 +13700,22 @@ ActorIsolation swift::getActorIsolation(ValueDecl *value) {
   return getInferredActorIsolation(value).isolation;
 }
 
+ActorIsolation swift::getActorIsolation(ExtensionDecl *ext) {
+  return getInferredActorIsolation(ext).isolation;
+}
+
 InferredActorIsolation
 swift::getInferredActorIsolation(ValueDecl *value) {
   auto &ctx = value->getASTContext();
   return evaluateOrDefault(
       ctx.evaluator, ActorIsolationRequest{value},
       InferredActorIsolation::forUnspecified());
+}
+
+InferredActorIsolation swift::getInferredActorIsolation(ExtensionDecl *ext) {
+  auto &ctx = ext->getASTContext();
+  return evaluateOrDefault(ctx.evaluator, ActorIsolationRequest{ext},
+                           InferredActorIsolation::forUnspecified());
 }
 
 ActorIsolation swift::getActorIsolationOfContext(
@@ -12230,8 +13729,20 @@ ActorIsolation swift::getActorIsolationOfContext(
   // getActorIsolation does consider it already, but it's nice to
   // avoid some extra request evaluation in a trivial case.
   while (auto FD = dyn_cast<FuncDecl>(dcToUse)) {
-    if (!FD->isDeferBody()) break;
-    dcToUse = FD->getDeclContext();
+    if (!FD->isDeferBody())
+      break;
+
+    auto contextIsolation = getActorIsolationOfContext(
+        FD->getDeclContext(), getClosureActorIsolation);
+
+    // Defer could be synchronous but be located in an asynchronous
+    // function or closure. Since nonisolated isolation is now split,
+    // it has to be set correctly depending on the defer itself.
+    if (contextIsolation.isNonisolatedOrConcurrent())
+      return FD->isAsync() ? ActorIsolation::forNonisolatedConcurrent()
+                           : ActorIsolation::forNonisolated(/*unsafe=*/false);
+
+    return contextIsolation;
   }
 
   if (auto *vd = dyn_cast_or_null<ValueDecl>(dcToUse->getAsDecl()))
@@ -12242,6 +13753,18 @@ ActorIsolation swift::getActorIsolationOfContext(
   }
 
   if (auto *init = dyn_cast<Initializer>(dcToUse)) {
+    // The initializer of a 'lazy' stored property is emitted into the property's
+    // synthesized getter, which is isolated to the property. So unlike an
+    // ordinary stored-property default value -- whose required isolation is
+    // computed and validated separately, and which is reported as unspecified
+    // here -- the lazy initializer, and any closures within it, run with the
+    // lazy variable's actor isolation and should inherit it.
+    if (auto *pbi = dyn_cast<PatternBindingInitializer>(init)) {
+      if (auto *lazyVar = pbi->getInitializedLazyVar()) {
+        return getActorIsolation(lazyVar);
+      }
+    }
+
     // FIXME: force default argument initializers to report a meaningless
     // isolation in order to break a bunch of cycles with the way that
     // isolation is computed for them.
@@ -12254,7 +13777,7 @@ ActorIsolation swift::getActorIsolationOfContext(
         ctx.LangOpts.StrictConcurrencyLevel >= StrictConcurrency::Complete) {
       if (Type mainActor = ctx.getMainActorType())
         return ActorIsolation::forGlobalActor(mainActor).withPreconcurrency(
-            !ctx.isLanguageModeAtLeast(6));
+            !ctx.isLanguageModeAtLeast(LanguageMode::v6));
     }
   }
 
@@ -12344,6 +13867,13 @@ void Decl::setClangNode(ClangNode Node) {
   *(ptr - 1) = Node.getOpaqueValue();
 }
 
+bool Decl::isClangDeclDeprecated() const {
+  if (const clang::Decl *decl = getClangDecl())
+    return decl->isDeprecated();
+
+  return false;
+}
+
 // See swift/Basic/Statistic.h for declaration: this enables tracing Decls, is
 // defined here to avoid too much layering violation / circular linkage
 // dependency.
@@ -12382,7 +13912,7 @@ TypeOrExtensionDecl::TypeOrExtensionDecl(NominalTypeDecl *D) : Decl(D) {}
 TypeOrExtensionDecl::TypeOrExtensionDecl(ExtensionDecl *D) : Decl(D) {}
 
 Decl *TypeOrExtensionDecl::getAsDecl() const {
-  if (auto NTD = Decl.dyn_cast<NominalTypeDecl *>())
+  if (auto NTD = dyn_cast<NominalTypeDecl *>(Decl))
     return NTD;
 
   return cast<ExtensionDecl *>(Decl);
@@ -12392,7 +13922,7 @@ DeclContext *TypeOrExtensionDecl::getAsDeclContext() const {
 }
 
 IterableDeclContext *TypeOrExtensionDecl::getAsIterableDeclContext() const {
-  if (auto nominal = Decl.dyn_cast<NominalTypeDecl *>())
+  if (auto nominal = dyn_cast<NominalTypeDecl *>(Decl))
     return nominal;
 
   return cast<ExtensionDecl *>(Decl);
@@ -12455,10 +13985,14 @@ void swift::simple_display(llvm::raw_ostream &out, const GenericParamList *GPL) 
 
 StringRef swift::getAccessorLabel(AccessorKind kind) {
   switch (kind) {
+  #define YIELDING_ACCESSOR(ID, KEYWORD, YIELDING_KEYWORD, FEATURE)
   #define SINGLETON_ACCESSOR(ID, KEYWORD) \
     case AccessorKind::ID: return #KEYWORD;
 #define ACCESSOR(ID, KEYWORD)
 #include "swift/AST/AccessorKinds.def"
+
+    case AccessorKind::YieldingBorrow: return "yielding borrow";
+    case AccessorKind::YieldingMutate: return "yielding mutate";
   }
   llvm_unreachable("bad accessor kind");
 }
@@ -12578,6 +14112,7 @@ StringRef swift::getMacroRoleString(MacroRole role) {
     return Description;
 #include "swift/Basic/MacroRoles.def"
   }
+  llvm_unreachable("covered switch");
 }
 
 std::vector<MacroIntroducedDeclNameKind>
@@ -12604,6 +14139,7 @@ bool swift::macroIntroducedNameRequiresArgument(
   case MacroIntroducedDeclNameKind::Arbitrary:
     return false;
   }
+  llvm_unreachable("covered switch");
 }
 
 StringRef swift::getMacroIntroducedDeclNameString(
@@ -12624,6 +14160,7 @@ StringRef swift::getMacroIntroducedDeclNameString(
   case MacroIntroducedDeclNameKind::Arbitrary:
     return "arbitrary";
   }
+  llvm_unreachable("covered switch");
 }
 
 static MacroRoles freestandingMacroRoles =
@@ -12674,6 +14211,7 @@ bool swift::isMacroSupported(MacroRole role, ASTContext &ctx) {
 #include "swift/Basic/MacroRoles.def"
     return true;
   }
+  llvm_unreachable("covered switch");
 }
 
 void MissingDecl::forEachMacroExpandedDecl(MacroExpandedDeclCallback callback) {
@@ -12684,7 +14222,8 @@ void MissingDecl::forEachMacroExpandedDecl(MacroExpandedDeclCallback callback) {
   // determine whether it is a declaration or code-item macro, meaning that it
   // can produce declarations. In such cases, expand the macro and use its
   // substituted declaration (a MacroExpansionDecl) instead.
-  if (auto freestanding = macroRef.dyn_cast<FreestandingMacroExpansion *>()) {
+  if (auto freestanding =
+          dyn_cast_if_present<FreestandingMacroExpansion *>(macroRef)) {
     if (auto expr = dyn_cast<MacroExpansionExpr>(freestanding)) {
       bool replacedWithDecl = false;
       if (isa_and_nonnull<TopLevelCodeDecl>(baseDecl)) {
@@ -12723,15 +14262,17 @@ void MissingDecl::forEachMacroExpandedDecl(MacroExpandedDeclCallback callback) {
         : auxiliaryDecl->getInnermostDeclContext()->getParentSourceFile();
     // We only visit auxiliary decls that are macro expansions associated with
     // this macro reference.
-    if (auto *med = macroRef.dyn_cast<FreestandingMacroExpansion *>()) {
+    if (auto *med = dyn_cast<FreestandingMacroExpansion *>(macroRef)) {
       auto medAsDecl = dyn_cast<MacroExpansionDecl>(med);
       auto medAsExpr = dyn_cast<MacroExpansionExpr>(med);
-      if ((!medAsDecl || medAsDecl != sf->getMacroExpansion().dyn_cast<Decl *>()) &&
-          (!medAsExpr || medAsExpr != sf->getMacroExpansion().dyn_cast<Expr *>()))
+      if ((!medAsDecl ||
+           medAsDecl != dyn_cast_if_present<Decl *>(sf->getMacroExpansion())) &&
+          (!medAsExpr ||
+           medAsExpr != dyn_cast_if_present<Expr *>(sf->getMacroExpansion())))
         return;
-    } else if (auto *attr = macroRef.dyn_cast<CustomAttr *>()) {
-     if (attr != sf->getAttachedMacroAttribute())
-       return;
+    } else if (auto *attr = dyn_cast<CustomAttr *>(macroRef)) {
+      if (attr != sf->getAttachedMacroAttribute())
+        return;
     } else {
       return;
     }
@@ -12862,6 +14403,10 @@ void MacroDecl::getIntroducedNames(MacroRole role, ValueDecl *attachedTo,
         break;
 
       auto baseName = attachedTo->getBaseName();
+      // A subscript, constructor, or destructor has no identifier to
+      // prefix; there is nothing to introduce.
+      if (baseName.isSpecial())
+        break;
       std::string prefixedName;
       {
         llvm::raw_string_ostream out(prefixedName);
@@ -12879,6 +14424,10 @@ void MacroDecl::getIntroducedNames(MacroRole role, ValueDecl *attachedTo,
         break;
 
       auto baseName = attachedTo->getBaseName();
+      // A subscript, constructor, or destructor has no identifier to
+      // suffix; there is nothing to introduce.
+      if (baseName.isSpecial())
+        break;
       std::string suffixedName;
       {
         llvm::raw_string_ostream out(suffixedName);
@@ -12972,6 +14521,12 @@ std::optional<BuiltinMacroKind> MacroDecl::getBuiltinKind() const {
   if (def.kind != MacroDefinition::Kind::Builtin)
     return std::nullopt;
   return def.getBuiltinKind();
+}
+
+bool MacroDecl::isSafeFFImplMacro() const {
+  return getDefinition() == MacroDefinition::Kind::Internal &&
+         getBaseName() == getASTContext().getIdentifier(
+                              InternalMacroName::AddSafeFFImplPeer);
 }
 
 MacroDefinition MacroDefinition::forExpanded(
@@ -13086,6 +14641,7 @@ MacroDiscriminatorContext::getInnermostMacroContext(DeclContext *dc) {
     // their context.
     return getInnermostMacroContext(dc->getParent());
   }
+  llvm_unreachable("covered switch");
 }
 
 /// Retrieve the parent discriminator context for the given macro.
@@ -13112,8 +14668,8 @@ MacroDiscriminatorContext MacroDiscriminatorContext::getParentOf(
 #include "swift/Basic/MacroRoles.def"
   {
     auto node = ASTNode::getFromOpaqueValue(generatedSourceInfo->astNode);
-    if (auto expansion = cast_or_null<MacroExpansionExpr>(
-                             node.dyn_cast<Expr *>())) {
+    if (auto expansion =
+            cast_or_null<MacroExpansionExpr>(llvm::dyn_cast<Expr *>(node))) {
       if (!origDC->isChildContextOf(expansion->getDeclContext()))
         return MacroDiscriminatorContext(expansion);
     } else {
@@ -13134,8 +14690,10 @@ MacroDiscriminatorContext MacroDiscriminatorContext::getParentOf(
   case GeneratedSourceInfo::ReplacedFunctionBody:
   case GeneratedSourceInfo::DefaultArgument:
   case GeneratedSourceInfo::AttributeFromClang:
+  case GeneratedSourceInfo::SyntheticMacro:
     return origDC;
   }
+  llvm_unreachable("covered switch");
 }
 
 MacroDiscriminatorContext
@@ -13217,14 +14775,14 @@ void swift::printMemberwiseInit(NominalTypeDecl *nominal,
 
 std::optional<Type>
 CatchNode::getThrownErrorTypeInContext(ASTContext &ctx) const {
-  if (auto func = dyn_cast<AbstractFunctionDecl *>()) {
+  if (auto func = llvm::dyn_cast<AbstractFunctionDecl *>(*this)) {
     if (auto thrownError = func->getEffectiveThrownErrorType())
       return func->mapTypeIntoEnvironment(*thrownError);
 
     return std::nullopt;
   }
 
-  if (auto closure = dyn_cast<ClosureExpr *>()) {
+  if (auto closure = llvm::dyn_cast<ClosureExpr *>(*this)) {
     if (closure->getType())
       return closure->getEffectiveThrownType();
 
@@ -13238,7 +14796,7 @@ CatchNode::getThrownErrorTypeInContext(ASTContext &ctx) const {
     return std::nullopt;
   }
 
-  if (auto doCatch = dyn_cast<DoCatchStmt *>()) {
+  if (auto doCatch = llvm::dyn_cast<DoCatchStmt *>(*this)) {
     if (auto thrownError = doCatch->getCaughtErrorType()) {
       if (thrownError->isNever())
         return std::nullopt;
@@ -13285,13 +14843,13 @@ void swift::simple_display(llvm::raw_ostream &out, CatchNode catchNode) {
 }
 
 SourceLoc swift::extractNearestSourceLoc(CatchNode catchNode) {
-  if (auto func = catchNode.dyn_cast<AbstractFunctionDecl *>())
+  if (auto func = dyn_cast<AbstractFunctionDecl *>(catchNode))
     return func->getLoc();
-  if (auto closure = catchNode.dyn_cast<ClosureExpr *>())
+  if (auto closure = dyn_cast<ClosureExpr *>(catchNode))
     return closure->getLoc();
-  if (auto doCatch = catchNode.dyn_cast<DoCatchStmt *>())
+  if (auto doCatch = dyn_cast<DoCatchStmt *>(catchNode))
     return doCatch->getDoLoc();
-  if (auto tryExpr = catchNode.dyn_cast<AnyTryExpr *>())
+  if (auto tryExpr = dyn_cast<AnyTryExpr *>(catchNode))
     return tryExpr->getTryLoc();
   llvm_unreachable("Unhandled catch node");
 }
@@ -13307,17 +14865,17 @@ bool ExplicitCaughtTypeRequest::isCached() const {
     return false;
 
   // Functions with explicitly-written thrown types need the result cached.
-  if (auto func = catchNode.dyn_cast<AbstractFunctionDecl *>()) {
+  if (auto func = dyn_cast<AbstractFunctionDecl *>(catchNode)) {
     return func->ThrownType.getTypeRepr() != nullptr;
   }
 
   // Closures with explicitly-written thrown types need the result cached.
-  if (auto closure = catchNode.dyn_cast<ClosureExpr *>()) {
+  if (auto closure = dyn_cast<ClosureExpr *>(catchNode)) {
     return closure->ThrownType != nullptr;
   }
 
   // Do..catch with explicitly-written thrown types need the result cached.
-  if (auto doCatch = catchNode.dyn_cast<DoCatchStmt *>()) {
+  if (auto doCatch = dyn_cast<DoCatchStmt *>(catchNode)) {
     return doCatch->getThrowsLoc().isValid();
   }
 
@@ -13335,11 +14893,11 @@ std::optional<Type> ExplicitCaughtTypeRequest::getCachedResult() const {
 
   auto catchNode = std::get<1>(getStorage());
 
-  if (auto func = catchNode.dyn_cast<AbstractFunctionDecl *>()) {
+  if (auto func = dyn_cast<AbstractFunctionDecl *>(catchNode)) {
     return nonnullTypeOrNone(func->ThrownType.getType());
   }
 
-  if (auto closure = catchNode.dyn_cast<ClosureExpr *>()) {
+  if (auto closure = dyn_cast<ClosureExpr *>(catchNode)) {
     if (closure->ThrownType) {
       return nonnullTypeOrNone(closure->ThrownType->getInstanceType());
     }
@@ -13347,7 +14905,7 @@ std::optional<Type> ExplicitCaughtTypeRequest::getCachedResult() const {
     return std::nullopt;
   }
 
-  if (auto doCatch = catchNode.dyn_cast<DoCatchStmt *>()) {
+  if (auto doCatch = dyn_cast<DoCatchStmt *>(catchNode)) {
     return nonnullTypeOrNone(doCatch->ThrownType.getType());
   }
 
@@ -13357,12 +14915,12 @@ std::optional<Type> ExplicitCaughtTypeRequest::getCachedResult() const {
 void ExplicitCaughtTypeRequest::cacheResult(Type type) const {
   auto catchNode = std::get<1>(getStorage());
 
-  if (auto func = catchNode.dyn_cast<AbstractFunctionDecl *>()) {
+  if (auto func = dyn_cast<AbstractFunctionDecl *>(catchNode)) {
     func->ThrownType.setType(type);
     return;
   }
 
-  if (auto closure = catchNode.dyn_cast<ClosureExpr *>()) {
+  if (auto closure = dyn_cast<ClosureExpr *>(catchNode)) {
     if (closure->ThrownType)
       closure->ThrownType->setType(MetatypeType::get(type));
     else
@@ -13371,10 +14929,15 @@ void ExplicitCaughtTypeRequest::cacheResult(Type type) const {
     return;
   }
 
-  if (auto doCatch = catchNode.dyn_cast<DoCatchStmt *>()) {
+  if (auto doCatch = dyn_cast<DoCatchStmt *>(catchNode)) {
     doCatch->ThrownType.setType(type);
     return;
   }
 
   llvm_unreachable("Unhandled catch node");
+}
+
+HiddenTypeLayoutInfoDecl *HiddenTypeLayoutInfoDecl::create(ASTContext &ctx,
+                                                           DeclContext *DC) {
+  return new (ctx) HiddenTypeLayoutInfoDecl(DC);
 }

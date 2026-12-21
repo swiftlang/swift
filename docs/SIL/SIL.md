@@ -247,7 +247,7 @@ For the list of function attributes see [FunctionAttributes](FunctionAttributes.
 Optionally a function can define a list of effects, which describe effects,
 like memory effects or escaping effects for arguments. For details
 see the documentation in
-[Effects.swift](`SwiftCompilerSources/Sources/SIL/Effects.swift`).
+[Effects.swift](../../SwiftCompilerSources/Sources/SIL/Effects.swift).
 
 ```
 effects ::= '[' argument-name ':' argument-effect (',' argument-effect)*]'
@@ -350,10 +350,12 @@ There are three kind of arguments:
 ```
 
 - Phi arguments: If a block has multiple predecessor blocks, the terminators of
-  the predecessor blocks must be `br` or `cond_br` instructions and the
-  operand values of those branch instructions are passed to the block's
-  arguments. This corresponds to LLVM's phi nodes. Basic block arguments are
-  bound by the branch from the predecessor block:
+  the predecessor blocks must be `br` instructions and the operand values of
+  those branch instructions are passed to the block's arguments. This
+  corresponds to LLVM's phi nodes. Because SIL does not contain critical edges,
+  a block with multiple predecessors is only ever reached through unconditional
+  `br` instructions. Basic block arguments are bound by the branch from the
+  predecessor block:
 
 ```
       cond_br %cond, bb1, bb2
@@ -374,6 +376,48 @@ sil [ossa] @baz : $@convention(thin) (@owned String, @guaranteed String) -> () {
 bb0(%0 : @owned $String, %1 : @guaranteed $String):
   ...
 ```
+
+## The Control Flow Graph
+
+The basic blocks of a function form a control flow graph (CFG). The nodes of
+the CFG are the blocks. Edges are defined by the set of target blocks to which
+the terminator instruction of a block may jump to. In the following example,
+block `bb1` has two successor blocks `bb2` and `bb3` because the `cond_br`
+might branch to `bb2` or `bb3`.
+```
+    bb1:
+      cond_br %cond, bb2, bb3
+```
+
+## Control Flow Graph Invariants
+
+The following rules apply to the CFG of a function:
+
+- No critical edges: every edge in the CFG must have either a single
+  predecessor or a single successor block. Equivalently, if a terminator has
+  more than one successor, none of those successors may have more than one
+  predecessor. This holds throughout SIL -- in both raw and canonical SIL and
+  regardless of whether the function is in Ownership SSA.
+  Only `br` instructions can branch to blocks with multiple predecessors.
+
+In OSSA following additional rules apply to the CFG of a function:
+
+- No unreachable blocks: All blocks must be reachable from the entry block
+  of the function.
+
+- No infinite loops: all cyclic strongly connected components (SCC) in the
+  CFG must have at least one edge which is exiting the cyclic SCC.
+
+Optimization passes must make sure to leave the CFG of a function in a
+valid state by:
+
+- splitting critical edges (inserting a block with a single predecessor and a
+  single successor along the edge)
+
+- removing unreachable blocks
+
+- creating artificial exit edges from infinite loops to dead-end blocks
+  (= blocks which end in an `unreachable` instruction)
 
 # Values and Operands
 
@@ -640,7 +684,14 @@ result - the non-escaping closure.
   %4 = convert_function %3 to $SomeFuncType    |
   destroy_value %4                            -+ %1 and %2 must be alive until here
 ```
- 
+
+The closure's lifetime also extends through a `move_value` and through a
+closure that captures it. A closure with at-most-once or exactly-once semantics
+is `@callee_owned`, so the `apply` that calls it ends its lifetime.
+
+Because its lifetime can only be followed through these uses, the closure must
+never be stored to memory.
+
 #### `mark_dependence`
 
 A [`mark_dependence [nonescaping]`](Instructions.md#mark_dependence) defines a
@@ -1168,6 +1219,8 @@ sil-vtable ::= 'sil_vtable' identifier '{' sil-vtable-entry* '}'
 sil-vtable ::= 'sil_vtable' sil-type '{' sil-vtable-entry* '}'
 
 sil-vtable-entry ::= sil-decl-ref ':' sil-linkage? sil-function-name
+sil-vtable-entry ::= 'conformance' protocol-conformance
+sil-vtable-entry ::= 'no_conformance' protocol-decl
 ```
 
 SIL represents dynamic dispatch for class methods using the
@@ -1228,6 +1281,22 @@ overridden methods in the SIL vtable for a derived class (such as
 
 In case the SIL function is a thunk, the function name is preceded with
 the linkage of the original implementing function.
+
+In addition to method entries, a vtable can also contain conformance entries.
+Conformance entries are used for fast conformance lookup, which doesn't
+need to query the runtime's conformance lookup table.
+A conformance entry specifies if the class conforms or does not conform to a
+protocol. At runtime, a type cast instruction to an existential can directly
+load the witness table pointer from the vtable. If null, the class does not
+conform to the protocol.
+
+```
+sil_vtable $C {
+  conformance C : P   // C conforms to protocol P
+  no_conformance Q    // C does not conform to protocol Q
+  // ...
+}
+```
 
 If the vtable refers to a specialized class, a SIL type specifies the
 bound generic class type:
@@ -1739,9 +1808,13 @@ by the type system as follows:
     including a Swift class instance, a box allocated by `alloc_box`, or
     a thick function's closure context. It may not alias natively
     Objective-C class instances.
--   An `AnyObject` or `Builtin.BridgeObject` may alias any class
-    instance, whether Swift or Objective-C, but may not alias
-    non-class-instance heap objects.
+-   An `AnyObject` may alias any class instance, whether Swift or Objective-C,
+    but may not alias non-class-instance heap objects.
+-   A `Builtin.BridgeObject` may alias any class instance, whether Swift or
+    Objective-C, but may not alias non-class-instance heap objects. Here,
+    "aliasing" refers to accessing the memory pointed-to by the bridge object
+    value. As explained in [Typed Access TBAA](#typed-access-tbaa), a pointer
+    to a `Builtin.BridgeObject` cannot alias another type.
 -   Two values of the same class type `$C` may alias. Two values of
     related class type `$B` and `$D`, where there is a subclass
     relationship between `$B` and `$D`, may alias. Two values of
@@ -1854,6 +1927,10 @@ Similarly, the LLVM builtins `Builtin.bitcast` and
 pointer values must be converted to an address via `pointer_to_address`
 before typed access can occur. Whether the `pointer_to_address` is
 strict determines whether aliasing may occur.
+
+A pointer to a `Builtin.BridgeObject` cannot alias another type. Although a
+`Builtin.BridgeObject` may be cast to and from a class reference or a
+`Builtin.Word`, such casts are always value casts, not in-place address casts.
 
 Memory may be rebound to an unrelated type. Addresses to unrelated types
 may alias as long as typed access only occurs while memory is bound to

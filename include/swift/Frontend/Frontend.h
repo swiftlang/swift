@@ -26,6 +26,7 @@
 #include "swift/AST/SILOptions.h"
 #include "swift/AST/SearchPathOptions.h"
 #include "swift/AST/SourceFile.h"
+#include "swift/Basic/Assertions.h"
 #include "swift/Basic/CASOptions.h"
 #include "swift/Basic/DiagnosticOptions.h"
 #include "swift/Basic/LangOptions.h"
@@ -64,7 +65,6 @@ class FrontendObserver;
 class SerializedModuleLoaderBase;
 class MemoryBufferSerializedModuleLoader;
 class SILModule;
-
 namespace Lowering {
 class TypeConverter;
 }
@@ -80,6 +80,20 @@ struct ModuleBuffers {
                   ModuleDocBuffer(std::move(ModuleDocBuffer)),
                   ModuleSourceInfoBuffer(std::move(ModuleSourceInfoBuffer)) {}
 };
+
+/// Parse `-enable-experimental-feature`, `-disable-experimental-feature`,
+/// `-enable-upcoming-feature`, and `-disable-upcoming-feature` arguments from
+/// \p Args and apply the resulting feature state to \p Opts. Also processes
+/// pseudo-features such as `StrictConcurrency=...`, `AvailabilityMacro=...`,
+/// `RequiresObjC=...`, `CodeGenerationModel=...`, and `ApproachableConcurrency`.
+///
+/// The last-specified flag for a given feature wins. Shared by
+/// `swift-frontend` and `swift-synthesize-interface`.
+///
+/// \returns true if any argument was malformed in a way that should prevent
+/// further compilation.
+bool parseFeatureArgs(LangOptions &Opts, llvm::opt::ArgList &Args,
+                      DiagnosticEngine &Diags);
 
 /// The abstract configuration of the compiler, including:
 ///   - options for all stages of translation,
@@ -138,12 +152,57 @@ public:
   /// If non-empty, relative search paths are resolved relative to
   /// \p workingDirectory.
   ///
+  /// Files needed while parsing are read from \p FS, or from the real file
+  /// system if \p FS is null.
+  ///
   /// \returns true if there was an error, false on success.
   bool parseArgs(ArrayRef<const char *> Args, DiagnosticEngine &Diags,
                  SmallVectorImpl<std::unique_ptr<llvm::MemoryBuffer>>
                      *ConfigurationFileBuffers = nullptr,
                  StringRef workingDirectory = {},
-                 StringRef mainExecutablePath = {});
+                 StringRef mainExecutablePath = {},
+                 llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> FS = nullptr);
+
+  /// Initializes the compiler invocation and diagnostic engine from an
+  /// already-parsed frontend \p ParsedArgs list.
+  ///
+  /// Unlike the \c ArrayRef<const char *> overload, this always runs
+  /// environment initialization (such as setting the main executable path and
+  /// computing default runtime/prebuilt module search paths) even when
+  /// \p ParsedArgs contains no arguments.
+  ///
+  /// \returns true if there was an error, false on success.
+  bool parseArgs(llvm::opt::ArgList &ParsedArgs, DiagnosticEngine &Diags,
+                 SmallVectorImpl<std::unique_ptr<llvm::MemoryBuffer>>
+                     *ConfigurationFileBuffers = nullptr,
+                 StringRef workingDirectory = {},
+                 StringRef mainExecutablePath = {},
+                 llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> FS = nullptr);
+
+  /// Parses command-line arguments for a standalone driver tool using \p Table
+  /// with \p ToolFlagsToInclude | \c options::FrontendOption and diagnoses
+  /// missing argument values or unknown options.
+  ///
+  /// \returns true if there was an error, false on success.
+  static bool parseDriverToolArgs(llvm::opt::OptTable &Table,
+                                  ArrayRef<const char *> Args,
+                                  llvm::opt::InputArgList &ParsedArgs,
+                                  unsigned ToolFlagsToInclude,
+                                  DiagnosticEngine &Diags);
+
+  /// Filters out tool-only options and \p ExcludedOptions (such as
+  /// `-module-name`, `-o`, or `-help`) from \p ParsedArgs, appends any
+  /// `-Xfrontend` argument values after the direct frontend arguments
+  /// (matching `swift-driver`), configures the invocation via \c parseArgs,
+  /// and verifies that no source inputs or frontend action flags were selected.
+  ///
+  /// \returns true if there was an error, false on success.
+  bool parseDriverToolFrontendArgs(
+      const llvm::opt::InputArgList &ParsedArgs,
+      ArrayRef<llvm::opt::OptSpecifier> ExcludedOptions,
+      DiagnosticEngine &Diags, StringRef workingDirectory = {},
+      StringRef mainExecutablePath = {},
+      llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> FS = nullptr);
 
   /// Sets specific options based on the given serialized Swift binary data.
   ///
@@ -163,12 +222,17 @@ public:
   /// Serialize the command line arguments for emitting them
   /// to DWARF or CodeView and inject SDKPath if necessary.
   static void buildDebugFlags(std::string &Output,
-                              const llvm::opt::ArgList &Args,
-                              StringRef SDKPath,
-                              StringRef ResourceDir);
+                              const llvm::opt::ArgList &Args, StringRef SDKPath,
+                              StringRef ResourceDir, llvm::vfs::FileSystem &FS);
 
-  /// Configures the diagnostic engine for the invocation's options.
-  void setUpDiagnosticEngine(DiagnosticEngine &diags);
+  /// Configures the diagnostic engine for the invocation's options. Files
+  /// needed by the diagnostic engine are read from \p FS.
+  void setUpDiagnosticEngine(DiagnosticEngine &diags,
+                             llvm::vfs::FileSystem &FS);
+
+  /// Returns the directory that localized diagnostic messages are read from,
+  /// or an empty string if diagnostics are not localized.
+  std::string getLocalizationPath(llvm::vfs::FileSystem &FS) const;
 
   void setTargetTriple(const llvm::Triple &Triple);
   void setTargetTriple(StringRef Triple);
@@ -179,7 +243,7 @@ public:
 
   bool requiresCAS() const {
     return CASOpts.EnableCaching || IRGenOpts.UseCASBackend ||
-           CASOpts.ImportModuleFromCAS;
+           CASOpts.ImportModuleFromCAS || CASOpts.CASFSInputOverlay;
   }
 
   void setClangModuleCachePath(StringRef Path) {
@@ -249,20 +313,29 @@ public:
 
   void setRuntimeResourcePath(StringRef Path);
 
+  /// Recompute the implicit search paths for the runtime libraries and
+  /// frameworks.
+  ///
+  /// These paths depend on the target, the SDK path and on language options -
+  /// e.g. Embedded Swift uses its own set of runtime libraries. Tools which
+  /// modify LangOptions directly, instead of going through parseArgs(), need to
+  /// call this afterwards.
+  void updateImplicitSearchPaths();
+
   /// Compute the default prebuilt module cache path for a given resource path
-  /// and SDK version. This function is also used by LLDB.
-  static std::string
-  computePrebuiltCachePath(StringRef RuntimeResourcePath, llvm::Triple target,
-                           std::optional<llvm::VersionTuple> sdkVer);
+  /// and SDK version. This function is also used by LLDB. The SDK-versioned
+  /// cache is looked up in \p FS, or in the real file system if \p FS is null.
+  static std::string computePrebuiltCachePath(
+      StringRef RuntimeResourcePath, llvm::Triple target,
+      std::optional<llvm::VersionTuple> sdkVer,
+      llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> FS = nullptr);
 
   /// If we haven't explicitly passed -prebuilt-module-cache-path, set it to
   /// the default value of <resource-dir>/<platform>/prebuilt-modules.
   /// @note This should be called once, after search path options and frontend
   ///       options have been parsed.
-  void setDefaultPrebuiltCacheIfNecessary();
-
-  /// If we haven't explicitly passed -blocklist-paths, set it to the default value.
-  void setDefaultBlocklistsIfNecessary();
+  void setDefaultPrebuiltCacheIfNecessary(
+      llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> FS = nullptr);
 
   /// If we haven't explicitly passed '-in-process-plugin-server-path', infer
   /// it as a default value.
@@ -272,10 +345,29 @@ public:
 
   /// Determine which C++ stdlib should be used for this compilation, and which
   /// C++ stdlib is the default for the specified target.
-  void computeCXXStdlibOptions();
+  void computeCXXStdlibOptions(
+      llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> FS = nullptr);
 
   /// Compute whether or not we support aarch64TBI
   void computeAArch64TBIOptions();
+
+  /// What an Embedded Swift compilation is being set up for.
+  enum class EmbeddedSwiftContext {
+    /// A full compilation, producing a binary or a module.
+    FullCompilation,
+    /// An expression the debugger compiles against a binary that was already
+    /// built with Embedded Swift.
+    DebuggerExpression,
+  };
+
+  /// Turn on Embedded Swift, along with the option state the compiler derives
+  /// from it.
+  ///
+  /// \param exclusivityEnforcementSpecified Whether the user passed
+  /// -enforce-exclusivity=.
+  void
+  setCommonEmbeddedSwiftOptions(EmbeddedSwiftContext context,
+                                bool exclusivityEnforcementSpecified = false);
 
   /// Computes the runtime resource path relative to the given Swift
   /// executable.
@@ -322,11 +414,6 @@ public:
   symbolgraphgen::SymbolGraphOptions &getSymbolGraphOptions() { return SymbolGraphOpts; }
   const symbolgraphgen::SymbolGraphOptions &getSymbolGraphOptions() const {
     return SymbolGraphOpts;
-  }
-
-  std::optional<clang::DarwinSDKInfo> &getSDKInfo() { return SDKInfo; }
-  const std::optional<clang::DarwinSDKInfo> &getSDKInfo() const {
-    return SDKInfo;
   }
 
   SearchPathOptions &getSearchPathOptions() { return SearchPathOpts; }
@@ -408,11 +495,6 @@ public:
   /// in generating a cached PCH file for the bridging header.
   std::string getPCHHash() const;
 
-  /// Retrieve a module hash string that is suitable for uniquely
-  /// identifying the conditions under which the current module is built,
-  /// from the perspective of a dependency scanning action.
-  std::string getModuleScanningHash() const;
-
   /// Retrieve the stdlib kind to implicitly import.
   ImplicitStdlibKind getImplicitStdlibKind() const {
     if (FrontendOpts.InputMode == FrontendOptions::ParseInputMode::SIL) {
@@ -441,6 +523,9 @@ public:
   /// Whether the CXX module should be implicitly imported.
   bool shouldImportCxx() const;
 
+  /// Whether the COM module should be implicitly imported.
+  bool shouldImportCOM() const;
+
   /// Performs input setup common to these tools:
   /// sil-opt, sil-func-extractor, sil-llvm-gen, and sil-nm.
   /// Return value includes the buffer so caller can keep it alive.
@@ -464,6 +549,7 @@ public:
   getReferenceDependenciesFilePathForPrimary(StringRef filename) const;
   std::string getConstValuesFilePathForPrimary(StringRef filename) const;
   std::string getSerializedDiagnosticsPathForAtMostOnePrimary() const;
+  std::string getSARIFDiagnosticsPathForAtMostOnePrimary() const;
 
   /// TBDPath only makes sense in whole module compilation mode,
   /// so return the TBDPath when in that mode and fail an assert
@@ -491,7 +577,8 @@ public:
   /// \c SerializeOptionsForDebugging hack.
   SerializationOptions
   computeSerializationOptions(const SupplementaryOutputPaths &outs,
-                              const ModuleDecl *module) const;
+                              const ModuleDecl *module,
+                              llvm::vfs::FileSystem &FS) const;
 };
 
 /// A class which manages the state and execution of the compiler.
@@ -511,9 +598,14 @@ class CompilerInstance {
   std::shared_ptr<llvm::cas::ObjectStore> CAS;
   std::shared_ptr<llvm::cas::ActionCache> ResultCache;
   std::optional<llvm::cas::ObjectRef> CompileJobBaseKey;
+  std::string CASIDForPCH;
 
   SourceManager SourceMgr;
   DiagnosticEngine Diagnostics{SourceMgr};
+
+  /// The file system of the source manager before the CAS file system and the
+  /// VFS overlays are applied.
+  llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> BaseFS;
   std::unique_ptr<ASTContext> Context;
   std::unique_ptr<Lowering::TypeConverter> TheSILTypes;
   std::unique_ptr<DiagnosticVerifier> DiagVerifier;
@@ -570,6 +662,8 @@ class CompilerInstance {
 public:
   // Out of line to avoid having to import SILModule.h.
   CompilerInstance();
+  /// Creates an instance whose source manager reads files from \p FS.
+  explicit CompilerInstance(llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> FS);
   ~CompilerInstance();
 
   CompilerInstance(const CompilerInstance &) = delete;
@@ -578,6 +672,14 @@ public:
   void operator=(CompilerInstance &&) = delete;
 
   SourceManager &getSourceMgr() { return SourceMgr; }
+
+  /// Returns the file system of the source manager before the CAS file system
+  /// and the VFS overlays are applied. Files that are not inputs of the
+  /// compilation, such as file lists and outputs, are read from it.
+  llvm::vfs::FileSystem &getBaseFileSystem() const {
+    ASSERT(BaseFS && "instance is not set up");
+    return *BaseFS;
+  }
   const SourceManager &getSourceMgr() const { return SourceMgr; }
 
   DiagnosticEngine &getDiags() { return Diagnostics; }
@@ -608,6 +710,11 @@ public:
   }
   std::shared_ptr<llvm::cas::ObjectStore> getSharedCASInstance() const {
     return CAS;
+  }
+  void setSharedCASInstances(std::shared_ptr<llvm::cas::ObjectStore> CAS,
+                             std::shared_ptr<llvm::cas::ActionCache> Cache) {
+    this->CAS = std::move(CAS);
+    this->ResultCache = std::move(Cache);
   }
   std::optional<llvm::cas::ObjectRef> getCompilerBaseKey() const {
     return CompileJobBaseKey;
@@ -695,6 +802,9 @@ public:
   /// i.e. if it can be found.
   bool canImportCxxShim() const;
 
+  /// Whether the COM support library can be imported, i.e. if it can be found.
+  bool canImportCOM() const;
+
   /// Whether this compiler instance supports caching.
   bool supportCaching() const;
 
@@ -730,9 +840,16 @@ public:
 
   /// The fast setup function for cache replay.
   bool setupForReplay(const CompilerInvocation &Invocation, std::string &Error,
-                      ArrayRef<const char *> Args = {});
+                      ArrayRef<const char *> Args,
+                      std::shared_ptr<llvm::cas::ObjectStore> CAS,
+                      std::shared_ptr<llvm::cas::ActionCache> Cache);
 
   const CompilerInvocation &getInvocation() const { return Invocation; }
+
+  /// Retrieve a module hash string that is suitable for uniquely
+  /// identifying the conditions under which the current module is built,
+  /// from the perspective of a dependency scanning action.
+  std::string getModuleScanningHash() const;
 
   /// If a IDE inspection buffer has been set, returns the corresponding source
   /// file.
@@ -755,7 +872,8 @@ private:
   bool setUpASTContextIfNeeded();
   void setupStatsReporter();
   void setupDependencyTrackerIfNeeded();
-  bool setupCASIfNeeded(ArrayRef<const char *> Args);
+  bool setupCASIfNeeded();
+  bool setupCompileJobBaseKeyIfNeeded(ArrayRef<const char *> Args);
   void setupOutputBackend();
   void setupCachingDiagnosticsProcessorIfNeeded();
 

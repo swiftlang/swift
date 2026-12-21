@@ -16,14 +16,18 @@
 
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/AvailabilityRange.h"
+#include "swift/AST/DiagnosticsFrontend.h"
 #include "swift/AST/DiagnosticsIRGen.h"
-#include "swift/AST/GenericSignature.h"
 #include "swift/AST/IRGenOptions.h"
 #include "swift/AST/IRGenRequests.h"
 #include "swift/AST/Module.h"
 #include "swift/AST/ModuleDependencies.h"
+#include "swift/AST/ProtocolConformance.h"
+#include "swift/AST/SynthesizedFileUnit.h"
 #include "swift/Basic/Assertions.h"
+#include "swift/Basic/CodeGenerationModel.h"
 #include "swift/Basic/LLVMExtras.h"
+#include "swift/Basic/UUID.h"
 #include "swift/ClangImporter/ClangImporter.h"
 #include "swift/Demangling/ManglingMacros.h"
 #include "swift/IRGen/IRGenPublic.h"
@@ -34,17 +38,21 @@
 #include "swift/Subsystems.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/Basic/CharInfo.h"
+#include "clang/Basic/Diagnostic.h"
+#include "clang/Basic/DiagnosticIDs.h"
+#include "clang/Basic/DiagnosticOptions.h"
 #include "clang/Basic/TargetInfo.h"
 #include "clang/CodeGen/CodeGenABITypes.h"
 #include "clang/CodeGen/ModuleBuilder.h"
 #include "clang/CodeGen/SwiftCallingConv.h"
 #include "clang/Frontend/CompilerInstance.h"
 #include "clang/Lex/HeaderSearch.h"
-#include "clang/Lex/HeaderSearchOptions.h"
 #include "clang/Lex/Preprocessor.h"
-#include "clang/Lex/PreprocessorOptions.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/PointerUnion.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/StringExtras.h"
+#include "llvm/ADT/StringMap.h"
 #include "llvm/Frontend/Debug/Options.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/Constants.h"
@@ -52,6 +60,8 @@
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Intrinsics.h"
+#include "llvm/IR/LLVMContext.h"
+#include "llvm/IR/LLVMRemarkStreamer.h"
 #include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Type.h"
@@ -63,10 +73,12 @@
 #include "ConformanceDescription.h"
 #include "GenDecl.h"
 #include "GenEnum.h"
+#include "GenExistential.h"
 #include "GenMeta.h"
 #include "GenPointerAuth.h"
 #include "GenIntegerLiteral.h"
 #include "GenType.h"
+#include "IRGenFunction.h"
 #include "IRGenModule.h"
 #include "IRGenDebugInfo.h"
 #include "ProtocolInfo.h"
@@ -96,11 +108,10 @@ llvm::StructType *IRGenModule::createTransientStructType(
   return createStructType(*this, name, types, packed);
 }
 
-static clang::CodeGenerator *createClangCodeGenerator(ASTContext &Context,
-                                                      llvm::LLVMContext &LLVMContext,
-                                                      const IRGenOptions &Opts,
-                                                      StringRef ModuleName,
-                                                      StringRef PD) {
+static std::unique_ptr<clang::CodeGenerator>
+createClangCodeGenerator(ASTContext &Context, llvm::LLVMContext &LLVMContext,
+                         const IRGenOptions &Opts, StringRef ModuleName,
+                         StringRef PD) {
   auto Loader = Context.getClangModuleLoader();
   auto *Importer = static_cast<ClangImporter*>(&*Loader);
   assert(Importer && "No clang module loader!");
@@ -112,6 +123,14 @@ static clang::CodeGenerator *createClangCodeGenerator(ASTContext &Context,
   // Here we set the AST-benign CodeGenOpts options only. Set the
   // AST-affecting ones early in ClangImporter::create.
   CGO.DiscardValueNames = !Opts.shouldProvideValueNames();
+  // Clang's frontend instrumentation (-Xcc -fprofile-instr-generate) is only
+  // lowered when Swift's own profiling is enabled. The options are shared, so
+  // this warns once.
+  if (!Opts.GenerateProfile && CGO.hasProfileClangInstr()) {
+    CGO.setProfileInstr(clang::CodeGenOptions::ProfileInstrKind::ProfileNone);
+    Context.Diags.diagnose(SourceLoc(), diag::ignoring_option_requires_option,
+                           "-Xcc -fprofile-instr-generate", "-profile-generate");
+  }
   switch (Opts.DebugInfoFormat) {
   case IRGenDebugInfoFormat::None:
     break;
@@ -128,9 +147,9 @@ static clang::CodeGenerator *createClangCodeGenerator(ASTContext &Context,
                   .getHeaderSearchInfo()
                   .getHeaderSearchOpts();
   auto &PPO = Importer->getClangPreprocessor().getPreprocessorOpts();
-  auto *ClangCodeGen = clang::CreateLLVMCodeGen(ClangContext.getDiagnostics(),
-                                                ModuleName, &VFS, HSI, PPO, CGO,
-                                                LLVMContext);
+  auto ClangCodeGen =
+      clang::CreateLLVMCodeGen(ClangContext.getDiagnostics(), ModuleName, &VFS,
+                               HSI, PPO, CGO, LLVMContext);
   ClangCodeGen->Initialize(ClangContext, CGTI);
   return ClangCodeGen;
 }
@@ -205,7 +224,8 @@ IRGenModule::IRGenModule(IRGenerator &irgen,
                          SourceFile *SF, StringRef ModuleName,
                          StringRef OutputFilename,
                          StringRef MainInputFilenameForDebugInfo,
-                         StringRef PrivateDiscriminator)
+                         StringRef PrivateDiscriminator,
+                         StringRef CacheKeyForJob)
     : LLVMContext(new llvm::LLVMContext()), IRGen(irgen),
       Context(irgen.SIL.getASTContext()),
       // The LLVMContext (and the IGM itself) will get deleted by the IGMDeleter
@@ -217,10 +237,12 @@ IRGenModule::IRGenModule(IRGenerator &irgen,
       Triple(irgen.getEffectiveClangTriple()),
       VariantTriple(irgen.getEffectiveClangVariantTriple()),
       TargetMachine(std::move(target)),
-      silConv(irgen.SIL), OutputFilename(OutputFilename),
+      silConv(SILAddressConventions::forFullyLoweredModule(irgen.SIL)),
+      OutputFilename(OutputFilename),
       MainInputFilenameForDebugInfo(MainInputFilenameForDebugInfo),
-      TargetInfo(SwiftTargetInfo::get(*this)), DebugInfo(nullptr),
-      ModuleHash(nullptr), ObjCInterop(Context.LangOpts.EnableObjCInterop),
+      CacheKeyForJob(CacheKeyForJob), TargetInfo(SwiftTargetInfo::get(*this)),
+      DebugInfo(nullptr), ModuleHash(nullptr),
+      ObjCInterop(Context.LangOpts.EnableObjCInterop),
       UseDarwinPreStableABIBit(Context.LangOpts.UseDarwinPreStableABIBit),
       Types(*new TypeConverter(*this)) {
   irgen.addGenModule(SF, this);
@@ -231,6 +253,10 @@ IRGenModule::IRGenModule(IRGenerator &irgen,
   
   VoidTy = llvm::Type::getVoidTy(getLLVMContext());
   PtrTy = llvm::PointerType::getUnqual(getLLVMContext());
+  // respect program address space in llvm data layout
+  // for function pointers
+  FunctionPtrTy = llvm::PointerType::get(getLLVMContext(),
+    DataLayout.getProgramAddressSpace());
   Int1Ty = llvm::Type::getInt1Ty(getLLVMContext());
   Int8Ty = llvm::Type::getInt8Ty(getLLVMContext());
   Int16Ty = llvm::Type::getInt16Ty(getLLVMContext());
@@ -574,10 +600,9 @@ IRGenModule::IRGenModule(IRGenerator &irgen,
   }
 
   if (opts.DebugInfoLevel > IRGenDebugInfoLevel::None)
-    DebugInfo = IRGenDebugInfo::createIRGenDebugInfo(IRGen.Opts, *CI, *this,
-                                                     Module,
-                                                 MainInputFilenameForDebugInfo,
-                                                     PrivateDiscriminator);
+    DebugInfo = IRGenDebugInfo::createIRGenDebugInfo(
+        IRGen.Opts, *CI, *this, Module, MainInputFilenameForDebugInfo,
+        PrivateDiscriminator, CacheKeyForJob);
 
   if (auto loader = Context.getClangModuleLoader()) {
     ClangASTContext =
@@ -717,7 +742,7 @@ IRGenModule::IRGenModule(IRGenerator &irgen,
     ContinuationAsyncContextTy = createStructType(
         *this, "swift.continuation_context",
         {SwiftContextTy,       // AsyncContext header
-         SizeTy,               // flags
+         SizeTy,               // error type
          SizeTy,               // await synchronization
          ErrorPtrTy,           // error result pointer
          OpaquePtrTy,          // normal result address
@@ -728,7 +753,7 @@ IRGenModule::IRGenModule(IRGenerator &irgen,
     ContinuationAsyncContextTy = createStructType(
         *this, "swift.continuation_context",
         {SwiftContextTy,       // AsyncContext header
-         SizeTy,               // flags
+         SizeTy,               // error type
          SizeTy,               // await synchronization
          ErrorPtrTy,           // error result pointer
          OpaquePtrTy,          // normal result address
@@ -773,6 +798,18 @@ IRGenModule::IRGenModule(IRGenerator &irgen,
 }
 
 IRGenModule::~IRGenModule() {
+  // If we still own the LLVM context (i.e. it was not handed off to a
+  // GeneratedModule by intoGeneratedModule), finalize its main remark streamer
+  // before the context destroys it. Finalization flushes the remark string
+  // table to the end of the remarks file and releases the serializer, which
+  // llvm::remarks::RemarkStreamer's destructor asserts has happened. This is
+  // the last chance to do so for pipelines that install a remark streamer but
+  // never reach performLLVM, such as sil-opt running a command-line-selected
+  // pass pipeline with -save-optimization-record. The file the serializer
+  // writes to is owned by the caller of the pipeline, so it is still open here.
+  if (LLVMContext && LLVMContext->getMainRemarkStreamer())
+    llvm::finalizeLLVMOptimizationRemarks(*LLVMContext);
+
   destroyMetadataLayoutMap();
   destroyPointerAuthCaches();
   delete &Types;
@@ -788,10 +825,14 @@ namespace RuntimeConstants {
   const auto ReadOnly = llvm::MemoryEffects::readOnly();
   const auto ArgMemOnly = llvm::MemoryEffects::argMemOnly();
   const auto ArgMemReadOnly = llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Ref);
+  const auto InaccessibleMemOnly = llvm::MemoryEffects::inaccessibleMemOnly();
+  const auto InaccessibleOrArgMemOnly =
+      llvm::MemoryEffects::inaccessibleOrArgMemOnly();
   const auto NoReturn = llvm::Attribute::NoReturn;
   const auto NoUnwind = llvm::Attribute::NoUnwind;
   const auto ZExt = llvm::Attribute::ZExt;
   const auto FirstParamReturned = llvm::Attribute::Returned;
+  const auto FirstParamSwiftAsync = llvm::Attribute::SwiftAsync;
   const auto WillReturn = llvm::Attribute::WillReturn;
 
   RuntimeAvailability AlwaysAvailable(ASTContext &Context) {
@@ -896,6 +937,16 @@ namespace RuntimeConstants {
     return RuntimeAvailability::AlwaysAvailable;
   }
 
+  RuntimeAvailability
+  OnceClosureDestroyedErrorAvailability(ASTContext &context) {
+    auto featureAvailability =
+        context.getOnceClosureDestroyedErrorAvailability();
+    if (!isDeploymentAvailabilityContainedIn(context, featureAvailability)) {
+      return RuntimeAvailability::ConditionallyAvailable;
+    }
+    return RuntimeAvailability::AlwaysAvailable;
+  }
+
   RuntimeAvailability ConcurrencyDiscardingTaskGroupAvailability(ASTContext &context) {
     auto featureAvailability =
         context.getConcurrencyDiscardingTaskGroupAvailability();
@@ -991,6 +1042,14 @@ namespace RuntimeConstants {
     return RuntimeAvailability::AlwaysAvailable;
   }
 
+  RuntimeAvailability BorrowingAvailability(ASTContext &Context) {
+    auto featureAvailability = Context.getBorrowingAvailability();
+    if (!isDeploymentAvailabilityContainedIn(Context, featureAvailability)) {
+      return RuntimeAvailability::ConditionallyAvailable;
+    }
+    return RuntimeAvailability::AlwaysAvailable;
+  }
+
   RuntimeAvailability InitRawStructMetadataAvailability(ASTContext &Context) {
     auto featureAvailability = Context.getInitRawStructMetadataAvailability();
     if (!isDeploymentAvailabilityContainedIn(Context, featureAvailability)) {
@@ -1015,6 +1074,71 @@ namespace RuntimeConstants {
     return RuntimeAvailability::AlwaysAvailable;
   }
 
+  RuntimeAvailability
+  TaskPriorityEscalationHandlersAvailability(ASTContext &Context) {
+    auto featureAvailability =
+        Context.getTaskPriorityEscalationHandlersAvailability();
+    if (!isDeploymentAvailabilityContainedIn(Context, featureAvailability)) {
+      return RuntimeAvailability::ConditionallyAvailable;
+    }
+    return RuntimeAvailability::AlwaysAvailable;
+  }
+
+  RuntimeAvailability
+  TaskCancellationShieldAvailability(ASTContext &Context) {
+    auto featureAvailability = Context.getTaskCancellationShieldAvailability();
+    if (!isDeploymentAvailabilityContainedIn(Context, featureAvailability)) {
+      return RuntimeAvailability::ConditionallyAvailable;
+    }
+    return RuntimeAvailability::AlwaysAvailable;
+  }
+
+  RuntimeAvailability
+  TaskCancellationScopeAvailability(ASTContext &Context) {
+    auto featureAvailability = Context.getTaskCancellationScopeAvailability();
+    if (!isDeploymentAvailabilityContainedIn(Context, featureAvailability)) {
+      return RuntimeAvailability::ConditionallyAvailable;
+    }
+    return RuntimeAvailability::AlwaysAvailable;
+  }
+
+  RuntimeAvailability
+  TaskDeadlineAvailability(ASTContext &Context) {
+    auto featureAvailability = Context.getTaskDeadlineAvailability();
+    if (!isDeploymentAvailabilityContainedIn(Context, featureAvailability)) {
+      return RuntimeAvailability::ConditionallyAvailable;
+    }
+    return RuntimeAvailability::AlwaysAvailable;
+  }
+
+  RuntimeAvailability
+  CancellationHandlerWithReasonAvailability(ASTContext &Context) {
+    auto featureAvailability =
+        Context.getCancellationHandlerWithReasonAvailability();
+    if (!isDeploymentAvailabilityContainedIn(Context, featureAvailability)) {
+      return RuntimeAvailability::ConditionallyAvailable;
+    }
+    return RuntimeAvailability::AlwaysAvailable;
+  }
+
+  RuntimeAvailability
+  EmbeddedDistributedSwiftAvailability(ASTContext &Context) {
+    auto featureAvailability =
+        Context.getEmbeddedDistributedSwiftAvailability();
+    if (!isDeploymentAvailabilityContainedIn(Context, featureAvailability)) {
+      return RuntimeAvailability::ConditionallyAvailable;
+    }
+    return RuntimeAvailability::AlwaysAvailable;
+  }
+
+  RuntimeAvailability SplitContinuationAvailability(ASTContext &Context) {
+    auto featureAvailability = Context.getSplitContinuationAvailability();
+    if (!isDeploymentAvailabilityContainedIn(Context, featureAvailability)) {
+      return RuntimeAvailability::ConditionallyAvailable;
+    }
+    return RuntimeAvailability::AlwaysAvailable;
+  }
+
   RuntimeAvailability CoroutineAccessorsAvailability(ASTContext &Context) {
     auto featureAvailability = Context.getCoroutineAccessorsAvailability();
     if (!isDeploymentAvailabilityContainedIn(Context, featureAvailability)) {
@@ -1023,6 +1147,13 @@ namespace RuntimeConstants {
     return RuntimeAvailability::AlwaysAvailable;
   }
 
+  RuntimeAvailability GetObjCMetatypeFromMetadataAvailability(ASTContext &Context) {
+    auto featureAvailability = Context.getGetObjCMetatypeFromMetadataAvailability();
+    if (!isDeploymentAvailabilityContainedIn(Context, featureAvailability)) {
+      return RuntimeAvailability::ConditionallyAvailable;
+    }
+    return RuntimeAvailability::AlwaysAvailable;
+  }
 } // namespace RuntimeConstants
 
 // We don't use enough attributes to justify generalizing the
@@ -1031,10 +1162,10 @@ namespace RuntimeConstants {
 static bool isReturnAttribute(llvm::Attribute::AttrKind Attr) {
   return Attr == llvm::Attribute::ZExt;
 }
-// Similar to the 'return' attribute we assume that the 'returned' attributed is
-// associated with the first function parameter.
-static bool isReturnedAttribute(llvm::Attribute::AttrKind Attr) {
-  return Attr == llvm::Attribute::Returned;
+// These runtime-function attributes apply to the first parameter.
+static bool isFirstParameterAttribute(llvm::Attribute::AttrKind Attr) {
+  return Attr == llvm::Attribute::Returned ||
+         Attr == llvm::Attribute::SwiftAsync;
 }
 
 static llvm::MemoryEffects mergeMemoryEffects(ArrayRef<llvm::MemoryEffects> effects) {
@@ -1143,7 +1274,7 @@ llvm::Constant *swift::getRuntimeFn(
     for (auto Attr : attrs) {
       if (isReturnAttribute(Attr))
         buildRetAttr.addAttribute(Attr);
-      else if (isReturnedAttribute(Attr))
+      else if (isFirstParameterAttribute(Attr))
         buildFirstParamAttr.addAttribute(Attr);
       else
         buildFnAttr.addAttribute(Attr);
@@ -1179,21 +1310,107 @@ llvm::Constant *swift::getRuntimeFn(
   return cache;
 }
 
-llvm::Constant *IRGenModule::getDeletedAsyncMethodErrorAsyncFunctionPointer() {
-  return getAddrOfLLVMVariableOrGOTEquivalent(
-      LinkEntity::forKnownAsyncFunctionPointer("swift_deletedAsyncMethodError")).getValue();
-}
-
 llvm::Constant *IRGenModule::
     getDeletedCalleeAllocatedCoroutineMethodErrorCoroFunctionPointer() {
-  return getAddrOfLLVMVariableOrGOTEquivalent(
-             LinkEntity::forKnownCoroFunctionPointer(
-                 "swift_deletedCalleeAllocatedCoroutineMethodError"))
-      .getValue();
+  // A callee-allocated (yield_once_2) coroutine accessor method that is removed
+  // by dead-method elimination still needs its vtable/witness slot filled with
+  // a trapping coro function pointer.  Emit a local one targeting the shared
+  // dead-method stub (which calls swift_deletedMethodError), mirroring how
+  // emitVTableStubs() fills eliminated coroutine function symbols.
+  //
+  // This deliberately avoids a dedicated runtime symbol: such a symbol would
+  // have to be provided by libswiftCore, which does not exist in Embedded
+  // Swift, and a by-name reference to it there would be unresolved.  Emitting
+  // the stub locally works uniformly for all targets.
+  if (!DeletedCalleeAllocatedCoroutineMethodErrorCoroFP) {
+    auto *stub = getOrCreateDeadMethodErrorStub();
+    DeletedCalleeAllocatedCoroutineMethodErrorCoroFP =
+        emitLocalCoroFunctionPointer(*this, stub, "_swift_dead_method_coro_stub");
+  }
+  return DeletedCalleeAllocatedCoroutineMethodErrorCoroFP;
+}
+
+/// Get (creating if necessary) a single local stub function which calls
+/// swift_deletedMethodError().  Used to fill dead-method vtable/witness slots.
+llvm::Function *IRGenModule::getOrCreateDeadMethodErrorStub() {
+  if (DeadMethodErrorStub)
+    return DeadMethodErrorStub;
+
+  // Use linkonce_odr hidden to merge these symbols, except on COFF where the
+  // linker cannot merge them.
+  bool canLinkOnce = !Module.getTargetTriple().isOSBinFormatCOFF();
+  auto linkage = canLinkOnce ? llvm::GlobalValue::LinkOnceODRLinkage
+                             : llvm::GlobalValue::InternalLinkage;
+  auto *stub = llvm::Function::Create(llvm::FunctionType::get(VoidTy, false),
+                                      linkage, "_swift_dead_method_stub",
+                                      &Module);
+  ApplyIRLinkage(canLinkOnce ? IRLinkage::InternalLinkOnceODR
+                             : IRLinkage::Internal)
+      .to(stub, /* nonAliasedDefinition */ false);
+  stub->setAttributes(constructInitialAttributes());
+  stub->setCallingConv(DefaultCC);
+  auto *entry = llvm::BasicBlock::Create(getLLVMContext(), "entry", stub);
+  auto *errorFunc = getDeletedMethodErrorFn();
+  llvm::CallInst::Create(getDeletedMethodErrorFnType(), errorFunc,
+                         ArrayRef<llvm::Value *>(), "", entry);
+  new llvm::UnreachableInst(getLLVMContext(), entry);
+
+  DeadMethodErrorStub = stub;
+  return stub;
+}
+
+// Local async stub that tail-calls into swift_deletedAsyncMethodError()
+llvm::Function *IRGenModule::getOrCreateDeadMethodErrorAsyncStub() {
+  if (DeadMethodErrorAsyncStub)
+    return DeadMethodErrorAsyncStub;
+  // Set up the stub, roughly following getOrCreateDeadMethodErrorStub()
+  bool canLinkOnce = !Module.getTargetTriple().isOSBinFormatCOFF();
+  auto *fnTy = llvm::FunctionType::get(VoidTy, {Int8PtrTy}, false);
+  auto *stub = llvm::Function::Create(
+      fnTy,
+      canLinkOnce ? llvm::GlobalValue::LinkOnceODRLinkage
+                  : llvm::GlobalValue::InternalLinkage,
+      "_swift_dead_method_async_stub", &Module);
+  ApplyIRLinkage(canLinkOnce ? IRLinkage::InternalLinkOnceODR
+                             : IRLinkage::Internal)
+      .to(stub, /* nonAliasedDefinition */ false);
+  stub->setAttributes(constructInitialAttributes().addParamAttribute(
+      getLLVMContext(), 0, llvm::Attribute::SwiftAsync));
+  stub->setCallingConv(SwiftAsyncCC);
+  DeadMethodErrorAsyncStub = stub;  // cache before recursing for AFP below
+  // Emit async function entry code, roughly following emitAsyncFunctionEntry()
+  IRGenFunction IGF(*this, stub);  // emitPrologue() sets up the entry block
+  auto &Builder = IGF.Builder;
+  Size contextSize = NumWords_AsyncLet * getPointerSize();
+  auto *afpPtr = Builder.CreateBitOrPointerCast(
+      getOrCreateDeadAsyncMethodErrorFunctionPointer(), Int8PtrTy);
+  auto *id = Builder.CreateIntrinsicCall(
+      llvm::Intrinsic::coro_id_async,
+      {llvm::ConstantInt::get(Int32Ty, contextSize.getValue()),
+       llvm::ConstantInt::get(Int32Ty, 16),
+       llvm::ConstantInt::get(Int32Ty, 0), afpPtr});
+  auto *hdl = Builder.CreateIntrinsicCall(
+      llvm::Intrinsic::coro_begin,
+      {id, llvm::ConstantPointerNull::get(Int8PtrTy)});
+  // Emit async function tail call, roughly following emitAsyncReturn()
+  llvm::Value *context = stub->getArg(0);
+  Signature calleeSig(fnTy, llvm::AttributeList(), SwiftAsyncCC);
+  auto *calleeFn =
+      Builder.CreateBitOrPointerCast(getDeletedAsyncMethodErrorFn(), Int8PtrTy);
+  auto fnPtr = FunctionPointer::createUnsigned(FunctionPointer::Kind::Function,
+                                               calleeFn, calleeSig);
+  auto *dispatchFn = IGF.createAsyncDispatchFn(fnPtr, {context});
+  auto *rawFnPtr =
+      Builder.CreateBitOrPointerCast(fnPtr.getRawPointer(), Int8PtrTy);
+  Builder.CreateIntrinsicCall(
+      llvm::Intrinsic::coro_end_async,
+      {hdl, Builder.getFalse(), dispatchFn, rawFnPtr, context});
+  Builder.CreateUnreachable();
+  return stub;
 }
 
 static bool isReturnAttribute(llvm::Attribute::AttrKind Attr);
-static bool isReturnedAttribute(llvm::Attribute::AttrKind Attr);
+static bool isFirstParameterAttribute(llvm::Attribute::AttrKind Attr);
 
 #ifdef CHECK_RUNTIME_EFFECT_ANALYSIS
 void IRGenModule::registerRuntimeEffect(ArrayRef<RuntimeEffect> effect,
@@ -1245,7 +1462,7 @@ void IRGenModule::registerRuntimeEffect(ArrayRef<RuntimeEffect> effect,
     for (auto Attr : theAttrs) {                                               \
       if (isReturnAttribute(Attr))                                             \
         attrs = attrs.addRetAttribute(getLLVMContext(), Attr);                 \
-      else if (isReturnedAttribute(Attr))                                      \
+      else if (isFirstParameterAttribute(Attr))                                \
         attrs = attrs.addParamAttribute(getLLVMContext(), 0, Attr);            \
       else                                                                     \
         attrs = attrs.addFnAttribute(getLLVMContext(), Attr);                  \
@@ -1265,6 +1482,24 @@ void IRGenModule::registerRuntimeEffect(ArrayRef<RuntimeEffect> effect,
   }
 
 #include "swift/Runtime/RuntimeFunctions.def"
+
+llvm::Constant *
+IRGenModule::getCOMIdentityConstant(StringRef identity) {
+  std::optional<UUID> uuid = UUID::fromString(identity.str().c_str());
+  ASSERT(uuid && "COM interface ID should have been validated by Sema");
+
+  unsigned char bytes[UUID::Size];
+  uuid->getCanonicalBytes(bytes);
+
+  if (!Triple.isLittleEndian())
+    return llvm::ConstantDataArray::get(getLLVMContext(), llvm::ArrayRef(bytes));
+
+  std::reverse(bytes + 0, bytes + 4);
+  std::reverse(bytes + 4, bytes + 6);
+  std::reverse(bytes + 6, bytes + 8);
+
+  return llvm::ConstantDataArray::get(getLLVMContext(), llvm::ArrayRef(bytes));
+}
 
 std::pair<llvm::GlobalVariable *, llvm::Constant *>
 IRGenModule::createStringConstant(StringRef Str, bool willBeRelativelyAddressed,
@@ -1370,6 +1605,18 @@ ModuleDecl *IRGenModule::getSwiftModule() const {
   return IRGen.SIL.getSwiftModule();
 }
 
+std::string IRGenModule::getFileIDString(StringRef filePath) {
+  if (!FileIDsByFilePath)
+    FileIDsByFilePath =
+        getSwiftModule()->computeFileIDMap(/*shouldDiagnose=*/false);
+
+  auto result = FileIDsByFilePath->find(filePath);
+  if (result != FileIDsByFilePath->end())
+    return std::get<0>(result->second);
+
+  return filePath.str();
+}
+
 AvailabilityRange IRGenModule::getAvailabilityRange() const {
   return AvailabilityRange::forDeploymentTarget(Context);
 }
@@ -1418,16 +1665,50 @@ GeneratedModule IRGenModule::intoGeneratedModule() && {
   return GeneratedModule{
       std::move(LLVMContext),
       std::unique_ptr<llvm::Module>{ClangCodeGen->ReleaseModule()},
-      std::move(TargetMachine), std::move(RemarkStream)};
+      std::move(TargetMachine)};
+}
+
+bool irgen::isEmbeddedWitnessTableEmittedLazily(SILWitnessTable *wt,
+                                                SILModule &m) {
+  // Witness tables are always emitted lazily in embedded swift, except for
+  // @export(interface) conformances, which have a unique strong definition
+  // in the owning module.
+
+  // The module that owns an exported conformance specialization emits its
+  // witness table.
+  if (SpecializedAttr::isExportedConformanceSpecialization(
+          wt->getConformance()))
+    return SpecializedAttr::getExportedTypeSpecializationOwner(
+               wt->getConformance()->getType()->getCanonicalType()) !=
+           m.getSwiftModule();
+  if (auto *normal =
+          dyn_cast<NormalProtocolConformance>(wt->getConformance())) {
+    switch (normal->getEffectiveCodeGenerationModel()) {
+    case CodeGenerationModel::Interface:
+      return false;
+    case CodeGenerationModel::Implementation:
+    case CodeGenerationModel::Inlinable:
+      return true;
+    }
+  }
+
+  return true;
 }
 
 bool IRGenerator::canEmitWitnessTableLazily(SILWitnessTable *wt) {
   if (Opts.UseJIT)
     return false;
 
-  // witness tables are always emitted lazily in embedded swift.
   if (SIL.getASTContext().LangOpts.hasFeature(Feature::Embedded))
-    return true;
+    return isEmbeddedWitnessTableEmittedLazily(wt, SIL);
+
+  // The conformances of a back-deployed type from another module are only
+  // emitted where the type is used, and must provide conformance records
+  // for dynamic casts even if nothing references them directly.
+  if (auto *normal = dyn_cast<NormalProtocolConformance>(wt->getConformance()))
+    if (LinkEntity::forProtocolConformanceDescriptor(normal)
+            .isBackDeployedIntoClient())
+      return false;
 
   // Regardless of the access level, if the witness table is shared it means
   // we can safely not emit it. Every other module which needs it will generate
@@ -1455,13 +1736,6 @@ bool IRGenerator::canEmitWitnessTableLazily(SILWitnessTable *wt) {
 }
 
 void IRGenerator::addLazyWitnessTable(const ProtocolConformance *Conf) {
-  // In Embedded Swift, only class-bound wtables are allowed.
-  auto &langOpts = SIL.getASTContext().LangOpts;
-  if (langOpts.hasFeature(Feature::Embedded) &&
-      !langOpts.hasFeature(Feature::EmbeddedExistentials)) {
-    assert(Conf->getProtocol()->requiresClass());
-  }
-
   if (auto *wt = SIL.lookUpWitnessTable(Conf)) {
     // Add it to the queue if it hasn't already been put there.
     if (canEmitWitnessTableLazily(wt) &&
@@ -1539,6 +1813,8 @@ void IRGenModule::constructInitialFnAttributes(
   // Add/remove MinSize based on the appropriate setting.
   if (FuncOptMode == OptimizationMode::NotSet)
     FuncOptMode = IRGen.Opts.OptMode;
+  // Mirror Clang (getTrivialDefaultFunctionAttributes): only size-optimized
+  // functions get OptimizeForSize/MinSize; speed functions get neither.
   if (FuncOptMode == OptimizationMode::ForSize) {
     Attrs.addAttribute(llvm::Attribute::OptimizeForSize);
     Attrs.addAttribute(llvm::Attribute::MinSize);
@@ -1549,6 +1825,18 @@ void IRGenModule::constructInitialFnAttributes(
   if (stackProtector == StackProtectorMode::StackProtector) {
     Attrs.addAttribute(llvm::Attribute::StackProtectReq);
     Attrs.addAttribute("stack-protector-buffer-size", llvm::utostr(8));
+  }
+
+  // When the Clang configuration disables builtins Clang stamps its functions
+  // with the "no-builtins" or "no-builtin-<name>" attributes. Mirror that on
+  // the Swift side (otherwise the mismatch prevents function inlining.)
+  const auto &clangLangOpts = getClangASTContext().getLangOpts();
+  if (clangLangOpts.NoBuiltin) {
+    Attrs.addAttribute("no-builtins");
+  } else {
+    for (const std::string &builtinName : clangLangOpts.NoBuiltinFuncs) {
+      Attrs.addAttribute("no-builtin-" + builtinName);
+    }
   }
 
   // Mark as 'nounwind' to avoid referencing exception personality symbols, this
@@ -1564,12 +1852,68 @@ llvm::AttributeList IRGenModule::constructInitialAttributes() {
   return llvm::AttributeList().addFnAttributes(getLLVMContext(), b);
 }
 
+void IRGenModule::addTargetAttrFunctionAttributes(llvm::Function *fn,
+                                                  StringRef targetString) {
+  if (targetString.empty())
+    return;
+  auto *clangImporter =
+      static_cast<ClangImporter *>(Context.getClangModuleLoader());
+  auto &TI = clangImporter->getTargetInfo();
+  clang::ParsedTargetAttr parsed = TI.parseTargetAttr(targetString);
+  StringRef targetCPU = TI.getTargetOpts().CPU;
+  StringRef tuneCPU = TI.getTargetOpts().TuneCPU;
+  if (!parsed.CPU.empty() && TI.isValidCPUName(parsed.CPU)) {
+    targetCPU = parsed.CPU;
+    tuneCPU = ""; // Clear the tune CPU
+  }
+  if (!parsed.Tune.empty() && TI.isValidCPUName(parsed.Tune))
+    tuneCPU = parsed.Tune;
+  llvm::StringMap<bool> featureMap;
+  static clang::DiagnosticOptions diagOpts;
+  clang::DiagnosticsEngine diags(clang::DiagnosticIDs::create(), diagOpts,
+                                 new clang::IgnoringDiagConsumer());
+  TI.initFeatureMap(featureMap, diags, targetCPU, parsed.Features);
+  if (!featureMap.empty()) {
+    std::vector<std::string> features;
+    for (auto &entry : featureMap)
+      features.push_back((entry.getValue() ? "+" : "-") + entry.getKey().str());
+    llvm::sort(features);
+    fn->addFnAttr("target-features", llvm::join(features, ","));
+  }
+  if (!targetCPU.empty())
+    fn->addFnAttr("target-cpu", targetCPU);
+  if (!tuneCPU.empty())
+    fn->addFnAttr("tune-cpu", tuneCPU);
+  if (!parsed.BranchProtection.empty()) {
+    clang::TargetInfo::BranchProtectionInfo BPI;
+    StringRef diagMsg;
+    if (TI.validateBranchProtection(parsed.BranchProtection, parsed.CPU, BPI,
+                                    clangImporter->getClangASTContext().getLangOpts(),
+                                    diagMsg)) {
+      if (BPI.SignReturnAddr != clang::LangOptions::SignReturnAddressScopeKind::None) {
+        fn->addFnAttr("sign-return-address", BPI.getSignReturnAddrStr());
+        fn->addFnAttr("sign-return-address-key", BPI.getSignKeyStr());
+      }
+      if (BPI.BranchTargetEnforcement)
+        fn->addFnAttr("branch-target-enforcement");
+      if (BPI.BranchProtectionPAuthLR)
+        fn->addFnAttr("branch-protection-pauth-lr");
+      if (BPI.GuardedControlStack)
+        fn->addFnAttr("guarded-control-stack");
+    }
+  }
+}
+
 llvm::ConstantInt *IRGenModule::getInt32(uint32_t value) {
   return llvm::ConstantInt::get(Int32Ty, value);
 }
 
 llvm::ConstantInt *IRGenModule::getSize(Size size) {
   return llvm::ConstantInt::get(SizeTy, size.getValue());
+}
+
+llvm::ConstantInt *IRGenModule::getBool(bool condition) {
+  return llvm::ConstantInt::get(Int1Ty, condition);
 }
 
 llvm::Constant *IRGenModule::getOpaquePtr(llvm::Constant *ptr) {
@@ -1670,7 +2014,9 @@ void IRGenModule::addLinkLibrary(const LinkLibrary &linkLib) {
     }
   }
 
-  if (!IRGen.Opts.DisableForceLoadSymbols && linkLib.shouldForceLoad()) {
+  // Embedded Swift does not use force-load symbols.
+  if (!IRGen.Opts.DisableForceLoadSymbols && linkLib.shouldForceLoad() &&
+      !Context.LangOpts.hasFeature(Feature::Embedded)) {
     llvm::SmallString<64> buf;
     encodeForceLoadSymbolName(buf, linkLib.getName());
     auto ForceImportThunk = cast<llvm::Function>(
@@ -2025,7 +2371,9 @@ void IRGenModule::emitAutolinkInfo() {
 
   Autolink.writeEntries(Entries, Metadata, *this);
 
-  if (!IRGen.Opts.ForceLoadSymbolName.empty()) {
+  // Embedded Swift does not use force-load symbols.
+  if (!IRGen.Opts.ForceLoadSymbolName.empty() &&
+      !Context.LangOpts.hasFeature(Feature::Embedded)) {
     (void) createForceImportThunk(*this);
   }
 }
@@ -2066,8 +2414,24 @@ void IRGenModule::cleanupClangCodeGenMetadata() {
 }
 
 bool IRGenModule::finalize() {
+  emitEmbeddedExistentialBoxDeallocator(*this);
+
+  if (getOptions().DumpAbstractTypeLayoutInfo !=
+      IRGenOptions::AbstractTypeLayoutInfoDumpKind::None) {
+    for (auto type : Context.getRecoveredHiddenTypes()) {
+      auto hidden = cast<HiddenType>(type);
+      dumpAbstractTypeLayoutInfo(type, hidden->getMangledName(), "recovery");
+    }
+  }
+
   const char *ModuleHashVarName = "llvm.swift_module_hash";
+  // Don't emit the module hash on Wasm. It would end up in a data segment that
+  // the linker can't strip from the final binary, and incremental LLVM codegen
+  // can't read it back from a Wasm object file anyway.
+  // FIXME: Move modhash to a custom section and add support to wasm-ld to
+  // remove those sections so we don't leak modhashes into final .wasm binaries.
   if (IRGen.Opts.OutputKind == IRGenOutputKind::ObjectFile &&
+      TargetInfo.OutputObjectFormat != llvm::Triple::Wasm &&
       !Module.getGlobalVariable(ModuleHashVarName) &&
       !getSILModule().getOptions().StopOptimizationAfterSerialization) {
     // Create a global variable into which we will store the hash of the
@@ -2087,7 +2451,6 @@ bool IRGenModule::finalize() {
       ModuleHash->setSection("__LLVM,__swift_modhash");
       break;
     case llvm::Triple::ELF:
-    case llvm::Triple::Wasm:
       ModuleHash->setSection(".swift_modhash");
       break;
     case llvm::Triple::COFF:
@@ -2223,7 +2586,7 @@ bool IRGenModule::canMakeStaticObjectReadOnly(SILType objectType) {
   if (!Triple.isOSDarwin() && !Context.LangOpts.hasFeature(Feature::Embedded))
     return false;
 
-  auto *clDecl = objectType.getClassOrBoundGenericClass();
+  auto *clDecl = objectType.getClassDecl();
   if (!clDecl)
     return false;
 
@@ -2267,8 +2630,18 @@ IRGenModule *IRGenerator::getGenModule(SourceFile *SF) {
   if (GenModules.size() == 1)
     return getPrimaryIGM();
 
- IRGenModule *IGM = GenModules[SF];
- assert(IGM);
+ IRGenModule *IGM = GenModules.lookup(SF);
+
+ if (!IGM) {
+   // SF is a macro expansion buffer from a _SwiftifyImport macro attached
+   // to a function imported from clang module, so it doesn't have a mapping
+   // in GenModule. The contents are @_alwaysEmitIntoClient, so for all intents
+   // and purposes they belong to the primary module.
+   const ModuleDecl *M = SF->getParentModule();
+   ASSERT(M->findUnderlyingClangModule() || M->isClangBridgingHeaderImportModule());
+   return getPrimaryIGM();
+ }
+
  return IGM;
 }
 
@@ -2276,14 +2649,33 @@ IRGenModule *IRGenerator::getGenModule(DeclContext *ctxt) {
   if (GenModules.size() == 1 || !ctxt) {
     return getPrimaryIGM();
   }
+
+  // Emit synthesized declarations into their parent source file's IGM so that,
+  // under multi-threaded WMO, their metadata is co-located with the records
+  // that reference it via a direct relative reference.
+  if (auto *synthFU =
+          dyn_cast<SynthesizedFileUnit>(ctxt->getModuleScopeContext()))
+    return getGenModule(&synthFU->getFileUnit());
+
   SourceFile *SF = ctxt->getOutermostParentSourceFile();
   if (!SF) {
     return getPrimaryIGM();
   }
 
-  IRGenModule *IGM = GenModules[SF];
-  assert(IGM);
-  return IGM;
+  return getGenModule(SF);
+}
+
+IRGenModule *
+IRGenerator::getGenModuleForOpaqueType(const OpaqueTypeDecl *opaque) {
+  // The dynamic replacement tables in the primary IGM reference a
+  // replacement's opaque type descriptor and accessor directly, which can't
+  // cross object files on e.g. x86_64 Mach-O. See also emitGlobalTopLevel().
+  if (GenModules.size() > 1) {
+    if (auto *namingDecl = opaque->getNamingDecl())
+      if (namingDecl->getDynamicallyReplacedDecl())
+        return getPrimaryIGM();
+  }
+  return getGenModule(opaque->getDeclContext());
 }
 
 IRGenModule *IRGenerator::getGenModule(SILFunction *f) {
@@ -2389,6 +2781,18 @@ bool IRGenModule::isConcurrencyAvailable() {
   return deploymentAvailability.isContainedIn(ctx.getConcurrencyAvailability());
 }
 
+bool IRGenModule::isBorrowRuntimeAvailable() {
+  auto &ctx = getSwiftModule()->getASTContext();
+  auto deploymentAvailability = AvailabilityRange::forDeploymentTarget(ctx);
+  return deploymentAvailability.isContainedIn(ctx.getBorrowingAvailability());
+}
+
+bool IRGenModule::isTypedAllocationAvailable() {
+  auto &langOpts = Context.LangOpts;
+  return langOpts.hasFeature(Feature::Embedded) &&
+         langOpts.hasFeature(Feature::TypedAllocation);
+}
+
 /// Pretend the other files that drivers/build systems expect exist by
 /// creating empty files. Used by UseSingleModuleLLVMEmission when
 /// num-threads > 0.
@@ -2402,9 +2806,9 @@ bool swift::writeEmptyOutputFilesFor(
       continue;
 
     std::unique_ptr<llvm::LLVMContext> llvmContext(new llvm::LLVMContext());
-    std::unique_ptr<clang::CodeGenerator> clangCodeGen(
-      createClangCodeGenerator(const_cast<ASTContext&>(Context),
-                               *llvmContext, IRGenOpts, fileName, ""));
+    auto clangCodeGen =
+        createClangCodeGenerator(const_cast<ASTContext &>(Context),
+                                 *llvmContext, IRGenOpts, fileName, "");
     auto *llvmModule = clangCodeGen->GetModule();
 
     auto *clangImporter = static_cast<ClangImporter *>(
@@ -2426,7 +2830,5 @@ bool swift::writeEmptyOutputFilesFor(
 }
 
 bool IRGenModule::isEmbeddedWithExistentials() const {
-  auto &langOpts = Context.LangOpts;
-  return langOpts.hasFeature(Feature::Embedded) &&
-    langOpts.hasFeature(Feature::EmbeddedExistentials);
+  return Context.LangOpts.hasFeature(Feature::Embedded);
 }

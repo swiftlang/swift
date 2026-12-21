@@ -23,16 +23,11 @@
 
 #include "swift/SILOptimizer/PassManager/PassPipeline.h"
 #include "swift/AST/ASTContext.h"
-#include "swift/AST/Module.h"
 #include "swift/AST/SILOptions.h"
 #include "swift/SIL/SILModule.h"
-#include "swift/Basic/Assertions.h"
-#include "swift/SILOptimizer/Analysis/Analysis.h"
 #include "swift/SILOptimizer/PassManager/Passes.h"
 #include "swift/SILOptimizer/PassManager/Transforms.h"
-#include "swift/SILOptimizer/Utils/InstOptUtils.h"
 #include "llvm/ADT/Statistic.h"
-#include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/ErrorOr.h"
@@ -88,22 +83,55 @@ static void addModulePrinterPipeline(SILPassPipelinePlan &plan,
 static void addMandatoryDebugSerialization(SILPassPipelinePlan &P) {
   P.startPipeline("Mandatory Debug Serialization");
   P.addAddressLowering();
+  P.addKillInvalidDebugValues();
   P.addOwnershipModelEliminator();
   P.addMandatoryInlining();
 }
 
-static void addOwnershipModelEliminatorPipeline(SILPassPipelinePlan &P) {
-  P.startPipeline("Ownership Model Eliminator");
-  P.addAddressLowering();
-  P.addOwnershipModelEliminator();
-}
+static void addLifetimeResolutionPasses(SILPassPipelinePlan &P) {
+  P.addClosureLifetimeFixup();
 
-/// Passes for performing definite initialization. Must be run together in this
-/// order.
-static void addDefiniteInitialization(SILPassPipelinePlan &P) {
-  P.addDefiniteInitialization();
+  // Eliminate SILGen's copies of borrowed values that are only used as borrows.
+  P.addMergeBorrowScopes();
+  P.addCopyToBorrowOptimization();
+  P.addCopySinking();
+
+  // Main sequence for LifetimeResolution
+  P.addRemoveSILGenLifetimes();
+  P.addLifetimeResolution();
+  P.addDiagnoseResolvedLifetimes();
+
+  // Run the verifier in non-asserts builds to double-check LifetimeResolution.
+  P.addVerifier();
+
+  // Remaining pieces of DefiniteInitialization we still rely-on.
   P.addLetPropertyLowering();
   P.addRawSILInstLowering();
+
+  // Check that values that must be consumed, like those of `~Deinitable`
+  // types, are never destroyed implicitly.
+  P.addImplicitDestroyChecker();
+}
+
+static void addLegacyMoveCheckingPasses(SILPassPipelinePlan &P) {
+  P.addClosureLifetimeFixup();
+
+  // These happen after ClosureLifetimeFixup because they depend on the
+  // resolution of nonescaping closure lifetimes to correctly check the use
+  // of move-only values as captures in nonescaping closures as borrows.
+
+  // Check noImplicitCopy and move only types for objects and addresses.
+  P.addMoveOnlyChecker();
+
+  // Check that values that must be consumed, like those of `~Deinitable`
+  // types, are never destroyed implicitly. This relies on the move-only
+  // checker having made every destroy explicit.
+  P.addImplicitDestroyChecker();
+
+  // Check no uses after consume operator of a value in an address.
+  P.addConsumeOperatorCopyableAddressesChecker();
+  // No uses after consume operator of copyable value.
+  P.addConsumeOperatorCopyableValuesChecker();
 }
 
 // This pipeline defines a set of mandatory diagnostic passes and a set of
@@ -115,7 +143,11 @@ static void addDefiniteInitialization(SILPassPipelinePlan &P) {
 // should be in the -Onone pass pipeline and the prepare optimizations pipeline.
 static void addMandatoryDiagnosticOptPipeline(SILPassPipelinePlan &P) {
   P.startPipeline("Mandatory Diagnostic Passes + Enabling Optimization Passes");
+
+  P.addMarkNeverWrittenMutableClosureBoxesAsImmutable();
+
   P.addDiagnoseInvalidEscapingCaptures();
+
   P.addReferenceBindingTransform();
   P.addNestedSemanticFunctionCheck();
   P.addCapturePromotion();
@@ -124,20 +156,26 @@ static void addMandatoryDiagnosticOptPipeline(SILPassPipelinePlan &P) {
   // This guarantees that stack-promotable boxes have [static] enforcement.
   P.addAccessEnforcementSelection();
 
-#ifdef SWIFT_ENABLE_SWIFT_IN_SWIFT
   P.addMandatoryAllocBoxToStack();
-#else
-  P.addLegacyAllocBoxToStack();
-#endif
+
   // Needs to run after MandatoryAllocBoxToStack, because MandatoryAllocBoxToStack
   // can convert dynamic accesses to static accesses.
   P.addDiagnoseStaticExclusivity();
 
   P.addNoReturnFolding();
   P.addBooleanLiteralFolding();
-  addDefiniteInitialization(P);
 
-  P.addAddressLowering();
+  const auto &Options = P.getOptions();
+
+  if (Options.EnableLifetimeResolution) {
+    addLifetimeResolutionPasses(P);
+  } else {
+    // Passes for performing definite initialization.
+    // Must be run together in this order.
+    P.addDefiniteInitialization();
+    P.addLetPropertyLowering();
+    P.addRawSILInstLowering();
+  }
 
   // TODO: remove this once CapturePromotion deletes specialized functions itself.
   P.addDiagnosticDeadFunctionElimination();
@@ -165,29 +203,9 @@ static void addMandatoryDiagnosticOptPipeline(SILPassPipelinePlan &P) {
   // and `differentiable_function` instructions.
   P.addDifferentiation();
 
-  const auto &Options = P.getOptions();
-  P.addClosureLifetimeFixup();
-
-  //===---
-  // Begin Ownership Optimizations
-  //
-  // These happen after ClosureLifetimeFixup because they depend on the
-  // resolution of nonescaping closure lifetimes to correctly check the use
-  // of move-only values as captures in nonescaping closures as borrows.
-
-  // Check noImplicitCopy and move only types for objects and addresses.
-  P.addMoveOnlyChecker();
-
-  // FIXME: rdar://122701694 (`consuming` keyword causes verification error on
-  //        invalid SIL types)
-  //
-  // Lower move only wrapped trivial types.
-  //   P.addTrivialMoveOnlyTypeEliminator();
-
-  // Check no uses after consume operator of a value in an address.
-  P.addConsumeOperatorCopyableAddressesChecker();
-  // No uses after consume operator of copyable value.
-  P.addConsumeOperatorCopyableValuesChecker();
+  // Under LifetimeResolution, we don't need to run the move checker.
+  if (!Options.EnableLifetimeResolution)
+    addLegacyMoveCheckingPasses(P);
 
   // Check ~Escapable.
   if (P.getOptions().EnableLifetimeDependenceDiagnostics) {
@@ -199,9 +217,7 @@ static void addMandatoryDiagnosticOptPipeline(SILPassPipelinePlan &P) {
   // occur before IRGen.
   P.addMoveOnlyTypeEliminator();
 
-  //
-  // End Ownership Optimizations
-  //===---
+  P.addAddressLowering();
 
 #ifndef NDEBUG
   // Add a verification pass to check our work when skipping
@@ -216,7 +232,14 @@ static void addMandatoryDiagnosticOptPipeline(SILPassPipelinePlan &P) {
     }
   }
   P.addMandatoryInlining();
-  P.addMandatorySILLinker();
+
+  // Embedded Swift without WMO only happens in SourceKit, which SILGens a
+  // single primary file. Skip any passes that rely on whole-module information.
+  const bool embeddedWithoutWMO =
+      Options.EmbeddedSwift && !Options.EnableWMORequiredDiagnostics;
+
+  if (!embeddedWithoutWMO)
+    P.addMandatorySILLinker();
 
   // Promote loads as necessary to ensure we have enough SSA formation to emit
   // SSA based diagnostics.
@@ -227,7 +250,8 @@ static void addMandatoryDiagnosticOptPipeline(SILPassPipelinePlan &P) {
   // Pass dependencies: this pass depends on MandatoryInlining and Mandatory
   // Linking happening before this pass and ConstantPropagation happening after
   // this pass.
-  P.addOSLogOptimization();
+  if (!embeddedWithoutWMO)
+    P.addOSLogOptimization();
 
   // Diagnostic ConstantPropagation must be rerun on deserialized functions
   // because it is sensitive to the assert configuration.
@@ -236,7 +260,7 @@ static void addMandatoryDiagnosticOptPipeline(SILPassPipelinePlan &P) {
 
   // Now that we have emitted constant propagation diagnostics, try to eliminate
   // dead allocations.
-  P.addPredictableDeadAllocationElimination();
+  P.addMandatoryDeadObjectElimination();
 
   // Now that we have finished performing diagnostics that rely on lexical
   // scopes, if lexical lifetimes are not enabled, eliminate lexical lifetimes.
@@ -259,8 +283,26 @@ static void addMandatoryDiagnosticOptPipeline(SILPassPipelinePlan &P) {
     P.addDiagnoseLifetimeIssues();
   }
 
-  // Canonical swift requires all non cond_br critical edges to be split.
-  P.addSplitNonCondBrCriticalEdges();
+  // This is needed to clean up SIL after MandatoryDeadObjectElimination for
+  // OSLogOptimization (in the next function up the call tree). It must happen
+  // before the next module-pass (= MandatoryPerformanceOptimizations) after
+  // OSLogOptimization and MandatoryDeadObjectElimination.
+  P.addOnoneSimplification();
+
+  // Everything from here on specializes code, relies on specialized code, or
+  // diagnoses Embedded restrictions that only hold after specialization. The
+  // exception is inline(always) inlining, which diagnoses cycles.
+  if (embeddedWithoutWMO) {
+    P.addInlineAlwaysInlining();
+    return;
+  }
+
+  // Create the specialized bodies exported by `@specialized(exported: true)`
+  // before MandatoryPerformanceOptimizations so that
+  // MandatoryPerformanceOptimizations applies to those specialized bodies.
+  if (P.getOptions().EmbeddedSwift) {
+    P.addEmbeddedExportedPrespecializations();
+  }
 
   P.addMandatoryPerformanceOptimizations();
   P.addOnoneSimplification();
@@ -292,9 +334,7 @@ static void addMandatoryDiagnosticOptPipeline(SILPassPipelinePlan &P) {
     //   call-sites, but PerformanceDiagnostics is sensitive to the # of copies.
     //   If ManualOwnership is used in the compiler itself, we wouldn't be able
     //   to bootstrap the compiler on different platforms with same diagnostics.
-#ifdef SWIFT_ENABLE_SWIFT_IN_SWIFT
     P.addComputeSideEffects();
-#endif
     P.addMandatoryCopyPropagation();
   }
 
@@ -312,6 +352,7 @@ SILPassPipelinePlan::getSILGenPassPipeline(const SILOptions &Options) {
   P.startPipeline("SILGen Passes");
 
   P.addSILGenCleanup();
+
   if (P.getOptions().EnableLifetimeDependenceDiagnostics) {
     P.addLifetimeDependenceInsertion();
     P.addLifetimeDependenceScopeFixup();
@@ -364,7 +405,10 @@ SILPassPipelinePlan SILPassPipelinePlan::getLowerHopToActorPassPipeline(
 SILPassPipelinePlan SILPassPipelinePlan::getOwnershipEliminatorPassPipeline(
     const SILOptions &Options) {
   SILPassPipelinePlan P(Options);
-  addOwnershipModelEliminatorPipeline(P);
+  P.startPipeline("Ownership Model Eliminator");
+  P.addAddressLowering();
+  P.addKillInvalidDebugValues();
+  P.addOwnershipModelEliminator();
   return P;
 }
 
@@ -389,6 +433,7 @@ void addSimplifyCFGSILCombinePasses(SILPassPipelinePlan &P) {
   // Jump threading can expose opportunity for silcombine (enum -> is_enum_tag->
   // cond_br).
   P.addSILCombine();
+  P.addCondFailOptimization();
   // Which can expose opportunity for simplifycfg.
   P.addSimplifyCFG();
 }
@@ -396,10 +441,9 @@ void addSimplifyCFGSILCombinePasses(SILPassPipelinePlan &P) {
 /// Perform semantic annotation/loop base optimizations.
 void addHighLevelLoopOptPasses(SILPassPipelinePlan &P) {
   // Perform classic SSA optimizations for cleanup.
-  P.addLowerAggregateInstrs();
   P.addSILCombine();
   P.addEarlySROA();
-  P.addMem2Reg();
+  P.addDeadObjectElimination();
   P.addDCE();
   P.addSILCombine();
   addSimplifyCFGSILCombinePasses(P);
@@ -410,7 +454,7 @@ void addHighLevelLoopOptPasses(SILPassPipelinePlan &P) {
   // Cleanup.
   P.addDCE();
   // Also CSE semantic calls.
-  P.addHighLevelCSE();
+  P.addHighLevelCommonSubexpressionElimination();
   P.addSILCombine();
   P.addSimplifyCFG();
   // Optimize access markers for better LICM: might merge accesses
@@ -422,6 +466,15 @@ void addHighLevelLoopOptPasses(SILPassPipelinePlan &P) {
   P.addAccessEnforcementOpts();
   P.addLoopInvariantCodeMotion();
   // Simplify CFG after LICM that creates new exit blocks
+  P.addSimplifyCFG();
+  // LoopRotate cannot rotate when the header contains a begin_access. LICM can
+  // only hoist code that runs in every iteration, which LoopRotate can achieve
+  // for the loop body. The earlier LICM may have hoisted a begin_access that
+  // had prevented that LoopRotate. Try LoopRotate again so that LICM can hoist
+  // other begin_access and more. This is cheap: a pass is skipped if the
+  // function didn't change since the pass last ran on it.
+  P.addLoopRotate();
+  P.addLoopInvariantCodeMotion();
   P.addSimplifyCFG();
   // LICM might have added new merging potential by hoisting
   // we don't want to restart the pipeline - ignore the
@@ -472,6 +525,8 @@ void addFunctionPasses(SILPassPipelinePlan &P,
   // Split up opaque operations (copy_addr, retain_value, etc.).
   P.addLowerAggregateInstrs();
 
+  P.addLowerAddressInstructions();
+
   // Split up operations on stack-allocated aggregates (struct, tuple).
   if (OpLevel == OptimizationLevelKind::HighLevel) {
     P.addEarlySROA();
@@ -480,7 +535,7 @@ void addFunctionPasses(SILPassPipelinePlan &P,
   }
 
   // Promote stack allocations to values.
-  P.addMem2Reg();
+  P.addDeadObjectElimination();
 
   // Run the existential specializer Pass.
   if (!P.getOptions().EmbeddedSwift) {
@@ -564,10 +619,11 @@ void addFunctionPasses(SILPassPipelinePlan &P,
   }
   P.addSemanticARCOpts();
   P.addCopyToBorrowOptimization();
+  P.addPackTypeElimination();
 
   // Promote stack allocations to values and eliminate redundant
   // loads.
-  P.addMem2Reg();
+  P.addDeadObjectElimination();
   P.addPerformanceConstantPropagation();
   //  Do a round of CFG simplification, followed by peepholes, then
   //  more CFG simplification.
@@ -580,7 +636,9 @@ void addFunctionPasses(SILPassPipelinePlan &P,
   // SILCombine can expose further opportunities for SimplifyCFG.
   P.addSimplifyCFG();
 
-  P.addCSE();
+  // Merging borrow scopes helps CSE
+  P.addMergeBorrowScopes();
+  P.addCommonSubexpressionElimination();
   if (OpLevel == OptimizationLevelKind::HighLevel) {
     // Early RLE does not touch loads from Arrays. This is important because
     // later array optimizations, like ABCOpt, get confused if an array load in
@@ -592,14 +650,18 @@ void addFunctionPasses(SILPassPipelinePlan &P,
   // Optimize copies created during RLE.
   P.addSemanticARCOpts();
   P.addCopyToBorrowOptimization();
+  P.addCopySinking();
+  P.addForwardChainSinking();
 
   P.addCOWOpts();
   P.addPerformanceConstantPropagation();
   // Remove redundant arguments right before CSE and DCE, so that CSE and DCE
   // can cleanup redundant and dead instructions.
   P.addRedundantPhiElimination();
-  P.addCSE();
+  P.addCommonSubexpressionElimination();
   P.addDCE();
+  P.addDeadDebugVariableElimination();
+  P.addDebugReconstructionBlockSimplification();
   P.addDeadAccessScopeElimination();
 
   // Perform retain/release code motion and run the first ARC optimizer.
@@ -631,6 +693,11 @@ void addFunctionPasses(SILPassPipelinePlan &P,
   }
   P.addSemanticARCOpts();
   P.addCopyToBorrowOptimization();
+
+  // Add verification checkpoints within the pipeline. This is especially
+  // important to verify OSSA ownership within the pipeline and not only
+  // at the end of the OSSA pipeline (in OwnershipModelEliminator).
+  P.addVerifier();
 }
 
 static void addPerfDebugSerializationPipeline(SILPassPipelinePlan &P) {
@@ -753,6 +820,10 @@ static void addMidLevelFunctionPipeline(SILPassPipelinePlan &P) {
 
 static void addClosureSpecializePassPipeline(SILPassPipelinePlan &P) {
   P.startPipeline("ClosureSpecialize");
+  // Runs after serialization, because specialized witness tables are not
+  // serialized. The created specialized witness methods are optimized by the
+  // following low-level function passes.
+  P.addWitnessTableSpecialization();
   P.addDeadFunctionAndGlobalElimination();
   P.addReadOnlyGlobalVariablesPass();
   P.addDeadStoreElimination();
@@ -783,8 +854,11 @@ static void addClosureSpecializePassPipeline(SILPassPipelinePlan &P) {
   // take advantage of static dispatch.
   P.addConstantCapturePropagation();
 
-  // TODO: replace this with the new ClosureSpecialization pass once we have OSSA at this point in the pipeline
-  P.addClosureSpecializer();
+  // New specializations miss the earlier SILCombine before LetPropertiesOpt.
+  // Simplify their closure calls before running closure specialization.
+  P.addSILCombine();
+  P.addClosureSpecialization();
+  P.addDeadDebugVariableElimination();
 
   // Do the second stack promotion on low-level SIL.
   P.addStackPromotion();
@@ -803,9 +877,26 @@ static void addClosureSpecializePassPipeline(SILPassPipelinePlan &P) {
 }
 
 static void addLowLevelPassPipeline(SILPassPipelinePlan &P) {
+  P.startPipeline("LowLevelPrepare", true /*isFunctionPassPipeline*/);
+
+  // In OSSA we cannot do all kind of redundant load elimination, yet.
+  // Therefore do it now at the beginning of the non-OSSA pipeline.
+  // TODO: we should be able to remove this RLE run once we can represent all kind
+  //       of eliminated redundant loads in OSSA.
+  P.addRedundantLoadElimination();
+
+  // Make sure there are no redundant stores which prevent ObjectOutlining. This pass
+  // must run before the ReleaseDevirtualizer (in a separate pipeline, because of
+  // possible pipeline-restarts) to avoid removing stores to class fields - which can
+  // also prevent ObjectOutlining.
+  // TODO: we should be able to remove this pass once we have OSSA throughout the pipeline.
+  P.addDeadStoreElimination();
+
   P.startPipeline("LowLevel,Function", true /*isFunctionPassPipeline*/);
 
   // Should be after FunctionSignatureOpts and before the last inliner.
+  P.addClassDestroyDevirtualizer(); // currently a no-op in non-OSSA
+  // TODO: remove the ReleaseDevirtualizer once we have OSSA at this place in the pipeline.
   P.addReleaseDevirtualizer();
 
   addFunctionPasses(P, OptimizationLevelKind::LowLevel);
@@ -814,7 +905,7 @@ static void addLowLevelPassPipeline(SILPassPipelinePlan &P) {
   // For details see the comment for `namedReturnValueOptimization`.
   P.addNamedReturnValueOptimization();
 
-  P.addDeadObjectElimination();
+  P.addLegacyDeadObjectElimination();
   P.addObjectOutliner();
   P.addDeadStoreElimination();
   P.addDCE();
@@ -822,7 +913,7 @@ static void addLowLevelPassPipeline(SILPassPipelinePlan &P) {
   P.addInitializeStaticGlobals();
 
   // dead-store-elimination can expose opportunities for dead object elimination.
-  P.addDeadObjectElimination();
+  P.addLegacyDeadObjectElimination();
 
   // We've done a lot of optimizations on this function, attempt to FSO.
   P.addFunctionSignatureOpts();
@@ -838,8 +929,6 @@ static void addLateLoopOptPassPipeline(SILPassPipelinePlan &P) {
   // anymore after the last devirtualizer run.
   P.addLateDeadFunctionAndGlobalElimination();
 
-  // Perform the final lowering transformations.
-  P.addCodeSinking();
   // Optimize access markers for better LICM: might merge accesses
   // It will also set the no_nested_conflict for dynamic accesses
   P.addAccessEnforcementReleaseSinking();
@@ -868,6 +957,7 @@ static void addLateLoopOptPassPipeline(SILPassPipelinePlan &P) {
   P.addDCE();
   P.addSILCombine();
   P.addSimplifyCFG();
+  P.addDeadDebugVariableElimination();
   P.addStripObjectHeaders();
 
   // Try to hoist all releases, including epilogue releases. This should be
@@ -905,8 +995,8 @@ static void addLastChanceOptPassPipeline(SILPassPipelinePlan &P) {
   // In optimized builds, do the inter-procedural analysis in a module pass.
   P.addStackProtection();
 
-  // FIXME: rdar://72935649 (Miscompile on combining PruneVTables with WMO)
-  // P.addPruneVTables();
+  // Sink instructions after all other optimizations, e.g. after LICM.
+  P.addCodeSinking();
 }
 
 static void addSILDebugInfoGeneratorPipeline(SILPassPipelinePlan &P) {
@@ -923,6 +1013,7 @@ SILPassPipelinePlan::getLoweringPassPipeline(const SILOptions &Options) {
   // Lower thunks.
   P.addThunkLowering();
   P.addLowerHopToActor(); // FIXME: earlier for more opportunities?
+  P.addKillInvalidDebugValues();
   P.addOwnershipModelEliminator();
   P.addAlwaysEmitConformanceMetadataPreservation();
   P.addIRGenPrepare();
@@ -1000,7 +1091,15 @@ SILPassPipelinePlan::getPerformancePassPipeline(const SILOptions &Options) {
   P.addSemanticARCOpts();
   P.addCopyToBorrowOptimization();
 
+  // Remove dynamic access enforcement before serialization: after
+  // serialization, functions which can be inlined into client modules may be
+  // removed. Then AccessEnforcementWMO would not see all accesses of non-public
+  // declarations anymore (which matters with aggressive CMO and in Embedded
+  // Swift). This also lets client modules benefit from the optimization.
+  P.addAccessEnforcementWMO();
+
   P.addCrossModuleOptimization();
+  P.addConformanceCheckOptimization();
 
   // It is important to serialize before any of the @_semantics
   // functions are inlined, because otherwise the information about
@@ -1017,8 +1116,6 @@ SILPassPipelinePlan::getPerformancePassPipeline(const SILOptions &Options) {
   }
   P.addAutodiffClosureSpecialization();
 
-  P.addOwnershipModelEliminator();
-
   // After serialization run the function pass pipeline to iteratively lower
   // high-level constructs like @_semantics calls.
   addMidLevelFunctionPipeline(P);
@@ -1027,6 +1124,18 @@ SILPassPipelinePlan::getPerformancePassPipeline(const SILOptions &Options) {
 
   // Perform optimizations that specialize.
   addClosureSpecializePassPipeline(P);
+
+  P.addKillInvalidDebugValues();
+
+  // Must run after all other OSSA optimizations - right before the OwnershipModelEliminator (only
+  // followed by UnownedCopyElimination) - because it inserts unsafe ownership conversions.
+  P.addLateCopyToBorrowOptimization();
+
+  // Must run immediately before ownership is lowered: it decides which of the copies which OSSA
+  // requires for unowned values actually need to become a retain/release pair.
+  P.addUnownedCopyElimination();
+
+  P.addOwnershipModelEliminator();
 
   // Run another iteration of the SSA optimizations to optimize the
   // devirtualized inline caches and constants propagated into closures
@@ -1090,11 +1199,13 @@ SILPassPipelinePlan::getOnonePassPipeline(const SILOptions &Options) {
 
   // Even at Onone it's important to remove copies of structs, especially if they are large.
   P.addMandatoryTempRValueElimination();
+  P.addMandatoryTempLValueElimination();
 
   // If we are asked to stop optimizing before lowering ownership, do so now.
   if (P.Options.StopOptimizationBeforeLoweringOwnership)
     return P;
 
+  P.addKillInvalidDebugValues();
   P.addOwnershipModelEliminator();
 
   // Finally perform some small transforms.
@@ -1145,6 +1256,11 @@ SILPassPipelinePlan
 SILPassPipelinePlan::getSerializeSILPassPipeline(const SILOptions &Options) {
   SILPassPipelinePlan P(Options);
   P.startPipeline("Serialize SIL");
+  if (Options.EmbeddedSwift) {
+    // CMO is required for embedded swift. Make sure to run it in case it didn't
+    // run in the regular pipeline because `-sil-opt-pass-count` was used.
+    P.addCrossModuleOptimization();
+  }
   P.addSerializeSILPass();
   return P;
 }

@@ -24,6 +24,7 @@ namespace llvm {
   template <class T> class ArrayRef;
   class Constant;
   class Function;
+  class FunctionType;
   class GlobalVariable;
   class Value;
 }
@@ -53,6 +54,20 @@ namespace irgen {
 
   bool requiresForeignTypeMetadata(CanType type);
   bool requiresForeignTypeMetadata(NominalTypeDecl *decl);
+
+  /// Emit a reference to the canonical type context descriptor among the
+  /// copies of a back-deployed type that images in the process emit: the
+  /// descriptor that every image that emits a copy agrees to use.
+  llvm::Value *emitCanonicalBackDeploymentCopyDescriptor(IRGenFunction &IGF,
+                                                         NominalTypeDecl *decl);
+
+  /// Get a weak reference to the metadata access function of a back-deployed
+  /// type in its defining module, as opposed to this module's copy of it. It
+  /// is null when that module doesn't provide the type at runtime.
+  llvm::Function *
+  getDefiningModuleTypeMetadataAccessFunction(IRGenModule &IGM,
+                                              NominalTypeDecl *decl,
+                                              llvm::FunctionType *fnType);
 
   /// Emit the metadata associated with the given class declaration.
   void emitClassMetadata(IRGenModule &IGM, ClassDecl *theClass,
@@ -95,6 +110,11 @@ namespace irgen {
   /// Emit metadata for a foreign struct, enum or class.
   void emitForeignTypeMetadata(IRGenModule &IGM, NominalTypeDecl *decl);
 
+  /// Emit the metadata of a Swift subclass of a C++ foreign reference type,
+  /// which has the layout of foreign reference type metadata.
+  void emitForeignReferenceSubclassMetadata(IRGenModule &IGM,
+                                            ClassDecl *classDecl);
+
   /// Emit the metadata associated with the given struct declaration.
   void emitStructMetadata(IRGenModule &IGM, StructDecl *theStruct);
 
@@ -115,6 +135,12 @@ namespace irgen {
 
   /// Emit the metadata associated with a given function type.
   void emitLazyFunctionMetadata(IRGenModule &IGM, CanType funTy);
+
+  /// Emit the metadata associated with a given existential type.
+  void emitLazyExistentialMetadata(IRGenModule &IGM, CanType existentialTy);
+
+  /// Emit the metadata associated with a given metatype type.
+  void emitLazyMetatypeMetadata(IRGenModule &IGM, CanType metatypeTy);
 
   /// Emit the metadata associated with a given instantiation of a generic
   // class.
@@ -314,6 +340,14 @@ namespace irgen {
                                              llvm::Function *function,
                                              LinkEntity entity,
                                              Size size = Size(0));
+
+  /// Emit a private (internal) coro function pointer, named \p name,
+  /// referencing \p function.  Unlike emitCoroFunctionPointer, this does not
+  /// require a LinkEntity that maps back to a SIL function, so it can be used
+  /// for synthesized stubs such as the dead-method error stub.
+  llvm::Constant *emitLocalCoroFunctionPointer(IRGenModule &IGM,
+                                               llvm::Function *function,
+                                               llvm::StringRef name);
 
   /// Determine whether the given opaque type requires a witness table for the
   /// given requirement.

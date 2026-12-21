@@ -17,28 +17,42 @@
 
 #define DEBUG_TYPE "differentiation"
 
+#include "swift/AST/SemanticAttrs.h"
 #include "swift/AST/Types.h"
-#include "swift/Basic/Assertions.h"
 
-#include "swift/SILOptimizer/Differentiation/VJPCloner.h"
 #include "swift/SILOptimizer/Analysis/DifferentiableActivityAnalysis.h"
 #include "swift/SILOptimizer/Differentiation/ADContext.h"
 #include "swift/SILOptimizer/Differentiation/DifferentiationInvoker.h"
 #include "swift/SILOptimizer/Differentiation/LinearMapInfo.h"
 #include "swift/SILOptimizer/Differentiation/PullbackCloner.h"
+#include "swift/SILOptimizer/Differentiation/TangentBuilder.h"
 #include "swift/SILOptimizer/Differentiation/Thunk.h"
+#include "swift/SILOptimizer/Differentiation/VJPCloner.h"
 
 #include "swift/SIL/TerminatorUtils.h"
 #include "swift/SIL/TypeSubstCloner.h"
+#include "swift/SILOptimizer/Analysis/ArraySemantic.h"
 #include "swift/SILOptimizer/Analysis/LoopAnalysis.h"
 #include "swift/SILOptimizer/PassManager/PrettyStackTrace.h"
 #include "swift/SILOptimizer/Utils/CFGOptUtils.h"
 #include "swift/SILOptimizer/Utils/DifferentiationMangler.h"
+#include "swift/SILOptimizer/Utils/OwnershipOptUtils.h"
 #include "swift/SILOptimizer/Utils/SILOptFunctionBuilder.h"
 #include "llvm/ADT/DenseMap.h"
 
 namespace swift {
 namespace autodiff {
+
+/// The number of SIL arguments of an apply of \p fnTy emitted into \p caller.
+/// An address-only result is a direct result, not an argument, while \p caller
+/// is still in opaque-value form.
+static unsigned getNumApplyArguments(CanSILFunctionType fnTy,
+                                     const SILFunction &caller) {
+  SILFunctionConventions convs(fnTy,
+                               SILAddressConventions::forFunction(caller));
+  return convs.getNumParameters() + convs.getNumIndirectSILResults() +
+         convs.getNumIndirectSILErrorResults();
+}
 
 class VJPCloner::Implementation final
     : public TypeSubstCloner<VJPCloner::Implementation> {
@@ -289,9 +303,8 @@ public:
       pullbackValue = pullbackPartialApply;
     } else if (pullbackSubstType->isABICompatibleWith(pullbackFnType, *vjp)
                    .isCompatible()) {
-      pullbackValue =
-          Builder.createConvertFunction(loc, pullbackPartialApply, pullbackType,
-                                        /*withoutActuallyEscaping*/ false);
+      pullbackValue = Builder.createConvertFunction(loc, pullbackPartialApply,
+                                                    pullbackType);
     } else {
       llvm::report_fatal_error("Pullback value type is not ABI-compatible "
                                "with the returned pullback type");
@@ -306,14 +319,14 @@ public:
                          joinElements(directResults, Builder, loc));
   }
 
-  void visitUnwindInst(UnwindInst *ui) {
-    Builder.setCurrentDebugScope(getOpScope(ui->getDebugScope()));
-    auto loc = ui->getLoc();
-    auto *origExit = ui->getParent();
+  void consumeUnusedPullbackValues(TermInst *ti) {
+    Builder.setCurrentDebugScope(getOpScope(ti->getDebugScope()));
+    auto loc = ti->getLoc();
+    auto *origExit = ti->getParent();
 
     // Consume unused pullback values
     if (borrowedPullbackContextValue) {
-      auto *pbTupleVal = buildPullbackValueTupleValue(ui);
+      auto *pbTupleVal = buildPullbackValueTupleValue(ti);
       // Initialize the top-level subcontext buffer with the top-level pullback
       // tuple.
       auto addr = emitProjectTopLevelSubcontext(
@@ -329,8 +342,27 @@ public:
       for (SILValue val : getPullbackValues(origExit))
         Builder.emitDestroyValueOperation(loc, val);
     }
+  }
 
-    Builder.createUnwind(loc);
+  void visitUnwindInst(UnwindInst *ui) {
+    consumeUnusedPullbackValues(ui);
+
+    Builder.setCurrentDebugScope(getOpScope(ui->getDebugScope()));
+    Builder.createUnwind(ui->getLoc());
+  }
+
+  void visitThrowInst(ThrowInst *ti) {
+    consumeUnusedPullbackValues(ti);
+
+    Builder.setCurrentDebugScope(getOpScope(ti->getDebugScope()));
+    Builder.createThrow(ti->getLoc(), getOpValue(ti->getOperand()));
+  }
+
+  void visitThrowAddrInst(ThrowAddrInst *ti) {
+    consumeUnusedPullbackValues(ti);
+
+    Builder.setCurrentDebugScope(getOpScope(ti->getDebugScope()));
+    Builder.createThrowAddr(ti->getLoc());
   }
 
   void visitBranchInst(BranchInst *bi) {
@@ -444,7 +476,8 @@ public:
         ccabi->getCheckedCastOptions(),
         ccabi->getConsumptionKind(),
         getOpValue(ccabi->getSrc()), getOpASTType(ccabi->getSourceFormalType()),
-        getOpValue(ccabi->getDest()),
+        // A test_only cast has no destination operand.
+        ccabi->hasDest() ? getOpValue(ccabi->getDest()) : SILValue(),
         getOpASTType(ccabi->getTargetFormalType()),
         createTrampolineBasicBlock(ccabi, pbTupleVal, ccabi->getSuccessBB()),
         createTrampolineBasicBlock(ccabi, pbTupleVal, ccabi->getFailureBB()),
@@ -452,7 +485,7 @@ public:
   }
 
   void visitEndApplyInst(EndApplyInst *eai) {
-    BeginApplyInst *bai = eai->getBeginApply();
+    auto *bai = cast<BeginApplyInst>(eai->getBeginApply().getInstruction());
 
     // If callee should not be differentiated, do standard cloning.
     if (!pullbackInfo.shouldDifferentiateApplySite(bai)) {
@@ -491,45 +524,18 @@ public:
         ArrayRef<SILValue>(vjpDirectResults).drop_back(1);
     SILValue originalDirectResult =
         joinElements(originalDirectResults, getBuilder(), loc);
-    SILValue pullback = vjpDirectResults.back();
-    {
-      auto pullbackFnType = pullback->getType().castTo<SILFunctionType>();
-      auto pullbackUnsubstFnType =
-          pullbackFnType->getUnsubstitutedType(getModule());
-      if (pullbackFnType != pullbackUnsubstFnType) {
-        pullback = builder.createConvertFunction(
-            loc, pullback,
-            SILType::getPrimitiveObjectType(pullbackUnsubstFnType),
-            /*withoutActuallyEscaping*/ false);
-      }
-    }
 
     // Store the original result to the value map.
     mapValue(eai, originalDirectResult);
 
-    auto pullbackType = pullbackInfo.lookUpLinearMapType(bai);
-
-    // If actual pullback type does not match lowered pullback type, reabstract
-    // the pullback using a thunk.
-    auto actualPullbackType =
-        getOpType(pullback->getType()).getAs<SILFunctionType>();
-    auto loweredPullbackType =
-        getOpType(getLoweredType(pullbackType)).castTo<SILFunctionType>();
-
     auto applyInfoIt = context.getNestedApplyInfo().find(bai);
     assert(applyInfoIt != context.getNestedApplyInfo().end());
-    if (!loweredPullbackType->isEqual(actualPullbackType)) {
-      // Set non-reabstracted original pullback type in nested apply info.
-      applyInfoIt->second.originalPullbackType = actualPullbackType;
-      SILOptFunctionBuilder fb(context.getTransform());
-      pullback = reabstractCoroutine(
-          getBuilder(), fb, loc, pullback, loweredPullbackType,
-          [this](SubstitutionMap subs) -> SubstitutionMap {
-            return this->getOpSubstitutionMap(subs);
-          });
-    }
+
+    SILValue pullbackValue = emitPullbackValue(
+        bai, getBuilder(), vjpDirectResults.back(), applyInfoIt->second);
+
     unsigned pullbackIdx = applyInfoIt->second.pullbackIdx;
-    pullbackValues[bai->getParent()][pullbackIdx] = pullback;
+    pullbackValues[bai->getParent()][pullbackIdx] = pullbackValue;
 
     // Some instructions that produce the callee may have been cloned.
     // If the original callee did not have any users beyond this `apply`,
@@ -610,6 +616,208 @@ public:
     return false;
   }
 
+  std::optional<std::pair<SILValue, AutoDiffConfig>>
+  emitVJPValue(FullApplySite fai, const AutoDiffConfig &desiredConfig) {
+    auto loc = fai.getLoc();
+    auto &builder = getBuilder();
+
+    auto origCallee = getOpValue(fai.getCallee());
+    auto originalFnTy = origCallee->getType().castTo<SILFunctionType>();
+
+    if (diagnoseNondifferentiableOriginalFunctionType(
+            originalFnTy, fai, origCallee, desiredConfig)) {
+      errorOccurred = true;
+      return std::nullopt;
+    }
+
+    // Produce the VJP value.
+    SILValue vjpValue;
+
+    // If origCallee is a `@differentiable` function, just extract it.
+    if (originalFnTy->isDifferentiable()) {
+      auto paramIndices = originalFnTy->getDifferentiabilityParameterIndices();
+      for (auto i : desiredConfig.parameterIndices->getIndices()) {
+        if (!paramIndices->contains(i)) {
+          context.emitNondifferentiabilityError(
+              origCallee, invoker,
+              diag::
+                  autodiff_function_noderivative_parameter_not_differentiable);
+          errorOccurred = true;
+          return std::nullopt;
+        }
+      }
+
+      AutoDiffConfig actualConfig(
+          paramIndices, originalFnTy->getDifferentiabilityResultIndices(),
+          desiredConfig.derivativeGenericSignature);
+      builder.emitScopedBorrowOperation(
+          loc, origCallee, [&](SILValue borrowedDiffFunc) {
+            auto origFnType = origCallee->getType().castTo<SILFunctionType>();
+            auto origFnUnsubstType =
+                origFnType->getUnsubstitutedType(getModule());
+            if (origFnType != origFnUnsubstType) {
+              borrowedDiffFunc = builder.createConvertFunction(
+                  loc, borrowedDiffFunc,
+                  SILType::getPrimitiveObjectType(origFnUnsubstType));
+            }
+            vjpValue = builder.createDifferentiableFunctionExtract(
+                loc, NormalDifferentiableFunctionTypeComponent::VJP,
+                borrowedDiffFunc);
+            vjpValue = builder.emitCopyValueOperation(loc, vjpValue);
+          });
+      auto vjpFnType = vjpValue->getType().castTo<SILFunctionType>();
+      auto vjpFnUnsubstType = vjpFnType->getUnsubstitutedType(getModule());
+      if (vjpFnType != vjpFnUnsubstType)
+        vjpValue = builder.createConvertFunction(
+            loc, vjpValue, SILType::getPrimitiveObjectType(vjpFnUnsubstType));
+
+      return std::make_pair(vjpValue, actualConfig);
+    }
+
+    // If VJP has not yet been found, emit an `differentiable_function`
+    // instruction on the remapped original function operand and
+    // an `differentiable_function_extract` instruction to get the VJP.
+    // The `differentiable_function` instruction will be canonicalized during
+    // the transform main loop.
+
+    // FIXME: Handle indirect differentiation invokers. This may require some
+    // redesign: currently, each original function + witness pair is mapped
+    // only to one invoker.
+    /*
+    DifferentiationInvoker indirect(ai, attr);
+    auto insertion =
+        context.getInvokers().try_emplace({original, attr}, indirect);
+    auto &invoker = insertion.first->getSecond();
+    invoker = indirect;
+    */
+
+    // If the original `apply` instruction has a substitution map, then the
+    // applied function is specialized.
+    // In the VJP, specialization is also necessary for parity. The original
+    // function operand is specialized with a remapped version of same
+    // substitution map using an argument-less `partial_apply`.
+    if (fai.getSubstitutionMap().empty()) {
+      origCallee = builder.emitCopyValueOperation(loc, origCallee);
+      } else {
+        auto substMap = getOpSubstitutionMap(fai.getSubstitutionMap());
+        auto vjpPartialApply = getBuilder().createPartialApply(
+            loc, origCallee, substMap, {},
+            ParameterConvention::Direct_Guaranteed);
+        origCallee = vjpPartialApply;
+        originalFnTy = origCallee->getType().castTo<SILFunctionType>();
+
+        // Diagnose if new original function type is non-differentiable.
+        if (diagnoseNondifferentiableOriginalFunctionType(
+                originalFnTy, fai, origCallee, desiredConfig)) {
+          errorOccurred = true;
+          return std::nullopt;
+        }
+      }
+
+      auto *diffFuncInst = context.createDifferentiableFunction(
+          getBuilder(), loc, desiredConfig.parameterIndices,
+          desiredConfig.resultIndices, origCallee);
+
+      // Record the `differentiable_function` instruction.
+      context.getDifferentiableFunctionInstWorklist().push_back(diffFuncInst);
+
+      builder.emitScopedBorrowOperation(
+          loc, diffFuncInst, [&](SILValue borrowedADFunc) {
+            auto extractedVJP =
+                getBuilder().createDifferentiableFunctionExtract(
+                    loc, NormalDifferentiableFunctionTypeComponent::VJP,
+                    borrowedADFunc);
+            vjpValue = builder.emitCopyValueOperation(loc, extractedVJP);
+          });
+      builder.emitDestroyValueOperation(loc, diffFuncInst);
+
+      return std::make_pair(vjpValue, desiredConfig);
+  }
+
+  SILValue emitPullbackValue(FullApplySite fai, SILBuilder &builder,
+                             SILValue vjpPullbackResult,
+                             NestedApplyInfo &nestedApplyInfo) {
+    auto loc = fai.getLoc();
+    const AutoDiffConfig &vjpConfig = nestedApplyInfo.vjpConfig;
+    const AutoDiffConfig &expectedConfig = nestedApplyInfo.config;
+
+    SILValue pullbackResult = vjpPullbackResult;
+    auto pullbackResultFnType =
+        pullbackResult->getType().castTo<SILFunctionType>();
+    auto pullbackResultUnsubstFnType =
+        pullbackResultFnType->getUnsubstitutedType(getModule());
+
+    if (pullbackResultFnType != pullbackResultUnsubstFnType) {
+      pullbackResult = builder.createConvertFunction(
+          loc, pullbackResult,
+          SILType::getPrimitiveObjectType(pullbackResultUnsubstFnType));
+    }
+
+    // Pullback type in branch tracing enum could be Optional<Func> for throwing
+    // functions.
+    auto pullbackType =
+        pullbackInfo.lookUpLinearMapType(fai)->lookThroughSingleOptionalType();
+    auto loweredPullbackType =
+        getOpType(getLoweredType(pullbackType)).castTo<SILFunctionType>();
+    auto loweredPullbackUnsubstType =
+        loweredPullbackType->getUnsubstitutedType(getModule());
+
+    // See if VJP autodiff config is a superset of desired one. If yes, thunk
+    // pullback via subset thunk.
+    if (!vjpConfig.parameterIndices->equals(expectedConfig.parameterIndices) ||
+        !vjpConfig.resultIndices->equals(expectedConfig.resultIndices)) {
+      SILOptFunctionBuilder fb(context.getTransform());
+      auto origCallee = getOpValue(fai.getCallee());
+      auto originalFnTy = origCallee->getType().castTo<SILFunctionType>();
+
+      assert(vjpConfig.parameterIndices->isSupersetOf(
+          expectedConfig.parameterIndices));
+
+      SILFunction *pullbackThunk;
+      SubstitutionMap pullbackThunkSubs;
+      std::tie(pullbackThunk, pullbackThunkSubs) =
+          getOrCreateSubsetParametersThunkForLinearMap(
+              fb, &builder.getFunction(), originalFnTy,
+              pullbackResultUnsubstFnType, loweredPullbackUnsubstType,
+              AutoDiffDerivativeFunctionKind::VJP, expectedConfig, vjpConfig,
+              context);
+
+      auto *pullbackThunkFRI = builder.createFunctionRef(loc, pullbackThunk);
+      pullbackResult = builder.createPartialApply(
+          loc, pullbackThunkFRI, pullbackThunkSubs, {pullbackResult},
+          ParameterConvention::Direct_Guaranteed);
+      if (loweredPullbackType != loweredPullbackUnsubstType) {
+        pullbackResult = builder.createConvertFunction(
+            loc, pullbackResult,
+            SILType::getPrimitiveObjectType(loweredPullbackType));
+      }
+    }
+
+    // If actual pullback type does not match lowered pullback type, reabstract
+    // the pullback using a thunk.
+    auto actualPullbackType =
+        getOpType(pullbackResult->getType()).getAs<SILFunctionType>();
+    if (!loweredPullbackType->isEqual(actualPullbackType)) {
+      // Set non-reabstracted original pullback type in nested apply info.
+      nestedApplyInfo.originalPullbackType = actualPullbackType;
+      SILOptFunctionBuilder fb(context.getTransform());
+      if (pullbackResultFnType->isCoroutine())
+        pullbackResult = reabstractCoroutine(
+            builder, fb, loc, pullbackResult, loweredPullbackType,
+            [this](SubstitutionMap subs) -> SubstitutionMap {
+              return this->getOpSubstitutionMap(subs);
+            });
+      else
+        pullbackResult = reabstractFunction(
+            builder, fb, loc, pullbackResult, loweredPullbackType,
+            [this](SubstitutionMap subs) -> SubstitutionMap {
+              return this->getOpSubstitutionMap(subs);
+            });
+    }
+
+    return pullbackResult;
+  }
+
   void visitBeginApplyInst(BeginApplyInst *bai) {
     // If callee should not be differentiated, do standard cloning.
     if (!pullbackInfo.shouldDifferentiateApplySite(bai)) {
@@ -630,12 +838,10 @@ public:
 
     Builder.setCurrentDebugScope(getOpScope(bai->getDebugScope()));
     auto loc = bai->getLoc();
-    auto &builder = getBuilder();
     auto origCallee = getOpValue(bai->getCallee());
     auto originalFnTy = origCallee->getType().castTo<SILFunctionType>();
 
     LLVM_DEBUG(getADDebugStream() << "VJP-transforming:\n" << *bai << '\n');
-
 
     SmallVector<SILValue, 4> allResults;
     SmallVector<unsigned, 8> activeParamIndices;
@@ -671,52 +877,18 @@ public:
 
     // Emit the VJP.
     SILValue vjpValue;
-
-    // If the original `apply` instruction has a substitution map, then the
-    // applied function is specialized.
-    // In the VJP, specialization is also necessary for parity. The original
-    // function operand is specialized with a remapped version of same
-    // substitution map using an argument-less `partial_apply`.
-    if (bai->getSubstitutionMap().empty()) {
-        origCallee = builder.emitCopyValueOperation(loc, origCallee);
-    } else {
-      auto substMap = getOpSubstitutionMap(bai->getSubstitutionMap());
-      auto vjpPartialApply = getBuilder().createPartialApply(
-        bai->getLoc(), origCallee, substMap, {},
-        ParameterConvention::Direct_Guaranteed);
-      origCallee = vjpPartialApply;
-      originalFnTy = origCallee->getType().castTo<SILFunctionType>();
-
-      // Diagnose if new original function type is non-differentiable.
-      if (diagnoseNondifferentiableOriginalFunctionType(originalFnTy,
-                                                        bai, origCallee, config)) {
-        errorOccurred = true;
-        return;
-      }
+    AutoDiffConfig vjpConfig;
+    auto vjpAndConfig = emitVJPValue(bai, config);
+    if (!vjpAndConfig) {
+      errorOccurred = true;
+      return;
     }
-
-    auto *diffFuncInst =
-      context.createDifferentiableFunction(getBuilder(), loc,
-                                           config.parameterIndices, config.resultIndices,
-                                           origCallee);
-
-    // Record the `differentiable_function` instruction.
-    context.getDifferentiableFunctionInstWorklist().push_back(diffFuncInst);
-
-    builder.emitScopedBorrowOperation(
-      loc, diffFuncInst,
-      [&](SILValue borrowedADFunc) {
-        auto extractedVJP =
-          getBuilder().createDifferentiableFunctionExtract(
-            loc, NormalDifferentiableFunctionTypeComponent::VJP,
-            borrowedADFunc);
-        vjpValue = builder.emitCopyValueOperation(loc, extractedVJP);
-      });
-    builder.emitDestroyValueOperation(loc, diffFuncInst);
+    std::tie(vjpValue, vjpConfig) = *vjpAndConfig;
 
     // Record desired/actual VJP indices.
     // Temporarily set original pullback type to `None`.
-    NestedApplyInfo info{config, /*originalPullbackType*/ std::nullopt};
+    NestedApplyInfo info{config, vjpConfig,
+                         /*originalPullbackType*/ std::nullopt};
     auto insertion = context.getNestedApplyInfo().try_emplace(bai, info);
     auto &nestedApplyInfo = insertion.first->getSecond();
     nestedApplyInfo = info;
@@ -724,8 +896,7 @@ public:
     // Call the VJP using the original parameters.
     SmallVector<SILValue, 8> vjpArgs;
     auto vjpFnTy = getOpType(vjpValue->getType()).castTo<SILFunctionType>();
-    auto numVJPArgs =
-        vjpFnTy->getNumParameters() + vjpFnTy->getNumIndirectFormalResults();
+    auto numVJPArgs = getNumApplyArguments(vjpFnTy, *vjp);
     vjpArgs.reserve(numVJPArgs);
     // Collect substituted arguments.
     for (auto origArg : bai->getArguments())
@@ -791,8 +962,6 @@ public:
     Builder.setCurrentDebugScope(getOpScope(ai->getDebugScope()));
     auto loc = ai->getLoc();
     auto &builder = getBuilder();
-    auto origCallee = getOpValue(ai->getCallee());
-    auto originalFnTy = origCallee->getType().castTo<SILFunctionType>();
 
     LLVM_DEBUG(getADDebugStream() << "VJP-transforming:\n" << *ai << '\n');
 
@@ -820,117 +989,26 @@ public:
         IndexSubset::get(getASTContext(),
                          ai->getArgumentsWithoutIndirectResults().size(),
                          activeParamIndices),
-        IndexSubset::get(getASTContext(),
-                         ai->getSubstCalleeType()->getNumAutoDiffSemanticResults(),
-                         activeResultIndices));
+        IndexSubset::get(
+            getASTContext(),
+            ai->getSubstCalleeType()->getNumAutoDiffSemanticResults(),
+            activeResultIndices),
+        getConfig().derivativeGenericSignature);
 
-    // Emit the VJP.
+    // Emit VJP
     SILValue vjpValue;
-    // If functionSource is a `@differentiable` function, just extract it.
-    if (originalFnTy->isDifferentiable()) {
-      auto paramIndices = originalFnTy->getDifferentiabilityParameterIndices();
-      for (auto i : config.parameterIndices->getIndices()) {
-        if (!paramIndices->contains(i)) {
-          context.emitNondifferentiabilityError(
-              origCallee, invoker,
-              diag::
-                  autodiff_function_noderivative_parameter_not_differentiable);
-          errorOccurred = true;
-          return;
-        }
-      }
-      builder.emitScopedBorrowOperation(
-          loc, origCallee, [&](SILValue borrowedDiffFunc) {
-            auto origFnType = origCallee->getType().castTo<SILFunctionType>();
-            auto origFnUnsubstType =
-                origFnType->getUnsubstitutedType(getModule());
-            if (origFnType != origFnUnsubstType) {
-              borrowedDiffFunc = builder.createConvertFunction(
-                  loc, borrowedDiffFunc,
-                  SILType::getPrimitiveObjectType(origFnUnsubstType),
-                  /*withoutActuallyEscaping*/ false);
-            }
-            vjpValue = builder.createDifferentiableFunctionExtract(
-                loc, NormalDifferentiableFunctionTypeComponent::VJP,
-                borrowedDiffFunc);
-            vjpValue = builder.emitCopyValueOperation(loc, vjpValue);
-          });
-      auto vjpFnType = vjpValue->getType().castTo<SILFunctionType>();
-      auto vjpFnUnsubstType = vjpFnType->getUnsubstitutedType(getModule());
-      if (vjpFnType != vjpFnUnsubstType) {
-        vjpValue = builder.createConvertFunction(
-            loc, vjpValue, SILType::getPrimitiveObjectType(vjpFnUnsubstType),
-            /*withoutActuallyEscaping*/ false);
-      }
-    }
-
-    if (diagnoseNondifferentiableOriginalFunctionType(originalFnTy,
-                                                      ai, origCallee, config)) {
+    AutoDiffConfig vjpConfig;
+    auto vjpAndConfig = emitVJPValue(ai, config);
+    if (!vjpAndConfig) {
       errorOccurred = true;
       return;
     }
-
-    // If VJP has not yet been found, emit an `differentiable_function`
-    // instruction on the remapped original function operand and
-    // an `differentiable_function_extract` instruction to get the VJP.
-    // The `differentiable_function` instruction will be canonicalized during
-    // the transform main loop.
-    if (!vjpValue) {
-      // FIXME: Handle indirect differentiation invokers. This may require some
-      // redesign: currently, each original function + witness pair is mapped
-      // only to one invoker.
-      /*
-      DifferentiationInvoker indirect(ai, attr);
-      auto insertion =
-          context.getInvokers().try_emplace({original, attr}, indirect);
-      auto &invoker = insertion.first->getSecond();
-      invoker = indirect;
-      */
-
-      // If the original `apply` instruction has a substitution map, then the
-      // applied function is specialized.
-      // In the VJP, specialization is also necessary for parity. The original
-      // function operand is specialized with a remapped version of same
-      // substitution map using an argument-less `partial_apply`.
-      if (ai->getSubstitutionMap().empty()) {
-        origCallee = builder.emitCopyValueOperation(loc, origCallee);
-      } else {
-        auto substMap = getOpSubstitutionMap(ai->getSubstitutionMap());
-        auto vjpPartialApply = getBuilder().createPartialApply(
-            ai->getLoc(), origCallee, substMap, {},
-            ParameterConvention::Direct_Guaranteed);
-        origCallee = vjpPartialApply;
-        originalFnTy = origCallee->getType().castTo<SILFunctionType>();
-
-        // Diagnose if new original function type is non-differentiable.
-        if (diagnoseNondifferentiableOriginalFunctionType(originalFnTy,
-                                                          ai, origCallee, config)) {
-          errorOccurred = true;
-          return;
-        }
-      }
-
-      auto *diffFuncInst = context.createDifferentiableFunction(
-          getBuilder(), loc, config.parameterIndices, config.resultIndices,
-          origCallee);
-
-      // Record the `differentiable_function` instruction.
-      context.getDifferentiableFunctionInstWorklist().push_back(diffFuncInst);
-
-      builder.emitScopedBorrowOperation(
-          loc, diffFuncInst, [&](SILValue borrowedADFunc) {
-            auto extractedVJP =
-                getBuilder().createDifferentiableFunctionExtract(
-                    loc, NormalDifferentiableFunctionTypeComponent::VJP,
-                    borrowedADFunc);
-            vjpValue = builder.emitCopyValueOperation(loc, extractedVJP);
-          });
-      builder.emitDestroyValueOperation(loc, diffFuncInst);
-    }
+    std::tie(vjpValue, vjpConfig) = *vjpAndConfig;
 
     // Record desired/actual VJP indices.
     // Temporarily set original pullback type to `None`.
-    NestedApplyInfo info{config, /*originalPullbackType*/ std::nullopt};
+    NestedApplyInfo info{config, vjpConfig,
+                         /*originalPullbackType*/ std::nullopt};
     auto insertion = context.getNestedApplyInfo().try_emplace(ai, info);
     auto &nestedApplyInfo = insertion.first->getSecond();
     nestedApplyInfo = info;
@@ -938,8 +1016,7 @@ public:
     // Call the VJP using the original parameters.
     SmallVector<SILValue, 8> vjpArgs;
     auto vjpFnTy = getOpType(vjpValue->getType()).castTo<SILFunctionType>();
-    auto numVJPArgs =
-        vjpFnTy->getNumParameters() + vjpFnTy->getNumIndirectFormalResults();
+    auto numVJPArgs = getNumApplyArguments(vjpFnTy, *vjp);
     vjpArgs.reserve(numVJPArgs);
     // Collect substituted arguments.
     for (auto origArg : ai->getArguments())
@@ -959,43 +1036,15 @@ public:
         ArrayRef<SILValue>(vjpDirectResults).drop_back(1);
     SILValue originalDirectResult =
         joinElements(originalDirectResults, getBuilder(), vjpCall->getLoc());
-    SILValue pullback = vjpDirectResults.back();
-    {
-      auto pullbackFnType = pullback->getType().castTo<SILFunctionType>();
-      auto pullbackUnsubstFnType =
-          pullbackFnType->getUnsubstitutedType(getModule());
-      if (pullbackFnType != pullbackUnsubstFnType) {
-        pullback = builder.createConvertFunction(
-            loc, pullback,
-            SILType::getPrimitiveObjectType(pullbackUnsubstFnType),
-            /*withoutActuallyEscaping*/ false);
-      }
-    }
-
     // Store the original result to the value map.
     mapValue(ai, originalDirectResult);
 
-    // Checkpoint the pullback.
-    auto pullbackType = pullbackInfo.lookUpLinearMapType(ai);
+    SILValue pullbackValue = emitPullbackValue(
+        ai, getBuilder(), vjpDirectResults.back(), nestedApplyInfo);
 
-    // If actual pullback type does not match lowered pullback type, reabstract
-    // the pullback using a thunk.
-    auto actualPullbackType =
-        getOpType(pullback->getType()).getAs<SILFunctionType>();
-    auto loweredPullbackType =
-        getOpType(getLoweredType(pullbackType)).castTo<SILFunctionType>();
-    if (!loweredPullbackType->isEqual(actualPullbackType)) {
-      // Set non-reabstracted original pullback type in nested apply info.
-      nestedApplyInfo.originalPullbackType = actualPullbackType;
-      SILOptFunctionBuilder fb(context.getTransform());
-      pullback = reabstractFunction(
-          getBuilder(), fb, ai->getLoc(), pullback, loweredPullbackType,
-          [this](SubstitutionMap subs) -> SubstitutionMap {
-            return this->getOpSubstitutionMap(subs);
-          });
-    }
+    // Checkpoint the pullback value.
     nestedApplyInfo.pullbackIdx = pullbackValues[ai->getParent()].size();
-    pullbackValues[ai->getParent()].push_back(pullback);
+    pullbackValues[ai->getParent()].push_back(pullbackValue);
 
     // Some instructions that produce the callee may have been cloned.
     // If the original callee did not have any users beyond this `apply`,
@@ -1030,8 +1079,6 @@ public:
 
     auto loc = tai->getLoc();
     auto &builder = getBuilder();
-    auto origCallee = getOpValue(tai->getCallee());
-    auto originalFnTy = origCallee->getType().castTo<SILFunctionType>();
     auto *origBB = tai->getParent();
 
     LLVM_DEBUG(getADDebugStream() << "VJP-transforming:\n" << *tai << '\n');
@@ -1067,55 +1114,18 @@ public:
 
     // Emit the VJP.
     SILValue vjpValue;
-
-    if (diagnoseNondifferentiableOriginalFunctionType(originalFnTy, tai,
-                                                      origCallee, config)) {
+    AutoDiffConfig vjpConfig;
+    auto vjpAndConfig = emitVJPValue(tai, config);
+    if (!vjpAndConfig) {
       errorOccurred = true;
       return;
     }
-
-    // If the original `apply` instruction has a substitution map, then the
-    // applied function is specialized.
-    // In the VJP, specialization is also necessary for parity. The original
-    // function operand is specialized with a remapped version of same
-    // substitution map using an argument-less `partial_apply`.
-    if (tai->getSubstitutionMap().empty()) {
-      origCallee = builder.emitCopyValueOperation(loc, origCallee);
-    } else {
-      auto substMap = getOpSubstitutionMap(tai->getSubstitutionMap());
-      auto vjpPartialApply =
-          builder.createPartialApply(tai->getLoc(), origCallee, substMap, {},
-                                     ParameterConvention::Direct_Guaranteed);
-      origCallee = vjpPartialApply;
-      originalFnTy = origCallee->getType().castTo<SILFunctionType>();
-
-      // Diagnose if new original function type is non-differentiable.
-      if (diagnoseNondifferentiableOriginalFunctionType(originalFnTy, tai,
-                                                        origCallee, config)) {
-        errorOccurred = true;
-        return;
-      }
-    }
-
-    auto *diffFuncInst = context.createDifferentiableFunction(
-        builder, loc, config.parameterIndices, config.resultIndices,
-        origCallee);
-
-    // Record the `differentiable_function` instruction.
-    context.getDifferentiableFunctionInstWorklist().push_back(diffFuncInst);
-
-    builder.emitScopedBorrowOperation(
-        loc, diffFuncInst, [&](SILValue borrowedADFunc) {
-          auto extractedVJP = builder.createDifferentiableFunctionExtract(
-              loc, NormalDifferentiableFunctionTypeComponent::VJP,
-              borrowedADFunc);
-          vjpValue = builder.emitCopyValueOperation(loc, extractedVJP);
-        });
-    builder.emitDestroyValueOperation(loc, diffFuncInst);
+    std::tie(vjpValue, vjpConfig) = *vjpAndConfig;
 
     // Record desired/actual VJP indices.
     // Temporarily set original pullback type to `None`.
-    NestedApplyInfo info{config, /*originalPullbackType*/ std::nullopt};
+    NestedApplyInfo info{config, vjpConfig,
+                         /*originalPullbackType*/ std::nullopt};
     auto insertion = context.getNestedApplyInfo().try_emplace(tai, info);
     auto &nestedApplyInfo = insertion.first->getSecond();
     nestedApplyInfo = info;
@@ -1123,9 +1133,7 @@ public:
     // Call the VJP using the original parameters.
     SmallVector<SILValue, 8> vjpArgs;
     auto vjpFnTy = getOpType(vjpValue->getType()).castTo<SILFunctionType>();
-    auto numVJPArgs = vjpFnTy->getNumParameters() +
-                      vjpFnTy->getNumIndirectFormalResults() +
-                      (vjpFnTy->hasIndirectErrorResult() ? 1 : 0);
+    auto numVJPArgs = getNumApplyArguments(vjpFnTy, *vjp);
     vjpArgs.reserve(numVJPArgs);
     // Collect substituted arguments.
     for (auto origArg : tai->getArguments())
@@ -1142,10 +1150,13 @@ public:
     // Create placeholder trampoline BB for normal destination
     auto *normalBB =
         vjp->createBasicBlockBefore(getOpBasicBlock(tai->getNormalBB()));
+    // The normal result type depends on whether the VJP is in lowered-address
+    // form: address-only results are direct results in opaque-value form.
+    SILFunctionConventions vjpConv(vjpFnTy,
+                                   SILAddressConventions::forFunction(*vjp));
     normalBB->createPhiArgument(
-        vjpFnTy->getDirectFormalResultsType(getModule(),
-                                            TypeExpansionContext::minimal()),
-        tai->getNormalBB()->getArgument(0)->getOwnershipKind());
+        vjpConv.getSILResultType(TypeExpansionContext::minimal()),
+        OwnershipKind::Owned);
 
     // Apply the VJP.
     // The VJP should be specialized, so no substitution map is necessary.
@@ -1205,40 +1216,9 @@ public:
           ArrayRef<SILValue>(vjpDirectResults).drop_back(1);
       SILValue originalDirectResult = joinElements(
           originalDirectResults, trampolineBuilder, vjpCall->getLoc());
-      SILValue pullback = vjpDirectResults.back();
-      {
-        auto pullbackFnType = pullback->getType().castTo<SILFunctionType>();
-        auto pullbackUnsubstFnType =
-            pullbackFnType->getUnsubstitutedType(getModule());
-        if (pullbackFnType != pullbackUnsubstFnType) {
-          pullback = trampolineBuilder.createConvertFunction(
-              loc, pullback,
-              SILType::getPrimitiveObjectType(pullbackUnsubstFnType),
-              /*withoutActuallyEscaping*/ false);
-        }
-      }
 
-      // Checkpoint the pullback.
-      auto pullbackType = pullbackInfo.lookUpLinearMapType(tai);
-      auto pullbackFnType = pullbackType->getOptionalObjectType();
-
-      // If actual pullback type does not match lowered pullback type,
-      // reabstract the pullback using a thunk.
-      auto actualPullbackType =
-          getOpType(pullback->getType()).getAs<SILFunctionType>();
-      auto loweredPullbackType =
-          getOpType(getLoweredType(pullbackFnType)).castTo<SILFunctionType>();
-      if (!loweredPullbackType->isEqual(actualPullbackType)) {
-        // Set non-reabstracted original pullback type in nested apply info.
-        nestedApplyInfo.originalPullbackType = actualPullbackType;
-        SILOptFunctionBuilder fb(context.getTransform());
-        pullback = reabstractFunction(
-            trampolineBuilder, fb, loc, pullback, loweredPullbackType,
-            [this](SubstitutionMap subs) -> SubstitutionMap {
-              return this->getOpSubstitutionMap(subs);
-            });
-      }
-
+      SILValue pullbackValue = emitPullbackValue(
+          tai, trampolineBuilder, vjpDirectResults.back(), nestedApplyInfo);
       // Technically, the pullback value is not available in originalBB,
       // however, we record it for the try_apply's BB. This is safe as try_apply
       // is a terminator and we are emitting the pullback manually
@@ -1248,10 +1228,11 @@ public:
       auto someEltDecl = getASTContext().getOptionalSomeDecl();
       // %enum = enum $Optional<PullbackType>, #Optional.some!enumelt,
       //         %pullback : $PullbackType
-      pullback = trampolineBuilder.createEnum(
-          loc, pullback, someEltDecl,
-          SILType::getOptionalType(pullback->getType()), OwnershipKind::Owned);
-      pullbackValues[origBB].push_back(pullback);
+      pullbackValue = trampolineBuilder.createEnum(
+          loc, pullbackValue, someEltDecl,
+          SILType::getOptionalType(pullbackValue->getType()),
+          OwnershipKind::Owned);
+      pullbackValues[origBB].push_back(pullbackValue);
 
       auto tupleLoweredTy =
           remapType(pullbackInfo.getLinearMapTupleLoweredType(origBB));
@@ -1583,13 +1564,14 @@ SILFunction *VJPCloner::Implementation::createEmptyPullback() {
   auto linkage = vjp->isSerialized() ? SILLinkage::Public : SILLinkage::Private;
   auto *pullback = fb.createFunction(
       linkage, context.getASTContext().getIdentifier(pbName).str(), pbType,
-      pbGenericEnv, original->getLocation(), original->isBare(),
+      original->getActorIsolation(), pbGenericEnv, original->getLocation(), original->isBare(),
       IsNotTransparent, vjp->getSerializedKind(),
       original->isDynamicallyReplaceable(), original->isDistributed(),
       original->isRuntimeAccessible());
   auto &module = context.getModule();
   pullback->setDebugScope(new (module)
                               SILDebugScope(original->getLocation(), pullback));
+  pullback->inheritDerivedFrom(original);
 
   return pullback;
 }
@@ -1665,7 +1647,7 @@ EnumInst *VJPCloner::Implementation::buildPredecessorEnumValue(
     auto pbTupleMetatypeSILType =
         SILType::getPrimitiveObjectType(pbTupleMetatypeType);
     auto pbTupleMetatype =
-        Builder.createMetatype(original->getLocation(), pbTupleMetatypeSILType);
+        builder.createMetatype(original->getLocation(), pbTupleMetatypeSILType);
 
     auto rawBufferValue = builder.createBuiltin(
         loc,
@@ -1721,9 +1703,14 @@ bool VJPCloner::Implementation::run() {
 
   // Generate pullback code.
   PullbackCloner PullbackCloner(cloner);
-  if (PullbackCloner.run()) {
+  if (PullbackCloner.run())
     errorOccurred = true;
-    return true;
+
+  if (!errorOccurred) {
+    auto *pm = &context.getPassManager();
+    pm->getSwiftPassInvocation()->initializeNestedSwiftPassInvocation(vjp);
+    completeAllLifetimes(pm, vjp);
+    pm->getSwiftPassInvocation()->deinitializeNestedSwiftPassInvocation();
   }
   return errorOccurred;
 }

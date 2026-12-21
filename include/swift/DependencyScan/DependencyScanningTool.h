@@ -18,7 +18,6 @@
 #include "swift/AST/DiagnosticConsumer.h"
 #include "swift/AST/ModuleDependencies.h"
 #include "swift/DependencyScan/ScanDependencies.h"
-#include "swift/Frontend/PrintingDiagnosticConsumer.h"
 #include "swift/Frontend/SerializedDiagnosticConsumer.h"
 #include "llvm/Support/Error.h"
 
@@ -37,26 +36,33 @@ struct ScanQueryContext {
   /// Note, although type-erased, this must be an instance of
   /// 'ThreadSafeSerializedDiagnosticConsumer'
   std::unique_ptr<DiagnosticConsumer> SerializedDiagnosticConsumer;
+  /// A thread-safe consumer that serializes diagnostics to SARIF.
+  std::unique_ptr<DiagnosticConsumer> SARIFDiagnosticConsumer;
 
   ScanQueryContext(
       std::unique_ptr<CompilerInstance> ScanInstance,
       std::unique_ptr<DepScanInMemoryDiagnosticCollector>
           InMemoryDiagnosticCollector,
-      std::unique_ptr<DiagnosticConsumer> SerializedDiagnosticConsumer)
+      std::unique_ptr<DiagnosticConsumer> SerializedDiagnosticConsumer,
+      std::unique_ptr<DiagnosticConsumer> SARIFDiagnosticConsumer)
       : ScanInstance(std::move(ScanInstance)),
         InMemoryDiagnosticCollector(std::move(InMemoryDiagnosticCollector)),
-        SerializedDiagnosticConsumer(std::move(SerializedDiagnosticConsumer)) {}
+        SerializedDiagnosticConsumer(std::move(SerializedDiagnosticConsumer)),
+        SARIFDiagnosticConsumer(std::move(SARIFDiagnosticConsumer)) {}
 
   ScanQueryContext(ScanQueryContext &&other)
       : ScanInstance(std::move(other.ScanInstance)),
         InMemoryDiagnosticCollector(
             std::move(other.InMemoryDiagnosticCollector)),
         SerializedDiagnosticConsumer(
-            std::move(other.SerializedDiagnosticConsumer)) {}
+            std::move(other.SerializedDiagnosticConsumer)),
+        SARIFDiagnosticConsumer(std::move(other.SARIFDiagnosticConsumer)) {}
 
   ~ScanQueryContext() {
     if (SerializedDiagnosticConsumer)
       SerializedDiagnosticConsumer->finishProcessing();
+    if (SARIFDiagnosticConsumer)
+      SARIFDiagnosticConsumer->finishProcessing();
   }
 };
 
@@ -99,6 +105,11 @@ public:
   std::vector<ScannerDiagnosticInfo> getDiagnostics() const {
     return Diagnostics;
   }
+  bool hadError() const {
+    return llvm::any_of(Diagnostics, [](const ScannerDiagnosticInfo &info) {
+      return info.Severity == llvm::SourceMgr::DK_Error;
+    });
+  }
   const std::vector<ScannerDiagnosticInfo> &getDiagnosticsRef() const {
     return Diagnostics;
   }
@@ -121,22 +132,31 @@ public:
   /// \returns a \c StringError with the diagnostic output if errors
   /// occurred, \c swiftscan_dependency_result_t otherwise.
   llvm::ErrorOr<swiftscan_dependency_graph_t>
-  getDependencies(ArrayRef<const char *> Command,
-                  StringRef WorkingDirectory);
+  getDependencies(ArrayRef<const char *> Command, StringRef WorkingDirectory,
+                  StringRef MainExecutablePath = {});
 
   /// Collect the set of imports for the input module
   ///
   /// \returns a \c StringError with the diagnostic output if errors
   /// occurred, \c swiftscan_prescan_result_t otherwise.
   llvm::ErrorOr<swiftscan_import_set_t>
-  getImports(ArrayRef<const char *> Command, StringRef WorkingDirectory);
+  getImports(ArrayRef<const char *> Command, StringRef WorkingDirectory,
+             StringRef MainExecutablePath = {});
 
   /// Using the specified invocation command, instantiate a CompilerInstance
   /// that will be used for this scan.
+  ///
+  /// \param MainExecutablePath Path to the compiler executable that will run
+  /// the scanned jobs, used to resolve toolchain-relative paths (defaults to
+  /// \c "swiftc" when empty).
   llvm::ErrorOr<ScanQueryContext> createScanQueryContext(
       ArrayRef<const char *> Command, StringRef WorkingDirectory,
       std::vector<DepScanInMemoryDiagnosticCollector::ScannerDiagnosticInfo>
-          &initializationDiagnostics);
+          &initializationDiagnostics,
+      StringRef MainExecutablePath = {});
+
+  /// Report that \p Path changed since the previous build.
+  void addInvalidatedPath(StringRef Path);
 
 private:
   /// Shared cache of module dependencies, re-used by individual full-scan queries

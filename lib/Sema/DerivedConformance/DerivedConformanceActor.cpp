@@ -24,7 +24,6 @@
 #include "swift/AST/AvailabilityInference.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/Expr.h"
-#include "swift/AST/GenericSignature.h"
 #include "swift/AST/Module.h"
 #include "swift/AST/ParameterList.h"
 #include "swift/AST/Pattern.h"
@@ -153,14 +152,6 @@ static ValueDecl *deriveActor_unownedExecutor(DerivedConformance &derived) {
   property->addAttribute(new (ctx) FinalAttr(/*IsImplicit=*/true));
   if (property->getFormalAccess() == AccessLevel::Open)
     property->overwriteAccess(AccessLevel::Public);
-
-  // Infer availability.
-  SmallVector<const Decl *, 2> asAvailableAs;
-  asAvailableAs.push_back(executorDecl);
-  if (auto enclosingDecl = property->getInnermostDeclWithAvailability())
-    asAvailableAs.push_back(enclosingDecl);
-
-  AvailabilityInference::applyInferredAvailableAttrs(property, asAvailableAs);
 
   auto getter = derived.addGetterToReadOnlyDerivedProperty(property);
   getter->setBodySynthesizer(deriveBodyActor_unownedExecutor);

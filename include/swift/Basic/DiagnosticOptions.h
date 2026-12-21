@@ -16,6 +16,7 @@
 #include "swift/Basic/PrintDiagnosticNamesMode.h"
 #include "swift/Basic/WarningGroupBehaviorRule.h"
 #include "llvm/ADT/Hashing.h"
+#include "llvm/ADT/SmallSet.h"
 #include <vector>
 
 namespace swift {
@@ -52,6 +53,9 @@ public:
   /// kind are not printed by \c PrintingDiagnosticConsumer.
   bool VerifyIgnoreMacroLocationNote = false;
 
+  /// If true, enforce that child notes are listed in {{children:}} blocks.
+  bool VerifyChildNotes = false;
+
   /// Indicates whether diagnostic passes should be skipped.
   bool SkipDiagnosticPasses = false;
 
@@ -62,13 +66,32 @@ public:
   /// Keep emitting subsequent diagnostics after a fatal error.
   bool ShowDiagnosticsAfterFatalError = false;
 
+  /// Trap when any error diagnostic is emitted. For compiler developers only.
+  ///
+  /// These flags are intentionally separate from the normal diagnostic
+  /// suppression and escalation machinery. That separation is deliberate:
+  /// they are useful precisely when *other* diagnostics are being emitted (e.g.
+  /// when debugging a miscompile by setting an lldb breakpoint on the trap), so
+  /// they must not be suppressed by -suppress-warnings or similar options.
+  bool AssertOnError = false;
+
+  /// Trap when any warning diagnostic is emitted. For compiler developers only.
+  /// See AssertOnError for why this is separate from the normal machinery.
+  bool AssertOnWarning = false;
+
+  /// Trap when any diagnostic belonging to one of these groups is emitted.
+  /// Allows targeting a single diagnostic group rather than all errors or all
+  /// warnings. For compiler developers only.
+  /// See AssertOnError for why this is separate from the normal machinery.
+  llvm::SmallSet<DiagGroupID, 1> AssertOnGroupIDs;
+
   /// When emitting fixits as code edits, apply all fixits from diagnostics
   /// without any filtering.
   bool FixitCodeForAllDiagnostics = false;
 
   /// Suppress all warnings
   bool SuppressWarnings = false;
-  
+
   /// Suppress all notes
   bool SuppressNotes = false;
 
@@ -77,6 +100,15 @@ public:
 
   /// Rules for escalating warnings to errors
   llvm::SmallVector<WarningGroupBehaviorRule, 4> WarningGroupControlRules;
+
+  /// Rules for enabling or disabling auditing of warning groups
+  /// (`-Waudit <group>`, `-Wno-audit <group>`)
+  llvm::SmallVector<WarningGroupAuditRule, 4> WarningGroupAuditRules;
+
+  /// Unknown warning group names specified via -Werror, -Wwarning, -Waudit or
+  /// -Wno-audit.
+  /// These will be diagnosed when the DiagnosticEngine is configured.
+  llvm::SmallVector<std::string, 1> UnknownWarningGroups;
 
   /// When printing diagnostics, include either the diagnostic name
   /// (diag::whatever) at the end or the associated diagnostic group.
@@ -104,6 +136,19 @@ public:
   /// expected-$NAME{error,note,warning,remark} as well as the normal expected-
   /// prefixes.
   std::vector<std::string> AdditionalDiagnosticVerifierPrefixes;
+
+  /// An additional verifier prefix that depends on whether a language feature
+  /// is enabled, from `-verify-additional-prefix-if-feature
+  /// <feature>:<on-prefix>:<off-prefix>`.
+  struct ConditionalVerifierPrefix {
+    std::string FeatureName;
+    std::string OnPrefix;
+    std::string OffPrefix;
+  };
+
+  /// Prefixes to add to AdditionalDiagnosticVerifierPrefixes once the language
+  /// options, and so the enabled features, are known.
+  std::vector<ConditionalVerifierPrefix> ConditionalDiagnosticVerifierPrefixes;
 
   /// Return a hash code of any components from these options that should
   /// contribute to a Swift Bridging PCH hash.

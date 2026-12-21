@@ -1,6 +1,6 @@
-// RUN: %target-swift-emit-silgen -enable-experimental-feature BorrowAndMutateAccessors -enable-experimental-feature AddressableTypes %s
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values -enable-experimental-feature AddressableTypes %s
+// RUN: %target-swift-emit-silgen -enable-experimental-feature AddressableTypes %s | %FileCheck %s
 
-// REQUIRES: swift_feature_BorrowAndMutateAccessors
 // REQUIRES: swift_feature_AddressableTypes
 
 // When the `self` and/or result type of a borrow accessor is addressable-for-

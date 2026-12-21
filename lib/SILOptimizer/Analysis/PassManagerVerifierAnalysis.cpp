@@ -12,7 +12,6 @@
 
 #define DEBUG_TYPE "sil-passmanager-verifier-analysis"
 #include "swift/SILOptimizer/Analysis/PassManagerVerifierAnalysis.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/SIL/SILModule.h"
 #include "llvm/Support/CommandLine.h"
 
@@ -25,7 +24,7 @@ static llvm::cl::opt<bool>
 using namespace swift;
 
 PassManagerVerifierAnalysis::PassManagerVerifierAnalysis(SILModule *mod)
-    : SILAnalysis(SILAnalysisKind::PassManagerVerifier), mod(*mod) {
+    : mod(*mod) {
 #ifndef NDEBUG
   if (!EnableVerifier)
     return;

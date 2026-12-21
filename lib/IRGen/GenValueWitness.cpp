@@ -26,7 +26,6 @@
 #include "swift/AST/DiagnosticsIRGen.h"
 #include "swift/AST/IRGenOptions.h"
 #include "swift/AST/Types.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/BlockList.h"
 #include "swift/IRGen/Linking.h"
 #include "swift/SIL/TypeLowering.h"
@@ -37,7 +36,6 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include "ConstantBuilder.h"
-#include "Explosion.h"
 #include "FixedTypeInfo.h"
 #include "GenEnum.h"
 #include "GenMeta.h"
@@ -45,7 +43,6 @@
 #include "GenPointerAuth.h"
 #include "IRGenDebugInfo.h"
 #include "IRGenFunction.h"
-#include "IRGenMangler.h"
 #include "IRGenModule.h"
 #include "MetadataLayout.h"
 #include "StructLayout.h"
@@ -280,7 +277,8 @@ static Address emitDefaultAllocateBuffer(IRGenFunction &IGF, Address buffer,
   case FixedPacking::Allocate: {
     llvm::Value *box, *address;
     auto *metadata = IGF.emitTypeMetadataRefForLayout(T);
-    IGF.emitAllocBoxCall(metadata, box, address);
+    IGF.emitAllocBoxCall(metadata, /*mallocTypeId*/ std::nullopt, box,
+                         address);
     IGF.Builder.CreateStore(
         box,
         Address(IGF.Builder.CreateBitCast(buffer.getAddress(), IGF.IGM.PtrTy),
@@ -866,7 +864,7 @@ ValueWitnessFlags getValueWitnessFlags(IRGenModule &IGM,
     flags = flags.withIncomplete(true);
   }
 
-  if (concreteType.getEnumOrBoundGenericEnum())
+  if (concreteType.getEnumDecl())
     flags = flags.withEnumWitnesses(true);
 
   return flags;
@@ -897,6 +895,11 @@ void addStride(ConstantStructBuilder &B, const TypeInfo *TI, IRGenModule &IGM) {
 } // end anonymous namespace
 
 bool irgen::layoutStringsEnabled(IRGenModule &IGM, bool diagnose) {
+  // Layout string value witnesses are not available in embedded mode
+  if (IGM.Context.LangOpts.hasFeature(Feature::Embedded)) {
+    return false;
+  }
+
   if (!IGM.isLayoutStringValueWitnessesFeatureAvailable(IGM.Context)) {
     return false;
   }
@@ -1057,7 +1060,7 @@ static void addValueWitness(IRGenModule &IGM, ConstantStructBuilder &B,
       auto &typeInfo = boundGenericCharacteristics ? *boundGenericCharacteristics->TI : concreteTI;
       if (auto *typeLayoutEntry =
             typeInfo.buildTypeLayoutEntry(IGM, ty, /*useStructLayouts*/true)) {
-        auto genericSig = concreteType.getNominalOrBoundGenericNominal()
+        auto genericSig = concreteType.getNominalDecl()
                               ->getGenericSignature();
         if (typeLayoutEntry->layoutString(IGM, genericSig) ||
             isRuntimeInstatiatedLayoutString(IGM, typeLayoutEntry)) {
@@ -1091,7 +1094,7 @@ static void addValueWitness(IRGenModule &IGM, ConstantStructBuilder &B,
                            : concreteTI;
       if (auto *typeLayoutEntry = typeInfo.buildTypeLayoutEntry(
               IGM, ty, /*useStructLayouts*/ true)) {
-        auto genericSig = concreteType.getNominalOrBoundGenericNominal()
+        auto genericSig = concreteType.getNominalDecl()
                               ->getGenericSignature();
         if (typeLayoutEntry->layoutString(IGM, genericSig) ||
             isRuntimeInstatiatedLayoutString(IGM, typeLayoutEntry)) {
@@ -1117,7 +1120,7 @@ static void addValueWitness(IRGenModule &IGM, ConstantStructBuilder &B,
       auto &typeInfo = boundGenericCharacteristics ? *boundGenericCharacteristics->TI : concreteTI;
       if (auto *typeLayoutEntry =
             typeInfo.buildTypeLayoutEntry(IGM, ty, /*useStructLayouts*/true)) {
-        auto genericSig = concreteType.getNominalOrBoundGenericNominal()
+        auto genericSig = concreteType.getNominalDecl()
                               ->getGenericSignature();
         if (typeLayoutEntry->layoutString(IGM, genericSig) ||
             isRuntimeInstatiatedLayoutString(IGM, typeLayoutEntry)) {
@@ -1144,7 +1147,7 @@ static void addValueWitness(IRGenModule &IGM, ConstantStructBuilder &B,
       auto &typeInfo = boundGenericCharacteristics ? *boundGenericCharacteristics->TI : concreteTI;
       if (auto *typeLayoutEntry =
             typeInfo.buildTypeLayoutEntry(IGM, ty, /*useStructLayouts*/true)) {
-        auto genericSig = concreteType.getNominalOrBoundGenericNominal()
+        auto genericSig = concreteType.getNominalDecl()
                               ->getGenericSignature();
         if (typeLayoutEntry->layoutString(IGM, genericSig) ||
             isRuntimeInstatiatedLayoutString(IGM, typeLayoutEntry)) {
@@ -1171,7 +1174,7 @@ static void addValueWitness(IRGenModule &IGM, ConstantStructBuilder &B,
       auto &typeInfo = boundGenericCharacteristics ? *boundGenericCharacteristics->TI : concreteTI;
       if (auto *typeLayoutEntry =
             typeInfo.buildTypeLayoutEntry(IGM, ty, /*useStructLayouts*/true)) {
-        auto genericSig = concreteType.getNominalOrBoundGenericNominal()
+        auto genericSig = concreteType.getNominalDecl()
                               ->getGenericSignature();
         if (typeLayoutEntry->layoutString(IGM, genericSig) ||
             isRuntimeInstatiatedLayoutString(IGM, typeLayoutEntry)) {
@@ -1198,7 +1201,7 @@ static void addValueWitness(IRGenModule &IGM, ConstantStructBuilder &B,
       auto &typeInfo = boundGenericCharacteristics ? *boundGenericCharacteristics->TI : concreteTI;
       if (auto *typeLayoutEntry =
             typeInfo.buildTypeLayoutEntry(IGM, ty, /*useStructLayouts*/true)) {
-        auto genericSig = concreteType.getNominalOrBoundGenericNominal()
+        auto genericSig = concreteType.getNominalDecl()
                               ->getGenericSignature();
         if (typeLayoutEntry->layoutString(IGM, genericSig) ||
             isRuntimeInstatiatedLayoutString(IGM, typeLayoutEntry)) {
@@ -1249,7 +1252,7 @@ static void addValueWitness(IRGenModule &IGM, ConstantStructBuilder &B,
   case ValueWitness::GetEnumTagSinglePayload: {
     if (boundGenericCharacteristics)
       if (auto *enumDecl = boundGenericCharacteristics->concreteType
-                               .getEnumOrBoundGenericEnum())
+                               .getEnumDecl())
         if (IGM.getMetadataLayout(enumDecl).hasPayloadSizeOffset())
           return addFunction(IGM.getGetMultiPayloadEnumTagSinglePayloadFn());
     goto standard;
@@ -1257,14 +1260,14 @@ static void addValueWitness(IRGenModule &IGM, ConstantStructBuilder &B,
   case ValueWitness::StoreEnumTagSinglePayload: {
     if (boundGenericCharacteristics)
       if (auto *enumDecl = boundGenericCharacteristics->concreteType
-                               .getEnumOrBoundGenericEnum())
+                               .getEnumDecl())
         if (IGM.getMetadataLayout(enumDecl).hasPayloadSizeOffset())
           return addFunction(IGM.getStoreMultiPayloadEnumTagSinglePayloadFn());
     goto standard;
   }
 
   case ValueWitness::GetEnumTag: {
-    assert(concreteType.getEnumOrBoundGenericEnum());
+    assert(concreteType.getEnumDecl());
 
     if (layoutStringsEnabled(IGM) &&
         concreteTI.isCopyable(ResilienceExpansion::Maximal)) {
@@ -1277,7 +1280,7 @@ static void addValueWitness(IRGenModule &IGM, ConstantStructBuilder &B,
       if (auto *typeLayoutEntry = typeInfo.buildTypeLayoutEntry(
               IGM, ty, /*useStructLayouts*/ true)) {
         if (auto *enumLayoutEntry = typeLayoutEntry->getAsEnum()) {
-          auto genericSig = concreteType.getNominalOrBoundGenericNominal()
+          auto genericSig = concreteType.getNominalDecl()
                               ->getGenericSignature();
           if (auto *fn = getEnumTagFunction(IGM, enumLayoutEntry, genericSig)) {
             return addFunction(fn);
@@ -1288,7 +1291,7 @@ static void addValueWitness(IRGenModule &IGM, ConstantStructBuilder &B,
     goto standard;
   }
   case ValueWitness::DestructiveInjectEnumTag: {
-    assert(concreteType.getEnumOrBoundGenericEnum());
+    assert(concreteType.getEnumDecl());
     if (layoutStringsEnabled(IGM) &&
         concreteTI.isCopyable(ResilienceExpansion::Maximal)) {
       auto ty = boundGenericCharacteristics
@@ -1300,7 +1303,7 @@ static void addValueWitness(IRGenModule &IGM, ConstantStructBuilder &B,
       if (auto *typeLayoutEntry = typeInfo.buildTypeLayoutEntry(
               IGM, ty, /*useStructLayouts*/ true)) {
         if (auto *enumLayoutEntry = typeLayoutEntry->getAsEnum()) {
-          auto genericSig = concreteType.getNominalOrBoundGenericNominal()
+          auto genericSig = concreteType.getNominalDecl()
                                 ->getGenericSignature();
           if (auto *fn = getDestructiveInjectEnumTagFunction(
                   IGM, enumLayoutEntry, genericSig)) {
@@ -1312,7 +1315,7 @@ static void addValueWitness(IRGenModule &IGM, ConstantStructBuilder &B,
     goto standard;
   }
   case ValueWitness::DestructiveProjectEnumData:
-    assert(concreteType.getEnumOrBoundGenericEnum());
+    assert(concreteType.getEnumDecl());
     goto standard;
   }
   llvm_unreachable("bad value witness kind");
@@ -1387,7 +1390,7 @@ static void addValueWitnessesForAbstractType(IRGenModule &IGM,
   // reasons to continue using "generic" value witness table functions i.e the
   // same once used for runtime instantiated generic metadata.
   if (!IGM.isEmbeddedWithExistentials()) {
-    auto *nomDecl = abstractType->getNominalOrBoundGenericNominal();
+    auto *nomDecl = abstractType->getNominalDecl();
     if (abstractType->isSpecialized() && nomDecl) {
       CanType concreteFormalType = getFormalTypeInPrimaryContext(abstractType);
 
@@ -1435,7 +1438,9 @@ getAddrOfKnownValueWitnessTable(IRGenModule &IGM, CanType type,
     // witnesses for their tag manipulation (except when they're empty, in
     // which case values never exist to witness).
     if (auto enumDecl = dyn_cast<EnumDecl>(nom))
-      if (!enumDecl->isObjC() && !type->isUninhabited())
+      if (!enumDecl->isObjC() &&
+          !type->isUninhabited(IGM.getSwiftModule(),
+                               ResilienceExpansion::Maximal))
         return {};
   }
  
@@ -1622,7 +1627,11 @@ llvm::Constant *IRGenModule::emitFixedTypeLayout(CanType t,
 
   // Otherwise, see if a layout has been emitted with these characteristics
   // already.
-  FixedLayoutKey key{size, numExtraInhabitants, align, pod, unsigned(bt)};
+  bool addressableForDependencies =
+      getTypeProperties(silTy, TypeExpansionContext::minimal())
+          .isAddressableForDependencies();
+  FixedLayoutKey key{size, numExtraInhabitants, align,
+                     pod,  unsigned(bt),        addressableForDependencies};
 
   auto found = PrivateFixedLayouts.find(key);
   if (found != PrivateFixedLayouts.end())
@@ -1650,6 +1659,7 @@ llvm::Constant *IRGenModule::emitFixedTypeLayout(CanType t,
     case IsBitwiseTakableAndBorrowable:
       return "_bt";
     }
+    llvm_unreachable("covered switch");
   };
 
   auto layoutVar
@@ -1657,7 +1667,8 @@ llvm::Constant *IRGenModule::emitFixedTypeLayout(CanType t,
         "type_layout_" + llvm::Twine(size)
                        + "_" + llvm::Twine(align)
                        + "_" + llvm::Twine::utohexstr(numExtraInhabitants)
-                       + pod_bt_string(pod, bt),
+                       + pod_bt_string(pod, bt)
+                       + (addressableForDependencies ? "_afd" : ""),
         getPointerAlignment(),
         /*constant*/ true,
         llvm::GlobalValue::PrivateLinkage);

@@ -125,10 +125,6 @@ class DarwinPlatform(Platform):
         # The names match up with the xcrun SDK names.
         xcrun_sdk_name = self.name
 
-        if (xcrun_sdk_name == 'watchos' and arch == 'armv7k' and
-           Version(args.darwin_deployment_version_watchos) < Version('9.0')):
-            return True
-
         sdk_path = xcrun.sdk_path(sdk=xcrun_sdk_name, toolchain=toolchain)
         if not sdk_path:
             raise RuntimeError('Cannot find SDK path for %s' % xcrun_sdk_name)
@@ -179,11 +175,17 @@ class AndroidPlatform(Platform):
                        args.android_arch == 'armv7'
                        else 'armv7-a')
         options.define('CMAKE_ANDROID_NDK:PATH', args.android_ndk)
+        # Use the shared C++ runtime, like the Swift runtime libraries do,
+        # so that libraries like _FoundationICU don't carry their own copy.
+        options.define('CMAKE_ANDROID_STL_TYPE', 'c++_shared')
         return options
 
     def ndk_toolchain_path(self, args):
+        target = StdlibDeploymentTarget.host_target().name
+        if target == 'linux-aarch64':
+            target = 'linux-arm64'
         return '%s/toolchains/llvm/prebuilt/%s' % (
-            args.android_ndk, StdlibDeploymentTarget.host_target().name)
+            args.android_ndk, target)
 
     def swiftpm_config(self, args, output_dir, swift_toolchain, resource_path):
         config_file = '%s/swiftpm-android-%s.json' % (output_dir, args.android_arch)
@@ -258,7 +260,7 @@ class StdlibDeploymentTarget(object):
                                       sdk_name="TVOS_SIMULATOR",
                                       is_simulator=True)
 
-    AppleWatch = DarwinPlatform("watchos", archs=["armv7k", "arm64_32"],
+    AppleWatch = DarwinPlatform("watchos", archs=["arm64_32", "arm64"],
                                 sdk_name="WATCHOS")
 
     AppleWatchSimulator = DarwinPlatform("watchsimulator",
@@ -278,7 +280,7 @@ class StdlibDeploymentTarget(object):
     # to build the stdlib as standalone and/or statically linked.
     Freestanding = Platform("freestanding", archs=[
         "i386", "x86_64",
-        "armv7", "armv7s", "armv7k", "armv7m", "armv7em",
+        "armv7", "armv7s", "armv7k", "armv7m", "armv7em", "armv8m.main", "armv8.1m.main",
         "arm64", "arm64e", "arm64_32"])
 
     Linux = Platform("linux", archs=[

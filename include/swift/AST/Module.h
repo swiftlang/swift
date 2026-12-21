@@ -35,6 +35,7 @@
 #include "swift/Basic/STLExtras.h"
 #include "swift/Basic/SourceLoc.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallVector.h"
@@ -53,6 +54,8 @@ namespace swift {
   enum class ArtificialMainKind : uint8_t;
   class ASTContext;
   class ASTWalker;
+  enum class CodeGenerationModel: uint8_t;
+  class CustomAttr;
   class CustomAvailabilityDomain;
   class Decl;
   class DeclAttribute;
@@ -65,6 +68,8 @@ namespace swift {
   enum class LibraryLevel : uint8_t;
   class LinkLibrary;
   class ModuleLoader;
+  class MacroDecl;
+  enum class MacroRole : uint32_t;
   class NominalTypeDecl;
   class EnumElementDecl;
   class OperatorDecl;
@@ -94,12 +99,13 @@ enum class FileUnitKind {
 };
 
 enum class SourceFileKind {
-  Library,  ///< A normal .swift file.
-  Main,     ///< A .swift file that can have top-level code.
-  SIL,      ///< Came from a .sil file.
+  Library,   ///< A normal .swift file.
+  Main,      ///< A .swift file that can have top-level code.
+  SIL,       ///< Came from a .sil file.
   Interface, ///< Came from a .swiftinterface file, representing another module.
-  MacroExpansion, ///< Came from a macro expansion.
+  MacroExpansion,  ///< Came from a macro expansion.
   DefaultArgument, ///< Came from default argument at caller side
+  SyntheticMacro,  ///< Came from a synthesized macro
 };
 
 /// Contains information about where a particular path is used in
@@ -318,6 +324,9 @@ private:
 
   std::unique_ptr<SourceLookupCache> Cache;
   SourceLookupCache &getSourceLookupCache() const;
+
+  /// The macro expansion files of this module, in the order they were created.
+  SmallVector<SourceFile *, 0> MacroExpansionFiles;
 
   /// Tracks the file that will generate the module's entry point, either
   /// because it contains a class marked with \@UIApplicationMain
@@ -641,7 +650,7 @@ public:
       SmallVectorImpl<ModuleDecl *> &overlays);
 
   /// Returns true if this module is the Clang header import module.
-  bool isClangHeaderImportModule() const;
+  bool isClangBridgingHeaderImportModule() const;
 
   /// Convenience accessor for clients that know what kind of file they're
   /// dealing with.
@@ -714,6 +723,15 @@ public:
 
   /// Distribution level of the module.
   LibraryLevel getLibraryLevel() const;
+
+  /// The stored library level from deserialized module data.
+  /// Returns LibraryLevel::Other if no level was stored.
+  LibraryLevel getStoredLibraryLevel() const {
+    return LibraryLevel(Bits.ModuleDecl.StoredLibraryLevel);
+  }
+  void setStoredLibraryLevel(LibraryLevel level) {
+    Bits.ModuleDecl.StoredLibraryLevel = unsigned(level);
+  }
 
   /// Returns true if this module was or is being compiled for testing.
   bool hasIncrementalInfo() const { return Bits.ModuleDecl.HasIncrementalInfo; }
@@ -795,6 +813,17 @@ public:
   void setSerializePackageEnabled(bool flag = true) {
     Bits.ModuleDecl.SerializePackageEnabled = flag;
   }
+  // Returns true if aggressive cross-module-optimzation was enabled.
+  // Aggressive CMO assumes non-public types are accessible from outside the
+  // module (in contrast to default CMO which only assumes public types are
+  // accessible) .
+  bool isAggressiveCMOEnabled() const {
+    return Bits.ModuleDecl.AggressiveCMOEnabled;
+  }
+
+  void setAggressiveCMOEnabled(bool flag = true) {
+    Bits.ModuleDecl.AggressiveCMOEnabled = flag;
+  }
 
   /// Returns true if this module is a non-Swift module that was imported into
   /// Swift.
@@ -831,13 +860,13 @@ public:
     Bits.ModuleDecl.StrictMemorySafety = value;
   }
 
-  /// Whether this module uses deferred code generation.
-  bool deferredCodeGen() const {
-    return Bits.ModuleDecl.DeferredCodeGen;
+  /// The code generation model used by this module.
+  CodeGenerationModel codeGenerationModel() const {
+    return static_cast<CodeGenerationModel>(Bits.ModuleDecl.CodeGenModel);
   }
 
-  void setDeferredCodeGen(bool value = true) {
-    Bits.ModuleDecl.DeferredCodeGen = value;
+  void setCodeGenerationModel(CodeGenerationModel value) {
+    Bits.ModuleDecl.CodeGenModel = static_cast<unsigned>(value);
   }
 
   bool isObjCNameLookupCachePopulated() const {
@@ -902,6 +931,25 @@ public:
     lookupValue(Name, LookupKind, {}, Result);
   }
 
+  /// Look up the module-scope declarations named \p name, a unique macro name,
+  /// that are visible from \p loc. Unique names are only visible inside the
+  /// macro expansion that introduced them, so this only looks into the macro
+  /// expansion buffers enclosing \p loc, and appends the results to
+  /// \p results.
+  void lookupUniqueMacroNameInEnclosingExpansions(
+      DeclName name, SourceLoc loc, SmallVectorImpl<ValueDecl *> &results);
+
+  /// Record \p sourceFile, a macro expansion file of this module.
+  void addMacroExpansionFile(SourceFile *sourceFile) {
+    MacroExpansionFiles.push_back(sourceFile);
+  }
+
+  /// Returns the macro expansion files of this module, in the order they were
+  /// created.
+  ArrayRef<SourceFile *> getMacroExpansionFiles() const {
+    return MacroExpansionFiles;
+  }
+
   /// Look up a local type declaration by its mangled name.
   ///
   /// This does a simple local lookup, not recursively looking through imports.
@@ -941,6 +989,15 @@ public:
   /// FIXME: Refactor main file parsing to not pump the parser incrementally.
   /// FIXME: Remove the integrated REPL.
   void clearLookupCache();
+
+  /// Register the auxiliary (macro-introduced) names of an attached \p macro
+  /// that was resolved and attached to \p anchor after this module's source
+  /// lookup cache was already populated. Needed for compiler-synthesized
+  /// attached macros (e.g. \c @_AddSafeFFImplPeer) that are not discoverable by
+  /// name lookup and therefore cannot be found by the normal cache-population
+  /// path.
+  void recordMacroIntroducedNames(Decl *anchor, CustomAttr *attr,
+                                  MacroDecl *macro, MacroRole role);
 
   /// Finds all class members defined in this module.
   ///
@@ -1081,8 +1138,11 @@ public:
   void getTopLevelDecls(SmallVectorImpl<Decl*> &Results) const;
 
   /// Finds all top-level decls of this module including auxiliary decls.
-  void
-  getTopLevelDeclsWithAuxiliaryDecls(SmallVectorImpl<Decl *> &Results) const;
+  ///
+  /// \p visitFreestanding When \c true (the default), includes any top-level
+  /// freestanding macro expansions.
+  void getTopLevelDeclsWithAuxiliaryDecls(SmallVectorImpl<Decl *> &Results,
+                                          bool visitFreestanding = true) const;
 
   void getExportedPrespecializations(SmallVectorImpl<Decl *> &results) const;
 
@@ -1132,9 +1192,13 @@ public:
   void getDisplayDecls(SmallVectorImpl<Decl*> &results, bool recursive = false) const;
 
   struct ImportCollector {
-    SmallPtrSet<const ModuleDecl *, 4> imports;
-    llvm::SmallDenseMap<const ModuleDecl *, SmallPtrSet<Decl *, 4>, 4>
-        qualifiedImports;
+    using ImportSet = llvm::SmallSetVector<const ModuleDecl *, 4>;
+    using QualifiedImportMap =
+        llvm::SmallMapVector<const ModuleDecl *,
+                             llvm::SmallSetVector<Decl *, 4>, 4>;
+
+    ImportSet imports;
+    QualifiedImportMap qualifiedImports;
     AccessLevel minimumDocVisibility = AccessLevel::Private;
     llvm::function_ref<bool(const ModuleDecl *)> importFilter = nullptr;
 
@@ -1154,6 +1218,12 @@ public:
   /// Generate the list of libraries needed to link this module, based on its
   /// imports.
   void collectLinkLibraries(LinkLibraryCallback callback) const;
+
+  /// Collect the names of the modules that decls in this module were
+  /// originally defined in, according to their `@_originallyDefinedIn`
+  /// attributes for the target platform.
+  void collectOriginallyDefinedInModuleNames(
+      llvm::SetVector<Identifier> &names) const;
 
   /// Get the path for the file that this module came from, or an empty
   /// string if this is not applicable.

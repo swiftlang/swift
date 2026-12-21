@@ -11,17 +11,17 @@ extension P {
 }
 
 class ImmutableP {
-  let field: P // expected-note* {{}}
+  let field: P // expected-note* {{change 'let' to 'var' to make it mutable}}
 
   init(field: P) {
     self.field = field
-    self.field.bar = 4 // expected-error{{}}
+    self.field.bar = 4 // expected-error{{cannot mutate property 'bar' of immutable value 'self.field'}}
   }
 }
 
 func immutableP(field: P) {
-  let x: P // expected-note* {{}}
+  let x: P // expected-note* {{change 'let' to 'var' to make it mutable}}
 
   x = field
-  x.bar = 4 // expected-error{{}}
+  x.bar = 4 // expected-error{{cannot mutate property 'bar' of immutable value 'x'}}
 }

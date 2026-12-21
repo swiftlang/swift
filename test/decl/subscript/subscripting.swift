@@ -152,16 +152,16 @@ protocol ProtocolGetSet4 {
 }
 
 protocol ProtocolWillSetDidSet1 {
-  subscript(i: Int) -> Int { willSet } // expected-error {{expected 'get', 'yielding borrow', or 'set' in a protocol property}} expected-error {{subscript declarations must have a getter}}
+  subscript(i: Int) -> Int { willSet } // expected-error {{expected 'get', 'yielding borrow', 'borrow', 'set', 'mutate' or 'yielding mutate' in a protocol property}} expected-error {{subscript declarations must have a getter}}
 }
 protocol ProtocolWillSetDidSet2 {
-  subscript(i: Int) -> Int { didSet } // expected-error {{expected 'get', 'yielding borrow', or 'set' in a protocol property}} expected-error {{subscript declarations must have a getter}}
+  subscript(i: Int) -> Int { didSet } // expected-error {{expected 'get', 'yielding borrow', 'borrow', 'set', 'mutate' or 'yielding mutate' in a protocol property}} expected-error {{subscript declarations must have a getter}}
 }
 protocol ProtocolWillSetDidSet3 {
-  subscript(i: Int) -> Int { willSet didSet } // expected-error 2 {{expected 'get', 'yielding borrow', or 'set' in a protocol property}} expected-error {{subscript declarations must have a getter}}
+  subscript(i: Int) -> Int { willSet didSet } // expected-error 2 {{expected 'get', 'yielding borrow', 'borrow', 'set', 'mutate' or 'yielding mutate' in a protocol property}} expected-error {{subscript declarations must have a getter}}
 }
 protocol ProtocolWillSetDidSet4 {
-  subscript(i: Int) -> Int { didSet willSet } // expected-error 2 {{expected 'get', 'yielding borrow', or 'set' in a protocol property}} expected-error {{subscript declarations must have a getter}}
+  subscript(i: Int) -> Int { didSet willSet } // expected-error 2 {{expected 'get', 'yielding borrow', 'borrow', 'set', 'mutate' or 'yielding mutate' in a protocol property}} expected-error {{subscript declarations must have a getter}}
 }
 
 class DidSetInSubscript {
@@ -235,8 +235,8 @@ struct MissingGetterSubscript2 {
 }
 
 struct MissingReturnTypeAndEmptyBodySubscript {
-  subscript(i: Int) { // expected-error{{expected '->' for subscript element type}}
-  // expected-error@-1{{expected subscripting element type}}
+  subscript(i: Int) { // expected-cparser-error{{expected '->' for subscript element type}}
+  // expected-cparser-error@-1{{expected subscripting element type}} expected-astgen-error@-1{{expected '->' and return type in subscript}}
   }
 }
 
@@ -396,13 +396,13 @@ func testSubscript1(_ s1 : SubscriptTest1) {
   // expected-error@-1 {{no exact matches in call to subscript}}
   _ = s1.subscript("hello")
   // expected-error@-1 {{no exact matches in call to subscript}}
-  _ = s1.subscript("hello"
+  _ = s1.subscript("hello" // expected-astgen-error {{expected ')' to end function call}}
   // expected-error@-1 {{no exact matches in call to subscript}}
   // expected-note@-2 {{to match this opening '('}}
 
   let _ = s1["hello"]
   // expected-error@-1 {{ambiguous use of 'subscript(_:)'}}
-  // expected-error@-2 {{expected ')' in expression list}}
+  // expected-cparser-error@-2 {{expected ')' in expression list}}
 }
 
 struct SubscriptTest2 {
@@ -464,15 +464,12 @@ do {
 
 struct InOutSubscripts {
   subscript(x1: inout Int) -> Int { return 0 }
-  // expected-error@-1 {{'inout' may only be used on function or initializer parameters}}
 
   subscript(x2: inout Int, y2: inout Int) -> Int { return 0 }
-  // expected-error@-1 2{{'inout' may only be used on function or initializer parameters}}
 
   subscript(x3: (inout Int) -> ()) -> Int { return 0 } // ok
   subscript(x4: (inout Int, inout Int) -> ()) -> Int { return 0 } // ok
 
-  subscript(inout x5: Int) -> Int { return 0 }
+  subscript(inout x5 x5: Int) -> Int { return 0 }
   // expected-error@-1 {{'inout' before a parameter name is not allowed, place it before the parameter type instead}}
-  // expected-error@-2 {{'inout' may only be used on function or initializer parameters}}
 }

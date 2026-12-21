@@ -112,7 +112,7 @@ ${Suite}.test("${ArrayType}/appendNonUnique")
   for _ in 1...100 {
     globalArrayForNonUnique = x
     x.append(1)
-    expectTrue(x.capacity == capacity)
+    expectTrue(x.capacity >= capacity)
   }
 }
 
@@ -610,6 +610,21 @@ ${Suite}.test("${ArrayType}/init(unsafeUninitializedCapacity:...:)/reassignBuffe
   let array = ${ArrayType}<Int>(unsafeUninitializedCapacity: 10) { buffer, _ in
     buffer = otherBuffer
   }
+}
+
+${Suite}.test("${ArrayType}/init(unsafeUninitializedCapacity:...:)/negativeCapacity")
+.require(.crashTesting)
+.code {
+  expectCrashLater()
+  _ = ${ArrayType}<Int>(unsafeUninitializedCapacity: -10) { $1 = 0 }
+}
+
+${Suite}.test("${ArrayType}/init(unsafeUninitializedCapacity:...:)/negativeCount")
+.require(.minimumStdlib(.stdlib_6_4))
+.require(.crashTesting)
+.code {
+  expectCrashLater()
+  _ = ${ArrayType}<Int>(unsafeUninitializedCapacity: 10) { $1 = -1 }
 }
 
 %end

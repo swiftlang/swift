@@ -8,6 +8,7 @@
 // RUN: cat %t/tmp_preamble %t/tmp.sil > %t/tmp_fixed.sil
 // RUN: %target-sil-opt -sil-print-types %t/tmp_fixed.sil -module-name main -emit-sorted-sil | %FileCheck %s
 
+
 sil_stage raw
 
 import Swift

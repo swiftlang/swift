@@ -1,7 +1,6 @@
 // RUN: %empty-directory(%t)
 // RUN: %target-swift-frontend %s -Osize -enable-experimental-feature Embedded -emit-ir -Xllvm -link-embedded-runtime=0 -disable-access-control | %FileCheck %s
 
-// REQUIRES: swift_in_compiler
 // REQUIRES: executable_test
 // REQUIRES: optimized_stdlib
 // REQUIRES: OS=macosx || OS=linux-gnu
@@ -14,21 +13,19 @@ public func foobar(i: Int) {
 
 // CHECK: define {{.*}}@"$e4main6foobar1iySi_tF"{{.*}} {
 // CHECK: entry:
-// CHECK:   switch i64 %0, label %3 [
-// CHECK:     i64 1, label %1
-// CHECK:     i64 2, label %2
+// CHECK:   switch i64 %0, label %{{[0-9]+}} [
+// CHECK:     i64 1, label %[[ONE:[0-9]+]]
+// CHECK:     i64 2, label %[[TWO:[0-9]+]]
 // CHECK:   ]
-// CHECK: 1:
-// CHECK:   tail call void asm sideeffect ""
-// CHECK:   tail call void @llvm.trap()
-// CHECK:   unreachable
-// CHECK: 2:
-// CHECK:   tail call void asm sideeffect ""
-// CHECK:   tail call void @llvm.trap()
-// CHECK:   unreachable
-// CHECK: 3:
 // CHECK:   ret void
+// CHECK: [[ONE]]:
+// CHECK:   tail call void @llvm.trap() [[NOMERGE:#[0-9]+]]
+// CHECK:   unreachable
+// CHECK: [[TWO]]:
+// CHECK:   tail call void @llvm.trap() [[NOMERGE]]
+// CHECK:   unreachable
 // CHECK: }
+// CHECK: attributes [[NOMERGE]] = {{{.*}}nomerge{{.*}}}
 
 // We should not see a call to _asssertionFailure in IR because that means such basic block can be merged with another
 // and break the expectations that each trap point is unique.

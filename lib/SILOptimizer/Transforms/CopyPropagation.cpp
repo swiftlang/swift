@@ -49,7 +49,6 @@
 
 #define DEBUG_TYPE "copy-propagation"
 
-#include "swift/Basic/Assertions.h"
 #include "swift/SIL/BasicBlockDatastructures.h"
 #include "swift/SIL/BasicBlockUtils.h"
 #include "swift/SIL/DebugUtils.h"
@@ -446,8 +445,6 @@ public:
   void propagateCopies(CanonicalDefWorklist &defWorklist, bool &changed,
                        NonLocalAccessBlockAnalysis *accessBlockAnalysis,
                        InstructionDeleter &deleter);
-
-  void verifyOwnership();
 };
 
 } // end anonymous namespace
@@ -466,9 +463,12 @@ void CopyPropagation::propagateCopies(
   StackList<BeginBorrowInst *> beginBorrowsToShrink(f);
   StackList<MoveValueInst *> moveValues(f);
 
+  unsigned numInstsInFunction = 0;
+
   // Driver: Find all copied or borrowed defs.
   for (auto &bb : *f) {
     for (auto &i : bb) {
+      numInstsInFunction += 1;
       if (auto *copy = dyn_cast<CopyValueInst>(&i)) {
         defWorklist.updateForCopy(copy);
       } else if (auto *borrow = dyn_cast<BeginBorrowInst>(&i)) {
@@ -482,6 +482,12 @@ void CopyPropagation::propagateCopies(
       }
     }
   }
+
+  // For very large functions OSSA canonicalization can run into noticeable quadratic
+  // behavior. Don't canonicalize functions with more than 100000 SIL instructions.
+  // This limit is large enough to not affect most of real-world SIL functions.
+  if (numInstsInFunction > 100000)
+    return;
 
   // canonicalizer performs all modifications through deleter's callbacks, so we
   // don't need to explicitly check for changes.
@@ -674,18 +680,7 @@ void CopyPropagation::run() {
     accessBlockAnalysis->lockInvalidation();
     invalidateAnalysis(SILAnalysis::InvalidationKind::Instructions);
     accessBlockAnalysis->unlockInvalidation();
-    if (f->getModule().getOptions().VerifySILOwnership) {
-      verifyOwnership();
-    }
   }
-}
-
-void CopyPropagation::verifyOwnership() {
-  auto *f = getFunction();
-  auto *deBlocksAnalysis = getAnalysis<DeadEndBlocksAnalysis>();
-  f->verifyOwnership(f->getModule().getOptions().OSSAVerifyComplete
-                         ? nullptr
-                         : deBlocksAnalysis->get(f));
 }
 
 // MandatoryCopyPropagation runs in the -Onone pipeline and needs to be more

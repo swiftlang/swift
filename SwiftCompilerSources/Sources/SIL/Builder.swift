@@ -31,7 +31,7 @@ public struct Builder {
 
   /// Creates a builder which inserts _before_ `insPnt`, using a custom `location`.
   public init(before insPnt: Instruction, location: Location, _ context: some MutatingContext) {
-    context.verifyIsTransforming(function: insPnt.parentFunction)
+    context.verifyModifying(instruction: insPnt)
     self.init(insertAt: .before(insPnt), location: location, context.notifyInstructionChanged, context._bridged)
   }
 
@@ -42,7 +42,7 @@ public struct Builder {
   /// For replacing an existing meta instruction with another, use
   /// ``Builder.init(replacing:_:)``.
   public init(before insPnt: Instruction, _ context: some MutatingContext) {
-    context.verifyIsTransforming(function: insPnt.parentFunction)
+    context.verifyModifying(instruction: insPnt)
     self.init(insertAt: .before(insPnt), location: insPnt.location,
               context.notifyInstructionChanged, context._bridged)
   }
@@ -51,7 +51,7 @@ public struct Builder {
   /// for the purpose of replacing that meta instruction with an equivalent instruction.
   /// This function does not delete `insPnt`.
   public init(replacing insPnt: MetaInstruction, _ context: some MutatingContext) {
-    context.verifyIsTransforming(function: insPnt.parentFunction)
+    context.verifyModifying(instruction: insPnt)
     self.init(insertAt: .before(insPnt), location: insPnt.location, context.notifyInstructionChanged, context._bridged)
   }
 
@@ -60,7 +60,7 @@ public struct Builder {
   /// TODO: this is usually incorrect for terminator instructions. Instead use
   /// `Builder.insert(after:location:_:insertFunc)` from OptUtils.swift. Rename this to afterNonTerminator.
   public init(after insPnt: Instruction, location: Location, _ context: some MutatingContext) {
-    context.verifyIsTransforming(function: insPnt.parentFunction)
+    context.verifyModifying(instruction: insPnt)
     guard let nextInst = insPnt.next else {
       fatalError("cannot insert an instruction after a block terminator.")
     }
@@ -74,6 +74,16 @@ public struct Builder {
   /// from OptUtils.swift. Rename this to afterNonTerminator.
   public init(after insPnt: Instruction, _ context: some MutatingContext) {
     self.init(after: insPnt, location: insPnt.location, context)
+  }
+
+  public init(afterDefinitionOf value: Value, _ context: some MutatingContext) {
+    if let definingInstruction = value.definingInstruction {
+      self.init(after: definingInstruction, context)
+    } else if let arg = value as? Argument {
+      self.init(atBeginOf: arg.parentBlock, context)
+    } else {
+      fatalError("wrong value kind for Builder.(afterDefinitionOf:)")
+    }
   }
 
   /// Creates a builder which inserts at the end of `block`, using a custom `location`.
@@ -224,10 +234,10 @@ public struct Builder {
     return createIntegerLiteral(integerValue, type: boolType)
   }
 
-  public func createAllocRef(_ type: Type, isObjC: Bool = false, canAllocOnStack: Bool = false, isBare: Bool = false,
+  public func createAllocRef(_ type: Type, isObjC: Bool = false, canAllocOnStack: Bool = false, isBare: Bool = false, isNested: Bool = false,
                              tailAllocatedTypes: TypeArray, tailAllocatedCounts: [Value]) -> AllocRefInst {
     return tailAllocatedCounts.withBridgedValues { countsRef in
-      let dr = bridged.createAllocRef(type.bridged, isObjC, canAllocOnStack, isBare, tailAllocatedTypes.bridged, countsRef)
+      let dr = bridged.createAllocRef(type.bridged, isObjC, canAllocOnStack, isBare, isNested, tailAllocatedTypes.bridged, countsRef)
       return notifyNew(dr.getAs(AllocRefInst.self))
     }
   }
@@ -253,13 +263,14 @@ public struct Builder {
     return notifyNew(allocPack.getAs(AllocPackInst.self))
   }
 
-  public func createAllocPackMetadata() -> AllocPackMetadataInst {
-    let allocPackMetadata = bridged.createAllocPackMetadata()
+  public func createAllocPackMetadata(nested: Bool = true) -> AllocPackMetadataInst {
+    let allocPackMetadata = bridged.createAllocPackMetadata(nested)
     return notifyNew(allocPackMetadata.getAs(AllocPackMetadataInst.self))
   }
 
-  public func createAllocPackMetadata(_ packType: Type) -> AllocPackMetadataInst {
-    let allocPackMetadata = bridged.createAllocPackMetadata(packType.bridged)
+  public func createAllocPackMetadata(_ packType: Type,
+                                      nested: Bool = true) -> AllocPackMetadataInst {
+    let allocPackMetadata = bridged.createAllocPackMetadata(packType.bridged, nested)
     return notifyNew(allocPackMetadata.getAs(AllocPackMetadataInst.self))
   }
 
@@ -281,6 +292,12 @@ public struct Builder {
     return notifyNew(dr.getAs(DeallocStackRefInst.self))
   }
 
+  @discardableResult
+  public func createDeallocPartialRef(_ operand: Value, metatype: Value) -> DeallocPartialRefInst {
+    let dr = bridged.createDeallocPartialRef(operand.bridged, metatype.bridged)
+    return notifyNew(dr.getAs(DeallocPartialRefInst.self))
+  }
+
   public func createAddressToPointer(address: Value, pointerType: Type,
                                      needStackProtection: Bool) -> AddressToPointerInst {
     let dr = bridged.createAddressToPointer(address.bridged, pointerType.bridged, needStackProtection)
@@ -295,9 +312,15 @@ public struct Builder {
     return notifyNew(dr.getAs(PointerToAddressInst.self))
   }
 
-  public func createIndexAddr(base: Value, index: Value, needStackProtection: Bool) -> IndexAddrInst {
-    let dr = bridged.createIndexAddr(base.bridged, index.bridged, needStackProtection)
+  public func createIndexAddr(base: Value, index: Value, needStackProtection: Bool,
+                              isProjection: Bool) -> IndexAddrInst {
+    let dr = bridged.createIndexAddr(base.bridged, index.bridged, needStackProtection, isProjection)
     return notifyNew(dr.getAs(IndexAddrInst.self))
+  }
+
+  public func createIndexRawPointer(base: Value, index: Value) -> IndexRawPointerInst {
+    let dr = bridged.createIndexRawPointer(base.bridged, index.bridged)
+    return notifyNew(dr.getAs(IndexRawPointerInst.self))
   }
 
   public func createUncheckedRefCast(from value: Value, to type: Type) -> UncheckedRefCastInst {
@@ -315,26 +338,36 @@ public struct Builder {
     return notifyNew(cast.getAs(UncheckedValueCastInst.self))
   }
 
+  public func createUncheckedTrivialBitCast(from value: Value, to type: Type) -> UncheckedTrivialBitCastInst {
+    let cast = bridged.createUncheckedTrivialBitCast(value.bridged, type.bridged)
+    return notifyNew(cast.getAs(UncheckedTrivialBitCastInst.self))
+  }
+
   public func createUpcast(from value: Value, to type: Type) -> UpcastInst {
     let cast = bridged.createUpcast(value.bridged, type.bridged)
     return notifyNew(cast.getAs(UpcastInst.self))
   }
   
+  /// - Parameter destination: must be nil for a `.TestOnly` cast, which
+  ///   produces no value, and non-nil for every other consumption kind.
   @discardableResult
   public func createCheckedCastAddrBranch(
     source: Value, sourceFormalType: CanonicalType,
-    destination: Value, targetFormalType: CanonicalType,
+    destination: Value?, targetFormalType: CanonicalType,
     options: CheckedCastInstOptions,
     consumptionKind: CheckedCastAddrBranchInst.CastConsumptionKind,
     successBlock: BasicBlock,
     failureBlock: BasicBlock
   ) -> CheckedCastAddrBranchInst {
-    
+    precondition((consumptionKind == .TestOnly) == (destination == nil),
+                 "a test_only cast has no destination; every other kind needs one")
+
     let bridgedConsumption: BridgedInstruction.CastConsumptionKind
     switch consumptionKind {
       case .TakeAlways:    bridgedConsumption = .TakeAlways
       case .TakeOnSuccess: bridgedConsumption = .TakeOnSuccess
-      case .CopyOnSuccess: bridgedConsumption = .CopyOnSuccess    
+      case .CopyOnSuccess: bridgedConsumption = .CopyOnSuccess
+      case .TestOnly:      bridgedConsumption = .TestOnly
     }
 
     let cast = bridged.createCheckedCastAddrBranch(source.bridged, sourceFormalType.bridged,
@@ -349,11 +382,12 @@ public struct Builder {
   public func createUnconditionalCheckedCastAddr(
     options: CheckedCastInstOptions,
     source: Value, sourceFormalType: CanonicalType,
-    destination: Value, targetFormalType: CanonicalType
+    destination: Value, targetFormalType: CanonicalType,
+    isCopy: Bool = false
   ) -> UnconditionalCheckedCastAddrInst {
     let cast = bridged.createUnconditionalCheckedCastAddr(
         options.bridged, source.bridged, sourceFormalType.bridged,
-        destination.bridged, targetFormalType.bridged
+        destination.bridged, targetFormalType.bridged, isCopy
     )
     return notifyNew(cast.getAs(UnconditionalCheckedCastAddrInst.self))
   }
@@ -363,6 +397,13 @@ public struct Builder {
   ) -> UncheckedOwnershipConversionInst {
     let uoc = bridged.createUncheckedOwnershipConversion(operand.bridged, resultOwnership._bridged)
     return notifyNew(uoc.getAs(UncheckedOwnershipConversionInst.self))
+  }
+
+  public func createUncheckedOwnership(
+    operand: Value, forwardingOwnership: Ownership
+  ) -> UncheckedOwnershipInst {
+    let uo = bridged.createUncheckedOwnership(operand.bridged, forwardingOwnership._bridged)
+    return notifyNew(uo.getAs(UncheckedOwnershipInst.self))
   }
 
   public func createLoad(fromAddress: Value, ownership: LoadInst.LoadOwnership) -> LoadInst {
@@ -460,8 +501,8 @@ public struct Builder {
   }
 
   @discardableResult
-  public func createDestroyValue(operand: Value) -> DestroyValueInst {
-    return notifyNew(bridged.createDestroyValue(operand.bridged).getAs(DestroyValueInst.self))
+  public func createDestroyValue(operand: Value, isDeadEnd: Bool = false) -> DestroyValueInst {
+    return notifyNew(bridged.createDestroyValue(operand.bridged, isDeadEnd).getAs(DestroyValueInst.self))
   }
 
   @discardableResult
@@ -475,8 +516,19 @@ public struct Builder {
   }
 
   @discardableResult
+  public func createExtendLifetime(of value: Value) -> ExtendLifetimeInst {
+    return notifyNew(bridged.createExtendLifetime(value.bridged).getAs(ExtendLifetimeInst.self))
+  }
+
+  @discardableResult
   public func createDebugValue(value: Value, debugVariable: DebugVariableInstruction.DebugVariable) -> DebugValueInst {
     return notifyNew(bridged.createDebugValue(value.bridged, debugVariable).getAs(DebugValueInst.self))
+  }
+
+  /// Creates a debug value which describes `debugVariable` as optimized out. The variable must have a type.
+  @discardableResult
+  public func createKilledDebugValue(debugVariable: DebugVariableInstruction.DebugVariable) -> DebugValueInst {
+    return notifyNew(bridged.createKilledDebugValue(debugVariable).getAs(DebugValueInst.self))
   }
 
   @discardableResult
@@ -491,15 +543,17 @@ public struct Builder {
     arguments: [Value],
     isNonThrowing: Bool = false,
     isNonAsync: Bool = false,
-    specializationInfo: ApplyInst.SpecializationInfo = ApplyInst.SpecializationInfo()
+    specializationInfo: ApplyInst.SpecializationInfo = ApplyInst.SpecializationInfo(),
+    argumentLocationsFrom: ApplySite? = nil
   ) -> ApplyInst {
     let apply = arguments.withBridgedValues { valuesRef in
       bridged.createApply(function.bridged, substitutionMap.bridged, valuesRef,
-                          isNonThrowing, isNonAsync, specializationInfo)
+                          isNonThrowing, isNonAsync, specializationInfo,
+                          argumentLocationsFrom.bridged)
     }
     return notifyNew(apply.getAs(ApplyInst.self))
   }
-  
+
   @discardableResult
   public func createTryApply(
     function: Value,
@@ -508,28 +562,50 @@ public struct Builder {
     normalBlock: BasicBlock,
     errorBlock: BasicBlock,
     isNonAsync: Bool = false,
-    specializationInfo: ApplyInst.SpecializationInfo = ApplyInst.SpecializationInfo()
+    specializationInfo: ApplyInst.SpecializationInfo = ApplyInst.SpecializationInfo(),
+    argumentLocationsFrom: ApplySite? = nil
   ) -> TryApplyInst {
     let apply = arguments.withBridgedValues { valuesRef in
       bridged.createTryApply(function.bridged, substitutionMap.bridged, valuesRef,
                              normalBlock.bridged, errorBlock.bridged,
-                             isNonAsync, specializationInfo)
+                             isNonAsync, specializationInfo,
+                             argumentLocationsFrom.bridged)
     }
     return notifyNew(apply.getAs(TryApplyInst.self))
   }
-  
+
   public func createBeginApply(function: Value,
                                _ substitutionMap: SubstitutionMap,
                                arguments: [Value],
                                isNonThrowing: Bool = false,
                                isNonAsync: Bool = false,
-                               specializationInfo: ApplyInst.SpecializationInfo = ApplyInst.SpecializationInfo()
+                               specializationInfo: ApplyInst.SpecializationInfo = ApplyInst.SpecializationInfo(),
+                               argumentLocationsFrom: ApplySite? = nil
   ) -> BeginApplyInst {
     let apply = arguments.withBridgedValues { valuesRef in
       bridged.createBeginApply(function.bridged, substitutionMap.bridged, valuesRef,
-                               isNonThrowing, isNonAsync, specializationInfo)
+                               isNonThrowing, isNonAsync, specializationInfo,
+                               argumentLocationsFrom.bridged)
     }
     return notifyNew(apply.getAs(BeginApplyInst.self))
+  }
+
+  @discardableResult
+  public func createTryBeginApply(
+    function: Value,
+    _ substitutionMap: SubstitutionMap,
+    arguments: [Value],
+    normalBlock: BasicBlock,
+    errorBlock: BasicBlock,
+    specializationInfo: ApplyInst.SpecializationInfo = ApplyInst.SpecializationInfo(),
+    argumentLocationsFrom: ApplySite? = nil
+  ) -> TryBeginApplyInst {
+    let apply = arguments.withBridgedValues { valuesRef in
+      bridged.createTryBeginApply(function.bridged, substitutionMap.bridged, valuesRef,
+                                  normalBlock.bridged, errorBlock.bridged, specializationInfo,
+                                  argumentLocationsFrom.bridged)
+    }
+    return notifyNew(apply.getAs(TryBeginApplyInst.self))
   }
   
   public func createWitnessMethod(lookupType: CanonicalType,
@@ -546,8 +622,21 @@ public struct Builder {
   }
 
   @discardableResult
+  public func createReturnBorrow(of value: Value, fromScopes enclosingValues: [Value]) -> ReturnBorrowInst {
+    let rbi = enclosingValues.withBridgedValues { valuesRef in
+      return bridged.createReturnBorrow(value.bridged, valuesRef)
+    }
+    return notifyNew(rbi.getAs(ReturnBorrowInst.self))
+  }
+
+  @discardableResult
   public func createThrow(of value: Value) -> ThrowInst {
     return notifyNew(bridged.createThrow(value.bridged).getAs(ThrowInst.self))
+  }
+
+  @discardableResult
+  public func createThrowAddr() -> ThrowAddrInst {
+    return notifyNew(bridged.createThrowAddr().getAs(ThrowAddrInst.self))
   }
 
   public func createUncheckedEnumData(enum enumVal: Value,
@@ -561,6 +650,25 @@ public struct Builder {
                                               caseIndex: Int) -> UncheckedTakeEnumDataAddrInst {
     let uteda = bridged.createUncheckedTakeEnumDataAddr(enumAddress.bridged, caseIndex)
     return notifyNew(uteda.getAs(UncheckedTakeEnumDataAddrInst.self))
+  }
+
+  public func createUncheckedBorrowEnumDataAddr(enumAddress: Value,
+                                              scratchAddress: Value,
+                                              caseIndex: Int) -> UncheckedBorrowEnumDataAddrInst {
+    let uteda = bridged.createUncheckedBorrowEnumDataAddr(enumAddress.bridged, scratchAddress.bridged, caseIndex)
+    return notifyNew(uteda.getAs(UncheckedBorrowEnumDataAddrInst.self))
+  }
+
+  @discardableResult
+  public func createInjectEnumAddr(enumAddress: Value, caseIndex: Int) -> InjectEnumAddrInst {
+    let inject = bridged.createInjectEnumAddr(enumAddress.bridged, caseIndex)
+    return notifyNew(inject.getAs(InjectEnumAddrInst.self))
+  }
+
+  public func createUncheckedInPlaceEnumDataAddr(enumAddress: Value,
+                                              caseIndex: Int) -> UncheckedInPlaceEnumDataAddrInst {
+    let uteda = bridged.createUncheckedInPlaceEnumDataAddr(enumAddress.bridged, caseIndex)
+    return notifyNew(uteda.getAs(UncheckedInPlaceEnumDataAddrInst.self))
   }
 
   public func createInitEnumDataAddr(enumAddress: Value, caseIndex: Int, type: Type) -> InitEnumDataAddrInst {
@@ -591,14 +699,21 @@ public struct Builder {
 
   public func createPartialApply(
     function: Value,
-    substitutionMap: SubstitutionMap, 
-    capturedArguments: [Value], 
-    calleeConvention: ArgumentConvention, 
-    hasUnknownResultIsolation: Bool, 
-    isOnStack: Bool
+    substitutionMap: SubstitutionMap,
+    capturedArguments: [Value],
+    calleeConvention: ArgumentConvention,
+    hasUnknownResultIsolation: Bool,
+    isOnStack: Bool,
+    /// If true this `partial_apply [on_stack]` must follow proper stack allocation nesting rules.
+    isNested: Bool,
+    executionSemantics: ExecutionSemantics?,
+    argumentLocationsFrom: ApplySite? = nil
   ) -> PartialApplyInst {
     return capturedArguments.withBridgedValues { capturedArgsRef in
-      let pai = bridged.createPartialApply(function.bridged, capturedArgsRef, calleeConvention.bridged, substitutionMap.bridged, hasUnknownResultIsolation, isOnStack)
+      let pai = bridged.createPartialApply(function.bridged, capturedArgsRef, calleeConvention.bridged,
+                                           substitutionMap.bridged, hasUnknownResultIsolation, isOnStack, isNested,
+                                           executionSemantics != nil, executionSemantics ?? .atMostOnce,
+                                           argumentLocationsFrom.bridged)
       return notifyNew(pai.getAs(PartialApplyInst.self))
     }
   }
@@ -688,6 +803,10 @@ public struct Builder {
     return notifyNew(bridged.createStructElementAddr(structAddress.bridged, fieldIndex).getAs(StructElementAddrInst.self))
   }
 
+  public func createRefElementAddr(classReference: Value, fieldIndex: Int) -> RefElementAddrInst {
+    return notifyNew(bridged.createRefElementAddr(classReference.bridged, fieldIndex).getAs(RefElementAddrInst.self))
+  }
+
   public func createDestructureStruct(struct: Value) -> DestructureStructInst {
     return notifyNew(bridged.createDestructureStruct(`struct`.bridged).getAs(DestructureStructInst.self))
   }
@@ -721,6 +840,12 @@ public struct Builder {
     return notifyNew(store.getAs(StoreInst.self))
   }
 
+  @discardableResult
+  public func createAssign(source: Value, destination: Value, ownership: AssignInst.AssignOwnership) -> AssignInst {
+    let assign = bridged.createAssign(source.bridged, destination.bridged, ownership.rawValue)
+    return notifyNew(assign.getAs(AssignInst.self))
+  }
+
   public func createStoreBorrow(source: Value, destination: Value) -> StoreBorrowInst {
     let storeBorrow = bridged.createStoreBorrow(source.bridged, destination.bridged)
     return notifyNew(storeBorrow.getAs(StoreBorrowInst.self))
@@ -737,16 +862,12 @@ public struct Builder {
     return notifyNew(initExistential.getAs(InitExistentialRefInst.self))
   }
 
-  public func createInitExistentialMetatype(
-    metatype: Value,
-    existentialType: Type,
-    conformances: [Conformance]
-  ) -> InitExistentialMetatypeInst {
-    let initExistential = conformances.map{ $0.bridged }.withBridgedArrayRef {
-      return bridged.createInitExistentialMetatype(metatype.bridged,
-                                                   existentialType.bridged,
-                                                   BridgedConformanceArray(pcArray: $0))
-    }
+  public func createInitExistentialMetatype(metatype: Value,
+                                            existentialType: Type,
+                                            conformances: ConformanceArray) -> InitExistentialMetatypeInst {
+    let initExistential = bridged.createInitExistentialMetatype(metatype.bridged,
+                                                                existentialType.bridged,
+                                                                conformances.bridged)
     return notifyNew(initExistential.getAs(InitExistentialMetatypeInst.self))
   }
 
@@ -797,6 +918,13 @@ public struct Builder {
     return notifyNew(markDependence.getAs(MarkDependenceInst.self))
   }
 
+  public func createMarkDependence(value: Value, base: Value, ownership: Ownership,
+                                   kind: MarkDependenceKind) -> MarkDependenceInst {
+    let markDependence = bridged.createMarkDependence(value.bridged, base.bridged, ownership._bridged,
+                                                      BridgedInstruction.MarkDependenceKind(rawValue: kind.rawValue)!)
+    return notifyNew(markDependence.getAs(MarkDependenceInst.self))
+  }
+
   public func createMarkDependenceAddr(value: Value, base: Value, kind: MarkDependenceKind) -> MarkDependenceAddrInst {
     let markDependence = bridged.createMarkDependenceAddr(
       value.bridged, base.bridged, BridgedInstruction.MarkDependenceKind(rawValue: kind.rawValue)!)
@@ -822,7 +950,7 @@ public struct Builder {
   }
 
   @discardableResult
-  public func createEndApply(beginApply: BeginApplyInst) -> EndApplyInst {
+  public func createEndApply(beginApply: any CoroutineApplySite) -> EndApplyInst {
     let endApply = bridged.createEndApply(beginApply.token.bridged)
     return notifyNew(endApply.getAs(EndApplyInst.self))
   }
@@ -833,8 +961,10 @@ public struct Builder {
     return notifyNew(endApply.getAs(AbortApplyInst.self))
   }
 
-  public func createConvertFunction(originalFunction: Value, resultType: Type, withoutActuallyEscaping: Bool) -> ConvertFunctionInst {
-    let convertFunction = bridged.createConvertFunction(originalFunction.bridged, resultType.bridged, withoutActuallyEscaping)
+  public func createConvertFunction(originalFunction: Value, resultType: Type,
+                                    kind: ConvertFunctionInst.Kind = .ordinary) -> ConvertFunctionInst {
+    let convertFunction = bridged.createConvertFunction(originalFunction.bridged, resultType.bridged,
+                                                        kind.rawValue)
     return notifyNew(convertFunction.getAs(ConvertFunctionInst.self))
   }
 
@@ -842,14 +972,52 @@ public struct Builder {
     let convertFunction = bridged.createConvertEscapeToNoEscape(originalFunction.bridged, resultType.bridged, isLifetimeGuaranteed)
     return notifyNew(convertFunction.getAs(ConvertEscapeToNoEscapeInst.self))
   }
-}
 
+  public func createMakeBorrow(referent: Value) -> MakeBorrowInst {
+    let makeBorrow = bridged.createMakeBorrow(referent.bridged)
+    return notifyNew(makeBorrow.getAs(MakeBorrowInst.self))
+  }
+
+  public func createMakeAddrBorrow(referent: Value) -> MakeAddrBorrowInst {
+    let makeAddrBorrow = bridged.createMakeAddrBorrow(referent.bridged)
+    return notifyNew(makeAddrBorrow.getAs(MakeAddrBorrowInst.self))
+  }
+
+  @discardableResult
+  public func createFixLifetime(operand: Value) -> FixLifetimeInst {
+    let fixLifetime = bridged.createFixLifetime(operand.bridged)
+    return notifyNew(fixLifetime.getAs(FixLifetimeInst.self))
+  }
+
+  @discardableResult
+  public func createDiagnose(operand: Value, kind: DiagnoseInst.DiagnoseKind) -> DiagnoseInst {
+    let diagnose = bridged.createDiagnose(operand.bridged, kind.rawValue)
+    return notifyNew(diagnose.getAs(DiagnoseInst.self))
+  }
+
+  public func createDropDeinit(of value: Value) -> DropDeinitInst {
+    let dropDeinit = bridged.createDropDeinit(value.bridged)
+    return notifyNew(dropDeinit.getAs(DropDeinitInst.self))
+  }
+}
 
 //===----------------------------------------------------------------------===//
 //                                  Utilities
 //===----------------------------------------------------------------------===//
 
 extension Builder {
+  public func emitLoadBorrow(fromAddress: Value) -> LoadInstruction {
+    if !fromAddress.parentFunction.hasOwnership {
+      return createLoad(fromAddress: fromAddress, ownership: .unqualified)
+    }
+
+    if fromAddress.type.isTrivial(in: fromAddress.parentFunction) {
+      return createLoad(fromAddress: fromAddress, ownership: .trivial)
+    }
+
+    return createLoadBorrow(fromAddress: fromAddress)
+  }
+
   public func emitDestroy(of value: Value) {
     if value.type.isTrivial(in: value.parentFunction) {
       return

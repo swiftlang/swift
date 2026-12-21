@@ -39,7 +39,7 @@ public struct CustomArray<Element> where Element : ~Copyable {
 }
 
 // CHECK: #if __cplusplus >= 202302L
-// CHECK-NEXT: SWIFT_INLINE_THUNK int operator [](int x, int _2) const SWIFT_SYMBOL("s:9Operators6IntBoxVys5Int32VAE_AEtcig");
+// CHECK-NEXT: SWIFT_INLINE_THUNK int operator [](int x, int _2) const noexcept SWIFT_SYMBOL("s:9Operators6IntBoxVys5Int32VAE_AEtcig");
 // CHECK-NEXT: #endif // #if __cplusplus >= 202302L
 
 public func -(lhs: IntBox, rhs: IntBox) -> CInt {
@@ -58,3 +58,19 @@ public func ==(lhs: IntBox, rhs: IntBox) -> Bool {
 // CHECK-NEXT:   return Operators::_impl::$s9Operators2eeoiySbAA6IntBoxV_ADtF(Operators::_impl::swift_interop_passDirect_Operators_uint32_t_0_4(Operators::_impl::_impl_IntBox::getOpaquePointer(lhs)), Operators::_impl::swift_interop_passDirect_Operators_uint32_t_0_4(Operators::_impl::_impl_IntBox::getOpaquePointer(rhs)));
 // CHECK-NEXT: }
 
+public func ===(lhs: IntBox, rhs: IntBox) -> Bool {
+  return lhs.x == rhs.x
+}
+// CHECK-NOT: operator===
+
+infix operator +>
+func +> (lhs: IntBox, rhs: Int) -> IntBox {
+  return IntBox(x: lhs.x + CInt(rhs))
+}
+// CHECK-NOT: operator+>
+
+infix operator !
+func ! (lhs: IntBox, rhs: IntBox) -> Bool {
+  return lhs.x == rhs.x
+}
+// CHECK-NOT: operator!

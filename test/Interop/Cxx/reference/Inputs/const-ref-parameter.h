@@ -11,7 +11,15 @@ struct OptionsStruct {
 + (nonnull instancetype)consumerWithOptions:(const OptionsStruct &)options;
 + (int)doThingWithOptions:(const OptionsStruct &)options;
 - (float)doOtherThingWithOptions:(const OptionsStruct &)options;
+- (void)consumeOptions:(OptionsStruct &&)options;
 
+@end
+
+@protocol OptionsProtocolObjC
+- (float)doProtocolThingWithOptions:(const OptionsStruct &)options;
+@optional
+- (void)doAsyncThingWithOptions:(const OptionsStruct &)options
+              completionHandler:(void (^_Nonnull)(void))completionHandler;
 @end
 
 struct OptionsConsumerCxx {
@@ -19,4 +27,5 @@ struct OptionsConsumerCxx {
   static OptionsConsumerCxx build(const OptionsStruct &options);
   static int doThing(const OptionsStruct &options);
   float doOtherThing(const OptionsStruct &options);
+  void consumeOptions(OptionsStruct &&options);
 };

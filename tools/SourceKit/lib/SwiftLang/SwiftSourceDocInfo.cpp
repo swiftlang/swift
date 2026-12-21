@@ -10,7 +10,6 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "SourceKit/Support/FileSystemProvider.h"
 #include "SourceKit/Support/ImmutableTextBuffer.h"
 #include "SourceKit/Support/Logging.h"
 #include "SourceKit/Support/UIdent.h"
@@ -21,7 +20,6 @@
 #include "swift/AST/ASTDemangler.h"
 #include "swift/AST/ASTPrinter.h"
 #include "swift/AST/Decl.h"
-#include "swift/AST/GenericSignature.h"
 #include "swift/AST/LookupKinds.h"
 #include "swift/AST/ModuleNameLookup.h"
 #include "swift/AST/NameLookup.h"
@@ -29,7 +27,6 @@
 #include "swift/Basic/Assertions.h"
 #include "swift/Basic/SourceManager.h"
 #include "swift/Frontend/Frontend.h"
-#include "swift/Frontend/PrintingDiagnosticConsumer.h"
 #include "swift/IDE/CodeCompletion.h"
 #include "swift/IDE/CommentConversion.h"
 #include "swift/IDE/IDERequests.h"
@@ -43,16 +40,13 @@
 
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/DeclObjC.h"
-#include "clang/Basic/CharInfo.h"
 #include "clang/Basic/Module.h"
 #include "clang/Basic/SourceManager.h"
-#include "clang/Index/USRGeneration.h"
+#include "clang/UnifiedSymbolResolution/USRGeneration.h"
 #include "clang/Lex/Lexer.h"
 
-#include "llvm/Support/Compiler.h"
 #include "llvm/Support/MemoryBuffer.h"
 
-#include <numeric>
 
 using namespace SourceKit;
 using namespace swift;
@@ -118,6 +112,8 @@ static StringRef getTagForParameter(PrintStructureKind context) {
   case PrintStructureKind::DeclResultTypeClause:
   case PrintStructureKind::FunctionParameterList:
   case PrintStructureKind::FunctionParameterType:
+  case PrintStructureKind::CoroutineYieldsTypes:
+  case PrintStructureKind::CoroutineYield:
     // These kinds are ignored by 'isIgnoredPrintStructureKind()'
     llvm_unreachable("ignored structure kind");
   }
@@ -257,6 +253,8 @@ private:
     case PrintStructureKind::DeclResultTypeClause:
     case PrintStructureKind::FunctionParameterList:
     case PrintStructureKind::FunctionParameterType:
+    case PrintStructureKind::CoroutineYieldsTypes:
+    case PrintStructureKind::CoroutineYield:
       return true;
     default:
       return false;
@@ -538,7 +536,7 @@ static void walkRelatedDecls(const ValueDecl *VD, const FnTy &Fn) {
     auto type = DC->getDeclaredInterfaceType();
     if (!type->is<ErrorType>()) {
       DC->lookupQualified(type, DeclNameRef(VD->getBaseName()),
-                          VD->getLoc(), NL_QualifiedDefault,
+                          VD->getLoc(), NLFlags::QualifiedDefault,
                           results);
     }
   } else {
@@ -548,7 +546,7 @@ static void walkRelatedDecls(const ValueDecl *VD, const FnTy &Fn) {
                                namelookup::ResolutionKind::Overloadable,
                                DC->getModuleScopeContext(),
                                VD->getLoc(),
-                               NL_UnqualifiedDefault);
+                               NLFlags::UnqualifiedDefault);
   }
 
   SmallVector<ValueDecl *, 8> RelatedDecls;
@@ -974,6 +972,7 @@ static LocationInfo getDeclLocationInfo(const ValueDecl *VD) {
         return Location;
       case GeneratedSourceInfo::DefaultArgument:
       case GeneratedSourceInfo::PrettyPrinted:
+      case GeneratedSourceInfo::SyntheticMacro:
         setLocationInfoForRange(SM, VDRange, VDBufID, Location);
         return Location;
       }
@@ -1158,7 +1157,7 @@ fillSymbolInfo(CursorSymbolInfo &Symbol, const DeclInfo &DInfo,
       [&](llvm::PointerUnion<const ValueDecl *, const clang::NamedDecl *> D) {
         // Could have junk in from previous failing USR print
         Buffer.clear();
-        if (auto VD = D.dyn_cast<const ValueDecl *>()) {
+        if (auto VD = dyn_cast<const ValueDecl *>(D)) {
           if (SwiftLangSupport::printUSR(VD, OS))
             return;
         } else {
@@ -1242,7 +1241,7 @@ static ValueDecl *getCursorInfoDeclForLiteral(Expr *E) {
     if (!Ty) {
       return nullptr;
     }
-    auto NominalTy = Ty->getAs<NominalOrBoundGenericNominalType>();
+    auto NominalTy = Ty->getAs<NominalType>();
     if (!NominalTy) {
       return nullptr;
     }
@@ -1982,7 +1981,7 @@ static void resolveName(
 
   Lang.getASTManager()->processASTAsync(
       Invok, std::move(Consumer), /*OncePerASTToken=*/nullptr,
-      CancellationToken, llvm::vfs::getRealFileSystem());
+      CancellationToken, llvm::vfs::createPhysicalFileSystem());
 }
 
 static void
@@ -2088,7 +2087,7 @@ resolveRange(SwiftLangSupport &Lang, StringRef PrimaryFilePath,
   const void *Once = CancelOnSubsequentRequest ? &OncePerASTToken : nullptr;
   Lang.getASTManager()->processASTAsync(Invok, std::move(Consumer), Once,
                                         CancellationToken,
-                                        llvm::vfs::getRealFileSystem());
+                                        llvm::vfs::createPhysicalFileSystem());
 }
 
 static void deliverCursorInfoResults(
@@ -2244,9 +2243,7 @@ void SwiftLangSupport::getCursorInfo(
     };
 
     performWithParamsToCompletionLikeOperation(
-        InputBuffer.get(), Offset,
-        /*InsertCodeCompletionToken=*/false, Args, fileSystem,
-        CancellationToken,
+        InputBuffer.get(), Offset, Args, fileSystem, CancellationToken,
         [&](CancellableResult<CompletionLikeOperationParams> ParmsResult) {
           ParmsResult.mapAsync<CursorInfoResults>(
               [&](auto &Params, auto DeliverTransformed) {
@@ -2526,7 +2523,7 @@ void SwiftLangSupport::getCursorInfoFromUSR(
   if (!fileSystem)
     return Receiver(RequestResult<CursorInfoData>::fromError(error));
 
-  if (auto IFaceGenRef = IFaceGenContexts.get(PrimaryFilePath)) {
+  if (IFaceGenContexts.get(PrimaryFilePath)) {
     LOG_WARN_FUNC("Info from usr for generated interface not implemented yet.");
     CursorInfoData Info;
     Info.InternalDiagnostic = "Info for generated interfaces not implemented.";
@@ -2725,7 +2722,7 @@ void SwiftLangSupport::findRelatedIdentifiersInFile(
   static const char OncePerASTToken = 0;
   const void *Once = CancelOnSubsequentRequest ? &OncePerASTToken : nullptr;
   ASTMgr->processASTAsync(Invok, std::move(Consumer), Once, CancellationToken,
-                          llvm::vfs::getRealFileSystem());
+                          llvm::vfs::createPhysicalFileSystem());
 }
 
 //===----------------------------------------------------------------------===//
@@ -2805,7 +2802,7 @@ void SwiftLangSupport::findActiveRegionsInFile(
       std::make_shared<IfConfigConsumer>(InputBufferName, Receiver, Invok);
   ASTMgr->processASTAsync(Invok, std::move(Consumer),
                           /*OncePerASTToken=*/nullptr, CancellationToken,
-                          llvm::vfs::getRealFileSystem());
+                          llvm::vfs::createPhysicalFileSystem());
 }
 
 //===----------------------------------------------------------------------===//
@@ -2885,7 +2882,7 @@ void SwiftLangSupport::semanticRefactoring(
   const void *Once = CancelOnSubsequentRequest ? &OncePerASTToken : nullptr;
   getASTManager()->processASTAsync(Invok, std::move(Consumer), Once,
                                    CancellationToken,
-                                   llvm::vfs::getRealFileSystem());
+                                   llvm::vfs::createPhysicalFileSystem());
 }
 
 void SwiftLangSupport::collectExpressionTypes(
@@ -2960,7 +2957,7 @@ void SwiftLangSupport::collectExpressionTypes(
   static const char OncePerASTToken = 0;
   getASTManager()->processASTAsync(Invok, std::move(Collector),
                                    &OncePerASTToken, CancellationToken,
-                                   llvm::vfs::getRealFileSystem());
+                                   llvm::vfs::createPhysicalFileSystem());
 }
 
 void SwiftLangSupport::collectVariableTypes(
@@ -3050,5 +3047,5 @@ void SwiftLangSupport::collectVariableTypes(
   const void *Once = CancelOnSubsequentRequest ? &OncePerASTToken : nullptr;
   getASTManager()->processASTAsync(Invok, std::move(Collector), Once,
                                    CancellationToken,
-                                   llvm::vfs::getRealFileSystem());
+                                   llvm::vfs::createPhysicalFileSystem());
 }

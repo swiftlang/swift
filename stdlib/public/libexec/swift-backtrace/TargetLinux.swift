@@ -48,6 +48,7 @@ class Target {
 
   var pid: pid_t
   var name: String
+  var concurrencyTaskRegistryAddr: UInt64?
   var signal: UInt64
   var faultAddress: Address
   var crashingThread: TargetThread.ThreadID
@@ -132,6 +133,7 @@ class Target {
     crashingThread = TargetThread.ThreadID(crashInfo.crashing_thread)
     signal = crashInfo.signal
     faultAddress = crashInfo.fault_address
+    concurrencyTaskRegistryAddr = crashInfo.concurrency_task_registry_addr
 
     images = ImageMap.capture(using: reader, forProcess: Int(pid))
 
@@ -284,13 +286,20 @@ class Target {
     }
   }
 
-  func withDebugger(_ body: () -> ()) throws {
+  enum DebuggerResult {
+    case abort
+    case handOffToDebugger
+  }
+
+  func withDebugger(_ body: () -> DebuggerResult) throws {
     print("""
             From another shell, please run
 
             lldb --attach-pid \(pid) -o c
             """)
-    body()
+    if body() == .handOffToDebugger {
+      exit(0)
+    }
   }
 }
 

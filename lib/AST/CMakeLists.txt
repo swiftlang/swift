@@ -27,15 +27,16 @@ add_swift_host_library(swiftAST STATIC
   Attr.cpp
   AutoDiff.cpp
   Availability.cpp
-  AvailabilityConstraint.cpp
   AvailabilityContext.cpp
   AvailabilityDomain.cpp
   AvailabilityQuery.cpp
+  AvailabilityRestriction.cpp
   AvailabilityScope.cpp
   AvailabilityScopeBuilder.cpp
   AvailabilitySpec.cpp
   Builtins.cpp
   CaptureInfo.cpp
+  CArrayProjection.cpp
   ClangSwiftTypeCorrespondence.cpp
   ClangTypeConverter.cpp
   Concurrency.cpp
@@ -69,6 +70,7 @@ add_swift_host_library(swiftAST STATIC
   GenericEnvironment.cpp
   GenericParamList.cpp
   GenericSignature.cpp
+  HiddenTypeLayout.cpp
   Identifier.cpp
   ImportCache.cpp
   IndexSubset.cpp
@@ -83,6 +85,7 @@ add_swift_host_library(swiftAST STATIC
   NameLookup.cpp
   NameLookupRequests.cpp
   OperatorNameLookup.cpp
+  Ownership.cpp
   PackConformance.cpp
   PackExpansionMatcher.cpp
   ParameterPack.cpp
@@ -124,21 +127,23 @@ add_swift_host_library(swiftAST STATIC
   RequirementMachine/Symbol.cpp
   RequirementMachine/Term.cpp
   RequirementMachine/TypeDifference.cpp
+  ScopeRestrictions.cpp
   SearchPathOptions.cpp
   SILLayout.cpp
   Stmt.cpp
   StorageImpl.cpp
   SubstitutionMap.cpp
   SwiftNameTranslation.cpp
+  SynthesizedDeclBuilder.cpp
   Type.cpp
   TypeCheckRequests.cpp
   TypeDeclFinder.cpp
-  TypeJoinMeet.cpp
   TypeRepr.cpp
   TypeSubstitution.cpp
   TypeWalker.cpp
   UnqualifiedLookup.cpp
   USRGeneration.cpp
+  Yield.cpp
 
   LLVM_LINK_COMPONENTS
   ${SWIFTAST_LLVM_LINK_COMPONENTS}
@@ -155,7 +160,7 @@ if(SWIFT_FORCE_OPTIMIZED_TYPECHECKER)
 endif()
 target_link_libraries(swiftAST INTERFACE
   clangCodeGen
-  clangIndex
+  clangUnifiedSymbolResolution
   clangFormat
   clangToolingCore
   clangFrontendTool

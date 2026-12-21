@@ -23,43 +23,12 @@
 #include "swift/AST/Pattern.h"
 #include "swift/AST/Stmt.h"
 #include "swift/AST/TypeLoc.h"
-#include "swift/Basic/TaggedUnion.h"
 #include "swift/Sema/ConstraintLocator.h"
 #include "swift/Sema/ContextualTypeInfo.h"
 
 namespace swift {
 
 namespace constraints {
-/// Describes information about a for-in loop over a sequence that needs to be
-/// tracked in the constraint system.
-struct SequenceIterationInfo {
-  /// The type of the sequence.
-  Type sequenceType;
-
-  /// The type of an element in the sequence.
-  Type elementType;
-
-  /// The type of the pattern that matches the elements.
-  Type initType;
-
-  /// Implicit `$iterator = <sequence>.makeIterator()`
-  PatternBindingDecl *makeIteratorVar;
-
-  /// Implicit `$iterator.next()` call.
-  Expr *nextCall;
-};
-
-/// Describes information about a for-in loop over a pack that needs to be
-/// tracked in the constraint system.
-struct PackIterationInfo {
-  /// The type of the pattern that matches the elements.
-  Type patternType;
-};
-
-/// Describes information about a for-in loop that needs to be tracked
-/// within the constraint system.
-using ForEachStmtInfo = TaggedUnion<SequenceIterationInfo, PackIterationInfo>;
-
 /// Describes the target (a unit of type-checking) to which a constraint
 /// system's solution can be applied.
 class SyntacticElementTarget {
@@ -112,9 +81,6 @@ private:
         bool hasInitialWrappedValue;
       } propertyWrapper;
 
-      /// Whether the expression result will be discarded at the end.
-      bool isDiscarded;
-
       /// Whether to bind the variables encountered within the pattern to
       /// fresh type variables via one-way constraints.
       bool bindPatternVarsOneWay;
@@ -166,7 +132,6 @@ private:
       ForEachStmt *stmt;
       DeclContext *dc;
       Pattern *pattern;
-      ForEachStmtInfo info;
     } forEachPreamble;
 
     PatternBindingDecl *patternBinding;
@@ -180,13 +145,12 @@ private:
 public:
   SyntacticElementTarget(Expr *expr, DeclContext *dc,
                          ContextualTypePurpose contextualPurpose,
-                         Type convertType, bool isDiscarded)
+                         Type convertType)
       : SyntacticElementTarget(
-            expr, dc, ContextualTypeInfo(convertType, contextualPurpose),
-            isDiscarded) {}
+            expr, dc, ContextualTypeInfo(convertType, contextualPurpose)) {}
 
   SyntacticElementTarget(Expr *expr, DeclContext *dc,
-                         ContextualTypeInfo contextualInfo, bool isDiscarded);
+                         ContextualTypeInfo contextualInfo);
 
   SyntacticElementTarget(ClosureExpr *closure, Type convertType) {
     kind = Kind::closure;
@@ -326,6 +290,7 @@ public:
     case Kind::uninitializedVar:
       return getAsUninitializedVar();
     }
+    llvm_unreachable("covered switch");
   }
 
   Expr *getAsExpr() const {
@@ -366,7 +331,7 @@ public:
       return patternBinding->getDeclContext();
 
     case Kind::uninitializedVar: {
-      if (auto *wrappedVar = uninitializedVar.declaration.dyn_cast<VarDecl *>())
+      if (auto *wrappedVar = dyn_cast<VarDecl *>(uninitializedVar.declaration))
         return wrappedVar->getDeclContext();
 
       return uninitializedVar.binding->getInitContext(uninitializedVar.index);
@@ -391,18 +356,12 @@ public:
 
   /// Get the contextual type for an expression target.
   Type getExprContextualType() const {
-    return getExprContextualTypeLoc().getType();
-  }
-
-  /// Get the contextual type for an expression target.
-  TypeLoc getExprContextualTypeLoc() const {
     // For an @autoclosure parameter, the conversion type is
     // the result of the function type.
-    auto typeLoc = getExprContextualTypeInfo().typeLoc;
     if (FunctionType *autoclosureParamType = getAsAutoclosureParamType())
-      return TypeLoc(typeLoc.getTypeRepr(), autoclosureParamType->getResult());
+      return autoclosureParamType->getResult();
 
-    return typeLoc;
+    return getExprContextualTypeInfo().getType();
   }
 
   /// Retrieve the type to which an expression should be converted, or
@@ -550,26 +509,11 @@ public:
     return expression.initialization.patternBindingIndex;
   }
 
-  const ForEachStmtInfo &getForEachStmtInfo() const {
-    assert(isForEachPreamble());
-    return forEachPreamble.info;
-  }
-
-  ForEachStmtInfo &getForEachStmtInfo() {
-    assert(isForEachPreamble());
-    return forEachPreamble.info;
-  }
-
   /// Whether this context infers an opaque return type.
   bool infersOpaqueReturnType() const;
 
   /// Whether the contextual type is only a hint, rather than a type
   bool contextualTypeIsOnlyAHint() const;
-
-  bool isDiscardedExpr() const {
-    assert(kind == Kind::expression);
-    return expression.isDiscarded;
-  }
 
   void setExpr(Expr *expr) {
     assert(kind == Kind::expression);
@@ -693,7 +637,7 @@ public:
       return nullptr;
 
     case Kind::uninitializedVar:
-      return uninitializedVar.declaration.dyn_cast<VarDecl *>();
+      return dyn_cast<VarDecl *>(uninitializedVar.declaration);
     }
     llvm_unreachable("invalid case label type");
   }
@@ -710,7 +654,7 @@ public:
       return nullptr;
 
     case Kind::uninitializedVar:
-      return uninitializedVar.declaration.dyn_cast<Pattern *>();
+      return dyn_cast<Pattern *>(uninitializedVar.declaration);
     }
     llvm_unreachable("invalid case label type");
   }
@@ -831,7 +775,7 @@ public:
 
     case Kind::uninitializedVar: {
       if (auto *wrappedVar =
-              uninitializedVar.declaration.dyn_cast<VarDecl *>()) {
+              dyn_cast<VarDecl *>(uninitializedVar.declaration)) {
         return wrappedVar->getSourceRange();
       }
       return cast<Pattern *>(uninitializedVar.declaration)->getSourceRange();
@@ -841,7 +785,7 @@ public:
     case Kind::forEachPreamble:
       auto *stmt = forEachPreamble.stmt;
       SourceLoc startLoc = stmt->getForLoc();
-      SourceLoc endLoc = stmt->getParsedSequence()->getEndLoc();
+      SourceLoc endLoc = stmt->getSequence()->getEndLoc();
 
       if (auto *whereExpr = stmt->getWhere()) {
         endLoc = whereExpr->getEndLoc();
@@ -875,7 +819,7 @@ public:
 
     case Kind::uninitializedVar: {
       if (auto *wrappedVar =
-              uninitializedVar.declaration.dyn_cast<VarDecl *>()) {
+              dyn_cast<VarDecl *>(uninitializedVar.declaration)) {
         return wrappedVar->getLoc();
       }
       return cast<Pattern *>(uninitializedVar.declaration)->getLoc();

@@ -25,6 +25,7 @@
 #include "swift/Runtime/EnvironmentVariables.h"
 #include "swift/Runtime/HeapObject.h"
 #include "swift/Runtime/Metadata.h"
+#include "swift/Runtime/SignedPointerUnion.h"
 #include "swift/Basic/Unreachable.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/PointerUnion.h"
@@ -107,8 +108,19 @@ void ProtocolDescriptorFlags::dump() const {
   printf("Needs Witness Table: %s.\n",
          (needsWitnessTable() ? "true" : "false"));
   printf("Is Resilient: %s.\n", (isResilient() ? "true" : "false"));
-  printf("Special Protocol: %s.\n",
-         (bool(getSpecialProtocol()) ? "Error" : "None"));
+  const char *specialProtocol;
+  switch (getSpecialProtocol()) {
+  case SpecialProtocol::None:
+    specialProtocol = "None";
+    break;
+  case SpecialProtocol::Error:
+    specialProtocol = "Error";
+    break;
+  case SpecialProtocol::COM:
+    specialProtocol = "COM";
+    break;
+  }
+  printf("Special Protocol: %s.\n", specialProtocol);
   printf("Class Constraint: %s.\n",
          (bool(getClassConstraint()) ? "Class" : "Any"));
   printf("Dispatch Strategy: %s.\n",
@@ -251,6 +263,8 @@ static MetadataResponse getSuperclassForMaybeIncompleteMetadata(
     // Its Superclass field is valid, so just read that field to get to the
     // superclass to proceed to the next step.
     auto *superMetadata = getMetadataForClass(classMetadata->Superclass);
+    if (!superMetadata)
+      return {nullptr, MetadataState::Complete};
     auto superState = tryGetCompleteMetadataNonblocking(superMetadata);
     return {superMetadata, superState};
   } else if (instantiateSuperclassMetadata) {
@@ -389,7 +403,7 @@ ProtocolConformanceDescriptor::getWitnessTable(
     ConformanceExecutionContext &context
 ) const {
   // If needed, check the conditional requirements.
-  llvm::SmallVector<const void *, 8> conditionalArgs;
+  llvm::SmallVector<const void *, 2> conditionalArgs;
 
   llvm::ArrayRef<GenericParamDescriptor> genericParams;
   if (auto typeDescriptor = type->getTypeContextDescriptor())
@@ -510,7 +524,8 @@ static bool _checkWitnessTableIsolation(
 
 namespace {
   struct ConformanceSection {
-    const ProtocolConformanceRecord *Begin, *End;
+    const ProtocolConformanceRecord *__ptrauth_swift_conformance_section Begin;
+    const ProtocolConformanceRecord *__ptrauth_swift_conformance_section End;
 
     ConformanceSection(const ProtocolConformanceRecord *begin,
                        const ProtocolConformanceRecord *end)
@@ -557,43 +572,77 @@ namespace {
     }
   };
 
+  // Relative witness tables use signed pointers. When we're storing those
+  // signed pointers in a signed field, we need to authenticate first to avoid
+  // mixing the two signatures together.
+  static const WitnessTable *
+  authRelativeWitnessTableForCache(const WitnessTable *witness) {
+#if SWIFT_STDLIB_USE_RELATIVE_PROTOCOL_WITNESS_TABLES && SWIFT_PTRAUTH
+    if (witness && !(reinterpret_cast<uintptr_t>(witness) & 0x1))
+      witness = swift_auth_data_non_address(
+          witness,
+          SpecialPointerAuthDiscriminators::RelativeProtocolWitnessTable);
+#endif
+    return witness;
+  }
+
+  static const WitnessTable *
+  resignRelativeWitnessTableFromCache(const WitnessTable *witness) {
+#if SWIFT_STDLIB_USE_RELATIVE_PROTOCOL_WITNESS_TABLES && SWIFT_PTRAUTH
+    if (witness && !(reinterpret_cast<uintptr_t>(witness) & 0x1))
+      witness = swift_sign_data_non_address(
+          witness,
+          SpecialPointerAuthDiscriminators::RelativeProtocolWitnessTable);
+#endif
+    return witness;
+  }
+
   struct ConformanceCacheEntry {
   public:
     /// Storage used when we have global actor isolation on the conformance.
     struct ExtendedStorage {
       /// The protocol to which the type conforms.
-      const ProtocolDescriptor *Proto;
+      const ProtocolDescriptor * __ptrauth_swift_conformance_cache_storage_protocol
+          Proto;
 
       /// The global actor to which this conformance is isolated, or NULL for
       /// a nonisolated conformances.
-      const Metadata *globalActorIsolationType = nullptr;
+      const Metadata * __ptrauth_swift_conformance_cache_storage_global_actor_type
+          globalActorIsolationType = nullptr;
 
       /// When the conformance is global-actor-isolated, this is the conformance
       /// of globalActorIsolationType to GlobalActor.
-      const WitnessTable *globalActorIsolationWitnessTable = nullptr;
+      const WitnessTable * __ptrauth_swift_protocol_witness_table_pointer
+          globalActorIsolationWitnessTable = nullptr;
 
       /// The next pointer in the list of extended storage allocations.
-      ExtendedStorage *next = nullptr;
+      ExtendedStorage * __ptrauth_swift_conformance_cache_storage_next
+          next = nullptr;
     };
 
-    llvm::PointerUnion<const Metadata *, const TypeContextDescriptor *>
+    SignedPointerUnion<const Metadata *, const TypeContextDescriptor *,
+                       SpecialPointerAuthDiscriminators::
+                           ConformanceCacheTypeOrDescriptor>
         TypeOrDescriptor;
-    llvm::PointerUnion<const ProtocolDescriptor *, ExtendedStorage *>
+    SignedPointerUnion<const ProtocolDescriptor *, ExtendedStorage *,
+                       SpecialPointerAuthDiscriminators::
+                           ConformanceCacheProtoOrStorage>
         ProtoOrStorage;
 
     union {
       /// The witness table. Used for type cache records.
-      const WitnessTable *Witness;
+      const WitnessTable * __ptrauth_swift_protocol_witness_table_pointer Witness;
 
       /// The conformance. Used for type descriptor cache records.
-      const ProtocolConformanceDescriptor *Conformance;
+      const ProtocolConformanceDescriptor * __ptrauth_swift_protocol_conformance_descriptor Conformance;
     };
 
   public:
     ConformanceCacheEntry(const Metadata *type, const ProtocolDescriptor *proto,
                           ConformanceLookupResult result,
                           std::atomic<ExtendedStorage *> &storageHead)
-        : TypeOrDescriptor(type), Witness(result.witnessTable) {
+        : TypeOrDescriptor(type),
+          Witness(authRelativeWitnessTableForCache(result.witnessTable)) {
       if (!result.globalActorIsolationType) {
         ProtoOrStorage = proto;
         return;
@@ -601,10 +650,10 @@ namespace {
 
       // Allocate extended storage.
       void *memory = malloc(sizeof(ExtendedStorage));
-      auto storage = new (memory) ExtendedStorage{
-        proto, result.globalActorIsolationType,
-        result.globalActorIsolationWitnessTable
-      };
+      auto storage = new (memory)
+          ExtendedStorage{proto, result.globalActorIsolationType,
+                          authRelativeWitnessTableForCache(
+                              result.globalActorIsolationWitnessTable)};
 
       ProtoOrStorage = storage;
 
@@ -629,12 +678,28 @@ namespace {
       assert(ProtoOrStorage);
     }
 
+    ConformanceCacheEntry(const ConformanceCacheEntry &other)
+        : TypeOrDescriptor(other.TypeOrDescriptor), ProtoOrStorage(other.ProtoOrStorage) {
+      if (TypeOrDescriptor.is<const Metadata *>())
+        Witness = other.Witness;
+      else
+        Conformance = other.Conformance;
+    }
+
     bool matchesKey(const ConformanceCacheKey &key) const {
-      return TypeOrDescriptor == key.TypeOrDescriptor && getProtocol() == key.Proto;
+      return getTypeOrDescriptorUnion() == key.TypeOrDescriptor &&
+             getProtocol() == key.Proto;
     }
 
     friend llvm::hash_code hash_value(const ConformanceCacheEntry &entry) {
       return hash_value(entry.getKey());
+    }
+
+    llvm::PointerUnion<const Metadata *, const TypeContextDescriptor *>
+    getTypeOrDescriptorUnion() const {
+      if (TypeOrDescriptor.is<const Metadata *>())
+        return TypeOrDescriptor.get<const Metadata *>();
+      return TypeOrDescriptor.get<const TypeContextDescriptor *>();
     }
 
     /// Get the protocol.
@@ -650,22 +715,26 @@ namespace {
 
     /// Get the conformance cache key.
     ConformanceCacheKey getKey() const {
-      return ConformanceCacheKey(TypeOrDescriptor, getProtocol());
+      return ConformanceCacheKey(getTypeOrDescriptorUnion(), getProtocol());
     }
 
     /// Get the cached witness table, or null if we cached failure.
     const WitnessTable *getWitnessTable() const {
-      return Witness;
+      return resignRelativeWitnessTableFromCache(Witness);
     }
 
     ConformanceLookupResult getResult() const {
-      if (ProtoOrStorage.is<const ProtocolDescriptor *>())
-        return ConformanceLookupResult { Witness, nullptr, nullptr };
+      if (ProtoOrStorage.is<const ProtocolDescriptor *>()) {
+        return ConformanceLookupResult{
+            resignRelativeWitnessTableFromCache(Witness), nullptr, nullptr};
+      }
 
       if (auto storage = ProtoOrStorage.dyn_cast<ExtendedStorage *>()) {
         return ConformanceLookupResult(
-            Witness, storage->globalActorIsolationType,
-            storage->globalActorIsolationWitnessTable);
+            resignRelativeWitnessTableFromCache(Witness),
+            storage->globalActorIsolationType,
+            resignRelativeWitnessTableFromCache(
+                storage->globalActorIsolationWitnessTable));
       }
 
       return nullptr;
@@ -1030,7 +1099,7 @@ getContextDescriptor(const Metadata *conformingType) {
   auto *existentialType = dyn_cast<ExistentialTypeMetadata>(conformingType);
   if (existentialType == nullptr ||
       existentialType->getProtocols().size() != 1 ||
-      existentialType->getSuperclassConstraint() != nullptr)
+      existentialType->isClassBounded())
     return {nullptr, {}};
 
   auto proto = existentialType->getProtocols()[0];
@@ -1459,66 +1528,58 @@ swift_conformsToProtocolMaybeInstantiateSuperclasses(
     return {witness, false};
   }
 
-  // Scan conformance records.
-  llvm::SmallDenseMap<const Metadata *, ConformanceLookupResult> foundWitnesses;
-  auto processSection = [&](const ConformanceSection &section) {
-    // Eagerly pull records for nondependent witnesses into our cache.
-    auto processDescriptor = [&](const ProtocolConformanceDescriptor &descriptor) {
+  auto traceState =
+      runtime::trace::protocol_conformance_scan_begin(type, protocol);
+
+  // Scan conformance records, collecting the matching (type, descriptor) pairs.
+  // The common case is a single matching conformance descriptor.
+  llvm::SmallVector<
+      std::pair<const Metadata *, const ProtocolConformanceDescriptor *>, 1>
+      foundMatches;
+  auto snapshot = C.SectionsToScan.snapshot();
+  for (const auto &section : snapshot) {
+    for (const auto &record : section) {
+      const ProtocolConformanceDescriptor &descriptor = *record.get();
+
       // We only care about conformances for this protocol.
       if (descriptor.getProtocol() != protocol)
-        return;
+        continue;
 
-      // If there's a matching type, record the positive result and return it.
-      // The matching type is exact, so they can't go stale, and we should
-      // always cache them.
+      // If there's a matching type, record it. The matching type is exact, so
+      // it can't go stale.
       ConformanceCandidate candidate(descriptor);
       const Metadata *matchingType;
       std::optional<MetadataState> finalState;
       std::tie(matchingType, finalState) =
           candidate.getMatchingType(type, instantiateSuperclassMetadata);
       noteFinalMetadataState(finalState);
-      if (matchingType) {
-        auto witness = ConformanceLookupResult::fromConformance(
-            matchingType, &descriptor);
-        bool allowSaveDescriptor = true;
-        C.cacheResult(matchingType, protocol, witness, /*always cache*/ 0, allowSaveDescriptor);
-        foundWitnesses.insert({matchingType, witness});
-      }
-    };
-
-    if (C.scanSectionsBackwards) {
-      for (const auto &record : llvm::reverse(section))
-        processDescriptor(*record.get());
-    } else {
-      for (const auto &record : section)
-        processDescriptor(*record.get());
+      if (matchingType)
+        foundMatches.push_back({matchingType, &descriptor});
     }
-  };
-
-  auto traceState =
-      runtime::trace::protocol_conformance_scan_begin(type, protocol);
-
-  auto snapshot = C.SectionsToScan.snapshot();
-  if (C.scanSectionsBackwards) {
-    for (auto &section : llvm::reverse(snapshot))
-      processSection(section);
-  } else {
-    for (auto &section : snapshot)
-      processSection(section);
   }
 
-  // Find the most specific conformance that was scanned.
-  ConformanceLookupResult foundWitness = nullptr;
+  // Find the most specific matching conformance, walking from the type up
+  // through its superclasses.
   const Metadata *foundType = nullptr;
+  const ProtocolConformanceDescriptor *foundDescriptor = nullptr;
 
   MaybeIncompleteSuperclassIterator superclassIterator{
       type, instantiateSuperclassMetadata};
   for (; auto searchType = superclassIterator.metadata; ++superclassIterator) {
-    const auto witnessIt = foundWitnesses.find(searchType);
-    if (witnessIt != foundWitnesses.end()) {
-      if (!foundType) {
-        foundWitness = witnessIt->getSecond(); // may be null
+    const ProtocolConformanceDescriptor *matchDescriptor = nullptr;
+    for (const auto &match : foundMatches) {
+      if (match.first == searchType) {
+        matchDescriptor = match.second;
+        // In forward scan order the first match for a type wins. When scanning
+        // backwards, the last-registered conformance wins instead.
+        if (!C.scanSectionsBackwards)
+          break;
+      }
+    }
+    if (matchDescriptor) {
+      if (SWIFT_LIKELY(!foundType)) {
         foundType = searchType;
+        foundDescriptor = matchDescriptor;
       } else {
         auto foundName = swift_getTypeName(foundType, true);
         auto searchName = swift_getTypeName(searchType, true);
@@ -1533,6 +1594,18 @@ swift_conformsToProtocolMaybeInstantiateSuperclasses(
     }
   }
   noteFinalMetadataState(superclassIterator.state);
+
+  // Resolve the witness table for the most specific match now that the scan is
+  // complete.
+  ConformanceLookupResult foundWitness = nullptr;
+  if (foundType) {
+    foundWitness =
+        ConformanceLookupResult::fromConformance(foundType, foundDescriptor);
+    // The match is exact, so it can't go stale; always cache it and save the
+    // descriptor.
+    C.cacheResult(foundType, protocol, foundWitness, /*always cache*/ 0,
+                  /*allowSaveDescriptor*/ true);
+  }
 
   traceState.end(foundWitness.witnessTable);
 
@@ -1640,7 +1713,8 @@ static bool swift_isInConformanceExecutionContextImpl(
     // Check whether we are running on this global actor.
     if (!_swift_task_isCurrentGlobalActorHook(
            context->globalActorIsolationType,
-           context->globalActorIsolationWitnessTable))
+           context->globalActorIsolationWitnessTable,
+           context->globalActorIsolationType))
       return false;
   }
 
@@ -1795,16 +1869,30 @@ bool swift::_swift_class_isSubclass(const Metadata *subclass,
   return isSubclass(subclass, superclass);
 }
 
-static std::optional<TypeLookupError>
-checkInvertibleRequirements(const Metadata *type,
-                              InvertibleProtocolSet ignored);
+/// Resolve a mangled type name for a generic requirement check.
+///
+/// This is deliberately kept out-of-line: it constructs the `std::function`
+/// adaptors needed to call `swift_getTypeByMangledName` (which takes them by
+/// value) and uses demangler scratch space, none of which is live across the
+/// recursive conformance check that `checkGenericRequirement` performs
+/// afterwards. Keeping it in its own frame prevents that scratch from being
+/// held on the stack across the recursion, which matters on deeply nested
+/// conditional-conformance chains.
+static SWIFT_NOINLINE TypeLookupErrorOr<TypeInfo>
+resolveTypeForRequirementCheck(
+    llvm::StringRef mangledName, const void *const *extraArguments,
+    SubstGenericParameterRefFn substGenericParam,
+    SubstDependentWitnessTableRefFn substWitnessTable) {
+  return swift_getTypeByMangledName(MetadataState::Abstract, mangledName,
+                                    extraArguments, substGenericParam,
+                                    substWitnessTable);
+}
 
-static std::optional<TypeLookupError>
-checkGenericRequirement(
+static std::optional<TypeLookupError> checkGenericRequirement(
     const GenericRequirementDescriptor &req,
     llvm::SmallVectorImpl<const void *> &extraArguments,
-    SubstGenericParameterFn substGenericParam,
-    SubstDependentWitnessTableFn substWitnessTable,
+    SubstGenericParameterRefFn substGenericParam,
+    SubstDependentWitnessTableRefFn substWitnessTable,
     llvm::SmallVectorImpl<InvertibleProtocolSet> &suppressed,
     ConformanceExecutionContext *context) {
   assert(!req.getFlags().isPackRequirement());
@@ -1814,9 +1902,9 @@ checkGenericRequirement(
     return TypeLookupError("unknown kind");
 
   // Resolve the subject generic parameter.
-  auto result = swift_getTypeByMangledName(
-      MetadataState::Abstract, req.getParam(), extraArguments.data(),
-      substGenericParam, substWitnessTable);
+  auto result =
+      resolveTypeForRequirementCheck(req.getParam(), extraArguments.data(),
+                                     substGenericParam, substWitnessTable);
   if (result.getError())
     return *result.getError();
   const Metadata *subjectType = result.getType().getMetadata();
@@ -1845,9 +1933,9 @@ checkGenericRequirement(
 
   case GenericRequirementKind::SameType: {
     // Demangle the second type under the given substitutions.
-    auto result = swift_getTypeByMangledName(
-        MetadataState::Abstract, req.getMangledTypeName(),
-        extraArguments.data(), substGenericParam, substWitnessTable);
+    auto result = resolveTypeForRequirementCheck(
+        req.getMangledTypeName(), extraArguments.data(), substGenericParam,
+        substWitnessTable);
     if (result.getError())
       return *result.getError();
     auto otherType = result.getType().getMetadata();
@@ -1869,9 +1957,9 @@ checkGenericRequirement(
 
   case GenericRequirementKind::BaseClass: {
     // Demangle the base type under the given substitutions.
-    auto result = swift_getTypeByMangledName(
-        MetadataState::Abstract, req.getMangledTypeName(),
-        extraArguments.data(), substGenericParam, substWitnessTable);
+    auto result = resolveTypeForRequirementCheck(
+        req.getMangledTypeName(), extraArguments.data(), substGenericParam,
+        substWitnessTable);
     if (result.getError())
       return *result.getError();
     auto baseType = result.getType().getMetadata();
@@ -1917,12 +2005,12 @@ checkGenericRequirement(
                                (unsigned)req.getKind());
 }
 
-static std::optional<TypeLookupError>
+static SWIFT_NOINLINE std::optional<TypeLookupError>
 checkGenericPackRequirement(
     const GenericRequirementDescriptor &req,
     llvm::SmallVectorImpl<const void *> &extraArguments,
-    SubstGenericParameterFn substGenericParam,
-    SubstDependentWitnessTableFn substWitnessTable,
+    SubstGenericParameterRefFn substGenericParam,
+    SubstDependentWitnessTableRefFn substWitnessTable,
     llvm::SmallVectorImpl<InvertibleProtocolSet> &suppressed,
     ConformanceExecutionContext *context) {
   assert(req.getFlags().isPackRequirement());
@@ -2096,12 +2184,13 @@ checkGenericPackRequirement(
                                (unsigned)req.getKind());
 }
 
-static std::optional<TypeLookupError>
-checkGenericValueRequirement(const GenericRequirementDescriptor &req,
-                             llvm::SmallVectorImpl<const void *> &extraArguments,
-                             SubstGenericParameterFn substGenericParam,
-                             SubstDependentWitnessTableFn substWitnessTable,
-                     llvm::SmallVectorImpl<InvertibleProtocolSet> &suppressed) {
+static SWIFT_NOINLINE std::optional<TypeLookupError>
+checkGenericValueRequirement(
+    const GenericRequirementDescriptor &req,
+    llvm::SmallVectorImpl<const void *> &extraArguments,
+    SubstGenericParameterRefFn substGenericParam,
+    SubstDependentWitnessTableRefFn substWitnessTable,
+    llvm::SmallVectorImpl<InvertibleProtocolSet> &suppressed) {
   assert(req.getFlags().isValueRequirement());
 
   // Make sure we understand the requirement we're dealing with.
@@ -2272,6 +2361,16 @@ checkInvertibleRequirementsStructural(const Metadata *type,
     // Builtin.FixedArray has no conformances of its own.
     return std::nullopt;
 
+  case MetadataKind::Borrow:
+    // All Builtin.Borrow are '~Escapable'.
+    if (!ignored.containsEscapable()) {
+      return TYPE_LOOKUP_ERROR_FMT(
+        "borrow type missing escapable invertible protocol %x",
+        ignored.rawBits());
+    }
+
+    return std::nullopt;
+
   case MetadataKind::LastEnumerated:
     break;
   }
@@ -2283,8 +2382,8 @@ checkInvertibleRequirementsStructural(const Metadata *type,
 /// Check that the given `type` meets all invertible protocol requirements
 /// that haven't been explicitly suppressed by `ignored`.
 std::optional<TypeLookupError>
-checkInvertibleRequirements(const Metadata *type, 
-                              InvertibleProtocolSet ignored) {
+swift::checkInvertibleRequirements(const Metadata *type,
+                                   InvertibleProtocolSet ignored) {
   auto contextDescriptor = type->getTypeContextDescriptor();
   if (!contextDescriptor)
     return checkInvertibleRequirementsStructural(type, ignored);
@@ -2374,10 +2473,11 @@ std::optional<TypeLookupError> swift::_checkGenericRequirements(
     llvm::ArrayRef<GenericParamDescriptor> genericParams,
     llvm::ArrayRef<GenericRequirementDescriptor> requirements,
     llvm::SmallVectorImpl<const void *> &extraArguments,
-    SubstGenericParameterFn substGenericParam,
-    SubstGenericParameterOrdinalFn substGenericParamOrdinal,
-    SubstDependentWitnessTableFn substWitnessTable,
-    ConformanceExecutionContext *context) {
+    SubstGenericParameterRefFn substGenericParam,
+    SubstGenericParameterOrdinalRefFn substGenericParamOrdinal,
+    SubstDependentWitnessTableRefFn substWitnessTable,
+    ConformanceExecutionContext *context,
+    unsigned numParamsExemptFromInvertibleChecks) {
   // The suppressed conformances for each generic parameter.
   llvm::SmallVector<InvertibleProtocolSet, 4> allSuppressed;
 
@@ -2416,6 +2516,11 @@ std::optional<TypeLookupError> swift::_checkGenericRequirements(
     // aliased to another type.
     if (!genericParams[index].hasKeyArgument())
       continue;
+
+    if (index < numParamsExemptFromInvertibleChecks) {
+      keyIndex++;
+      continue;
+    }
 
     InvertibleProtocolSet suppressed;
     if (index < allSuppressed.size())

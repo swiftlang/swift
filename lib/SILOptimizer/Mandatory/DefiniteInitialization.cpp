@@ -10,6 +10,8 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "swift/AST/Type.h"
+#include "swift/SIL/SILInstruction.h"
 #define DEBUG_TYPE "definite-init"
 
 #include "DIMemoryUseCollector.h"
@@ -43,6 +45,9 @@
 
 using namespace swift;
 using namespace ownership;
+
+STATISTIC(NumInstScansDuringLivenessQueries,
+          "# of instructions scanned while computing `getLivenessAtInst()`");
 
 llvm::cl::opt<bool> TriggerUnreachableOnFailure(
     "sil-di-assert-on-failure", llvm::cl::init(false),
@@ -537,6 +542,9 @@ namespace {
     void diagnoseRefElementAddr(RefElementAddrInst *REI);
     bool diagnoseMethodCall(const DIMemoryUse &Use,
                             bool SuperInitDone);
+    std::optional<SILLocation>
+    getUninitializedExplicitReturnLocation(const DIMemoryUse &Use);
+    bool diagnoseMissingNilInFailableInitializer(const DIMemoryUse &Use);
     void diagnoseBadExplicitStore(SILInstruction *Inst);
     
     bool isBlockIsReachableFromEntry(const SILBasicBlock *BB);
@@ -1063,7 +1071,8 @@ void LifetimeChecker::injectActorHops() {
 
   case ActorIsolation::Unspecified:
   case ActorIsolation::Nonisolated:
-  case ActorIsolation::CallerIsolationInheriting:
+  case ActorIsolation::NonisolatedConcurrent:
+  case ActorIsolation::NonisolatedNonsending:
   case ActorIsolation::NonisolatedUnsafe:
   case ActorIsolation::GlobalActor:
     return;
@@ -1196,9 +1205,9 @@ void LifetimeChecker::doIt() {
   // before their lifetime ends.
   if (TheMemory.isOut() &&
       !TheMemory.getType().isEmptyTuple(TheMemory.getFunction())) {
-    auto diagnoseMissingInit = [&]() {
+    auto diagnoseMissingInit = [&](unsigned elementIdx) {
       std::string propertyName;
-      TheMemory.getPathStringToElement(0, propertyName);
+      TheMemory.getPathStringToElement(elementIdx, propertyName);
       diagnose(Module, F.getLocation(),
                diag::ivar_not_initialized_by_init_accessor,
                StringRef("'" + propertyName + "'"));
@@ -1207,7 +1216,7 @@ void LifetimeChecker::doIt() {
 
     // No uses means that there was no initialization.
     if (Uses.empty()) {
-      diagnoseMissingInit();
+      diagnoseMissingInit(0);
       return;
     }
 
@@ -1228,8 +1237,11 @@ void LifetimeChecker::doIt() {
         continue;
       }
 
-      if (!isInitializedAtUse(DIMemoryUse(terminator, DIUseKind::Load, 0, 1)))
-        diagnoseMissingInit();
+      // getAnyUninitializedMemberAtInst(Inst, FirstElt, NumElts)
+      int firstUndefElement = getAnyUninitializedMemberAtInst(
+          terminator, 0, TheMemory.getNumElements());
+      if (firstUndefElement >= 0)
+        diagnoseMissingInit(firstUndefElement);
 
       ++returnBB;
     }
@@ -1532,10 +1544,51 @@ void LifetimeChecker::handleStoreUse(unsigned UseID) {
     return;
   }
 
+  // Check for instructions that are assignments to the memory location being
+  // analyzed. This is used to suppress diagnostics that would otherwise be
+  // produced when fully-assigning to a struct `self` in init where a `let`
+  // property has already been assigned, and for certain compatibility
+  // diagnostics when initializing structs across module boundaries.
+  auto isFullValueAssignment = [this](const SILInstruction *inst) -> bool {
+    SILValue addr;
+    if (auto *copyAddr = dyn_cast<CopyAddrInst>(inst))
+      addr = copyAddr->getDest();
+    else if (auto *moveAddr = dyn_cast<MarkUnresolvedMoveAddrInst>(inst))
+      addr = moveAddr->getDest();
+    else if (auto *assign = dyn_cast<AssignInst>(inst))
+      addr = assign->getDest();
+    else
+      return false;
+
+    if (auto *access = dyn_cast<BeginAccessInst>(addr))
+      addr = access->getSource();
+    if (auto *projection = dyn_cast<ProjectBoxInst>(addr))
+      addr = projection->getOperand();
+
+    return addr == TheMemory.getUninitializedValue();
+  };
+
+  auto isFullValueStructInitAssignment = [&](const DIMemoryUse &Use) -> bool {
+    if (TheMemory.isStructInitSelf() && isFullValueAssignment(Use.Inst)) {
+      ASSERT(
+          Use.FirstElement == 0 &&
+          Use.NumElements == TheMemory.getNumElements() &&
+          "expected full-value store to struct self to produce a use of every "
+          "element");
+      return true;
+    }
+
+    return false;
+  };
+
   // If this is a store to a 'let' property in an initializer, then we only
   // allow the assignment if the property was completely uninitialized.
-  // Overwrites are not permitted.
-  if (Use.Kind == DIUseKind::PartialStore || !isFullyUninitialized) {
+  // Overwrites of an initialized `let` property are not permitted. However,
+  // if we're performing a full-element store to `self` in a `struct`
+  // initializer, then the assignment is permitted, since this replaces the
+  // entire aggregate, and doesn't re-assign existing elements.
+  if ((Use.Kind == DIUseKind::PartialStore || !isFullyUninitialized) &&
+      !isFullValueStructInitAssignment(Use)) {
     for (unsigned i = Use.FirstElement, e = i+Use.NumElements;
          i != e; ++i) {
       if (Liveness.get(i) == DIKind::No || !TheMemory.isElementLetProperty(i))
@@ -1567,25 +1620,6 @@ void LifetimeChecker::handleStoreUse(unsigned UseID) {
   // seeing if there are any assignments to individual fields that might be
   // initializations; that is, that they're not dominated by `self = other`.
 
-  auto isFullValueAssignment = [this](const SILInstruction *inst) -> bool {
-    SILValue addr;
-    if (auto *copyAddr = dyn_cast<CopyAddrInst>(inst))
-      addr = copyAddr->getDest();
-    else if (auto *moveAddr = dyn_cast<MarkUnresolvedMoveAddrInst>(inst))
-      addr = moveAddr->getDest();
-    else if (auto *assign = dyn_cast<AssignInst>(inst))
-      addr = assign->getDest();
-    else
-      return false;
-
-    if (auto *access = dyn_cast<BeginAccessInst>(addr))
-      addr = access->getSource();
-    if (auto *projection = dyn_cast<ProjectBoxInst>(addr))
-      addr = projection->getOperand();
-
-    return addr == TheMemory.getUninitializedValue();
-  };
-
   if (!isFullyInitialized && WantsCrossModuleStructInitializerDiagnostic &&
       !isFullValueAssignment(Use.Inst)) {
     // Deliberately don't check shouldEmitError here; we're using DI to approximate
@@ -1599,7 +1633,7 @@ void LifetimeChecker::handleStoreUse(unsigned UseID) {
     else
       selfTy = TheMemory.getASTType();
 
-    StructDecl *theStruct = selfTy->getStructOrBoundGenericStruct();
+    StructDecl *theStruct = selfTy->getStructDecl();
     assert(theStruct);
 
     diagnose(Module, Use.Inst->getLoc(),
@@ -1622,12 +1656,14 @@ void LifetimeChecker::handleStoreUse(unsigned UseID) {
     // If this is a placeholder use of `assign_or_init` instruction,
     // check whether all of the fields are initialized - if so, call a setter,
     // otherwise call init accessor.
-    if (isa<AssignOrInitInst>(Use.Inst) && Use.NumElements == 0) {
+    if (auto AOI = dyn_cast<AssignOrInitInst>(Use.Inst);
+        AOI && Use.NumElements == 0) {
       auto allFieldsInitialized =
           getAnyUninitializedMemberAtInst(Use.Inst, 0,
                                           TheMemory.getNumElements()) == -1;
-      Use.Kind =
-          allFieldsInitialized ? DIUseKind::Set : DIUseKind::Initialization;
+      Use.Kind = (allFieldsInitialized && !isa<SILUndef>(AOI->getSetter()))
+                     ? DIUseKind::Set
+                     : DIUseKind::Initialization;
     } else {
       Use.Kind = DIUseKind::Initialization;
     }
@@ -1908,12 +1944,20 @@ void LifetimeChecker::handleEscapeUse(const DIMemoryUse &Use) {
   // the error.
   bool SuperInitDone, FailedSelfUse, FullyUninitialized;
 
+  auto Inst = Use.Inst;
+
   if (isInitializedAtUse(Use, &SuperInitDone, &FailedSelfUse,
                          &FullyUninitialized)) {
+    // In a delegating init, we may have a remaining assign_or_init use with no
+    // specified setter, which is an invalid re-initialization which we must
+    // diagnose.
+    if (auto *AOI = dyn_cast<AssignOrInitInst>(Inst);
+        AOI && isa<SILUndef>(AOI->getSetter()) && shouldEmitError(AOI))
+      diagnose(Module, AOI->getLoc(),
+               diag::immutable_property_already_initialized,
+               AOI->getPropertyName());
     return;
   }
-
-  auto Inst = Use.Inst;
 
   if (FailedSelfUse) {
     emitSelfConsumedDiagnostic(Inst);
@@ -1966,7 +2010,7 @@ void LifetimeChecker::handleEscapeUse(const DIMemoryUse &Use) {
         diagnose(Module, Inst->getLoc(), diag::self_before_selfinit_value_type);
         if (!HasSuggestedNoArgSelfInit && FullyUninitialized) {
           auto *maybeStruct =
-              TheMemory.getASTType().getStructOrBoundGenericStruct();
+              TheMemory.getASTType().getStructDecl();
           maybeSuggestNoArgSelfInit(Module, Inst->getLoc(), maybeStruct);
           HasSuggestedNoArgSelfInit = true;
         }
@@ -2008,7 +2052,7 @@ void LifetimeChecker::handleEscapeUse(const DIMemoryUse &Use) {
   // uninitialized at MarkFunctionEscapeInst, extract and report the reason
   // why the variable escapes in the error message.
   //
-  // (b) An UncheckedTakeEnumDataAddrInst takes the address of the data of
+  // (b) An Unchecked*EnumDataAddrInst takes the address of the data of
   // an optional and is introduced as an intermediate step in optional chaining.
   Diag<StringRef, bool> DiagMessage;
   if (isa<MarkFunctionEscapeInst>(Inst)) {
@@ -2019,7 +2063,7 @@ void LifetimeChecker::handleEscapeUse(const DIMemoryUse &Use) {
     } else {
       DiagMessage = diag::variable_function_use_uninit;
     }
-  } else if (isa<UncheckedTakeEnumDataAddrInst>(Inst)) {
+  } else if (isa<UncheckedEnumDataAddrInstBase>(Inst)) {
     DiagMessage = diag::variable_used_before_initialized;
   } else {
     DiagMessage = diag::variable_closure_use_uninit;
@@ -2275,7 +2319,7 @@ bool LifetimeChecker::diagnoseReturnWithoutInitializingStoredProperties(
 
   if (TheMemory.isCrossModuleStructInitSelf() && TheMemory.hasDummyElement()) {
     Type selfTy = TheMemory.getASTType();
-    const StructDecl *theStruct = selfTy->getStructOrBoundGenericStruct();
+    const StructDecl *theStruct = selfTy->getStructDecl();
     assert(theStruct);
 
     bool fullyUnitialized;
@@ -2292,6 +2336,64 @@ bool LifetimeChecker::diagnoseReturnWithoutInitializingStoredProperties(
     noteUninitializedMembers(Use);
   }
 
+  return true;
+}
+
+std::optional<SILLocation>
+LifetimeChecker::getUninitializedExplicitReturnLocation(
+    const DIMemoryUse &Use) {
+  auto *block = Use.Inst->getParent();
+  auto isUninitializedExplicitReturn = [&](SILInstruction *inst) {
+    return inst->getLoc().is<ReturnLocation>() &&
+           getAnyUninitializedMemberAtInst(inst, Use.FirstElement,
+                                           Use.NumElements) != -1;
+  };
+
+  if (isUninitializedExplicitReturn(block->getTerminator()))
+    return block->getTerminator()->getLoc();
+
+  for (auto *predecessor : block->getPredecessorBlocks()) {
+    auto *terminator = predecessor->getTerminator();
+    if (isUninitializedExplicitReturn(terminator))
+      return terminator->getLoc();
+  }
+
+  return std::nullopt;
+}
+
+bool LifetimeChecker::diagnoseMissingNilInFailableInitializer(
+    const DIMemoryUse &Use) {
+  // SIL functions parsed from a .sil file and top-level code have no decl
+  // context, so this has to be checked before asking for the decl.
+  auto *DC = F.getDeclContext();
+  if (!DC)
+    return false;
+
+  auto *ctor = dyn_cast_or_null<ConstructorDecl>(DC->getAsDecl());
+  if (!ctor || !ctor->isFailable())
+    return false;
+
+  // Only diagnose when the failure is reached through an explicit return that
+  // leaves stored properties uninitialized. Any other use before initialization
+  // keeps its own, more precise diagnostic.
+  auto returnLoc = getUninitializedExplicitReturnLocation(Use);
+  if (!returnLoc)
+    return false;
+
+  if (!shouldEmitError(Use.Inst))
+    return false;
+
+  // The diagnostic has to be flushed before the notes are emitted: notes are
+  // held back while another diagnostic is in flight, and they refer to storage
+  // that does not outlive noteUninitializedMembers().
+  {
+    auto diag = diagnose(Module, *returnLoc,
+                         diag::return_from_failable_init_without_nil);
+    if (auto *returnStmt = returnLoc->getAsASTNode<ReturnStmt>())
+      diag.fixItInsertAfter(returnStmt->getEndLoc(), " nil");
+  }
+
+  noteUninitializedMembers(Use);
   return true;
 }
 
@@ -2316,6 +2418,9 @@ void LifetimeChecker::handleLoadUseFailure(const DIMemoryUse &Use,
     emitSelfConsumedDiagnostic(Inst);
     return;
   }
+
+  if (diagnoseMissingNilInFailableInitializer(Use))
+    return;
   
   // If this is a load with a single user that is a return (and optionally a
   // retain_value for non-trivial structs/enums), then this is a return in the
@@ -2353,7 +2458,7 @@ void LifetimeChecker::handleLoadUseFailure(const DIMemoryUse &Use,
       }
     }
   }
-  
+
   // If this is a copy_addr into the 'self' argument, and the memory object is a
   // rootself struct/enum or a non-delegating initializer, then we're looking at
   // the implicit "return self" in an address-only initializer.  Emit a specific
@@ -2367,6 +2472,24 @@ void LifetimeChecker::handleLoadUseFailure(const DIMemoryUse &Use,
                                                             Use)) {
         return;
       }
+    }
+  }
+
+  // Check if the superclass initializer is called
+  // in an failable initializer of a class that inherits from another class.
+  if (auto *EI = dyn_cast<EnumInst>(Inst)) {
+    if (isFailableInitReturnUseOfEnum(EI) && TheMemory.isNonRootClassSelf()) {
+      if (!shouldEmitError(Inst)) return;
+      if (!SuperInitDone) {
+        diagnose(Module, Inst->getLoc(),
+                 diag::superselfinit_not_called_before_return,
+                 (unsigned)TheMemory.isDelegatingInit());
+      } else {
+        diagnose(Module, Inst->getLoc(),
+                 diag::return_from_init_without_initing_stored_properties);
+        noteUninitializedMembers(Use);
+      }
+      return;
     }
   }
 
@@ -2734,7 +2857,7 @@ void LifetimeChecker::processUninitializedRelease(SILInstruction *Release,
     // SILGen ensures that this is unconditionally initialized, so we
     // don't need to track it specially.
     if (!TheMemory.isDelegatingInit()) {
-      auto classDecl = TheMemory.getASTType().getClassOrBoundGenericClass();
+      auto classDecl = TheMemory.getASTType().getClassDecl();
       if (classDecl && classDecl->isRootDefaultActor()) {
           emitDefaultActorDestroy(B, Loc, Pointer);
       }
@@ -3619,6 +3742,7 @@ AvailabilitySet LifetimeChecker::getLivenessAtInst(SILInstruction *Inst,
   // the elements we are looking for.
   if (getBlockInfo(InstBB).HasNonLoadUse) {
     for (auto BBI = Inst->getIterator(), E = InstBB->begin(); BBI != E;) {
+      ++NumInstScansDuringLivenessQueries;
       --BBI;
       SILInstruction *TheInst = &*BBI;
 

@@ -18,11 +18,12 @@
 #include "Relation.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/GenericSignature.h"
-#include "swift/AST/ParameterList.h"
 #include "swift/AST/ProtocolConformance.h"
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/Basic/Assertions.h"
 #include "swift/Sema/ConstraintSystem.h"
+#include "swift/Sema/Subtyping.h"
+#include "swift/Sema/TypeVariableType.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Support/Compiler.h"
 
@@ -174,9 +175,13 @@ bool ConstraintSystem::worseThanBestSolution() const {
     return false;
 
   if (isDebugMode()) {
-    llvm::errs().indent(solverState->getCurrentIndent())
-        << "(solution " << CurrentScore << " is worse than the best solution "
-        << solverState->BestScore <<")\n";
+    auto &log = llvm::errs();
+    log.indent(solverState->getCurrentIndent())
+        << "(solution";
+    CurrentScore.print(log);
+    log << " is worse than the best solution";
+    solverState->BestScore->print(log);
+    log <<")\n";
   }
 
   return true;
@@ -481,22 +486,109 @@ static bool isDeclAsSpecializedAs(DeclContext *dc, ValueDecl *decl1,
                                   ValueDecl *decl2,
                                   bool isDynamicOverloadComparison = false,
                                   bool allowMissingConformances = true,
+                                  bool ignoreExecutionSemantics = false,
                                   bool debugMode = false) {
   return evaluateOrDefault(decl1->getASTContext().evaluator,
                            CompareDeclSpecializationRequest{
                                dc, decl1, decl2, isDynamicOverloadComparison,
-                               allowMissingConformances, debugMode},
+                               allowMissingConformances,
+                               ignoreExecutionSemantics, debugMode},
                            false);
+}
+
+/// Determine whether each declaration is as "specialized" as the other.
+///
+/// A plain closure parameter is more specialized than one with execution
+/// semantics, since a plain closure can be passed to either. When execution
+/// semantics are all that keep both declarations from being as specialized as
+/// the other, though, they're ignored. This way adopting execution semantics in
+/// one overload doesn't make it ambiguous with another, such as an `async`
+/// overload that still takes a plain closure.
+static std::pair<bool, bool>
+compareDeclSpecialization(DeclContext *dc, ValueDecl *decl1, ValueDecl *decl2,
+                          bool isDynamicOverloadComparison = false,
+                          bool allowMissingConformances = true,
+                          bool debugMode = false) {
+  auto compare = [&](bool ignoreExecutionSemantics) {
+    return std::make_pair(
+        isDeclAsSpecializedAs(dc, decl1, decl2, isDynamicOverloadComparison,
+                              allowMissingConformances,
+                              ignoreExecutionSemantics, debugMode),
+        isDeclAsSpecializedAs(dc, decl2, decl1, isDynamicOverloadComparison,
+                              allowMissingConformances,
+                              ignoreExecutionSemantics, debugMode));
+  };
+
+  auto hasExecutionSemantics = [](ValueDecl *decl) {
+    return decl->getInterfaceType().findIf([](Type type) {
+      auto *fnType = type->getAs<AnyFunctionType>();
+      return fnType && fnType->hasCalledAtMostOnceSemantics();
+    });
+  };
+
+  auto result = compare(/*ignoreExecutionSemantics=*/false);
+  if (!result.first && !result.second &&
+      (hasExecutionSemantics(decl1) || hasExecutionSemantics(decl2)))
+    result = compare(/*ignoreExecutionSemantics=*/true);
+  return result;
+}
+
+namespace {
+
+/// Matches array of function parameters to candidate inputs,
+/// which can be anything suitable (e.g., parameters, arguments).
+///
+/// It claims inputs sequentially and tries to pair between an input
+/// and the next appropriate parameter. The detailed matching behavior
+/// of each pair is specified by a custom function (i.e., pairMatcher).
+/// It considers variadic and defaulted arguments when forming proper
+/// input-parameter pairs; however, other information like label and
+/// type information is not directly used here. It can be implemented
+/// in the custom function when necessary.
+class InputMatcher {
+  size_t NumSkippedParameters;
+  const ParameterListInfo &ParamInfo;
+  const ArrayRef<AnyFunctionType::Param> Params;
+
+public:
+  enum Result {
+    /// The specified inputs are successfully matched.
+    IM_Succeeded,
+    /// There are input(s) left unclaimed while all parameters are matched.
+    IM_HasUnclaimedInput,
+    /// There are parateter(s) left unmatched while all inputs are claimed.
+    IM_HasUnmatchedParam,
+    /// Custom pair matcher function failure.
+    IM_CustomPairMatcherFailed,
+  };
+
+  InputMatcher(const ArrayRef<AnyFunctionType::Param> params,
+               const ParameterListInfo &paramInfo);
+
+  /// Matching a given array of inputs.
+  ///
+  /// \param numInputs The number of inputs.
+  /// \param pairMatcher Custom matching behavior of an input-parameter pair.
+  /// \return the matching result.
+  Result
+  match(int numInputs,
+        std::function<bool(unsigned inputIdx, unsigned paramIdx)> pairMatcher);
+
+  size_t getNumSkippedParameters() const { return NumSkippedParameters; }
+};
+
 }
 
 bool CompareDeclSpecializationRequest::evaluate(
     Evaluator &eval, DeclContext *dc, ValueDecl *decl1, ValueDecl *decl2,
     bool isDynamicOverloadComparison, bool allowMissingConformances,
-    bool debugMode) const {
+    bool ignoreExecutionSemantics, bool debugMode) const {
   auto &C = decl1->getASTContext();
   ConstraintSystemOptions options;
   if (debugMode)
     options |= ConstraintSystemFlags::DebugConstraints;
+  if (ignoreExecutionSemantics)
+    options |= ConstraintSystemFlags::IgnoreExecutionSemanticsMismatch;
   // Construct a constraint system to compare the two declarations.
   ConstraintSystem cs(dc, options);
   if (cs.isDebugMode()) {
@@ -506,6 +598,8 @@ bool CompareDeclSpecializationRequest::evaluate(
     decl2->print(llvm::errs());
     llvm::errs() << "\n(isDynamicOverloadComparison: ";
     llvm::errs() << isDynamicOverloadComparison;
+    llvm::errs() << ", ignoreExecutionSemantics: ";
+    llvm::errs() << ignoreExecutionSemantics;
     llvm::errs() << ")\n";
   }
 
@@ -533,8 +627,13 @@ bool CompareDeclSpecializationRequest::evaluate(
   // A non-generic declaration is more specialized than a generic declaration.
   if (auto func1 = dyn_cast<AbstractFunctionDecl>(decl1)) {
     auto func2 = cast<AbstractFunctionDecl>(decl2);
-    if (func1->hasGenericParamList() != func2->hasGenericParamList())
-      return completeResult(func2->hasGenericParamList());
+    bool func1IsGeneric =
+        func1->hasGenericParamList() && !isGenericOnlyOverThrownType(func1);
+    bool func2IsGeneric =
+        func2->hasGenericParamList() && !isGenericOnlyOverThrownType(func2);
+
+    if (func1IsGeneric != func2IsGeneric)
+      return completeResult(func2IsGeneric);
   }
 
   if (auto subscript1 = dyn_cast<SubscriptDecl>(decl1)) {
@@ -580,7 +679,8 @@ bool CompareDeclSpecializationRequest::evaluate(
   //      x.i // ensure ambiguous.
   //    }
   //
-  if (C.isLanguageModeAtLeast(5) && !isDynamicOverloadComparison) {
+  if (C.isLanguageModeAtLeast(LanguageMode::v5) &&
+      !isDynamicOverloadComparison) {
     auto inProto1 = isa<ProtocolDecl>(outerDC1);
     auto inProto2 = isa<ProtocolDecl>(outerDC2);
     if (inProto1 != inProto2)
@@ -687,6 +787,21 @@ bool CompareDeclSpecializationRequest::evaluate(
                      cast<ProtocolDecl>(outerDC1)->getDeclaredInterfaceType(),
                      locator);
     break;
+  }
+
+  // throws vs. typed throws. We are calling decl2 by passing parameters from
+  // decl1 as arguments, decl1 is affectively a context for decl2 call, let's
+  // see if that's well-formed in presence of typed throws.
+  if (isa<AbstractFunctionDecl>(decl1) && isa<AbstractFunctionDecl>(decl2)) {
+    auto thrownError1 =
+        openedType1->castTo<FunctionType>()->getEffectiveThrownErrorType();
+    auto thrownError2 =
+        openedType2->castTo<FunctionType>()->getEffectiveThrownErrorType();
+
+    if (thrownError1 && thrownError2) {
+      cs.addConstraint(ConstraintKind::Subtype, *thrownError2, *thrownError1,
+                       locator);
+    }
   }
 
   bool fewerEffectiveParameters = false;
@@ -807,6 +922,20 @@ bool CompareDeclSpecializationRequest::evaluate(
           fewerEffectiveParameters = true;
         }
 
+        // The adjusted type of an autoclosure parameter is its result type, so
+        // compare the execution semantics of the autoclosures separately.
+        if (!ignoreExecutionSemantics && param1.isAutoClosure() &&
+            param2.isAutoClosure()) {
+          auto semantics1 = param1.getPlainType()
+                                ->castTo<FunctionType>()
+                                ->getExecutionSemantics();
+          auto semantics2 = param2.getPlainType()
+                                ->castTo<FunctionType>()
+                                ->getExecutionSemantics();
+          if (!canConvertExecutionSemantics(semantics1, semantics2))
+            return false;
+        }
+
         Type paramType1 = getAdjustedParamType(param1);
         Type paramType2 = getAdjustedParamType(param2);
 
@@ -880,8 +1009,7 @@ bool CompareDeclSpecializationRequest::evaluate(
 Comparison TypeChecker::compareDeclarations(DeclContext *dc,
                                             ValueDecl *decl1,
                                             ValueDecl *decl2){
-  bool decl1Better = isDeclAsSpecializedAs(dc, decl1, decl2);
-  bool decl2Better = isDeclAsSpecializedAs(dc, decl2, decl1);
+  auto [decl1Better, decl2Better] = compareDeclSpecialization(dc, decl1, decl2);
 
   if (decl1Better == decl2Better)
     return Comparison::Unordered;
@@ -923,10 +1051,20 @@ static Type getStrippedType(Type type, ASTContext &ctx) {
           break;
         }
       }
-      auto newExtInfo = funcType->getExtInfo().withRepresentation(
-          AnyFunctionType::Representation::Swift);
+      auto yields = funcType->getYields();
+      SmallVector<AnyFunctionType::Yield, 1> newYields;
+      for (auto yield : yields) {
+        newYields.emplace_back(getStrippedType(yield.getType(), ctx),
+                               yield.getFlags());
+      }
+      auto extInfo = funcType->getExtInfo();
+      auto representation = extInfo.hasContext()
+                                ? AnyFunctionType::Representation::Swift
+                                : AnyFunctionType::Representation::Thin;
+      auto newExtInfo = extInfo.withRepresentation(representation);
       return FunctionType::get(
-          newParams, getStrippedType(funcType->getResult(), ctx), newExtInfo);
+        newParams, newYields,
+        getStrippedType(funcType->getResult(), ctx), newExtInfo);
     }
 
     return std::nullopt;
@@ -1082,7 +1220,7 @@ SolutionCompareResult ConstraintSystem::compareSolutions(
   bool isVarAndNotProtocol2 = false;
 
   auto getWeight = [&](ConstraintLocator *locator) -> unsigned {
-    if (auto *anchor = locator->getAnchor().dyn_cast<Expr *>()) {
+    if (auto *anchor = dyn_cast_if_present<Expr *>(locator->getAnchor())) {
       auto weight = cs.getExprDepth(anchor);
       if (weight)
         return *weight + 1;
@@ -1247,20 +1385,14 @@ SolutionCompareResult ConstraintSystem::compareSolutions(
         choice2.getKind() == OverloadChoiceKind::DeclViaDynamic;
 
     // Determine whether one declaration is more specialized than the other.
-    bool firstAsSpecializedAs = false;
-    bool secondAsSpecializedAs = false;
-    if (isDeclAsSpecializedAs(cs.DC, decl1, decl2, isDynamicOverloadComparison,
-                              /*allowMissingConformances=*/false,
-                              cs.isDebugMode())) {
+    auto [firstAsSpecializedAs, secondAsSpecializedAs] =
+        compareDeclSpecialization(
+            cs.DC, decl1, decl2, isDynamicOverloadComparison,
+            /*allowMissingConformances=*/false, cs.isDebugMode());
+    if (firstAsSpecializedAs)
       score1 += weight;
-      firstAsSpecializedAs = true;
-    }
-    if (isDeclAsSpecializedAs(cs.DC, decl2, decl1, isDynamicOverloadComparison,
-                              /*allowMissingConformances=*/false,
-                              cs.isDebugMode())) {
+    if (secondAsSpecializedAs)
       score2 += weight;
-      secondAsSpecializedAs = true;
-    }
 
     // If each is as specialized as the other, and both are constructors,
     // check the constructor kind.
@@ -1283,9 +1415,9 @@ SolutionCompareResult ConstraintSystem::compareSolutions(
                 ctor2->getResultInterfaceType());
             
             if (!resType1->isEqual(resType2)) {
-              if (TypeChecker::isSubtypeOf(resType1, resType2, cs.DC)) {
+              if (canConvertTo(cs.CC, resType1, resType2)) {
                 score1 += weight;
-              } else if (TypeChecker::isSubtypeOf(resType2, resType1, cs.DC)) {
+              } else if (canConvertTo(cs.CC, resType2, resType1)) {
                 score2 += weight;
               }
             }
@@ -1376,7 +1508,7 @@ SolutionCompareResult ConstraintSystem::compareSolutions(
     // compatibility under Swift 4 mode by ensuring we don't introduce any new
     // ambiguities. This will become a more general "is more specialised" rule
     // in Swift 5 mode.
-    if (!cs.getASTContext().isLanguageModeAtLeast(5) &&
+    if (!cs.getASTContext().isLanguageModeAtLeast(LanguageMode::v5) &&
         choice1.getKind() != OverloadChoiceKind::DeclViaDynamic &&
         choice2.getKind() != OverloadChoiceKind::DeclViaDynamic &&
         isa<VarDecl>(decl1) && isa<VarDecl>(decl2)) {
@@ -1490,8 +1622,7 @@ SolutionCompareResult ConstraintSystem::compareSolutions(
 
     // If either of the types have holes or unresolved type variables, we can't
     // compare them. `isSubtypeOf` cannot be used with solver-allocated types.
-    if (type1->hasTypeVariableOrPlaceholder() ||
-        type2->hasTypeVariableOrPlaceholder()) {
+    if (type1->hasTypeVariableOrHole() || type2->hasTypeVariableOrHole()) {
       identical = false;
       continue;
     }
@@ -1548,14 +1679,14 @@ SolutionCompareResult ConstraintSystem::compareSolutions(
     // Post-1.0, we'll need to remove this hack in favor of richer constraint
     // declarations.
     if (!(score1 || score2)) {
-      if (auto nominalType2 = type2->getNominalOrBoundGenericNominal()) {
+      if (auto nominalType2 = type2->getNominalDecl()) {
         if ((nominalType2->getName() ==
              cs.getASTContext().Id_OptionalNilComparisonType)) {
           ++score2;
         }
       }
 
-      if (auto nominalType1 = type1->getNominalOrBoundGenericNominal()) {
+      if (auto nominalType1 = type1->getNominalDecl()) {
         if ((nominalType1->getName() ==
              cs.getASTContext().Id_OptionalNilComparisonType)) {
           ++score1;
@@ -1586,7 +1717,8 @@ SolutionCompareResult ConstraintSystem::compareSolutions(
   // All other things being equal, apply the Swift 4.1 compatibility hack for
   // preferring var members in concrete types over a protocol requirement
   // (see the comment above for the rationale of this hack).
-  if (!cs.getASTContext().isLanguageModeAtLeast(5) && score1 == score2) {
+  if (!cs.getASTContext().isLanguageModeAtLeast(LanguageMode::v5) &&
+      score1 == score2) {
     score1 += isVarAndNotProtocol1;
     score2 += isVarAndNotProtocol2;
   }

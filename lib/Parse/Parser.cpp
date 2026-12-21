@@ -22,20 +22,13 @@
 #include "swift/AST/PrettyStackTrace.h"
 #include "swift/AST/SourceFile.h"
 #include "swift/AST/TypeCheckRequests.h"
-#include "swift/Basic/Assertions.h"
-#include "swift/Basic/Defer.h"
 #include "swift/Basic/SourceManager.h"
 #include "swift/Parse/IDEInspectionCallbacks.h"
 #include "swift/Parse/Lexer.h"
-#include "swift/Parse/ParseDeclName.h"
 #include "swift/Parse/ParseSILSupport.h"
 #include "swift/Subsystems.h"
 #include "swift/SymbolGraphGen/SymbolGraphOptions.h"
-#include "clang/Basic/DarwinSDKInfo.h"
-#include "llvm/ADT/PointerUnion.h"
 #include "llvm/ADT/Twine.h"
-#include "llvm/Support/Compiler.h"
-#include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/SaveAndRestore.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -156,10 +149,6 @@ void Parser::performIDEInspectionSecondPassImpl(
 
   DeclContext *DC = info.ParentContext;
 
-  // Forget about the fact that we may have already computed local
-  // discriminators.
-  Context.evaluator.clearCachedOutput(LocalDiscriminatorsRequest{DC});
-
   // Clear any ASTScopes that were expanded.
   SF.clearScope();
 
@@ -176,7 +165,7 @@ void Parser::performIDEInspectionSecondPassImpl(
     parseExprOrStmt(Result);
     if (!Result.isNull()) {
       auto Brace = BraceStmt::create(Context, StartLoc, Result, Tok.getLoc());
-      TLCD->setBody(Brace);
+      TLCD->setBody(Brace, /*resetDiscriminators*/ true);
     }
     break;
   }
@@ -333,6 +322,7 @@ static LexerMode sourceFileKindToLexerMode(SourceFileKind kind) {
     case swift::SourceFileKind::Main:
     case swift::SourceFileKind::MacroExpansion:
     case swift::SourceFileKind::DefaultArgument:
+    case swift::SourceFileKind::SyntheticMacro:
       return LexerMode::Swift;
   }
   llvm_unreachable("covered switch");
@@ -340,7 +330,11 @@ static LexerMode sourceFileKindToLexerMode(SourceFileKind kind) {
 
 Parser::Parser(unsigned BufferID, SourceFile &SF, SILParserStateBase *SIL,
                PersistentParserState *PersistentState)
-    : Parser(BufferID, SF, &SF.getASTContext().Diags, SIL, PersistentState) {}
+    : Parser(BufferID, SF,
+             SF.shouldSuppressParserDiagnostics()
+                 ? nullptr
+                 : &SF.getASTContext().Diags,
+             SIL, PersistentState) {}
 
 Parser::Parser(unsigned BufferID, SourceFile &SF, DiagnosticEngine *LexerDiags,
                SILParserStateBase *SIL, PersistentParserState *PersistentState)
@@ -478,7 +472,13 @@ public:
 
 Parser::Parser(std::unique_ptr<Lexer> Lex, SourceFile &SF,
                SILParserStateBase *SIL, PersistentParserState *PersistentState)
-    : SourceMgr(SF.getASTContext().SourceMgr), Diags(SF.getASTContext().Diags),
+    : SourceMgr(SF.getASTContext().SourceMgr),
+      Diags(SF.shouldSuppressParserDiagnostics()
+                ? SuppressedDiagQueue
+                      .emplace(SF.getASTContext().Diags,
+                               /*emitOnDestruction=*/false)
+                      .getDiags()
+                : SF.getASTContext().Diags),
       SF(SF), L(Lex.release()), SIL(SIL), CurDeclContext(&SF),
       Context(SF.getASTContext()),
       TokReceiver(SF.shouldCollectTokens()
@@ -602,7 +602,7 @@ SourceLoc Parser::consumeAttributeLParen() {
   SourceLoc LastTokenEndLoc = getEndOfPreviousLoc();
   if (LastTokenEndLoc != Tok.getLoc() && !isInSILMode()) {
     diagnose(LastTokenEndLoc, diag::attr_extra_whitespace_before_lparen)
-        .warnUntilLanguageMode(6);
+        .warnUntilLanguageMode(LanguageMode::v6);
   }
   return consumeToken(tok::l_paren);
 }
@@ -618,7 +618,7 @@ bool Parser::isAtAttributeLParen(bool isCustomAttr) {
   if (!Tok.isFollowingLParen())
     return false;
 
-  if (Context.isLanguageModeAtLeast(6)) {
+  if (Context.isLanguageModeAtLeast(LanguageMode::v6)) {
     // No-space '(' are always arguments.
     if (getEndOfPreviousLoc() == Tok.getLoc())
       return true;
@@ -1023,7 +1023,7 @@ bool Parser::parseMatchingToken(tok K, SourceLoc &TokLoc, DiagRef ErrorDiag,
 }
 
 bool Parser::parseUnsignedInteger(unsigned &Result, SourceLoc &Loc,
-                                  DiagRef D) {
+                                  DiagRef D, bool justChecking) {
   auto IntTok = Tok;
   if (parseToken(tok::integer_literal, Loc, D))
     return true;
@@ -1193,7 +1193,6 @@ struct ParserUnit::Implementation {
   CASOptions CASOpts;
   SerializationOptions SerializationOpts;
   DiagnosticEngine Diags;
-  std::optional<clang::DarwinSDKInfo> SDKInfo;
   ASTContext &Ctx;
   SourceManager &SM;
   unsigned BufferID;
@@ -1206,7 +1205,7 @@ struct ParserUnit::Implementation {
         SILOpts(SILOptions()), Diags(SM),
         Ctx(*ASTContext::get(LangOpts, TypeCheckerOpts, SILOpts, SearchPathOpts,
                              clangImporterOpts, symbolGraphOpts, CASOpts,
-                             SerializationOpts, SM, Diags, SDKInfo)),
+                             SerializationOpts, SM, Diags)),
         SM(SM), BufferID(BufferID) {
     registerParseRequestFunctions(Ctx.evaluator);
 

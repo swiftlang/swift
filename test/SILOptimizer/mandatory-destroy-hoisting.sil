@@ -233,9 +233,96 @@ bb2:
   br bb1
 }
 
+sil @coro : $@yield_once @convention(thin) () -> @yields @inout Int
+
+// CHECK-LABEL: sil [ossa] @non_overlapping_coroutine_scope :
+// CHECK:         fix_lifetime
+// CHECK-NEXT:    destroy_value %0
+// CHECK:         begin_apply
+// CHECK:       } // end sil function 'non_overlapping_coroutine_scope'
+sil [ossa] @non_overlapping_coroutine_scope : $@convention(thin) (@owned String) -> () {
+bb0(%0 : @owned $String):
+  fix_lifetime %0
+  %1 = function_ref @coro : $@yield_once @convention(thin) () -> @yields @inout Int
+  (%2, %3) = begin_apply %1() : $@yield_once @convention(thin) () -> @yields @inout Int
+  end_apply %3 as $()
+  destroy_value %0
+  %r = tuple ()
+  return %r
+}
+
+// A `modify`/`read` accessor coroutine can hold a formal access open across the yield. That access is
+// not visible as begin_access/end_access in the caller, so the destroy must not be hoisted into the
+// begin_apply/end_apply scope.
+// CHECK-LABEL: sil [ossa] @overlapping_coroutine_scope :
+// CHECK:         end_apply
+// CHECK-NEXT:    destroy_value %4
+// CHECK:       } // end sil function 'overlapping_coroutine_scope'
+sil [ossa] @overlapping_coroutine_scope : $@convention(thin) (@owned String) -> () {
+bb0(%0 : @owned $String):
+  %1 = function_ref @coro : $@yield_once @convention(thin) () -> @yields @inout Int
+  (%2, %token) = begin_apply %1() : $@yield_once @convention(thin) () -> @yields @inout Int
+  %3 = move_value %0
+  fix_lifetime %3
+  end_apply %token as $()
+  destroy_value %3
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @overlapping_coroutine_scope_abort :
+// CHECK:       bb1:
+// CHECK-NEXT:    end_apply
+// CHECK-NEXT:    destroy_value %4
+// CHECK:       bb2:
+// CHECK-NEXT:    abort_apply
+// CHECK-NEXT:    destroy_value %4
+// CHECK:       } // end sil function 'overlapping_coroutine_scope_abort'
+sil [ossa] @overlapping_coroutine_scope_abort : $@convention(thin) (@owned String) -> () {
+bb0(%0 : @owned $String):
+  %1 = function_ref @coro : $@yield_once @convention(thin) () -> @yields @inout Int
+  (%2, %token) = begin_apply %1() : $@yield_once @convention(thin) () -> @yields @inout Int
+  %3 = move_value %0
+  fix_lifetime %3
+  cond_br undef, bb1, bb2
+bb1:
+  end_apply %token as $()
+  destroy_value %3
+  br bb3
+bb2:
+  abort_apply %token
+  destroy_value %3
+  br bb3
+bb3:
+  %r = tuple ()
+  return %r
+}
+
+// An access scope and a coroutine scope which make each other overlapping.
+// CHECK-LABEL: sil [ossa] @interleaved_coroutine_and_access_scope :
+// CHECK:         end_apply
+// CHECK-NEXT:    end_access %6
+// CHECK-NEXT:    destroy_value %4
+// CHECK:       } // end sil function 'interleaved_coroutine_and_access_scope'
+sil [ossa] @interleaved_coroutine_and_access_scope : $@convention(thin) (@owned String) -> () {
+bb0(%0 : @owned $String):
+  %1 = function_ref @coro : $@yield_once @convention(thin) () -> @yields @inout Int
+  (%2, %token) = begin_apply %1() : $@yield_once @convention(thin) () -> @yields @inout Int
+  %3 = move_value %0
+  fix_lifetime %3
+  %5 = begin_access [modify] [dynamic] undef : $*Int
+  end_apply %token as $()
+  end_access %5
+  destroy_value %3
+  %r = tuple ()
+  return %r
+}
+
 // CHECK-LABEL: sil [ossa] @dead_end_block :
 // CHECK:       bb0(%0 : @owned $String):
 // CHECK-NEXT:    destroy_value %0
+// CHECK:       bb2:
+// CHECK-NEXT:    unreachable
 // CHECK:       } // end sil function 'dead_end_block'
 sil [ossa] @dead_end_block : $@convention(thin) (@owned String) -> () {
 bb0(%0 : @owned $String):
@@ -246,12 +333,17 @@ bb1:
   %r = tuple ()
   return %r
 bb2:
+  destroy_value [dead_end] %0
   unreachable
 }
 
 // CHECK-LABEL: sil [ossa] @dead_end_block_with_use :
 // CHECK:       bb1:
 // CHECK-NEXT:    destroy_value %0
+// CHECK:       bb2:
+// CHECK-NEXT:    fix_lifetime %0
+// CHECK-NEXT:    destroy_value [dead_end] %0
+// CHECK-NEXT:    debug_step
 // CHECK:       } // end sil function 'dead_end_block_with_use'
 sil [ossa] @dead_end_block_with_use : $@convention(thin) (@owned String) -> () {
 bb0(%0 : @owned $String):
@@ -263,6 +355,8 @@ bb1:
   return %r
 bb2:
   fix_lifetime %0
+  debug_step
+  destroy_value [dead_end] %0
   unreachable
 }
 
@@ -282,26 +376,68 @@ bb1:
   return %r
 bb2:
   fix_lifetime %1
+  end_borrow %1
+  destroy_value [dead_end] %0
+  unreachable
+}
+
+// CHECK-LABEL: sil [ossa] @deadend_vs_not_deadend :
+// CHECK:       bb1:
+// CHECK-NEXT:    fix_lifetime
+// CHECK-NEXT:    destroy_value %0
+// CHECK-NEXT:    debug_step
+// CHECK:       bb2:
+// CHECK-NEXT:    destroy_value [dead_end] %0
+// CHECK-NEXT:    debug_step
+// CHECK:       } // end sil function 'deadend_vs_not_deadend'
+sil [ossa] @deadend_vs_not_deadend : $@convention(thin) (@owned String) -> () {
+bb0(%0 : @owned $String):
+  cond_br undef, bb1, bb2
+bb1:
+  fix_lifetime %0
+  debug_step
+  destroy_value %0
+  %r = tuple ()
+  return %r
+bb2:
+  debug_step
+  destroy_value [dead_end] %0
+  unreachable
+}
+
+// CHECK-LABEL: sil [ossa] @only_deadend :
+// CHECK:       bb0(%0 : @owned $String):
+// CHECK-NEXT:    destroy_value [dead_end] %0
+// CHECK-NEXT:    debug_step
+// CHECK:       } // end sil function 'only_deadend'
+sil [ossa] @only_deadend : $@convention(thin) (@owned String) -> () {
+bb0(%0 : @owned $String):
+  debug_step
+  destroy_value [dead_end] %0
   unreachable
 }
 
 // CHECK-LABEL: sil [ossa] @dead_end_with_no_destroy :
 // CHECK:       bb0(%0 : @owned $String):
 // CHECK-NEXT:    fix_lifetime
+// CHECK-NEXT:    destroy_value [dead_end] %0
 // CHECK-NEXT:    unreachable
 // CHECK:       } // end sil function 'dead_end_with_no_destroy'
 sil [ossa] @dead_end_with_no_destroy : $@convention(thin) (@owned String) -> () {
 bb0(%0 : @owned $String):
   fix_lifetime %0
+  destroy_value [dead_end] %0
   unreachable
 }
 
 // CHECK-LABEL: sil [ossa] @dead_end_with_no_use :
 // CHECK:       bb0(%0 : @owned $String):
+// CHECK-NEXT:    destroy_value [dead_end] %0
 // CHECK-NEXT:    unreachable
 // CHECK:       } // end sil function 'dead_end_with_no_use'
 sil [ossa] @dead_end_with_no_use : $@convention(thin) (@owned String) -> () {
 bb0(%0 : @owned $String):
+  destroy_value [dead_end] %0
   unreachable
 }
 
@@ -476,3 +612,102 @@ bb0(%0 : @owned $C):
   %10 = tuple ()
   return %10
 }
+
+protocol P: AnyObject {}
+
+// Debug value instructions may exist after a destroy_value (to be cleaned up later,
+// by the kill-invalid-debug-values pass)
+// Those instructions should not extend the liverange of the value.
+
+// CHECK-LABEL: sil [ossa] @switch_enum_payload_only_debug_uses :
+// CHECK:       bb1([[PAYLOAD:%[0-9]+]] : @owned $String):
+// CHECK-NEXT:    destroy_value [[PAYLOAD]]
+// CHECK-NEXT:    debug_value [[PAYLOAD]]
+// CHECK:       } // end sil function 'switch_enum_payload_only_debug_uses'
+sil [ossa] @switch_enum_payload_only_debug_uses : $@convention(thin) (@owned Optional<String>) -> () {
+bb0(%0 : @owned $Optional<String>):
+  switch_enum %0, case #Optional.some!enumelt: bb1, case #Optional.none!enumelt: bb2
+
+bb1(%2 : @owned $String):
+  destroy_value %2
+  debug_value %2, let, name "x"
+  br bb3
+
+bb2:
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @type_dependent_operand_outside_liverange :
+// CHECK:       bb2:
+// CHECK-NEXT:    destroy_value %2
+// CHECK:       } // end sil function 'type_dependent_operand_outside_liverange'
+sil [ossa] @type_dependent_operand_outside_liverange : $@convention(thin) (@in_guaranteed any P) -> () {
+
+bb0(%0 : $*any P):
+  %1 = load [copy] %0
+  %2 = open_existential_ref %1 to $@opened(1, any P) Self
+  cond_br undef, bb1, bb2
+
+bb1:
+  %4 = alloc_stack $@opened(1, any P) Self
+  store %2 to [init] %4
+  %6 = apply undef<@opened(1, any P) Self>(%4) : $@convention(thin) <τ_0_0 where τ_0_0 : P> (@in τ_0_0) -> ()
+  dealloc_stack %4
+  br bb3
+
+bb2:
+  destroy_value %2
+  br bb3
+
+bb3:
+  %11 = tuple ()
+  return %11
+}
+
+struct AccessorSelf {
+  var c: C
+}
+
+sil @make_accessor_self : $@convention(thin) () -> @owned AccessorSelf
+sil @mutate_accessor_of_object_self : $@convention(method) (@guaranteed AccessorSelf) -> @inout Builtin.Int64
+
+// The address result of a mutate accessor is an interior pointer of its object self. Don't hoist the destroy of
+// self above a write through the result.
+//
+// CHECK-LABEL: sil [ossa] @write_through_mutate_accessor_result :
+// CHECK:         [[S:%.*]] = apply {{%[0-9]+}}() : $@convention(thin) () -> @owned AccessorSelf
+// CHECK:         [[A:%.*]] = apply {{%[0-9]+}}([[S]])
+// CHECK-NEXT:    store %0 to [trivial] [[A]]
+// CHECK-NEXT:    destroy_value [[S]]
+// CHECK:       } // end sil function 'write_through_mutate_accessor_result'
+sil [ossa] @write_through_mutate_accessor_result : $@convention(thin) (Builtin.Int64) -> () {
+bb0(%0 : $Builtin.Int64):
+  %1 = function_ref @make_accessor_self : $@convention(thin) () -> @owned AccessorSelf
+  %2 = apply %1() : $@convention(thin) () -> @owned AccessorSelf
+  %3 = function_ref @mutate_accessor_of_object_self : $@convention(method) (@guaranteed AccessorSelf) -> @inout Builtin.Int64
+  %4 = apply %3(%2) : $@convention(method) (@guaranteed AccessorSelf) -> @inout Builtin.Int64
+  store %0 to [trivial] %4
+  destroy_value %2
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil public_external [ossa] @dont_optimize_deserialized_functions :
+// CHECK:         fix_lifetime
+// CHECK-NEXT:    debug_step
+// CHECK-NEXT:    destroy_value %0
+// CHECK-NEXT:    tuple
+// CHECK:       } // end sil function 'dont_optimize_deserialized_functions'
+sil public_external [ossa] @dont_optimize_deserialized_functions : $@convention(thin) (@owned String) -> () {
+bb0(%0 : @owned $String):
+  fix_lifetime %0
+  debug_step
+  destroy_value %0
+  %r = tuple ()
+  return %r
+}
+

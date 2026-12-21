@@ -171,6 +171,16 @@ template <typename Runtime> struct TargetValueWitnessTable {
     return flags.isBitwiseTakable();
   }
 
+  /// Is this type bitwise-borrowable?
+  bool isBitwiseBorrowable() const {
+    return flags.isBitwiseBorrowable();
+  }
+
+  /// Is this type '@_addressableForDependencies'?
+  bool isAddressableForDependencies() const {
+    return flags.isAddressableForDependencies();
+  }
+
   /// Return the size of this type.  Unlike in C, this has not been
   /// padded up to the alignment; that value is maintained as
   /// 'stride'.
@@ -235,9 +245,9 @@ template <class Runtime>
 struct TargetEnumValueWitnessTable : TargetValueWitnessTable<Runtime> {
 #define WANT_ONLY_ENUM_VALUE_WITNESSES
 #define VALUE_WITNESS(LOWER_ID, UPPER_ID) \
-  ValueWitnessTypes::LOWER_ID LOWER_ID;
+  typename TargetValueWitnessTypes<Runtime>::LOWER_ID LOWER_ID;
 #define FUNCTION_VALUE_WITNESS(LOWER_ID, UPPER_ID, RET, PARAMS) \
-  ValueWitnessTypes::LOWER_ID LOWER_ID;
+  typename TargetValueWitnessTypes<Runtime>::LOWER_ID LOWER_ID;
 
 #include "swift/ABI/ValueWitness.def"
 

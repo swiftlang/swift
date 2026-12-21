@@ -311,7 +311,9 @@ ConcreteContraction::substTypeParameterRec(Type type, Position position) const {
     lookupConcreteNestedType(*substBaseType, memberType->getName(), concreteDecls);
 
     auto *typeDecl = findBestConcreteNestedType(concreteDecls);
-    if (typeDecl == nullptr) {
+    if (typeDecl == nullptr ||
+        (isa<GenericTypeDecl>(typeDecl) &&
+         cast<GenericTypeDecl>(typeDecl)->isGenericOrUnboundTypeAlias())) {
       // The base type doesn't contain a member type with this name, in which
       // case the requirement remains unsubstituted.
       if (Debug) {
@@ -438,7 +440,9 @@ ConcreteContraction::substRequirement(const Requirement &req) const {
     auto substFirstType = substTypeParameter(firstType, Position::Other);
     if (!substFirstType->isTypeParameter() &&
         !substFirstType->satisfiesClassConstraint() &&
-        req.getLayoutConstraint()->isClass()) {
+        !substFirstType->satisfiesObjectReferenceConstraint() &&
+        (req.getLayoutConstraint()->isClass() ||
+         req.getLayoutConstraint()->isObjectReference())) {
       // If the concrete type doesn't satisfy the layout constraint, produce
       // a better diagnostic and only substitute the parent type by pretending
       // we have a same-type requirement here.
@@ -451,6 +455,7 @@ ConcreteContraction::substRequirement(const Requirement &req) const {
                        req.getLayoutConstraint());
   }
   }
+  llvm_unreachable("covered switch");
 }
 
 bool ConcreteContraction::

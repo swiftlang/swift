@@ -23,6 +23,7 @@ target_compile_options(swiftGlibc PRIVATE
   "SHELL:-Xfrontend -empty-abi-descriptor"
   "SHELL:-Xfrontend -prespecialize-generic-metadata"
   "SHELL:-Xfrontend -require-explicit-availability=ignore"
+  "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xfrontend -enable-sil-opaque-values>"
   "SHELL:-library-level api")
 
 install(TARGETS swiftGlibc
@@ -32,4 +33,3 @@ install(TARGETS swiftGlibc
   RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 emit_swift_interface(swiftGlibc)
 install_swift_interface(swiftGlibc)
-embed_manifest(swiftGlibc)

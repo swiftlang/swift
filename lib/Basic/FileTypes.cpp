@@ -10,11 +10,8 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/FileTypes.h"
 
-#include "swift/Strings.h"
-#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/ErrorHandling.h"
 
@@ -60,6 +57,10 @@ ID file_types::lookupTypeForExtension(StringRef Ext) {
 // Compute the file type from filename. This handles the lookup for extensions
 // with multiple dots, like `.private.swiftinterface` correctly.
 ID file_types::lookupTypeFromFilename(StringRef Filename) {
+  // stdin is treated as a Swift input
+  if (Filename == "-")
+    return TY_Swift;
+
   StringRef MaybeExt = Filename;
   // Search from leftmost `.`, return the first match or till all dots are
   // consumed.
@@ -113,10 +114,12 @@ bool file_types::isTextual(ID Id) {
   case file_types::TY_SwiftOverlayFile:
   case file_types::TY_JSONDependencies:
   case file_types::TY_JSONArguments:
+  case file_types::TY_JSONPolyglotAST:
   case file_types::TY_SwiftABIDescriptor:
   case file_types::TY_SwiftAPIDescriptor:
   case file_types::TY_ConstValues:
   case file_types::TY_SymbolGraphFile:
+  case file_types::TY_SARIFDiagnostics:
     return true;
   case file_types::TY_Image:
   case file_types::TY_Object:
@@ -181,6 +184,7 @@ bool file_types::isAfterLLVM(ID Id) {
   case file_types::TY_SwiftModuleSummaryFile:
   case file_types::TY_SwiftOverlayFile:
   case file_types::TY_SerializedDiagnostics:
+  case file_types::TY_SARIFDiagnostics:
   case file_types::TY_ClangModuleFile:
   case file_types::TY_SwiftDeps:
   case file_types::TY_ExternalSwiftDeps:
@@ -196,6 +200,7 @@ bool file_types::isAfterLLVM(ID Id) {
   case file_types::TY_PackageSwiftModuleInterfaceFile:
   case file_types::TY_JSONDependencies:
   case file_types::TY_JSONArguments:
+  case file_types::TY_JSONPolyglotAST:
   case file_types::TY_IndexUnitOutputPath:
   case file_types::TY_SwiftABIDescriptor:
   case file_types::TY_SwiftAPIDescriptor:
@@ -245,6 +250,7 @@ bool file_types::isPartOfSwiftCompilation(ID Id) {
   case file_types::TY_SwiftOverlayFile:
   case file_types::TY_SwiftModuleSummaryFile:
   case file_types::TY_SerializedDiagnostics:
+  case file_types::TY_SARIFDiagnostics:
   case file_types::TY_ClangModuleFile:
   case file_types::TY_SwiftDeps:
   case file_types::TY_ExternalSwiftDeps:
@@ -258,6 +264,7 @@ bool file_types::isPartOfSwiftCompilation(ID Id) {
   case file_types::TY_BitstreamOptRecord:
   case file_types::TY_JSONDependencies:
   case file_types::TY_JSONArguments:
+  case file_types::TY_JSONPolyglotAST:
   case file_types::TY_IndexUnitOutputPath:
   case file_types::TY_SwiftABIDescriptor:
   case file_types::TY_SwiftAPIDescriptor:
@@ -278,6 +285,7 @@ bool file_types::isPartOfSwiftCompilation(ID Id) {
 bool file_types::isProducedFromDiagnostics(ID Id) {
   switch (Id) {
   case file_types::TY_SerializedDiagnostics:
+  case file_types::TY_SARIFDiagnostics:
   case file_types::TY_SwiftFixIt:
   case file_types::TY_CachedDiagnostics:
     return true;
@@ -322,6 +330,7 @@ bool file_types::isProducedFromDiagnostics(ID Id) {
   case file_types::TY_BitstreamOptRecord:
   case file_types::TY_JSONDependencies:
   case file_types::TY_JSONArguments:
+  case file_types::TY_JSONPolyglotAST:
   case file_types::TY_IndexUnitOutputPath:
   case file_types::TY_SwiftABIDescriptor:
   case file_types::TY_SwiftAPIDescriptor:

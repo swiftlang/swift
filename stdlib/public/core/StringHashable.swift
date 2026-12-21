@@ -20,7 +20,7 @@ extension String: Hashable {
   ///   of this instance.
   public func hash(into hasher: inout Hasher) {
     if _fastPath(self._guts.isNFCFastUTF8) {
-      unsafe self._guts.withFastUTF8 {
+      self._guts.withFastUTF8 {
         unsafe hasher.combine(bytes: UnsafeRawBufferPointer($0))
       }
       hasher.combine(0xFF as UInt8) // terminator
@@ -46,9 +46,22 @@ extension StringProtocol {
 extension _StringGutsSlice {
   @_effects(releasenone) @inline(never) // slow-path
   internal func _normalizedHash(into hasher: inout Hasher) {
-    if self.isNFCFastUTF8 {
-      unsafe self.withFastUTF8 {
-        unsafe hasher.combine(bytes: UnsafeRawBufferPointer($0))
+    func fastNFCCheck() -> Bool {
+      var isNFCQC = true
+      var prevCCC: UInt8 = 0
+      _fastNFCCheck(&isNFCQC, &prevCCC)
+      return isNFCQC
+    }
+
+    if self.isFastUTF8 {
+      if self.isNFCFastUTF8 || fastNFCCheck() {
+        unsafe self.withFastUTF8 {
+          unsafe hasher.combine(bytes: UnsafeRawBufferPointer($0))
+        }
+      } else {
+        _withNFCCodeUnitsByScalar {
+          hasher.combine($0)
+        }
       }
     } else {
       _withNFCCodeUnits {

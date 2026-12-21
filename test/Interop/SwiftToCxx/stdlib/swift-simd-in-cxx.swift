@@ -6,13 +6,13 @@
 // RUN: %target-interop-build-clangxx -std=gnu++20 -fobjc-arc -c -x objective-c++-header %t/UseSIMD.h -o %t/o.o
 
 // REQUIRES: objc_interop
-// REQUIRES: rdar157848231
+// REQUIRES: sdk_min_version_26
 
 import simd
 
 public func swiftThingScalar(a: Float) {}
 
-public func swiftThingSIMD(a: float3) {
+public func swiftThingSIMD(a: float3) { // expected-warning {{'float3' is deprecated: Use SIMD3<Float>}}
     print(a)
 }
 
@@ -20,8 +20,8 @@ public func swiftThingSIMD2(a: simd_float3) {
     print(a)
 }
 
-public func swiftThingSIMD3() -> float3 {
-    float3(4, 5, 6)
+public func swiftThingSIMD3() -> float3 { // expected-warning {{'float3' is deprecated: Use SIMD3<Float>}}
+    float3(4, 5, 6) // expected-warning {{'float3' is deprecated: Use SIMD3<Float>}}
 }
 
 public func swiftThingSIMD4() -> simd_float3 {

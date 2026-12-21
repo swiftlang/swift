@@ -35,6 +35,28 @@
 
 namespace swift {
 
+/// Used as the default UnderlyingAllocator below; only ever instantiated in
+/// hosted builds (Embedded Swift always supplies an explicit allocator that
+/// goes through the platform abstraction layer instead, e.g. TaskPrivate.h's
+/// SwiftGlobalAllocator), so it's fine for this to remain incomplete when
+/// __STDC_HOSTED__ is false.
+class MallocFreeAllocator;
+
+#if __STDC_HOSTED__
+/// malloc/free-based allocator to be used with the StackAllocator to allocate
+/// the slabs themselves.
+class MallocFreeAllocator {
+public:
+  void *allocateGlobal(size_t size, size_t alignMask) {
+    return malloc(size);
+  }
+
+  void deallocateGlobal(void* ptr, size_t size, size_t alignMask) {
+    free(ptr);
+  }
+};
+#endif
+
 /// A bump-pointer allocator that obeys a stack discipline.
 ///
 /// StackAllocator performs fast allocation and deallocation of memory by
@@ -64,9 +86,12 @@ namespace swift {
 ///   returns true - the slab allocator is used
 /// This function MUST return the same value throughout the lifetime the stack
 /// allocator.
+///
+/// UnderlyingAllocator 
 template <size_t SlabCapacity, Metadata *SlabMetadataPtr,
-          typename SlabAllocatorConfiguration>
-class StackAllocator {
+          typename SlabAllocatorConfiguration,
+          typename UnderlyingAllocator = MallocFreeAllocator>
+class StackAllocator: public UnderlyingAllocator {
 private:
 
   struct Allocation;
@@ -89,7 +114,7 @@ private:
 #if defined(_MSC_VER)
   [[msvc::no_unique_address]]
 #elif defined(__clang__)
-  [[clang::no_unique_address]]
+  [[no_unique_address]]
 #endif
   SlabAllocatorConfiguration configuration;
 
@@ -273,7 +298,11 @@ private:
 
     size_t capacity = std::max(SlabCapacity,
                                Allocation::includingHeader(size));
-    void *slabBuffer = malloc(Slab::includingHeader(capacity));
+    // The payload handed out of a slab lives at `this + headerSize()`, and
+    // headerSize() is rounded up to `alignment` (MaximumAlignment), so the slab
+    // buffer itself must be `alignment`-aligned for the payload to be aligned.
+    void *slabBuffer = this->allocateGlobal(Slab::includingHeader(capacity),
+                                            std::max(alignof(Slab), alignment) - 1);
     Slab *newSlab = ::new (slabBuffer) Slab(capacity);
     if (slab)
       slab->next = newSlab;
@@ -292,7 +321,10 @@ private:
       Slab *next = slab->next;
       freedCapacity += slab->capacity;
       slab->clearMetadata();
-      free(slab);
+      // Must match the alignMask used to allocate the slab in
+      // getSlabForAllocation, so the runtime picks the same free path
+      this->deallocateGlobal(slab, slab->capacity,
+                             std::max(alignof(Slab), alignment) - 1);
       numAllocatedSlabs--;
       slab = next;
     }
@@ -303,6 +335,12 @@ public:
   /// Construct a StackAllocator without a pre-allocated first slab.
   StackAllocator()
       : firstSlab(nullptr), firstSlabIsPreallocated(false),
+        numAllocatedSlabs(0), configuration() {}
+
+  /// Construct a StackAllocator given an underlying allocator.
+  StackAllocator(const UnderlyingAllocator &underlying)
+      : UnderlyingAllocator(underlying),
+        firstSlab(nullptr), firstSlabIsPreallocated(false),
         numAllocatedSlabs(0), configuration() {}
 
   /// Construct a StackAllocator with a pre-allocated first slab.
@@ -335,6 +373,15 @@ public:
     return Slab::headerSize();
   }
 
+  /// The number of bytes an allocation of \p size takes up in a slab,
+  /// including the allocation header and the overhead for guardAllocations.
+  static size_t slabCapacityForAllocation(size_t size) {
+    if (guardAllocations)
+      size += sizeof(uintptr_t);
+    return Allocation::includingHeader(
+        llvm::alignTo(size, llvm::Align(alignment)));
+  }
+
   /// Allocate a memory buffer of \p size.
   void *alloc(size_t size) {
     if (guardAllocations)
@@ -350,7 +397,7 @@ public:
     // getting folded into its enableSlabAllocator() call, and the fast path
     // where `slab` is non-null ends up with no extra conditionals at all.
     if (SWIFT_UNLIKELY(!slab))
-      return malloc(size);
+      return this->allocateGlobal(size, alignment - 1);
 
     Allocation *allocation = slab->allocate(alignedSize, lastAllocation);
     lastAllocation = allocation;
@@ -364,7 +411,8 @@ public:
     if (SWIFT_UNLIKELY(!lastAllocation ||
                        lastAllocation->getAllocatedMemory() != ptr)) {
       if (!configuration.enableSlabAllocator())
-        return free(ptr);
+        return this->deallocateGlobal(ptr, -1, 0);
+
       SWIFT_FATAL_ERROR(0, "freed pointer was not the last allocation");
     }
 

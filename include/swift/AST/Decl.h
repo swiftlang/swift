@@ -34,6 +34,7 @@
 #include "swift/AST/Import.h"
 #include "swift/AST/Initializer.h"
 #include "swift/AST/LayoutConstraint.h"
+#include "swift/AST/LookupKinds.h"
 #include "swift/AST/LifetimeAnnotation.h"
 #include "swift/AST/ProtocolConformanceOptions.h"
 #include "swift/AST/ReferenceCounting.h"
@@ -43,6 +44,7 @@
 #include "swift/AST/TypeResolutionStage.h"
 #include "swift/AST/TypeWalker.h"
 #include "swift/AST/Types.h"
+#include "swift/AST/YieldList.h"
 #include "swift/Basic/ArrayRefView.h"
 #include "swift/Basic/Compiler.h"
 #include "swift/Basic/Debug.h"
@@ -64,9 +66,11 @@ class PointerAuthQualifier;
 } // end namespace clang
 
 namespace swift {
+  struct AbstractTypeLayout;
   enum class AccessSemantics : unsigned char;
   class AccessorDecl;
   class ApplyExpr;
+  class AvailabilityQuery;
   class AvailabilityRange;
   class AvailabilityDomain;
   class GenericEnvironment;
@@ -76,6 +80,7 @@ namespace swift {
   class ASTPrinter;
   class ASTWalker;
   enum class BuiltinMacroKind: uint8_t;
+  enum class CodeGenerationModel: uint8_t;
   class ConstructorDecl;
   class DestructorDecl;
   class DiagnosticEngine;
@@ -99,7 +104,6 @@ namespace swift {
   class MacroDefinition;
   class ModuleDecl;
   class NamedPattern;
-  enum NLOptions : unsigned;
   class EnumCaseDecl;
   class EnumElementDecl;
   class ParameterList;
@@ -217,7 +221,7 @@ enum class DescriptiveDeclKind : uint8_t {
   OpaqueVarType,
   Macro,
   MacroExpansion,
-  Using,
+  FileDefault,
   BorrowAccessor,
   MutateAccessor,
   YieldingBorrowAccessor,
@@ -282,16 +286,6 @@ enum class MemberwiseInitKind {
   /// initialized variables. This only exists for migration purposes, and will
   /// be removed in a future language mode.
   Compatibility
-};
-
-enum class UsingSpecifier : uint8_t {
-  MainActor,
-  Nonisolated,
-  LastSpecifier = Nonisolated,
-};
-enum : unsigned {
-  NumUsingSpecifierBits =
-      countBitsUsed(static_cast<unsigned>(UsingSpecifier::LastSpecifier))
 };
 
 /// Diagnostic printing of \c SelfAccessKind.
@@ -470,15 +464,11 @@ protected:
     /// Whether 'static' or 'class' was used.
     StaticSpelling : 2,
 
-    : NumPadBits,
-
     /// The number of pattern binding declarations.
     NumPatternEntries : 16
   );
   
   SWIFT_INLINE_BITFIELD_FULL(EnumCaseDecl, Decl, 32,
-    : NumPadBits,
-
     /// The number of tail-allocated element pointers.
     NumElements : 32
   );
@@ -505,12 +495,16 @@ protected:
     IsStatic : 1
   );
 
-  SWIFT_INLINE_BITFIELD(VarDecl, AbstractStorageDecl, 2+1+1+1+1+1+1+1,
+  SWIFT_INLINE_BITFIELD(VarDecl, AbstractStorageDecl, 2+1+1+1+1+1+1+1+1,
     /// Encodes whether this is a 'let' binding.
     Introducer : 2,
 
     /// Whether this declaration captures the 'self' param under the same name.
     IsSelfParamCapture : 1,
+
+    /// Whether this declaration represents a `sending` capture i.e.
+    /// `[sending x]` where `x` is this declaration.
+    IsSendingCapture : 1,
 
     /// Whether this is a property used in expressions in the debugger.
     /// It is up to the debugger to instruct SIL how to access this variable.
@@ -639,15 +633,16 @@ protected:
   SWIFT_INLINE_BITFIELD_EMPTY(TypeDecl, ValueDecl);
 
   SWIFT_INLINE_BITFIELD_FULL(GenericTypeParamDecl, TypeDecl, 16+16+3+1,
-    Depth : 16,
-    Index : 16,
     ParamKind : 3,
 
     /// Whether this generic parameter represents an opaque type.
-    IsOpaqueType : 1
+    IsOpaqueType : 1,
+
+    Depth : 16,
+    Index : 16
   );
 
-  SWIFT_INLINE_BITFIELD_FULL(AssociatedTypeDecl, TypeDecl, 1,
+  SWIFT_INLINE_BITFIELD(AssociatedTypeDecl, TypeDecl, 1,
     /// Whether we have computed the default type.
     IsDefaultDefinitionTypeComputed : 1
   );
@@ -661,7 +656,7 @@ protected:
     IsDebuggerAlias : 1
   );
 
-  SWIFT_INLINE_BITFIELD(NominalTypeDecl, GenericTypeDecl, 1+1+1,
+  SWIFT_INLINE_BITFIELD(NominalTypeDecl, GenericTypeDecl, 1+1+1+1+1+1+1,
     /// Whether we have already added implicitly-defined initializers
     /// to this declaration.
     AddedImplicitInitializers : 1,
@@ -670,7 +665,19 @@ protected:
     HasLazyConformances : 1,
 
     /// Whether this nominal type is having its semantic members resolved.
-    IsComputingSemanticMembers : 1
+    IsComputingSemanticMembers : 1,
+
+    /// Whether we've computed HasDestructor.
+    HasDestructorComputed : 1,
+
+    /// Whether we have a user-defined deinit.
+    HasDestructor : 1,
+
+    /// Whether this type exposes a foreign type that Swift code must not use.
+    NoExposedUnusableForeignTypes : 1,
+
+    /// Whether this type is known to have no scope parameters.
+    NoScopeParams : 1
   );
 
   SWIFT_INLINE_BITFIELD_FULL(ProtocolDecl, NominalTypeDecl, 1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+8,
@@ -721,8 +728,6 @@ protected:
     /// Whether we've computed the protocol requirements list yet.
     ProtocolRequirementsValid : 1,
 
-    : NumPadBits,
-
     /// If this is a compiler-known protocol, this will be a KnownProtocolKind
     /// value, plus one. Otherwise, it will be 0.
     KnownProtocol : 8 // '8' for speed. This only needs 6.
@@ -750,16 +755,17 @@ protected:
     IsActor : 1
   );
 
-  SWIFT_INLINE_BITFIELD(StructDecl, NominalTypeDecl, 1 + 1 + 1,
-                        /// True if this struct has storage for fields that
-                        /// aren't accessible in Swift.
-                        HasUnreferenceableStorage : 1,
-                        /// True if this struct is imported from C++ and does
-                        /// not have trivial value witness functions.
-                        IsCxxNonTrivial : 1,
-                        /// True if this struct is imported from C and has
-                        /// address diversified ptrauth qualified field.
-                        IsNonTrivialPtrAuth : 1);
+  SWIFT_INLINE_BITFIELD(StructDecl, NominalTypeDecl, 1+1+1,
+    /// True if this struct has storage for fields that
+    /// aren't accessible in Swift.
+    HasUnreferenceableStorage : 1,
+    /// True if this struct is imported from C++ and does
+    /// not have trivial value witness functions.
+    IsCxxNonTrivial : 1,
+    /// True if this struct is imported from C and has
+    /// address diversified ptrauth qualified field.
+    IsNonTrivialPtrAuth : 1
+  );
 
   SWIFT_INLINE_BITFIELD(EnumDecl, NominalTypeDecl, 2+1+1,
     /// True if the enum has cases and at least one case has associated values.
@@ -778,7 +784,7 @@ protected:
     HasLazyUnderlyingSubstitutions : 1
   );
 
-  SWIFT_INLINE_BITFIELD(ModuleDecl, TypeDecl, 1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+8,
+  SWIFT_INLINE_BITFIELD(ModuleDecl, TypeDecl, 1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+2+8+1+2,
     /// If the module is compiled as static library.
     StaticLibrary : 1,
 
@@ -849,8 +855,15 @@ protected:
     /// Whether this module has enabled strict memory safety checking.
     StrictMemorySafety : 1,
 
-    /// Whether this module uses deferred code generation in Embedded Swift.
-    DeferredCodeGen : 1
+    /// The code generation model used by this module.
+    CodeGenModel : 2,
+
+    /// Whether this module was compile with "aggressive" CMO i.e
+    /// the flag: -cross-module-optimization.
+    AggressiveCMOEnabled : 1,
+
+    /// The stored library level from deserialized module data (LibraryLevel).
+    StoredLibraryLevel : 2
   );
 
   SWIFT_INLINE_BITFIELD(PrecedenceGroupDecl, Decl, 1+2,
@@ -866,10 +879,6 @@ protected:
 
     /// The number of elements in this path.
     NumPathElements : 8
-  );
-
-  SWIFT_INLINE_BITFIELD(UsingDecl, Decl, NumUsingSpecifierBits,
-    Specifier : NumUsingSpecifierBits
   );
 
   SWIFT_INLINE_BITFIELD(ExtensionDecl, Decl, 4+1,
@@ -888,6 +897,11 @@ protected:
   SWIFT_INLINE_BITFIELD(MissingMemberDecl, Decl, 1+2,
     NumberOfFieldOffsetVectorEntries : 1,
     NumberOfVTableEntries : 2
+  );
+
+  SWIFT_INLINE_BITFIELD(TopLevelCodeDecl, Decl, 1,
+    /// Whether we've assigned discriminators for the body.
+    HasBodyDiscriminators : 1
   );
 
   } Bits;
@@ -1023,7 +1037,7 @@ public:
 
   LLVM_READONLY
   DeclContext *getDeclContext() const {
-    if (auto dc = Context.dyn_cast<DeclContext *>())
+    if (auto dc = dyn_cast<DeclContext *>(Context))
       return dc;
 
     return getDeclContextForModule();
@@ -1045,10 +1059,25 @@ public:
   LLVM_READONLY
   ModuleDecl *getModuleContextForNameLookup() const;
 
+  /// Retrieve every module in which this declaration would be found by name
+  /// lookup queries. A Cxx `namespace` can be declared in more than one Clang
+  /// module and is found through each of them. For any other declaration, the
+  /// only result is `getModuleContextForNameLookup()`.
+  void
+  getModuleContextsForNameLookup(SmallVectorImpl<ModuleDecl *> &modules) const;
+
+  /// Retrieve the module whose import governs access to this declaration.
+  ///
+  /// Members of a Cxx `namespace` reside in the Clang header module, but are
+  /// governed by the import of the Clang module that declares them. A Cxx
+  /// `namespace` can span several Clang modules, so no single import governs
+  /// it, and the result for it is `getModuleContext()`.
+  ModuleDecl *getModuleContextForImportAccess() const;
+
   /// getASTContext - Return the ASTContext that this decl lives in.
   LLVM_READONLY
   ASTContext &getASTContext() const {
-    if (auto dc = Context.dyn_cast<DeclContext *>())
+    if (auto dc = dyn_cast<DeclContext *>(Context))
       return dc->getASTContext();
 
     return *cast<ASTContext *>(Context);
@@ -1083,6 +1112,11 @@ public:
   /// including attributes that are generated as the result of member
   /// attribute macro expansion.
   DeclAttributes getSemanticAttrs() const;
+
+  /// If this is a top-level value declaration or extension, materialize any
+  /// applicable file-level `using` defaults onto this declaration. Otherwise do
+  /// nothing.
+  void applyFileDefaults();
 
   /// Set this declaration's attributes to the specified attribute list,
   /// applying any post-processing logic appropriate for attributes parsed
@@ -1120,6 +1154,39 @@ public:
   /// @_neverEmitIntoClient.
   bool isNeverEmittedIntoClient() const;
 
+  /// Compute the code generation model that is required for this declaration.
+  ///
+  /// This function applies the limitations of the compilation model to
+  /// determine if there's a code generation model that *must* be used for the
+  /// given declaration. For example, generic declarations must be
+  /// `@export(implementation)` in Embedded Swift, because it does not support
+  /// unspecialized generics.
+  std::optional<CodeGenerationModel>
+  getRequiredCodeGenerationModel() const;
+
+  /// Compute the code generation model that was explicitly requested for
+  /// this declaration.
+  ///
+  /// This function queries attributes relevant to the code generation
+  /// model (@export, @inlinable, etc.) but does not apply defaults based
+  /// on Embedded Swift or feature flags.
+  std::optional<CodeGenerationModel>
+  getExplicitCodeGenerationModel() const;
+
+  /// Compute the code generation model for the declaration, combining the
+  /// explicitly-specified information from attributes with defaults
+  /// based on Embedded Swift or feature flags.
+  CodeGenerationModel
+  getEffectiveCodeGenerationModel() const;
+
+  /// Determine the section into which this declaration should be placed,
+  /// based on an explicit `@section` attribute or the inference rules for
+  /// `@section`.
+  ///
+  /// \returns the name of the section, or \c std::nullopt if this declaration
+  /// belongs in the platform-appropriate default section.
+  std::optional<StringRef> getSection() const;
+
   using AuxiliaryDeclCallback = llvm::function_ref<void(Decl *)>;
 
   /// Iterate over the auxiliary declarations for this declaration,
@@ -1130,10 +1197,19 @@ public:
   ///
   /// When \p visitFreestandingExpanded is true (the default), this will also
   /// visit the declarations produced by a freestanding macro expansion.
-  void visitAuxiliaryDecls(
-      AuxiliaryDeclCallback callback,
-      bool visitFreestandingExpanded = true
-  ) const;
+  ///
+  /// When \p visitExtensions is true (currently `false` by default), this
+  /// will also visit the top-level extensions for any expanded extension
+  /// macros. Use this with care since in an ASTWalker it would cause a
+  /// non-source-order walk.
+  ///
+  /// When \p recursive is true (`false` by default), the auxiliary
+  /// declarations of each visited auxiliary declaration are visited as well,
+  /// immediately after the auxiliary declaration itself.
+  void visitAuxiliaryDecls(AuxiliaryDeclCallback callback,
+                           bool visitFreestandingExpanded = true,
+                           bool visitExtensions = false,
+                           bool recursive = false) const;
 
   using MacroCallback = llvm::function_ref<void(CustomAttr *, MacroDecl *)>;
 
@@ -1142,10 +1218,24 @@ public:
   /// declaration.
   void forEachAttachedMacro(MacroRole role, MacroCallback) const;
 
+  /// Attach a compiler-synthesized \p macro to this declaration via an implicit
+  /// custom attribute.
+  ///
+  /// Unlike a source-written macro attribute, the attribute is bound directly
+  /// to \p macro (which is typically not discoverable by name lookup), and the
+  /// names \p macro introduces for the given \p role are registered so that
+  /// unqualified lookup finds its expansion.
+  void attachInternalMacro(MacroDecl *macro, MacroRole role);
+
   /// Retrieve the discriminator for the given custom attribute that names
   /// an attached macro.
   unsigned getAttachedMacroDiscriminator(DeclBaseName macroName, MacroRole role,
                                          const CustomAttr *attr) const;
+
+  /// If this declaration was produced by expanding a macro, retrieve the
+  /// declaration that the macro expansion originated from. Returns \c nullptr
+  /// if this declaration is not part of a macro expansion.
+  Decl *getMacroExpansionOriginatingDecl() const;
 
   /// Returns the resolved type for the give custom attribute attached to this
   /// declaration.
@@ -1171,6 +1261,19 @@ public:
 
   /// Returns true if the decl has a valid and active `@backDeployed` attribute.
   bool isBackDeployed() const;
+
+  /// Whether this declaration, nested in a back-deployed type, is annotated
+  /// as only available within \p backDeployedRange, where the type's defining
+  /// module provides the type, on the primary target or on the target variant.
+  /// Such a declaration isn't back-deployed along with the type.
+  bool isOnlyAvailableWithinBackDeployedRange(
+      AvailabilityRange backDeployedRange, bool forTargetVariant = false) const;
+
+  /// The query that determines at runtime whether the original of this
+  /// back-deployed declaration is available, accounting for both the primary
+  /// target and the target variant, or \c std::nullopt if this declaration
+  /// isn't back-deployed.
+  std::optional<AvailabilityQuery> getBackDeploymentAvailabilityQuery() const;
 
   /// Returns the starting location of the entire declaration.
   SourceLoc getStartLoc() const { return getSourceRange().Start; }
@@ -1213,6 +1316,9 @@ public:
   /// constructed from a serialized module.
   bool isInMacroExpansionInContext() const;
 
+  /// Returns whether this declaration comes from expanding a synthetic macro.
+  bool isFromSyntheticMacroExpansion() const;
+
   /// Whether this declaration is within a macro expansion relative to
   /// its decl context, and the macro was attached to a node imported from clang.
   bool isInMacroExpansionFromClangHeader() const;
@@ -1223,6 +1329,9 @@ public:
   /// It is an error to call this on a type that does not have either an
   /// *ApplicationMain or an main attribute.
   ArtificialMainKind getArtificialMainKind() const;
+
+  /// Returns true if this can support borrow/mutate accessors.
+  bool canSupportBorrowAccessors() const;
 
   SWIFT_DEBUG_DUMP;
   SWIFT_DEBUG_DUMPER(dump(const char *filename));
@@ -1276,11 +1385,25 @@ public:
   void setHoisted(bool hoisted = true) { Bits.Decl.Hoisted = hoisted; }
 
   /// Whether this declaration predates the introduction of concurrency.
+  ///
+  /// An inferred `@preconcurrency` is only seen if the actor isolation has
+  /// already been computed; use \c preconcurrencyIncludingInferred() when the
+  /// answer must not depend on that.
   bool preconcurrency() const;
+
+  /// Like \c preconcurrency(), but computes the actor isolation first, so an
+  /// inferred `@preconcurrency` is always seen. This can be cyclic if called
+  /// while computing the isolation or interface type of this declaration.
+  bool preconcurrencyIncludingInferred() const;
 
   /// Query whether this declaration was explicitly declared to be safe or
   /// unsafe.
   ExplicitSafety getExplicitSafety() const;
+
+  /// Whether uses of this declaration must be acknowledged with the 'unsafe'
+  /// keyword even when strict memory safety checking is disabled, i.e. whether
+  /// it was marked '@unsafe(always)'.
+  bool isAlwaysUnsafe() const;
 
 private:
   bool isUnsafeComputed() const {
@@ -1358,6 +1481,13 @@ public:
     return getClangNodeImpl().getAsMacro();
   }
 
+  /// Returns true if there is a Clang decl from which this declaration was
+  /// synthesized and that declaration was annotated as deprecated. This is
+  /// useful for distinguishing whether the source declaration was deprecated
+  /// independently of the availability of imported Swift declaration, which
+  /// may be different according to ClangImporter rules.
+  bool isClangDeclDeprecated() const;
+
   /// If this is the Swift implementation of a declaration imported from ObjC,
   /// returns the imported declaration. (If there are several, only the main
   /// class body will be returned.) Otherwise return \c nullptr.
@@ -1372,7 +1502,10 @@ public:
 
   /// If this is the Swift implementation of a declaration imported from ObjC,
   /// returns the imported declarations. (There may be several for a main class
-  /// body; if so, the first will be the class itself.) Otherwise return an empty list.
+  /// body; if so, the first will be the class itself. There may also be
+  /// several for an `@implementation` function whose foreign name resolves to
+  /// overloads it could equally implement; that is diagnosed as ambiguous.)
+  /// Otherwise return an empty list.
   ///
   /// \seeAlso ExtensionDecl::isObjCInterface()
   llvm::TinyPtrVector<Decl *> getAllImplementedObjCDecls() const;
@@ -1424,8 +1557,10 @@ public:
 
   AvailabilityRange getAvailabilityForLinkage() const;
 
-  /// Whether this declaration or one of its outer contexts has the
-  /// @_weakLinked attribute.
+  /// Whether this declaration or one of its outer contexts must be weak linked
+  /// regardless of the deployment target. This is the case if it has the
+  /// @_weakLinked attribute, if it is unavailable, or if it is introduced in a
+  /// dynamic custom availability domain.
   bool isAlwaysWeakImported() const;
 
   /// Whether this declaration is weak-imported from the given module,
@@ -1708,6 +1843,9 @@ public:
   /// extensions, protocols and certain type aliases.
   GenericParamList *getParsedGenericParams() const;
 
+  /// Whether this context has generic parameters written in source.
+  bool hasParsedGenericParamList() const { return getParsedGenericParams(); }
+
   /// Determine whether this context has generic parameters
   /// of its own.
   ///
@@ -1936,6 +2074,9 @@ public:
   bool isNonisolated() const {
     return getOptions().contains(ProtocolConformanceFlags::Nonisolated);
   }
+  bool isReparented() const {
+    return getOptions().contains(ProtocolConformanceFlags::Reparented);
+  }
 
   TypeExpr *getGlobalActorIsolationType() const {
     return globalActorIsolationType;
@@ -2119,6 +2260,12 @@ public:
   SourceRange getBraces() const { return Braces; }
   void setBraces(SourceRange braces) { Braces = braces; }
 
+  /// Whether this is a protocol metatype extension (`extension P.Protocol`).
+  /// Derived from the extended type representation for parsed extensions, or
+  /// from the extended type (the protocol metatype `(any P).Type`) for a
+  /// deserialized or synthesized extension that has no representation.
+  bool isMetatypeExtension() const;
+
   bool hasBeenBound() const { return ExtendedNominal.getInt(); }
 
   void setExtendedNominal(NominalTypeDecl *n) {
@@ -2155,6 +2302,7 @@ public:
   /// Repr would not be available if the extension was been loaded
   /// from a serialized module.
   TypeRepr *getExtendedTypeRepr() const { return ExtendedTypeRepr; }
+  void setExtendedTypeRepr(TypeRepr *repr) { ExtendedTypeRepr = repr; }
                               
   /// Retrieve the set of protocols that this type inherits (i.e,
   /// explicitly conforms to).
@@ -2251,6 +2399,8 @@ public:
   /// conformed to otherwise.
   std::optional<InvertibleProtocolKind>
   isAddingConformanceToInvertible() const;
+
+  bool isForReparenting() const;
 
   /// If this extension represents an imported Objective-C category, returns the
   /// category's name. Otherwise returns the empty identifier.
@@ -2636,6 +2786,13 @@ public:
   /// Returns the typechecked binding entry at the given index.
   const PatternBindingEntry *getCheckedPatternBindingEntry(unsigned i) const;
 
+  /// Returns the typechecked pattern at the given index, if any.
+  Pattern *getCheckedPattern(unsigned i) const {
+    if (auto *entry = getCheckedPatternBindingEntry(i))
+      return entry->getPattern();
+    return nullptr;
+  }
+
   /// Clean up walking the initializers for the pattern
   class InitIterator {
 
@@ -2704,15 +2861,19 @@ public:
   Expr *getInit(unsigned i) const {
     return getPatternList()[i].getInit();
   }
-  Expr *getExecutableInit(unsigned i) const {
-    return getPatternList()[i].getExecutableInit();
-  }
+  bool hasSingleVarConstantFoldedInit() const;
+  Expr *getExecutableInit(unsigned i) const;
   Expr *getOriginalInit(unsigned i) const {
     return getPatternList()[i].getOriginalInit();
   }
 
   SourceRange getOriginalInitRange(unsigned i) const {
     return getPatternList()[i].getOriginalInitRange();
+  }
+
+  /// Retrieve the SourceRange for the pattern binding entry at a given index.
+  SourceRange getEntrySourceRange(unsigned i) const {
+    return getPatternList()[i].getSourceRange();
   }
 
   void setInit(unsigned i, Expr *E) {
@@ -2879,14 +3040,29 @@ class TopLevelCodeDecl : public DeclContext, public Decl {
   BraceStmt *Body;
   SourceLoc getLocFromSource() const { return getStartLoc(); }
   friend class Decl;
+
+  // Caching for BodyDiscriminatorsRequest.
+  friend class BodyDiscriminatorsRequest;
+  bool bodyHasDiscriminators() const {
+    return Bits.TopLevelCodeDecl.HasBodyDiscriminators;
+  }
+  void setBodyHasDiscriminators(bool value = true) {
+    Bits.TopLevelCodeDecl.HasBodyDiscriminators = value;
+  }
+
 public:
   TopLevelCodeDecl(DeclContext *Parent, BraceStmt *Body = nullptr)
-    : DeclContext(DeclContextKind::TopLevelCodeDecl, Parent),
-      Decl(DeclKind::TopLevelCode, Parent),
-      Body(Body) {}
+      : DeclContext(DeclContextKind::TopLevelCodeDecl, Parent),
+        Decl(DeclKind::TopLevelCode, Parent), Body(Body) {
+    Bits.TopLevelCodeDecl.HasBodyDiscriminators = false;
+  }
 
   BraceStmt *getBody() const { return Body; }
-  void setBody(BraceStmt *b) { Body = b; }
+  void setBody(BraceStmt *b, bool resetDiscriminators = false) {
+    Body = b;
+    if (resetDiscriminators)
+      setBodyHasDiscriminators(false);
+  }
 
   SourceLoc getStartLoc() const;
   SourceRange getSourceRange() const;
@@ -3188,7 +3364,8 @@ public:
   /// \sa hasOpenAccess
   AccessScope
   getFormalAccessScope(const DeclContext *useDC = nullptr,
-                       bool treatUsableFromInlineAsPublic = false) const;
+                       bool treatUsableFromInlineAsPublic = false,
+                       bool ignoreImportAccessLevel = false) const;
 
 
   /// Copy the formal access level and @usableFromInline attribute from
@@ -3330,6 +3507,15 @@ public:
   /// Is this declaration 'final'?
   bool isFinal() const;
 
+  /// True if this declaration should have a non-unique definition based on
+  /// the Embedded Swift linkage model (i.e. its type metadata / code may be
+  /// emitted redundantly in every module that references it, rather than
+  /// having a single unique definition). Returns false outside Embedded Swift.
+  ///
+  /// This is the AST-level source of truth consulted by
+  /// `SILDeclRef::declHasNonUniqueDefinition`.
+  bool hasNonUniqueDefinition() const;
+
   /// Is this declaration marked with 'dynamic'?
   bool isDynamic() const;
 
@@ -3411,8 +3597,12 @@ public:
   }
 
   /// Returns the protocol requirements that this decl conforms to.
+  ///
+  /// \param NTD If specified, the nominal to use for conformance lookup. This
+  /// is useful if you want to query for a subclass.
   ArrayRef<ValueDecl *>
-  getSatisfiedProtocolRequirements(bool Sorted = false) const;
+  getSatisfiedProtocolRequirements(bool Sorted = false,
+                                   NominalTypeDecl *NTD = nullptr) const;
 
   /// Determines the kind of access that should be performed by a
   /// DeclRefExpr or MemberRefExpr use of this value in the specified
@@ -3485,7 +3675,7 @@ public:
   /// Get the representative for this value's opaque result type, if it has one.
   /// Returns a `TypeRepr` instead of an `OpaqueReturnTypeRepr` because 'some'
   /// types might appear in one or more structural positions, e.g.  (some P,
-  /// some Q), or we might have a `NamedOpaqueReturnTypeRepr`.
+  /// some Q).
   TypeRepr *getOpaqueResultTypeRepr() const;
 
   /// Get the representative for this value's result type, if it has one.
@@ -3597,6 +3787,13 @@ public:
     return D->getKind() >= DeclKind::First_GenericTypeDecl &&
            D->getKind() <= DeclKind::Last_GenericTypeDecl;
   }
+
+  /// Whether this type has a generic parameter list, or acts like one,
+  /// because it is a TypeAliasDecl whose underlying type is an
+  /// UnboundGenericType.
+  ///
+  /// FIXME: Remove this annoying special case.
+  bool isGenericOrUnboundTypeAlias() const;
 };
 
 /// OpaqueTypeDecl - This is a declaration of an opaque type. The opaque type
@@ -4344,6 +4541,137 @@ enum KeyPathTypeKind : unsigned char {
   KPTK_ReferenceWritableKeyPath
 };
 
+/// The validated inheritance hierarchy of a COM interface.
+///
+/// COM interface inheritance contributes at most one ABI-bearing base chain.
+/// Marker protocols can refine the interface without contributing to that
+/// chain.
+class COMInterfaceHierarchy {
+  ArrayRef<ProtocolDecl *> MarkerProtocols;
+  ArrayRef<ProtocolDecl *> ABIChain;
+
+  COMInterfaceHierarchy() = default;
+
+public:
+  COMInterfaceHierarchy(ArrayRef<ProtocolDecl *> markers,
+                        ArrayRef<ProtocolDecl *> chain)
+      : MarkerProtocols(markers), ABIChain(chain) {
+    assert(!chain.empty());
+  }
+
+  static COMInterfaceHierarchy invalid() { return {}; }
+
+  bool isInvalid() const { return ABIChain.empty(); }
+
+  /// The most-derived directly inherited COM interface, or null for a root
+  /// interface.
+  ProtocolDecl *getABIBase() const {
+    assert(!isInvalid());
+    return ABIChain.size() > 1 ? ABIChain[ABIChain.size() - 2] : nullptr;
+  }
+
+  /// Marker protocols inherited by this interface or its COM ABI bases.
+  ArrayRef<ProtocolDecl *> getMarkerProtocols() const {
+    assert(!isInvalid());
+    return MarkerProtocols;
+  }
+
+  /// The COM ABI inheritance chain in base-most-to-derived order, including
+  /// this interface as its final element.
+  ArrayRef<ProtocolDecl *> getABIChain() const {
+    assert(!isInvalid());
+    return ABIChain;
+  }
+};
+
+/// The COM role and associated declaration information for a nominal type.
+///
+/// A protocol can declare an interface, while a class can provide an
+/// implementation. Other nominal declarations have no COM declaration info.
+class COMDeclInfo {
+public:
+  enum class Kind : uint8_t {
+    Interface,
+    Implementation,
+  };
+
+private:
+  Kind DeclKind;
+  StringRef ID;
+  std::optional<COMThreadingModel> ThreadingModel;
+  ProtocolDecl *RootInterface;
+  ArrayRef<ProtocolDecl *> Interfaces;
+  ArrayRef<ProtocolDecl *> Slots;
+
+  COMDeclInfo(Kind kind, StringRef id, std::optional<COMThreadingModel> model,
+              ProtocolDecl *root, ArrayRef<ProtocolDecl *> interfaces,
+              ArrayRef<ProtocolDecl *> slots)
+      : DeclKind(kind), ID(id), ThreadingModel(model), RootInterface(root),
+        Interfaces(interfaces), Slots(slots) {}
+
+public:
+  static COMDeclInfo forInterface(StringRef iid) {
+    return {Kind::Interface, iid, std::nullopt, nullptr, {}, {}};
+  }
+
+  static COMDeclInfo
+  forImplementation(StringRef clsid, std::optional<COMThreadingModel> model,
+                    ProtocolDecl *root, ArrayRef<ProtocolDecl *> interfaces,
+                    ArrayRef<ProtocolDecl *> slots) {
+    return {Kind::Implementation, clsid, model, root, interfaces, slots};
+  }
+
+  Kind getKind() const { return DeclKind; }
+  bool isInterface() const { return DeclKind == Kind::Interface; }
+  bool isImplementation() const {
+    return DeclKind == Kind::Implementation;
+  }
+
+  StringRef getInterfaceID() const {
+    assert(isInterface());
+    return ID;
+  }
+
+  std::optional<StringRef> getImplementationID() const {
+    assert(isImplementation());
+    if (ID.empty())
+      return std::nullopt;
+    return ID;
+  }
+
+  /// The effective threading model for an \c \@com implementation
+  /// declaration. This is absent when the implementation is classified solely
+  /// from its COM interface conformances.
+  std::optional<COMThreadingModel> getThreadingModel() const {
+    assert(isImplementation());
+    return ThreadingModel;
+  }
+
+  ProtocolDecl *getRootInterface() const {
+    assert(isImplementation());
+    return RootInterface;
+  }
+
+  /// The COM interfaces to which this implementation conforms.
+  ArrayRef<ProtocolDecl *> getInterfaces() const {
+    assert(isImplementation());
+    return Interfaces;
+  }
+
+  /// The elements defining the maximal set for the implementation's COM
+  /// refinement order.
+  ///
+  /// The compiler-managed \c ISwiftObject interface is first. It is followed by
+  /// the maximal user interface from each independent refinement chain; their
+  /// ABI-base closures cover every supported interface. Subclasses preserve
+  /// inherited positions, replacing an entry only when they add a more-derived
+  /// interface in the same chain.
+  ArrayRef<ProtocolDecl *> getInterfaceSlots() const {
+    assert(isImplementation());
+    return Slots;
+  }
+};
+
 /// NominalTypeDecl - a declaration of a nominal type, like a struct.
 class NominalTypeDecl : public GenericTypeDecl, public IterableDeclContext {
   SourceRange Braces;
@@ -4416,6 +4744,10 @@ class NominalTypeDecl : public GenericTypeDecl, public IterableDeclContext {
   /// kind of type cannot have Objective-C methods.
   bool createObjCMethodLookup();
 
+  bool hasNoScopeParams() const { return Bits.NominalTypeDecl.NoScopeParams; }
+
+  void setHasNoScopeParams() { Bits.NominalTypeDecl.NoScopeParams = true; }
+
   friend class ASTContext;
   friend class MemberLookupTable;
   friend class ConformanceLookupTable;
@@ -4424,8 +4756,10 @@ class NominalTypeDecl : public GenericTypeDecl, public IterableDeclContext {
   friend class IterableDeclContext;
   friend class DirectLookupRequest;
   friend class LookupAllConformancesInContextRequest;
+  friend class NominalScopeSignatureRequest;
   friend ArrayRef<ValueDecl *>
-  ValueDecl::getSatisfiedProtocolRequirements(bool Sorted) const;
+  ValueDecl::getSatisfiedProtocolRequirements(bool Sorted,
+                                              NominalTypeDecl *) const;
 
 protected:
   Type DeclaredTy;
@@ -4439,12 +4773,33 @@ protected:
     IterableDeclContext(IterableDeclContextKind::NominalTypeDecl)
   {
     Bits.NominalTypeDecl.AddedImplicitInitializers = false;
-    ExtensionGeneration = 0;
     Bits.NominalTypeDecl.HasLazyConformances = false;
     Bits.NominalTypeDecl.IsComputingSemanticMembers = false;
+    Bits.NominalTypeDecl.HasDestructorComputed = false;
+    Bits.NominalTypeDecl.HasDestructor = false;
+    Bits.NominalTypeDecl.NoExposedUnusableForeignTypes = false;
+    Bits.NominalTypeDecl.NoScopeParams = false;
+    ExtensionGeneration = 0;
   }
 
   friend class ProtocolType;
+
+  std::optional<bool> getCachedValueTypeDestructor() const {
+    if (isa<StructDecl>(this) || isa<EnumDecl>(this)) {
+      if (Bits.NominalTypeDecl.HasDestructorComputed)
+        return Bits.NominalTypeDecl.HasDestructor;
+
+      return std::nullopt;
+    } else {
+      return false;
+    }
+  }
+
+  void setCachedValueTypeDestructor(bool value) {
+    ASSERT(isa<StructDecl>(this) || isa<EnumDecl>(this));
+    Bits.NominalTypeDecl.HasDestructorComputed = true;
+    Bits.NominalTypeDecl.HasDestructor = value;
+  }
 
 public:
   using GenericTypeDecl::getASTContext;
@@ -4465,6 +4820,19 @@ public:
   /// \c isFormallyResilient or whether its defining module
   /// is built resiliently.
   bool isResilient() const;
+
+  /// Whether this is a back-deployed struct or enum from a module other than
+  /// the one being compiled, and the deployment target doesn't guarantee that
+  /// its module provides it, so that the module being compiled emits its own
+  /// copy of the type's metadata and conformances.
+  bool isBackDeployedIntoClient() const;
+
+  /// Whether the module being compiled emits its own copy of a conformance of
+  /// this type that is declared in \p conformanceDC: that is, this type is
+  /// back-deployed into the client (\c isBackDeployedIntoClient), and the
+  /// conformance is declared alongside it, in the same module, and isn't only
+  /// available where that module provides the type.
+  bool emitsConformanceIntoClient(const DeclContext *conformanceDC) const;
 
   /// True if the decl is resilient AND also its defining module does
   /// _not_ allow non-resilient access; the module can allow such access
@@ -4500,6 +4868,15 @@ public:
   /// Note that we have attempted to add implicit initializers.
   void setAddedImplicitInitializers() {
     Bits.NominalTypeDecl.AddedImplicitInitializers = true;
+  }
+
+  /// Whether this type is known not to expose an unusable foreign type.
+  bool hasNoExposedUnusableForeignTypes() const {
+    return Bits.NominalTypeDecl.NoExposedUnusableForeignTypes;
+  }
+
+  void setNoExposedUnusableForeignTypes() {
+    Bits.NominalTypeDecl.NoExposedUnusableForeignTypes = true;
   }
 
   /// getDeclaredType - Retrieve the type declared by this entity, without
@@ -4596,6 +4973,10 @@ public:
   /// \param sorted Whether to sort the protocols in canonical order.
   SmallVector<ProtocolDecl *, 2> getAllProtocols(bool sorted = false) const;
 
+  /// Retrieve this nominal declaration's COM role and associated information,
+  /// or \c nullptr when it is not a COM interface or implementation.
+  const COMDeclInfo *getCOMDeclInfo() const;
+
   /// Retrieve all of the protocol conformances for this nominal type.
   SmallVector<ProtocolConformance *, 2> getAllConformances(
                                           bool sorted = false) const;
@@ -4658,6 +5039,10 @@ public:
   /// Return a collection of the stored member variables of this type, along
   /// with placeholders for unimportable stored properties.
   ArrayRef<Decl *> getStoredPropertiesAndMissingMemberPlaceholders() const;
+
+  /// Visit the auxiliary extensions for the given nominal. This includes both
+  /// those expanded by macros as well as others synthesized by the compiler.
+  void visitAuxiliaryExtensions(llvm::function_ref<void(Decl *)> visit) const;
 
   /// Whether this nominal type qualifies as an actor, meaning that it is
   /// either an actor type or a protocol whose `Self` type conforms to the
@@ -4757,7 +5142,11 @@ public:
 
   /// Return the `DestructorDecl` for a struct or enum's `deinit` declaration.
   /// Returns null if the type is a class, or does not have a declared `deinit`.
-  DestructorDecl *getValueTypeDestructor();
+  bool hasValueTypeDestructor() const;
+
+  /// Return the `DestructorDecl` for a struct or enum's `deinit` declaration.
+  /// Returns null if the type is a class, or does not have a declared `deinit`.
+  DestructorDecl *getValueTypeDestructor() const;
 
   /// Does a conformance for a given invertible protocol exist for this
   /// type declaration.
@@ -4782,6 +5171,9 @@ public:
   /// If you need a more precise answer, ask this Decl's corresponding
   /// Type if it `isEscapable` instead of using this.
   CanBeInvertible::Result canBeEscapable() const;
+
+  /// Get the scope parameters that restrict the values of this type.
+  ScopeSignature getScopeSignature() const;
 
   bool suppressesConformance(KnownProtocolKind kp) const;
 
@@ -4849,7 +5241,7 @@ public:
 
   SourceLoc getStartLoc() const { return EnumLoc; }
   SourceRange getSourceRange() const {
-    return SourceRange(EnumLoc, getBraces().End);
+    return SourceRange::combine(EnumLoc, getBraces().End);
   }
 
 public:
@@ -5037,7 +5429,7 @@ class StructDecl final : public NominalTypeDecl {
   //
   // What we need is to serialize enough information to be
   // able to instantiate C++ class template on deserialization. It turns out
-  // that all that information is conveniently covered by the BoundGenericType,
+  // that all that information is conveniently covered by the NominalType,
   // which we store in this field. The field is set during the typechecking at
   // the time when we instantiate the C++ class template.
   //
@@ -5053,7 +5445,7 @@ public:
 
   SourceLoc getStartLoc() const { return StructLoc; }
   SourceRange getSourceRange() const {
-    return SourceRange(StructLoc, getBraces().End);
+    return SourceRange::combine(StructLoc, getBraces().End);
   }
 
   // Implement isa/cast/dyncast/etc.
@@ -5209,7 +5601,7 @@ public:
 
   SourceLoc getStartLoc() const { return ClassLoc; }
   SourceRange getSourceRange() const {
-    return SourceRange(ClassLoc, getBraces().End);
+    return SourceRange::combine(ClassLoc, getBraces().End);
   }
 
   /// Determine whether the member area of this class's metadata (which consists
@@ -5233,6 +5625,10 @@ public:
   /// is no superclass.
   ClassDecl *getSuperclassDecl() const;
 
+  /// The `@_tailAllocated` attribute of this class or of its nearest superclass
+  /// that has one, and the class it is attached to; {nullptr, nullptr} if none.
+  std::pair<TailAllocatedAttr *, ClassDecl *> getTailAllocatedAttr() const;
+
   /// Check if this class is a superclass or equal to the given class.
   bool isSuperclassOf(const ClassDecl *other) const;
 
@@ -5251,6 +5647,10 @@ public:
   /// otherwise.
   bool walkSuperclasses(
       llvm::function_ref<TypeWalker::Action(ClassDecl *)> fn) const;
+
+  /// Whether an inverse of the given invertible protocol in this class's
+  /// inheritance clause suppresses the implicit conformance.
+  bool canSuppressInvertible(InvertibleProtocolKind ip) const;
 
   //// Whether this class requires all of its stored properties to
   //// have initializers in the class definition.
@@ -5334,6 +5734,14 @@ public:
   /// Whether the class uses the ObjC object model (reference counting,
   /// allocation, etc.), the Swift model, or has no reference counting at all.
   ReferenceCounting getObjectModel() const;
+
+  /// Whether this class provides a COM implementation.
+  ///
+  /// This includes both explicitly \c \@com classes and classes that conform to
+  /// a COM interface.
+  bool isCOMImplementation() const {
+    return getCOMDeclInfo() != nullptr;
+  }
 
   LayoutConstraintKind getLayoutConstraintKind() const {
     if (getObjectModel() == ReferenceCounting::ObjC)
@@ -5462,6 +5870,11 @@ public:
   /// record.
   bool isForeignReferenceType() const;
 
+  /// If this class is a C++ foreign reference type, or a Swift class that
+  /// inherits from one, returns the foreign reference type in its hierarchy
+  /// (which may be this class).
+  ClassDecl *getForeignReferenceSuperclassOrSelf() const;
+
   bool hasRefCountingAnnotations() const;
 };
 
@@ -5493,7 +5906,7 @@ public:
   using FunctionList = TinyPtrVector<AbstractFunctionDecl *>;
 
 private:
-  using MethodKey = std::pair<ObjCSelector, char>;
+  using MethodKey = std::tuple<ObjCSelector, char, CArrayProjection>;
   llvm::SmallDenseMap<MethodKey, FunctionList, 4> storage;
 
   static MethodKey getObjCMethodKey(AbstractFunctionDecl *func);
@@ -5631,8 +6044,32 @@ public:
   /// this protocol itself.
   ArrayRef<ProtocolDecl *> getAllInheritedProtocols() const;
 
+  /// Retrieve the set of protocols that are reparenting this protocol,
+  /// plus the extension defining the relationship and the index into that
+  /// extension's InheritedTypes where it occurs.
+  ArrayRef<std::tuple<ProtocolDecl *, ExtensionDecl *, unsigned>>
+  getReparentingProtocols() const;
+
   /// Determine whether this protocol has a superclass.
   bool hasSuperclass() const { return (bool)getSuperclassDecl(); }
+
+  /// Whether this is a compiler-managed COM identity protocol.
+  bool isCOMIdentity() const {
+    return isSpecificProtocol(KnownProtocolKind::COMInterface) ||
+           isSpecificProtocol(KnownProtocolKind::COMActivatable);
+  }
+
+  /// Whether this protocol declares a COM interface.
+  bool isCOMInterface() const {
+    return getCOMDeclInfo() != nullptr;
+  }
+
+  /// Retrieve this COM interface's validated inheritance hierarchy.
+  ///
+  /// Returns null for a protocol that does not declare a COM interface. An
+  /// invalid COM interface has a non-null hierarchy whose \c isInvalid() is
+  /// true.
+  const COMInterfaceHierarchy *getCOMInterfaceHierarchy() const;
 
   /// Retrieve the ClassDecl for the superclass of this protocol, or null if there
   /// is no superclass.
@@ -5691,7 +6128,7 @@ public:
   
   SourceLoc getStartLoc() const { return ProtocolLoc; }
   SourceRange getSourceRange() const {
-    return SourceRange(ProtocolLoc, getBraces().End);
+    return SourceRange::combine(ProtocolLoc, getBraces().End);
   }
 
   /// True if this protocol can only be conformed to by class types.
@@ -5734,6 +6171,14 @@ public:
   /// Returns a dictionary that maps Obj-C protocol requirement selectors to a
   /// list of function decls.
   ObjCRequirementMap getObjCRequiremenMap() const;
+
+  /// True if this protocol is marked for fast casting, i.e. fast conformance
+  /// lookup via the vtable of a conforming class.
+  /// See also SILVTable::ConformanceEntry
+  bool isEligibleForFastCasting() const {
+    // TODO: make this a real attribute
+    return hasSemanticsAttr("fast_cast");
+  }
 
 private:
   void computeKnownProtocolKind() const;
@@ -6108,6 +6553,11 @@ public:
   /// it.
   bool hasStorage() const;
 
+  void setHasStorage(bool hasStorage) {
+    LazySemanticInfo.HasStorage = hasStorage;
+    LazySemanticInfo.HasStorageComputed = true;
+  }
+
   /// Return true if this is a VarDecl that has init accessor associated
   /// with it.
   bool hasInitAccessor() const;
@@ -6140,6 +6590,7 @@ public:
       case StorageMutability::Initializable:
         return true;
     }
+    llvm_unreachable("covered switch");
   }
 
   /// Determine the mutability of this storage declaration when
@@ -6173,6 +6624,7 @@ public:
       case StorageMutability::Initializable:
         return true;
     }
+    llvm_unreachable("covered switch");
   }
 
   /// Does this storage declaration have explicitly-defined accessors
@@ -6305,7 +6757,8 @@ public:
 
   /// Does this storage require a 'get' accessor in its opaque-accessors set?
   bool requiresOpaqueGetter() const {
-    return getOpaqueReadOwnership() != OpaqueReadOwnership::Borrowed;
+    return getOpaqueReadOwnership() != OpaqueReadOwnership::YieldingBorrow &&
+           getOpaqueReadOwnership() != OpaqueReadOwnership::Borrow;
   }
 
   /// Does this storage require a '_read' accessor in its opaque-accessors set?
@@ -6313,6 +6766,9 @@ public:
 
   /// Does this storage require a 'read' accessor in its opaque-accessors set?
   bool requiresOpaqueYieldingBorrowCoroutine() const;
+
+  /// Does this storage require a 'borrow' accessor in its opaque-accessors set?
+  bool requiresOpaqueBorrowAccessor() const;
 
   /// Does this storage require a 'set' accessor in its opaque-accessors set?
   bool requiresOpaqueSetter() const;
@@ -6327,8 +6783,11 @@ public:
 
   /// Given that CoroutineAccessors is enabled, is _read/_modify required for
   /// ABI stability?
-  bool requiresCorrespondingUnderscoredCoroutineAccessor(
+  bool requiresCorrespondingLegacyCoroutineAccessor(
       AccessorKind kind, AccessorDecl const *decl = nullptr) const;
+
+  /// Does this storage require a 'mutate' accessor in its opaque-accessors set?
+  bool requiresOpaqueMutateAccessor() const;
 
   /// Does this storage have any explicit observers (willSet or didSet) attached
   /// to it?
@@ -6432,6 +6891,14 @@ public:
   /// 'distributed' and and nullptr otherwise.
   FuncDecl *getDistributedThunk() const;
 
+  /// Return the 'resolvable proxy adapter' thunk for this computed
+  /// property, if a distributed thunk includes an `any P` / `some P`
+  /// where the P is a distributed `@Resolvable protocol`, and must
+  /// therefore be mapped to the proxy type `$P` that we use as wire
+  /// format to erase the actual implementation type (underlying the
+  /// `any P`), which may not be available on the remote peer.
+  FuncDecl *getDistributedResolvableProxyAdapterThunk() const;
+
   // Implement isa/cast/dyncast/etc.
   static bool classof(const Decl *D) {
     return D->getKind() >= DeclKind::First_AbstractStorageDecl &&
@@ -6493,6 +6960,7 @@ public:
     case VarDecl::Introducer::Borrowing:
       return "_borrowing";
     }
+    llvm_unreachable("covered switch");
   }
 
 protected:
@@ -6536,7 +7004,7 @@ public:
   PatternBindingDecl *getParentPatternBinding() const {
     if (!Parent)
       return nullptr;
-    return Parent.dyn_cast<PatternBindingDecl *>();
+    return dyn_cast<PatternBindingDecl *>(Parent);
   }
   void setParentPatternBinding(PatternBindingDecl *PBD) {
     assert(PBD);
@@ -6574,7 +7042,7 @@ public:
   Stmt *getParentPatternStmt() const {
     if (!Parent)
       return nullptr;
-    return Parent.dyn_cast<Stmt *>();
+    return dyn_cast<Stmt *>(Parent);
   }
 
   void setParentPatternStmt(Stmt *s) {
@@ -6592,7 +7060,7 @@ public:
   VarDecl *getParentVarDecl() const {
     if (!Parent)
       return nullptr;
-    return Parent.dyn_cast<VarDecl *>();
+    return dyn_cast<VarDecl *>(Parent);
   }
 
   /// Set \p v to be the pattern produced VarDecl that is the parent of this
@@ -6698,11 +7166,27 @@ public:
   VarDecl *getOverriddenDecl() const {
     return cast_or_null<VarDecl>(AbstractStorageDecl::getOverriddenDecl());
   }
-  
-  /// Is this an immutable 'let' property?
+
+  /// Whether this variable holds a non-escaping function.
+  bool isNonEscapingFunction() const;
+
+  /// Whether this variable was declared using 'let' or some other way that
+  /// requires it to be immutable. For a \c ParamDecl, its specifier may make it
+  /// immutable in the function body.
   ///
-  /// For \c ParamDecl instances, using \c isImmutable is preferred.
+  /// Some bindings may be immutable due to their type, regardless of how they
+  /// were written. To definitively check whether a variable can be modified,
+  /// use \c isImmutable instead.
   bool isLet() const;
+
+  /// Whether modification of this variable is disallowed after it's
+  /// initialized.
+  ///
+  /// Variables declared with 'let' are immutable. Parameters are typically
+  /// immutable as long as they aren't 'inout' or 'consuming'. However, a
+  /// 'consuming' parameter is also immutable if it holds a non-escaping
+  /// noncopyable function.
+  bool isImmutable() const;
 
   /// Is this an "async let" property?
   bool isAsyncLet() const;
@@ -6729,10 +7213,16 @@ public:
     return getIntroducerStringRef(getIntroducer());
   }
 
+  /// Returns the ownership that binding this variable requires of the value
+  /// that its pattern matches, or \c std::nullopt if the binding works with
+  /// whatever ownership the match as a whole has, as a `let` binding does.
+  /// See \c Pattern::getOwnership().
+  std::optional<LoweredOwnership> getBindingOwnership() const;
+
   CaptureListExpr *getParentCaptureList() const {
     if (!Parent)
       return nullptr;
-    return Parent.dyn_cast<CaptureListExpr *>();
+    return dyn_cast<CaptureListExpr *>(Parent);
   }
 
   /// Set \p v to be the pattern produced VarDecl that is the parent of this
@@ -6752,6 +7242,11 @@ public:
       Bits.VarDecl.IsSelfParamCapture = IsSelfParamCapture;
   }
 
+  bool isSendingCapture() const { return Bits.VarDecl.IsSendingCapture; }
+  void setIsSendingCapture(bool isSending = true) {
+    Bits.VarDecl.IsSendingCapture = isSending;
+  }
+
   /// Check whether this capture of the self param is actor-isolated.
   bool isSelfParamCaptureIsolated() const;
 
@@ -6763,12 +7258,19 @@ public:
   /// @frozen and resides in a resilient module.
   bool isInitExposedToClients() const;
 
+  /// Returns the export level of this var initializer expression.
+  ExportedLevel getInitExposedLevel() const;
+
   /// Determines if this var is exposed as part of the layout of a
-  /// @frozen struct.
+  /// @frozen struct or implicitly in non-library-evolution mode.
   ///
   /// From the standpoint of access control and exportability checking, this
   /// var will behave as if it was public, even if it is internal or private.
-  ExportedLevel isLayoutExposedToClients() const;
+  ///
+  /// If \p forceCheckClasses, don't exclude non-open classes. We use this
+  /// to look at properties with a default value in embedded mode, otherwise
+  /// we can mostly ignore stored properties in classes.
+  ExportedLevel isLayoutExposedToClients(bool forceCheckClasses = false) const;
 
   /// Is this a special debugger variable?
   bool isDebuggerVar() const { return Bits.VarDecl.IsDebuggerVar; }
@@ -7235,6 +7737,10 @@ public:
   /// such as the magic literal \c #function.
   bool hasCallerSideDefaultExpr() const;
 
+  /// Whether this parameter's default argument is evaluated by a generator
+  /// function, rather than at the call site or by an overridden declaration.
+  bool hasDefaultArgumentGenerator() const;
+
   /// Retrieve the fully type-checked default argument expression for this
   /// parameter, or \c nullptr if there is no default expression.
   ///
@@ -7250,7 +7756,7 @@ public:
   /// default expression.
   Expr *getStructuralDefaultExpr() const {
     if (auto stored = DefaultValueAndFlags.getPointer())
-      return stored->DefaultArg.dyn_cast<Expr *>();
+      return dyn_cast_if_present<Expr *>(stored->DefaultArg);
     return nullptr;
   }
 
@@ -7260,7 +7766,7 @@ public:
 
   VarDecl *getStoredProperty() const {
     if (auto stored = DefaultValueAndFlags.getPointer())
-      return stored->DefaultArg.dyn_cast<VarDecl *>();
+      return dyn_cast_if_present<VarDecl *>(stored->DefaultArg);
     return nullptr;
   }
 
@@ -7445,9 +7951,10 @@ public:
   /// Is the type of this parameter 'inout'?
   bool isInOut() const { return getSpecifier() == Specifier::InOut; }
 
-  bool isImmutableInFunctionBody() const {
-    return isSpecifierImmutableInFunctionBody(getSpecifier());
-  }
+  /// Whether a parameter with the specifier \p sp prevents mutation in the body
+  /// of its function. Note that the specifier alone cannot completely determine
+  /// mutability. To check the mutability of a specific parameter, use
+  /// \c VarDecl::isImmutable, which also considers the type.
   static bool isSpecifierImmutableInFunctionBody(Specifier sp) {
     switch (sp) {
     case Specifier::Default:
@@ -7466,6 +7973,12 @@ public:
   ValueOwnership getValueOwnership() const {
     return getValueOwnershipForSpecifier(getSpecifier());
   }
+
+  /// Returns the ownership that this parameter has after lowering. An
+  /// unannotated parameter of a closure has the ownership of the corresponding
+  /// parameter of the closure's type, which may be inferred. See
+  /// swift::getLoweredOwnership().
+  LoweredOwnership getLoweredOwnership() const;
 
   static ValueOwnership getValueOwnershipForSpecifier(Specifier specifier) {
     switch (specifier) {
@@ -7533,6 +8046,7 @@ enum class ObjCSubscriptKind {
   Keyed
 };
 
+
 /// Declares a subscripting operator for a type.
 ///
 /// A subscript declaration is defined as a get/set pair that produces a
@@ -7562,6 +8076,19 @@ enum class ObjCSubscriptKind {
 /// signatures (indices and element type) are distinct.
 ///
 class SubscriptDecl : public GenericContext, public AbstractStorageDecl {
+public:
+  /// Describes the kinds of supported types for `dynamicMember` parameters to a
+  /// subscript which can fulfill a `@dynamicMemberLookup` requirement.
+  enum class DynamicMemberLookupKind : uint8_t {
+    /// A `{{Reference}Writable}KeyPath`.
+    KeyPath,
+
+    /// A concrete type conforming to `ExpressibleByStringLiteral`.
+    String,
+  };
+
+private:
+  friend class DynamicMemberLookupSubscriptRequest;
   friend class ResultTypeRequest;
 
   SourceLoc StaticLoc;
@@ -7586,6 +8113,11 @@ class SubscriptDecl : public GenericContext, public AbstractStorageDecl {
     Bits.SubscriptDecl.StaticSpelling = static_cast<unsigned>(StaticSpelling);
     setIndices(Indices);
   }
+
+  /// Returns the given type as a `NominalType` if it is a
+  /// `{{Reference}Writable}KeyPath` type which could be used to fulfill
+  /// `@dynamicMemberLookup` requirements; `nullptr` otherwise.
+  static NominalType *getDynamicMemberParamTypeAsKeyPathType(Type paramTy);
 
 public:
   /// Factory function only for use by deserialization.
@@ -7647,6 +8179,20 @@ public:
   /// Determine the kind of Objective-C subscripting this declaration
   /// implies.
   ObjCSubscriptKind getObjCSubscriptKind() const;
+
+  /// If the decl can be used to satisfy an `@dynamicMemberLookup` requirement,
+  /// returns whether it satisfies the requirement using a key-path- or string-
+  /// based type.
+  std::optional<DynamicMemberLookupKind> getDynamicMemberLookupKind() const;
+
+  /// If the decl can be used to satisfy an `@dynamicMemberLookup` requirement
+  /// using a `{{Reference}Writable}KeyPath` dynamic member parameter, returns
+  /// the type of that parameter; `nullptr` otherwise.
+  ///
+  /// If `useDC` is provided (where the decl is being used), validates that
+  /// access control is being used consistently and that `decl` is appropriately
+  /// accessible, returning `nullptr` if inaccessible.
+  NominalType *getDynamicMemberLookupKeyPathType() const;
 
   SubscriptDecl *getOverriddenDecl() const {
     return cast_or_null<SubscriptDecl>(
@@ -7804,7 +8350,10 @@ public:
   };
 
 private:
-  ParameterList *Params;
+  ParameterList *Params = nullptr;
+  // Yield list is nullable: it is non-null only for coroutines (functions and
+  // coroutine accessors) and then cannot be empty.
+  YieldList *Yields = nullptr;
 
 private:
   /// The generation at which we last loaded derivative function configurations.
@@ -7871,7 +8420,21 @@ protected:
     unsigned NeedsNewVTableEntryComputed : 1;
     unsigned NeedsNewVTableEntry : 1;
     unsigned NoLifetimeDependenceInfo : 1;
+
+    /// Whether we've assigned discriminators for a function body.
+    /// NOTE: This should really be a bit on AbstractFunctionDecl, but that
+    /// bitfield is full.
+    unsigned HasBodyDiscriminators : 1;
   } LazySemanticInfo = { };
+
+  // Caching for BodyDiscriminatorsRequest.
+  friend class BodyDiscriminatorsRequest;
+  bool bodyHasDiscriminators() const {
+    return LazySemanticInfo.HasBodyDiscriminators;
+  }
+  void setBodyHasDiscriminators(bool value = true) {
+    LazySemanticInfo.HasBodyDiscriminators = value;
+  }
 
   AbstractFunctionDecl(DeclKind Kind, DeclContext *Parent, DeclName Name,
                        SourceLoc NameLoc, bool Async, SourceLoc AsyncLoc,
@@ -7932,6 +8495,8 @@ public:
   /// attribute.
   bool isTransparent() const;
 
+  bool isCoroutine() const;
+
   // Expose our import as member status
   ImportAsMemberStatus getImportAsMemberStatus() const {
     return ImportAsMemberStatus(Bits.AbstractFunctionDecl.IAMStatus);
@@ -7969,6 +8534,8 @@ public:
   /// Returns true if the function is marked as `async`. The
   /// type of the function will be `async` as well.
   bool hasAsync() const { return Bits.AbstractFunctionDecl.Async; }
+
+  void setHasAsync(bool async) { Bits.AbstractFunctionDecl.Async = async; }
 
   /// Determine whether the given function is concurrent.
   ///
@@ -8026,6 +8593,17 @@ public:
   /// \return the synthesized thunk, or null if the base of the call has
   ///         diagnosed errors during type checking.
   FuncDecl *getDistributedThunk() const;
+
+  /// Get the 'resolvable proxy adapter' thunk used on the recipient side
+  /// of a remote call to bridge between the wire-level `@Resolvable`
+  /// proxy types (`$P`) and the user-facing `any P` / `some P` types.
+  FuncDecl *getDistributedResolvableProxyAdapterThunk() const;
+
+  /// Detect whether this function declaration is an unstructured task
+  /// factory: a `Task` initializer or one of the `detached`,
+  /// `immediate`, or `immediateDetached` factory methods from the
+  /// `_Concurrency` module.
+  bool isUnstructuredTaskFactory() const;
 
   PolymorphicEffectKind getPolymorphicEffectKind(EffectKind kind) const;
 
@@ -8093,6 +8671,12 @@ public:
   void setBodyParsed(BraceStmt *S,
                      std::optional<Fingerprint> fp = std::nullopt) {
     setBody(S, BodyKind::Parsed);
+    BodyAndFP.setFingerprint(fp);
+  }
+
+  /// Record the fingerprint of the tokens of the parsed body, for a body whose
+  /// parsed form has already been provided.
+  void setBodyFingerprint(std::optional<Fingerprint> fp) {
     BodyAndFP.setFingerprint(fp);
   }
 
@@ -8247,6 +8831,20 @@ public:
   /// vtable.
   bool needsNewVTableEntry() const;
 
+  /// Whether this is a generic method of a class that Embedded Swift must
+  /// dispatch statically, because it cannot be given a vtable entry.
+  ///
+  /// Embedded Swift has no unspecialized generic code, so a generic method
+  /// cannot appear in a vtable: there is no single implementation to put there.
+  /// Rather than reject such methods outright, they are dispatched statically
+  /// and kept out of the vtable entirely. The type checker makes that sound by
+  /// rejecting the two ways a static dispatch could be wrong -- an `open`
+  /// generic method, which a subclass in another module could override, and an
+  /// `override` of a generic method within this module.
+  ///
+  /// Returns false outside of Embedded Swift.
+  bool mustBeStaticallyDispatchedInEmbedded() const;
+
   /// True if the decl is a method which introduces a new witness table entry.
   bool requiresNewWitnessTableEntry() const {
     return getOverriddenDecls().empty();
@@ -8307,10 +8905,20 @@ public:
   /// instance method.
   bool isObjCInstanceMethod() const;
 
+  /// Whether this is a top-level (module-scope) function with @objc (SE-0495).
+  bool isObjCGlobalFunction() const;
+
   /// Get the foreign language targeted by a @c-style attribute, if any.
   /// Used to abstract away the change in meaning of @c vs @_cdecl while
   /// formalizing the attribute.
   std::optional<ForeignLanguage> getCDeclKind() const;
+
+  /// Whether this function's signature includes types that require Objective-C
+  /// bridging (e.g. String <-> NSString). Used by @objc global functions to
+  /// decide between the @c single-symbol model and the @_cdecl thunk model.
+  /// This always examines the declaration's interface types; substitutions at
+  /// a use site must not change the declaration's entry-point model.
+  bool signatureRequiresObjCBridging() const;
 
   /// Determine whether the name of an argument is an API name by default
   /// depending on the function context.
@@ -8326,6 +8934,37 @@ public:
 
   void setParameters(ParameterList *Params);
 
+  /// Retrieve the function's explicit (as spelled in the source code) yield
+  /// list
+  YieldList *getYields() { return Yields; }
+  const YieldList *getYields() const { return Yields; }
+
+  void setYields(YieldList *Yields);
+
+  /// Whether any of this function's parameter types is a standard-library type
+  /// that `@_SwiftifyImport` generates for a safe wrapper: a `*Span` or a
+  /// `Unsafe*BufferPointer`. Such a signature marks an `@c @implementation`
+  /// function as a safe implementation of an imported C function whose unsafe
+  /// C entry point is provided by a synthesized `@_AddSafeFFImplPeer` peer.
+  ///
+  /// Only parameter types participate; a safe-interop result type is not yet
+  /// supported and is diagnosed separately (see `hasSafeInteropResultType`).
+  bool hasSafeInteropSignature() const;
+
+  /// Whether this function's result type is a "safe interop" standard-library
+  /// type. The inverse transform emits no result conversion, so such a result
+  /// is currently unsupported for a safe `@c @implementation`.
+  bool hasSafeInteropResultType() const;
+
+  /// Whether this is a Safe Foreign Function Implementation (SafeFFImpl): an
+  /// `@implementation` of an imported C function whose parameter types include
+  /// a safe-interop type (see `hasSafeInteropSignature`). Such a function is
+  /// Swift-only; the C function's entry point is a separate
+  /// `@_AddSafeFFImplPeer` peer function that the compiler generates from it.
+  ///
+  /// Note: This does not check whether the peer function exists.
+  bool isSafeFFImpl() const;
+
   bool hasImplicitSelfDecl() const {
     return Bits.AbstractFunctionDecl.HasImplicitSelfDecl;
   }
@@ -8339,6 +8978,23 @@ public:
         ->getImplicitSelfDecl(createIfNeeded);
   }
   ParamDecl *getImplicitSelfDecl(bool createIfNeeded=true);
+
+  /// Whether the function is a non-static method.
+  bool isInstanceMethod() const { return hasImplicitSelfDecl() && !isStatic(); }
+
+  /// Whether 'self' occupies an index in this function's lifetime dependence
+  /// index space, which consists of the parameters, optionally followed by
+  /// 'self', followed by the result.
+  ///
+  /// An imported C++ constructor's implicit metatype 'self' is dropped when
+  /// lowering to SIL (see TypeConverter::getLoweredFormalTypes()), so, unlike
+  /// the 'self' of an importer-synthesized value constructor, it does not
+  /// occupy an index.
+  bool hasSelfInLifetimeDependenceIndices() const;
+
+  /// The index representing this function's result in its lifetime dependence
+  /// index space. See hasSelfInLifetimeDependenceIndices().
+  unsigned getLifetimeDependenceResultIndex() const;
 
   /// Retrieve the declaration that this method overrides, if any.
   AbstractFunctionDecl *getOverriddenDecl() const {
@@ -8443,6 +9099,7 @@ class FuncDecl : public AbstractFunctionDecl {
   friend class SelfAccessKindRequest;
   friend class IsStaticRequest;
   friend class ResultTypeRequest;
+  friend class YieldsTypeRequest;
 
   SourceLoc StaticLoc;  // Location of the 'static' token or invalid.
   SourceLoc FuncLoc;    // Location of the 'func' token.
@@ -8520,18 +9177,16 @@ public:
                           StaticSpellingKind StaticSpelling, SourceLoc FuncLoc,
                           DeclName Name, SourceLoc NameLoc, bool Async,
                           SourceLoc AsyncLoc, bool Throws, SourceLoc ThrowsLoc,
-                          TypeRepr *ThrownTyR,
-                          GenericParamList *GenericParams,
-                          ParameterList *BodyParams, TypeRepr *ResultTyR,
-                          DeclContext *Parent);
+                          TypeRepr *ThrownTyR, GenericParamList *GenericParams,
+                          ParameterList *BodyParams, YieldList *BodyYields,
+                          TypeRepr *ResultTyR, DeclContext *Parent);
 
-  static FuncDecl *createImplicit(ASTContext &Context,
-                                  StaticSpellingKind StaticSpelling,
-                                  DeclName Name, SourceLoc NameLoc, bool Async,
-                                  bool Throws, Type ThrownType,
-                                  GenericParamList *GenericParams,
-                                  ParameterList *BodyParams, Type FnRetType,
-                                  DeclContext *Parent);
+  static FuncDecl *
+  createImplicit(ASTContext &Context, StaticSpellingKind StaticSpelling,
+                 DeclName Name, SourceLoc NameLoc, bool Async, bool Throws,
+                 Type ThrownType, GenericParamList *GenericParams,
+                 ParameterList *BodyParams, Type FnRetType, DeclContext *Parent,
+                 bool isSynthesized = false);
 
   static FuncDecl *createImported(ASTContext &Context, SourceLoc FuncLoc,
                                   DeclName Name, SourceLoc NameLoc, bool Async,
@@ -8583,8 +9238,16 @@ public:
     return FnRetType.getSourceRange();
   }
 
-  /// Retrieve the result interface type of this function.
+  /// Retrieve the result interface type of this function
   Type getResultInterfaceType() const;
+
+  /// Same as above, but only yields
+  void
+  getYieldInterfaceTypes(SmallVectorImpl<AnyFunctionType::Yield> &yields) const;
+
+  bool isSingleYieldFunction() const;
+
+  AnyFunctionType::Yield getSingleYieldType() const;
 
   /// Returns the result interface type of this function if it has already been
   /// computed, otherwise `nullopt`. This should only be used for dumping.
@@ -8672,6 +9335,11 @@ class AccessorDecl final : public FuncDecl {
 
   AbstractStorageDecl *Storage;
 
+  /// Whether a yield_once_2 coroutine accessor (yielding borrow/mutate) was
+  /// written by the user with the legacy spelling (_read/_modify).  This
+  /// only affects diagnostics; it has no ABI or type-system effect.
+  bool SpelledWithLegacyCoroutineSyntax = false;
+
   AccessorDecl(SourceLoc declLoc, SourceLoc accessorKeywordLoc,
                AccessorKind accessorKind, AbstractStorageDecl *storage,
                bool async, SourceLoc asyncLoc, bool throws, SourceLoc throwsLoc,
@@ -8698,6 +9366,8 @@ class AccessorDecl final : public FuncDecl {
       return Bits.AccessorDecl.IsTransparent;
     return std::nullopt;
   }
+
+  void inferYieldType();
 
   friend class IsAccessorTransparentRequest;
 
@@ -8747,6 +9417,23 @@ public:
 
   AccessorKind getAccessorKind() const {
     return AccessorKind(Bits.AccessorDecl.AccessorKind);
+  }
+
+  /// When the CoroutineAccessors feature is enabled, a `_read`/`_modify`
+  /// accessor is represented as a `yielding borrow`/`yielding mutate`
+  /// (yield_once_2) accessor so that it uses the same ABI, remembering here that
+  /// the user wrote the legacy spelling.  This only affects diagnostics.
+  ///
+  /// Rewrites this accessor's kind from the legacy coroutine accessor
+  /// (Read/Modify) to its official counterpart (YieldingBorrow/YieldingMutate),
+  /// recording that it was spelled with the legacy keyword.
+  void changeLegacyCoroutineAccessorToYielding();
+
+  /// Whether this yield_once_2 coroutine accessor was written by the user with
+  /// the `_read`/`_modify` spelling rather than the
+  /// `yielding borrow`/`yielding mutate` spelling.
+  bool isSpelledWithLegacyCoroutineSyntax() const {
+    return SpelledWithLegacyCoroutineSyntax;
   }
 
   bool isGetter() const { return getAccessorKind() == AccessorKind::Get; }
@@ -8937,9 +9624,9 @@ class EnumElementDecl : public DeclContext, public ValueDecl {
   ParameterList *Params;
   
   SourceLoc EqualsLoc;
-  
-  /// The raw value literal for the enum element, or null.
-  LiteralExpr *RawValueExpr;
+
+  /// The raw value expression for the enum element, or null.
+  Expr *RawValueExpr;
 
 protected:
   struct {
@@ -8950,12 +9637,11 @@ public:
   EnumElementDecl(SourceLoc IdentifierLoc, DeclName Name,
                   ParameterList *Params,
                   SourceLoc EqualsLoc,
-                  LiteralExpr *RawValueExpr,
+                  Expr *RawValueExpr,
                   DeclContext *DC);
 
   /// Returns the string for the base name, or "_" if this is unnamed.
   StringRef getNameStr() const {
-    assert(!getName().isSpecial() && "Cannot get string for special names");
     return hasName() ? getBaseIdentifier().str() : "_";
   }
 
@@ -8970,20 +9656,17 @@ public:
   void setParameterList(ParameterList *params);
   ParameterList *getParameterList() const { return Params; }
 
-  /// Retrieves a fully typechecked raw value expression associated
-  /// with this enum element, if it exists.
+  /// Retrieves a raw value expression associated with this enum element, if it
+  /// exists, as it was written in the source.
+  Expr *getOriginalRawValueExpr() const;
+
+  /// Retrieves a fully-typechecked and (if LiteralExpressions experimental
+  /// feature is enabled) constant-folded raw value expression associated with
+  /// this enum element, if it exists.
   LiteralExpr *getRawValueExpr() const;
-  
-  /// Retrieves a "structurally" checked raw value expression associated
-  /// with this enum element, if it exists.
-  ///
-  /// The structural raw value may or may not have a type set, but it is
-  /// guaranteed to be suitable for retrieving any non-semantic information
-  /// like digit text for an integral raw value or user text for a string raw value.
-  LiteralExpr *getStructuralRawValueExpr() const;
-  
+
   /// Reset the raw value expression.
-  void setRawValueExpr(LiteralExpr *e);
+  void setRawValueExpr(Expr *e);
 
   /// Return the containing EnumDecl.
   EnumDecl *getParentEnum() const {
@@ -9009,7 +9692,7 @@ public:
 
   /// Do not call this!
   /// It exists to let the AST walkers get the raw value without forcing a request.
-  LiteralExpr *getRawValueUnchecked() const { return RawValueExpr; }
+  Expr *getRawValueUnchecked() const { return RawValueExpr; }
 
   static bool classof(const Decl *D) {
     return D->getKind() == DeclKind::EnumElement;
@@ -9173,6 +9856,10 @@ public:
   bool isRequired() const {
     return getAttrs().hasAttribute<RequiredAttr>();
   }
+
+  /// Retrieve the initializer kind if it has been computed, \c nullopt
+  /// otherwise. Should only be used by the ASTDumper.
+  std::optional<CtorInitializerKind> getCachedInitKind() const;
 
   /// Determine the kind of initializer this is.
   CtorInitializerKind getInitKind() const;
@@ -9873,6 +10560,8 @@ public:
     return D->getKind() == DeclKind::Macro;
   }
 
+  bool isSafeFFImplMacro() const;
+
   using DeclContext::operator new;
   using DeclContext::operator delete;
   using Decl::getASTContext;
@@ -9908,32 +10597,76 @@ public:
   }
 };
 
-/// UsingDecl - This represents a single `using` declaration, e.g.:
-///   using @MainActor
-class UsingDecl : public Decl {
+/// Represents a type whose definition could not be resolved, but for which
+/// serialized layout information is available.
+class HiddenTypeLayoutInfoDecl final : public TypeDecl {
+  explicit HiddenTypeLayoutInfoDecl(DeclContext *DC)
+      : TypeDecl(DeclKind::HiddenTypeLayoutInfo, DC, Identifier(), SourceLoc(),
+                 {}) {
+    setImplicit();
+  }
+
+public:
+  AbstractTypeLayout *Layout = nullptr;
+  TypeDecl *ParentDecl = nullptr;
+
+  struct XRefPathPiece {
+    Identifier Name;
+    bool InProtocolExtension;
+    bool ImportedFromClang;
+  };
+  StringRef MangledName;
+  Identifier OriginalModuleName;
+  bool OriginalModuleIsObjCHeader = false;
+  ArrayRef<XRefPathPiece> OriginalXRefPath;
+
+  SourceLoc getLocFromSource() const { return SourceLoc(); }
+
+  static HiddenTypeLayoutInfoDecl *create(ASTContext &ctx, DeclContext *DC);
+
+  SourceRange getSourceRange() const { return SourceRange(); }
+
+  static bool classof(const Decl *D) {
+    return D->getKind() == DeclKind::HiddenTypeLayoutInfo;
+  }
+};
+
+/// FileDefaultDecl - This represents a single `default` declaration, e.g.:
+///   default @MainActor
+class FileDefaultDecl : public Decl {
   friend class Decl;
 
 private:
-  SourceLoc UsingLoc, SpecifierLoc;
+  SourceLoc DefaultLoc;
 
-  UsingDecl(SourceLoc usingLoc, SourceLoc specifierLoc,
-            UsingSpecifier specifier, DeclContext *parent);
+  DeclAttributes SpecifiedAttributes;
+
+  FileDefaultDecl(SourceLoc defaultLoc, DeclAttributes specifiedAttributes,
+                  DeclContext *parent);
 
 public:
-  UsingSpecifier getSpecifier() const {
-    return static_cast<UsingSpecifier>(Bits.UsingDecl.Specifier);
+  DeclAttributes getSpecifiedAttributes() const { return SpecifiedAttributes; }
+
+  SourceLoc getLocFromSource() const { return DefaultLoc; }
+  SourceRange getSourceRange() const {
+    if (SpecifiedAttributes.isEmpty())
+      return DefaultLoc;
+    // Head is most recently inserted, last in source order, and there
+    // should only be one except for @available where each synthetic
+    // attribute should point to the same attribute.
+    auto endLoc = (*SpecifiedAttributes.begin())->getEndLoc();
+    if (endLoc.isInvalid())
+      return DefaultLoc;
+    return {DefaultLoc, endLoc};
   }
 
-  std::string getSpecifierName() const;
+  static FileDefaultDecl *create(ASTContext &ctx, SourceLoc defaultLoc,
+                                 DeclAttributes specifiedAttributes,
+                                 DeclContext *parent);
 
-  SourceLoc getLocFromSource() const { return UsingLoc; }
-  SourceRange getSourceRange() const { return {UsingLoc, SpecifierLoc}; }
-
-  static UsingDecl *create(ASTContext &ctx, SourceLoc usingLoc,
-                           SourceLoc specifierLoc, UsingSpecifier specifier,
-                           DeclContext *parent);
-
-  static bool classof(const Decl *D) { return D->getKind() == DeclKind::Using; }
+  static bool classof(const Decl *D) {
+    return D->getKind() == DeclKind::FileDefault;
+  }
 };
 
 inline void
@@ -10112,6 +10845,12 @@ const ParamDecl *getParameterAt(const ValueDecl *source, unsigned index);
 /// nullptr if the source does not have a parameter list.
 const ParamDecl *getParameterAt(const DeclContext *source, unsigned index);
 
+/// Whether the given \p loc is within a macro expansion relative to
+/// \p parentSF. If the file is itself in a macro expansion, the method
+/// returns \c true if the loc is in a different macro expansion buffer than
+/// the file. If \p parentSF is \c nullptr, \c false is returned.
+bool isMacroExpansionInContext(SourceLoc loc, SourceFile *parentSF);
+
 class ABIRole {
 public:
   enum Value : uint8_t {
@@ -10203,6 +10942,16 @@ public:
     return dyn_cast_or_null<SpecificDecl>(getCounterpartUnchecked());
   }
 
+  /// If this decl is ABI-only (that is, the decl inside an `@abi` attribute),
+  /// returns the decl that provides its API. Otherwise, returns \c nullptr .
+  /// Also returns \c nullptr if the counterpart is missing or is a different
+  /// kind of decl.
+  SpecificDecl *getAPICounterpart() const {
+    if (providesAPI())
+      return nullptr;
+    return getCounterpart();
+  }
+
   ABIRole getRole() const {
     return ABIRole(ABIRole::Value(counterpartAndFlags.getInt()));
   }
@@ -10232,11 +10981,10 @@ public:
 template<typename SpecificDecl>
 ABIRoleInfo(const SpecificDecl *decl) -> ABIRoleInfo<SpecificDecl>;
 
-StringRef
-getAccessorNameForDiagnostic(AccessorDecl *accessor, bool article,
-                             std::optional<bool> underscored = std::nullopt);
+StringRef getAccessorNameForDiagnostic(AccessorDecl *accessor, bool article,
+                             std::optional<bool> legacy = std::nullopt);
 StringRef getAccessorNameForDiagnostic(AccessorKind accessorKind, bool article,
-                                       bool underscored);
+                                       bool legacy);
 
 inline void simple_display(llvm::raw_ostream &out,
                            MemberwiseInitKind initKind) {

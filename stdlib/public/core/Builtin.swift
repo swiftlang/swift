@@ -115,7 +115,7 @@ public func _identityCast<T, U>(_ x: T, to expectedType: U.Type) -> U {
 ///
 /// This cast can be useful for dispatching to specializations of generic
 /// functions.
-@_alwaysEmitIntoClient
+@export(implementation)
 @_transparent
 public func _specialize<T, U>(_ x: T, for: U.Type) -> U? {
   guard T.self == U.self else {
@@ -165,7 +165,7 @@ internal func != (lhs: Builtin.RawPointer, rhs: Builtin.RawPointer) -> Bool {
 ///   - t1: Another type to compare.
 /// - Returns: `true` if both `t0` and `t1` are `nil` or if they represent the
 ///   same type; otherwise, `false`.
-@_alwaysEmitIntoClient
+@export(implementation)
 @_transparent
 public func == (
   t0: (any (~Copyable & ~Escapable).Type)?,
@@ -196,7 +196,7 @@ public func == (
 ///   - t1: Another type to compare.
 /// - Returns: `true` if one, but not both, of `t0` and `t1` are `nil`, or if
 ///   they represent different types; otherwise, `false`.
-@_alwaysEmitIntoClient
+@export(implementation)
 @_transparent
 public func != (
   t0: (any (~Copyable & ~Escapable).Type)?,
@@ -206,8 +206,7 @@ public func != (
 }
 
 #if !$Embedded
-// Embedded Swift is unhappy about conversions from `Any.Type` to
-// `any (~Copyable & ~Escapable).Type` (rdar://145706221)
+// Embedded Swift doesn't need legacy ABI entrypoints.
 @usableFromInline
 @_spi(SwiftStdlibLegacyABI) @available(swift, obsoleted: 1)
 internal func == (t0: Any.Type?, t1: Any.Type?) -> Bool {
@@ -404,16 +403,19 @@ internal func _usesNativeSwiftReferenceCounting(_ theClass: AnyClass) -> Bool {
 
 @usableFromInline
 @_silgen_name("_swift_getSwiftClassInstanceExtents")
+@_unavailableInEmbedded
 internal func getSwiftClassInstanceExtents(_ theClass: AnyClass)
   -> (negative: UInt, positive: UInt)
 
 @usableFromInline
 @_silgen_name("_swift_getObjCClassInstanceExtents")
+@_unavailableInEmbedded
 internal func getObjCClassInstanceExtents(_ theClass: AnyClass)
   -> (negative: UInt, positive: UInt)
 
 @inlinable
 @inline(__always)
+@_unavailableInEmbedded
 internal func _class_getInstancePositiveExtentSize(_ theClass: AnyClass) -> Int {
 #if _runtime(_ObjC)
   return Int(getObjCClassInstanceExtents(theClass).positive)
@@ -726,6 +728,7 @@ internal func _swift_class_getSuperclass(_ t: AnyClass) -> AnyClass?
 
 /// Returns the superclass of `t`, if any.  The result is `nil` if `t` is
 /// a root class or class protocol.
+@_unavailableInEmbedded
 public func _getSuperclass(_ t: AnyClass) -> AnyClass? {
   return _swift_class_getSuperclass(t)
 }
@@ -734,6 +737,7 @@ public func _getSuperclass(_ t: AnyClass) -> AnyClass? {
 /// not a class, is a root class, or is a class protocol.
 @inlinable
 @inline(__always)
+@_unavailableInEmbedded
 public // @testable
 func _getSuperclass(_ t: Any.Type) -> AnyClass? {
   return (t as? AnyClass).flatMap { _getSuperclass($0) }
@@ -782,7 +786,7 @@ func _isUnique_native<T>(_ object: inout T) -> Bool {
   return Bool(Builtin.isUnique_native(&object))
 }
 
-@_alwaysEmitIntoClient
+@export(implementation)
 @_transparent
 public // @testable
 func _COWBufferForReading<T: AnyObject>(_ object: T) -> T {
@@ -804,7 +808,7 @@ func _isPOD<T: ~Copyable & ~Escapable>(_ type: T.Type) -> Bool {
 ///
 /// Note that there may be cases in which, despite `T` being concrete at some
 /// point in the caller chain, this function will return `false`.
-@_alwaysEmitIntoClient
+@export(implementation)
 @_transparent
 public // @testable
 func _isConcrete<T>(_ type: T.Type) -> Bool {
@@ -835,7 +839,7 @@ func _isOptional<T>(_ type: T.Type) -> Bool {
 ///
 /// Optimizations performed at various stages during compilation may affect the
 /// result of this function.
-@_alwaysEmitIntoClient @inline(__always)
+@export(implementation) @inline(__always)
 internal func _isComputed(_ value: Int) -> Bool {
   return !Bool(Builtin.int_is_constant_Word(value._builtinWordValue))
 }
@@ -978,7 +982,7 @@ func _trueAfterDiagnostics() -> Builtin.Int1 {
 ///
 /// - Parameter value: The value for which to find the dynamic type.
 /// - Returns: The dynamic type, which is a metatype instance.
-@_alwaysEmitIntoClient
+@export(implementation)
 @_semantics("typechecker.type(of:)")
 public func type<T: ~Copyable & ~Escapable, Metatype>(
   of value: borrowing T
@@ -1083,7 +1087,7 @@ func __abi_type<T, Metatype>(of value: T) -> Metatype {
 ///   - body: A closure that is executed immediately with an escapable copy of
 ///     `closure` as its argument.
 /// - Returns: The return value, if any, of the `body` closure.
-@_alwaysEmitIntoClient
+@export(implementation)
 @_transparent
 @_semantics("typechecker.withoutActuallyEscaping(_:do:)")
 public func withoutActuallyEscaping<ClosureType, ResultType, Failure>(
@@ -1114,7 +1118,68 @@ func __abi_withoutActuallyEscaping<ClosureType, ResultType>(
   Builtin.unreachable()
 }
 
-@_alwaysEmitIntoClient
+/// Calls a closure with a `@callable(once)` copy of a `@once` function. You
+/// can use this function to call an API that takes a `@callable(once)` closure
+/// and always calls it in practice, or to allow an `@escaping @once` function
+/// to be stored temporarily before it is called.
+///
+/// The following example stores the `@callable(once)` copy in a noncopyable
+/// wrapper, which a final class holds. The class calls the function through
+/// the wrapper from a callback. The callback isn't annotated as taking a
+/// `@callable(once)` closure, even though it calls the function only once.
+///
+///     struct Deferred: ~Copyable {
+///         var action: @callable(once) () -> Void
+///
+///         consuming func run() { action() }
+///     }
+///
+///     final class Callback {
+///         var deferred: Deferred?
+///
+///         init(_ deferred: consuming Deferred) {
+///             self.deferred = consume deferred
+///         }
+///
+///         func run() { deferred.take()?.run() }
+///     }
+///
+///     func perform(_ f: consuming @escaping @once () -> Void) {
+///         let callback = withoutActuallyDeiniting(f) { action in
+///             Callback(Deferred(action: action))
+///         }
+///         register { callback.run() }
+///     }
+///
+/// - Important: If the `@callable(once)` copy of the function is dropped
+///   without being called then the program will trap.
+///
+/// - Parameters:
+///   - closure: A `@once` function that is converted to a `@callable(once)`
+///     function.
+///   - body: A closure that is executed immediately with the `@callable(once)`
+///     function as its argument.
+/// - Returns: The return value, if any, of the `body` closure.
+@export(implementation)
+@_transparent
+@_semantics("typechecker.withoutActuallyDeiniting(_:do:)")
+public func withoutActuallyDeiniting<
+  ClosureType: ~Copyable & ~Deinitable, ResultType, Failure
+>(
+  _ closure: consuming ClosureType,
+  do body: (_ deinitableClosure: consuming ClosureType) throws(Failure) -> ResultType
+) throws(Failure) -> ResultType {
+  // This implementation is never used, since calls to
+  // `Swift.withoutActuallyDeiniting(_:do:)` are resolved as a special case by
+  // the type checker.
+  unsafe Builtin.staticReport(_trueAfterDiagnostics(), true._value,
+    ("internal consistency error: 'withoutActuallyDeiniting(_:do:)' operation failed to resolve"
+     as StaticString).utf8Start._rawValue)
+  Builtin.unreachable()
+}
+
+@_unavailableInEmbedded
+@export(implementation)
 @_transparent
 @_semantics("typechecker._openExistential(_:do:)")
 public func _openExistential<ExistentialType, ContainedType, ResultType, Failure>(
@@ -1130,6 +1195,7 @@ public func _openExistential<ExistentialType, ContainedType, ResultType, Failure
   Builtin.unreachable()
 }
 
+#if !hasFeature(Embedded)
 @usableFromInline
 @_silgen_name("$ss16_openExistential_2doq0_x_q0_q_KXEtKr1_lF")
 func __abi_openExistential<ExistentialType, ContainedType, ResultType>(
@@ -1144,6 +1210,7 @@ func __abi_openExistential<ExistentialType, ContainedType, ResultType>(
      as StaticString).utf8Start._rawValue)
   Builtin.unreachable()
 }
+#endif
 
 /// Given a string that is constructed from a string literal, return a pointer
 /// to the global string table location that contains the string literal.
@@ -1151,7 +1218,7 @@ func __abi_openExistential<ExistentialType, ContainedType, ResultType>(
 /// constructed from literals or if the construction site of the string is not
 /// in the function containing the call to this SPI.
 @_transparent
-@_alwaysEmitIntoClient
+@export(implementation)
 public // @SPI(OSLog)
 func _getGlobalStringTablePointer(_ constant: String) -> UnsafePointer<CChar> {
   return unsafe UnsafePointer<CChar>(Builtin.globalStringTablePointer(constant));

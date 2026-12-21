@@ -57,7 +57,7 @@ import SwiftShims
 ///
 /// The description implementation has the following requirements:
 ///
-/// * The body of the description implementation must a single string
+/// * The body of the description implementation must be a single string
 ///   expression. String concatenation is not supported, use string interpolation
 ///   instead.
 /// * String interpolation can reference stored properties only, functions calls
@@ -214,18 +214,22 @@ public enum _DebuggerSupport {
   
     print(String(repeating: " ", count: indent), terminator: "", to: &target)
 
-    // do not expand classes with no custom Mirror
-    // yes, a type can lie and say it's a class when it's not since we only
-    // check the displayStyle - but then the type would have a custom Mirror
-    // anyway, so there's that...
+    // 1. Do not expand classes, unless they conform to CustomReflectable.
+    // 2. Do not expand value types that conform to CustomStringConvertible
+    //    or CustomDebugStringConvertible, unless the type also conform to
+    //    CustomReflectable.
     let isNonClass = mirror.displayStyle != .`class`
+    let isStringConvertible: Bool
     let isCustomReflectable: Bool
     if let value = value {
       isCustomReflectable = value is CustomReflectable
+      isStringConvertible =
+        value is CustomStringConvertible || value is CustomDebugStringConvertible
     } else {
       isCustomReflectable = true
+      isStringConvertible = false
     }
-    let willExpand = isNonClass || isCustomReflectable
+    let willExpand = (isNonClass && !isStringConvertible) || isCustomReflectable
 
     let count = mirror.children.count
     let bullet = isRoot && (count == 0 || !willExpand) ? ""
@@ -309,6 +313,18 @@ public enum _DebuggerSupport {
     }
   }
 
+  /// Returns a string representation of `value` for display by the `po` LLDB
+  /// command.
+  ///
+  /// When the value conforms to `CustomDebugStringConvertible`, its
+  /// `debugDescription` is returned. Otherwise, if it conforms to
+  /// `CustomStringConvertible`, its `description` is returned. When it conforms
+  /// to neither, a mirror-based tree of the value's contents is produced,
+  /// similar to `dump(_:)`.
+  ///
+  /// Types that conform to `CustomReflectable` in addition to one of the string
+  /// convertible protocols will display both the custom description and their
+  /// mirrored contents.
   public static func stringForPrintObject(_ value: Any) -> String {
     var maxItemCounter = Int.max
     var refs = Set<ObjectIdentifier>()
@@ -340,7 +356,7 @@ public enum _DebuggerSupport {
     }
 
     guard let type =
-      unsafe _getTypeByMangledNameInContext(
+      unsafe _getTypeByMangledNameInContextQuiet(
         mangledTypeName,
         UInt(mangledTypeName.count),
         genericContext: nil,
@@ -370,7 +386,7 @@ public func _stringForPrintObject(_ value: Any) -> String {
 
 public func _debuggerTestingCheckExpect(_: String, _: String) { }
 
-@_alwaysEmitIntoClient @_transparent
+@export(implementation) @_transparent
 internal func _withHeapObject<R>(
   of object: AnyObject,
   _ body: (UnsafeMutableRawPointer) -> R
@@ -388,19 +404,19 @@ internal func _swift_unownedRetainCount(_: UnsafeMutableRawPointer) -> Int
 internal func _swift_weakRetainCount(_: UnsafeMutableRawPointer) -> Int
 
 // Utilities to get refcount(s) of class objects.
-@_alwaysEmitIntoClient
+@export(implementation)
 public func _getRetainCount(_ object: AnyObject) -> UInt {
   let count = unsafe _withHeapObject(of: object) { unsafe _swift_retainCount($0) }
   return UInt(bitPattern: count)
 }
 
-@_alwaysEmitIntoClient
+@export(implementation)
 public func _getUnownedRetainCount(_ object: AnyObject) -> UInt {
   let count = unsafe _withHeapObject(of: object) { unsafe _swift_unownedRetainCount($0) }
   return UInt(bitPattern: count)
 }
 
-@_alwaysEmitIntoClient
+@export(implementation)
 public func _getWeakRetainCount(_ object: AnyObject) -> UInt {
   let count = unsafe _withHeapObject(of: object) { unsafe _swift_weakRetainCount($0) }
   return UInt(bitPattern: count)

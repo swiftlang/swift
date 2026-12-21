@@ -10,13 +10,13 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/Pack.h"
 #include "swift/Basic/Platform.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/TargetParser/Triple.h"
 #include "llvm/Support/VersionTuple.h"
+#include "llvm/Support/VirtualFileSystem.h"
 
 using namespace swift;
 
@@ -184,6 +184,8 @@ DarwinPlatformKind swift::getDarwinPlatformKind(const llvm::Triple &triple) {
       return DarwinPlatformKind::VisionOSSimulator;
     return DarwinPlatformKind::VisionOS;
   }
+  if (triple.isAppleFirmware())
+    return DarwinPlatformKind::Firmware;
 
   llvm_unreachable("Unsupported Darwin platform");
 }
@@ -208,6 +210,8 @@ static StringRef getPlatformNameForDarwin(const DarwinPlatformKind platform) {
     return "xros";
   case DarwinPlatformKind::VisionOSSimulator:
     return "xrsimulator";
+  case DarwinPlatformKind::Firmware:
+    return "firmware";
   }
   llvm_unreachable("Unsupported Darwin platform");
 }
@@ -222,14 +226,12 @@ StringRef swift::getPlatformNameForTriple(const llvm::Triple &triple) {
   case llvm::Triple::DragonFly:
   case llvm::Triple::DriverKit:
   case llvm::Triple::ELFIAMCU:
-  case llvm::Triple::Emscripten:
   case llvm::Triple::Fuchsia:
   case llvm::Triple::HermitCore:
   case llvm::Triple::Hurd:
   case llvm::Triple::KFreeBSD:
   case llvm::Triple::Lv2:
   case llvm::Triple::Mesa3D:
-  case llvm::Triple::NaCl:
   case llvm::Triple::NetBSD:
   case llvm::Triple::NVCL:
   case llvm::Triple::PS5:
@@ -239,6 +241,11 @@ StringRef swift::getPlatformNameForTriple(const llvm::Triple &triple) {
   case llvm::Triple::Solaris:
   case llvm::Triple::Vulkan:
   case llvm::Triple::ZOS:
+  case llvm::Triple::CheriotRTOS:
+  case llvm::Triple::ChipStar:
+  case llvm::Triple::OpenCL:
+  case llvm::Triple::QURT:
+  case llvm::Triple::H2:
     return "";
   case llvm::Triple::Darwin:
   case llvm::Triple::MacOSX:
@@ -246,6 +253,7 @@ StringRef swift::getPlatformNameForTriple(const llvm::Triple &triple) {
   case llvm::Triple::TvOS:
   case llvm::Triple::WatchOS:
   case llvm::Triple::XROS:
+  case llvm::Triple::Firmware:
     return getPlatformNameForDarwin(getDarwinPlatformKind(triple));
   case llvm::Triple::Linux:
     if (triple.isAndroid())
@@ -281,6 +289,15 @@ StringRef swift::getPlatformNameForTriple(const llvm::Triple &triple) {
     return "haiku";
   case llvm::Triple::WASI:
     return "wasi";
+  case llvm::Triple::WASIp1:
+    // FIXME: Should be "wasip1", but that breaks the SwiftWASILibC build
+    return "wasi";
+  case llvm::Triple::WASIp2:
+    return "wasip2";
+  case llvm::Triple::WASIp3:
+    return "wasip3";
+  case llvm::Triple::Emscripten:
+    return "emscripten";
   case llvm::Triple::UnknownOS:
     return "none";
   case llvm::Triple::UEFI:
@@ -458,13 +475,8 @@ llvm::Triple swift::getTargetSpecificModuleTriple(const llvm::Triple &triple) {
                         triple.getOSName(), environment);
   }
 
-  if (triple.isOSFreeBSD()) {
+  if (triple.isOSFreeBSD() || triple.isOSOpenBSD()) {
     return swift::getUnversionedTriple(triple);
-  }
-
-  if (triple.isOSOpenBSD()) {
-    StringRef arch = swift::getMajorArchitectureName(triple);
-    return llvm::Triple(arch, triple.getVendorName(), triple.getOSName());
   }
 
   // Other platforms get no normalization.
@@ -473,15 +485,20 @@ llvm::Triple swift::getTargetSpecificModuleTriple(const llvm::Triple &triple) {
 
 llvm::Triple swift::getUnversionedTriple(const llvm::Triple &triple) {
   StringRef unversionedOSName = triple.getOSName().take_until(llvm::isDigit);
+  StringRef arch = triple.getArchName();
+  if (triple.isOSOpenBSD()) {
+    arch = swift::getMajorArchitectureName(triple);
+  }
+
   if (triple.getEnvironment()) {
     StringRef environment =
         llvm::Triple::getEnvironmentTypeName(triple.getEnvironment());
 
-    return llvm::Triple(triple.getArchName(), triple.getVendorName(),
+    return llvm::Triple(arch, triple.getVendorName(),
                         unversionedOSName, environment);
   }
 
-  return llvm::Triple(triple.getArchName(), triple.getVendorName(),
+  return llvm::Triple(arch, triple.getVendorName(),
                       unversionedOSName);
 }
 
@@ -757,6 +774,11 @@ findSwiftRuntimeVersionHelper(llvm::VersionTuple targetPlatformVersion,
                               ArrayRef<PlatformSwiftRelease> allReleases) {
   #define MAX(a, b) ((a) > (b) ? (a) : (b))
 
+  // If the target release is at least the notional future-release version,
+  // return that we aren't deployment-limited.
+  if (targetPlatformVersion >= llvm::VersionTuple(99, 99))
+    return std::nullopt;
+
   // Scan forward in our filtered platform release array for the given
   // platform.
   for (auto &release : allReleases) {
@@ -769,12 +791,6 @@ findSwiftRuntimeVersionHelper(llvm::VersionTuple targetPlatformVersion,
       return std::max(release.swiftVersion, minimumSwiftVersion);
     }
   }
-
-  // If we didn't find anything, but the target release is at least the
-  // notional future-release version, return that we aren't
-  // deployment-limited.
-  if (targetPlatformVersion >= llvm::VersionTuple(99, 99))
-    return std::nullopt;
 
   // Otherwise, return the minimum Swift version.
   return minimumSwiftVersion;
@@ -912,8 +928,9 @@ swift::getCanonicalTriple(const llvm::Triple &triple) {
   return Result;
 }
 
-static std::string getPlistEntry(const llvm::Twine &Path, StringRef KeyName) {
-  auto BufOrErr = llvm::MemoryBuffer::getFile(Path);
+static std::string getPlistEntry(const llvm::Twine &Path, StringRef KeyName,
+                                 llvm::vfs::FileSystem &FS) {
+  auto BufOrErr = FS.getBufferForFile(Path);
   if (!BufOrErr) {
     // FIXME: diagnose properly
     return {};
@@ -938,18 +955,22 @@ static std::string getPlistEntry(const llvm::Twine &Path, StringRef KeyName) {
   return {};
 }
 
-std::string swift::getSDKBuildVersionFromPlist(StringRef Path) {
-  return getPlistEntry(Path, "ProductBuildVersion");
+std::string swift::getSDKBuildVersionFromPlist(StringRef Path,
+                                               llvm::vfs::FileSystem &FS) {
+  return getPlistEntry(Path, "ProductBuildVersion", FS);
 }
 
-std::string swift::getSDKBuildVersion(StringRef Path) {
-  return getSDKBuildVersionFromPlist((llvm::Twine(Path) +
-    "/System/Library/CoreServices/SystemVersion.plist").str());
+std::string swift::getSDKBuildVersion(StringRef Path,
+                                      llvm::vfs::FileSystem &FS) {
+  return getSDKBuildVersionFromPlist(
+      (llvm::Twine(Path) + "/System/Library/CoreServices/SystemVersion.plist")
+          .str(),
+      FS);
 }
 
-std::string swift::getSDKName(StringRef Path) {
-  std::string Name = getPlistEntry(llvm::Twine(Path)+"/SDKSettings.plist",
-                                   "CanonicalName");
+std::string swift::getSDKName(StringRef Path, llvm::vfs::FileSystem &FS) {
+  std::string Name = getPlistEntry(llvm::Twine(Path) + "/SDKSettings.plist",
+                                   "CanonicalName", FS);
   if (Name.empty() && Path.ends_with(".sdk")) {
     Name = llvm::sys::path::filename(Path).drop_back(strlen(".sdk")).str();
   }

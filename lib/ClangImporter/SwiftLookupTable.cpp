@@ -18,8 +18,9 @@
 #include "ImporterImpl.h"
 #include "swift/AST/DiagnosticEngine.h"
 #include "swift/AST/DiagnosticsClangImporter.h"
-#include "swift/Basic/Assertions.h"
-#include "swift/Basic/STLExtras.h"
+#include "swift/Basic/Defer.h"
+#include "swift/Basic/LLVM.h"
+#include "swift/Basic/Statistic.h"
 #include "swift/Basic/Version.h"
 #include "swift/ClangImporter/ClangImporter.h"
 #include "swift/Parse/ParseDeclName.h"
@@ -39,19 +40,17 @@
 #include "llvm/Bitstream/BitstreamWriter.h"
 #include "llvm/Support/DJB.h"
 #include "llvm/Support/OnDiskHashTable.h"
+#include <memory>
 
 using namespace swift;
 using namespace importer;
 using namespace llvm::support;
 
 /// Determine whether the new declarations matches an existing declaration.
-static bool matchesExistingDecl(clang::Decl *decl, clang::Decl *existingDecl) {
+static bool matchesExistingDecl(const clang::Decl *canonicalDecl,
+                                clang::Decl *existingDecl) {
   // If the canonical declarations are equivalent, we have a match.
-  if (decl->getCanonicalDecl() == existingDecl->getCanonicalDecl()) {
-    return true;
-  }
-
-  return false;
+  return canonicalDecl == existingDecl->getCanonicalDecl();
 }
 
 template <typename value_type, typename CharT>
@@ -74,6 +73,41 @@ namespace {
 
   using SerializedGlobalsAsMembersIndex =
     llvm::OnDiskIterableChainedHashTable<GlobalsAsMembersTableReaderInfo>;
+
+  using Counters = UnifiedStatsReporter::AlwaysOnFrontendCounters;
+  using Counter = int64_t Counters::*;
+
+  /// Add \p amount to the given frontend counter, if stats are being collected.
+  void bumpCounter(ASTContext &swiftCtx, Counter counter, int64_t amount = 1) {
+    if (auto *Stats = swiftCtx.Stats)
+      Stats->getFrontendCounters().*counter += amount;
+  }
+
+  /// If stats are enabled, times a region and adds the elapsed process time
+  /// (microseconds) to a lookup-table timing counter.
+  struct CumulativeTimer {
+    UnifiedStatsReporter *Stats;
+    Counter counter;
+    llvm::TimeRecord startTime;
+
+    CumulativeTimer(UnifiedStatsReporter *Stats, Counter counter)
+        : Stats{Stats}, counter{counter} {
+      if (Stats)
+        startTime = llvm::TimeRecord::getCurrentTime();
+    }
+    ~CumulativeTimer() {
+      if (!Stats)
+        return;
+      auto endTime = llvm::TimeRecord::getCurrentTime();
+      Stats->getFrontendCounters().*counter +=
+          (endTime.getWallTime() - startTime.getWallTime()) * 1e6;
+    }
+
+    CumulativeTimer(const CumulativeTimer &) = delete;
+    CumulativeTimer &operator=(const CumulativeTimer &) = delete;
+    CumulativeTimer(CumulativeTimer &&) = delete;
+    CumulativeTimer &operator=(CumulativeTimer &&) = delete;
+  };
 } // end anonymous namespace
 
 namespace swift {
@@ -85,18 +119,14 @@ class SwiftLookupTableWriter : public clang::ModuleFileExtensionWriter {
   importer::ClangSourceBufferImporter &buffersForDiagnostics;
   const PlatformAvailability &availability;
 
-  ClangImporter::Implementation *importerImpl;
-
 public:
   SwiftLookupTableWriter(
       clang::ModuleFileExtension *extension, clang::ASTWriter &writer,
       ASTContext &ctx,
       importer::ClangSourceBufferImporter &buffersForDiagnostics,
-      const PlatformAvailability &avail,
-      ClangImporter::Implementation *importerImpl)
+      const PlatformAvailability &avail)
       : ModuleFileExtensionWriter(extension), Writer(writer), swiftCtx(ctx),
-        buffersForDiagnostics(buffersForDiagnostics), availability(avail),
-        importerImpl(importerImpl) {}
+        buffersForDiagnostics(buffersForDiagnostics), availability(avail) {}
 
   void writeExtensionContents(clang::Sema &sema,
                               llvm::BitstreamWriter &stream) override;
@@ -118,19 +148,16 @@ class SwiftLookupTableReader : public clang::ModuleFileExtensionReader {
   std::unique_ptr<SerializedGlobalsAsMembersTable> GlobalsAsMembersTable;
   std::unique_ptr<SerializedGlobalsAsMembersIndex> GlobalsAsMembersIndex;
 
-  SwiftLookupTableReader(clang::ModuleFileExtension *extension,
-                         clang::ASTReader &reader,
-                         clang::serialization::ModuleFile &moduleFile,
-                         std::function<void()> onRemove,
-                         std::unique_ptr<SerializedBaseNameToEntitiesTable>
-                             serializedTable,
-                         ArrayRef<clang::serialization::DeclID> categories,
-                         std::unique_ptr<SerializedGlobalsAsMembersTable>
-                             globalsAsMembersTable,
-                         std::unique_ptr<SerializedGlobalsAsMembersIndex>
-                            globalsAsMembersIndex)
+  SwiftLookupTableReader(
+      clang::ModuleFileExtension *extension, clang::ASTReader &reader,
+      clang::serialization::ModuleFile &moduleFile,
+      std::function<void()> onRemove,
+      std::unique_ptr<SerializedBaseNameToEntitiesTable> serializedTable,
+      ArrayRef<clang::serialization::DeclID> categories,
+      std::unique_ptr<SerializedGlobalsAsMembersTable> globalsAsMembersTable,
+      std::unique_ptr<SerializedGlobalsAsMembersIndex> globalsAsMembersIndex)
       : ModuleFileExtensionReader(extension), Reader(reader),
-        ModuleFile(moduleFile), OnRemove(onRemove),
+        ModuleFile(moduleFile), OnRemove(std::move(onRemove)),
         SerializedTable(std::move(serializedTable)), Categories(categories),
         GlobalsAsMembersTable(std::move(globalsAsMembersTable)),
         GlobalsAsMembersIndex(std::move(globalsAsMembersIndex)) {}
@@ -341,7 +368,7 @@ SwiftLookupTable::resolveContext(StringRef unresolvedName) {
                      std::make_pair(ContextKind::TranslationUnit, StringRef()));
     bool entryFound = false;
     for (auto entry : entries) {
-      if (auto decl = entry.dyn_cast<clang::NamedDecl *>()) {
+      if (auto decl = dyn_cast<clang::NamedDecl *>(entry)) {
         if (isa<clang::TagDecl>(decl) ||
             isa<clang::ObjCInterfaceDecl>(decl) ||
             isa<clang::NamespaceDecl>(decl)) {
@@ -413,6 +440,8 @@ bool SwiftLookupTable::resolveUnresolvedEntries(
   // the end, so that the loop can detect that nothing changed and
   // return a failure.
   while (true) {
+    bumpCounter(SwiftCtx, &Counters::LookupTableResolvePasses);
+
     // Take the list of unresolved entries to process.
     auto prevNumUnresolvedEntries = UnresolvedEntries.size();
     auto currentUnresolved = std::move(UnresolvedEntries);
@@ -485,15 +514,24 @@ bool SwiftLookupTable::addLocalEntry(
          SingleEntry newEntry,
          SmallVectorImpl<StoredSingleEntry> &entries) {
   // Check whether this entry matches any existing entry.
-  auto decl = newEntry.dyn_cast<clang::NamedDecl *>();
-  auto macro = newEntry.dyn_cast<clang::MacroInfo *>();
-  auto moduleMacro = newEntry.dyn_cast<clang::ModuleMacro *>();
+  auto decl = dyn_cast<clang::NamedDecl *>(newEntry);
+  auto macro = dyn_cast<clang::MacroInfo *>(newEntry);
+  auto moduleMacro = dyn_cast<clang::ModuleMacro *>(newEntry);
+  const clang::Decl *canonicalDecl = decl ? decl->getCanonicalDecl() : nullptr;
+
+  int64_t declComparisons = 0;
+  SWIFT_DEFER {
+    bumpCounter(SwiftCtx, &Counters::LookupTableDuplicateCheckComparisons,
+                declComparisons);
+  };
 
   for (auto &existingEntry : entries) {
     // If it matches an existing declaration, there's nothing to do.
-    if (decl && existingEntry.isDeclEntry() &&
-        matchesExistingDecl(decl, mapStoredDecl(existingEntry)))
-      return false;
+    if (decl && existingEntry.isDeclEntry()) {
+      ++declComparisons;
+      if (matchesExistingDecl(canonicalDecl, mapStoredDecl(existingEntry)))
+        return false;
+    }
 
     // If a textual macro matches an existing macro, just drop the new
     // definition.
@@ -539,11 +577,11 @@ bool SwiftLookupTable::addLocalEntry(
 
   // Add an entry to this context.
   if (decl)
-    entries.push_back(StoredSingleEntry(decl));
+    entries.emplace_back(decl);
   else if (macro)
-    entries.push_back(StoredSingleEntry(macro));
+    entries.emplace_back(macro);
   else
-    entries.push_back(StoredSingleEntry(moduleMacro));
+    entries.emplace_back(moduleMacro);
   return true;
 }
 
@@ -556,12 +594,13 @@ void SwiftLookupTable::addEntry(DeclName name, SingleEntry newEntry,
   if (!contextOpt) {
     // We might be able to resolve this later.
     if (isa<clang::NamedDecl *>(newEntry)) {
-      UnresolvedEntries.push_back(
-        std::make_tuple(name, newEntry, effectiveContext));
+      UnresolvedEntries.emplace_back(name, newEntry, effectiveContext);
+      bumpCounter(SwiftCtx, &Counters::LookupTableDeferredEntries);
     }
-
     return;
   }
+
+  bumpCounter(SwiftCtx, &Counters::LookupTableEntriesAdded);
 
   auto updateTableWithEntry = [this](SingleEntry newEntry, StoredContext context,
                                      TableType::value_type::second_type &entries){
@@ -570,50 +609,58 @@ void SwiftLookupTable::addEntry(DeclName name, SingleEntry newEntry,
         // We have entries for this context.
         (void)addLocalEntry(newEntry, entry.DeclsOrMacros);
         return;
-      } else {
-        (void)newEntry;
       }
     }
 
      // This is a new context for this name. Add it.
-    auto decl = newEntry.dyn_cast<clang::NamedDecl *>();
-    auto macro = newEntry.dyn_cast<clang::MacroInfo *>();
-    auto moduleMacro = newEntry.dyn_cast<clang::ModuleMacro *>();
+    auto decl = dyn_cast<clang::NamedDecl *>(newEntry);
+    auto macro = dyn_cast<clang::MacroInfo *>(newEntry);
+    auto moduleMacro = dyn_cast<clang::ModuleMacro *>(newEntry);
 
-     FullTableEntry entry;
+    FullTableEntry entry;
     entry.Context = context;
     if (decl)
-      entry.DeclsOrMacros.push_back(StoredSingleEntry(decl));
+      entry.DeclsOrMacros.emplace_back(decl);
     else if (macro)
-      entry.DeclsOrMacros.push_back(StoredSingleEntry(macro));
+      entry.DeclsOrMacros.emplace_back(macro);
     else
-      entry.DeclsOrMacros.push_back(StoredSingleEntry(moduleMacro));
+      entry.DeclsOrMacros.emplace_back(moduleMacro);
 
-     entries.push_back(entry);
+    entries.push_back(std::move(entry));
+  };
+
+  // Find the entries for this name, populating the cache from the reader if
+  // necessary.
+  auto getEntries = [&](TableType &table,
+                        llvm::function_ref<CacheCallback> create) -> auto & {
+    if (Reader) {
+      auto known = findOrCreate(table, name.getBaseName(), create);
+      if (known != table.end())
+        return known->second;
+    }
+    return table[name.getBaseName()];
   };
 
   // If this is a global imported as a member, record is as such.
   auto context = *contextOpt;
   if (isGlobalAsMember(newEntry, context)) {
-    // Populate cache from reader if necessary.
-    findOrCreate(GlobalsAsMembers, name.getBaseName(),
-                 [](auto &results, auto &Reader, auto Name) {
-      return (void)Reader.lookupGlobalsAsMembers(Name, results);
-    });
-    updateTableWithEntry(newEntry, context,
-                         GlobalsAsMembers[name.getBaseName()]);
+    updateTableWithEntry(
+        newEntry, context,
+        getEntries(GlobalsAsMembers,
+                   [](auto &results, auto &Reader, auto Name) {
+                     return (void)Reader.lookupGlobalsAsMembers(Name, results);
+                   }));
 
     // Populate the index as well.
     auto &entries = GlobalsAsMembersIndex[context];
     (void)addLocalEntry(newEntry, entries);
   }
 
-  // Populate cache from reader if necessary.
-  findOrCreate(LookupTable, name.getBaseName(),
-               [](auto &results, auto &Reader, auto Name) {
-    return (void)Reader.lookup(Name, results);
-  });
-  updateTableWithEntry(newEntry, context, LookupTable[name.getBaseName()]);
+  updateTableWithEntry(
+      newEntry, context,
+      getEntries(LookupTable, [](auto &results, auto &Reader, auto Name) {
+        return (void)Reader.lookup(Name, results);
+      }));
 }
 
 SwiftLookupTable::TableType::iterator
@@ -637,7 +684,7 @@ SwiftLookupTable::findOrCreate(TableType &Table,
   create(results, *Reader, baseName);
 
   // Add an entry to the table so we don't look again.
-  known = Table.insert({ std::move(baseName), std::move(results) }).first;
+  known = Table.try_emplace(std::move(baseName), std::move(results)).first;
 
   return known;
 }
@@ -655,6 +702,7 @@ SwiftLookupTable::lookup(SerializedSwiftName baseName,
   if (known == LookupTable.end()) return result;
 
   // Walk each of the entries.
+  int64_t mapped = 0;
   for (auto &entry : known->second) {
     // If we're looking in a particular context and it doesn't match the
     // entry context, we're done.
@@ -662,11 +710,13 @@ SwiftLookupTable::lookup(SerializedSwiftName baseName,
       continue;
 
     // Map each of the declarations.
+    mapped += entry.DeclsOrMacros.size();
     for (auto &stored : entry.DeclsOrMacros)
       if (auto entry = mapStored(stored))
         result.push_back(entry);
   }
 
+  bumpCounter(SwiftCtx, &Counters::LookupTableEntriesMapped, mapped);
   return result;
 }
 
@@ -684,6 +734,7 @@ SwiftLookupTable::lookupGlobalsAsMembersImpl(
 
 
   // Walk each of the entries.
+  int64_t mapped = 0;
   for (auto &entry : known->second) {
     // If we're looking in a particular context and it doesn't match the
     // entry context, we're done.
@@ -691,11 +742,13 @@ SwiftLookupTable::lookupGlobalsAsMembersImpl(
       continue;
 
     // Map each of the declarations.
+    mapped += entry.DeclsOrMacros.size();
     for (auto &stored : entry.DeclsOrMacros)
       if (auto entry = mapStored(stored))
         result.push_back(entry);
   }
 
+  bumpCounter(SwiftCtx, &Counters::LookupTableEntriesMapped, mapped);
   return result;
 }
 
@@ -716,8 +769,8 @@ SwiftLookupTable::allGlobalsAsMembersInContext(StoredContext context) {
     (void)Reader->lookupGlobalsAsMembersInContext(context, results);
 
     // Add an entry to the table so we don't look again.
-    known = GlobalsAsMembersIndex.insert({ std::move(context),
-                                           std::move(results) }).first;
+    known = GlobalsAsMembersIndex.try_emplace(std::move(context),
+                                              std::move(results)).first;
   }
 
   // Map each of the results.
@@ -725,6 +778,7 @@ SwiftLookupTable::allGlobalsAsMembersInContext(StoredContext context) {
     result.push_back(mapStored(entry));
   }
 
+  bumpCounter(SwiftCtx, &Counters::LookupTableEntriesMapped, result.size());
   return result;
 }
 
@@ -738,7 +792,7 @@ SwiftLookupTable::lookupGlobalsAsMembers(SerializedSwiftName baseName,
   std::optional<StoredContext> storedContext = translateContext(searchContext);
   if (!storedContext) return { };
 
-  return lookupGlobalsAsMembersImpl(baseName, *storedContext);
+  return lookupGlobalsAsMembersImpl(baseName, storedContext);
 }
 
 SmallVector<SwiftLookupTable::SingleEntry, 4>
@@ -773,6 +827,7 @@ SwiftLookupTable::allGlobalsAsMembers() {
     for (auto &entry : GlobalsAsMembersIndex[context])
       results.push_back(mapStored(entry));
   }
+  bumpCounter(SwiftCtx, &Counters::LookupTableEntriesMapped, results.size());
   return results;
 }
 
@@ -834,6 +889,7 @@ SwiftLookupTable::lookupObjCMembers(SerializedSwiftName baseName) {
     }
   }
 
+  bumpCounter(SwiftCtx, &Counters::LookupTableEntriesMapped, result.size());
   return result;
 }
 
@@ -863,6 +919,7 @@ SwiftLookupTable::lookupMemberOperators(SerializedSwiftName baseName) {
     }
   }
 
+  bumpCounter(SwiftCtx, &Counters::LookupTableEntriesMapped, result.size());
   return result;
 }
 
@@ -974,22 +1031,21 @@ static void printStoredEntry(const SwiftLookupTable *table,
                              llvm::raw_ostream &out) {
   if (entry.isSerializationIDEntry()) {
     if (entry.isDeclEntry()) {
-      llvm::errs() << "decl ID #" << entry.getSerializationID();
+      out << "decl ID #" << entry.getSerializationID();
     } else {
       auto moduleID = entry.getModuleID();
       if (moduleID == 0) {
-        llvm::errs() << "macro ID #" << entry.getSerializationID();
+        out << "macro ID #" << entry.getSerializationID();
       } else {
-        llvm::errs() << "macro with name ID #"
-                     << entry.getSerializationID() << "in submodule #"
-                     << moduleID;
+        out << "macro with name ID #" << entry.getSerializationID()
+            << "in submodule #" << moduleID;
       }
     }
   } else if (entry.isMacroEntry()) {
-    llvm::errs() << "Macro";
+    out << "Macro";
   } else {
     auto decl = const_cast<SwiftLookupTable *>(table)->mapStoredDecl(entry);
-    printName(decl, llvm::errs());
+    printName(decl, out);
   }
 }
 
@@ -1084,10 +1140,7 @@ void SwiftLookupTable::dump(raw_ostream &os) const {
 // ---------------------------------------------------------------------------
 // Serialization
 // ---------------------------------------------------------------------------
-using llvm::BCArray;
 using llvm::BCBlob;
-using llvm::BCFixed;
-using llvm::BCGenericRecordLayout;
 using llvm::BCRecordLayout;
 using llvm::BCVBR;
 
@@ -1132,10 +1185,10 @@ namespace {
     StoredSingleEntry ids;
 
     // Construct a StoredSingleEntry with the ID(s) for `mappedEntry`.
-    if (auto *decl = mappedEntry.dyn_cast<clang::NamedDecl *>()) {
+    if (auto *decl = dyn_cast<clang::NamedDecl *>(mappedEntry)) {
       ids = StoredSingleEntry::forSerializedDecl(
                                  astWriter.getDeclID(decl).getRawValue());
-    } else if (auto *macro = mappedEntry.dyn_cast<clang::MacroInfo *>()) {
+    } else if (auto *macro = dyn_cast<clang::MacroInfo *>(mappedEntry)) {
       ids = StoredSingleEntry::forSerializedMacro(
           astWriter.getMacroRef(macro, /*Name=*/nullptr));
     } else {
@@ -1176,13 +1229,12 @@ namespace {
     {
     }
 
-    hash_value_type ComputeHash(key_type_ref key) {
+    static hash_value_type ComputeHash(key_type_ref key) {
       return static_cast<hash_value_type>(key.Kind) + llvm::djbHash(key.Name);
     }
 
-    std::pair<unsigned, unsigned> EmitKeyDataLength(raw_ostream &out,
-                                                    key_type_ref key,
-                                                    data_type_ref data) {
+    static std::pair<unsigned, unsigned>
+    EmitKeyDataLength(raw_ostream &out, key_type_ref key, data_type_ref data) {
       uint32_t keyLength = sizeof(uint8_t); // For the flag of the name's kind
       if (key.Kind == DeclBaseName::Kind::Normal) {
         keyLength += key.Name.size(); // The name's length
@@ -1214,7 +1266,7 @@ namespace {
       return { keyLength, dataLength };
     }
 
-    void EmitKey(raw_ostream &out, key_type_ref key, unsigned len) {
+    static void EmitKey(raw_ostream &out, key_type_ref key, unsigned len) {
       endian::Writer writer(out, llvm::endianness::little);
       writer.write<uint8_t>((uint8_t)key.Kind);
       if (key.Kind == swift::DeclBaseName::Kind::Normal)
@@ -1270,14 +1322,13 @@ namespace {
     {
     }
 
-    hash_value_type ComputeHash(key_type_ref key) {
+    static hash_value_type ComputeHash(key_type_ref key) {
       return static_cast<hash_value_type>(key.first) +
              llvm::djbHash(key.second);
     }
 
-    std::pair<unsigned, unsigned> EmitKeyDataLength(raw_ostream &out,
-                                                    key_type_ref key,
-                                                    data_type_ref data) {
+    static std::pair<unsigned, unsigned>
+    EmitKeyDataLength(raw_ostream &out, key_type_ref key, data_type_ref data) {
       // The length of the key.
       uint32_t keyLength = 1;
       if (SwiftLookupTable::contextRequiresName(key.first))
@@ -1295,7 +1346,7 @@ namespace {
       return { keyLength, dataLength };
     }
 
-    void EmitKey(raw_ostream &out, key_type_ref key, unsigned len) {
+    static void EmitKey(raw_ostream &out, key_type_ref key, unsigned len) {
       endian::Writer writer(out, llvm::endianness::little);
       writer.write<uint8_t>(static_cast<unsigned>(key.first) - 2);
       if (SwiftLookupTable::contextRequiresName(key.first))
@@ -1323,10 +1374,12 @@ namespace {
 void SwiftLookupTableWriter::writeExtensionContents(
        clang::Sema &sema,
        llvm::BitstreamWriter &stream) {
-  NameImporter nameImporter(swiftCtx, availability, sema, importerImpl);
+  auto Timer = CumulativeTimer(swiftCtx.Stats,
+                               &Counters::LookupTableWriteCumulativeUsec);
+  NameImporter nameImporter(swiftCtx, availability, sema);
 
   // Populate the lookup table.
-  SwiftLookupTable table(nullptr);
+  SwiftLookupTable table(nullptr, swiftCtx);
   populateTable(table, nameImporter);
 
   SmallVector<uint64_t, 64> ScratchRecord;
@@ -1336,6 +1389,9 @@ void SwiftLookupTableWriter::writeExtensionContents(
   for (const auto &entry : table.LookupTable)
     baseNames.push_back(entry.first);
   llvm::array_pod_sort(baseNames.begin(), baseNames.end());
+
+  bumpCounter(swiftCtx, &Counters::LookupTableDistinctBaseNames,
+              baseNames.size());
 
   // Form the mapping from base names to entities with their context.
   {
@@ -1449,15 +1505,15 @@ namespace {
     using hash_value_type = uint32_t;
     using offset_type = unsigned;
 
-    internal_key_type GetInternalKey(external_key_type key) {
+    static internal_key_type GetInternalKey(external_key_type key) {
       return key;
     }
 
-    external_key_type GetExternalKey(internal_key_type key) {
+    static external_key_type GetExternalKey(internal_key_type key) {
       return key;
     }
 
-    hash_value_type ComputeHash(internal_key_type key) {
+    static hash_value_type ComputeHash(internal_key_type key) {
       return static_cast<hash_value_type>(key.Kind) + llvm::djbHash(key.Name);
     }
 
@@ -1514,11 +1570,12 @@ namespace {
 
         // Read the declarations and macros.
         unsigned numDeclsOrMacros = readNext<uint16_t>(data);
+        entry.DeclsOrMacros.reserve(numDeclsOrMacros);
         while (numDeclsOrMacros--) {
           entry.DeclsOrMacros.push_back(readNextStoredSingleEntry(data));
         }
 
-        result.push_back(entry);
+        result.push_back(std::move(entry));
       }
 
       return result;
@@ -1534,15 +1591,15 @@ namespace {
     using hash_value_type = uint32_t;
     using offset_type = unsigned;
 
-    internal_key_type GetInternalKey(external_key_type key) {
+    static internal_key_type GetInternalKey(external_key_type key) {
       return key;
     }
 
-    external_key_type GetExternalKey(internal_key_type key) {
+    static external_key_type GetExternalKey(internal_key_type key) {
       return key;
     }
 
-    hash_value_type ComputeHash(internal_key_type key) {
+    static hash_value_type ComputeHash(internal_key_type key) {
       return static_cast<hash_value_type>(key.first) + llvm::djbHash(key.second);
     }
 
@@ -1582,15 +1639,10 @@ namespace {
 
 } // end anonymous namespace
 
-clang::NamedDecl *SwiftLookupTable::mapStoredDecl(StoredSingleEntry &entry) {
-  assert(entry.isDeclEntry() && "Not a declaration entry");
-
-  // If we have an AST node here, just cast it.
-  if (entry.isASTNodeEntry()) {
-    return static_cast<clang::NamedDecl *>(entry.getASTNode());
-  }
-
-  // Otherwise, resolve the declaration.
+clang::NamedDecl *
+SwiftLookupTable::resolveStoredDecl(StoredSingleEntry &entry) {
+  assert(entry.isSerializationIDEntry() && "Already resolved");
+  bumpCounter(SwiftCtx, &Counters::LookupTableDeclResolved);
   assert(Reader && "Cannot resolve the declaration without a reader");
   auto declID = entry.getSerializationID();
   auto localID = clang::LocalDeclID::get(Reader->getASTReader(),
@@ -1615,8 +1667,7 @@ SwiftLookupTable::mapStoredMacro(StoredSingleEntry &entry, bool assumeModule) {
   if (entry.isASTNodeEntry()) {
     if (assumeModule || (Reader && !isPCH(*Reader)))
       return static_cast<clang::ModuleMacro *>(entry.getASTNode());
-    else
-      return static_cast<clang::MacroInfo *>(entry.getASTNode());
+    return static_cast<clang::MacroInfo *>(entry.getASTNode());
   }
 
   // Otherwise, resolve the macro.
@@ -1801,12 +1852,10 @@ SwiftLookupTableReader::create(clang::ModuleFileExtension *extension,
   // Create the reader.
   // Note: This doesn't use std::make_unique because the constructor is
   // private.
-  return std::unique_ptr<SwiftLookupTableReader>(
-           new SwiftLookupTableReader(extension, reader, moduleFile, onRemove,
-                                      std::move(serializedTable), categories,
-                                      std::move(globalsAsMembersTable),
-                                      std::move(globalsAsMembersIndex)));
-
+  return std::unique_ptr<SwiftLookupTableReader>(new SwiftLookupTableReader(
+      extension, reader, moduleFile, std::move(onRemove),
+      std::move(serializedTable), categories, std::move(globalsAsMembersTable),
+      std::move(globalsAsMembersIndex)));
 }
 
 SmallVector<SerializedSwiftName, 4> SwiftLookupTableReader::getBaseNames() {
@@ -1900,15 +1949,21 @@ SwiftNameLookupExtension::hashExtension(ExtensionHashBuilder &HBuilder) const {
 
 void importer::addEntryToLookupTable(SwiftLookupTable &table,
                                      clang::NamedDecl *named,
-                                     NameImporter &nameImporter) {
+                                     NameImporter &nameImporter,
+                                     bool includeNamespaceMembers) {
   auto &clangContext = nameImporter.getClangContext();
+  auto &swiftCtx = nameImporter.getContext();
   clang::PrettyStackTraceDecl trace(
       named, named->getLocation(), clangContext.getSourceManager(),
       "while adding SwiftName lookup table entries for clang declaration");
 
+  bumpCounter(swiftCtx, &Counters::LookupTableDeclsVisited);
+
   // Determine whether this declaration is suppressed in Swift.
-  if (shouldSuppressDeclImport(named))
+  if (shouldSuppressDeclImport(named)) {
+    bumpCounter(swiftCtx, &Counters::LookupTableDeclsSuppressed);
     return;
+  }
 
   // Leave incomplete struct/enum/union types out of the table, unless they
   // are types that will be imported as reference types (e.g., CF types or
@@ -1922,10 +1977,23 @@ void importer::addEntryToLookupTable(SwiftLookupTable &table,
     if (!isa<clang::ClassTemplateSpecializationDecl>(named) &&
         !tagDecl->getDefinition() &&
         !(isa<clang::RecordDecl>(tagDecl) &&
-          hasImportAsRefAttr(cast<clang::RecordDecl>(tagDecl)))) {
+          hasImportReferenceAttr(cast<clang::RecordDecl>(tagDecl)))) {
+      bumpCounter(swiftCtx, &Counters::LookupTableDeclsSuppressed);
       return;
     }
   }
+
+  const clang::Decl *attrDecl = named;
+
+  // Attributes on a function template are attached to the templated decl.
+  if (auto *ftd = dyn_cast<clang::FunctionTemplateDecl>(named))
+    attrDecl = ftd->getTemplatedDecl();
+
+  std::optional<DeclName> customSwiftName;
+  if (auto *swiftNameAttr = attrDecl->getAttr<clang::SwiftNameAttr>())
+    customSwiftName =
+        parseDeclName(swiftNameAttr->getName()).formDeclName(swiftCtx);
+
   // If we have a name to import as, add this entry to the table.
   auto currentVersion =
       ImportNameVersion::fromOptions(nameImporter.getLangOpts());
@@ -1934,22 +2002,40 @@ void importer::addEntryToLookupTable(SwiftLookupTable &table,
       [&](ImportedName importedName, ImportNameVersion version) {
         table.addEntry(importedName.getDeclName(), named,
                        importedName.getEffectiveContext());
+        bumpCounter(swiftCtx, &Counters::LookupTableDeclNameVariantsAdded);
+
+        // In C, enumerators of an unscoped enum nested in a record were
+        // historically reachable as top-level names. The primary entry above
+        // now files them under the enclosing record (matching C++), so add a
+        // second TU-context entry pointing at the same Clang decl that can be
+        // found by unqualified lookup.
+        if (!swiftCtx.LangOpts.EnableCXXInterop) {
+          if (auto *ecd = dyn_cast<clang::EnumConstantDecl>(named)) {
+            if (auto *ed = dyn_cast<clang::EnumDecl>(ecd->getDeclContext());
+                ed && !ed->isScoped() &&
+                isa<clang::RecordDecl>(ed->getDeclContext())) {
+              auto *TU = ed->getASTContext().getTranslationUnitDecl();
+              table.addEntry(importedName.getDeclName(), named,
+                             EffectiveClangContext(TU));
+              bumpCounter(swiftCtx,
+                          &Counters::LookupTableDeclNameVariantsAdded);
+            }
+          }
+        }
 
         // Also add the subscript entry, if needed.
         if (version == currentVersion && importedName.isSubscriptAccessor()) {
-          table.addEntry(DeclName(nameImporter.getContext(),
-                                  DeclBaseName::createSubscript(),
+          table.addEntry(DeclName(swiftCtx, DeclBaseName::createSubscript(),
                                   {Identifier()}),
                          named, importedName.getEffectiveContext());
+          bumpCounter(swiftCtx, &Counters::LookupTableDeclNameVariantsAdded);
         }
 
-        if (auto swiftNameAttr = named->getAttr<clang::SwiftNameAttr>()) {
-          auto parsedDeclName = parseDeclName(swiftNameAttr->getName());
-          auto swiftDeclName =
-              parsedDeclName.formDeclName(nameImporter.getContext());
-          if (importedName.getDeclName() != swiftDeclName)
-            table.addEntry(swiftDeclName, named,
-                           importedName.getEffectiveContext());
+        if (customSwiftName && importedName.getDeclName() != *customSwiftName) {
+          table.addEntry(*customSwiftName, named,
+                         importedName.getEffectiveContext());
+          bumpCounter(swiftCtx, &Counters::LookupTableDeclNameVariantsAdded);
+          bumpCounter(swiftCtx, &Counters::LookupTableDeclCustomNamesAdded);
         }
 
         return true;
@@ -1980,6 +2066,8 @@ void importer::addEntryToLookupTable(SwiftLookupTable &table,
         if (existingEntries.empty()) {
           table.addEntry(name.getDeclName(), specializationDecl,
                          name.getEffectiveContext());
+          bumpCounter(swiftCtx,
+                      &Counters::LookupTableTemplateSpecializationsAdded);
         }
       };
   if (auto typedefNameDecl = dyn_cast<clang::TypedefNameDecl>(named)) {
@@ -2002,9 +2090,8 @@ void importer::addEntryToLookupTable(SwiftLookupTable &table,
   }
 
   // Walk the members of any context that can have nested members.
-  if (isa<clang::TagDecl>(named) || isa<clang::ObjCInterfaceDecl>(named) ||
-      isa<clang::ObjCProtocolDecl>(named) ||
-      isa<clang::ObjCCategoryDecl>(named)) {
+  if (isa<clang::TagDecl, clang::ObjCInterfaceDecl,
+          clang::ObjCProtocolDecl, clang::ObjCCategoryDecl>(named)) {
     clang::DeclContext *dc = cast<clang::DeclContext>(named);
     for (auto member : dc->decls()) {
       if (auto friendDecl = dyn_cast<clang::FriendDecl>(member))
@@ -2015,7 +2102,7 @@ void importer::addEntryToLookupTable(SwiftLookupTable &table,
         addEntryToLookupTable(table, namedMember, nameImporter);
     }
   }
-  if (isa<clang::NamespaceDecl>(named)) {
+  if (isa<clang::NamespaceDecl>(named) && includeNamespaceMembers) {
     llvm::SmallPtrSet<clang::Decl *, 8> alreadyAdded;
     alreadyAdded.insert(named->getCanonicalDecl());
 
@@ -2034,6 +2121,8 @@ void importer::addEntryToLookupTable(SwiftLookupTable &table,
           if (auto def = recordDecl->getDefinition())
             namedMember = def;
         addEntryToLookupTable(table, namedMember, nameImporter);
+        bumpCounter(swiftCtx,
+                    &Counters::ClangNamespaceMembersAddedToLookupTable);
       }
     }
   }
@@ -2057,6 +2146,7 @@ getExplicitParentModule(const clang::Module *module) {
 
 void importer::addMacrosToLookupTable(SwiftLookupTable &table,
                                       NameImporter &nameImporter) {
+  auto &swiftCtx = nameImporter.getContext();
   auto &pp = nameImporter.getClangPreprocessor();
   auto *tu = nameImporter.getClangContext().getTranslationUnitDecl();
   bool isModule = pp.getLangOpts().isCompilingModule();
@@ -2086,17 +2176,32 @@ void importer::addMacrosToLookupTable(SwiftLookupTable &table,
       }
 
       // Add this entry.
-      auto name = nameImporter.importMacroName(macro.first, info);
+      const clang::Module *Module =
+          moduleMacro ? moduleMacro->getOwningModule() : nullptr;
+      auto name = nameImporter.importMacroName(macro.first, info, Module);
       if (name.empty())
         return;
-      if (moduleMacro)
-        table.addEntry(name, moduleMacro, tu);
-      else
-        table.addEntry(name, info, tu);
+
+      auto addEntry = [&](Identifier entryName) {
+        if (moduleMacro)
+          table.addEntry(entryName, moduleMacro, tu);
+        else
+          table.addEntry(entryName, info, tu);
+        bumpCounter(swiftCtx, &Counters::LookupTableMacrosAdded);
+      };
+
+      addEntry(name);
+
+      // If APINotes renamed this macro, also register it under its original C
+      // name so that a reference to the old name still resolves (to an
+      // unavailable redirect synthesized in importMacro).
+      auto rawName = nameImporter.getIdentifier(macro.first->getName());
+      if (!rawName.empty() && rawName != name)
+        addEntry(rawName);
     };
 
     ArrayRef<clang::ModuleMacro *> moduleMacros =
-        macro.second.getActiveModuleMacros(pp, macro.first);
+        macro.second.getModuleInfo(pp, macro.first).ActiveModuleMacros;
     if (moduleMacros.empty()) {
       // Handle the bridging header case.
       clang::MacroDirective *MD = pp.getLocalMacroDirective(macro.first);
@@ -2120,7 +2225,7 @@ void importer::addMacrosToLookupTable(SwiftLookupTable &table,
         // Also visit overridden macros that are in a different explicit
         // submodule. This isn't a perfect way to tell if these two macros are
         // supposed to be independent, but it's close enough in practice.
-        clang::Module *owningModule = moduleMacro->getOwningModule();
+        const clang::Module *owningModule = moduleMacro->getOwningModule();
         auto *explicitParent = getExplicitParentModule(owningModule);
         llvm::copy_if(moduleMacro->overrides(), std::back_inserter(worklist),
                       [&](const clang::ModuleMacro *next) -> bool {
@@ -2138,6 +2243,8 @@ void importer::addMacrosToLookupTable(SwiftLookupTable &table,
 void importer::finalizeLookupTable(
     SwiftLookupTable &table, NameImporter &nameImporter,
     ClangSourceBufferImporter &buffersForDiagnostics) {
+  auto Timer = CumulativeTimer(nameImporter.getContext().Stats,
+                               &Counters::LookupTableFinalizeCumulativeUsec);
   // Resolve any unresolved entries.
   SmallVector<SwiftLookupTable::SingleEntry, 4> unresolved;
   if (table.resolveUnresolvedEntries(unresolved)) {
@@ -2159,6 +2266,9 @@ void importer::finalizeLookupTable(
             nameImporter.getClangContext().getSourceManager(), diagLoc);
 
         DiagnosticEngine &swiftDiags = nameImporter.getContext().Diags;
+        if (const auto *owningModule = decl->getOwningModule())
+          if (owningModule->IsSystem)
+            continue;
         swiftDiags.diagnose(swiftSourceLoc, diag::unresolvable_clang_decl,
                             decl->getNameAsString(), swiftName->getName());
         StringRef moduleName =
@@ -2176,9 +2286,13 @@ void importer::finalizeLookupTable(
 void SwiftLookupTableWriter::populateTableWithDecl(SwiftLookupTable &table,
                                                    NameImporter &nameImporter,
                                                    clang::Decl *decl) {
+  bumpCounter(swiftCtx, &Counters::LookupTableTopLevelDeclsVisited);
+
   // Skip anything from an AST file.
-  if (decl->isFromASTFile())
+  if (decl->isFromASTFile()) {
+    bumpCounter(swiftCtx, &Counters::LookupTableTopLevelDeclsSkipped);
     return;
+  }
 
   // Exclude a predefined declaration that's not a definition if its
   // definition exists in the same module so that the definition will
@@ -2188,8 +2302,10 @@ void SwiftLookupTableWriter::populateTableWithDecl(SwiftLookupTable &table,
   // which would cause a type not found error.
   if (Writer.isDeclPredefined(decl))
     if (auto tagDecl = dyn_cast<clang::TagDecl>(decl))
-      if (!tagDecl->isThisDeclarationADefinition() && tagDecl->getDefinition())
+      if (!tagDecl->isThisDeclarationADefinition() && tagDecl->getDefinition()) {
+        bumpCounter(swiftCtx, &Counters::LookupTableTopLevelDeclsSkipped);
         return;
+      }
 
   // Iterate into extern "C" {} type declarations.
   if (auto linkageDecl = dyn_cast<clang::LinkageSpecDecl>(decl)) {
@@ -2201,8 +2317,10 @@ void SwiftLookupTableWriter::populateTableWithDecl(SwiftLookupTable &table,
 
   // Skip non-named declarations.
   auto named = dyn_cast<clang::NamedDecl>(decl);
-  if (!named)
+  if (!named) {
+    bumpCounter(swiftCtx, &Counters::LookupTableTopLevelDeclsSkipped);
     return;
+  }
 
   // Add this entry to the lookup table.
   addEntryToLookupTable(table, named, nameImporter);
@@ -2210,6 +2328,8 @@ void SwiftLookupTableWriter::populateTableWithDecl(SwiftLookupTable &table,
 
 void SwiftLookupTableWriter::populateTable(SwiftLookupTable &table,
                                            NameImporter &nameImporter) {
+  auto Timer = CumulativeTimer(swiftCtx.Stats,
+                               &Counters::LookupTablePopulateCumulativeUsec);
   auto &sema = nameImporter.getClangSema();
   for (auto decl : sema.Context.getTranslationUnitDecl()->noload_decls()) {
     populateTableWithDecl(table, nameImporter, decl);
@@ -2224,9 +2344,8 @@ void SwiftLookupTableWriter::populateTable(SwiftLookupTable &table,
 
 std::unique_ptr<clang::ModuleFileExtensionWriter>
 SwiftNameLookupExtension::createExtensionWriter(clang::ASTWriter &writer) {
-  return std::make_unique<SwiftLookupTableWriter>(this, writer, swiftCtx,
-                                                  buffersForDiagnostics,
-                                                  availability, importerImpl);
+  return std::make_unique<SwiftLookupTableWriter>(
+      this, writer, swiftCtx, buffersForDiagnostics, availability);
 }
 
 std::unique_ptr<clang::ModuleFileExtensionReader>
@@ -2259,13 +2378,18 @@ SwiftNameLookupExtension::createExtensionReader(
   }
 
   // Create the reader.
-  auto tableReader = SwiftLookupTableReader::create(this, reader, mod, onRemove,
-                                                    stream);
+  std::unique_ptr<SwiftLookupTableReader> tableReader;
+  {
+    auto Timer = CumulativeTimer(
+        swiftCtx.Stats, &Counters::LookupTableDeserializeCumulativeUsec);
+    tableReader =
+        SwiftLookupTableReader::create(this, reader, mod, onRemove, stream);
+  }
   if (!tableReader) return nullptr;
 
   // Create the lookup table.
-  target->reset(new SwiftLookupTable(tableReader.get()));
+  target->reset(new SwiftLookupTable(tableReader.get(), swiftCtx));
 
   // Return the new reader.
-  return std::move(tableReader);
+  return tableReader;
 }

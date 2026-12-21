@@ -1,10 +1,11 @@
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values %s -enable-callee-allocated-coro-abi -experimental-skip-non-inlinable-function-bodies -enable-library-evolution -enable-experimental-feature CoroutineAccessors
 // RUN: %target-swift-emit-silgen                            \
 // RUN:     %s                                               \
 // RUN:     -enable-callee-allocated-coro-abi                \
 // RUN:     -experimental-skip-non-inlinable-function-bodies \
 // RUN:     -enable-library-evolution                        \
 // RUN:     -enable-experimental-feature CoroutineAccessors  \
-// RUN: | %FileCheck %s --check-prefixes=CHECK,CHECK-NOUNWIND
+// RUN: | %FileCheck %s
 
 // RUN: %target-swift-emit-silgen                                              \
 // RUN:     %s                                                                 \
@@ -13,7 +14,7 @@
 // RUN:     -enable-library-evolution                                          \
 // RUN:     -enable-experimental-feature CoroutineAccessors                    \
 // RUN:     -enable-experimental-feature CoroutineAccessorsUnwindOnCallerError \
-// RUN: | %FileCheck %s --check-prefixes=CHECK,CHECK-UNWIND
+// RUN: | %FileCheck %s
 
 // REQUIRES: swift_feature_CoroutineAccessors
 // REQUIRES: swift_feature_CoroutineAccessorsUnwindOnCallerError

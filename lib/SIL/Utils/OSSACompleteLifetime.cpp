@@ -53,6 +53,7 @@
 #include "swift/Basic/Assertions.h"
 #include "swift/SIL/AddressWalker.h"
 #include "swift/SIL/BasicBlockUtils.h"
+#include "swift/SIL/LinearLifetimeChecker.h"
 #include "swift/SIL/SILBuilder.h"
 #include "swift/SIL/SILFunction.h"
 #include "swift/SIL/SILInstruction.h"
@@ -86,7 +87,7 @@ static SILInstruction *endOSSALifetime(SILValue value,
     if (nonDestroyingEnd && !isDeadEnd) {
       return builder.createEndLifetime(loc, value);
     } else {
-      return builder.createDestroyValue(loc, value, DontPoisonRefs, isDeadEnd);
+      return builder.createDestroyValue(loc, value, isDeadEnd);
     }
   }
   if (auto scopedAddress = ScopedAddressValue(value)) {
@@ -151,8 +152,7 @@ static void visitUsersOutsideLinearLivenessBoundary(
       continue;
     }
     auto *user = pair.first;
-    if (linearLiveness.getLiveness().isWithinBoundary(
-            user, /*deadEndBlocks=*/nullptr)) {
+    if (linearLiveness.getLiveness().isWithinBoundary(user)) {
       continue;
     }
     visitor(user);
@@ -340,10 +340,7 @@ void AvailabilityBoundaryVisitor::computeRegion(
       // the block does _not_ must not exits the function normally; in other
       // words its terminator must be an UnreachableInst.
       if (!isa<UnreachableInst>(block->getTerminator()) &&
-          block->getFunction()
-              ->getModule()
-              .getASTContext()
-              .SILOpts.VerifySILOwnership) {
+          !disableOwnershipVerification(block->getFunction()->getModule())) {
         llvm::errs() << "Invalid SIL provided to OSSACompleteLifetime?! {{\n";
         llvm::errs() << "OSSACompleteLifetime is visiting the availability "
                         "boundary of ";
@@ -365,11 +362,11 @@ void AvailabilityBoundaryVisitor::computeRegion(
                "value.\n"
             << "Please rerun the crashing swift-frontend command with the "
                "following flags added and file a bug with the output:\n"
-            << "-sil-ownership-verify-all -Xllvm '-sil-print-function="
+            << "-sil-verify-all -Xllvm '-sil-print-function="
             << block->getFunction()->getName()
             << "' -Xllvm -sil-print-types -Xllvm -sil-print-module-on-error\n";
-        llvm::errs() << "Use the -disable-sil-ownership-verifier frontend flag "
-                        "to disable this check.\n";
+        llvm::errs() << "Use the -Xllvm -disable-sil-ownership-verification "
+                        "frontend flags to disable this check.\n";
         llvm::report_fatal_error("Invalid lifetime of value whose availability "
                                  "boundary is being visited.");
       }
@@ -443,10 +440,7 @@ void AvailabilityBoundaryVisitor::visitAvailabilityBoundary(
     }
     assert(hasUnavailableSuccessor() ||
            isa<UnreachableInst>(block->getTerminator()) ||
-           !block->getFunction()
-                ->getModule()
-                .getASTContext()
-                .SILOpts.VerifySILOwnership);
+           disableOwnershipVerification(block->getFunction()->getModule()));
     visit(block->getTerminator(), OSSACompleteLifetime::LifetimeEnd::Boundary);
   }
 }
@@ -522,6 +516,8 @@ bool OSSACompleteLifetime::analyzeAndUpdateLifetime(
         liveness.updateForUse(user, /*lifetimeEnding=*/true);
         return true;
       }
+      if (use->getOperandOwnership() == OperandOwnership::DebugUse)
+        return true;
       liveness.updateForUse(user, /*lifetimeEnding=*/false);
       for (auto result : user->getResults()) {
         auto shouldComplete =

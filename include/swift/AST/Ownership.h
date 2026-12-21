@@ -20,12 +20,18 @@
 #define SWIFT_OWNERSHIP_H
 
 #include "swift/Basic/InlineBitfield.h"
-#include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/ErrorHandling.h"
 #include <assert.h>
 #include <limits.h>
 #include <stdint.h>
+
+// Forward-declared rather than including the full "llvm/ADT/StringRef.h":
+// some standard library implementations (e.g. libstdc++) don't provide the
+// <string> header that StringRef.h pulls in when building freestanding
+// (-ffreestanding), and this header is reachable from freestanding ABI
+// headers.
+namespace llvm { class StringRef; }
 
 namespace swift {
 
@@ -44,31 +50,9 @@ enum class ReferenceOwnership : uint8_t {
 enum : unsigned { NumReferenceOwnershipBits =
   countBitsUsed(static_cast<unsigned>(ReferenceOwnership::Last_Kind)) };
 
-static inline llvm::StringRef keywordOf(ReferenceOwnership ownership) {
-  switch (ownership) {
-  case ReferenceOwnership::Strong:
-    break;
-  case ReferenceOwnership::Weak: return "weak";
-  case ReferenceOwnership::Unowned: return "unowned";
-  case ReferenceOwnership::Unmanaged: return "unowned(unsafe)";
-  }
-  // We cannot use llvm_unreachable() because this is used by the stdlib.
-  assert(false && "impossible");
-  LLVM_BUILTIN_UNREACHABLE;
-}
-
-static inline llvm::StringRef manglingOf(ReferenceOwnership ownership) {
-  switch (ownership) {
-  case ReferenceOwnership::Strong:
-    break;
-  case ReferenceOwnership::Weak: return "Xw";
-  case ReferenceOwnership::Unowned: return "Xo";
-  case ReferenceOwnership::Unmanaged: return "Xu";
-  }
-  // We cannot use llvm_unreachable() because this is used by the stdlib.
-  assert(false && "impossible");
-  LLVM_BUILTIN_UNREACHABLE;
-}
+// Defined out-of-line in lib/Demangling/Ownership.cpp.
+llvm::StringRef keywordOf(ReferenceOwnership ownership);
+llvm::StringRef manglingOf(ReferenceOwnership ownership);
 
 static inline bool isLessStrongThan(ReferenceOwnership left,
                                     ReferenceOwnership right) {
@@ -142,6 +126,17 @@ enum class ValueOwnership : uint8_t {
 enum : unsigned { NumValueOwnershipBits =
   countBitsUsed(static_cast<unsigned>(ValueOwnership::Last_Kind)) };
 
+/// The ownership of a parameter after lowering. Unlike \c ValueOwnership, this
+/// is never the context-dependent default. See getLoweredOwnership().
+enum class LoweredOwnership : uint8_t {
+  /// a nonexclusive, usually nonmutating borrow
+  Shared,
+  /// an exclusive, mutating borrow
+  InOut,
+  /// an ownership transfer
+  Owned,
+};
+
 enum class ParameterOwnership : uint8_t;
 
 /// Map a `ValueOwnership` to the corresponding ABI-stable constant used by
@@ -150,19 +145,26 @@ ParameterOwnership asParameterOwnership(ValueOwnership o);
 /// Map an ABI-stable ownership identifier to a `ValueOwnership`.
 ValueOwnership asValueOwnership(ParameterOwnership o);
 
-static inline llvm::StringRef getOwnershipSpelling(ValueOwnership ownership) {
-  switch (ownership) {
-  case ValueOwnership::Default:
-    return "";
-  case ValueOwnership::InOut:
-    return "inout";
-  case ValueOwnership::Shared:
-    return "borrowing";
-  case ValueOwnership::Owned:
-    return "consuming";
-  }
-  llvm_unreachable("Invalid ValueOwnership");
-}
+// Defined out-of-line in lib/AST/Ownership.cpp.
+llvm::StringRef getOwnershipSpelling(ValueOwnership ownership);
+llvm::StringRef getOwnershipSpelling(LoweredOwnership ownership);
+
+ValueOwnership asValueOwnership(LoweredOwnership ownership);
+
+class AbstractFunctionDecl;
+
+/// Determine the ownership a parameter has / will have after lowering.
+///
+/// \p fn is the function declaring the parameter, or null for a parameter of a
+/// function type, whose default doesn't depend on any declaration. \p isSelf is
+/// whether it's \p fn's `self`.
+///
+/// SIL type lowering chooses the conventions of a declaration's parameters
+/// accordingly, so the two must agree.
+LoweredOwnership getLoweredOwnership(ValueOwnership written,
+                                     const AbstractFunctionDecl *fn,
+                                     bool isSelf);
+
 } // end namespace swift
 
 #endif

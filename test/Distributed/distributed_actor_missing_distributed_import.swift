@@ -8,17 +8,17 @@ distributed actor DA {}
 // expected-error@-1{{distributed actor 'DA' declared without importing module 'Distributed'}}
 
 distributed actor class DAC {}
-// expected-error@-1{{distributed' can only be applied to 'actor' definitions, and distributed actor-isolated async functions}}
+// expected-cparser-error@-1{{distributed' can only be applied to 'actor' definitions, and distributed actor-isolated async functions}} expected-astgen-error@-1{{unexpected code 'DAC' in actor}}
 // expected-error@-2{{keyword 'class' cannot be used as an identifier here}}
 
 actor A {
   func normal() async {}
-  distributed func dist() {} // expected-error{{'distributed' method can only be declared within 'distributed actor'}}
-  distributed func distAsync() async {} // expected-error{{'distributed' method can only be declared within 'distributed actor'}}
+  distributed func dist() {} // expected-error{{distributed method can only be declared in 'DistributedActor' type}}
+  distributed func distAsync() async {} // expected-error{{distributed method can only be declared in 'DistributedActor' type}}
 }
 
 actor B {
-  distributed var neverOk: String { // expected-error{{distributed property 'neverOk' declared without importing module 'Distributed'}}
+  distributed var neverOk: String { // expected-error{{distributed computed property can only be declared in 'DistributedActor' type}}
     ""
   }
 }

@@ -1,8 +1,5 @@
 // RUN: %target-run-simple-swift(-Xfrontend -enable-experimental-forward-mode-differentiation)
 // REQUIRES: executable_test
-/* Temporary disabled until https://github.com/swiftlang/swift/issues/84840 is fixed
-   We cannot use `Tracked<T>` :( */
-// XFAIL: *
 
 import StdlibUnittest
 import DifferentiationUnittest
@@ -1340,7 +1337,6 @@ ForwardModeTests.test("NonVariedResult") {
 
   @differentiable(reverse)
   func nonVariedResultTracked(_ x: Tracked<Float>) -> Tracked<Float> {
-    // expected-warning @+1 {{variable 'result' was never mutated}}
     var result: Tracked<Float> = 0
     return result
   }

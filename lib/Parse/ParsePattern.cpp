@@ -23,11 +23,8 @@
 #include "swift/AST/Module.h"
 #include "swift/AST/SourceFile.h"
 #include "swift/AST/TypeRepr.h"
-#include "swift/Basic/Assertions.h"
-#include "swift/Basic/StringExtras.h"
 #include "swift/Parse/IDEInspectionCallbacks.h"
 #include "llvm/ADT/SmallString.h"
-#include "llvm/ADT/StringMap.h"
 #include "llvm/Support/SaveAndRestore.h"
 
 using namespace swift;
@@ -180,7 +177,7 @@ Parser::parseParameterClause(SourceLoc &leftParenLoc,
     // Per SE-0155, enum elements may not have empty parameter lists.
     if (paramContext == ParameterContextKind::EnumElement) {
       decltype(diag::enum_element_empty_arglist) diagnostic;
-      if (Context.isLanguageModeAtLeast(5)) {
+      if (Context.isLanguageModeAtLeast(LanguageMode::v5)) {
         diagnostic = diag::enum_element_empty_arglist;
       } else {
         diagnostic = diag::enum_element_empty_arglist_swift4;
@@ -249,7 +246,7 @@ Parser::parseParameterClause(SourceLoc &leftParenLoc,
         if (Tok.isContextualKeyword("isolated")) {
           diagnose(Tok, diag::parameter_specifier_as_attr_disallowed,
                    Tok.getText())
-              .warnUntilLanguageMode(6);
+              .warnUntilLanguageMode(LanguageMode::v6);
           // did we already find an 'isolated' type modifier?
           if (param.IsolatedLoc.isValid()) {
             diagnose(Tok, diag::parameter_specifier_repeated)
@@ -266,7 +263,7 @@ Parser::parseParameterClause(SourceLoc &leftParenLoc,
         if (Tok.isContextualKeyword("_const")) {
           diagnose(Tok, diag::parameter_specifier_as_attr_disallowed,
                    Tok.getText())
-              .warnUntilLanguageMode(6);
+              .warnUntilLanguageMode(LanguageMode::v6);
           param.CompileConstLoc = consumeToken();
           continue;
         }
@@ -275,7 +272,7 @@ Parser::parseParameterClause(SourceLoc &leftParenLoc,
             Tok.isContextualKeyword("sending")) {
           diagnose(Tok, diag::parameter_specifier_as_attr_disallowed,
                    Tok.getText())
-              .warnUntilLanguageMode(6);
+              .warnUntilLanguageMode(LanguageMode::v6);
           if (param.SendingLoc.isValid()) {
             diagnose(Tok, diag::parameter_specifier_repeated)
                 .fixItRemove(Tok.getLoc());
@@ -459,7 +456,7 @@ Parser::parseParameterClause(SourceLoc &leftParenLoc,
                     .fixItInsert(typeStartLoc, "_: ");
             } else {
               diagnose(typeStartLoc, diag::parameter_unnamed)
-                  .warnUntilLanguageMode(6)
+                  .warnUntilLanguageMode(LanguageMode::v6)
                   .fixItInsert(typeStartLoc, "_: ");
             }
           }
@@ -793,22 +790,17 @@ Parser::parseFunctionArguments(SmallVectorImpl<Identifier> &NamePieces,
 
 /// Parse a function definition signature.
 ///   func-signature:
-///     func-arguments ('async'|'reasync')? func-throws? func-signature-result?
+///     func-arguments ('async'|'reasync')? func-throws? func-yields?
+///     func-signature-result?
 ///   func-signature-result:
 ///     '->' type
 ///
 /// Note that this leaves retType as null if unspecified.
-ParserStatus
-Parser::parseFunctionSignature(DeclBaseName SimpleName,
-                               DeclName &FullName,
-                               ParameterList *&bodyParams,
-                               DefaultArgumentInfo &defaultArgs,
-                               SourceLoc &asyncLoc,
-                               bool &reasync,
-                               SourceLoc &throwsLoc,
-                               bool &rethrows,
-                               TypeRepr *&thrownType,
-                               TypeRepr *&retType) {
+ParserStatus Parser::parseFunctionSignature(
+    DeclBaseName SimpleName, DeclName &FullName, ParameterList *&bodyParams,
+    DefaultArgumentInfo &defaultArgs, SourceLoc &asyncLoc, bool &reasync,
+    SourceLoc &throwsLoc, bool &rethrows, TypeRepr *&thrownType,
+    YieldList *&bodyYields, TypeRepr *&retType) {
   SmallVector<Identifier, 4> NamePieces;
   ParserStatus Status;
 
@@ -829,6 +821,17 @@ Parser::parseFunctionSignature(DeclBaseName SimpleName,
                                    asyncLoc, &reasync,
                                    throwsLoc, &rethrows, thrownType);
 
+  // Check for `yields`
+  if (paramContext == ParameterContextKind::Function) {
+    TupleTypeRepr *yieldTypes = nullptr;
+    Status |= parseYieldTypes(yieldTypes);
+    if (yieldTypes) {
+      SmallVector<TypeRepr *, 1> yields;
+      yieldTypes->getElementTypes(yields);
+      bodyYields = YieldList::create(Context, yields);
+    }
+  }
+
   // If there's a trailing arrow, parse the rest as the result type.
   SourceLoc arrowLoc;
   if (Tok.isAny(tok::arrow, tok::colon)) {
@@ -844,8 +847,11 @@ Parser::parseFunctionSignature(DeclBaseName SimpleName,
     parseEffectsSpecifiers(arrowLoc, asyncLoc, &reasync, throwsLoc, &rethrows,
                            thrownType);
 
+    // A single-yield function: `-> yield [borrow|inout] T`.
     ParserResult<TypeRepr> ResultType =
-        parseDeclResultType(diag::expected_type_function_result);
+        Tok.isContextualKeyword("yield")
+            ? parseSingleYieldResult()
+            : parseDeclResultType(diag::expected_type_function_result);
     retType = ResultType.getPtrOrNull();
     Status |= ResultType;
     if (Status.isErrorOrHasCompletion())

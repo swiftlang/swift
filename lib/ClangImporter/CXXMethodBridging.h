@@ -1,9 +1,9 @@
 #ifndef SWIFT_CXXMETHODBRIDGING_H
 #define SWIFT_CXXMETHODBRIDGING_H
 
-#include "swift/AST/Decl.h"
 #include "clang/AST/DeclCXX.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/ADT/StringSwitch.h"
 #include <string>
 
 namespace swift {
@@ -13,7 +13,8 @@ struct CXXMethodBridging {
 
   enum class NameKind { unknown, snake, lower, camel, title };
 
-  CXXMethodBridging(const clang::CXXMethodDecl *method) : method(method) {}
+  explicit CXXMethodBridging(const clang::CXXMethodDecl *method)
+      : method(method) {}
 
   Kind classify() {
     if (nameIsBlacklist())
@@ -66,15 +67,13 @@ struct CXXMethodBridging {
     bool hasUpper = llvm::any_of(
         getClangName(), [](unsigned char ch) { return std::isupper(ch); });
 
-    if (getClangName().empty()) {
+    if (getClangName().empty())
       return NameKind::unknown;
-    }
 
-    if (getClangName().contains('_')) {
+    if (getClangName().contains('_'))
       return hasUpper ? NameKind::unknown : NameKind::snake;
-    } else if (!hasUpper) {
+    if (!hasUpper)
       return NameKind::lower;
-    }
 
     return islower(getClangName().front()) ? NameKind::camel : NameKind::title;
   }
@@ -150,20 +149,14 @@ struct CXXMethodBridging {
     return output;
   }
 
-  std::string importNameAsTitleCaseName() {
-    auto output = importNameAsCamelCaseName();
-    output.front() = std::toupper(output.front());
-    return output;
-  }
-
 private:
   const clang::CXXMethodDecl *method = nullptr;
 
   bool nameIsBlacklist() {
-    auto loweredName = getClangName().lower();
     // Names that start with "get" or "set" but aren't getters or setters.
-    return loweredName == "getter" || loweredName == "setter" ||
-           loweredName == "get" || loweredName == "set";
+    return llvm::StringSwitch<bool>(getClangName())
+        .CasesLower({"getter", "setter", "get", "set"}, true)
+        .Default(false);
   }
 };
 

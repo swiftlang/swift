@@ -11,20 +11,30 @@
 //===----------------------------------------------------------------------===//
 
 #include "DerivedConformance.h"
+#include "CodeSynthesis.h"
 #include "TypeCheckConcurrency.h"
 #include "TypeChecker.h"
 #include "swift/AST/ASTPrinter.h"
+#include "swift/AST/AvailabilitySpec.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/Expr.h"
+#include "swift/AST/MacroDefinition.h"
 #include "swift/AST/ParameterList.h"
 #include "swift/AST/Pattern.h"
 #include "swift/AST/ProtocolConformance.h"
 #include "swift/AST/SourceFile.h"
 #include "swift/AST/Stmt.h"
+#include "swift/AST/SynthesizedDeclBuilder.h"
+#include "swift/AST/TypeCheckRequests.h"
 #include "swift/AST/Types.h"
 #include "swift/Basic/Assertions.h"
+#include "swift/Basic/Feature.h"
+#include "swift/Basic/QuotedString.h"
 #include "swift/ClangImporter/ClangModule.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/raw_ostream.h"
 
 using namespace swift;
 
@@ -132,10 +142,9 @@ bool DerivedConformance::derivesProtocolConformance(
         // conformance.
       case KnownDerivableProtocolKind::Equatable:
         return canDeriveEquatable(DC, Nominal);
-      
+
       case KnownDerivableProtocolKind::Comparable:
-        return !enumDecl->hasPotentiallyUnavailableCaseValue()
-            && canDeriveComparable(DC, enumDecl); 
+        return canDeriveComparable(DC, enumDecl);
 
         // "Simple" enums without availability attributes can explicitly derive
         // a CaseIterable conformance.
@@ -401,6 +410,20 @@ ValueDecl *DerivedConformance::getDerivableRequirement(NominalTypeDecl *nominal,
       }
     }
 
+    // Embedded Swift only:
+    // DistributedActor._executeDistributedTarget(target:invocationDecoder:resultHandler:)
+    if (ctx.LangOpts.hasFeature(Feature::Embedded) &&
+        name.isCompoundName() &&
+        name.getBaseName() == ctx.Id_executeDistributedTarget) {
+      auto argumentNames = name.getArgumentNames();
+      if (argumentNames.size() == 3 &&
+          argumentNames[0] == ctx.getIdentifier("target") &&
+          argumentNames[1] == ctx.getIdentifier("invocationDecoder") &&
+          argumentNames[2] == ctx.getIdentifier("resultHandler")) {
+        return getRequirement(KnownProtocolKind::DistributedActor);
+      }
+    }
+
     // DistributedActor.actorSystem
     if (name.isCompoundName() &&
         name.getBaseName() == ctx.Id_invokeHandlerOnReturn)
@@ -555,24 +578,13 @@ DerivedConformance::declareDerivedProperty(SynthesizedIntroducer intro,
                                            bool isStatic, bool isFinal) {
   auto parentDC = getConformanceContext();
 
-  VarDecl *propDecl = new (Context) VarDecl(
-      /*IsStatic*/ isStatic, mapIntroducer(intro), SourceLoc(), name, parentDC);
-  propDecl->setImplicit();
-  propDecl->setSynthesized();
+  VarDecl *propDecl = VarDeclBuilder(parentDC, name)
+                          .introducer(mapIntroducer(intro))
+                          .static_(isStatic)
+                          .type(propertyInterfaceType);
   propDecl->copyFormalAccessFrom(Nominal, /*sourceIsParentContext*/ true);
-  propDecl->setInterfaceType(propertyInterfaceType);
 
-  auto propertyContextType =
-      getConformanceContext()->mapTypeIntoEnvironment(propertyInterfaceType);
-
-  Pattern *propPat =
-      NamedPattern::createImplicit(Context, propDecl, propertyContextType);
-
-  propPat = TypedPattern::createImplicit(Context, propPat, propertyContextType);
-
-  auto *pbDecl = PatternBindingDecl::createImplicit(
-      Context, StaticSpellingKind::None, propPat, /*InitExpr*/ nullptr,
-      parentDC);
+  PatternBindingDecl *pbDecl = PatternBindingDeclBuilder(propDecl);
   return {propDecl, pbDecl};
 }
 
@@ -707,6 +719,56 @@ GuardStmt *DerivedConformance::returnNilIfFalseGuardTypeChecked(ASTContext &C,
   auto body = BraceStmt::create(C, SourceLoc(), statements, SourceLoc());
   return new (C) GuardStmt(SourceLoc(), C.AllocateCopy(conditions), body);
 }
+
+GuardStmt *DerivedConformance::returnNilIfAvailabilityQueryFailsGuard(
+    ASTContext &C, const AvailabilityQuery &query) {
+  // "return nil"
+  auto earlyReturn = new (C) FailStmt(SourceLoc(), SourceLoc());
+  return createAvailabilityQueryGuard(C, query, earlyReturn);
+}
+
+GuardStmt *DerivedConformance::createAvailabilityQueryGuard(
+    ASTContext &C, const AvailabilityQuery &query, Stmt *exitStmt) {
+  auto domain = query.getDomain();
+  bool isUnavailability = query.isUnavailability();
+
+  // domainSpec = "\(domain) \(version)", e.g. "iOS 10". Domains that don't
+  // support versioned availability have no version, e.g. "MyDomain".
+  llvm::VersionTuple version;
+  if (auto primaryRange = query.getPrimaryRange()) {
+    if (primaryRange->hasMinimumVersion())
+      version = primaryRange->getRawMinimumVersion();
+  }
+  auto domainSpec = AvailabilitySpec::createForDomain(C, domain, SourceLoc(),
+                                                      version, SourceLoc());
+
+  SmallVector<AvailabilitySpec *, 2> specs;
+  specs.push_back(domainSpec);
+
+  // Availability in some domains, like custom domains, must be specified alone,
+  // and an "#unavailable" query never takes a wildcard. For the rest, add the
+  // wildcard spec "*".
+  if (!isUnavailability && !domain.mustBeSpecifiedAlone())
+    specs.push_back(AvailabilitySpec::createWildcard(C, SourceLoc()));
+
+  // availableInfo = "#available(\(specs))", or "#unavailable(\(specs))"
+  auto availableInfo = PoundAvailableInfo::create(
+      C, SourceLoc(), SourceLoc(), specs, SourceLoc(), isUnavailability);
+
+  // This won't be filled in by TypeCheckAvailability because synthesized code
+  // has invalid source locations.
+  availableInfo->setAvailabilityQuery(query);
+
+  // exitBody = "{ \(exitStmt) }"
+  auto exitBody = BraceStmt::create(C, SourceLoc(), ASTNode(exitStmt),
+                                    SourceLoc(), /*implicit=*/true);
+
+  // guardStmt = "guard \(availableInfo) else \(exitBody)"
+  StmtConditionElement conds[1] = {availableInfo};
+  return new (C) GuardStmt(SourceLoc(), C.AllocateCopy(conds), exitBody,
+                           /*implicit=*/true);
+}
+
 /// Returns a generated guard statement that checks whether the given lhs and
 /// rhs expressions are equal. If not equal, the else block for the guard
 /// returns lhs < rhs.
@@ -754,11 +816,10 @@ DeclRefExpr *DerivedConformance::convertEnumToIndex(SmallVectorImpl<ASTNode> &st
   Type enumType = enumVarDecl->getTypeInContext();
   Type intType = C.getIntType();
 
-  auto indexVar = new (C) VarDecl(/*IsStatic*/false, VarDecl::Introducer::Var,
-                                  SourceLoc(), C.getIdentifier(indexName),
-                                  funcDecl);
-  indexVar->setInterfaceType(intType);
-  indexVar->setImplicit();
+  VarDecl *indexVar = VarDeclBuilder(funcDecl, C.getIdentifier(indexName))
+                          .introducer(VarDecl::Introducer::Var)
+                          .type(intType)
+                          .synthesized(false);
 
   // generate: var indexVar
   Pattern *indexPat = NamedPattern::createImplicit(C, indexVar, intType);
@@ -879,10 +940,11 @@ Pattern *DerivedConformance::enumElementPayloadSubpattern(
     for (auto tupleElement : tupleType->getElements()) {
       VarDecl *payloadVar;
       if (useLabels && tupleElement.hasName()) {
-        payloadVar =
-            new (C) VarDecl(/*IsStatic*/ false, VarDecl::Introducer::Let,
-                            SourceLoc(), tupleElement.getName(), varContext);
-        payloadVar->setInterfaceType(tupleElement.getType());
+        payloadVar = VarDeclBuilder(varContext, tupleElement.getName())
+                         .introducer(VarDecl::Introducer::Let)
+                         .type(tupleElement.getType())
+                         .implicit(false)
+                         .synthesized(false);
       } else {
         payloadVar = indexedVarDecl(varPrefix, index++, tupleElement.getType(),
                                     varContext);
@@ -975,10 +1037,11 @@ VarDecl *DerivedConformance::indexedVarDecl(char prefixChar, int index, Type typ
   auto indexStr = C.AllocateCopy(indexVal);
   auto indexStrRef = StringRef(indexStr.data(), indexStr.size());
 
-  auto varDecl = new (C) VarDecl(/*IsStatic*/false, VarDecl::Introducer::Let,
-                                 SourceLoc(), C.getIdentifier(indexStrRef),
-                                 varContext);
-  varDecl->setInterfaceType(type);
+  VarDecl *varDecl = VarDeclBuilder(varContext, C.getIdentifier(indexStrRef))
+                         .introducer(VarDecl::Introducer::Let)
+                         .type(type)
+                         .implicit(false)
+                         .synthesized(false);
   return varDecl;
 }
 
@@ -995,4 +1058,463 @@ bool swift::memberwiseAccessorsRequireActorIsolation(NominalTypeDecl *nominal) {
   }
 
   return false;
+}
+
+/// Provides the location to use when plumbing the synthesized macro expansion
+/// with its parent context for name lookup.
+static SourceLoc getValidParentLocForDerivation(DerivedConformance &derived,
+                                                ValueDecl *requirement) {
+  auto braces = cast<IterableDeclContext>(derived.ConformanceDecl)->getBraces();
+  if (braces.Start.isValid())
+    return braces.Start;
+
+  auto atLoc = derived.Conformance->getLoc();
+  if (atLoc.isValid())
+    return atLoc;
+
+  ABORT("Could not find suitable source loc");
+}
+
+/// Returns a unique name for the buffer being created for `derived`
+/// conformance.
+static std::string getUniqueBufferNameForDerivation(DerivedConformance &derived,
+                                                    ValueDecl *requirement) {
+
+  std::string res = "__derivation_macro__";
+  res += derived.Nominal->getNameStr();
+  res += "@";
+  res += requirement->getBaseName().userFacingName();
+  res += "__buffer";
+  return res;
+}
+
+/// Function supposed to be called for every ASTNode produced by the expansion
+/// of a synthesized macro declaration. It is generally used to set-up these
+/// declarations but also to return a valid `ValueDecl *` if the node could be a
+/// witness.
+static ValueDecl *
+handleASTNodeForDerivation(ASTContext &C, DerivedConformance &derived,
+                           ASTNode node, bool addNonIsolated = true,
+                           bool getterShouldBeImmutableComputed = true) {
+  auto *decl = dyn_cast<Decl *>(node);
+  if (!decl)
+    return nullptr;
+
+  if (isa<PatternBindingDecl>(decl))
+    return nullptr;
+
+  auto *vDecl = dyn_cast<ValueDecl>(decl);
+  if (!vDecl)
+    return nullptr;
+
+  // Handling function decls
+  if (auto *fDecl = dyn_cast<AbstractFunctionDecl>(vDecl)) {
+    if (addNonIsolated)
+      addNonIsolatedToSynthesized(derived, fDecl);
+  } else if (auto *varDecl = dyn_cast<VarDecl>(vDecl)) {
+    // In all derivation cases for the moment, the getter of a
+    // derived var decl should be immutable computed, so the default
+    // value of this flag is true
+    if (getterShouldBeImmutableComputed)
+      varDecl->setImplInfo(StorageImplInfo::getImmutableComputed());
+
+    // The derived property of an actor must be nonisolated, otherwise it
+    // cannot satisfy the nonisolated requirement it witnesses.
+    if (addNonIsolated &&
+        !varDecl->getAttrs().hasAttribute<NonisolatedAttr>() &&
+        !addNonIsolatedToSynthesized(derived, varDecl) &&
+        derived.Nominal->isActor())
+      varDecl->addAttribute(NonisolatedAttr::createImplicit(C));
+  }
+
+  return vDecl;
+}
+
+ValueDecl *
+swift::deriveRequirementViaMacro(DerivedConformance &derived,
+                                 ValueDecl *requirement, StringRef code,
+                                 BuiltinDerivedConformanceMacroKind macroKind) {
+  auto *parentDC = derived.getConformanceContext();
+  auto &C = parentDC->getASTContext();
+
+  // Creating the buffer containing `code`. It is needed as macro need explicit
+  // buffers to be expanded.
+  auto bufferID =
+      C.SourceMgr.addNewSourceBuffer(llvm::MemoryBuffer::getMemBufferCopy(
+          code, getUniqueBufferNameForDerivation(derived, requirement)));
+
+  auto parentLoc = getValidParentLocForDerivation(derived, requirement);
+
+  // Setting up the GSI
+  GeneratedSourceInfo info;
+  info.kind = GeneratedSourceInfo::Kind::SyntheticMacro;
+  info.originalSourceRange = CharSourceRange(parentLoc, 0);
+  info.generatedSourceRange = C.SourceMgr.getRangeForBuffer(bufferID);
+  info.astNode = ASTNode(derived.ConformanceDecl).getOpaqueValue();
+  info.declContext = parentDC;
+  C.SourceMgr.setGeneratedSourceInfo(bufferID, info);
+
+  auto *SF = new (C) SourceFile(*derived.getParentModule(),
+                                SourceFileKind::SyntheticMacro, bufferID);
+
+  // Find the parsed MacroExpansionDecl * from the parsed source file.
+  MacroExpansionDecl *expansion = nullptr;
+  for (auto *decl : SF->getTopLevelDecls()) {
+    decl->setImplicit();
+    auto mDecl = dyn_cast<MacroExpansionDecl>(decl);
+    if (!mDecl)
+      continue;
+
+    ASSERT(!expansion &&
+           "Expected a single macro expansion decl in the code buffer.");
+
+    expansion = mDecl;
+  }
+  ASSERT(expansion);
+
+  auto *macro = C.getBuiltinDerivedConformanceMacroDecl(macroKind);
+
+  auto external = macro->getDefinition().getExternalMacro();
+  auto externalDef =
+      evaluateOrDefault(C.evaluator,
+                        ExternalMacroDefinitionRequest{&C, external.moduleName,
+                                                       external.macroTypeName},
+                        ExternalMacroDefinition::error(""));
+  if (externalDef.isError()) {
+    derived.ConformanceDecl->diagnose(
+        diag::derivation_macro_could_not_be_loaded,
+        external.macroTypeName, requirement->getName(), external.moduleName);
+    return nullptr;
+  }
+
+  // Resolve the macro reference directly to the builtin MacroDecl, bypassing
+  // name lookup.
+  expansion->setMacroRef(ConcreteDeclRef(macro));
+
+  // Find the expanded `ValueDecl *` and return it. There should only ever be a
+  // single one.
+  ValueDecl *witness = nullptr;
+  expansion->forEachExpandedNode([&](ASTNode node) {
+    auto *vDecl = handleASTNodeForDerivation(C, derived, node);
+    if (!vDecl)
+      return;
+
+    ASSERT(!witness && "Expected a single ValueDecl * from the expansion of "
+                       "the synthesized macro decl.");
+
+    witness = vDecl;
+  });
+  
+  if (!witness) {
+    derived.ConformanceDecl->diagnose(
+        diag::failed_to_expand_derived_conformance, derived.getProtocolType());
+    return nullptr;
+  }
+
+  expansion->forEachExpandedNode([&](ASTNode node) {
+    auto *decl = dyn_cast<Decl *>(node);
+    if (!decl)
+      return;
+    auto *vDecl = dyn_cast<ValueDecl>(decl);
+    if (!vDecl)
+      return;
+    vDecl->copyFormalAccessFrom(derived.Nominal,
+                                /*sourceIsParentContext=*/true);
+    derived.addMemberToConformanceContext(vDecl, /*insertAtHead=*/true);
+  });
+
+  return witness;
+}
+
+AvailabilityContext
+swift::availabilityContextForDerivedMembers(const DeclContext *conformanceDC) {
+  auto &ctx = conformanceDC->getASTContext();
+  auto deploymentTarget = AvailabilityContext::forDeploymentTarget(ctx);
+
+  // A derived member can only run where the enum or extension that declares
+  // the conformance is available, so the restrictions on an element that it
+  // already imposes don't need to be checked again at runtime.
+  auto availability =
+      AvailabilityContext::forDeclSignature(conformanceDC->getAsDecl());
+  availability.constrainWithContext(deploymentTarget, ctx);
+
+  // An unavailable context ignores the unavailability of the elements, but the
+  // derived members must still leave out the elements that can never be
+  // reached. Compare the elements with the deployment target instead.
+  if (availability.isUnavailable())
+    return deploymentTarget;
+
+  return availability;
+}
+
+bool swift::checkAvailabilityForElement(
+    const EnumElementDecl *elt, AvailabilityContext availabilityContext,
+    SmallVectorImpl<AvailabilityQuery> &availabilityQueries) {
+  auto &C = elt->getASTContext();
+
+  // A case should not be emitted for an element that is unreachable at runtime
+  // since otherwise that unavailable element could be constructed illegally via
+  // instantiation from a specific raw value. Hand-written versions of
+  // init(rawValue:) would most likely handle this by wrapping the case in an
+  // appropriate `#if` condition, which we cannot do in code synthesis. Leaving
+  // the case out also keeps its raw value from appearing in the generated code,
+  // which matters for an element that is hidden behind a disabled domain.
+  //
+  // An element of an enum that is itself unreachable is exempt. Every element
+  // of such an enum inherits its unreachability, so honoring it here would
+  // leave init(rawValue:) with no cases at all.
+  if (elt->isUnreachableAtRuntime() &&
+      !elt->getParentEnum()->isUnreachableAtRuntime())
+    return false;
+
+  for (auto const &restriction :
+       availabilityContext.allRestrictionsForDecl(elt)) {
+    // Deprecation doesn't prevent the case from being reached.
+    if (restriction.isDeprecated())
+      continue;
+
+    auto domain = restriction.getDomain();
+
+    // Unavailability restrictions must be handled carefully. If there is no
+    // way to express an availability query that corresponds to the restriction
+    // then a case cannot be synthesized for this element.
+    if (restriction.isUnavailable() &&
+        (domain.isVersioned() || !domain.supportsQueries()))
+      return false;
+
+    // Some restrictions are active for type checking but can't translate to
+    // runtime restrictions.
+    if (!restriction.isActiveForRuntimeQueries(C))
+      continue;
+
+    // There is no query that can guard the case, so it can never be reached.
+    if (!domain.supportsQueries())
+      return false;
+
+    // Comparisons must be made in the canonical domain for the current
+    // compilation, which may differ from the domain that was written.
+    auto domainAndRange = restriction.getDomainAndRange(C);
+    domain = domainAndRange.getDomain();
+
+    // Only a versioned domain takes a version argument in a query.
+    std::optional<AvailabilityRange> range;
+    if (domain.isVersioned())
+      range.emplace(domainAndRange.getRange());
+
+    auto query = AvailabilityQuery::forDomain(domain, range,
+                                              /*variantRange=*/std::nullopt)
+                     .asUnavailable(restriction.isUnavailable());
+
+    availabilityQueries.push_back(query);
+  }
+
+  return true;
+}
+
+/// Prints the minimum version of \p range as a string literal, or `nil` if the
+/// range does not constrain the version to \p out.
+static void printAvailabilityRange(llvm::raw_ostream &out,
+                                   std::optional<AvailabilityRange> range) {
+  if (!range || !range->hasMinimumVersion()) {
+    out << "nil";
+    return;
+  }
+
+  out << QuotedString(range->getRawMinimumVersion().getAsString());
+}
+
+/// Prints the AvailabilityDomain \p domain as a quoted string to \p
+/// out.
+static void printAvailabilityDomain(llvm::raw_ostream &out,
+                                    AvailabilityDomain domain) {
+  std::string scratch = {};
+  auto s = llvm::raw_string_ostream(scratch);
+  domain.print(s);
+  printAsQuotedString(out, s.str());
+}
+
+/// Prints a string containing swift syntax describing the AvailabilityQuery \p
+/// query to \p out.
+static void printAvailabilityQuery(llvm::raw_ostream &out,
+                                   const AvailabilityQuery &query) {
+  out << "AvailabilityQuery(domain: ";
+  printAvailabilityDomain(out, query.getDomain());
+  out << ", primaryRange: ";
+  printAvailabilityRange(out, query.getPrimaryRange());
+  out << ", variantRange: ";
+  printAvailabilityRange(out, query.getVariantRange());
+  out << ", isUnavailability: "
+      << (query.isUnavailability() ? "true" : "false");
+  out << ", constantResult: ";
+  auto constantResult = query.getConstantResult();
+  out << (constantResult ? ((*constantResult) ? "true" : "false") : "nil");
+  out << ", mustBeSpecifiedAlone: "
+      << (query.getDomain().mustBeSpecifiedAlone() ? "true" : "false");
+  out << ")";
+}
+
+/// Prints the Swift source text of an enum case's raw value literal
+/// expression \p raw to \p out.
+static void printRawValueLiteral(llvm::raw_ostream &out,
+                                 const LiteralExpr *raw) {
+  if (auto *intLit = dyn_cast<IntegerLiteralExpr>(raw)) {
+    if (intLit->isNegative())
+      out << "-";
+    out << intLit->getDigitsText();
+  } else if (isa<NilLiteralExpr>(raw)) {
+    out << "nil";
+  } else if (auto *stringLit = dyn_cast<StringLiteralExpr>(raw)) {
+    out << QuotedString(stringLit->getValue());
+  } else if (auto *floatLit = dyn_cast<FloatLiteralExpr>(raw)) {
+    if (floatLit->isNegative())
+      out << "-";
+    out << floatLit->getDigitsText();
+  } else if (auto *boolLit = dyn_cast<BooleanLiteralExpr>(raw)) {
+    out << (boolLit->getValue() ? "true" : "false");
+  } else {
+    llvm_unreachable("invalid raw literal expr");
+  }
+}
+
+/// Prints a string containing swift syntax describing the case \p  decl with
+/// relevant information to \p out.
+static void printEnumCaseInfo(llvm::raw_ostream &out,
+                              const EnumElementDecl *decl,
+                              AvailabilityContext availabilityContext) {
+  // Escape names as they must appear in source so a keyword-named case or
+  // label (`init`, `class`, ...) round-trips as a valid reference in the
+  // macros.
+  out << "EnumCaseInfo(name: "
+      << QuotedString(identifierEscapingIfNeeded(decl->getNameStr(),
+                                                 PrintNameContext::TypeMember))
+      << ", associatedValueLabels: [";
+  llvm::interleaveComma(
+      decl->getName().getArgumentNames(), out, [&](Identifier name) {
+        if (name.empty()) {
+          out << "nil";
+        } else {
+          printAsQuotedString(
+              out,
+              identifierEscapingIfNeeded(
+                  name.str(), PrintNameContext::FunctionParameterExternal));
+        }
+      });
+  SmallVector<AvailabilityQuery, 2> availabilityQueries;
+  bool isConstructible = checkAvailabilityForElement(decl, availabilityContext,
+                                                     availabilityQueries);
+  bool isReachable = !decl->isUnreachableAtRuntime() ||
+                     decl->getParentEnum()->isUnreachableAtRuntime();
+
+  out << "], rawValue: ";
+  if (auto *raw = decl->getRawValueExpr()) {
+    std::string literalText;
+    auto litOut = llvm::raw_string_ostream(literalText);
+    printRawValueLiteral(litOut, raw);
+    out << QuotedString(litOut.str());
+  } else {
+    out << "nil";
+  }
+  out << ", isReachable: " << (isReachable ? "true" : "false")
+      << ", isConstructible: " << (isConstructible ? "true" : "false")
+      << ", runtimeAvailabilityQueries: [";
+  llvm::interleaveComma(availabilityQueries, out,
+                        [&out](const AvailabilityQuery &query) {
+                          printAvailabilityQuery(out, query);
+                        });
+  out << "])";
+}
+
+std::string swift::getEnumTypeInfoString(EnumDecl *decl,
+                                         const DeclContext *conformanceDC) {
+  std::string s;
+  llvm::raw_string_ostream out(s);
+  out << "EnumTypeInfo(isObjC: " << (decl->isObjC() ? "true" : "false")
+      << ", cases: [";
+  auto availabilityContext =
+      availabilityContextForDerivedMembers(conformanceDC);
+  llvm::interleaveComma(decl->getAllElements(), out,
+                        [&](const EnumElementDecl *elem) {
+                          printEnumCaseInfo(out, elem, availabilityContext);
+                        });
+  out << "], rawTypeName: ";
+  if (Type rawType = decl->getRawType()) {
+    out << QuotedString(rawType->getString());
+  } else {
+    out << "nil";
+  }
+  out << ")";
+  return s;
+}
+
+/// Prints a string containing swift syntax describing the enum \p
+/// decl with relevant information to \p out.
+static void printEnumTypeKind(llvm::raw_ostream &out, EnumDecl *decl,
+                              const DeclContext *conformanceDC) {
+  out << "enumLike(" << getEnumTypeInfoString(decl, conformanceDC) << ")";
+}
+
+/// Prints a string containing swift syntax describing the stored property \p
+/// decl with relevant information to \p out.
+static void printStoredProperty(llvm::raw_ostream &out, const VarDecl *decl) {
+  bool isVar = decl->getIntroducer() == VarDecl::Introducer::Var;
+  // Escape the name as above so a keyword-named property is emitted as a valid
+  // member reference by the macros.
+  out << "StoredProperty(name: "
+      << QuotedString(identifierEscapingIfNeeded(decl->getNameStr(),
+                                                 PrintNameContext::TypeMember))
+      << ", typeName: " << QuotedString(decl->getTypeInContext().getString())
+      << ", isVar: " << (isVar ? "true" : "false")
+      << ", isStatic: " << (decl->isStatic() ? "true" : "false")
+      << ", isUserAccessible: " << (decl->isUserAccessible() ? "true" : "false")
+      << ")";
+}
+
+/// Prints a string containing swift syntax describing struct \p decl with
+/// relevant information to \p out.
+static void printStructTypeKind(llvm::raw_ostream &out, StructDecl *decl) {
+  out << "structLike(StructTypeInfo(properties: [";
+  llvm::interleaveComma(
+      decl->getStoredProperties(), out,
+      [&](const VarDecl *prop) { printStoredProperty(out, prop); });
+  out << "]))";
+}
+
+/// Prints a string containing swift syntax describing \p decl with relevant
+/// information to \p out. For the moment, only struct and enum types are
+/// supported.
+static void printNominalTypeKind(llvm::raw_ostream &out, NominalTypeDecl *decl,
+                                 const DeclContext *conformanceDC) {
+  if (auto *enumDecl = dyn_cast<EnumDecl>(decl)) {
+    printEnumTypeKind(out, enumDecl, conformanceDC);
+    return;
+  }
+
+  if (auto *structDecl = dyn_cast<StructDecl>(decl)) {
+    printStructTypeKind(out, structDecl);
+    return;
+  }
+
+  llvm_unreachable("todo");
+}
+
+std::string swift::getNominalTypeInfoString(DerivedConformance &derived) {
+  bool isUnsafe =
+      derived.Conformance->getExplicitSafety() == ExplicitSafety::Unsafe ||
+      derived.Nominal->getExplicitSafety() == ExplicitSafety::Unsafe;
+
+  // A parameter of noncopyable type has to state its ownership explicitly.
+  // The old synthesis built parameters without a TypeRepr, which is the only
+  // thing `diagnoseMissingOwnership` checks, so it never had to say so; the
+  // source a macro writes does.
+  bool isNoncopyable =
+      !derived.getConformanceContext()->getSelfTypeInContext()->isCopyable();
+
+  std::string res;
+  llvm::raw_string_ostream out(res);
+  out << "NominalTypeInfo(name: " << QuotedString(derived.Nominal->getNameStr())
+      << ", kind: ";
+  printNominalTypeKind(out, derived.Nominal, derived.getConformanceContext());
+  out << ", isUnsafe: " << (isUnsafe ? "true" : "false")
+      << ", isNoncopyable: " << (isNoncopyable ? "true" : "false") << ")";
+  return res;
 }

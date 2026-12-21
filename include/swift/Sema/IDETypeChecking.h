@@ -24,7 +24,6 @@
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/Basic/SourceLoc.h"
 #include "llvm/ADT/TinyPtrVector.h"
-#include <memory>
 #include <tuple>
 
 namespace swift {
@@ -65,15 +64,12 @@ namespace swift {
   /// general this means preferring a subtype over a supertype, but can also e.g
   /// prefer an optional over a non-optional. If the two types are incompatible,
   /// null is returned.
-  Type tryMergeBaseTypeForCompletionLookup(Type ty1, Type ty2, DeclContext *dc);
+  Type tryMergeBaseTypeForCompletionLookup(Type ty1, Type ty2);
 
   /// Check if T1 is convertible to T2.
   ///
   /// \returns true on convertible, false on not.
   bool isConvertibleTo(Type T1, Type T2, bool openArchetypes, DeclContext &DC);
-
-  /// Check whether \p T1 is a subtype of \p T2.
-  bool isSubtypeOf(Type T1, Type T2, DeclContext *DC);
 
   void collectDefaultImplementationForProtocolMembers(ProtocolDecl *PD,
                         llvm::SmallDenseMap<ValueDecl*, ValueDecl*> &DefaultMap);
@@ -121,21 +117,6 @@ namespace swift {
   /// i.e. if the \c where requirements of the decl have been fulfilled.
   /// \returns True on applied, false on not applied.
   bool isMemberDeclApplied(const DeclContext *DC, Type Ty, const ValueDecl *VD);
-
-  /// The kind of type checking to perform for code completion.
-  enum class CompletionTypeCheckKind {
-    /// Type check the expression as normal.
-    Normal,
-
-    /// Type check the argument to an Objective-C #keyPath.
-    KeyPath,
-  };
-
-  /// Return the type of an expression parsed during code completion, or
-  /// None on error.
-  std::optional<Type> getTypeOfCompletionContextExpr(
-      ASTContext &Ctx, DeclContext *DC, CompletionTypeCheckKind kind,
-      Expr *&parsedExpr, ConcreteDeclRef &referencedDecl);
 
   /// Type check a function body element which is at \p TagetLoc.
   bool typeCheckASTNodeAtLoc(TypeCheckASTNodeAtLocContext TypeCheckCtx,
@@ -354,13 +335,6 @@ namespace swift {
   llvm::TinyPtrVector<ValueDecl *>
   findWitnessedObjCRequirements(const ValueDecl *witness,
                                 bool anySingleRequirement);
-  /// Returns true if the given subscript method is a valid implementation of
-  /// the `subscript(dynamicMember: {Writable}KeyPath<...>)` requirement for
-  /// @dynamicMemberLookup.
-  /// The method is given to be defined as `subscript(dynamicMember:)` which
-  /// takes a single non-variadic parameter of `{Writable}KeyPath<T, U>` type.
-  bool isValidKeyPathDynamicMemberLookup(SubscriptDecl *decl,
-                                         bool ignoreLabel = false);
 }
 
 #endif

@@ -25,8 +25,10 @@ public protocol MutatingContext : Context {
 
 /// Common funcationality of all Contexts.
 extension Context {
-  public var silStage: SILStage {
-    switch _bridged.getSILStage() {
+  /// A lower bound on the stage of every function. This is a module-wide
+  /// commitment, not a per-function stage.
+  public var stageFloor: SILStage {
+    switch _bridged.getStageFloor() {
       case .Raw:       return .raw
       case .Canonical: return .canonical
       case .Lowered:   return .lowered
@@ -40,13 +42,27 @@ extension Context {
 
   public var moduleIsSerialized: Bool { _bridged.moduleIsSerialized() }
 
-  public var moduleHasLoweredAddresses: Bool { _bridged.moduleHasLoweredAddresses() }
+  /// True if -enable-sil-opaque-values was passed. Address-only types are
+  /// represented as opaque SSA values in Raw SIL rather than as raw addresses.
+  public var usesOpaqueValues: Bool { _bridged.usesOpaqueValues() }
 
   public func lookupDeinit(ofNominal: NominalTypeDecl) -> Function? {
     _bridged.lookUpNominalDeinitFunction(ofNominal.bridged).function
   }
 
+  /// Looks up the specialized deinit for a concrete type, if one was created.
+  public func lookupSpecializedDeinit(ofType type: Type) -> Function? {
+    _bridged.lookUpSpecializedDeinitFunction(type.bridged).function
+  }
+
+  /// Registers `deinitFunc` as the specialized deinit of the concrete `type`.
+  public func addSpecializedDeinit(ofType type: Type, _ deinitFunc: Function) {
+    _bridged.addSpecializedDeinit(type.bridged, deinitFunc.bridged)
+  }
+
   public func getBuiltinIntegerType(bitWidth: Int) -> Type { _bridged.getBuiltinIntegerType(bitWidth).type }
+
+  public func getBuiltinWordType() -> Type { _bridged.getBuiltinWordType().type }
 
   public func getTupleType(elements: [Type]) -> AST.`Type` {
     return getTupleType(elements: elements.map{ $0.rawType })
@@ -65,9 +81,18 @@ extension Context {
       AST.`Type`(bridged: _bridged.getTupleTypeWithLabels(types, labels))}}
   }
 
-  public var swiftArrayDecl: NominalTypeDecl {
-    _bridged.getSwiftArrayDecl().getAs(NominalTypeDecl.self)
-  }
+  public var swiftArrayDecl: NominalTypeDecl { _bridged.getSwiftArrayDecl().getAs(NominalTypeDecl.self) }
+  public var swiftIntDecl: NominalTypeDecl { _bridged.getSwiftIntDecl().getAs(NominalTypeDecl.self) }
+  public var swiftInt64Decl: NominalTypeDecl { _bridged.getSwiftInt64Decl().getAs(NominalTypeDecl.self) }
+  public var swiftInt32Decl: NominalTypeDecl { _bridged.getSwiftInt32Decl().getAs(NominalTypeDecl.self) }
+  public var swiftInt16Decl: NominalTypeDecl { _bridged.getSwiftInt16Decl().getAs(NominalTypeDecl.self) }
+  public var swiftInt8Decl: NominalTypeDecl { _bridged.getSwiftInt8Decl().getAs(NominalTypeDecl.self) }
+  public var swiftUIntDecl: NominalTypeDecl { _bridged.getSwiftUIntDecl().getAs(NominalTypeDecl.self) }
+  public var swiftUInt64Decl: NominalTypeDecl { _bridged.getSwiftUInt64Decl().getAs(NominalTypeDecl.self) }
+  public var swiftUInt32Decl: NominalTypeDecl { _bridged.getSwiftUInt32Decl().getAs(NominalTypeDecl.self) }
+  public var swiftUInt16Decl: NominalTypeDecl { _bridged.getSwiftUInt16Decl().getAs(NominalTypeDecl.self) }
+  public var swiftUInt8Decl: NominalTypeDecl { _bridged.getSwiftUInt8Decl().getAs(NominalTypeDecl.self) }
+  public var swiftStringDecl: NominalTypeDecl { _bridged.getSwiftStringDecl().getAs(NominalTypeDecl.self) }
 
   public var swiftMutableSpan: NominalTypeDecl {
     _bridged.getSwiftMutableSpanDecl().getAs(NominalTypeDecl.self)
@@ -81,6 +106,20 @@ extension Context {
 
   public func lookupWitnessTable(for conformance: Conformance) -> WitnessTable? {
     return _bridged.lookupWitnessTable(conformance.bridged).witnessTable
+  }
+
+  /// Like `lookupWitnessTable`, but deserializes the witness table if it's not in the module yet.
+  public func loadWitnessTable(for conformance: Conformance) -> WitnessTable? {
+    return _bridged.loadWitnessTable(conformance.bridged).witnessTable
+  }
+
+  /// Replaces opaque result types in `conformance` with their underlying types.
+  ///
+  /// If an associated type is an opaque result type, the associated conformance is abstract.
+  /// This returns the concrete conformance of the opaque type's underlying type - if it is
+  /// known in the current type expansion context.
+  public func substituteOpaqueTypes(in conformance: Conformance) -> Conformance {
+    return _bridged.substOpaqueTypesWithUnderlyingTypes(conformance.bridged).conformance
   }
 
   public func lookupVTable(for classDecl: NominalTypeDecl) -> VTable? {
@@ -100,19 +139,19 @@ extension Context {
       return _bridged.lookupStdlibFunction(nameStr).function
     }
   }
-
-  public func getSpecializedConformance(of genericConformance: Conformance,
-                                        for type: AST.`Type`,
-                                        substitutions: SubstitutionMap) -> Conformance
-  {
-    let c = _bridged.getSpecializedConformance(genericConformance.bridged, type.bridged, substitutions.bridged)
-    return Conformance(bridged: c)
-  }
 }
 
 extension MutatingContext {
   public func verifyIsTransforming(function: Function) {
     precondition(_bridged.isTransforming(function.bridged), "pass modifies wrong function")
+  }
+
+  /// Verifies that:
+  /// - the instruction is not deleted
+  /// - the parent function is the currently transformed function
+  public func verifyModifying(instruction: Instruction) {
+    precondition(!instruction.isDeleted, "trying to modify or use a deleted instruction")
+    verifyIsTransforming(function: instruction.parentFunction)
   }
 
   public func notifyInstructionsChanged() {
@@ -129,6 +168,10 @@ extension MutatingContext {
 
   public func notifyEffectsChanged() {
     _bridged.notifyChanges(.Effects)
+  }
+
+  public func hasChanged(_ kind: BridgedContext.NotificationKind) -> Bool {
+    _bridged.hasChangeNotification(kind)
   }
 
   public func createGlobalVariable(name: String, type: Type, linkage: Linkage, isLet: Bool, markedAsUsed: Bool) -> GlobalVariable {
@@ -165,8 +208,8 @@ extension MutatingContext {
   }
 
   /// Removes and deletes `instruction`.
-  /// If `salvageDebugInfo` is true, compensating `debug_value` instructions are inserted for certain
-  /// kind of instructions.
+  /// If `salvageDebugInfo` is true, `debug_value` users of the instructions will be rewritten
+  /// Otherwise, the instruction must not have any uses at this point.
   public func erase(instruction: Instruction, salvageDebugInfo: Bool = true) {
     if !instruction.isInStaticInitializer {
       verifyIsTransforming(function: instruction.parentFunction)
@@ -188,18 +231,22 @@ extension MutatingContext {
     _bridged.eraseInstruction(instruction.bridged, salvageDebugInfo)
   }
 
-  public func erase(instructionIncludingAllUsers inst: Instruction) {
+  /// Removes and deletes `inst` and all its users.
+  /// If `salvageDebugInfo` is true, `debug_value` users of any deleted instruction will be rewritten.
+  /// Otherwise, the deleted instructions must not have any `debug_value` users.
+  public func erase(instructionIncludingAllUsers inst: Instruction, salvageDebugInfo: Bool = true) {
     if inst.isDeleted {
       return
     }
     for result in inst.results {
-      for use in result.uses {
-        erase(instructionIncludingAllUsers: use.instruction)
+      // salvageDebugInfo may create new `debug_value` users, which are inserted at the begin of the
+      // use-list. Therefore we cannot iterate with a `for use in result.uses`.
+      // Debug users must not be deleted before salvageDebugInfo is called later.
+      while let use = result.uses.ignoreDebugUses.first {
+        erase(instructionIncludingAllUsers: use.instruction, salvageDebugInfo: salvageDebugInfo)
       }
     }
-    // We rely that after deleting the instruction its operands have no users.
-    // Therefore `salvageDebugInfo` must be turned off because we cannot insert debug_value instructions.
-    erase(instruction: inst, salvageDebugInfo: false)
+    erase(instruction: inst, salvageDebugInfo: salvageDebugInfo)
   }
 
   public func erase<S: Sequence>(instructions: S) where S.Element: Instruction {
@@ -208,13 +255,13 @@ extension MutatingContext {
     }
   }
 
-  public func erase(instructionIncludingDebugUses inst: Instruction) {
-    precondition(inst.results.allSatisfy { $0.uses.ignoreDebugUses.isEmpty })
-    erase(instructionIncludingAllUsers: inst)
-  }
-
   public func erase(block: BasicBlock) {
     _bridged.eraseBlock(block.bridged)
   }
 
+  /// Transfer debug info associated with (the result of) `instruction` to a
+  /// new `debug_value` instruction before `instruction` is deleted.
+  public func salvageDebugInfo(of instruction: Instruction) {
+    BridgedContext.salvageDebugInfo(instruction.bridged)
+  }
 }

@@ -55,37 +55,31 @@ func transferLetNonTransferrableSquelched(_ ns: NonSendableKlass) async {
 
   await transferToMainDirect(ns)
   // expected-warning @-1 {{sending 'ns' risks causing data races}}
-  // expected-note @-2 {{sending task-isolated 'ns' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated and task-isolated uses}}
-  // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
+  // expected-note @-2 {{sending 'ns' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated code and code in the current isolation context}}
 
   await transferToMainDirect(ns2)
 
   await transferToMainDirect(ns3)
   // expected-warning @-1 {{sending 'ns3' risks causing data races}}
-  // expected-note @-2 {{sending task-isolated 'ns3' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated and task-isolated uses}}
-  // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
+  // expected-note @-2 {{sending 'ns3' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated code and code in the current isolation context}}
 
   await transferToMainDirect(ns4)
   // expected-warning @-1 {{sending 'ns4' risks causing data races}}
-  // expected-note @-2 {{sending task-isolated 'ns4' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated and task-isolated uses}}
-  // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
+  // expected-note @-2 {{sending 'ns4' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated code and code in the current isolation context}}
 
   await transferToMainIndirect(ns)
   // expected-warning @-1 {{sending 'ns' risks causing data races}}
-  // expected-note @-2 {{sending task-isolated 'ns' to main actor-isolated global function 'transferToMainIndirect' risks causing data races between main actor-isolated and task-isolated uses}}
-  // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
+  // expected-note @-2 {{sending 'ns' to main actor-isolated global function 'transferToMainIndirect' risks causing data races between main actor-isolated code and code in the current isolation context}}
 
   await transferToMainIndirect(ns2)
 
   await transferToMainIndirect(ns3)
   // expected-warning @-1 {{sending 'ns3' risks causing data races}}
-  // expected-note @-2 {{sending task-isolated 'ns3' to main actor-isolated global function 'transferToMainIndirect' risks causing data races between main actor-isolated and task-isolated uses}}
-  // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
+  // expected-note @-2 {{sending 'ns3' to main actor-isolated global function 'transferToMainIndirect' risks causing data races between main actor-isolated code and code in the current isolation context}}
 
   await transferToMainIndirect(ns4)
   // expected-warning @-1 {{sending 'ns4' risks causing data races}}
-  // expected-note @-2 {{sending task-isolated 'ns4' to main actor-isolated global function 'transferToMainIndirect' risks causing data races between main actor-isolated and task-isolated uses}}
-  // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
+  // expected-note @-2 {{sending 'ns4' to main actor-isolated global function 'transferToMainIndirect' risks causing data races between main actor-isolated code and code in the current isolation context}}
 }
 
 func useAfterTransferLetSquelchedDirect() async {
@@ -97,7 +91,6 @@ func useAfterTransferLetSquelchedDirect() async {
   await transferToMainDirect(ns)
   // expected-warning @-1 {{sending 'ns' risks causing data races}}
   // expected-note @-2 {{sending 'ns' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated and local nonisolated uses}}
-  // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
   print(ns) // expected-note {{access can happen concurrently}}
 
   await transferToMainDirect(ns2)
@@ -106,13 +99,11 @@ func useAfterTransferLetSquelchedDirect() async {
   await transferToMainDirect(ns3)
   // expected-warning @-1 {{sending 'ns3' risks causing data races}}
   // expected-note @-2 {{sending 'ns3' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated and local nonisolated uses}}
-  // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
   print(ns3) // expected-note {{access can happen concurrently}}
 
   await transferToMainDirect(ns4)
   // expected-warning @-1 {{sending 'ns4' risks causing data races}}
   // expected-note @-2 {{sending 'ns4' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated and local nonisolated uses}}
-  // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
   print(ns4) // expected-note {{access can happen concurrently}}
 }
 
@@ -125,7 +116,6 @@ func useAfterTransferSquelchedIndirect() async {
   await transferToMainIndirect(ns)
   // expected-warning @-1 {{sending 'ns' risks causing data races}}
   // expected-note @-2 {{sending 'ns' to main actor-isolated global function 'transferToMainIndirect' risks causing data races between main actor-isolated and local nonisolated uses}}
-  // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
   print(ns) // expected-note {{access can happen concurrently}}
 
   await transferToMainIndirect(ns2)
@@ -134,13 +124,11 @@ func useAfterTransferSquelchedIndirect() async {
   await transferToMainIndirect(ns3)
   // expected-warning @-1 {{sending 'ns3' risks causing data races}}
   // expected-note @-2 {{sending 'ns3' to main actor-isolated global function 'transferToMainIndirect' risks causing data races between main actor-isolated and local nonisolated uses}}
-  // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
   print(ns3) // expected-note {{access can happen concurrently}}
 
   await transferToMainIndirect(ns4)
   // expected-warning @-1 {{sending 'ns4' risks causing data races}}
   // expected-note @-2 {{sending 'ns4' to main actor-isolated global function 'transferToMainIndirect' risks causing data races between main actor-isolated and local nonisolated uses}}
-  // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
   print(ns4) // expected-note {{access can happen concurrently}}
 }
 
@@ -150,12 +138,10 @@ func transferNonTransferrableClassField(_ ns: NonSendableKlass) async {
 
   await transferToMainDirect(ns2.field!)
   // expected-warning @-1 {{sending 'ns2.field' risks causing data races}}
-  // expected-note @-2 {{sending task-isolated 'ns2.field' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated and task-isolated uses}}
-  // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
+  // expected-note @-2 {{sending 'ns2.field' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated code and code in the current isolation context}}
   await transferToMainIndirect(ns2.field!)
   // expected-warning @-1 {{sending 'ns2.field' risks causing data races}}
-  // expected-note @-2 {{sending task-isolated 'ns2.field' to main actor-isolated global function 'transferToMainIndirect' risks causing data races between main actor-isolated and task-isolated uses}}
-  // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
+  // expected-note @-2 {{sending 'ns2.field' to main actor-isolated global function 'transferToMainIndirect' risks causing data races between main actor-isolated code and code in the current isolation context}}
 }
 
 // We consider the klass field separate from the klass, so we get an error.
@@ -167,18 +153,15 @@ func transferNonTransferrableStructField(_ ns: NonSendableStruct) async {
 
   await transferToMainDirect(ns2.field!)
   // expected-warning @-1 {{sending 'ns2.field' risks causing data races}}
-  // expected-note @-2 {{sending task-isolated 'ns2.field' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated and task-isolated uses}}
-  // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
+  // expected-note @-2 {{sending 'ns2.field' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated code and code in the current isolation context}}
 
   await transferToMainIndirect(ns2.field!)
   // expected-warning @-1 {{sending 'ns2.field' risks causing data races}}
-  // expected-note @-2 {{sending task-isolated 'ns2.field' to main actor-isolated global function 'transferToMainIndirect' risks causing data races between main actor-isolated and task-isolated uses}}
-  // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
+  // expected-note @-2 {{sending 'ns2.field' to main actor-isolated global function 'transferToMainIndirect' risks causing data races between main actor-isolated code and code in the current isolation context}}
 
   await transferToMainIndirect(ns2.field)
   // expected-warning @-1 {{sending 'ns2.field' risks causing data races}}
-  // expected-note @-2 {{sending task-isolated 'ns2.field' to main actor-isolated global function 'transferToMainIndirect' risks causing data races between main actor-isolated and task-isolated uses}}
-  // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass?' into main actor-isolated context may introduce data races}}
+  // expected-note @-2 {{sending 'ns2.field' to main actor-isolated global function 'transferToMainIndirect' risks causing data races between main actor-isolated code and code in the current isolation context}}
 }
 
 // Make sure that we pattern match the consuming temporary correctly.
@@ -187,13 +170,11 @@ func testConsumingTransfer(_ ns: NonSendableKlass) async {
 
   await transferToMainDirectConsuming(ns)
   // expected-warning @-1 {{sending 'ns' risks causing data races}}
-  // expected-note @-2 {{sending task-isolated 'ns' to main actor-isolated global function 'transferToMainDirectConsuming' risks causing data races between main actor-isolated and task-isolated uses}}
-  // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
+  // expected-note @-2 {{sending 'ns' to main actor-isolated global function 'transferToMainDirectConsuming' risks causing data races between main actor-isolated code and code in the current isolation context}}
 
   await transferToMainIndirectConsuming(ns)
   // expected-warning @-1 {{sending 'ns' risks causing data races}}
-  // expected-note @-2 {{sending task-isolated 'ns' to main actor-isolated global function 'transferToMainIndirectConsuming' risks causing data races between main actor-isolated and task-isolated uses}}
-  // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
+  // expected-note @-2 {{sending 'ns' to main actor-isolated global function 'transferToMainIndirectConsuming' risks causing data races between main actor-isolated code and code in the current isolation context}}
 
   await transferToMainDirectConsuming(ns2)
 
@@ -210,37 +191,31 @@ func transferVarNonTransferrableSquelched(_ ns: NonSendableKlass) async {
 
   await transferToMainDirect(ns)
   // expected-warning @-1 {{sending 'ns' risks causing data races}}
-  // expected-note @-2 {{sending task-isolated 'ns' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated and task-isolated uses}}
-  // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
+  // expected-note @-2 {{sending 'ns' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated code and code in the current isolation context}}
 
   await transferToMainDirect(ns2)
 
   await transferToMainDirect(ns3)
   // expected-warning @-1 {{sending 'ns3' risks causing data races}}
-  // expected-note @-2 {{sending task-isolated 'ns3' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated and task-isolated uses}}
-  // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
+  // expected-note @-2 {{sending 'ns3' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated code and code in the current isolation context}}
 
   await transferToMainDirect(ns4)
   // expected-warning @-1 {{sending 'ns4' risks causing data races}}
-  // expected-note @-2 {{sending task-isolated 'ns4' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated and task-isolated uses}}
-  // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
+  // expected-note @-2 {{sending 'ns4' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated code and code in the current isolation context}}
 
   await transferToMainIndirect(ns)
   // expected-warning @-1 {{sending 'ns' risks causing data races}}
-  // expected-note @-2 {{sending task-isolated 'ns' to main actor-isolated global function 'transferToMainIndirect' risks causing data races between main actor-isolated and task-isolated uses}}
-  // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
+  // expected-note @-2 {{sending 'ns' to main actor-isolated global function 'transferToMainIndirect' risks causing data races between main actor-isolated code and code in the current isolation context}}
 
   await transferToMainIndirect(ns2)
 
   await transferToMainIndirect(ns3)
   // expected-warning @-1 {{sending 'ns3' risks causing data races}}
-  // expected-note @-2 {{sending task-isolated 'ns3' to main actor-isolated global function 'transferToMainIndirect' risks causing data races between main actor-isolated and task-isolated uses}}
-  // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
+  // expected-note @-2 {{sending 'ns3' to main actor-isolated global function 'transferToMainIndirect' risks causing data races between main actor-isolated code and code in the current isolation context}}
 
   await transferToMainIndirect(ns4)
   // expected-warning @-1 {{sending 'ns4' risks causing data races}}
-  // expected-note @-2 {{sending task-isolated 'ns4' to main actor-isolated global function 'transferToMainIndirect' risks causing data races between main actor-isolated and task-isolated uses}}
-  // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
+  // expected-note @-2 {{sending 'ns4' to main actor-isolated global function 'transferToMainIndirect' risks causing data races between main actor-isolated code and code in the current isolation context}}
 }
 
 func useAfterTransferVarSquelchedDirect() async {
@@ -253,7 +228,6 @@ func useAfterTransferVarSquelchedDirect() async {
   await transferToMainDirect(ns)
   // expected-warning @-1 {{sending 'ns' risks causing data races}}
   // expected-note @-2 {{sending 'ns' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated and local nonisolated uses}}
-  // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
   print(ns) // expected-note {{access can happen concurrently}}
 
   await transferToMainDirect(ns2)
@@ -262,13 +236,11 @@ func useAfterTransferVarSquelchedDirect() async {
   await transferToMainDirect(ns3)
   // expected-warning @-1 {{sending 'ns3' risks causing data races}}
   // expected-note @-2 {{sending 'ns3' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated and local nonisolated uses}}
-  // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
   print(ns3) // expected-note {{access can happen concurrently}}
 
   await transferToMainDirect(ns4)
   // expected-warning @-1 {{sending 'ns4' risks causing data races}}
   // expected-note @-2 {{sending 'ns4' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated and local nonisolated uses}}
-  // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
   print(ns4) // expected-note {{access can happen concurrently}}
 }
 
@@ -278,30 +250,27 @@ func useAfterTransferVarSquelchedDirect() async {
 
 // We should only squelch ns2. All other elements in the ns region should result
 // in errors.
-func transferLetNonTransferrableSquelchedAddressOnly<T>(_ ns: T) async { // expected-complete-note 3{{}}
+func transferLetNonTransferrableSquelchedAddressOnly<T>(_ ns: T) async {
   nonisolated(unsafe) let ns2 = ns
   let ns3 = ns2
   let ns4 = ns
 
   await transferToMainIndirect(ns)
   // expected-warning @-1 {{sending 'ns' risks causing data races}}
-  // expected-note @-2 {{sending task-isolated 'ns' to main actor-isolated global function 'transferToMainIndirect' risks causing data races between main actor-isolated and task-isolated uses}}
-  // expected-complete-warning @-3 {{passing argument of non-Sendable type 'T' into main actor-isolated context may introduce data races}}
+  // expected-note @-2 {{sending 'ns' to main actor-isolated global function 'transferToMainIndirect' risks causing data races between main actor-isolated code and code in the current isolation context}}
 
   await transferToMainIndirect(ns2)
 
   await transferToMainIndirect(ns3)
   // expected-warning @-1 {{sending 'ns3' risks causing data races}}
-  // expected-note @-2 {{sending task-isolated 'ns3' to main actor-isolated global function 'transferToMainIndirect' risks causing data races between main actor-isolated and task-isolated uses}}
-  // expected-complete-warning @-3 {{passing argument of non-Sendable type 'T' into main actor-isolated context may introduce data races}}
+  // expected-note @-2 {{sending 'ns3' to main actor-isolated global function 'transferToMainIndirect' risks causing data races between main actor-isolated code and code in the current isolation context}}
 
   await transferToMainIndirect(ns4)
   // expected-warning @-1 {{sending 'ns4' risks causing data races}}
-  // expected-note @-2 {{sending task-isolated 'ns4' to main actor-isolated global function 'transferToMainIndirect' risks causing data races between main actor-isolated and task-isolated uses}}
-  // expected-complete-warning @-3 {{passing argument of non-Sendable type 'T' into main actor-isolated context may introduce data races}}
+  // expected-note @-2 {{sending 'ns4' to main actor-isolated global function 'transferToMainIndirect' risks causing data races between main actor-isolated code and code in the current isolation context}}
 }
 
-func useAfterTransferLetSquelchedIndirectAddressOnly<T : ProvidesStaticValue>(_ meta: T.Type) async { // expected-complete-note 3{{}}
+func useAfterTransferLetSquelchedIndirectAddressOnly<T : ProvidesStaticValue>(_ meta: T.Type) async {
   let ns = T.value
   nonisolated(unsafe) let ns2 = ns
   let ns3 = ns2
@@ -309,8 +278,7 @@ func useAfterTransferLetSquelchedIndirectAddressOnly<T : ProvidesStaticValue>(_ 
 
   await transferToMainIndirect(ns)
   // expected-warning @-1 {{sending 'ns' risks causing data races}}
-  // expected-note @-2 {{sending task-isolated 'ns' to main actor-isolated global function 'transferToMainIndirect' risks causing data races between main actor-isolated and task-isolated uses}}
-  // expected-complete-warning @-3 {{passing argument of non-Sendable type 'T' into main actor-isolated context may introduce data races}}
+  // expected-note @-2 {{sending 'ns' to main actor-isolated global function 'transferToMainIndirect' risks causing data races between main actor-isolated code and code in the current isolation context}}
   print(ns)
 
   await transferToMainIndirect(ns2)
@@ -318,14 +286,12 @@ func useAfterTransferLetSquelchedIndirectAddressOnly<T : ProvidesStaticValue>(_ 
 
   await transferToMainIndirect(ns3)
   // expected-warning @-1 {{sending 'ns3' risks causing data races}}
-  // expected-note @-2 {{sending task-isolated 'ns3' to main actor-isolated global function 'transferToMainIndirect' risks causing data races between main actor-isolated and task-isolated uses}}
-  // expected-complete-warning @-3 {{passing argument of non-Sendable type 'T' into main actor-isolated context may introduce data races}}
+  // expected-note @-2 {{sending 'ns3' to main actor-isolated global function 'transferToMainIndirect' risks causing data races between main actor-isolated code and code in the current isolation context}}
   print(ns3)
 
   await transferToMainIndirect(ns4)
   // expected-warning @-1 {{sending 'ns4' risks causing data races}}
-  // expected-note @-2 {{sending task-isolated 'ns4' to main actor-isolated global function 'transferToMainIndirect' risks causing data races between main actor-isolated and task-isolated uses}}
-  // expected-complete-warning @-3 {{passing argument of non-Sendable type 'T' into main actor-isolated context may introduce data races}}
+  // expected-note @-2 {{sending 'ns4' to main actor-isolated global function 'transferToMainIndirect' risks causing data races between main actor-isolated code and code in the current isolation context}}
   print(ns4)
 }
 
@@ -352,13 +318,9 @@ struct Globals {
 
 func testAccessStaticGlobals() async {
   await transferToMainDirect(Globals.nonIsolatedUnsafeLetObject)
-  // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
   await transferToMainIndirect(Globals.nonIsolatedUnsafeLetObject)
-  // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
   await transferToMainDirect(Globals.nonIsolatedUnsafeVarObject)
-  // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
   await transferToMainIndirect(Globals.nonIsolatedUnsafeVarObject)
-  // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
 }
 
 nonisolated(unsafe) let globalNonIsolatedUnsafeLetObject = NonSendableKlass()
@@ -396,19 +358,22 @@ actor MyActor {
 
   func test() async {
     await transferToMainDirect(nonIsolatedUnsafeLetObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
     await transferToMainDirect(nonIsolatedUnsafeVarObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
     await transferToMainIndirect(nonIsolatedUnsafeLetObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
     await transferToMainIndirect(nonIsolatedUnsafeVarObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
 
+    // We used to emit a warning here since we would leave
+    // nonIsolatedUnsafeLetObject as propagated MainActor isolation, but we do
+    // not anymore.
     let x = nonIsolatedUnsafeLetObject
     await transferToMainDirect(x)
-    // expected-warning @-1 {{sending 'x' risks causing data races}}
-    // expected-note @-2 {{sending 'self'-isolated 'x' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated and 'self'-isolated uses}}
-    // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
+  }
+
+  func testMultipleAccessesAreIndependent() async {
+    let x = nonIsolatedUnsafeLetObject
+    await transferToMainDirect(nonIsolatedUnsafeLetObject)
+    print(x)
+    print(nonIsolatedUnsafeLetObject)
   }
 }
 
@@ -418,19 +383,22 @@ final actor MyFinalActor {
 
   func test() async {
     await transferToMainDirect(nonIsolatedUnsafeLetObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
     await transferToMainDirect(nonIsolatedUnsafeVarObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
     await transferToMainIndirect(nonIsolatedUnsafeLetObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
     await transferToMainIndirect(nonIsolatedUnsafeVarObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
 
+    // We used to emit a warning here since we would leave
+    // nonIsolatedUnsafeLetObject as propagated MainActor isolation, but we do
+    // not anymore.
     let x = nonIsolatedUnsafeLetObject
     await transferToMainDirect(x)
-    // expected-warning @-1 {{sending 'x' risks causing data races}}
-    // expected-note @-2 {{sending 'self'-isolated 'x' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated and 'self'-isolated uses}}
-    // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
+  }
+
+  func testMultipleAccessesAreIndependent() async {
+    let x = nonIsolatedUnsafeLetObject
+    await transferToMainDirect(nonIsolatedUnsafeLetObject)
+    print(x)
+    print(nonIsolatedUnsafeLetObject)
   }
 }
 
@@ -441,13 +409,9 @@ final class FinalNonIsolatedUnsafeFieldKlassSendable: @unchecked Sendable {
 
   func test() async {
     await transferToMainDirect(nonIsolatedUnsafeLetObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
     await transferToMainDirect(nonIsolatedUnsafeVarObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
     await transferToMainIndirect(nonIsolatedUnsafeLetObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
     await transferToMainIndirect(nonIsolatedUnsafeVarObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
 
     // 'x' is treated as disconnected since we treat unchecked fields as being
     // disconnected.
@@ -457,7 +421,6 @@ final class FinalNonIsolatedUnsafeFieldKlassSendable: @unchecked Sendable {
     await transferToMainDirect(x)
     // expected-warning @-1 {{sending 'x' risks causing data races}}
     // expected-note @-2 {{sending 'x' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated and local nonisolated uses}}
-    // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
     print(x) // expected-note {{access can happen concurrently}}
   }
 }
@@ -468,13 +431,9 @@ class NonIsolatedUnsafeFieldKlassSendable: @unchecked Sendable {
 
   func test() async {
     await transferToMainDirect(nonIsolatedUnsafeLetObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
     await transferToMainDirect(nonIsolatedUnsafeVarObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
     await transferToMainIndirect(nonIsolatedUnsafeLetObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
     await transferToMainIndirect(nonIsolatedUnsafeVarObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
 
     // 'x' is treated as disconnected since we treat unchecked fields as being
     // disconnected.
@@ -484,7 +443,6 @@ class NonIsolatedUnsafeFieldKlassSendable: @unchecked Sendable {
     await transferToMainDirect(x)
     // expected-warning @-1 {{sending 'x' risks causing data races}}
     // expected-note @-2 {{sending 'x' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated and local nonisolated uses}}
-    // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
     print(x) // expected-note {{access can happen concurrently}}
   }
 }
@@ -495,13 +453,9 @@ struct NonIsolatedUnsafeFieldStruct: Sendable {
 
   func test() async {
     await transferToMainDirect(nonIsolatedUnsafeLetObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
     await transferToMainDirect(nonIsolatedUnsafeVarObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
     await transferToMainIndirect(nonIsolatedUnsafeLetObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
     await transferToMainIndirect(nonIsolatedUnsafeVarObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
 
     // 'x' is treated as disconnected since we treat unchecked fields as being
     // disconnected.
@@ -511,7 +465,6 @@ struct NonIsolatedUnsafeFieldStruct: Sendable {
     await transferToMainDirect(x)
     // expected-warning @-1 {{sending 'x' risks causing data races}}
     // expected-note @-2 {{sending 'x' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated and local nonisolated uses}}
-    // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
     print(x) // expected-note {{access can happen concurrently}}
   }
 }
@@ -521,13 +474,11 @@ enum NonIsolatedUnsafeComputedEnum: Sendable {
   case second
 
   nonisolated(unsafe) var nonIsolatedUnsafeVarObject: NonSendableKlass { NonSendableKlass() }
-  // expected-warning@-1{{'nonisolated(unsafe)' has no effect on property 'nonIsolatedUnsafeVarObject', consider using 'nonisolated'}}
+  // expected-warning@-1{{'nonisolated(unsafe)' has no effect on property 'nonIsolatedUnsafeVarObject', consider using 'nonisolated'}}{{3-22=nonisolated}}
 
   func test() async {
     await transferToMainDirect(nonIsolatedUnsafeVarObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
     await transferToMainIndirect(nonIsolatedUnsafeVarObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
 
     // 'x' is treated as disconnected since we treat unchecked fields as being
     // disconnected.
@@ -537,7 +488,6 @@ enum NonIsolatedUnsafeComputedEnum: Sendable {
     await transferToMainDirect(x)
     // expected-warning @-1 {{sending 'x' risks causing data races}}
     // expected-note @-2 {{sending 'x' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated and local nonisolated uses}}
-    // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
     print(x) // expected-note {{access can happen concurrently}}
   }
 }
@@ -549,21 +499,29 @@ enum NonIsolatedUnsafeComputedEnum: Sendable {
 
   func test() async {
     await transferToMainDirect(nonIsolatedUnsafeLetObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
     await transferToMainDirect(nonIsolatedUnsafeVarObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
     await transferToMainIndirect(nonIsolatedUnsafeLetObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
     await transferToMainIndirect(nonIsolatedUnsafeVarObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
 
     // 'x' is treated as global actor 'CustomActor' isolated.
     let x = nonIsolatedLetObject
     await transferToMainDirect(x)
     // expected-warning @-1 {{sending 'x' risks causing data races}}
     // expected-note @-2 {{sending global actor 'CustomActor'-isolated 'x' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated and global actor 'CustomActor'-isolated uses}}
-    // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
     print(x)
+  }
+
+  func testMultipleAccessesAreIndependent() async {
+    // We do not emit errors here since every time that we access
+    // nonIsolatedUnsafeLetObject in SILGen, we reaccess and load a new value
+    // from a struct_element_addr. Since the root type is Sendable, this ensures
+    // that we in a certain sense simulate a sendable value. The best way to do
+    // that is to actually represent it at the SIL value as a Sendable value,
+    // but that is a much more invasive change.
+    let x = nonIsolatedUnsafeLetObject
+    await transferToMainDirect(nonIsolatedUnsafeLetObject)
+    print(x)
+    print(nonIsolatedUnsafeLetObject)
   }
 }
 
@@ -573,22 +531,30 @@ enum NonIsolatedUnsafeComputedEnum: Sendable {
 
   func test() async {
     await transferToMainDirect(nonIsolatedUnsafeLetObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
     await transferToMainDirect(nonIsolatedUnsafeVarObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
     await transferToMainIndirect(nonIsolatedUnsafeLetObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
     await transferToMainIndirect(nonIsolatedUnsafeVarObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
 
-    // x is treated as global actor 'CustomActor' isolated since the
-    // nonisolated(unsafe) only applies to nonIsolatedUnsafeLetObject.
+    // We used to emit a warning here just on passing 'x' since we would leave
+    // nonIsolatedUnsafeLetObject as propagated MainActor isolation, but we do
+    // not anymore.
     let x = nonIsolatedUnsafeLetObject
-    await transferToMainDirect(x)
-    // expected-warning @-1 {{sending 'x' risks causing data races}}
-    // expected-note @-2 {{sending global actor 'CustomActor'-isolated 'x' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated and global actor 'CustomActor'-isolated uses}}
-    // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
+    await transferToMainDirect(x) // expected-warning {{sending 'x' risks causing data races}}
+    // expected-note @-1 {{sending 'x' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated and local global actor 'CustomActor'-isolated uses}}
+    print(x) // expected-note {{access can happen concurrently}}
+  }
+
+  func testMultipleAccessesAreIndependent() async {
+    // We do not emit errors here since every time that we access
+    // nonIsolatedUnsafeLetObject in SILGen, we reaccess and load a new value
+    // from a struct_element_addr. Since the root type is Sendable, this ensures
+    // that we in a certain sense simulate a sendable value. The best way to do
+    // that is to actually represent it at the SIL value as a Sendable value,
+    // but that is a much more invasive change.
+    let x = nonIsolatedUnsafeLetObject
+    await transferToMainDirect(nonIsolatedUnsafeLetObject)
     print(x)
+    print(nonIsolatedUnsafeLetObject)
   }
 }
 
@@ -598,21 +564,27 @@ enum NonIsolatedUnsafeComputedEnum: Sendable {
 
   func test() async {
     await transferToMainDirect(nonIsolatedUnsafeLetObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
     await transferToMainDirect(nonIsolatedUnsafeVarObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
     await transferToMainIndirect(nonIsolatedUnsafeLetObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
     await transferToMainIndirect(nonIsolatedUnsafeVarObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
 
-    // 'x' is treated as global actor 'CustomActor'-isolated.
     let x = nonIsolatedUnsafeLetObject
-    await transferToMainDirect(x)
-    // expected-warning @-1 {{sending 'x' risks causing data races}}
-    // expected-note @-2 {{sending global actor 'CustomActor'-isolated 'x' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated and global actor 'CustomActor'-isolated uses}}
-    // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
+    await transferToMainDirect(x) // expected-warning {{sending 'x' risks causing data races}}
+    // expected-note @-1 {{sending 'x' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated and local global actor 'CustomActor'-isolated uses}}
+    print(x) // expected-note {{access can happen concurrently}}
+  }
+
+  func testMultipleAccessesAreIndependent() async {
+    // We do not emit errors here since every time that we access
+    // nonIsolatedUnsafeLetObject in SILGen, we reaccess and load a new value
+    // from a struct_element_addr. Since the root type is Sendable, this ensures
+    // that we in a certain sense simulate a sendable value. The best way to do
+    // that is to actually represent it at the SIL value as a Sendable value,
+    // but that is a much more invasive change.
+    let x = nonIsolatedUnsafeLetObject
+    await transferToMainDirect(nonIsolatedUnsafeLetObject)
     print(x)
+    print(nonIsolatedUnsafeLetObject)
   }
 }
 
@@ -626,35 +598,36 @@ enum NonIsolatedUnsafeComputedEnum: Sendable {
 
   func test() async {
     await transferToMainDirect(nonIsolatedUnsafeLetObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
     await transferToMainDirect(nonIsolatedUnsafeVarObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
     await transferToMainIndirect(nonIsolatedUnsafeLetObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
     await transferToMainIndirect(nonIsolatedUnsafeVarObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
 
-    // 'x' is treated as global actor 'CustomActor'-isolated.
     let x = nonIsolatedUnsafeLetObject
-    await transferToMainDirect(x)
-    // expected-warning @-1 {{sending 'x' risks causing data races}}
-    // expected-note @-2 {{sending global actor 'CustomActor'-isolated 'x' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated and global actor 'CustomActor'-isolated uses}}
-    // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
+    await transferToMainDirect(x) // expected-warning {{sending 'x' risks causing data races; this is an error in the Swift 6 language mode}}
+    // expected-note @-1 {{sending 'x' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated and local global actor 'CustomActor'-isolated uses}}
 
     let x2 = nonIsolatedUnsafeVarObject
     await transferToMainDirect(x2)
-    // expected-warning @-1 {{sending 'x2' risks causing data races}}
-    // expected-note @-2 {{sending global actor 'CustomActor'-isolated 'x2' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated and global actor 'CustomActor'-isolated uses}}
-    // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
 
     let x3 = nonIsolatedUnsafeVarComputedObject
-    await transferToMainDirect(x3)
-    // expected-warning @-1 {{sending 'x3' risks causing data races}}
-    // expected-note @-2 {{sending global actor 'CustomActor'-isolated 'x3' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated and global actor 'CustomActor'-isolated uses}}
-    // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
+    await transferToMainDirect(x3) // expected-warning {{sending 'x3' risks causing data races; this is an error in the Swift 6 language mode}}
+    // expected-note @-1 {{sending global actor 'CustomActor'-isolated 'x3' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated and global actor 'CustomActor'-isolated uses}}
 
-    print(x)
+    print(x) // expected-note {{access can happen concurrently}}
   }
+
+  func testMultipleAccessesAreIndependent() async {
+    // We do not emit errors here since every time that we access
+    // nonIsolatedUnsafeLetObject in SILGen, we reaccess and load a new value
+    // from a struct_element_addr. Since the root type is Sendable, this ensures
+    // that we in a certain sense simulate a sendable value. The best way to do
+    // that is to actually represent it at the SIL value as a Sendable value,
+    // but that is a much more invasive change.
+    let x = nonIsolatedUnsafeLetObject
+    await transferToMainDirect(nonIsolatedUnsafeLetObject)
+    print(x)
+    print(nonIsolatedUnsafeLetObject)
+  }  
 }
 
 @CustomActor enum CustomActorNonIsolatedUnsafeComputedEnum {
@@ -666,9 +639,7 @@ enum NonIsolatedUnsafeComputedEnum: Sendable {
 
   func test() async {
     await transferToMainDirect(nonIsolatedUnsafeVarObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
     await transferToMainIndirect(nonIsolatedUnsafeVarObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
 
     // 'x' is treated as global actor 'CustomActor' even though
     // nonIsolatedUnsafeVarObject is not.
@@ -676,7 +647,6 @@ enum NonIsolatedUnsafeComputedEnum: Sendable {
     await transferToMainDirect(x)
     // expected-warning @-1 {{sending 'x' risks causing data races}}
     // expected-note @-2 {{sending global actor 'CustomActor'-isolated 'x' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated and global actor 'CustomActor'-isolated uses}}
-    // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
     print(x)
   }
 }
@@ -694,17 +664,13 @@ struct NonIsolatedUnsafeFieldNonSendableStruct {
   // task isolated.
   func test() async {
     await transferToMainDirect(nonIsolatedUnsafeLetObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
     await transferToMainDirect(nonIsolatedUnsafeVarObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
     await transferToMainDirect(letObject)
     // expected-warning @-1 {{sending 'self.letObject' risks causing data races}}
-    // expected-note @-2 {{sending task-isolated 'self.letObject' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated and task-isolated uses}}
-    // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
+    // expected-note @-2 {{sending 'self.letObject' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated code and code in the current isolation context}}
     await transferToMainDirect(varObject)
     // expected-warning @-1 {{sending 'self.varObject' risks causing data races}}
-    // expected-note @-2 {{sending task-isolated 'self.varObject' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated and task-isolated uses}}
-    // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
+    // expected-note @-2 {{sending 'self.varObject' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated code and code in the current isolation context}}
   }
 
   // This is safe since self will become MainActor isolated as a result of
@@ -727,17 +693,13 @@ final class FinalNonIsolatedUnsafeFieldKlass {
   // task isolated.
   func test() async {
     await transferToMainDirect(nonIsolatedUnsafeLetObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
     await transferToMainDirect(nonIsolatedUnsafeVarObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
     await transferToMainDirect(letObject)
     // expected-warning @-1 {{sending 'self.letObject' risks causing data races}}
-    // expected-note @-2 {{sending task-isolated 'self.letObject' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated and task-isolated uses}}
-    // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
+    // expected-note @-2 {{sending 'self.letObject' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated code and code in the current isolation context}}
     await transferToMainDirect(varObject)
     // expected-warning @-1 {{sending 'self.varObject' risks causing data races}}
-    // expected-note @-2 {{sending task-isolated 'self.varObject' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated and task-isolated uses}}
-    // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
+    // expected-note @-2 {{sending 'self.varObject' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated code and code in the current isolation context}}
   }
 
   // This is safe since self will become MainActor isolated as a result of
@@ -760,17 +722,13 @@ class NonIsolatedUnsafeFieldKlass {
   // task isolated.
   func test() async {
     await transferToMainDirect(nonIsolatedUnsafeLetObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
     await transferToMainDirect(nonIsolatedUnsafeVarObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
     await transferToMainDirect(letObject)
     // expected-warning @-1 {{sending 'self.letObject' risks causing data races}}
-    // expected-note @-2 {{sending task-isolated 'self.letObject' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated and task-isolated uses}}
-    // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
+    // expected-note @-2 {{sending 'self.letObject' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated code and code in the current isolation context}}
     await transferToMainDirect(varObject)
     // expected-warning @-1 {{sending 'self.varObject' risks causing data races}}
-    // expected-note @-2 {{sending task-isolated 'self.varObject' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated and task-isolated uses}}
-    // expected-complete-warning @-3 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
+    // expected-note @-2 {{sending 'self.varObject' to main actor-isolated global function 'transferToMainDirect' risks causing data races between main actor-isolated code and code in the current isolation context}}
   }
 
   // This is safe since self will become MainActor isolated as a result of
@@ -783,7 +741,7 @@ class NonIsolatedUnsafeFieldKlass {
   }
 }
 
-class NonIsolatedUnsafeFieldGenericKlass<T> { // expected-complete-note 4{{}}
+class NonIsolatedUnsafeFieldGenericKlass<T> {
   nonisolated(unsafe) let nonIsolatedUnsafeLetAddressOnly: T? = nil
   nonisolated(unsafe) var nonIsolatedUnsafeVarAddressOnly: T? = nil
   let letAddressOnly: T? = nil
@@ -793,21 +751,18 @@ class NonIsolatedUnsafeFieldGenericKlass<T> { // expected-complete-note 4{{}}
   // task isolated.
   func test() async {
     await transferToMainIndirect(nonIsolatedUnsafeLetAddressOnly)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'T?' into main actor-isolated context may introduce data races}}
 
     await transferToMainIndirect(nonIsolatedUnsafeVarAddressOnly)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'T?' into main actor-isolated context may introduce data races}}
 
     await transferToMainIndirect(letAddressOnly)
     // expected-warning @-1 {{sending 'self.letAddressOnly' risks causing data races}}
-    // expected-note @-2 {{sending task-isolated 'self.letAddressOnly' to main actor-isolated global function 'transferToMainIndirect' risks causing data races between main actor-isolated and task-isolated uses}}
-    // expected-complete-warning @-3 {{passing argument of non-Sendable type 'T?' into main actor-isolated context may introduce data races}}
+    // expected-note @-2 {{sending 'self.letAddressOnly' to main actor-isolated global function 'transferToMainIndirect' risks causing data races between main actor-isolated code and code in the current isolation context}}
 
     // TODO: This diagnostic is unfortunate since we are erroring on the
     // temporary created by the class_method call.
     await transferToMainIndirect(varAddressOnly)
     // expected-warning @-1 {{sending value of non-Sendable type 'T?' risks causing data races}}
-    // expected-note @-2 {{sending task-isolated value of non-Sendable type 'T?' to main actor-isolated global function 'transferToMainIndirect' risks causing races in between task-isolated and main actor-isolated uses}}
+    // expected-note @-2 {{sending value of non-Sendable type 'T?' to main actor-isolated global function 'transferToMainIndirect' risks causing races in between code in the current isolation context and main actor-isolated uses}}
   }
 
   // This is safe since self will become MainActor isolated as a result of
@@ -829,7 +784,6 @@ actor ActorContainingSendableStruct {
 
   func test() async {
     await transferToMainDirect(x!.nonIsolatedUnsafeLetObject)
-    // expected-complete-warning @-1 {{passing argument of non-Sendable type 'NonSendableKlass' into main actor-isolated context may introduce data races}}
     await transferToMainIndirect(x)
   }
 }
@@ -845,8 +799,7 @@ func closureTests() async {
 
   func testLetOneNSVariableError() async {
     let x = NonSendableKlass()
-    sendingClosure { _ = x } // expected-warning {{sending value of non-Sendable type '() -> ()' risks causing data races}}
-    // expected-note @-1 {{Passing value of non-Sendable type '() -> ()' as a 'sending' argument to local function 'sendingClosure' risks causing races in between local and caller code}}
+    sendingClosure { _ = x } // expected-warning {{closure passed as an argument to a 'sending' parameter captures 'x' which is accessed later by code in the current isolation context}}
     sendingClosure { _ = x } // expected-note {{access can happen concurrently}}
   }
 
@@ -859,9 +812,8 @@ func closureTests() async {
   func testLetOneNSVariableSVariableError() async {
     let x = NonSendableKlass()
     let y = CustomActorInstance()
-    sendingClosure { // expected-warning {{sending value of non-Sendable type '() -> ()' risks causing data races}}
-      // expected-note @-1 {{Passing value of non-Sendable type '() -> ()' as a 'sending' argument to local function 'sendingClosure' risks causing races in between local and caller code}}
-      _ = x
+    sendingClosure {
+      _ = x // expected-warning {{closure passed as an argument to a 'sending' parameter captures 'x' which is accessed later by code in the current isolation context}}
       _ = y
     }
     sendingClosure { // expected-note {{access can happen concurrently}}
@@ -886,10 +838,9 @@ func closureTests() async {
   func testLetTwoNSVariableError() async {
     let x = NonSendableKlass()
     let y = NonSendableKlass()
-    sendingClosure { // expected-warning {{sending value of non-Sendable type '() -> ()' risks causing data races}}
-      // expected-note @-1 {{Passing value of non-Sendable type '() -> ()' as a 'sending' argument to local function 'sendingClosure' risks causing races in between local and caller code}}
-      _ = x
-      _ = y
+    sendingClosure {
+      _ = x // expected-warning {{closure passed as an argument to a 'sending' parameter captures 'x' which is accessed later by code in the current isolation context}}
+      _ = y // expected-warning {{closure passed as an argument to a 'sending' parameter captures 'y' which is accessed later by code in the current isolation context}}
     }
     sendingClosure { // expected-note {{access can happen concurrently}}
       _ = x
@@ -900,10 +851,9 @@ func closureTests() async {
   func testLetTwoNSVariableError2() async {
     nonisolated(unsafe) let x = NonSendableKlass()
     let y = NonSendableKlass()
-    sendingClosure { // expected-warning {{sending value of non-Sendable type '() -> ()' risks causing data races}}
-      // expected-note @-1 {{Passing value of non-Sendable type '() -> ()' as a 'sending' argument to local function 'sendingClosure' risks causing races in between local and caller code}}
+    sendingClosure {
       _ = x
-      _ = y
+      _ = y // expected-warning {{closure passed as an argument to a 'sending' parameter captures 'y' which is accessed later by code in the current isolation context}}
     }
     sendingClosure { // expected-note {{access can happen concurrently}}
       _ = x
@@ -928,8 +878,7 @@ func closureTests() async {
     var x = NonSendableKlass()
     x = NonSendableKlass()
 
-    sendingClosure { _ = x } // expected-warning {{sending value of non-Sendable type '() -> ()' risks causing data races}}
-    // expected-note @-1 {{Passing value of non-Sendable type '() -> ()' as a 'sending' argument to local function 'sendingClosure' risks causing races in between local and caller code}}
+    sendingClosure { _ = x } // expected-warning {{closure passed as an argument to a 'sending' parameter captures 'x' which is accessed later by code in the current isolation context}}
     sendingClosure { _ = x } // expected-note {{access can happen concurrently}}
   }
 
@@ -946,9 +895,8 @@ func closureTests() async {
     x = NonSendableKlass()
     var y = CustomActorInstance()
     y = CustomActorInstance()
-    sendingClosure { // expected-warning {{sending value of non-Sendable type '() -> ()' risks causing data races}}
-      // expected-note @-1 {{Passing value of non-Sendable type '() -> ()' as a 'sending' argument to local function 'sendingClosure' risks causing races in between local and caller code}}
-      _ = x
+    sendingClosure {
+      _ = x // expected-warning {{closure passed as an argument to a 'sending' parameter captures 'x' which is accessed later by code in the current isolation context}}
       _ = y
     }
     sendingClosure { // expected-note {{access can happen concurrently}}
@@ -977,10 +925,9 @@ func closureTests() async {
     x = NonSendableKlass()
     var y = NonSendableKlass()
     y = NonSendableKlass()
-    sendingClosure { // expected-warning {{sending value of non-Sendable type '() -> ()' risks causing data races}}
-      // expected-note @-1 {{Passing value of non-Sendable type '() -> ()' as a 'sending' argument to local function 'sendingClosure' risks causing races in between local and caller code}}
-      _ = x
-      _ = y
+    sendingClosure {
+      _ = x // expected-warning {{closure passed as an argument to a 'sending' parameter captures 'x' which is accessed later by code in the current isolation context}}
+      _ = y // expected-warning {{closure passed as an argument to a 'sending' parameter captures 'y' which is accessed later by code in the current isolation context}}
     }
     sendingClosure { // expected-note {{access can happen concurrently}}
       _ = x
@@ -993,10 +940,9 @@ func closureTests() async {
     x = NonSendableKlass()
     var y = NonSendableKlass()
     y = NonSendableKlass()
-    sendingClosure { // expected-warning {{sending value of non-Sendable type '() -> ()' risks causing data races}}
-      // expected-note @-1 {{Passing value of non-Sendable type '() -> ()' as a 'sending' argument to local function 'sendingClosure' risks causing races in between local and caller code}}
+    sendingClosure {
       _ = x
-      _ = y
+      _ = y // expected-warning {{closure passed as an argument to a 'sending' parameter captures 'y' which is accessed later by code in the current isolation context}}
     }
     sendingClosure { // expected-note {{access can happen concurrently}}
       _ = x
@@ -1021,12 +967,7 @@ func closureTests() async {
 
   func testWithTaskDetached() async {
     let x1 = NonSendableKlass()
-    Task.detached { _ = x1 }
-    // expected-ni-warning @-1 {{sending value of non-Sendable type '() async -> ()' risks causing data races}}
-    // expected-ni-note @-2 {{Passing value of non-Sendable type '() async -> ()' as a 'sending' argument to static method 'detached(name:priority:operation:)' risks causing races in between local and caller code}}
-    // expected-ni-ns-warning @-3 {{sending value of non-Sendable type '@concurrent () async -> ()' risks causing data races}}
-    // expected-ni-ns-note @-4 {{Passing value of non-Sendable type '@concurrent () async -> ()' as a 'sending' argument to static method 'detached(name:priority:operation:)' risks causing races in between local and caller code}}
-
+    Task.detached { _ = x1 } // expected-warning {{closure passed as an argument to a 'sending' parameter captures 'x1' which is accessed later by code in the current isolation context}}
     Task.detached { _ = x1 } // expected-note {{access can happen concurrently}}
 
     nonisolated(unsafe) let x2 = NonSendableKlass()
@@ -1040,13 +981,15 @@ func closureTests() async {
 
     nonisolated(unsafe) let x4a = NonSendableKlass()
     let x4b = NonSendableKlass()
-    Task.detached { _ = x4a; _ = x4b }
-    // expected-ni-warning @-1 {{sending value of non-Sendable type '() async -> ()' risks causing data races}}
-    // expected-ni-note @-2 {{Passing value of non-Sendable type '() async -> ()' as a 'sending' argument to static method 'detached(name:priority:operation:)' risks causing races in between local and caller code}}
-    // expected-ni-ns-warning @-3 {{sending value of non-Sendable type '@concurrent () async -> ()' risks causing data races}}
-    // expected-ni-ns-note @-4 {{Passing value of non-Sendable type '@concurrent () async -> ()' as a 'sending' argument to static method 'detached(name:priority:operation:)' risks causing races in between local and caller code}}
+    Task.detached {
+      _ = x4a;
+      _ = x4b // expected-warning {{closure passed as an argument to a 'sending' parameter captures 'x4b' which is accessed later by code in the current isolation context}}
+    }
 
-    Task.detached { _ = x4a; _ = x4b } // expected-note {{access can happen concurrently}}
+    Task.detached { // expected-note {{access can happen concurrently}}
+      _ = x4a
+      _ = x4b
+    }
   }
 
   // The reason why this works is that we do not infer nonisolated(unsafe)
@@ -1055,6 +998,58 @@ func closureTests() async {
   // not.
   func testNamedClosure() async {
     nonisolated(unsafe) let x = NonSendableKlass()
+    let y = {
+      _ = x
+    }
+    sendingClosure(y) // expected-warning {{sending 'y' risks causing data races}}
+    // expected-note @-1 {{'y' used after being passed as a 'sending' parameter}}
+    sendingClosure(y) // expected-note {{access can happen concurrently}}
+  }
+
+  // Named closure capturing nonisolated(unsafe) + non-sendable. The
+  // nonisolated(unsafe) capture should be skipped, and only the non-sendable
+  // capture should be diagnosed.
+  func testNamedClosureMixedCaptures() async {
+    nonisolated(unsafe) let x = NonSendableKlass()
+    let z = NonSendableKlass()
+    let y = {
+      _ = x
+      _ = z
+    }
+    sendingClosure(y) // expected-warning {{sending 'y' risks causing data races}}
+    // expected-note @-1 {{'y' used after being passed as a 'sending' parameter; Later uses could race}}
+    sendingClosure(y) // expected-note {{access can happen concurrently}}
+  }
+
+  // Named closure capturing only nonisolated(unsafe) with a single send
+  // should produce no errors.
+  func testNamedClosureNonisolatedUnsafeSingleSend() async {
+    nonisolated(unsafe) let x = NonSendableKlass()
+    let y = {
+      _ = x
+    }
+    sendingClosure(y)
+  }
+
+  // Parameter accessible to code in the current isolation context + nonisolated(unsafe) capture. Each send of the
+  // closure triggers a SentNeverSendable error for ns (accessible to code in the current isolation context), while
+  // x (nonisolated(unsafe)) is not diagnosed.
+  func testSendingClosureTaskIsolatedAndNonisolatedUnsafe(_ ns: NonSendableKlass) async {
+    nonisolated(unsafe) let x = NonSendableKlass()
+    sendingClosure { // expected-warning {{passing closure as a 'sending' parameter risks causing data races between code in the current isolation context and concurrent execution of the closure}}
+      _ = x
+      _ = ns // expected-note {{closure captures 'ns' which is accessible to code in the current isolation context}}
+    }
+    sendingClosure { // expected-warning {{passing closure as a 'sending' parameter risks causing data races between code in the current isolation context and concurrent execution of the closure}}
+      _ = x
+      _ = ns // expected-note {{closure captures 'ns' which is accessible to code in the current isolation context}}
+    }
+  }
+
+  // var version of testNamedClosure.
+  func testNamedClosureVar() async {
+    nonisolated(unsafe) var x = NonSendableKlass()
+    x = NonSendableKlass()
     let y = {
       _ = x
     }

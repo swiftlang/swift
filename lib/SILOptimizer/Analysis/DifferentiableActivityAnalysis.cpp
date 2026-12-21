@@ -10,15 +10,19 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "swift/AST/Type.h"
+#include "swift/SIL/SILInstruction.h"
 #define DEBUG_TYPE "differentiation"
 
 #include "swift/SILOptimizer/Analysis/DifferentiableActivityAnalysis.h"
 #include "swift/SILOptimizer/Differentiation/Common.h"
 
+#include "swift/AST/SemanticAttrs.h"
 #include "swift/Basic/Assertions.h"
 #include "swift/SIL/NodeDatastructures.h"
 #include "swift/SIL/Projection.h"
 #include "swift/SIL/SILArgument.h"
+#include "swift/SILOptimizer/Analysis/ArraySemantic.h"
 #include "swift/SILOptimizer/Analysis/DominanceAnalysis.h"
 #include "swift/SILOptimizer/PassManager/PassManager.h"
 
@@ -197,17 +201,18 @@ void DifferentiableActivityInfo::propagateVaried(
       setVariedAndPropagateToUsers(bi->getArgForOperand(operand), i);
   }
   // Handle `cond_br`.
-  else if (auto *cbi = dyn_cast<CondBranchInst>(inst)) {
-    if (isVaried(operand->get(), i))
-      if (auto *destBBArg = cbi->getArgForOperand(operand))
-        setVariedAndPropagateToUsers(destBBArg, i);
+  else if (isa<CondBranchInst>(inst)) {
+    // A cond_br only uses its condition operand and passes no branch arguments,
+    // so there is no destination block argument to propagate variedness to.
   }
   // Handle `checked_cast_addr_br`.
   // Propagate variedness from source operand to destination operand, in
   // addition to all successor block arguments.
   else if (auto *ccabi = dyn_cast<CheckedCastAddrBranchInst>(inst)) {
     if (isVaried(ccabi->getSrc(), i)) {
-      setVariedAndPropagateToUsers(ccabi->getDest(), i);
+      // A test_only cast has no destination to propagate to.
+      if (ccabi->hasDest())
+        setVariedAndPropagateToUsers(ccabi->getDest(), i);
       for (auto *succBB : ccabi->getSuccessorBlocks())
         for (auto *arg : succBB->getArguments())
           setVariedAndPropagateToUsers(arg, i);
@@ -222,6 +227,23 @@ void DifferentiableActivityInfo::propagateVaried(
         for (auto *succBB : termInst->getSuccessorBlocks())
           for (auto *arg : succBB->getArguments())
             setVariedAndPropagateToUsers(arg, i);
+  }
+  // startAsyncLetWithLocalBuffer takes its last argument as a result buffer:
+  // startAsyncLetWithLocalBuffer: <T> (
+  //     _ taskOptions: Optional<Builtin.RawPointer>,
+  //     __owned @escaping () async throws -> sending T,
+  //     _ resultBuf: Builtin.RawPointer
+  // ) -> Builtin.RawPointer
+  // We treat it similar to full apply site to allow further diffefentiation.
+  else if (auto *bi = dyn_cast<BuiltinInst>(inst);
+           bi && bi->getBuiltinKind() ==
+                     BuiltinValueKind::StartAsyncLetWithLocalBuffer) {
+    if (isVaried(operand->get(), i)) {
+      auto resultBuf = bi->getArguments().back();
+      propagateVariedInwardsThroughProjections(resultBuf, i);
+      // Do not mark result as varied, we do not want task context to end
+      // being active
+    }
   }
   // Handle everything else.
   else {
@@ -302,7 +324,7 @@ void DifferentiableActivityInfo::setUsefulAndPropagateToOperands(
   if (isUseful(value, dependentVariableIndex))
     return;
   if (value->getType().isAddress() ||
-      value->getType().getClassOrBoundGenericClass()) {
+      value->getType().getClassDecl()) {
     propagateUsefulThroughAddress(value, dependentVariableIndex);
     return;
   }
@@ -392,10 +414,28 @@ void DifferentiableActivityInfo::propagateUseful(
   }
 }
 
+// Given a pointer_to_address instruction, return corresponding
+// startAsyncLetWithLocalBuffer provided that input instruction
+// is the address of the async let result buffer (so, the last operand)
+static BuiltinInst *getAsyncLetStart(const PointerToAddressInst *pta) {
+  for (auto use : pta->getOperand()->getUses()) {
+    auto *bi = dyn_cast<BuiltinInst>(use->getUser());
+    if (!bi)
+      continue;
+
+    if (bi->getBuiltinKind() ==
+            BuiltinValueKind::StartAsyncLetWithLocalBuffer &&
+        use->getOperandNumber() == bi->getNumOperands() - 1)
+      return bi;
+  }
+
+  return nullptr;
+}
+
 void DifferentiableActivityInfo::propagateUsefulThroughAddress(
     SILValue value, unsigned dependentVariableIndex) {
   assert(value->getType().isAddress() ||
-         value->getType().getClassOrBoundGenericClass());
+         value->getType().getClassDecl());
   // Skip already-useful values to prevent infinite recursion.
   if (isUseful(value, dependentVariableIndex))
     return;
@@ -419,6 +459,16 @@ void DifferentiableActivityInfo::propagateUsefulThroughAddress(
       if (Projection::isAddressProjection(res) || isa<BeginAccessInst>(res) ||
           isa<BeginBorrowInst>(res) || isa<InitEnumDataAddrInst>(res))
         propagateUsefulThroughAddress(res, dependentVariableIndex);
+    }
+  }
+  if (auto *pta = dyn_cast_or_null<PointerToAddressInst>(
+          value->getDefiningInstruction())) {
+    if (auto *bi = getAsyncLetStart(pta)) {
+      // Mark the second operand (async let closure) as useful
+      auto closure = bi->getArguments()[1];
+      assert(closure->getType().isAsyncFunction() && "expected async closure");
+      propagateUseful(closure->getDefiningInstruction(),
+                      dependentVariableIndex);
     }
   }
 }

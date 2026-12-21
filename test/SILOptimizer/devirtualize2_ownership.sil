@@ -21,7 +21,7 @@ sil_global @x : $Bar
 // CHECK: [[SELF:%.*]] = alloc_ref $Foo
 // CHECK: [[SELF_COPY:%.*]] = copy_value [[SELF]]
 // CHECK: [[CAST_1_SELF:%.*]] = upcast [[SELF_COPY]]
-// CHECK: [[CAST_2_SELF:%.*]] = unconditional_checked_cast [[CAST_1_SELF]]
+// CHECK: [[CAST_2_SELF:%.*]] = unconditional_checked_cast {{.*}} in [[CAST_1_SELF]]
 // CHECK: destroy_value [[SELF]]
 // CHECK: [[CAST_3_SELF:%.*]] = upcast [[CAST_2_SELF]]
 // CHECK-NOT: class_method
@@ -36,7 +36,7 @@ bb0:
   %1 = alloc_ref $Foo                             // users: %5, %3, %2
   %2 = copy_value %1 : $Foo                         // id: %2
   %3 = upcast %2 : $Foo to $Bar                   // user: %4
-  %4 = unconditional_checked_cast %3 : $Bar to Foo // user: %6
+  %4 = unconditional_checked_cast Bar in %3 : $Bar to Foo // user: %6
   destroy_value %1 : $Foo                        // id: %5
   %6 = upcast %4 : $Foo to $Bar                   // user: %7
   %10 = class_method %6 : $Bar, #Bar.ping : (Bar) -> () -> (), $@convention(method) (@guaranteed Bar) -> () // user: %11

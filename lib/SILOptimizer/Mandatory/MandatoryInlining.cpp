@@ -21,9 +21,11 @@
 #include "swift/SIL/OwnershipUtils.h"
 #include "swift/SILOptimizer/PassManager/Passes.h"
 #include "swift/SILOptimizer/PassManager/Transforms.h"
+#include "swift/SILOptimizer/Utils/BasicBlockOptUtils.h"
 #include "swift/SILOptimizer/Utils/CFGOptUtils.h"
 #include "swift/SILOptimizer/Utils/Devirtualize.h"
 #include "swift/SILOptimizer/Utils/InstOptUtils.h"
+#include "swift/SILOptimizer/Utils/OwnershipOptUtils.h"
 #include "swift/SILOptimizer/Utils/SILInliner.h"
 #include "swift/SILOptimizer/Utils/SILOptFunctionBuilder.h"
 #include "swift/SILOptimizer/Utils/StackNesting.h"
@@ -93,8 +95,9 @@ static  bool fixupReferenceCounts(
   // can use this to copy if we need to.
   assert(captureArgConventions.size() == capturedArgs.size());
 
+  bool isLexical = isLexicalPartialApply(pai);
+
   // FIXME: Can we cache this in between inlining invocations?
-  DeadEndBlocks deadEndBlocks(pai->getFunction());
   SmallVector<SILBasicBlock *, 4> leakingBlocks;
   bool invalidatedStackNesting = false;
 
@@ -139,7 +142,7 @@ static  bool fixupReferenceCounts(
       auto *stackLoc = builder.createAllocStack(loc, v->getType().getObjectType());
       builder.createCopyAddr(loc, v, stackLoc, IsNotTake, IsInitialization);
 
-      LinearLifetimeChecker checker(&deadEndBlocks);
+      LinearLifetimeChecker checker;
       bool consumedInLoop = checker.completeConsumingUseSet(
           pai, applySite.getCalleeOperand(),
           [&](SILBasicBlock::iterator insertPt) {
@@ -160,6 +163,24 @@ static  bool fixupReferenceCounts(
     }
 
     case ParameterConvention::Direct_Guaranteed: {
+      if (isLexical && v->getOwnershipKind() == OwnershipKind::Owned) {
+        // If the result of the `partial_apply` is lexical we must make sure
+        // to make its captured arguments lexical. Otherwise the argument
+        // lifetimes may be shortened after inlining because the (lexical)
+        //`partial_apply` is not there anymore to keep the arguments alive.
+        auto *mv = SILBuilderWithScope(pai).createMoveValue(loc, v, IsLexical);
+        for (Operand *use : v->getUses()) {
+          if (use->getUser() == pai) {
+            ASSERT(use->isLifetimeEnding() &&
+                   "an escaping partial_apply must consume its arguments");
+            use->set(mv);
+            v = mv;
+            break;
+          }
+        }
+        ASSERT(v == mv && "partial_apply doesn't use its captured argument");
+      }
+
       // If we have a direct_guaranteed value, the value is being taken by the
       // partial_apply at +1, but we are going to invoke the value at +0. So we
       // need to copy/borrow the value before the pai and then
@@ -182,7 +203,7 @@ static  bool fixupReferenceCounts(
       // just cares about the block the value is in. In a forthcoming commit, I
       // am going to change this to use a different API on the linear lifetime
       // checker that makes this clearer.
-      LinearLifetimeChecker checker(&deadEndBlocks);
+      LinearLifetimeChecker checker;
       bool consumedInLoop = checker.completeConsumingUseSet(
           pai, applySite.getCalleeOperand(),
           [&](SILBasicBlock::iterator insertPt) {
@@ -229,7 +250,7 @@ static  bool fixupReferenceCounts(
       // just cares about the block the value is in. In a forthcoming commit, I
       // am going to change this to use a different API on the linear lifetime
       // checker that makes this clearer.
-      LinearLifetimeChecker checker(&deadEndBlocks);
+      LinearLifetimeChecker checker;
       checker.completeConsumingUseSet(
           pai, applySite.getCalleeOperand(),
           [&](SILBasicBlock::iterator insertPt) {
@@ -266,7 +287,7 @@ static  bool fixupReferenceCounts(
       // just cares about the block the value is in. In a forthcoming commit, I
       // am going to change this to use a different API on the linear lifetime
       // checker that makes this clearer.
-      LinearLifetimeChecker checker(&deadEndBlocks);
+      LinearLifetimeChecker checker;
       checker.completeConsumingUseSet(
           pai, applySite.getCalleeOperand(),
           [&](SILBasicBlock::iterator insertPt) {
@@ -290,6 +311,23 @@ static  bool fixupReferenceCounts(
     });
   }
   return invalidatedStackNesting;
+}
+
+/// Returns true if fixupReferenceCounts() can copy the captures of the closure
+/// \p pai, which its call consumes, for its inlined call. See
+/// canCopyCapturesOfConsumedClosure().
+static bool canFixupReferenceCountsOfConsumedClosure(
+    PartialApplyInst *pai, ArrayRef<ParameterConvention> conventions) {
+  // fixupReferenceCounts() expects the closure to consume each capture, which
+  // only an escaping closure does, and it doesn't copy consumed address
+  // captures or packs.
+  if (pai->isOnStack() || !canCopyCapturesOfConsumedClosure(pai))
+    return false;
+  return llvm::none_of(conventions, [](ParameterConvention convention) {
+    return convention == ParameterConvention::Indirect_In ||
+           convention == ParameterConvention::Indirect_In_CXX ||
+           isPackParameter(convention);
+  });
 }
 
 // Handle the case where the callee of the apply is either a load or a
@@ -368,7 +406,7 @@ static SILValue cleanupLoadedCalleeValue(SILValue calleeValue) {
   // source of the store and erase it.
   if (destroy) {
     if (calleeValue) {
-      if (auto *sri = destroy.dyn_cast<StrongReleaseInst *>()) {
+      if (auto *sri = dyn_cast<StrongReleaseInst *>(destroy)) {
         SILBuilderWithScope(sri).emitStrongReleaseAndFold(sri->getLoc(),
                                                           calleeValue);
         sri->eraseFromParent();
@@ -507,12 +545,8 @@ static void collectPartiallyAppliedArguments(
     SmallVectorImpl<ParameterConvention> &CapturedArgConventions,
     SmallVectorImpl<SILValue> &FullArgs) {
   ApplySite Site(PAI);
-  SILFunctionConventions CalleeConv(Site.getSubstCalleeType(),
-                                    PAI->getModule());
   for (auto &Arg : PAI->getArgumentOperands()) {
-    unsigned CalleeArgumentIndex = Site.getCalleeArgIndex(Arg);
-    assert(CalleeArgumentIndex >= CalleeConv.getSILArgIndexOfFirstParam());
-    auto ParamInfo = CalleeConv.getParamInfoForSILArg(CalleeArgumentIndex);
+    auto ParamInfo = Site.getParamInfoForOperand(Arg);
     CapturedArgConventions.push_back(ParamInfo.getConvention());
     FullArgs.push_back(Arg.get());
   }
@@ -740,8 +774,9 @@ getCalleeFunction(SILFunction *F, FullApplySite AI, bool &IsThick,
   case SILFunctionTypeRepresentation::KeyPathAccessorEquals:
   case SILFunctionTypeRepresentation::KeyPathAccessorHash:
     break;
-    
+
   case SILFunctionTypeRepresentation::CFunctionPointer:
+  case SILFunctionTypeRepresentation::COMMethod:
   case SILFunctionTypeRepresentation::CXXMethod:
   case SILFunctionTypeRepresentation::ObjCMethod:
   case SILFunctionTypeRepresentation::Block:
@@ -819,7 +854,7 @@ static SILInstruction *tryDevirtualizeApplyHelper(SILPassManager *pm, FullApplyS
 ///
 /// \returns true if successful, false if failed due to circular inlining.
 static bool
-runOnFunctionRecursively(SILOptFunctionBuilder &FuncBuilder, SILPassManager *pm,
+runOnFunctionRecursively(SILOptFunctionBuilder &FuncBuilder, SwiftPassInvocation *pi,
                          SILFunction *F,
                          FullApplySite AI, DenseFunctionSet &FullyInlinedSet,
                          ImmutableFunctionSet::Factory &SetFactory,
@@ -852,6 +887,30 @@ runOnFunctionRecursively(SILOptFunctionBuilder &FuncBuilder, SILPassManager *pm,
   SmallVector<SILValue, 32> FullArgs;
   bool invalidatedStackNesting = false;
 
+  SwiftPassInvocation *nestedPi = pi->initializeNestedSwiftPassInvocation(F);
+
+  // Fixes up F after inlining and finishes the nested pass invocation.
+  // Must be called on all exit paths.
+  auto finalizeFunction = [&]() {
+    if (invalidatedStackNesting) {
+      StackNesting::fixNesting(F);
+      changedFunctions.insert(F);
+    }
+
+    if (F->isDefinition()) {
+      removeUnreachableBlocks(*F);
+
+      if (F->needBreakInfiniteLoops())
+        breakInfiniteLoops(pi->getPassManager(), F);
+
+      if (F->needCompleteLifetimes()) {
+        pi->getPassManager()->invalidateAnalysis(F, SILAnalysis::InvalidationKind::FunctionBody);
+        completeAllLifetimes(pi->getPassManager(), F);
+      }
+    }
+    pi->deinitializeNestedSwiftPassInvocation();
+  };
+
   // Visiting blocks in reverse order avoids revisiting instructions after block
   // splitting, which would be quadratic.
   for (auto BI = F->rbegin(), BE = F->rend(), nextBB = BI; BI != BE;
@@ -874,7 +933,7 @@ runOnFunctionRecursively(SILOptFunctionBuilder &FuncBuilder, SILPassManager *pm,
       // *NOTE* If devirtualization succeeds, devirtInst may not be InnerAI,
       // but a casted result of InnerAI or even a block argument due to
       // abstraction changes when calling the witness or class method.
-      auto *devirtInst = tryDevirtualizeApplyHelper(pm, InnerAI, CHA);
+      auto *devirtInst = tryDevirtualizeApplyHelper(pi->getPassManager(), InnerAI, CHA);
       // If devirtualization succeeds, make sure we record that this function
       // changed.
       if (devirtInst != InnerAI.getInstruction())
@@ -899,7 +958,7 @@ runOnFunctionRecursively(SILOptFunctionBuilder &FuncBuilder, SILPassManager *pm,
 
       // Then recursively process it first before trying to inline it.
       if (!runOnFunctionRecursively(
-              FuncBuilder, pm, CalleeFunction, InnerAI, FullyInlinedSet, SetFactory,
+              FuncBuilder, nestedPi, CalleeFunction, InnerAI, FullyInlinedSet, SetFactory,
               CurrentInliningSet, CHA, changedFunctions, whatToInline)) {
         // If we failed due to circular inlining, then emit some notes to
         // trace back the failure if we have more information.
@@ -912,6 +971,9 @@ runOnFunctionRecursively(SILOptFunctionBuilder &FuncBuilder, SILPassManager *pm,
           diagnose(F->getModule().getASTContext(), L.getStartSourceLoc(),
                    diag::note_while_inlining);
         }
+        // Even if inlining fails, F may already have been modified by
+        // previous inlinings. Bring it into a consistent state.
+        finalizeFunction();
         return false;
       }
 
@@ -938,6 +1000,19 @@ runOnFunctionRecursively(SILOptFunctionBuilder &FuncBuilder, SILPassManager *pm,
       if (!Inliner.canInlineApplySite(InnerAI))
         continue;
 
+      // The call of an at-most-once or exactly-once closure consumes it, so
+      // after inlining the call, the closure has to be deleted, unless an
+      // escaping closure's captures can be copied for the inlined body.
+      bool deletesClosure = false;
+      SmallVector<SILInstruction *, 4> closureUses;
+      if (PAI && isClosureConsumedByCall(PAI)) {
+        deletesClosure =
+            canReplaceCallsOfConsumedClosure(PAI, InnerAI, closureUses);
+        if (!deletesClosure && !canFixupReferenceCountsOfConsumedClosure(
+                                   PAI, CapturedArgConventions))
+          continue;
+      }
+
       // Inline function at I, which also changes I to refer to the first
       // instruction inlined in the case that it succeeds. We purposely
       // process the inlined body after inlining, because the inlining may
@@ -947,16 +1022,26 @@ runOnFunctionRecursively(SILOptFunctionBuilder &FuncBuilder, SILPassManager *pm,
                               << " into @" << InnerAI.getFunction()->getName()
                               << "\n");
 
-      // If we intend to inline a partial_apply function that is not on the
-      // stack, then we need to balance the reference counts for correctness.
-      //
-      // NOTE: If our partial apply is on the stack, it only has point uses (and
-      // hopefully eventually guaranteed) uses of the captured arguments.
-      //
-      // NOTE: If we have a thin_to_thick_function, we do not need to worry
-      // about such things since a thin_to_thick_function does not capture any
-      // arguments.
-      if (PAI && PAI->isOnStack() == PartialApplyInst::NotOnStack) {
+      // A closure that its call consumes is deleted after the call is
+      // inlined, so its captures don't need copies. The captures that the
+      // call would destroy with the closure are destroyed after it instead.
+      if (deletesClosure) {
+        makeCapturesOwnedByClosureLexical(PAI, deleter.getCallbacks());
+        llvm::copy(PAI->getArguments(),
+                   FullArgs.end() - PAI->getNumArguments());
+        destroyUnconsumedCapturesAfterCall(PAI, InnerAI,
+                                           deleter.getCallbacks());
+      } else if (PAI && PAI->isOnStack() == PartialApplyInst::NotOnStack) {
+        // If we intend to inline a partial_apply function that is not on the
+        // stack, then we need to balance the reference counts for correctness.
+        //
+        // NOTE: If our partial apply is on the stack, it only has point uses
+        // (and hopefully eventually guaranteed) uses of the captured
+        // arguments.
+        //
+        // NOTE: If we have a thin_to_thick_function, we do not need to worry
+        // about such things since a thin_to_thick_function does not capture
+        // any arguments.
         bool IsCalleeGuaranteed =
             PAI->getType().castTo<SILFunctionType>()->isCalleeGuaranteed();
         auto CapturedArgs = MutableArrayRef<SILValue>(FullArgs).take_back(
@@ -983,6 +1068,17 @@ runOnFunctionRecursively(SILOptFunctionBuilder &FuncBuilder, SILPassManager *pm,
       // nextBB will point to the last inlined block
       SILBasicBlock *lastBB =
           Inliner.inlineFunction(CalleeFunction, InnerAI, FullArgs);
+      if (!lastBB) {
+        ASSERT(!PAI || PAI->isOnStack());
+        continue;
+      }
+
+      if (deletesClosure) {
+        // Delete through the deleter, which tracks dead instructions.
+        auto callbacks = deleter.getCallbacks().onDelete(
+            [&](SILInstruction *inst) { deleter.forceDelete(inst); });
+        deleteClosureOfReplacedCalls(PAI, closureUses, callbacks);
+      }
 
       // When inlining an OSSA function into a non-OSSA function, ownership of
       // nonescaping closures is lowered.  At that point, they are recognized
@@ -1026,10 +1122,7 @@ runOnFunctionRecursively(SILOptFunctionBuilder &FuncBuilder, SILPassManager *pm,
     }
   }
 
-  if (invalidatedStackNesting) {
-    StackNesting::fixNesting(F);
-    changedFunctions.insert(F);
-  }
+  finalizeFunction();
 
   // Keep track of full inlined functions so we don't waste time recursively
   // reprocessing them.
@@ -1062,11 +1155,13 @@ class MandatoryInlining : public SILModuleTransform {
       case IsThunk_t::IsThunk:
       case IsThunk_t::IsReabstractionThunk:
       case IsThunk_t::IsSignatureOptimizedThunk:
+      case IsThunk_t::IsDistributedThunk:
         // Don't inline into most thunks, even transparent callees.
         continue;
 
       case IsThunk_t::IsNotThunk:
       case IsThunk_t::IsBackDeployedThunk:
+      case IsThunk_t::IsDistributedProxyAdapterThunk:
         // For correctness, inlining _stdlib_isOSVersionAtLeast() when it is
         // declared transparent is mandatory in the thunks of @backDeployed
         // functions. These thunks will not contain calls to other transparent
@@ -1078,7 +1173,8 @@ class MandatoryInlining : public SILModuleTransform {
       if (F.wasDeserializedCanonical())
         continue;
 
-      runOnFunctionRecursively(FuncBuilder, getPassManager(), &F, FullApplySite(),
+      runOnFunctionRecursively(FuncBuilder, getPassManager()->getSwiftPassInvocation(),
+                               &F, FullApplySite(),
                                FullyInlinedSet, SetFactory,
                                SetFactory.getEmptySet(), CHA, changedFunctions,
                                whatToInline);

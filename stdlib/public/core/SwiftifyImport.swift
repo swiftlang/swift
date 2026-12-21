@@ -27,9 +27,21 @@ public enum _SwiftifyInfo {
     /// Corresponds to the C `__sized_by(size)` attribute.
     /// Parameter pointer: index of pointer in function parameter list. Must be of type
     /// `Unsafe[Mutable]RawPointer[?]`, i.e. not an `UnsafePointer<T>`.
-    /// Parameter count: string containing valid Swift syntax containing the size of the buffer,
+    /// Parameter size: string containing valid Swift syntax containing the size of the buffer,
     /// in bytes.
     case sizedBy(pointer: _SwiftifyExpr, size: String)
+    /// Corresponds to the C `__counted_by_or_null(count)` attribute.
+    /// Parameter pointer: index of pointer in function parameter list. Must be of type
+    /// `Unsafe[Mutable]Pointer<T>[?]`, i.e. not an `UnsafeRawPointer`.
+    /// Parameter count: string containing valid Swift syntax containing the number of elements in
+    /// the buffer.
+    case countedByOrNull(pointer: _SwiftifyExpr, count: String)
+    /// Corresponds to the C `__sized_by_or_null(size)` attribute.
+    /// Parameter pointer: index of pointer in function parameter list. Must be of type
+    /// `Unsafe[Mutable]RawPointer[?]`, i.e. not an `UnsafePointer<T>`.
+    /// Parameter size: string containing valid Swift syntax containing the size of the buffer,
+    /// in bytes.
+    case sizedByOrNull(pointer: _SwiftifyExpr, size: String)
     /// Corresponds to the C `__ended_by(end)` attribute.
     /// Parameter start: index of pointer in function parameter list.
     /// Parameter end: index of pointer in function parameter list, pointing one past the end of
@@ -43,6 +55,21 @@ public enum _SwiftifyInfo {
     /// Can express lifetime dependencies between inputs and outputs of a function.
     /// 'dependsOn' is the input on which the output 'pointer' depends.
     case lifetimeDependence(dependsOn: _SwiftifyExpr, pointer: _SwiftifyExpr, type: _DependenceType)
+    /// Corresponds to a C++ lvalue reference type or a C `__single` pointer, imported as
+    /// `Unsafe[Mutable]Pointer<T>[?]`. The pointer is known to point to a single element, or, if it
+    /// is nullable, to be null. Combined with a `lifetimeDependence` on the same value, the wrapper
+    /// exposes it as `Ref<MutableCell<T>>` (or `Ref<Cell<T>>` for `const` pointees), which is
+    /// Optional if the pointer is.
+    /// Currently only supported for `.return`.
+    /// Parameter pointer: the value with reference or pointer type.
+    case reference(pointer: _SwiftifyExpr)
+    /// Exposes a `nonescaping` `countedBy`/`countedByOrNull` pointer or `std::span` parameter as
+    /// `Span<MutableCell<T>>` (or `Span<Cell<T>>` for `const` elements) instead of
+    /// `inout MutableSpan<T>` (or `Span<T>`), so that callers can pass aliased buffers. This suits
+    /// C++ APIs, which are expected to handle aliasing since C++ has no exclusivity. The
+    /// parameter must not be the source or the target of a `lifetimeDependence`.
+    /// Parameter pointer: index of the parameter.
+    case cellSpan(pointer: _SwiftifyExpr)
 }
 
 /// Generates a safe wrapper for function with Unsafe[Mutable][Raw]Pointer[?] or std::span arguments.
@@ -58,11 +85,23 @@ public enum _SwiftifyInfo {
 ///
 /// Parameter paramInfo: information about how the function uses the pointer passed to it. The
 /// safety of the generated wrapper function depends on this info being extensive and accurate.
+/// Parameter nullableAsEmptySpan: when `true`, a `_Nullable` pointer annotated with
+/// `countedBy`/`sizedBy` is exposed as a non-Optional `Span`/`UnsafeBufferPointer` in the
+/// wrapper, with a runtime assertion that a returned null pointer only occurs when the count is
+/// 0. When `false`, the wrapper instead exposes `Span?`/`UnsafeBufferPointer?`, preserving source
+/// stability for projects that adopted the original `SafeInteropWrappers` experimental feature.
+/// Parameter refAvailability: availability of `Ref` and `Cell`/`MutableCell`, applied to wrappers
+/// returning a `Ref`. When passed, a lifetime-dependent `std::span` or `countedBy`/
+/// `countedByOrNull` return value is exposed as `Span<MutableCell<T>>` (or `Span<Cell<T>>` for
+/// `const` elements), and this availability is applied to the wrapper. It is also applied to
+/// wrappers with `cellSpan` parameters. An empty string adds no availability attribute.
 #if hasFeature(Macros)
 @attached(peer, names: overloaded)
 public macro _SwiftifyImport(_ paramInfo: _SwiftifyInfo...,
                              spanAvailability: String? = nil,
-                             typeMappings: [String: String] = [:]) =
+                             typeMappings: [String: String] = [:],
+                             nullableAsEmptySpan: Bool = false,
+                             refAvailability: String? = nil) =
     #externalMacro(module: "SwiftMacros", type: "SwiftifyImportMacro")
 #endif
 
@@ -97,9 +136,9 @@ public enum _SwiftifyProtocolMethodInfo {
 /// This mimics the stdlib definition. It is public for use with import macros.
 @unsafe
 @_unsafeNonescapableResult
-@_alwaysEmitIntoClient
+@export(implementation)
 @_transparent
-@lifetime(borrow source)
+@_lifetime(borrow source)
 public func _swiftifyOverrideLifetime<
   T: ~Copyable & ~Escapable, U: ~Copyable & ~Escapable
 >(
@@ -117,9 +156,9 @@ public func _swiftifyOverrideLifetime<
 /// This mimics the stdlib definition. It is public for use with import macros.
 @unsafe
 @_unsafeNonescapableResult
-@_alwaysEmitIntoClient
+@export(implementation)
 @_transparent
-@lifetime(copy source)
+@_lifetime(copy source)
 public func _swiftifyOverrideLifetime<
   T: ~Copyable & ~Escapable, U: ~Copyable & ~Escapable
 >(

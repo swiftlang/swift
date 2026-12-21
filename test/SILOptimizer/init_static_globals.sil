@@ -1,6 +1,5 @@
 // RUN: %target-sil-opt -enable-sil-verify-all %s -enable-experimental-feature RawLayout -initialize-static-globals | %FileCheck %s
 
-// REQUIRES: swift_in_compiler
 // REQUIRES: swift_feature_RawLayout
 
 sil_stage canonical
@@ -51,6 +50,9 @@ struct Raw: ~Copyable {}
 
 @_rawLayout(likeArrayOf: Int32, count: 2)
 struct RawArray: ~Copyable {}
+
+@_rawLayout(like: TwoFields)
+struct RawPair: ~Copyable {}
 
 let nontrivialglobal: TClass
 
@@ -176,6 +178,18 @@ sil_global [let] @graw2: $Raw
 
 // CHECK-LABEL: sil_global [let] @grawArray : $RawArray{{$}}
 sil_global [let] @grawArray: $RawArray
+
+// The init value comes from a stack location and has the shape of the
+// like-type, not of the (field-less) raw-layout type.
+// CHECK-LABEL: sil_global [let] @grawPairFromStack : $RawPair = {
+// CHECK-NEXT:    %0 = integer_literal $Builtin.Int32, 1
+// CHECK-NEXT:    %1 = struct $Int32 (%0)
+// CHECK-NEXT:    %2 = integer_literal $Builtin.Int32, 2
+// CHECK-NEXT:    %3 = struct $Int32 (%2)
+// CHECK-NEXT:    %initval = struct $TwoFields (%1, %3)
+// CHECK-NEXT:  }
+sil_global [let] @grawPairFromStack: $RawPair
+
 
 // CHECK-LABEL: sil_global [let] @gIndirectNone : $Optional<TwoFields> = {
 // CHECK-NEXT:    %initval = enum $Optional<TwoFields>, #Optional.none!enumelt
@@ -377,6 +391,8 @@ bb0(%0 : $Builtin.RawPointer):
 // CHECK-LABEL: sil [global_init_once_fn] [ossa] @globalinit_inline_array :
 // CHECK-NOT:     alloc_global
 // CHECK-NOT:     global_addr
+// CHECK-NOT:     alloc_stack
+// CHECK-NOT:     store
 // CHECK:       } // end sil function 'globalinit_inline_array'
 sil [global_init_once_fn] [ossa] @globalinit_inline_array : $@convention(c) (Builtin.RawPointer) -> () {
 bb0(%0 : $Builtin.RawPointer):
@@ -388,12 +404,12 @@ bb0(%0 : $Builtin.RawPointer):
   %6 = struct $Int32 (%5)
   store %6 to [trivial] %4
   %8 = integer_literal $Builtin.Word, 1
-  %9 = index_addr %4, %8
+  %9 = index_addr [projection] %4, %8
   %10 = integer_literal $Builtin.Int32, 2
   %11 = struct $Int32 (%10)
   store %11 to [trivial] %9
   %13 = integer_literal $Builtin.Word, 2
-  %14 = index_addr %4, %13
+  %14 = index_addr [projection] %4, %13
   %15 = integer_literal $Builtin.Int32, 3
   %16 = struct $Int32 (%15)
   store %16 to [trivial] %14
@@ -408,6 +424,8 @@ bb0(%0 : $Builtin.RawPointer):
 // CHECK-LABEL: sil [global_init_once_fn] [ossa] @globalinit_inline_array_of_tuples :
 // CHECK-NOT:     alloc_global
 // CHECK-NOT:     global_addr
+// CHECK-NOT:     alloc_stack
+// CHECK-NOT:     store
 // CHECK:       } // end sil function 'globalinit_inline_array_of_tuples'
 sil [global_init_once_fn] [ossa] @globalinit_inline_array_of_tuples : $@convention(c) (Builtin.RawPointer) -> () {
 bb0(%0 : $Builtin.RawPointer):
@@ -424,7 +442,7 @@ bb0(%0 : $Builtin.RawPointer):
   %11 = struct $Int32 (%10)
   store %11 to [trivial] %6
   %13 = integer_literal $Builtin.Word, 1
-  %14 = index_addr %4, %13
+  %14 = index_addr [projection] %4, %13
   %15 = tuple_element_addr %14, 0
   %16 = tuple_element_addr %14, 1
   %17 = integer_literal $Builtin.Int32, 30
@@ -434,7 +452,7 @@ bb0(%0 : $Builtin.RawPointer):
   %21 = struct $Int32 (%20)
   store %21 to [trivial] %16
   %23 = integer_literal $Builtin.Word, 2
-  %24 = index_addr %4, %23
+  %24 = index_addr [projection] %4, %23
   %25 = tuple_element_addr %24, 0
   %26 = tuple_element_addr %24, 1
   %27 = integer_literal $Builtin.Int32, 50
@@ -466,7 +484,7 @@ bb0(%0 : $Builtin.RawPointer):
   %6 = struct $Int32 (%5)
   store %6 to [trivial] %4
   %8 = integer_literal $Builtin.Word, 1
-  %9 = index_addr %4, %8
+  %9 = index_addr [projection] %4, %8
   %10 = integer_literal $Builtin.Int32, 2
   %11 = struct $Int32 (%10)
   store %11 to [trivial] %9
@@ -494,7 +512,7 @@ bb0(%0 : $Builtin.RawPointer):
   %6 = struct $Int32 (%5)
   store %6 to [trivial] %4
   %8 = integer_literal $Builtin.Word, 1
-  %9 = index_addr %4, %8
+  %9 = index_addr [projection] %4, %8
   %10 = load [trivial] %4
   store %10 to [trivial] %9
   %18 = load [trivial] %3
@@ -519,7 +537,7 @@ bb0(%0 : $Builtin.RawPointer):
   %6 = struct $Int32 (%5)
   store %6 to [trivial] %4
   %8 = integer_literal $Builtin.Word, 1
-  %9 = index_addr %4, %8
+  %9 = index_addr [projection] %4, %8
   %10 = integer_literal $Builtin.Int32, 2
   %11 = struct $Int32 (%10)
   store %11 to [trivial] %9
@@ -560,7 +578,7 @@ bb0(%0 : $Builtin.RawPointer):
   %3 = alloc_stack $Builtin.FixedArray<3, ()>
   %4 = vector_base_addr %3
   %13 = integer_literal $Builtin.Word, 2
-  %14 = index_addr %4, %13
+  %14 = index_addr [projection] %4, %13
   %15 = tuple ()
   store %15 to [trivial] %14
   %18 = load [trivial] %3
@@ -606,6 +624,28 @@ bb0(%0 : $Builtin.RawPointer):
   %5 = builtin "addressOfRawLayout"<RawArray>(%2) : $Builtin.RawPointer
   %6 = pointer_to_address %5 to $*Int32
   store %4 to [trivial] %6
+  %21 = tuple ()
+  return %21
+}
+
+sil [global_init_once_fn] [ossa] @globalinit_raw_layout_from_stack: $@convention(c) (Builtin.RawPointer) -> () {
+bb0(%0 : $Builtin.RawPointer):
+  alloc_global @grawPairFromStack
+  %2 = global_addr @grawPairFromStack : $*RawPair
+  %3 = alloc_stack $TwoFields
+  %4 = struct_element_addr %3, #TwoFields.a
+  %5 = integer_literal $Builtin.Int32, 1
+  %6 = struct $Int32 (%5)
+  store %6 to [trivial] %4
+  %8 = struct_element_addr %3, #TwoFields.b
+  %9 = integer_literal $Builtin.Int32, 2
+  %10 = struct $Int32 (%9)
+  store %10 to [trivial] %8
+  %12 = load [trivial] %3
+  dealloc_stack %3
+  %14 = builtin "addressOfRawLayout"<RawPair>(%2) : $Builtin.RawPointer
+  %15 = pointer_to_address %14 to $*TwoFields
+  store %12 to [trivial] %15
   %21 = tuple ()
   return %21
 }

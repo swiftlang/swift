@@ -31,7 +31,8 @@
 ///       }
 ///     }
 ///
-@available(SwiftStdlib 6.0, *)
+@available(SwiftStdlib 5.0, *)
+@backDeployed(before: SwiftStdlib 6.0)
 @frozen
 @_staticExclusiveOnly
 public struct Mutex<Value: ~Copyable>: ~Copyable {
@@ -44,18 +45,15 @@ public struct Mutex<Value: ~Copyable>: ~Copyable {
   /// Initializes a value of this mutex with the given initial state.
   ///
   /// - Parameter initialValue: The initial value to give to the mutex.
-  @available(SwiftStdlib 6.0, *)
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @_transparent
   public init(_ initialValue: consuming sending Value) {
     value = _Cell(initialValue)
   }
 }
 
-@available(SwiftStdlib 6.0, *)
 extension Mutex: @unchecked Sendable where Value: ~Copyable {}
 
-@available(SwiftStdlib 6.0, *)
 extension Mutex where Value: ~Copyable {
   /// Calls the given closure after acquiring the lock and then releases
   /// ownership.
@@ -81,8 +79,7 @@ extension Mutex where Value: ~Copyable {
   ///   acquired the lock.
   ///
   /// - Returns: The return value, if any, of the `body` closure parameter.
-  @available(SwiftStdlib 6.0, *)
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @_transparent
   public borrowing func withLock<Result: ~Copyable, E: Error>(
     _ body: (inout sending Value) throws(E) -> sending Result
@@ -120,10 +117,14 @@ extension Mutex where Value: ~Copyable {
   ///   as it will only be executed if the calling thread acquires
   ///   the lock.
   ///
-  /// - Returns: The return value, if any, of the `body` closure parameter
-  ///   or nil if the lock couldn't be acquired.
-  @available(SwiftStdlib 6.0, *)
-  @_alwaysEmitIntoClient
+  /// - Returns: The return value, if any, of the `body` closure parameter or
+  ///   `nil` if the lock couldn’t be acquired.
+  ///
+  /// - Note: This function cannot spuriously fail to acquire the lock. The
+  ///   behavior of similar functions in other languages (such as C's
+  ///   `mtx_trylock()`) is platform-dependent and may differ from Swift's
+  ///   behavior.
+  @export(implementation)
   @_transparent
   public borrowing func withLockIfAvailable<Result: ~Copyable, E: Error>(
     _ body: (inout sending Value) throws(E) -> sending Result
@@ -140,50 +141,42 @@ extension Mutex where Value: ~Copyable {
   }
 }
 
-@available(SwiftStdlib 6.0, *)
 extension Mutex where Value == Void {
-  @available(SwiftStdlib 6.0, *)
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @_transparent
   public borrowing func _unsafeLock() {
     handle._lock()
   }
 
-  @available(SwiftStdlib 6.0, *)
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @_transparent
   public borrowing func _unsafeTryLock() -> Bool {
     handle._tryLock()
   }
 
-  @available(SwiftStdlib 6.0, *)
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @_transparent
   public borrowing func _unsafeUnlock() {
     handle._unlock()
   }
 }
 
-@available(SwiftStdlib 6.0, *)
 extension _MutexHandle {
-  @available(SwiftStdlib 6.0, *)
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @_transparent
   @unsafe
   public borrowing func unsafeLock() {
     _lock()
   }
 
-  @available(SwiftStdlib 6.0, *)
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @_transparent
   @unsafe
   public borrowing func unsafeTryLock() -> Bool {
     _tryLock()
   }
 
-  @available(SwiftStdlib 6.0, *)
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @_transparent
   @unsafe
   public borrowing func unsafeUnlock() {

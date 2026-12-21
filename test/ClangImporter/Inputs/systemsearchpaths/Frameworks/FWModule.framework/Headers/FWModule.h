@@ -2,6 +2,6 @@
 #ifndef FWMODULE_H
 #define FWMODULE_H
 
-static inline int trigger_code_warning(void) {} // expected-user-warning{{non-void function does not return a value}}
+static inline int trigger_code_warning(void) {}
 
 #endif // FWMODULE_H

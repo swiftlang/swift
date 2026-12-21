@@ -2,7 +2,7 @@
 //
 // This source file is part of the Swift.org open source project
 //
-// Copyright (c) 2018 - 2019 Apple Inc. and the Swift project authors
+// Copyright (c) 2018 - 2026 Apple Inc. and the Swift project authors
 // Licensed under Apache License v2.0 with Runtime Library Exception
 //
 // See https://swift.org/LICENSE.txt for license information
@@ -54,7 +54,7 @@ public protocol SIMDStorage {
 
 extension SIMDStorage {
   /// The number of scalars, or elements, in a vector of this type.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public static var scalarCount: Int {
     // Wouldn't it make more sense to define the instance var in terms of the
     // static var? Yes, probably, but by doing it this way we make the static
@@ -126,7 +126,11 @@ extension SIMD {
     for i in indices { self[i] = value }
   }
   
-  /// Returns a Boolean value indicating whether two vectors are equal.
+  /// Returns a Boolean value that indicates whether two vectors are equal.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func ==(a: Self, b: Self) -> Bool {
     var result = true
@@ -196,6 +200,10 @@ extension SIMD {
   ///   result[i] = a[i] == b[i]
   /// }
   /// ```
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func .==(a: Self, b: Self) -> SIMDMask<MaskStorage> {
     var result = SIMDMask<MaskStorage>()
@@ -212,6 +220,10 @@ extension SIMD {
   ///   result[i] = a[i] != b[i]
   /// }
   /// ```
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func .!=(a: Self, b: Self) -> SIMDMask<MaskStorage> {
     var result = SIMDMask<MaskStorage>()
@@ -269,12 +281,15 @@ extension SIMD {
   /// The elements of the index vector are wrapped modulo the count of elements
   /// in this vector. Because of this, the index is always in-range and no trap
   /// can occur.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public subscript<Index>(index: SIMD2<Index>) -> SIMD2<Scalar>
   where Index: FixedWidthInteger {
     var result = SIMD2<Scalar>()
+    let n = scalarCount
     for i in result.indices {
-      result[i] = self[Int(index[i]) % scalarCount]
+      var position = Int(truncatingIfNeeded: index[i]) % n
+      if position < 0 { position &+= n }
+      result[i] = self[position]
     }
     return result
   }
@@ -284,12 +299,15 @@ extension SIMD {
   /// The elements of the index vector are wrapped modulo the count of elements
   /// in this vector. Because of this, the index is always in-range and no trap
   /// can occur.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public subscript<Index>(index: SIMD3<Index>) -> SIMD3<Scalar>
   where Index: FixedWidthInteger {
     var result = SIMD3<Scalar>()
+    let n = scalarCount
     for i in result.indices {
-      result[i] = self[Int(index[i]) % scalarCount]
+      var position = Int(truncatingIfNeeded: index[i]) % n
+      if position < 0 { position &+= n }
+      result[i] = self[position]
     }
     return result
   }
@@ -299,12 +317,15 @@ extension SIMD {
   /// The elements of the index vector are wrapped modulo the count of elements
   /// in this vector. Because of this, the index is always in-range and no trap
   /// can occur.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public subscript<Index>(index: SIMD4<Index>) -> SIMD4<Scalar>
   where Index: FixedWidthInteger {
     var result = SIMD4<Scalar>()
+    let n = scalarCount
     for i in result.indices {
-      result[i] = self[Int(index[i]) % scalarCount]
+      var position = Int(truncatingIfNeeded: index[i]) % n
+      if position < 0 { position &+= n }
+      result[i] = self[position]
     }
     return result
   }
@@ -314,12 +335,15 @@ extension SIMD {
   /// The elements of the index vector are wrapped modulo the count of elements
   /// in this vector. Because of this, the index is always in-range and no trap
   /// can occur.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public subscript<Index>(index: SIMD8<Index>) -> SIMD8<Scalar>
   where Index: FixedWidthInteger {
     var result = SIMD8<Scalar>()
+    let n = scalarCount
     for i in result.indices {
-      result[i] = self[Int(index[i]) % scalarCount]
+      var position = Int(truncatingIfNeeded: index[i]) % n
+      if position < 0 { position &+= n }
+      result[i] = self[position]
     }
     return result
   }
@@ -329,12 +353,15 @@ extension SIMD {
   /// The elements of the index vector are wrapped modulo the count of elements
   /// in this vector. Because of this, the index is always in-range and no trap
   /// can occur.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public subscript<Index>(index: SIMD16<Index>) -> SIMD16<Scalar>
   where Index: FixedWidthInteger {
     var result = SIMD16<Scalar>()
+    let n = scalarCount
     for i in result.indices {
-      result[i] = self[Int(index[i]) % scalarCount]
+      var position = Int(truncatingIfNeeded: index[i]) % n
+      if position < 0 { position &+= n }
+      result[i] = self[position]
     }
     return result
   }
@@ -344,12 +371,15 @@ extension SIMD {
   /// The elements of the index vector are wrapped modulo the count of elements
   /// in this vector. Because of this, the index is always in-range and no trap
   /// can occur.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public subscript<Index>(index: SIMD32<Index>) -> SIMD32<Scalar>
   where Index: FixedWidthInteger {
     var result = SIMD32<Scalar>()
+    let n = scalarCount
     for i in result.indices {
-      result[i] = self[Int(index[i]) % scalarCount]
+      var position = Int(truncatingIfNeeded: index[i]) % n
+      if position < 0 { position &+= n }
+      result[i] = self[position]
     }
     return result
   }
@@ -359,12 +389,15 @@ extension SIMD {
   /// The elements of the index vector are wrapped modulo the count of elements
   /// in this vector. Because of this, the index is always in-range and no trap
   /// can occur.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public subscript<Index>(index: SIMD64<Index>) -> SIMD64<Scalar>
   where Index: FixedWidthInteger {
     var result = SIMD64<Scalar>()
+    let n = scalarCount
     for i in result.indices {
-      result[i] = self[Int(index[i]) % scalarCount]
+      var position = Int(truncatingIfNeeded: index[i]) % n
+      if position < 0 { position &+= n }
+      result[i] = self[position]
     }
     return result
   }
@@ -375,6 +408,10 @@ extension SIMD {
 extension SIMD where Scalar: Comparable {
   /// Returns a vector mask with the result of a pointwise less than
   /// comparison.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func .<(a: Self, b: Self) -> SIMDMask<MaskStorage> {
     var result = SIMDMask<MaskStorage>()
@@ -384,6 +421,10 @@ extension SIMD where Scalar: Comparable {
   
   /// Returns a vector mask with the result of a pointwise less than or equal
   /// comparison.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func .<=(a: Self, b: Self) -> SIMDMask<MaskStorage> {
     var result = SIMDMask<MaskStorage>()
@@ -392,15 +433,25 @@ extension SIMD where Scalar: Comparable {
   }
   
   /// The least element in the vector.
-  @_alwaysEmitIntoClient
+  @export(implementation)
+  @_transparent
   public func min() -> Scalar {
-    return indices.reduce(into: self[0]) { $0 = Swift.min($0, self[$1]) }
+    var result = self[0]
+    for i in 1 ..< scalarCount {
+      result = Swift.min(result, self[i])
+    }
+    return result
   }
-  
+
   /// The greatest element in the vector.
-  @_alwaysEmitIntoClient
+  @export(implementation)
+  @_transparent
   public func max() -> Scalar {
-    return indices.reduce(into: self[0]) { $0 = Swift.max($0, self[$1]) }
+    var result = self[0]
+    for i in 1 ..< scalarCount {
+      result = Swift.max(result, self[i])
+    }
+    return result
   }
 }
 
@@ -408,24 +459,40 @@ extension SIMD where Scalar: Comparable {
 //  wrappers around the core operations defined above.
 extension SIMD {
   /// Returns a vector mask with the result of a pointwise equality comparison.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func .==(a: Scalar, b: Self) -> SIMDMask<MaskStorage> {
     return Self(repeating: a) .== b
   }
 
   /// Returns a vector mask with the result of a pointwise inequality comparison.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func .!=(a: Scalar, b: Self) -> SIMDMask<MaskStorage> {
     return Self(repeating: a) .!= b
   }
 
   /// Returns a vector mask with the result of a pointwise equality comparison.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func .==(a: Self, b: Scalar) -> SIMDMask<MaskStorage> {
     return a .== Self(repeating: b)
   }
 
   /// Returns a vector mask with the result of a pointwise inequality comparison.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func .!=(a: Self, b: Scalar) -> SIMDMask<MaskStorage> {
     return a .!= Self(repeating: b)
@@ -481,6 +548,10 @@ extension SIMD {
 extension SIMD where Scalar: Comparable {
   /// Returns a vector mask with the result of a pointwise greater than or
   /// equal comparison.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func .>=(a: Self, b: Self) -> SIMDMask<MaskStorage> {
     return b .<= a
@@ -488,12 +559,20 @@ extension SIMD where Scalar: Comparable {
 
   /// Returns a vector mask with the result of a pointwise greater than
   /// comparison.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func .>(a: Self, b: Self) -> SIMDMask<MaskStorage> {
     return b .< a
   }
 
   /// Returns a vector mask with the result of a pointwise less than comparison.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func .<(a: Scalar, b: Self) -> SIMDMask<MaskStorage> {
     return Self(repeating: a) .< b
@@ -501,6 +580,10 @@ extension SIMD where Scalar: Comparable {
 
   /// Returns a vector mask with the result of a pointwise less than or equal
   /// comparison.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func .<=(a: Scalar, b: Self) -> SIMDMask<MaskStorage> {
     return Self(repeating: a) .<= b
@@ -508,6 +591,10 @@ extension SIMD where Scalar: Comparable {
 
   /// Returns a vector mask with the result of a pointwise greater than or
   /// equal comparison.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func .>=(a: Scalar, b: Self) -> SIMDMask<MaskStorage> {
     return Self(repeating: a) .>= b
@@ -515,12 +602,20 @@ extension SIMD where Scalar: Comparable {
 
   /// Returns a vector mask with the result of a pointwise greater than
   /// comparison.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func .>(a: Scalar, b: Self) -> SIMDMask<MaskStorage> {
     return Self(repeating: a) .> b
   }
 
   /// Returns a vector mask with the result of a pointwise less than comparison.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func .<(a: Self, b: Scalar) -> SIMDMask<MaskStorage> {
     return a .< Self(repeating: b)
@@ -528,6 +623,10 @@ extension SIMD where Scalar: Comparable {
 
   /// Returns a vector mask with the result of a pointwise less than or equal
   /// comparison.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func .<=(a: Self, b: Scalar) -> SIMDMask<MaskStorage> {
     return a .<= Self(repeating: b)
@@ -535,6 +634,10 @@ extension SIMD where Scalar: Comparable {
   
   /// Returns a vector mask with the result of a pointwise greater than or
   /// equal comparison.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func .>=(a: Self, b: Scalar) -> SIMDMask<MaskStorage> {
     return a .>= Self(repeating: b)
@@ -542,17 +645,21 @@ extension SIMD where Scalar: Comparable {
   
   /// Returns a vector mask with the result of a pointwise greater than
   /// comparison.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func .>(a: Self, b: Scalar) -> SIMDMask<MaskStorage> {
     return a .> Self(repeating: b)
   }
   
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public mutating func clamp(lowerBound: Self, upperBound: Self) {
     self = self.clamped(lowerBound: lowerBound, upperBound: upperBound)
   }
 
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public func clamped(lowerBound: Self, upperBound: Self) -> Self {
     return pointwiseMin(upperBound, pointwiseMax(lowerBound, self))
   }
@@ -566,7 +673,7 @@ extension SIMD where Scalar: FixedWidthInteger {
   }
   
   /// A vector with one in all lanes.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public static var one: Self {
     return Self(repeating: 1)
   }
@@ -625,17 +732,17 @@ extension SIMD where Scalar: FloatingPoint {
   }
   
   /// A vector with one in all lanes.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public static var one: Self {
     return Self(repeating: 1)
   }
   
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public mutating func clamp(lowerBound: Self, upperBound: Self) {
     self = self.clamped(lowerBound: lowerBound, upperBound: upperBound)
   }
 
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public func clamped(lowerBound: Self, upperBound: Self) -> Self {
     return pointwiseMin(upperBound, pointwiseMax(lowerBound, self))
   }
@@ -773,6 +880,9 @@ extension SIMD where Scalar: FixedWidthInteger {
     return result
   }
   
+  /// Returns the pointwise bitwise complement of the given vector.
+  ///
+  /// - Parameter a: The operand.
   @_transparent
   public static prefix func ~(a: Self) -> Self {
     var result = Self()
@@ -780,6 +890,11 @@ extension SIMD where Scalar: FixedWidthInteger {
     return result
   }
   
+  /// Returns the pointwise result of a bitwise AND operation on the operands.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func &(a: Self, b: Self) -> Self {
     var result = Self()
@@ -787,6 +902,11 @@ extension SIMD where Scalar: FixedWidthInteger {
     return result
   }
   
+  /// Returns the pointwise result of a bitwise XOR operation on the operands.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func ^(a: Self, b: Self) -> Self {
     var result = Self()
@@ -794,6 +914,11 @@ extension SIMD where Scalar: FixedWidthInteger {
     return result
   }
   
+  /// Returns the pointwise result of a bitwise OR operation on the operands.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func |(a: Self, b: Self) -> Self {
     var result = Self()
@@ -801,6 +926,12 @@ extension SIMD where Scalar: FixedWidthInteger {
     return result
   }
   
+  /// Returns the pointwise result of shifting `a` left by `b`, masking the
+  /// shift amount to the bit width of the element type.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func &<<(a: Self, b: Self) -> Self {
     var result = Self()
@@ -808,6 +939,12 @@ extension SIMD where Scalar: FixedWidthInteger {
     return result
   }
   
+  /// Returns the pointwise result of shifting `a` right by `b`, masking the
+  /// shift amount to the bit width of the element type.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func &>>(a: Self, b: Self) -> Self {
     var result = Self()
@@ -815,6 +952,11 @@ extension SIMD where Scalar: FixedWidthInteger {
     return result
   }
   
+  /// Returns the pointwise sum of the operands, wrapping on overflow.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func &+(a: Self, b: Self) -> Self {
     var result = Self()
@@ -822,6 +964,11 @@ extension SIMD where Scalar: FixedWidthInteger {
     return result
   }
   
+  /// Returns the pointwise difference of the operands, wrapping on overflow.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func &-(a: Self, b: Self) -> Self {
     var result = Self()
@@ -829,6 +976,11 @@ extension SIMD where Scalar: FixedWidthInteger {
     return result
   }
   
+  /// Returns the pointwise product of the operands, wrapping on overflow.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func &*(a: Self, b: Self) -> Self {
     var result = Self()
@@ -836,6 +988,11 @@ extension SIMD where Scalar: FixedWidthInteger {
     return result
   }
   
+  /// Returns the pointwise quotient of the operands.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func /(a: Self, b: Self) -> Self {
     var result = Self()
@@ -843,6 +1000,11 @@ extension SIMD where Scalar: FixedWidthInteger {
     return result
   }
   
+  /// Returns the pointwise remainder of the operands.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func %(a: Self, b: Self) -> Self {
     var result = Self()
@@ -854,7 +1016,8 @@ extension SIMD where Scalar: FixedWidthInteger {
   /// addition.
   ///
   /// Equivalent to `indices.reduce(into: 0) { $0 &+= self[$1] }`.
-  @_alwaysEmitIntoClient
+  @export(implementation)
+  @_transparent
   public func wrappedSum() -> Scalar {
     var result: Scalar = 0
     for i in indices {
@@ -867,6 +1030,11 @@ extension SIMD where Scalar: FixedWidthInteger {
 //  Implementations of floating-point operations. These should eventually all
 //  be replaced with @_semantics to lower directly to vector IR nodes.
 extension SIMD where Scalar: FloatingPoint {
+  /// Returns the pointwise sum of the operands.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func +(a: Self, b: Self) -> Self {
     var result = Self()
@@ -874,6 +1042,11 @@ extension SIMD where Scalar: FloatingPoint {
     return result
   }
   
+  /// Returns the pointwise difference of the operands.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func -(a: Self, b: Self) -> Self {
     var result = Self()
@@ -881,6 +1054,11 @@ extension SIMD where Scalar: FloatingPoint {
     return result
   }
   
+  /// Returns the pointwise product of the operands.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func *(a: Self, b: Self) -> Self {
     var result = Self()
@@ -888,6 +1066,11 @@ extension SIMD where Scalar: FloatingPoint {
     return result
   }
   
+  /// Returns the pointwise quotient of the operands.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func /(a: Self, b: Self) -> Self {
     var result = Self()
@@ -919,19 +1102,29 @@ extension SIMD where Scalar: FloatingPoint {
   }
   
   /// The least scalar in the vector.
-  @_alwaysEmitIntoClient
+  @export(implementation)
+  @_transparent
   public func min() -> Scalar {
-    return indices.reduce(into: self[0]) { $0 = Scalar.minimum($0, self[$1]) }
+    var result = self[0]
+    for i in 1 ..< scalarCount {
+      result = Scalar.minimum(result, self[i])
+    }
+    return result
   }
-  
+
   /// The greatest scalar in the vector.
-  @_alwaysEmitIntoClient
+  @export(implementation)
+  @_transparent
   public func max() -> Scalar {
-    return indices.reduce(into: self[0]) { $0 = Scalar.maximum($0, self[$1]) }
+    var result = self[0]
+    for i in 1 ..< scalarCount {
+      result = Scalar.maximum(result, self[i])
+    }
+    return result
   }
   
   /// The sum of the scalars in the vector.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public func sum() -> Scalar {
     // Implementation note: this eventually be defined to lower to either
     // llvm.experimental.vector.reduce.fadd or an explicit tree-sum. Open-
@@ -957,6 +1150,8 @@ extension SIMDMask {
   ///   result[i] = !a[i]
   /// }
   /// ```
+  ///
+  /// - Parameter a: The operand.
   @_transparent
   public static prefix func .!(a: SIMDMask) -> SIMDMask {
     return SIMDMask(~a._storage)
@@ -974,6 +1169,10 @@ extension SIMDMask {
   ///
   /// Note that unlike the scalar `&&` operator, the SIMD `.&` operator
   /// always fully evaluates both arguments.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func .&(a: SIMDMask, b: SIMDMask) -> SIMDMask {
     return SIMDMask(a._storage & b._storage)
@@ -988,6 +1187,10 @@ extension SIMDMask {
   ///   result[i] = a[i] != b[i]
   /// }
   /// ```
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func .^(a: SIMDMask, b: SIMDMask) -> SIMDMask {
     return SIMDMask(a._storage ^ b._storage)
@@ -1005,6 +1208,10 @@ extension SIMDMask {
   ///
   /// Note that unlike the scalar `||` operator, the SIMD `.|` operator
   /// always fully evaluates both arguments.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func .|(a: SIMDMask, b: SIMDMask) -> SIMDMask {
     return SIMDMask(a._storage | b._storage)
@@ -1015,276 +1222,569 @@ extension SIMDMask {
 //  wrappers around the core operations defined above.
 extension SIMD where Scalar: FixedWidthInteger {
   
+  /// Returns the pointwise result of a bitwise AND operation on the operands.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func &(a: Scalar, b: Self) -> Self {
     return Self(repeating: a) & b
   }
   
+  /// Returns the pointwise result of a bitwise XOR operation on the operands.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func ^(a: Scalar, b: Self) -> Self {
     return Self(repeating: a) ^ b
   }
   
+  /// Returns the pointwise result of a bitwise OR operation on the operands.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func |(a: Scalar, b: Self) -> Self {
     return Self(repeating: a) | b
   }
   
+  /// Returns the pointwise result of shifting `a` left by `b`, masking the
+  /// shift amount to the bit width of the element type.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func &<<(a: Scalar, b: Self) -> Self {
     return Self(repeating: a) &<< b
   }
   
+  /// Returns the pointwise result of shifting `a` right by `b`, masking the
+  /// shift amount to the bit width of the element type.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func &>>(a: Scalar, b: Self) -> Self {
     return Self(repeating: a) &>> b
   }
   
+  /// Returns the pointwise sum of the operands, wrapping on overflow.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func &+(a: Scalar, b: Self) -> Self {
     return Self(repeating: a) &+ b
   }
   
+  /// Returns the pointwise difference of the operands, wrapping on overflow.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func &-(a: Scalar, b: Self) -> Self {
     return Self(repeating: a) &- b
   }
   
+  /// Returns the pointwise product of the operands, wrapping on overflow.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func &*(a: Scalar, b: Self) -> Self {
     return Self(repeating: a) &* b
   }
   
+  /// Returns the pointwise quotient of the operands.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func /(a: Scalar, b: Self) -> Self {
     return Self(repeating: a) / b
   }
   
+  /// Returns the pointwise remainder of the operands.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func %(a: Scalar, b: Self) -> Self {
     return Self(repeating: a) % b
   }
   
+  /// Returns the pointwise result of a bitwise AND operation on the operands.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func &(a: Self, b: Scalar) -> Self {
     return a & Self(repeating: b)
   }
   
+  /// Returns the pointwise result of a bitwise XOR operation on the operands.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func ^(a: Self, b: Scalar) -> Self {
     return a ^ Self(repeating: b)
   }
   
+  /// Returns the pointwise result of a bitwise OR operation on the operands.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func |(a: Self, b: Scalar) -> Self {
     return a | Self(repeating: b)
   }
   
+  /// Returns the pointwise result of shifting `a` left by `b`, masking the
+  /// shift amount to the bit width of the element type.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func &<<(a: Self, b: Scalar) -> Self {
     return a &<< Self(repeating: b)
   }
   
+  /// Returns the pointwise result of shifting `a` right by `b`, masking the
+  /// shift amount to the bit width of the element type.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func &>>(a: Self, b: Scalar) -> Self {
     return a &>> Self(repeating: b)
   }
   
+  /// Returns the pointwise sum of the operands, wrapping on overflow.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func &+(a: Self, b: Scalar) -> Self {
     return a &+ Self(repeating: b)
   }
   
+  /// Returns the pointwise difference of the operands, wrapping on overflow.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func &-(a: Self, b: Scalar) -> Self {
     return a &- Self(repeating: b)
   }
   
+  /// Returns the pointwise product of the operands, wrapping on overflow.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func &*(a: Self, b: Scalar) -> Self {
     return a &* Self(repeating: b)
   }
   
+  /// Returns the pointwise quotient of the operands.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func /(a: Self, b: Scalar) -> Self {
     return a / Self(repeating: b)
   }
   
+  /// Returns the pointwise remainder of the operands.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func %(a: Self, b: Scalar) -> Self {
     return a % Self(repeating: b)
   }
   
+  /// Replaces `a` with the pointwise result of a bitwise AND operation on `a`
+  /// and `b`.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func &=(a: inout Self, b: Self) {
     a = a & b
   }
   
+  /// Replaces `a` with the pointwise result of a bitwise XOR operation on `a`
+  /// and `b`.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func ^=(a: inout Self, b: Self) {
     a = a ^ b
   }
   
+  /// Replaces `a` with the pointwise result of a bitwise OR operation on `a`
+  /// and `b`.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func |=(a: inout Self, b: Self) {
     a = a | b
   }
   
+  /// Replaces `a` with the result of shifting `a` left by `b`, masking the
+  /// shift amount to the bit width of the element type.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func &<<=(a: inout Self, b: Self) {
     a = a &<< b
   }
   
+  /// Replaces `a` with the result of shifting `a` right by `b`, masking the
+  /// shift amount to the bit width of the element type.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func &>>=(a: inout Self, b: Self) {
     a = a &>> b
   }
   
+  /// Replaces `a` with the pointwise sum of `a` and `b`, wrapping on overflow.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func &+=(a: inout Self, b: Self) {
     a = a &+ b
   }
   
+  /// Replaces `a` with the pointwise difference of `a` and `b`, wrapping on
+  /// overflow.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func &-=(a: inout Self, b: Self) {
     a = a &- b
   }
   
+  /// Replaces `a` with the pointwise product of `a` and `b`, wrapping on
+  /// overflow.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func &*=(a: inout Self, b: Self) {
     a = a &* b
   }
   
+  /// Replaces `a` with the pointwise quotient of `a` and `b`.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func /=(a: inout Self, b: Self) {
     a = a / b
   }
   
+  /// Replaces `a` with the pointwise remainder of `a` and `b`.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func %=(a: inout Self, b: Self) {
     a = a % b
   }
   
+  /// Replaces `a` with the pointwise result of a bitwise AND operation on `a`
+  /// and `b`.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func &=(a: inout Self, b: Scalar) {
     a = a & b
   }
   
+  /// Replaces `a` with the pointwise result of a bitwise XOR operation on `a`
+  /// and `b`.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func ^=(a: inout Self, b: Scalar) {
     a = a ^ b
   }
   
+  /// Replaces `a` with the pointwise result of a bitwise OR operation on `a`
+  /// and `b`.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func |=(a: inout Self, b: Scalar) {
     a = a | b
   }
   
+  /// Replaces `a` with the result of shifting `a` left by `b`, masking the
+  /// shift amount to the bit width of the element type.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func &<<=(a: inout Self, b: Scalar) {
     a = a &<< b
   }
   
+  /// Replaces `a` with the result of shifting `a` right by `b`, masking the
+  /// shift amount to the bit width of the element type.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func &>>=(a: inout Self, b: Scalar) {
     a = a &>> b
   }
   
+  /// Replaces `a` with the pointwise sum of `a` and `b`, wrapping on overflow.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func &+=(a: inout Self, b: Scalar) {
     a = a &+ b
   }
   
+  /// Replaces `a` with the pointwise difference of `a` and `b`, wrapping on
+  /// overflow.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func &-=(a: inout Self, b: Scalar) {
     a = a &- b
   }
   
+  /// Replaces `a` with the pointwise product of `a` and `b`, wrapping on
+  /// overflow.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func &*=(a: inout Self, b: Scalar) {
     a = a &* b
   }
   
+  /// Replaces `a` with the pointwise quotient of `a` and `b`.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func /=(a: inout Self, b: Scalar) {
     a = a / b
   }
   
+  /// Replaces `a` with the pointwise remainder of `a` and `b`.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func %=(a: inout Self, b: Scalar) {
     a = a % b
   }
   
+  /// Returns the pointwise sum of the operands.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @available(*, unavailable, message: "integer vector types do not support checked arithmetic; use the wrapping operator '&+' instead")
   public static func +(a: Self, b: Self) -> Self {
     fatalError()
   }
   
+  /// Returns the pointwise difference of the operands.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @available(*, unavailable, message: "integer vector types do not support checked arithmetic; use the wrapping operator '&-' instead")
   public static func -(a: Self, b: Self) -> Self {
     fatalError()
   }
   
+  /// Returns the pointwise product of the operands.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @available(*, unavailable, message: "integer vector types do not support checked arithmetic; use the wrapping operator '&*' instead")
   public static func *(a: Self, b: Self) -> Self {
     fatalError()
   }
   
+  /// Returns the pointwise sum of the operands.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @available(*, unavailable, message: "integer vector types do not support checked arithmetic; use the wrapping operator '&+' instead")
   public static func +(a: Self, b: Scalar) -> Self {
     fatalError()
   }
   
+  /// Returns the pointwise difference of the operands.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @available(*, unavailable, message: "integer vector types do not support checked arithmetic; use the wrapping operator '&-' instead")
   public static func -(a: Self, b: Scalar) -> Self {
     fatalError()
   }
   
+  /// Returns the pointwise product of the operands.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @available(*, unavailable, message: "integer vector types do not support checked arithmetic; use the wrapping operator '&*' instead")
   public static func *(a: Self, b: Scalar) -> Self {
     fatalError()
   }
   
+  /// Returns the pointwise sum of the operands.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @available(*, unavailable, message: "integer vector types do not support checked arithmetic; use the wrapping operator '&+' instead")
   public static func +(a: Scalar, b: Self) -> Self {
     fatalError()
   }
   
+  /// Returns the pointwise difference of the operands.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @available(*, unavailable, message: "integer vector types do not support checked arithmetic; use the wrapping operator '&-' instead")
   public static func -(a: Scalar, b: Self) -> Self {
     fatalError()
   }
   
+  /// Returns the pointwise product of the operands.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @available(*, unavailable, message: "integer vector types do not support checked arithmetic; use the wrapping operator '&*' instead")
   public static func *(a: Scalar, b: Self) -> Self {
     fatalError()
   }
   
+  /// Replaces `a` with the pointwise sum of `a` and `b`.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
   @available(*, unavailable, message: "integer vector types do not support checked arithmetic; use the wrapping operator '&+=' instead")
   public static func +=(a: inout Self, b: Self) {
     fatalError()
   }
   
+  /// Replaces `a` with the pointwise difference of `a` and `b`.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
   @available(*, unavailable, message: "integer vector types do not support checked arithmetic; use the wrapping operator '&-=' instead")
   public static func -=(a: inout Self, b: Self) {
     fatalError()
   }
   
+  /// Replaces `a` with the pointwise product of `a` and `b`.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
   @available(*, unavailable, message: "integer vector types do not support checked arithmetic; use the wrapping operator '&*=' instead")
   public static func *=(a: inout Self, b: Self) {
     fatalError()
   }
   
+  /// Replaces `a` with the pointwise sum of `a` and `b`.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
   @available(*, unavailable, message: "integer vector types do not support checked arithmetic; use the wrapping operator '&+=' instead")
   public static func +=(a: inout Self, b: Scalar) {
     fatalError()
   }
   
+  /// Replaces `a` with the pointwise difference of `a` and `b`.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
   @available(*, unavailable, message: "integer vector types do not support checked arithmetic; use the wrapping operator '&-=' instead")
   public static func -=(a: inout Self, b: Scalar) {
     fatalError()
   }
   
+  /// Replaces `a` with the pointwise product of `a` and `b`.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
   @available(*, unavailable, message: "integer vector types do not support checked arithmetic; use the wrapping operator '&*=' instead")
   public static func *=(a: inout Self, b: Scalar) {
     fatalError()
@@ -1293,86 +1793,169 @@ extension SIMD where Scalar: FixedWidthInteger {
 
 extension SIMD where Scalar: FloatingPoint {
   
+  /// Returns the pointwise difference of the operands.
+  ///
+  /// - Parameter a: The operand.
   @_transparent
   public static prefix func -(a: Self) -> Self {
-    return 0 - a
+    return -1 * a
   }
   
+  /// Returns the pointwise sum of the operands.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func +(a: Scalar, b: Self) -> Self {
     return Self(repeating: a) + b
   }
   
+  /// Returns the pointwise difference of the operands.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func -(a: Scalar, b: Self) -> Self {
     return Self(repeating: a) - b
   }
   
+  /// Returns the pointwise product of the operands.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func *(a: Scalar, b: Self) -> Self {
     return Self(repeating: a) * b
   }
   
+  /// Returns the pointwise quotient of the operands.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func /(a: Scalar, b: Self) -> Self {
     return Self(repeating: a) / b
   }
   
+  /// Returns the pointwise sum of the operands.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func +(a: Self, b: Scalar) -> Self {
     return a + Self(repeating: b)
   }
   
+  /// Returns the pointwise difference of the operands.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func -(a: Self, b: Scalar) -> Self {
     return a - Self(repeating: b)
   }
   
+  /// Returns the pointwise product of the operands.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func *(a: Self, b: Scalar) -> Self {
     return a * Self(repeating: b)
   }
   
+  /// Returns the pointwise quotient of the operands.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func /(a: Self, b: Scalar) -> Self {
     return a / Self(repeating: b)
   }
   
+  /// Replaces `a` with the pointwise sum of `a` and `b`.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func +=(a: inout Self, b: Self) {
     a = a + b
   }
   
+  /// Replaces `a` with the pointwise difference of `a` and `b`.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func -=(a: inout Self, b: Self) {
     a = a - b
   }
   
+  /// Replaces `a` with the pointwise product of `a` and `b`.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func *=(a: inout Self, b: Self) {
     a = a * b
   }
   
+  /// Replaces `a` with the pointwise quotient of `a` and `b`.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func /=(a: inout Self, b: Self) {
     a = a / b
   }
   
+  /// Replaces `a` with the pointwise sum of `a` and `b`.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func +=(a: inout Self, b: Scalar) {
     a = a + b
   }
   
+  /// Replaces `a` with the pointwise difference of `a` and `b`.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func -=(a: inout Self, b: Scalar) {
     a = a - b
   }
   
+  /// Replaces `a` with the pointwise product of `a` and `b`.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func *=(a: inout Self, b: Scalar) {
     a = a * b
   }
   
+  /// Replaces `a` with the pointwise quotient of `a` and `b`.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func /=(a: inout Self, b: Scalar) {
     a = a / b
@@ -1418,6 +2001,10 @@ extension SIMDMask {
   /// A vector mask that is the pointwise logical conjunction of the inputs.
   ///
   /// Equivalent to `a ? b : SIMDMask(repeating: false)`.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func .&(a: Bool, b: SIMDMask) -> SIMDMask {
     return SIMDMask(repeating: a) .& b
@@ -1426,6 +2013,10 @@ extension SIMDMask {
   /// A vector mask that is the pointwise exclusive or of the inputs.
   ///
   /// Equivalent to `a ? .!b : b`.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func .^(a: Bool, b: SIMDMask) -> SIMDMask {
     return SIMDMask(repeating: a) .^ b
@@ -1434,6 +2025,10 @@ extension SIMDMask {
   /// A vector mask that is the pointwise logical disjunction of the inputs.
   ///
   /// Equivalent to `a ? SIMDMask(repeating: true) : b`.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func .|(a: Bool, b: SIMDMask) -> SIMDMask {
     return SIMDMask(repeating: a) .| b
@@ -1442,6 +2037,10 @@ extension SIMDMask {
   /// A vector mask that is the pointwise logical conjunction of the inputs.
   ///
   /// Equivalent to `b ? a : SIMDMask(repeating: false)`.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func .&(a: SIMDMask, b: Bool) -> SIMDMask {
     return a .& SIMDMask(repeating: b)
@@ -1450,6 +2049,10 @@ extension SIMDMask {
   /// A vector mask that is the pointwise exclusive or of the inputs.
   ///
   /// Equivalent to `b ? .!a : a`.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func .^(a: SIMDMask, b: Bool) -> SIMDMask {
     return a .^ SIMDMask(repeating: b)
@@ -1458,6 +2061,10 @@ extension SIMDMask {
   /// A vector mask that is the pointwise logical disjunction of the inputs.
   ///
   /// Equivalent to `b ? SIMDMask(repeating: true) : a`
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func .|(a: SIMDMask, b: Bool) -> SIMDMask {
     return a .| SIMDMask(repeating: b)
@@ -1471,6 +2078,10 @@ extension SIMDMask {
   ///   a[i] = a[i] && b[i]
   /// }
   /// ```
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func .&=(a: inout SIMDMask, b: SIMDMask) {
     a = a .& b
@@ -1484,6 +2095,10 @@ extension SIMDMask {
   ///   a[i] = a[i] != b[i]
   /// }
   /// ```
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func .^=(a: inout SIMDMask, b: SIMDMask) {
     a = a .^ b
@@ -1497,6 +2112,10 @@ extension SIMDMask {
   ///   a[i] = a[i] || b[i]
   /// }
   /// ```
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func .|=(a: inout SIMDMask, b: SIMDMask) {
     a = a .| b
@@ -1508,6 +2127,10 @@ extension SIMDMask {
   /// ```
   /// if !b { a = SIMDMask(repeating: false) }
   /// ```
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func .&=(a: inout SIMDMask, b: Bool) {
     a = a .& b
@@ -1519,6 +2142,10 @@ extension SIMDMask {
   /// ```
   /// if b { a = .!a }
   /// ```
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func .^=(a: inout SIMDMask, b: Bool) {
     a = a .^ b
@@ -1530,6 +2157,10 @@ extension SIMDMask {
   /// ```
   /// if b { a = SIMDMask(repeating: true) }
   /// ```
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
   @_transparent
   public static func .|=(a: inout SIMDMask, b: Bool) {
     a = a .| b
@@ -1537,13 +2168,15 @@ extension SIMDMask {
 }
 
 /// True if any lane of mask is true.
-@_alwaysEmitIntoClient
+@export(implementation)
+@_transparent
 public func any<Storage>(_ mask: SIMDMask<Storage>) -> Bool {
   return mask._storage.min() < 0
 }
 
 /// True if every lane of mask is true.
-@_alwaysEmitIntoClient
+@export(implementation)
+@_transparent
 public func all<Storage>(_ mask: SIMDMask<Storage>) -> Bool {
   return mask._storage.max() < 0
 }
@@ -1552,7 +2185,7 @@ public func all<Storage>(_ mask: SIMDMask<Storage>) -> Bool {
 ///
 /// Each element of the result is the minimum of the corresponding elements
 /// of the inputs.
-@_alwaysEmitIntoClient
+@export(implementation)
 public func pointwiseMin<T>(_ a: T, _ b: T) -> T
 where T: SIMD, T.Scalar: Comparable {
   var result = T()
@@ -1566,7 +2199,7 @@ where T: SIMD, T.Scalar: Comparable {
 ///
 /// Each element of the result is the minimum of the corresponding elements
 /// of the inputs.
-@_alwaysEmitIntoClient
+@export(implementation)
 public func pointwiseMax<T>(_ a: T, _ b: T) -> T
 where T: SIMD, T.Scalar: Comparable {
   var result = T()
@@ -1581,7 +2214,7 @@ where T: SIMD, T.Scalar: Comparable {
 ///
 /// Each element of the result is the minimum of the corresponding elements
 /// of the inputs.
-@_alwaysEmitIntoClient
+@export(implementation)
 public func pointwiseMin<T>(_ a: T, _ b: T) -> T
 where T: SIMD, T.Scalar: FloatingPoint {
   var result = T()
@@ -1595,7 +2228,7 @@ where T: SIMD, T.Scalar: FloatingPoint {
 ///
 /// Each element of the result is the maximum of the corresponding elements
 /// of the inputs.
-@_alwaysEmitIntoClient
+@export(implementation)
 public func pointwiseMax<T>(_ a: T, _ b: T) -> T
 where T: SIMD, T.Scalar: FloatingPoint {
   var result = T()
@@ -1607,12 +2240,22 @@ where T: SIMD, T.Scalar: FloatingPoint {
 
 // Break the ambiguity between AdditiveArithmetic and SIMD for += and -=
 extension SIMD where Self: AdditiveArithmetic, Self.Scalar: FloatingPoint {
-  @_alwaysEmitIntoClient
+  /// Replaces `a` with the pointwise sum of `a` and `b`.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
+  @export(implementation)
   public static func +=(a: inout Self, b: Self) {
     a = a + b
   }
 
-  @_alwaysEmitIntoClient
+  /// Replaces `a` with the pointwise difference of `a` and `b`.
+  ///
+  /// - Parameters:
+  ///   - a: The left-hand side operand, which is updated with the result.
+  ///   - b: The right-hand side operand.
+  @export(implementation)
   public static func -=(a: inout Self, b: Self) {
     a = a - b
   }

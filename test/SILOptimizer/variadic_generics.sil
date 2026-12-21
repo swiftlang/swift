@@ -1,4 +1,4 @@
-// RUN: %target-sil-opt -sil-print-types -enable-sil-verify-all %s -inline | %FileCheck %s
+// RUN: %target-sil-opt -sil-print-types -enable-sil-verify-all %s -inline -pack-type-elimination | %FileCheck %s
 
 import Swift
 import Builtin
@@ -72,15 +72,15 @@ bb0(%i: $Builtin.Word):
 sil [ossa] [heuristic_always_inline] @tuple_pack_element : $<each T> (Builtin.Word, @inout (repeat each T)) -> () {
 bb0(%i: $Builtin.Word, %tuple : $*(repeat each T)):
   %index = dynamic_pack_index %i of $Pack{repeat each T}
-  %tok = open_pack_element %index of <each Z> at <Pack{repeat each T}>, shape $Z, uuid "01234567-89AB-CDEF-0123-000000000000"
-  %0 = tuple_pack_element_addr %index of %tuple : $*(repeat each T) as $*@pack_element("01234567-89AB-CDEF-0123-000000000000") Z
+  %tok = open_pack_element %index of <each Z> at <Pack{repeat each T}>, shape $Z, id 1
+  %0 = tuple_pack_element_addr %index of %tuple : $*(repeat each T) as $*@pack_element(1) Z
   %ret = tuple ()
   return %ret : $()
 }
 
 // CHECK-LABEL: sil @test_tuple_pack_element_1
 // CHECK:         [[INDEX:%.*]] = dynamic_pack_index %0 of $Pack{repeat each U}
-// CHECK:         open_pack_element [[INDEX]] of <each Z> at <Pack{repeat each U}>, shape $each Z, uuid [[UUID:".*"]]
+// CHECK:         open_pack_element [[INDEX]] of <each Z> at <Pack{repeat each U}>, shape $each Z, id [[UUID:[0-9]+]]
 // CHECK:         tuple_pack_element_addr [[INDEX]] of %1 : $*(repeat each U) as $*@pack_element([[UUID]]) each Z
 sil @test_tuple_pack_element_1 : $<each U> (Builtin.Word, @inout (repeat each U)) -> () {
 bb0(%i: $Builtin.Word, %tuple : $*(repeat each U)):
@@ -92,10 +92,8 @@ bb0(%i: $Builtin.Word, %tuple : $*(repeat each U)):
 
 // CHECK-LABEL: sil @test_tuple_pack_element_2
 // CHECK:         [[TEMP:%.*]] = alloc_stack $Float
-// CHECK-NEXT:    [[I:%.*]] = integer_literal $Builtin.Word, 0
-// CHECK-NEXT:    [[INDEX:%.*]] = dynamic_pack_index [[I]] of $Pack{Float}
-// CHECK-NEXT:    open_pack_element [[INDEX]] of <each Z> at <Pack{Float}>, shape $each Z, uuid [[UUID:".*"]]
-// CHECK-NEXT:    unchecked_addr_cast [[TEMP]] : $*Float to $*@pack_element([[UUID]]) each Z
+// CHECK-NOT:     open_pack_element
+// CHECK:         unchecked_addr_cast [[TEMP]] : $*Float to $*Float
 sil @test_tuple_pack_element_2 : $() -> () {
 bb0:
   %tuple = alloc_stack $Float
@@ -107,3 +105,785 @@ bb0:
   return %ret : $()
 }
 
+sil [ossa] [heuristic_always_inline] @scalar_open_pack_element : $<each T> () -> () {
+bb0:
+  %index = scalar_pack_index 0 of $Pack{Int, repeat each T}
+  %tok = open_pack_element %index of <each Z> at <Pack{Int, repeat each T}>, shape $Z, id 2
+  %slot = alloc_stack $@pack_element(2) Z
+  dealloc_stack %slot : $*@pack_element(2) Z
+  %ret = tuple ()
+  return %ret : $()
+}
+
+// CHECK-LABEL: sil @test_scalar_open_pack_element
+// CHECK-NOT:     open_pack_element
+// CHECK:         alloc_stack $Int
+sil @test_scalar_open_pack_element : $() -> () {
+bb0:
+  %fn = function_ref @scalar_open_pack_element : $@convention(thin) <each T> () -> ()
+  apply %fn<Pack{Float}>() : $@convention(thin) <each T> () -> ()
+  %ret = tuple ()
+  return %ret : $()
+}
+
+sil [ossa] [heuristic_always_inline] @pack_pack_open_element : $<each T> () -> () {
+bb0:
+  %zero = integer_literal $Builtin.Word, 0
+  %inner = dynamic_pack_index %zero of $Pack{repeat each T}
+  %index = pack_pack_index 1, %inner of $Pack{Int, repeat each T}
+  %tok = open_pack_element %index of <each Z> at <Pack{Int, repeat each T}>, shape $Z, id 3
+  %slot = alloc_stack $@pack_element(3) Z
+  dealloc_stack %slot : $*@pack_element(3) Z
+  %ret = tuple ()
+  return %ret : $()
+}
+
+// CHECK-LABEL: sil @test_pack_pack_open_element
+// CHECK-NOT:     open_pack_element
+// CHECK:         alloc_stack $String
+sil @test_pack_pack_open_element : $() -> () {
+bb0:
+  %fn = function_ref @pack_pack_open_element : $@convention(thin) <each T> () -> ()
+  apply %fn<Pack{String}>() : $@convention(thin) <each T> () -> ()
+  %ret = tuple ()
+  return %ret : $()
+}
+
+// CHECK-LABEL: sil @test_dynamic_open_pack_element_runtime
+// CHECK:         [[INDEX:%.*]] = dynamic_pack_index %0 of $Pack{Int, Float}
+// CHECK:         open_pack_element [[INDEX]] of <each Z> at <Pack{Int, Float}>, shape $each Z, id
+sil @test_dynamic_open_pack_element_runtime : $(Builtin.Word) -> () {
+bb0(%i : $Builtin.Word):
+  %tuple = alloc_stack $(Int, Float)
+  %fn = function_ref @tuple_pack_element : $@convention(thin) <each T> (Builtin.Word, @inout (repeat each T)) -> ()
+  apply %fn<Pack{Int, Float}>(%i, %tuple) : $@convention(thin) <each T> (Builtin.Word, @inout (repeat each T)) -> ()
+  dealloc_stack %tuple : $*(Int, Float)
+  %ret = tuple ()
+  return %ret : $()
+}
+
+sil [ossa] [heuristic_always_inline] @dynamic_literal_open_pack_element : $<each T> () -> () {
+bb0:
+  %two = integer_literal $Builtin.Word, 2
+  %index = dynamic_pack_index %two of $Pack{repeat each T}
+  %tok = open_pack_element %index of <each Z> at <Pack{repeat each T}>, shape $Z, id 4
+  %slot = alloc_stack $@pack_element(4) Z
+  dealloc_stack %slot : $*@pack_element(4) Z
+  %ret = tuple ()
+  return %ret : $()
+}
+
+// `dynamic_pack_index` fed by an integer literal is a flattened (runtime)
+// offset into the pack. When the caller substitutes `repeat each T` with
+// `Pack{Int, repeat each U, Float}`, structural component 2 is `Float`, but
+// runtime offset 2 lands inside the `repeat each U` expansion if it has 2 or
+// more elements, so the flattened and structural indices can disagree. The
+// cloner must detect this and preserve `open_pack_element` rather than
+// substituting `@pack_element(...) Z` with `Float`.
+//
+// CHECK-LABEL: sil @test_dynamic_literal_expansion_before_index
+// CHECK:         open_pack_element {{.*}} of <each Z> at <Pack{Int, repeat each U, Float}>
+// CHECK:         alloc_stack $@pack_element({{.*}}) each Z
+sil @test_dynamic_literal_expansion_before_index : $<each U> () -> () {
+bb0:
+  %fn = function_ref @dynamic_literal_open_pack_element : $@convention(thin) <each T> () -> ()
+  apply %fn<Pack{Int, repeat each U, Float}>() : $@convention(thin) <each T> () -> ()
+  %ret = tuple ()
+  return %ret : $()
+}
+
+// MARK: Pack Type Elimination in-place, without inlining
+
+// CHECK-LABEL: sil [ossa] @constant_dpi : $@convention(thin) (Builtin.RawPointer) -> () {
+// CHECK-NOT:     open_pack_element
+// CHECK:         pointer_to_address %0 : $Builtin.RawPointer to $*Int32
+// CHECK-LABEL: } // end sil function 'constant_dpi'
+sil [ossa] @constant_dpi : $@convention(thin) (Builtin.RawPointer) -> () {
+bb0(%0 : $Builtin.RawPointer):
+  %zero = integer_literal $Builtin.Word, 0
+  %dpi0 = dynamic_pack_index %zero of $Pack{Int32, Int64}
+  %ope0 = open_pack_element %dpi0 of <each T> at <Pack{Int32, Int64}>, shape $each T, id 5
+  %addr = pointer_to_address %0 to $*@pack_element(5) each T
+
+  %res = tuple ()
+  return %res
+}
+
+// CHECK-LABEL: sil [ossa] @dynamic_dpi : $@convention(thin) (Builtin.RawPointer, Builtin.Word) -> () {
+// CHECK:         open_pack_element
+// CHECK:         pointer_to_address %0 : $Builtin.RawPointer to $*@pack_element
+// CHECK-LABEL: } // end sil function 'dynamic_dpi'
+sil [ossa] @dynamic_dpi : $@convention(thin) (Builtin.RawPointer, Builtin.Word) -> () {
+bb0(%0 : $Builtin.RawPointer, %1 : $Builtin.Word):
+  %dpi0 = dynamic_pack_index %1 of $Pack{Int32, Int64}
+  %ope0 = open_pack_element %dpi0 of <each T> at <Pack{Int32, Int64}>, shape $each T, id 6
+  %addr = pointer_to_address %0 to $*@pack_element(6) each T
+
+  %res = tuple ()
+  return %res
+}
+
+// CHECK-LABEL: sil [ossa] @homogeneous_dpi : $@convention(thin) (Builtin.RawPointer, Builtin.Word) -> () {
+// CHECK-NOT:     open_pack_element
+// CHECK:         pointer_to_address %0 : $Builtin.RawPointer to $*Int32
+// CHECK-LABEL: } // end sil function 'homogeneous_dpi'
+sil [ossa] @homogeneous_dpi : $@convention(thin) (Builtin.RawPointer, Builtin.Word) -> () {
+bb0(%0 : $Builtin.RawPointer, %1 : $Builtin.Word):
+  %dpi0 = dynamic_pack_index %1 of $Pack{Int32, Int32}
+  %ope0 = open_pack_element %dpi0 of <each T> at <Pack{Int32, Int32}>, shape $each T, id 7
+  %addr = pointer_to_address %0 to $*@pack_element(7) each T
+
+  %res = tuple ()
+  return %res
+}
+
+// CHECK-LABEL: sil [ossa] @constant_ppi : $@convention(thin) (Builtin.RawPointer) -> () {
+// CHECK-NOT:     open_pack_element
+// CHECK:         pointer_to_address %0 : $Builtin.RawPointer to $*Int32
+// CHECK-LABEL: } // end sil function 'constant_ppi'
+sil [ossa] @constant_ppi : $@convention(thin) (Builtin.RawPointer) -> () {
+bb0(%0 : $Builtin.RawPointer):
+  %zero = integer_literal $Builtin.Word, 0
+  %dpi0 = dynamic_pack_index %zero of $Pack{Int32, Int64}
+  %ppi0 = pack_pack_index 0, %dpi0 of $Pack{Int32, Int64}
+  %ope0 = open_pack_element %ppi0 of <each T> at <Pack{Int32, Int64}>, shape $each T, id 8
+  %addr = pointer_to_address %0 to $*@pack_element(8) each T
+
+  %res = tuple ()
+  return %res
+}
+
+// CHECK-LABEL: sil [ossa] @rolled_homogeneous_loop : $@convention(thin) (@pack_guaranteed Pack{Int32, Int32}) -> () {
+// CHECK:       bb1([[I:%[0-9]+]] : $Builtin.Word):
+// CHECK:         [[DPI:%[0-9]+]] = dynamic_pack_index [[I]] of $Pack{Int32, Int32}
+// CHECK:         pack_element_get [[DPI]] of %0 : $*Pack{Int32, Int32} as $*Int32
+// CHECK-LABEL: } // end sil function 'rolled_homogeneous_loop'
+sil [ossa] @rolled_homogeneous_loop : $@convention(thin) (@pack_guaranteed Pack{Int32, Int32}) -> () {
+bb0(%0 : $*Pack{Int32, Int32}):
+  %zero = integer_literal $Builtin.Word, 0
+  br bb1(%zero)
+
+bb1(%i : $Builtin.Word):
+  %dpi0 = dynamic_pack_index %i of $Pack{Int32, Int32}
+  %ope0 = open_pack_element %dpi0 of <each T> at <Pack{Int32, Int32}>, shape $each T, id 9
+  %addr = pack_element_get %dpi0 of %0 as $*@pack_element(9) each T
+  cond_br undef, bb2, bb3
+
+bb2:
+  br bb1(%i)
+
+bb3:
+  %res = tuple ()
+  return %res
+}
+
+// Test handling of block terminator instructions that use pack types. We
+// rewrite any instructions that use substitutable @pack_element types, but not
+// basic block arguments. Instead, the types of block arguments are substituted
+// (see test_switch_enum_pack_element).
+sil [ossa] @try_use : $@convention(thin) <T> (@in_guaranteed T) -> (@error any Error)
+
+// CHECK-LABEL: sil [ossa] @test_try_apply_pack : $@convention(thin) (@pack_guaranteed Pack{Int32, Int32}) -> () {
+// CHECK:         [[TRY_USE:%[0-9]+]] = function_ref @try_use
+// CHECK-NEXT:    try_apply [[TRY_USE]]<Int32>
+// CHECK-LABEL: } // end sil function 'test_try_apply_pack'
+sil [ossa] @test_try_apply_pack : $@convention(thin) (@pack_guaranteed Pack{Int32, Int32}) -> () {
+bb0(%0 : $*Pack{Int32, Int32}):
+  %zero = integer_literal $Builtin.Word, 0
+  br bb1(%zero)
+
+bb1(%i : $Builtin.Word):
+  %dpi0 = dynamic_pack_index %i of $Pack{Int32, Int32}
+  %ope0 = open_pack_element %dpi0 of <each T> at <Pack{Int32, Int32}>, shape $each T, id 10
+  %addr = pack_element_get %dpi0 of %0 as $*@pack_element(10) each T
+  %try_use = function_ref @try_use : $@convention(thin) <T> (@in_guaranteed T) -> (@error any Error)
+  try_apply %try_use<@pack_element(10) each T>(%addr) : $@convention(thin) <T> (@in_guaranteed T) -> (@error any Error), normal bb2, error bb3
+
+bb2(%try_res : $()):
+  br bb4
+
+bb3(%err : @owned $any Error):
+  destroy_value %err
+  br bb4
+
+bb4:
+  cond_br undef, bb5, bb6
+
+bb5:
+  br bb1(%i)
+
+bb6:
+  %res = tuple ()
+  return %res
+}
+
+
+class C {}
+
+sil [ossa] @use_c : $@convention(thin) <T where T : AnyObject> (@guaranteed T) -> ()
+
+// A class-constrained @pack_element type can be passed by value, e.g. as the
+// payload of a switch_enum. The type of the payload argument must be
+// substituted along with the switch_enum.
+// CHECK-LABEL: sil [ossa] @test_switch_enum_pack_element : $@convention(thin) (@pack_guaranteed Pack{Optional<C>, Optional<C>}) -> () {
+// CHECK-NOT:     open_pack_element
+// CHECK:         switch_enum {{%[0-9]+}} : $Optional<C>
+// CHECK:       bb2([[P:%[0-9]+]] : @owned $C):
+// CHECK:         apply {{%[0-9]+}}<C>([[P]])
+// CHECK-NOT:     @pack_element
+// CHECK-LABEL: } // end sil function 'test_switch_enum_pack_element'
+sil [ossa] @test_switch_enum_pack_element : $@convention(thin) (@pack_guaranteed Pack{Optional<C>, Optional<C>}) -> () {
+bb0(%0 : $*Pack{Optional<C>, Optional<C>}):
+  %zero = integer_literal $Builtin.Word, 0
+  br bb1(%zero)
+
+bb1(%i : $Builtin.Word):
+  %dpi = dynamic_pack_index %i of $Pack{Optional<C>, Optional<C>}
+  %ope = open_pack_element %dpi of <each T where repeat each T : AnyObject> at <Pack{C, C}>, shape $each T, id 11
+  %addr = pack_element_get %dpi of %0 as $*Optional<@pack_element(11) each T>
+  %opt = load [copy] %addr
+  switch_enum %opt, case #Optional.some!enumelt: bb2, case #Optional.none!enumelt: bb3
+
+bb2(%payload : @owned $@pack_element(11) each T):
+  %use = function_ref @use_c : $@convention(thin) <T where T : AnyObject> (@guaranteed T) -> ()
+  %r = apply %use<@pack_element(11) each T>(%payload) : $@convention(thin) <T where T : AnyObject> (@guaranteed T) -> ()
+  destroy_value %payload
+  br bb4
+
+bb3:
+  br bb4
+
+bb4:
+  cond_br undef, bb5, bb6
+
+bb5:
+  br bb1(%i)
+
+bb6:
+  %res = tuple ()
+  return %res
+}
+
+sil [ossa] @use_optional_c : $@convention(thin) <T where T : AnyObject> (@guaranteed Optional<T>) -> ()
+
+// Guaranteed phis of @pack_element type are substituted along with their
+// borrowed-from instructions.
+// CHECK-LABEL: sil [ossa] @test_guaranteed_phi_pack_element : $@convention(thin) (@pack_guaranteed Pack{C, C}, Builtin.Word) -> () {
+// CHECK-NOT:     open_pack_element
+// CHECK:       bb3([[RB:%[0-9]+]] : @reborrow $C, [[G:%[0-9]+]] : @guaranteed $Optional<C>):
+// CHECK:         [[BF1:%[0-9]+]] = borrowed [[RB]] : $C from ({{%[0-9]+}} : $C)
+// CHECK:         [[BF2:%[0-9]+]] = borrowed [[G]] : $Optional<C> from ([[RB]] : $C)
+// CHECK:         apply {{%[0-9]+}}<C>([[BF1]])
+// CHECK:         apply {{%[0-9]+}}<C>([[BF2]])
+// CHECK:         end_borrow [[BF1]] : $C
+// CHECK-NOT:     @pack_element
+// CHECK-LABEL: } // end sil function 'test_guaranteed_phi_pack_element'
+sil [ossa] @test_guaranteed_phi_pack_element : $@convention(thin) (@pack_guaranteed Pack{C, C}, Builtin.Word) -> () {
+bb0(%0 : $*Pack{C, C}, %i : $Builtin.Word):
+  %dpi = dynamic_pack_index %i of $Pack{C, C}
+  %ope = open_pack_element %dpi of <each T where repeat each T : AnyObject> at <Pack{C, C}>, shape $each T, id 12
+  %addr = pack_element_get %dpi of %0 as $*@pack_element(12) each T
+  %c = load [copy] %addr
+  cond_br undef, bb1, bb2
+
+bb1:
+  %b1 = begin_borrow %c
+  %o1 = enum $Optional<@pack_element(12) each T>, #Optional.some!enumelt, %b1
+  br bb3(%b1, %o1)
+
+bb2:
+  %b2 = begin_borrow %c
+  %o2 = enum $Optional<@pack_element(12) each T>, #Optional.some!enumelt, %b2
+  br bb3(%b2, %o2)
+
+bb3(%rb : @reborrow $@pack_element(12) each T, %g : @guaranteed $Optional<@pack_element(12) each T>):
+  %bf1 = borrowed %rb from (%c)
+  %bf2 = borrowed %g from (%rb)
+  %u1 = function_ref @use_c : $@convention(thin) <T where T : AnyObject> (@guaranteed T) -> ()
+  %r1 = apply %u1<@pack_element(12) each T>(%bf1) : $@convention(thin) <T where T : AnyObject> (@guaranteed T) -> ()
+  %u2 = function_ref @use_optional_c : $@convention(thin) <T where T : AnyObject> (@guaranteed Optional<T>) -> ()
+  %r2 = apply %u2<@pack_element(12) each T>(%bf2) : $@convention(thin) <T where T : AnyObject> (@guaranteed Optional<T>) -> ()
+  end_borrow %bf1
+  destroy_value %c
+  %res = tuple ()
+  return %res
+}
+
+// Reborrow phis of @pack_element type keep their reborrow flags, also if the
+// reborrow is forwarded to another phi and ends in a dead-end block.
+// CHECK-LABEL: sil [ossa] @test_reborrow_chain_pack_element : $@convention(thin) (@pack_guaranteed Pack{C, C}, Builtin.Word) -> () {
+// CHECK-NOT:     open_pack_element
+// CHECK:       bb1([[RB1:%[0-9]+]] : @reborrow $C):
+// CHECK-NEXT:    [[BF1:%[0-9]+]] = borrowed [[RB1]] : $C from ([[C:%[0-9]+]] : $C)
+// CHECK-NEXT:    br bb2([[BF1]] : $C)
+// CHECK:       bb2([[RB2:%[0-9]+]] : @reborrow $C):
+// CHECK-NEXT:    [[BF2:%[0-9]+]] = borrowed [[RB2]] : $C from ([[C]] : $C)
+// CHECK:         end_borrow [[BF2]] : $C
+// CHECK-NEXT:    destroy_value [dead_end] [[C]] : $C
+// CHECK-NEXT:    unreachable
+// CHECK-LABEL: } // end sil function 'test_reborrow_chain_pack_element'
+sil [ossa] @test_reborrow_chain_pack_element : $@convention(thin) (@pack_guaranteed Pack{C, C}, Builtin.Word) -> () {
+bb0(%0 : $*Pack{C, C}, %i : $Builtin.Word):
+  %dpi = dynamic_pack_index %i of $Pack{C, C}
+  %ope = open_pack_element %dpi of <each T where repeat each T : AnyObject> at <Pack{C, C}>, shape $each T, id 13
+  %addr = pack_element_get %dpi of %0 as $*@pack_element(13) each T
+  %c = load [copy] %addr
+  %b = begin_borrow %c
+  br bb1(%b)
+
+bb1(%rb1 : @reborrow $@pack_element(13) each T):
+  %bf1 = borrowed %rb1 from (%c)
+  br bb2(%bf1)
+
+bb2(%rb2 : @reborrow $@pack_element(13) each T):
+  %bf2 = borrowed %rb2 from (%c)
+  %u = function_ref @use_c : $@convention(thin) <T where T : AnyObject> (@guaranteed T) -> ()
+  %r = apply %u<@pack_element(13) each T>(%bf2) : $@convention(thin) <T where T : AnyObject> (@guaranteed T) -> ()
+  end_borrow %bf2
+  destroy_value [dead_end] %c
+  unreachable
+}
+
+// Each opened pack is homogeneous, with a different element type.
+// CHECK-LABEL: sil [ossa] @homogeneous_dpi_multiple_packs : $@convention(thin) (Builtin.RawPointer, Builtin.Word) -> () {
+// CHECK-NOT:     open_pack_element
+// CHECK:         pointer_to_address %0 : $Builtin.RawPointer to $*Int32
+// CHECK:         pointer_to_address %0 : $Builtin.RawPointer to $*Int64
+// CHECK-LABEL: } // end sil function 'homogeneous_dpi_multiple_packs'
+sil [ossa] @homogeneous_dpi_multiple_packs : $@convention(thin) (Builtin.RawPointer, Builtin.Word) -> () {
+bb0(%0 : $Builtin.RawPointer, %1 : $Builtin.Word):
+  %dpi0 = dynamic_pack_index %1 of $Pack{Int32, Int32}
+  %ope0 = open_pack_element %dpi0 of <each T, each U where (repeat (each T, each U)): Any> at <Pack{Int32, Int32}, Pack{Int64, Int64}>, shape $each T, id 14
+  %addr0 = pointer_to_address %0 to $*@pack_element(14) each T
+  %addr1 = pointer_to_address %0 to $*@pack_element(14) each U
+
+  %res = tuple ()
+  return %res
+}
+
+// Only the first opened pack is homogeneous, so the element archetype for the
+// second pack cannot be resolved without a static index.
+// CHECK-LABEL: sil [ossa] @heterogeneous_dpi_second_pack : $@convention(thin) (Builtin.RawPointer, Builtin.Word) -> () {
+// CHECK:         open_pack_element
+// CHECK:         pointer_to_address %0 : $Builtin.RawPointer to $*@pack_element
+// CHECK:         pointer_to_address %0 : $Builtin.RawPointer to $*@pack_element
+// CHECK-LABEL: } // end sil function 'heterogeneous_dpi_second_pack'
+sil [ossa] @heterogeneous_dpi_second_pack : $@convention(thin) (Builtin.RawPointer, Builtin.Word) -> () {
+bb0(%0 : $Builtin.RawPointer, %1 : $Builtin.Word):
+  %dpi0 = dynamic_pack_index %1 of $Pack{Int32, Int32}
+  %ope0 = open_pack_element %dpi0 of <each T, each U where (repeat (each T, each U)): Any> at <Pack{Int32, Int32}, Pack{Int32, Int64}>, shape $each T, id 15
+  %addr0 = pointer_to_address %0 to $*@pack_element(15) each T
+  %addr1 = pointer_to_address %0 to $*@pack_element(15) each U
+
+  %res = tuple ()
+  return %res
+}
+
+// MARK: Dynamic indexing of single-element packs
+//
+// Single-element packs are homogeneous, so they are handled like any other
+// homogeneous pack.
+
+// CHECK-LABEL: sil [ossa] @single_element_dpi : $@convention(thin) (Builtin.RawPointer, Builtin.Word) -> () {
+// CHECK-NOT:     open_pack_element
+// CHECK:         pointer_to_address %0 : $Builtin.RawPointer to $*Int32
+// CHECK-LABEL: } // end sil function 'single_element_dpi'
+sil [ossa] @single_element_dpi : $@convention(thin) (Builtin.RawPointer, Builtin.Word) -> () {
+bb0(%0 : $Builtin.RawPointer, %1 : $Builtin.Word):
+  %dpi0 = dynamic_pack_index %1 of $Pack{Int32}
+  %ope0 = open_pack_element %dpi0 of <each T> at <Pack{Int32}>, shape $each T, id 16
+  %addr = pointer_to_address %0 to $*@pack_element(16) each T
+
+  %res = tuple ()
+  return %res
+}
+
+// A constant index into a single-element pack is still eliminated.
+// CHECK-LABEL: sil [ossa] @single_element_constant_dpi : $@convention(thin) (Builtin.RawPointer) -> () {
+// CHECK-NOT:     open_pack_element
+// CHECK:         pointer_to_address %0 : $Builtin.RawPointer to $*Int32
+// CHECK-LABEL: } // end sil function 'single_element_constant_dpi'
+sil [ossa] @single_element_constant_dpi : $@convention(thin) (Builtin.RawPointer) -> () {
+bb0(%0 : $Builtin.RawPointer):
+  %zero = integer_literal $Builtin.Word, 0
+  %dpi0 = dynamic_pack_index %zero of $Pack{Int32}
+  %ope0 = open_pack_element %dpi0 of <each T> at <Pack{Int32}>, shape $each T, id 17
+  %addr = pointer_to_address %0 to $*@pack_element(17) each T
+
+  %res = tuple ()
+  return %res
+}
+
+sil [ossa] @get_out : $@convention(thin) <T> () -> @out T
+
+// rdar://190731025
+//
+// The Optional payload is only initialized because the loop runs exactly once.
+// Once the element type is concrete, the verifier can't see that, so the
+// alloc_stack must be [dynamic_lifetime] to avoid a memory verifier error.
+// Specializing a pack allocation to a single concrete type now sets that flag,
+// so single-element pack loops are safe to specialize.
+//
+// CHECK-LABEL: sil [ossa] @single_element_optional_loop : $@convention(thin) () -> Optional<Bool> {
+// CHECK-NOT:     open_pack_element
+// CHECK:         alloc_stack [dynamic_lifetime] $Optional<Bool>
+// CHECK:         unchecked_addr_cast {{%[0-9]+}} : $*Bool to $*Bool
+// CHECK-LABEL: } // end sil function 'single_element_optional_loop'
+sil [ossa] @single_element_optional_loop : $@convention(thin) () -> Optional<Bool> {
+bb0:
+  %addr = alloc_stack [dynamic_lifetime] $Optional<Bool>
+  %payload = init_enum_data_addr %addr, #Optional.some!enumelt
+  %zero = integer_literal $Builtin.Word, 0
+  %one = integer_literal $Builtin.Word, 1
+  br bb1(%zero)
+
+bb1(%i : $Builtin.Word):
+  %done = builtin "cmp_eq_Word"(%i, %one) : $Builtin.Int1
+  cond_br %done, bb2, bb3
+
+bb2:
+  inject_enum_addr %addr, #Optional.some!enumelt
+  %result = load [trivial] %addr
+  dealloc_stack %addr
+  return %result
+
+bb3:
+  %dpi0 = dynamic_pack_index %i of $Pack{Bool}
+  %ope0 = open_pack_element %dpi0 of <each T> at <Pack{Bool}>, shape $each T, id 18
+  %elt = unchecked_addr_cast %payload to $*@pack_element(18) each T
+  %get = function_ref @get_out : $@convention(thin) <T> () -> @out T
+  %r = apply %get<@pack_element(18) each T>(%elt) : $@convention(thin) <T> () -> @out T
+  %next = builtin "add_Word"(%i, %one) : $Builtin.Word
+  br bb1(%next)
+}
+
+// MARK: Simultaneous dynamic index rewriting.
+
+// The verifier checks for potential type errors when using pack_element_get/set
+// without an opened element archetype type. For non-homogeneous packs, it can
+// only do this when scalar_pack_index is used, so non-scalar index instructions
+// must be rewritten.
+//
+// CHECK-LABEL: sil [ossa] @pack_element_set : $@convention(thin) (@in_guaranteed Int) -> () {
+// CHECK:       bb0(%0 : $*Int):
+// CHECK:         [[APK:%[0-9]+]] = alloc_pack $Pack{Int, String, Bool}
+// CHECK:         [[SPI0:%[0-9]+]] = scalar_pack_index 0 of $Pack{Int, String, Bool}
+// CHECK:         [[PE:%[0-9]+]] = unchecked_addr_cast %0 : $*Int to $*Int
+// CHECK:         pack_element_set [[PE]] : $*Int into [[SPI0]] of [[APK]]
+// CHECK-LABEL: } // end sil function 'pack_element_set'
+sil [ossa] @pack_element_set : $@convention(thin) (@in_guaranteed Int) -> () {
+bb0(%0 : $*Int):
+  %apk = alloc_pack $Pack{Int, String, Bool}
+  %zero = integer_literal $Builtin.Word, 0
+  %dpi0 = dynamic_pack_index %zero of $Pack{Int, String, Bool}
+  %ope = open_pack_element %dpi0 of <each T> at <Pack{Int, String, Bool}>, shape $each T, id 19
+  %pe = unchecked_addr_cast %0 to $*@pack_element(19) each T
+  pack_element_set %pe into %dpi0 of %apk
+  dealloc_pack %apk
+
+  %result = tuple ()
+  return %result
+}
+
+// CHECK-LABEL: sil [ossa] @pack_element_get : $@convention(thin) () -> () {
+// CHECK:         [[APK:%[0-9]+]] = alloc_pack $Pack{Int, String, Bool}
+// CHECK:         [[SPI0:%[0-9]+]] = scalar_pack_index 0 of $Pack{Int, String, Bool}
+// CHECK:         pack_element_get [[SPI0]] of [[APK]] : $*Pack{Int, String, Bool} as $*Int
+// CHECK-LABEL: } // end sil function 'pack_element_get'
+sil [ossa] @pack_element_get : $@convention(thin) () -> () {
+bb0:
+  %apk = alloc_pack $Pack{Int, String, Bool}
+  %zero = integer_literal $Builtin.Word, 0
+  %dpi0 = dynamic_pack_index %zero of $Pack{Int, String, Bool}
+  %ope = open_pack_element %dpi0 of <each T> at <Pack{Int, String, Bool}>, shape $each T, id 20
+  %pe = pack_element_get %dpi0 of %apk as $*@pack_element(20) each T
+  dealloc_pack %apk
+
+  %result = tuple ()
+  return %result
+}
+
+// CHECK-LABEL: sil [ossa] @multi_open : $@convention(thin) () -> () {
+// CHECK:         [[APK1:%[0-9]+]] = alloc_pack $Pack{Int, String, Bool}
+// CHECK:         [[APK2:%[0-9]+]] = alloc_pack $Pack{Float, String, Bool}
+// CHECK:         [[SPI0:%[0-9]+]] = scalar_pack_index 0 of $Pack{Int, String, Bool}
+// CHECK-NOT:     open_pack_element
+// CHECK:         pack_element_get [[SPI0]] of [[APK1]] : $*Pack{Int, String, Bool} as $*Int
+// CHECK:         pack_element_get [[SPI0]] of [[APK2]] : $*Pack{Float, String, Bool} as $*Float
+// CHECK-LABEL: } // end sil function 'multi_open'
+sil [ossa] @multi_open : $@convention(thin) () -> () {
+bb0:
+  %apk = alloc_pack $Pack{Int, String, Bool}
+  %apk2 = alloc_pack $Pack{Float, String, Bool}
+  %zero = integer_literal $Builtin.Word, 0
+  %dpi0 = dynamic_pack_index %zero of $Pack{Int, String, Bool}
+  %ope = open_pack_element %dpi0 of <each T> at <Pack{Int, String, Bool}>, shape $each T, id 21
+  %ope2 = open_pack_element %dpi0 of <each T> at <Pack{Float, String, Bool}>, shape $each T, id 22
+  %pe = pack_element_get %dpi0 of %apk as $*@pack_element(21) each T
+  %pe2 = pack_element_get %dpi0 of %apk2 as $*@pack_element(22) each T
+  dealloc_pack %apk2
+  dealloc_pack %apk
+
+  %result = tuple ()
+  return %result
+}
+
+// Pack element archetypes whose substitution is an opaque result type.
+//
+// The associated type `OpaqueProducer.H` is an opaque result type whose
+// underlying type is `ConcreteHandle`. Lowered types in these functions (e.g.
+// the tuple of handles) use the underlying type, while pack element archetypes
+// opened at a pack containing `OpaqueProducer` substitute to the opaque type.
+
+protocol Handle {
+  func invalidate()
+}
+
+protocol Producer {
+  associatedtype H : Handle
+  func make() -> H
+}
+
+struct ConcreteHandle : Handle {
+  func invalidate()
+}
+
+struct OpaqueProducer : Producer {
+  func make() -> some Handle { return ConcreteHandle() }
+}
+
+struct ConcreteProducer : Producer {
+  func make() -> ConcreteHandle
+}
+
+// Eliminating the element archetype must look through the opaque result type,
+// so that the cloned instructions agree with the lowered tuple element type.
+
+// CHECK-LABEL: sil [ossa] @eliminate_opaque_element : $@convention(thin) (@in_guaranteed (ConcreteHandle, ConcreteHandle)) -> () {
+// CHECK-NOT:     open_pack_element
+// CHECK:         [[INDEX:%.*]] = scalar_pack_index 0 of $Pack{ConcreteHandle, ConcreteHandle}
+// CHECK:         [[ELEMENT:%.*]] = tuple_pack_element_addr [[INDEX]] of %0 : $*(ConcreteHandle, ConcreteHandle) as $*ConcreteHandle
+// CHECK:         [[STACK:%.*]] = alloc_stack $ConcreteHandle
+// CHECK:         copy_addr [[ELEMENT]] to [init] [[STACK]] : $*ConcreteHandle
+// CHECK:         [[METHOD:%.*]] = witness_method $ConcreteHandle, #Handle.invalidate
+// CHECK:         apply [[METHOD]]<ConcreteHandle>([[STACK]])
+// CHECK-NOT:     @_opaqueReturnTypeOf
+// CHECK-LABEL: } // end sil function 'eliminate_opaque_element'
+sil [ossa] @eliminate_opaque_element : $@convention(thin) (@in_guaranteed (ConcreteHandle, ConcreteHandle)) -> () {
+bb0(%0 : $*(ConcreteHandle, ConcreteHandle)):
+  %1 = integer_literal $Builtin.Word, 0
+  %2 = dynamic_pack_index %1 of $Pack{ConcreteHandle, ConcreteHandle}
+  %3 = open_pack_element %2 of <each P where repeat each P : Producer> at <Pack{OpaqueProducer, OpaqueProducer}>, shape $each P, id 23
+  %4 = tuple_pack_element_addr %2 of %0 : $*(ConcreteHandle, ConcreteHandle) as $*@pack_element(23) (each P).H
+  %5 = alloc_stack $@pack_element(23) (each P).H
+  copy_addr %4 to [init] %5 : $*@pack_element(23) (each P).H
+  %7 = witness_method $@pack_element(23) (each P).H, #Handle.invalidate, %3 : $Builtin.SILToken : $@convention(witness_method: Handle) <τ_0_0 where τ_0_0 : Handle> (@in_guaranteed τ_0_0) -> ()
+  %8 = apply %7<@pack_element(23) (each P).H>(%5) : $@convention(witness_method: Handle) <τ_0_0 where τ_0_0 : Handle> (@in_guaranteed τ_0_0) -> ()
+  destroy_addr %5 : $*@pack_element(23) (each P).H
+  dealloc_stack %5 : $*@pack_element(23) (each P).H
+  %11 = tuple ()
+  return %11 : $()
+}
+
+// The element archetype can't be eliminated here: the pack is heterogeneous and
+// the index is dynamic. The verifier's lanewise check of the element type
+// against the lowered tuple must look through the opaque result type.
+
+// CHECK-LABEL: sil [ossa] @keep_opaque_element : $@convention(thin) (@in_guaranteed (ConcreteHandle, ConcreteHandle), Builtin.Word) -> () {
+// CHECK:         [[INDEX:%.*]] = dynamic_pack_index %1 of $Pack{ConcreteHandle, ConcreteHandle}
+// CHECK:         open_pack_element [[INDEX]] of <each P where repeat each P : Producer> at <Pack{OpaqueProducer, ConcreteProducer}>, shape $each P, id [[UUID:[0-9]+]]
+// CHECK:         tuple_pack_element_addr [[INDEX]] of %0 : $*(ConcreteHandle, ConcreteHandle) as $*@pack_element([[UUID]]) (each P).H
+// CHECK-LABEL: } // end sil function 'keep_opaque_element'
+sil [ossa] @keep_opaque_element : $@convention(thin) (@in_guaranteed (ConcreteHandle, ConcreteHandle), Builtin.Word) -> () {
+bb0(%0 : $*(ConcreteHandle, ConcreteHandle), %1 : $Builtin.Word):
+  %2 = dynamic_pack_index %1 of $Pack{ConcreteHandle, ConcreteHandle}
+  %3 = open_pack_element %2 of <each P where repeat each P : Producer> at <Pack{OpaqueProducer, ConcreteProducer}>, shape $each P, id 24
+  %4 = tuple_pack_element_addr %2 of %0 : $*(ConcreteHandle, ConcreteHandle) as $*@pack_element(24) (each P).H
+  %5 = alloc_stack $@pack_element(24) (each P).H
+  copy_addr %4 to [init] %5 : $*@pack_element(24) (each P).H
+  %7 = witness_method $@pack_element(24) (each P).H, #Handle.invalidate, %3 : $Builtin.SILToken : $@convention(witness_method: Handle) <τ_0_0 where τ_0_0 : Handle> (@in_guaranteed τ_0_0) -> ()
+  %8 = apply %7<@pack_element(24) (each P).H>(%5) : $@convention(witness_method: Handle) <τ_0_0 where τ_0_0 : Handle> (@in_guaranteed τ_0_0) -> ()
+  destroy_addr %5 : $*@pack_element(24) (each P).H
+  dealloc_stack %5 : $*@pack_element(24) (each P).H
+  %11 = tuple ()
+  return %11 : $()
+}
+
+// Eliminating %ope1 clones %ope2, whose substitutions reference %ope1's
+// element archetype. Cloning %ope2 opens a new environment, so the users of
+// %ope2's original environment must be cloned too, or they keep referring to
+// the erased %ope2.
+//
+// CHECK-LABEL: sil [ossa] @reopened_open_pack_element : $@convention(thin) (Builtin.Word) -> () {
+// CHECK:         [[DPI:%[0-9]+]] = dynamic_pack_index %0 of $Pack{Int, Float}
+// CHECK:         open_pack_element [[DPI]] of <each U> at <Pack{Int, Float}>, shape $each U, id [[ID:[0-9]+]]
+// CHECK:         [[SLOT:%[0-9]+]] = alloc_stack $@pack_element([[ID]]) each U
+// CHECK:         dealloc_stack [[SLOT]] : $*@pack_element([[ID]]) each U
+// CHECK-LABEL: } // end sil function 'reopened_open_pack_element'
+sil [ossa] @reopened_open_pack_element : $@convention(thin) (Builtin.Word) -> () {
+bb0(%i : $Builtin.Word):
+  %spi = scalar_pack_index 0 of $Pack{Int}
+  %ope1 = open_pack_element %spi of <each T> at <Pack{Int}>, shape $each T, id 25
+  %dpi = dynamic_pack_index %i of $Pack{@pack_element(25) each T, Float}
+  %ope2 = open_pack_element %dpi of <each U> at <Pack{@pack_element(25) each T, Float}>, shape $each U, id 26
+  %slot = alloc_stack $@pack_element(26) each U
+  dealloc_stack %slot : $*@pack_element(26) each U
+  %result = tuple ()
+  return %result
+}
+
+// After substitution, %ope2 opens a homogeneous pack, its environment can also
+// be eliminated.
+//
+// CHECK-LABEL: sil [ossa] @reopened_open_pack_element_homogeneous : $@convention(thin) (Builtin.Word) -> () {
+// CHECK-NOT:     open_pack_element
+// CHECK:         [[SLOT:%[0-9]+]] = alloc_stack $Float
+// CHECK:         dealloc_stack [[SLOT]] : $*Float
+// CHECK-LABEL: } // end sil function 'reopened_open_pack_element_homogeneous'
+sil [ossa] @reopened_open_pack_element_homogeneous : $@convention(thin) (Builtin.Word) -> () {
+bb0(%i : $Builtin.Word):
+  %spi = scalar_pack_index 0 of $Pack{Float}
+  %ope1 = open_pack_element %spi of <each T> at <Pack{Float}>, shape $each T, id 27
+  %dpi = dynamic_pack_index %i of $Pack{@pack_element(27) each T, Float}
+  %ope2 = open_pack_element %dpi of <each U> at <Pack{@pack_element(27) each T, Float}>, shape $each U, id 28
+  %slot = alloc_stack $@pack_element(28) each U
+  dealloc_stack %slot : $*@pack_element(28) each U
+  %result = tuple ()
+  return %result
+}
+
+// Longer open_pack_element chains are also eliminated.
+//
+// CHECK-LABEL: sil [ossa] @reopened_open_pack_element_3 : $@convention(thin) (Builtin.Word) -> () {
+// CHECK-NOT:     open_pack_element
+// CHECK:         [[SLOT:%[0-9]+]] = alloc_stack $Float
+// CHECK:         dealloc_stack [[SLOT]] : $*Float
+// CHECK-LABEL: } // end sil function 'reopened_open_pack_element_3'
+sil [ossa] @reopened_open_pack_element_3 : $@convention(thin) (Builtin.Word) -> () {
+bb0(%i : $Builtin.Word):
+  %spi = scalar_pack_index 0 of $Pack{Float}
+  %ope1 = open_pack_element %spi of <each T> at <Pack{Float}>, shape $each T, id 29
+  %dpi = dynamic_pack_index %i of $Pack{@pack_element(29) each T, Float}
+  %ope2 = open_pack_element %dpi of <each U> at <Pack{@pack_element(29) each T, Float}>, shape $each U, id 30
+  %ope3 = open_pack_element %dpi of <each V> at <Pack{@pack_element(30) each U, Float}>, shape $each V, id 31
+  %slot = alloc_stack $@pack_element(31) each V
+  dealloc_stack %slot : $*@pack_element(31) each V
+  %result = tuple ()
+  return %result
+}
+
+// After substitution, %ope2 refers to a scalar index in a concrete pack, so its
+// archetype can be eliminated.
+//
+// CHECK-LABEL: sil [ossa] @reopened_open_pack_element_scalar : $@convention(thin) (Builtin.Word) -> () {
+// CHECK-NOT:     open_pack_element
+// CHECK:         [[SLOT:%[0-9]+]] = alloc_stack $Float
+// CHECK:         dealloc_stack [[SLOT]] : $*Float
+// CHECK-LABEL: } // end sil function 'reopened_open_pack_element_scalar'
+sil [ossa] @reopened_open_pack_element_scalar : $@convention(thin) (Builtin.Word) -> () {
+bb0(%i : $Builtin.Word):
+  %zero = integer_literal $Builtin.Word, 0
+  %spi = scalar_pack_index 0 of $Pack{Float}
+  %ope1 = open_pack_element %spi of <each T> at <Pack{Float}>, shape $each T, id 32
+  %dpi = dynamic_pack_index %zero of $Pack{@pack_element(32) each T, Int}
+  %ope2 = open_pack_element %dpi of <each U> at <Pack{@pack_element(32) each T, Int}>, shape $each U, id 33
+  %slot = alloc_stack $@pack_element(33) each U
+  dealloc_stack %slot : $*@pack_element(33) each U
+  %result = tuple ()
+  return %result
+}
+
+sil [ossa] @use_metatype : $@convention(thin) <T> (@thick T.Type) -> ()
+
+// Cloning %ope2 opens a new, non-concrete environment. The types of block
+// arguments in later blocks, both a switch_enum payload and a phi, must be
+// remapped to the cloned environment.
+//
+// CHECK-LABEL: sil [ossa] @reopened_open_pack_element_block_args : $@convention(thin) (Builtin.Word) -> () {
+// CHECK:         open_pack_element {{%[0-9]+}} of <each U> at <Pack{Int, Float}>, shape $each U, id [[ID:[0-9]+]]
+// CHECK:         switch_enum {{%[0-9]+}} : $Optional<@thick (@pack_element([[ID]]) each U).Type>
+// CHECK:       bb1({{.*}}$@thick (@pack_element([[ID]]) each U).Type):
+// CHECK:       bb3([[PHI:%[0-9]+]] : {{.*}}$@thick (@pack_element([[ID]]) each U).Type):
+// CHECK:         apply {{%[0-9]+}}<@pack_element([[ID]]) each U>([[PHI]])
+// CHECK-LABEL: } // end sil function 'reopened_open_pack_element_block_args'
+sil [ossa] @reopened_open_pack_element_block_args : $@convention(thin) (Builtin.Word) -> () {
+bb0(%i : $Builtin.Word):
+  %spi = scalar_pack_index 0 of $Pack{Int}
+  %ope1 = open_pack_element %spi of <each T> at <Pack{Int}>, shape $each T, id 34
+  %dpi = dynamic_pack_index %i of $Pack{@pack_element(34) each T, Float}
+  %ope2 = open_pack_element %dpi of <each U> at <Pack{@pack_element(34) each T, Float}>, shape $each U, id 35
+  %m = metatype $@thick (@pack_element(35) each U).Type
+  %e = enum $Optional<@thick (@pack_element(35) each U).Type>, #Optional.some!enumelt, %m
+  switch_enum %e, case #Optional.some!enumelt: bb1, case #Optional.none!enumelt: bb2
+
+bb1(%payload : $@thick (@pack_element(35) each U).Type):
+  br bb3(%payload)
+
+bb2:
+  br bb3(%m)
+
+bb3(%phi : $@thick (@pack_element(35) each U).Type):
+  %f = function_ref @use_metatype : $@convention(thin) <T> (@thick T.Type) -> ()
+  %r = apply %f<@pack_element(35) each U>(%phi) : $@convention(thin) <T> (@thick T.Type) -> ()
+  %result = tuple ()
+  return %result
+}
+
+// After substitution, %ope2 opens a homogeneous pack, so the block arguments
+// in later blocks become concrete.
+//
+// CHECK-LABEL: sil [ossa] @reopened_open_pack_element_homogeneous_block_args : $@convention(thin) (Builtin.Word) -> () {
+// CHECK-NOT:     open_pack_element
+// CHECK:         switch_enum {{%[0-9]+}} : $Optional<@thick Float.Type>
+// CHECK:       bb1({{.*}}$@thick Float.Type):
+// CHECK:       bb3([[PHI:%[0-9]+]] : {{.*}}$@thick Float.Type):
+// CHECK:         apply {{%[0-9]+}}<Float>([[PHI]])
+// CHECK-NOT:     open_pack_element
+// CHECK-LABEL: } // end sil function 'reopened_open_pack_element_homogeneous_block_args'
+sil [ossa] @reopened_open_pack_element_homogeneous_block_args : $@convention(thin) (Builtin.Word) -> () {
+bb0(%i : $Builtin.Word):
+  %spi = scalar_pack_index 0 of $Pack{Float}
+  %ope1 = open_pack_element %spi of <each T> at <Pack{Float}>, shape $each T, id 36
+  %dpi = dynamic_pack_index %i of $Pack{@pack_element(36) each T, Float}
+  %ope2 = open_pack_element %dpi of <each U> at <Pack{@pack_element(36) each T, Float}>, shape $each U, id 37
+  %m = metatype $@thick (@pack_element(37) each U).Type
+  %e = enum $Optional<@thick (@pack_element(37) each U).Type>, #Optional.some!enumelt, %m
+  switch_enum %e, case #Optional.some!enumelt: bb1, case #Optional.none!enumelt: bb2
+
+bb1(%payload : $@thick (@pack_element(37) each U).Type):
+  br bb3(%payload)
+
+bb2:
+  br bb3(%m)
+
+bb3(%phi : $@thick (@pack_element(37) each U).Type):
+  %f = function_ref @use_metatype : $@convention(thin) <T> (@thick T.Type) -> ()
+  %r = apply %f<@pack_element(37) each U>(%phi) : $@convention(thin) <T> (@thick T.Type) -> ()
+  %result = tuple ()
+  return %result
+}
+
+// Pack types must be eliminated from debug reconstruction blocks.
+//
+// CHECK-LABEL: sil [ossa] @debug_value_transform_block : $@convention(thin) (@in_guaranteed Optional<(Int, Int)>) -> () {
+// CHECK-NOT:     open_pack_element
+// CHECK:         [[ADDR:%[0-9]+]] = unchecked_addr_cast %0 : $*Optional<(Int, Int)> to $*Optional<(Int, Int)>
+// CHECK:         debug_value [[ADDR]] : $*Optional<(Int, Int)>, let, name "x", transform {
+// CHECK:           bb0(%0 : $*Optional<(Int, Int)>):
+// CHECK-NOT:     @pack_element
+// CHECK-LABEL: } // end sil function 'debug_value_transform_block'
+sil [ossa] @debug_value_transform_block : $@convention(thin) (@in_guaranteed Optional<(Int, Int)>) -> () {
+bb0(%0 : $*Optional<(Int, Int)>):
+  %spi = scalar_pack_index 0 of $Pack{Int}
+  %ope = open_pack_element %spi of <each T> at <Pack{Int}>, shape $each T, id 38
+  %addr = unchecked_addr_cast %0 to $*Optional<(@pack_element(38) each T, Int)>
+  debug_value %addr, let, name "x", transform {
+    bb0(%1 : $*Optional<(@pack_element(38) each T, Int)>):
+      %2 = unchecked_inplace_enum_data_addr %1, #Optional.some!enumelt
+      %3 = tuple_element_addr %2, 1
+      %4 = load %3
+      return %4
+    }
+  %result = tuple ()
+  return %result
+}

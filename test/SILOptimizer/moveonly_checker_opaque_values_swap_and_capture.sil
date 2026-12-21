@@ -1,0 +1,83 @@
+// RUN: %target-sil-opt -sil-print-types -enable-sil-opaque-values -enable-sil-verify-all -closure-lifetime-fixup -sil-move-only-checker -address-lowering %s | %FileCheck %s
+
+// Reductions of two swiftCore functions, as SILGen emits them under opaque
+// values before the move-only checker: the standard library's `swap`, and a
+// closure that captures a guaranteed parameter, as the `precondition`
+// autoclosure in InlineArray's `_checkIndex` does. The checker removes the
+// copies and marks, and AddressLowering then lowers the result.
+
+sil_stage raw
+
+import Builtin
+import Swift
+
+sil [ossa] @closure : $@convention(thin) <T where T : ~Copyable> (@in_guaranteed Optional<T>) -> Bool
+sil [ossa] @use : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> Bool) -> ()
+
+// let temp = consume a
+// a = consume b
+// b = consume temp
+//
+// CHECK-LABEL: sil [ossa] {{.*}}@consume_through_temporary :
+// CHECK-NOT:     mark_unresolved_non_copyable_value
+// CHECK-NOT:     copy_addr %
+// CHECK-NOT:     destroy_addr
+// CHECK:       } // end sil function 'consume_through_temporary'
+sil [ossa] @consume_through_temporary : $@convention(thin) <T where T : ~Copyable> (@inout T, @inout T) -> () {
+bb0(%0 : $*T, %1 : $*T):
+  %a = mark_unresolved_non_copyable_value [consumable_and_assignable] %0 : $*T
+  %b = mark_unresolved_non_copyable_value [consumable_and_assignable] %1 : $*T
+  %temp = alloc_stack [lexical] [var_decl] $T, let, name "temp"
+  %temp_mark = mark_unresolved_non_copyable_value [consumable_and_assignable] %temp : $*T
+
+  %a_tmp = alloc_stack $T
+  %a_tmp_mark = mark_unresolved_non_copyable_value [consumable_and_assignable] %a_tmp : $*T
+  copy_addr %a to [init] %a_tmp_mark : $*T
+  %a_val = load [take] %a_tmp_mark : $*T
+  store %a_val to [init] %temp_mark : $*T
+  dealloc_stack %a_tmp : $*T
+
+  %b_tmp = alloc_stack $T
+  %b_tmp_mark = mark_unresolved_non_copyable_value [consumable_and_assignable] %b_tmp : $*T
+  copy_addr %b to [init] %b_tmp_mark : $*T
+  %b_val = load [take] %b_tmp_mark : $*T
+  store %b_val to [assign] %a : $*T
+  dealloc_stack %b_tmp : $*T
+
+  %temp_val = load [copy] %temp_mark : $*T
+  %temp_moved = move_value [allows_diagnostics] %temp_val : $T
+  %temp_obj = mark_unresolved_non_copyable_value [consumable_and_assignable] %temp_moved : $T
+  store %temp_obj to [assign] %b : $*T
+  destroy_addr %temp_mark : $*T
+  dealloc_stack %temp : $*T
+  %r = tuple ()
+  return %r : $()
+}
+
+// A closure captures a guaranteed parameter. ClosureLifetimeFixup makes the
+// closure non-escaping, and the checker removes the copies so that it captures
+// the parameter itself.
+//
+// CHECK-LABEL: sil [ossa] {{.*}}@capture_guaranteed_parameter :
+// CHECK:       bb0(%0 : $*Optional<T>):
+// CHECK-NOT:     alloc_stack
+// CHECK-NOT:     copy_addr
+// CHECK:         [[CLOSURE:%[^,]+]] = partial_apply [callee_guaranteed] [on_stack] {{%[^,]+}}<T>(%0)
+// CHECK:         mark_dependence [nonescaping] [[CLOSURE]] : {{.*}} on %0 : $*Optional<T>
+// CHECK:       } // end sil function 'capture_guaranteed_parameter'
+sil [ossa] @capture_guaranteed_parameter : $@convention(thin) <T where T : ~Copyable> (@in_guaranteed Optional<T>) -> () {
+bb0(%0 : @guaranteed $Optional<T>):
+  %copy = copy_value %0 : $Optional<T>
+  %mark = mark_unresolved_non_copyable_value [no_consume_or_assign] %copy : $Optional<T>
+  %f = function_ref @closure : $@convention(thin) <T where T : ~Copyable> (@in_guaranteed Optional<T>) -> Bool
+  %capture = copy_value %mark : $Optional<T>
+  %pa = partial_apply [callee_guaranteed] %f<T>(%capture) : $@convention(thin) <T where T : ~Copyable> (@in_guaranteed Optional<T>) -> Bool
+  %cvt = convert_escape_to_noescape [not_guaranteed] %pa : $@callee_guaranteed () -> Bool to $@noescape @callee_guaranteed () -> Bool
+  %u = function_ref @use : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> Bool) -> ()
+  %res = apply %u(%cvt) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> Bool) -> ()
+  destroy_value %cvt : $@noescape @callee_guaranteed () -> Bool
+  destroy_value %pa : $@callee_guaranteed () -> Bool
+  destroy_value %mark : $Optional<T>
+  %r = tuple ()
+  return %r : $()
+}

@@ -27,7 +27,7 @@ extension ExecutorJob {
   fileprivate var cooperativeExecutorTimestampPointer: UnsafeMutablePointer<CooperativeExecutor.Timestamp> {
     get {
       assert(cooperativeExecutorTimestampIsIndirect)
-      return unsafe withUnsafeExecutorPrivateData {
+      return withUnsafeExecutorPrivateData {
         unsafe $0.withMemoryRebound(to: UnsafeMutablePointer<CooperativeExecutor.Timestamp>.self) {
           return unsafe $0[0]
         }
@@ -35,7 +35,7 @@ extension ExecutorJob {
     }
     set {
       assert(cooperativeExecutorTimestampIsIndirect)
-      unsafe withUnsafeExecutorPrivateData {
+      withUnsafeExecutorPrivateData {
         unsafe $0.withMemoryRebound(to: UnsafeMutablePointer<CooperativeExecutor.Timestamp>.self) {
           unsafe $0[0] = newValue
         }
@@ -49,7 +49,7 @@ extension ExecutorJob {
         let ptr = unsafe cooperativeExecutorTimestampPointer
         return unsafe ptr.pointee
       } else {
-        return unsafe withUnsafeExecutorPrivateData {
+        return withUnsafeExecutorPrivateData {
           return unsafe $0.assumingMemoryBound(
             to: CooperativeExecutor.Timestamp.self
           )[0]
@@ -61,7 +61,7 @@ extension ExecutorJob {
         let ptr = unsafe cooperativeExecutorTimestampPointer
         unsafe ptr.pointee = newValue
      } else {
-        unsafe withUnsafeExecutorPrivateData {
+        withUnsafeExecutorPrivateData {
           unsafe $0.withMemoryRebound(to: CooperativeExecutor.Timestamp.self) {
             unsafe $0[0] = newValue
           }
@@ -91,7 +91,7 @@ extension ExecutorJob {
       if let allocator {
         unsafe allocator.deallocate(ptr)
       } else {
-        unsafe ptr.deallocate()
+        unsafe UnsafeMutableBufferPointer(start: ptr, count: 1).deallocate()
       }
     }
   }
@@ -177,9 +177,7 @@ final class CooperativeExecutor: Executor, @unchecked Sendable {
     }
 
     init(from duration: Swift.Duration) {
-      let (seconds, attoseconds) = duration.components
-      self.seconds = seconds
-      self.nanoseconds = attoseconds / 1_000_000_000
+      (self.seconds, self.nanoseconds) = duration._saturatedSecondsAndNanoseconds
     }
 
     static func == (lhs: Duration, rhs: Duration) -> Bool {
@@ -221,12 +219,17 @@ final class CooperativeExecutor: Executor, @unchecked Sendable {
                       nanoseconds: lhs.nanoseconds - rhs.nanoseconds)
     }
     static func + (lhs: Timestamp, rhs: Duration) -> Timestamp {
-      var seconds = lhs.seconds + rhs.seconds
       var nanoseconds = lhs.nanoseconds + rhs.nanoseconds
-      // Normally will run only once
-      while nanoseconds > 1_000_000_000 {
-        seconds += 1
+      var carry: Int64 = 0
+      if nanoseconds >= 1_000_000_000 {
+        carry = 1
         nanoseconds -= 1_000_000_000
+      }
+      // Saturate rather than trap if the deadline is beyond Int64 seconds.
+      let (partial, overflow1) = lhs.seconds.addingReportingOverflow(rhs.seconds)
+      let (seconds, overflow2) = partial.addingReportingOverflow(carry)
+      if overflow1 || overflow2 {
+        return Timestamp(seconds: Int64.max, nanoseconds: 999_999_999)
       }
       return Timestamp(seconds: seconds, nanoseconds: nanoseconds)
     }
@@ -246,10 +249,6 @@ final class CooperativeExecutor: Executor, @unchecked Sendable {
 #if !$Embedded && !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
 @available(StdlibDeploymentTarget 6.3, *)
 extension CooperativeExecutor: SchedulingExecutor {
-
-  public var asScheduling: (any SchedulingExecutor)? {
-    return self
-  }
 
   func currentTime(clock: _ClockID) -> Timestamp {
     var now: Timestamp = .zero
@@ -273,9 +272,7 @@ extension CooperativeExecutor: SchedulingExecutor {
       let duration = Duration(from: suspendingDuration)
       suspendingWaitQueue.enqueue(job, after: duration)
     } else {
-      clock.enqueue(job, on: self, at: clock.now.advanced(by: delay),
-                    tolerance: tolerance)
-      return
+      fatalError("Sorry, cannot schedule on an unknown clock")
     }
   }
 
@@ -319,10 +316,12 @@ extension CooperativeExecutor: RunLoopExecutor {
         }
       }
 
-      if let toWait {
+      if !runQueue.isEmpty {
+        // There is more to run, so don't wait for a timer
+      } else if let toWait {
         _sleep(seconds: toWait.seconds,
                nanoseconds: toWait.nanoseconds)
-      } else if runQueue.isEmpty {
+      } else {
         // Stop if no more jobs are available
         break
       }

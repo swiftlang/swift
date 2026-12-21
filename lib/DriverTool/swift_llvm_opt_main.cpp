@@ -25,16 +25,11 @@
 #include "swift/Subsystems.h"
 #include "swift/Basic/LLVMInitialize.h"
 #include "swift/AST/IRGenOptions.h"
-#include "swift/LLVMPasses/PassesFwd.h"
 #include "swift/LLVMPasses/Passes.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/TargetParser/Triple.h"
 #include "llvm/Analysis/CallGraph.h"
-#include "llvm/Analysis/CallGraphSCCPass.h"
-#include "llvm/Analysis/LoopPass.h"
-#include "llvm/Analysis/RegionPass.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
-#include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/Bitcode/BitcodeWriterPass.h"
 #include "llvm/CodeGen/CommandFlags.h"
 #include "llvm/CodeGen/TargetPassConfig.h"
@@ -44,29 +39,23 @@
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Passes/PassBuilder.h"
-#include "llvm/Passes/PassPlugin.h"
 #include "llvm/Passes/StandardInstrumentations.h"
+#include "llvm/Plugins/PassPlugin.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/IRPrinter/IRPrintingPasses.h"
 #include "llvm/IRReader/IRReader.h"
-#include "llvm/InitializePasses.h"
-#include "llvm/LinkAllIR.h"
 #include "llvm/LinkAllPasses.h"
 #include "llvm/TargetParser/SubtargetFeature.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/FileSystem.h"
-#include "llvm/Support/ManagedStatic.h"
-#include "llvm/Support/PluginLoader.h"
 #include "llvm/Support/PrettyStackTrace.h"
 #include "llvm/Support/Signals.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/SystemUtils.h"
-#include "llvm/Support/TargetSelect.h"
 #include "llvm/Support/ToolOutputFile.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/TargetParser/Host.h"
-#include "llvm/Transforms/Scalar/LoopPassManager.h"
 
 using namespace swift;
 
@@ -207,7 +196,7 @@ int swift_llvm_opt_main(ArrayRef<const char *> argv, void *MainAddr) {
 
   // Override function attributes based on CPUStr, FeaturesStr, and command line
   // flags.
-  llvm::codegen::setFunctionAttributes(CPUStr, FeaturesStr, *M);
+  llvm::codegen::setFunctionAttributes(*M, CPUStr, FeaturesStr);
 
   if (options.Optimized) {
     IRGenOptions Opts;
@@ -217,7 +206,9 @@ int swift_llvm_opt_main(ArrayRef<const char *> argv, void *MainAddr) {
     // Then perform the optimizations.
     SourceManager SM;
     DiagnosticEngine Diags(SM);
-    performLLVMOptimizations(Opts, Diags, nullptr, M.get(), TM.get(),
+    llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> FS =
+        llvm::vfs::createPhysicalFileSystem();
+    performLLVMOptimizations(Opts, Diags, nullptr, M.get(), TM.get(), FS,
                              &Out->os());
   } else {
     std::string Pipeline = PassPipeline;
@@ -243,7 +234,7 @@ int swift_llvm_opt_main(ArrayRef<const char *> argv, void *MainAddr) {
     // to false above so we shouldn't necessarily need to check whether or not the
     // option has been enabled.
     PTO.LoopUnrolling = true;
-    llvm::PassBuilder PB(TM.get(), PTO, P, &PIC);
+    llvm::PassBuilder PB(M->getContext(), TM.get(), PTO, P, &PIC);
 
     PB.registerPipelineParsingCallback(
                 [ModuleTriple](StringRef Name, llvm::ModulePassManager &PM,
@@ -298,7 +289,10 @@ int swift_llvm_opt_main(ArrayRef<const char *> argv, void *MainAddr) {
         return 1;
       }
     }
-    MPM.addPass(llvm::PrintModulePass(Out.get()->os(), "", false, false));
+    MPM.addPass(llvm::PrintModulePass(Out.get()->os(), "",
+                                      /*ShouldPreserveUseListOrder=*/false,
+                                      /*EmitSummaryIndex=*/false,
+                                      /*ShouldRenumberMetadata=*/true));
     MPM.run(*M, MAM);
   }
 

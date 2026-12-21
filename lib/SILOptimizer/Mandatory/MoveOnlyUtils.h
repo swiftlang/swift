@@ -13,11 +13,14 @@
 #ifndef SWIFT_SILOPTIMIZER_MANDATORY_MOVEONLYUTILS_H
 #define SWIFT_SILOPTIMIZER_MANDATORY_MOVEONLYUTILS_H
 
+#include "swift/SIL/SILValue.h"
+
 namespace swift {
 
 class SILFunction;
 class MarkUnresolvedNonCopyableValueInst;
 class Operand;
+class StructElementAddrInst;
 
 namespace siloptimizer {
 
@@ -38,6 +41,11 @@ namespace noncopyable {
 bool memInstMustConsume(Operand *memOper);
 bool memInstMustReinitialize(Operand *memOper);
 bool memInstMustInitialize(Operand *memOper);
+
+/// If \p operand projects a field out of a copyable struct, returns the
+/// projection. SILGen marks such a field when it's noncopyable, which can only
+/// happen with an imported C++ record.
+StructElementAddrInst *getFieldOfCopyableStruct(SILValue operand);
 
 } // namespace noncopyable
 

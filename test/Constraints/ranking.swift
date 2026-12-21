@@ -1,4 +1,4 @@
-// RUN: %target-swift-emit-silgen -Xllvm -sil-print-types %s -verify -swift-version 5 | %FileCheck %s
+// RUN: %target-swift-emit-silgen -Xllvm -sil-print-types %s -verify -g | %FileCheck %s
 
 protocol P {
   var p: P { get set }
@@ -30,37 +30,51 @@ func genericOverload<T>(_: T?) {}
 func genericOptional<T>(_: T?) {}
 func genericNoOptional<T>(_: T) {}
 
+// CHECK-LABEL: sil [ossa] @main
+
+// We prefer the function when the overloaded var is a use-after-decl.
+func overloadedWithScriptVar1(_ x: Int) {}
+overloadedWithScriptVar1(0)
+// CHECK: function_ref @$s7ranking24overloadedWithScriptVar1yySiF
+let overloadedWithScriptVar1 = { (x: Int) in }
+
+func overloadedWithScriptVar2(_ x: Int) {}
+let overloadedWithScriptVar2 = { (x: Int) in }
+overloadedWithScriptVar2(0)
+// CHECK: [[CLOSURE_ADDR:%[0-9]+]] = global_addr @$s7ranking24overloadedWithScriptVar2yySicvp
+// CHECK: load [copy] [[CLOSURE_ADDR]] {{.*}} loc {{.*}}:[[@LINE-2]]:1
+
 // CHECK-LABEL: sil hidden [ossa] @$s7ranking22propertyVersusFunctionyyAA1P_p_xtAaCRzlF
 func propertyVersusFunction<T : P>(_ p: P, _ t: T) {
-  // CHECK: witness_method $@opened("{{.*}}", any P) Self, #P.p!getter
+  // CHECK: witness_method $@opened({{.*}}, any P) Self, #P.p!getter
   let _ = p.p
-  // CHECK: witness_method $@opened("{{.*}}", any P) Self, #P.p!getter
+  // CHECK: witness_method $@opened({{.*}}, any P) Self, #P.p!getter
   let _: P = p.p
   // CHECK: function_ref @$s7ranking22propertyVersusFunctionyyAA1P_p_xtAaCRzlFyAaC_pcAaC_pcfu_ : $@convention(thin) (@in_guaranteed any P) -> @owned @callee_guaranteed (@in_guaranteed any P) -> ()
   let _: (P) -> () = p.p
-  // CHECK: witness_method $@opened("{{.*}}", any P) Self, #P.p!getter
+  // CHECK: witness_method $@opened({{.*}}, any P) Self, #P.p!getter
   let _: P? = p.p
-  // CHECK: witness_method $@opened("{{.*}}", any P) Self, #P.p!getter
+  // CHECK: witness_method $@opened({{.*}}, any P) Self, #P.p!getter
   let _: Any = p.p
-  // CHECK: witness_method $@opened("{{.*}}", any P) Self, #P.p!getter
+  // CHECK: witness_method $@opened({{.*}}, any P) Self, #P.p!getter
   let _: Any? = p.p
 
-  // CHECK: witness_method $@opened("{{.*}}", any P) Self, #P.p!getter
+  // CHECK: witness_method $@opened({{.*}}, any P) Self, #P.p!getter
   // CHECK: function_ref @$s7ranking15genericOverloadyyxlF
   genericOverload(p.p)
-  // CHECK: witness_method $@opened("{{.*}}", any P) Self, #P.q!getter
+  // CHECK: witness_method $@opened({{.*}}, any P) Self, #P.q!getter
   // CHECK: function_ref @$s7ranking15genericOverloadyyxSglF
   genericOverload(p.q)
-  // CHECK: witness_method $@opened("{{.*}}", any P) Self, #P.p!getter
+  // CHECK: witness_method $@opened({{.*}}, any P) Self, #P.p!getter
   // CHECK: function_ref @$s7ranking15genericOptionalyyxSglF
   genericOptional(p.p)
-  // CHECK: witness_method $@opened("{{.*}}", any P) Self, #P.q!getter
+  // CHECK: witness_method $@opened({{.*}}, any P) Self, #P.q!getter
   // CHECK: function_ref @$s7ranking15genericOptionalyyxSglF
   genericOptional(p.q)
-  // CHECK: witness_method $@opened("{{.*}}", any P) Self, #P.p!getter
+  // CHECK: witness_method $@opened({{.*}}, any P) Self, #P.p!getter
   // CHECK: function_ref @$s7ranking17genericNoOptionalyyxlF
   genericNoOptional(p.p)
-  // CHECK: witness_method $@opened("{{.*}}", any P) Self, #P.q!getter
+  // CHECK: witness_method $@opened({{.*}}, any P) Self, #P.q!getter
   // CHECK: function_ref @$s7ranking17genericNoOptionalyyxlF
   genericNoOptional(p.q)
 
@@ -449,4 +463,106 @@ struct HasIntInit {
 
 func compare_solutions_with_bindings(x: UInt8, y: UInt8) -> HasIntInit {
   return .init(Int(x / numericCast(y)))
+}
+
+// This should pick UnicodeScalar.init(Int) and not one of the other
+// random overloads
+
+// CHECK-LABEL: sil hidden [ossa] @$s7ranking19unicode_scalar_init1sys7UnicodeO6ScalarV_tF : $@convention(thin) (Unicode.Scalar) -> () {
+// CHECK: function_ref @$ss7UnicodeO6ScalarVyADSgSicfC : $@convention(method) (Int, @thin Unicode.Scalar.Type) -> Optional<Unicode.Scalar>
+// CHECK: return
+
+func unicode_scalar_init(s: UnicodeScalar) {
+  if s == UnicodeScalar(0xfe0e) {}
+}
+
+//--------------------------------------------------------------------
+// For loops
+//--------------------------------------------------------------------
+
+// CHECK-LABEL: sil hidden [ossa] @$s7ranking12testForLoopsyyF : $@convention(thin) () -> ()
+func testForLoops() {
+  func foo() -> any Sequence<Int> { [0] }
+  func foo() -> some Sequence<Int> { [0] }
+  func foo() -> [Int] { [0] }
+
+  // CHECK: function_ref @$s7ranking12testForLoopsyyF3fooL1_SaySiGyF : $@convention(thin) () -> @owned Array<Int>
+  for _ in foo() {}
+}
+
+extension Collection {
+  // CHECK-LABEL: sil hidden [ossa] @$sSl7rankingE13testDropFirstyySiF
+  func testDropFirst(_ i: Int) {
+    // These should refer to the default Collection implementation of 'dropFirst'.
+    for _ in self.dropFirst(i) {}
+    // CHECK: function_ref @$sSlsE9dropFirsty11SubSequenceQzSiF : $@convention(method) <τ_0_0 where τ_0_0 : Collection> (Int, @in τ_0_0) -> @out τ_0_0.SubSequence
+
+    // CHECK-LABEL: sil private [closure] [ossa] @$sSl7rankingE13testDropFirstyySiFyycfU_
+    _ = {
+      for _ in self.dropFirst(i) {}
+      // CHECK: function_ref @$sSlsE9dropFirsty11SubSequenceQzSiF : $@convention(method) <τ_0_0 where τ_0_0 : Collection> (Int, @in τ_0_0) -> @out τ_0_0.SubSequence
+    }
+  }
+}
+
+//--------------------------------------------------------------------
+// Broken favoring behavior
+//--------------------------------------------------------------------
+
+// rdar://189932437 - while this should really be ambiguous, we would
+// actually pick the NotEq overload of shouldBeAmbiguous().
+struct Eq: Equatable {}
+struct NotEq {}
+
+func shouldBeAmbiguous() -> Eq? {
+  return nil
+}
+func shouldBeAmbiguous() -> NotEq? {
+  return nil
+}
+
+// CHECK-LABEL: sil hidden [ossa] @$s7ranking23shouldBeAmbiguousCalleryyF : $@convention(thin) () -> () {
+func shouldBeAmbiguousCaller() {
+  // CHECK: function_ref @$s7ranking17shouldBeAmbiguousAA5NotEqVSgyF : $@convention(thin) () -> Optional<NotEq>
+  // CHECK: function_ref @$ss26_OptionalNilComparisonTypeV10nilLiteralAByt_tcfC : $@convention(method) (@thin _OptionalNilComparisonType.Type) -> _OptionalNilComparisonType
+  // CHECK: return
+
+  _ = (shouldBeAmbiguous() != nil)
+}
+
+// https://github.com/swiftlang/swift/issues/93291
+func swiftTestingAmbiguity(_: some CustomStringConvertible) {}
+func swiftTestingAmbiguity(_: some CustomDebugStringConvertible) {}
+func swiftTestingAmbiguity(_: some CustomStringConvertible & CustomDebugStringConvertible) {}
+
+@_disfavoredOverload
+@available(*, deprecated, message: "don't call me!")
+func swiftTestingAmbiguity(_: borrowing some ~Copyable & ~Escapable) {}
+
+// CHECK-LABEL: sil hidden [ossa] @$s7ranking27swiftTestingAmbiguityCalleryyxSgSyRzlF : $@convention(thin) <τ_0_0 where τ_0_0 : StringProtocol> (@in_guaranteed Optional<τ_0_0>) -> () {
+func swiftTestingAmbiguityCaller(_ value: (some StringProtocol)?) {
+  // CHECK: function_ref @$s7ranking21swiftTestingAmbiguityyyxs28CustomDebugStringConvertibleRzlF : $@convention(thin) <τ_0_0 where τ_0_0 : CustomDebugStringConvertible> (@in_guaranteed τ_0_0) -> ()
+  // CHECK: return
+
+  swiftTestingAmbiguity(value)  // no-warning
+}
+
+protocol MaybeProtocol {}
+protocol OtherProtocol {}
+
+extension Optional: MaybeProtocol {}
+extension String: OtherProtocol {}
+
+@_disfavoredOverload
+@available(*, deprecated, message: "don't call me!")
+func brokenOptionalFavoring(_: borrowing some ~Copyable & ~Escapable) {}
+
+func brokenOptionalFavoring(_: some MaybeProtocol) {}
+
+// CHECK-LABEL: sil hidden [ossa] @$s7ranking28brokenOptionalFavoringCalleryyxSglF : $@convention(thin) <T> (@in_guaranteed Optional<T>) -> () {
+func brokenOptionalFavoringCaller<T>(_ x: T?) {
+  // CHECK: function_ref @$s7ranking22brokenOptionalFavoringyyxRi_zRi0_zlF : $@convention(thin) <τ_0_0 where τ_0_0 : ~Copyable, τ_0_0 : ~Escapable> (@in_guaranteed τ_0_0) -> ()
+  // CHECK: return
+
+  brokenOptionalFavoring(x) // expected-warning {{'brokenOptionalFavoring' is deprecated: don't call me!}}
 }

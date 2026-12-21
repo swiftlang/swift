@@ -224,7 +224,7 @@ private:
   template <typename T>
   T *getNodeAs(ASTNodeTy Node) const {
     using base = typename base_type<T>::type*;
-    return dyn_cast_or_null<T>(Node.getPointer().dyn_cast<base>());
+    return dyn_cast_or_null<T>(dyn_cast_if_present<base>(Node.getPointer()));
   }
 
   template <typename T>
@@ -438,13 +438,13 @@ public:
     // remove the bit stolen by ASTNodeTy from the underlying ASTNode pointer.
     auto primaryNode = getPrimaryASTNode().getPointer();
 
-    if (auto *stmt = primaryNode.dyn_cast<Stmt *>())
+    if (auto *stmt = dyn_cast_if_present<Stmt *>(primaryNode))
       return {stmt};
-    if (auto *expr = primaryNode.dyn_cast<Expr *>())
+    if (auto *expr = dyn_cast_if_present<Expr *>(primaryNode))
       return {expr};
-    if (auto *decl = primaryNode.dyn_cast<Decl *>())
+    if (auto *decl = dyn_cast_if_present<Decl *>(primaryNode))
       return {decl};
-    if (auto *pattern = primaryNode.dyn_cast<Pattern *>())
+    if (auto *pattern = dyn_cast_if_present<Pattern *>(primaryNode))
       return {pattern};
 
     return ASTNode();
@@ -458,7 +458,7 @@ public:
 
   /// Heuristic to detect the fake source locations generated for synthesized
   /// conformances.
-  bool isSynthesizedAST() {
+  bool isSynthesizedAST() const {
     return isASTNode() && getSourceLoc().isInvalid();
   }
 
@@ -502,6 +502,8 @@ public:
       return false;
 
     if (isFilenameAndLocation()) {
+      if (R.isNull())
+        return false;
       assert(R.isFilenameAndLocation());
       return *getFilenameAndLocation() == *R.getFilenameAndLocation();
     }

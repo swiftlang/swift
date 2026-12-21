@@ -1,5 +1,7 @@
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values %s
 
-// RUN: %target-swift-emit-silgen -Xllvm -sil-print-types -module-name optional %s | %FileCheck %s
+// RUN: %target-swift-emit-silgen -Xllvm -sil-print-types -module-name optional %s | %FileCheck %s --check-prefixes=CHECK,SWIFT5
+// RUN: %target-swift-emit-silgen -Xllvm -sil-print-types -module-name optional %s -language-mode 4 | %FileCheck %s --check-prefixes=CHECK,SWIFT4
 
 func testCall(_ f: (() -> ())?) {
   f?()
@@ -46,7 +48,7 @@ func testAddrOnlyCallResult<T>(_ f: (() -> T)?) {
 // CHECK-NEXT: cond_br [[HASVALUE]], bb1, bb3
 //   If so, pull out the value...
 // CHECK:    bb1:
-// CHECK-NEXT: [[T1:%.*]] = unchecked_take_enum_data_addr [[READ]]
+// CHECK-NEXT: [[T1:%.*]] = unchecked_inplace_enum_data_addr [[READ]]
 // CHECK-NEXT: [[T0:%.*]] = load [copy] [[T1]]
 // CHECK-NEXT: end_access [[READ]]
 //   ...evaluate the rest of the suffix...
@@ -58,11 +60,14 @@ func testAddrOnlyCallResult<T>(_ f: (() -> T)?) {
 // CHECK-NEXT: br bb2
 //   Continuation block.
 // CHECK:    bb2
+// CHECK-NEXT: end_formal_scope
 // CHECK-NEXT: end_borrow [[X_LIFETIME]]
 // CHECK-NEXT: destroy_value [[X]]
+// CHECK-NEXT: end_formal_scope
 // CHECK-NEXT: end_borrow [[F_LIFETIME]]
 // CHECK-NEXT: destroy_value [[F]]
 // CHECK-NOT: destroy_value %0
+// CHECK-NEXT: end_formal_scope
 // CHECK-NEXT: [[T0:%.*]] = tuple ()
 // CHECK-NEXT: return [[T0]] : $()
 
@@ -83,7 +88,7 @@ func wrap_then_unwrap<T>(_ x: T) -> T {
   // CHECK: [[FAIL]]:
   // CHECK:   unreachable
   // CHECK: [[OK]]:
-  // CHECK:   unchecked_take_enum_data_addr
+  // CHECK:   unchecked_inplace_enum_data_addr
   return wrap(x)!
 }
 
@@ -167,13 +172,17 @@ func implicit_iuo_unwrap_sourceLocation(_ value: Int!) {
 // CHECK:  bb0:
 // CHECK:    [[MEM:%.*]] = alloc_stack $Any
 // CHECK:    [[ADDR:%.*]] = init_existential_addr [[MEM]] : $*Any, $Optional<Int>
-// CHECK:    [[PAYLOAD_ADDR:%.*]] = init_enum_data_addr [[ADDR]] : $*Optional<Int>, #Optional.some!enumelt
-// CHECK:    [[CLOSURE:%.*]] = function_ref @$s8optional0A20_to_existential_castyyFSiyKXEfU_ : $@convention(thin) () -> (Int, @error any Error)
-// CHECK:    try_apply [[CLOSURE]]() : $@convention(thin) () -> (Int, @error any Error), normal bb1, error bb3
+// SWIFT5:    [[CLOSURE:%.*]] = function_ref @$s8optional0A20_to_existential_castyyFSiSgyKXEfU_ : $@convention(thin) () -> (Optional<Int>, @error any Error)
+// SWIFT5:    try_apply [[CLOSURE]]() : $@convention(thin) () -> (Optional<Int>, @error any Error), normal bb1, error bb3
+// SWIFT4:    [[PAYLOAD_ADDR:%.*]] = init_enum_data_addr [[ADDR]] : $*Optional<Int>, #Optional.some!enumelt
+// SWIFT4:    [[CLOSURE:%.*]] = function_ref @$s8optional0A20_to_existential_castyyFSiyKXEfU_ : $@convention(thin) () -> (Int, @error any Error)
+// SWIFT4:    try_apply [[CLOSURE]]() : $@convention(thin) () -> (Int, @error any Error), normal bb1, error bb3
 
-// CHECK:  bb1([[RESULT:%.*]] : $Int):
-// CHECK:    store [[RESULT]] to [trivial] [[PAYLOAD_ADDR]] : $*Int
-// CHECK:    inject_enum_addr [[ADDR]] : $*Optional<Int>, #Optional.some!enumelt
+// SWIFT5:  bb1([[RESULT:%.*]] : $Optional<Int>):
+// SWIFT5:    store [[RESULT]] to [trivial] [[ADDR]] : $*Optional<Int>
+// SWIFT4:  bb1([[RESULT:%.*]] : $Int):
+// SWIFT4:    store [[RESULT]] to [trivial] [[PAYLOAD_ADDR]] : $*Int
+// SWIFT4:    inject_enum_addr [[ADDR]] : $*Optional<Int>, #Optional.some!enumelt
 // CHECK:    br bb2
 
 // CHECK:      bb2:
@@ -194,13 +203,17 @@ func optional_to_existential_cast() {
 // CHECK-LABEL: sil hidden [ossa] @$s8optional0A29_to_existential_cast_RETURNEDypyF : $@convention(thin) () -> @out Any {
 // CHECK:  bb0([[MEM:%.*]] : $*Any):
 // CHECK:    [[ADDR:%.*]] = init_existential_addr [[MEM]] : $*Any, $Optional<Int>
-// CHECK:    [[PAYLOAD_ADDR:%.*]] = init_enum_data_addr [[ADDR]] : $*Optional<Int>, #Optional.some!enumelt
-// CHECK:    [[CLOSURE:%.*]] = function_ref @$s8optional0A29_to_existential_cast_RETURNEDypyFSiyKXEfU_ : $@convention(thin) () -> (Int, @error any Error)
-// CHECK:    try_apply [[CLOSURE]]() : $@convention(thin) () -> (Int, @error any Error), normal bb1, error bb3
+// SWIFT5:    [[CLOSURE:%.*]] = function_ref @$s8optional0A29_to_existential_cast_RETURNEDypyFSiSgyKXEfU_ : $@convention(thin) () -> (Optional<Int>, @error any Error)
+// SWIFT5:    try_apply [[CLOSURE]]() : $@convention(thin) () -> (Optional<Int>, @error any Error), normal bb1, error bb3
+// SWIFT4:    [[PAYLOAD_ADDR:%.*]] = init_enum_data_addr [[ADDR]] : $*Optional<Int>, #Optional.some!enumelt
+// SWIFT4:    [[CLOSURE:%.*]] = function_ref @$s8optional0A29_to_existential_cast_RETURNEDypyFSiyKXEfU_ : $@convention(thin) () -> (Int, @error any Error)
+// SWIFT4:    try_apply [[CLOSURE]]() : $@convention(thin) () -> (Int, @error any Error), normal bb1, error bb3
 
-// CHECK:  bb1([[RESULT:%.*]] : $Int):
-// CHECK:    store [[RESULT]] to [trivial] [[PAYLOAD_ADDR]] : $*Int
-// CHECK:    inject_enum_addr [[ADDR]] : $*Optional<Int>, #Optional.some!enumelt
+// SWIFT5:  bb1([[RESULT:%.*]] : $Optional<Int>):
+// SWIFT5:    store [[RESULT]] to [trivial] [[ADDR]] : $*Optional<Int>
+// SWIFT4:  bb1([[RESULT:%.*]] : $Int):
+// SWIFT4:    store [[RESULT]] to [trivial] [[PAYLOAD_ADDR]] : $*Int
+// SWIFT4:    inject_enum_addr [[ADDR]] : $*Optional<Int>, #Optional.some!enumelt
 // CHECK:    br bb2
 
 // CHECK:      bb2:

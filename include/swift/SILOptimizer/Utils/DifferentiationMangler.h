@@ -44,13 +44,11 @@ public:
   std::string mangleDerivativeFunctionSubsetParametersThunk(
       StringRef originalName, CanType toType,
       AutoDiffDerivativeFunctionKind linearMapKind,
-      IndexSubset *fromParamIndices, IndexSubset *fromResultIndices,
-      IndexSubset *toParamIndices);
+      const AutoDiffConfig &fromContig, const AutoDiffConfig &toConfig);
   /// Returns the mangled name for a linear map subset parameters thunk.
   std::string mangleLinearMapSubsetParametersThunk(
       CanType fromType, AutoDiffLinearMapKind linearMapKind,
-      IndexSubset *fromParamIndices, IndexSubset *fromResultIndices,
-      IndexSubset *toParamIndices);
+      const AutoDiffConfig &fromContig, const AutoDiffConfig &toConfig);
 };
 
 } // end namespace Mangle

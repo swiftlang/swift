@@ -1,39 +1,39 @@
 // REQUIRES: swift_swift_parser, executable_test
 
 // RUN: %empty-directory(%t)
-// RUN: %host-build-swift -swift-version 5 -emit-library -o %t/%target-library-name(MacroDefinition) -module-name=MacroDefinition %S/Inputs/syntax_macro_definitions.swift
+// RUN: %host-build-swift -emit-library -o %t/%target-library-name(MacroDefinition) -module-name=MacroDefinition %S/Inputs/syntax_macro_definitions.swift
 
 // Diagnostics testing
-// RUN: %target-typecheck-verify-swift -verify-ignore-unrelated -swift-version 5 -load-plugin-library %t/%target-library-name(MacroDefinition) -module-name MacroUser -DTEST_DIAGNOSTICS
+// RUN: %target-typecheck-verify-swift -verify-ignore-unrelated -load-plugin-library %t/%target-library-name(MacroDefinition) -module-name MacroUser -DTEST_DIAGNOSTICS
 
 // Diagnostics testing by importing macros from a module
-// RUN: %target-swift-frontend -swift-version 5 -emit-module -o %t/freestanding_macro_library.swiftmodule %S/Inputs/freestanding_macro_library.swift -module-name freestanding_macro_library -load-plugin-library %t/%target-library-name(MacroDefinition)
-// RUN: %target-swift-frontend -swift-version 5 -emit-module -o %t/freestanding_macro_library_2.swiftmodule %S/Inputs/freestanding_macro_library_2.swift -module-name freestanding_macro_library_2 -load-plugin-library %t/%target-library-name(MacroDefinition) -I %t
+// RUN: %target-swift-frontend -emit-module -o %t/freestanding_macro_library.swiftmodule %S/Inputs/freestanding_macro_library.swift -module-name freestanding_macro_library -load-plugin-library %t/%target-library-name(MacroDefinition)
+// RUN: %target-swift-frontend -emit-module -o %t/freestanding_macro_library_2.swiftmodule %S/Inputs/freestanding_macro_library_2.swift -module-name freestanding_macro_library_2 -load-plugin-library %t/%target-library-name(MacroDefinition) -I %t
 
-// RUN: %target-typecheck-verify-swift -verify-ignore-unrelated -swift-version 5 -load-plugin-library %t/%target-library-name(MacroDefinition) -module-name MacroUser -DTEST_DIAGNOSTICS -I %t -DIMPORT_MACRO_LIBRARY
+// RUN: %target-typecheck-verify-swift -verify-ignore-unrelated -load-plugin-library %t/%target-library-name(MacroDefinition) -module-name MacroUser -DTEST_DIAGNOSTICS -I %t -DIMPORT_MACRO_LIBRARY
 
-// RUN: not %target-swift-frontend -swift-version 5 -typecheck -load-plugin-library %t/%target-library-name(MacroDefinition) -module-name MacroUser -DTEST_DIAGNOSTICS -serialize-diagnostics-path %t/macro_expand.dia %s -emit-macro-expansion-files no-diagnostics -Rmacro-loading > %t/macro-printing.txt
+// RUN: not %target-swift-frontend -typecheck -load-plugin-library %t/%target-library-name(MacroDefinition) -module-name MacroUser -DTEST_DIAGNOSTICS -serialize-diagnostics-path %t/macro_expand.dia %s -emit-macro-expansion-files no-diagnostics -Rmacro-loading > %t/macro-printing.txt
 // RUN: c-index-test -read-diagnostics %t/macro_expand.dia 2>&1 | %FileCheck -check-prefix CHECK-DIAGS -dump-input=always %s
 
 // RUN: %FileCheck %s  --check-prefix CHECK-MACRO-PRINTED < %t/macro-printing.txt
 
-// RUN: not %target-swift-frontend -swift-version 5 -typecheck -diagnostic-style=swift -load-plugin-library %t/%target-library-name(MacroDefinition)  -module-name MacroUser -DTEST_DIAGNOSTICS %s > %t/pretty-macro-diagnostics.txt 2>&1
+// RUN: not %target-swift-frontend -typecheck -diagnostic-style=swift -load-plugin-library %t/%target-library-name(MacroDefinition)  -module-name MacroUser -DTEST_DIAGNOSTICS %s > %t/pretty-macro-diagnostics.txt 2>&1
 // RUN: %FileCheck %s --check-prefix PRETTY-DIAGS < %t/pretty-macro-diagnostics.txt
 
 // Debug info SIL testing
-// RUN: %target-swift-frontend -swift-version 5 -emit-sil -load-plugin-library %t/%target-library-name(MacroDefinition) %s -module-name MacroUser -o - -g | %FileCheck --check-prefix CHECK-SIL %s
+// RUN: %target-swift-frontend -emit-sil -load-plugin-library %t/%target-library-name(MacroDefinition) %s -module-name MacroUser -o - -g | %FileCheck --check-prefix CHECK-SIL %s
 
 // Debug info IR testing
-// RUN: %target-swift-frontend -swift-version 5 -dwarf-version=4 -emit-ir -load-plugin-library %t/%target-library-name(MacroDefinition) %s -module-name MacroUser -o - -g | %FileCheck --check-prefix CHECK-IR-DWARF4 %s
-// RUN: %target-swift-frontend -swift-version 5 -dwarf-version=5 -emit-ir -load-plugin-library %t/%target-library-name(MacroDefinition) %s -module-name MacroUser -o - -g | %FileCheck --check-prefix CHECK-IR %s
+// RUN: %target-swift-frontend -dwarf-version=4 -emit-ir -load-plugin-library %t/%target-library-name(MacroDefinition) %s -module-name MacroUser -o - -g | %FileCheck --check-prefix CHECK-IR-DWARF4 %s
+// RUN: %target-swift-frontend -dwarf-version=5 -emit-ir -load-plugin-library %t/%target-library-name(MacroDefinition) %s -module-name MacroUser -o - -g | %FileCheck --check-prefix CHECK-IR %s
 
 // Execution testing
-// RUN: %target-build-swift -swift-version 5 -g -load-plugin-library %t/%target-library-name(MacroDefinition) %s -o %t/main -module-name MacroUser -Xfrontend -emit-dependencies-path -Xfrontend %t/main.d -Xfrontend -emit-reference-dependencies-path -Xfrontend %t/main.swiftdeps
+// RUN: %target-build-swift -no-explicit-module-build -g -load-plugin-library %t/%target-library-name(MacroDefinition) %s -o %t/main -module-name MacroUser -Xfrontend -emit-dependencies-path -Xfrontend %t/main.d -Xfrontend -emit-reference-dependencies-path -Xfrontend %t/main.swiftdeps
 // RUN: %target-codesign %t/main
 // RUN: %target-run %t/main | %FileCheck %s
 
 // Plugin search path and loaded module trace testing
-// RUN: %target-swift-frontend -swift-version 5 -emit-sil -plugin-path %t %s -module-name MacroUser -emit-loaded-module-trace -o %t/loaded_module_trace
+// RUN: %target-swift-frontend -emit-sil -plugin-path %t %s -module-name MacroUser -emit-loaded-module-trace -o %t/loaded_module_trace
 // RUN: %FileCheck -check-prefix=CHECK-MODULE-TRACE %s < %t/loaded_module_trace.trace.json
 
 // CHECK-MODULE-TRACE: {{libMacroDefinition.dylib|libMacroDefinition.so|MacroDefinition.dll}}
@@ -610,10 +610,103 @@ func testLocalVarsFromDeclarationMacros() {
 
 // Variadic macro
 @freestanding(declaration, names: arbitrary) macro emptyDecl(_: String...) = #externalMacro(module: "MacroDefinition", type: "EmptyDeclarationMacro")
+@freestanding(declaration, names: named(macroRequirement())) macro protocolRequirement() = #externalMacro(module: "MacroDefinition", type: "ProtocolRequirementMacro")
+@freestanding(declaration, names: named(MacroAssociatedType), named(makeMacroAssociatedValue())) macro protocolAssociatedType() = #externalMacro(module: "MacroDefinition", type: "ProtocolAssociatedTypeMacro")
+@attached(peer, names: named(peerRequirement)) macro PeerProtocolRequirement() = #externalMacro(module: "MacroDefinition", type: "PeerProtocolRequirementMacro")
+@attached(member, names: named(memberRequirement)) macro MemberProtocolRequirement() = #externalMacro(module: "MacroDefinition", type: "MemberProtocolRequirementMacro")
 
 struct TakesVariadic {
   #emptyDecl("foo", "bar")
 }
+
+protocol HasEmptyDeclarationMacro {
+  #emptyDecl("protocol")
+}
+
+protocol HasMacroRequirement {
+  #protocolRequirement() // expected-note {{in expansion of macro 'protocolRequirement' here}}
+  /*
+  expected-expansion@-2:3 {{
+    expected-note@1:6 {{protocol requires function 'macroRequirement()' with type '() -> Int'}}
+  }}
+  */
+}
+
+struct SatisfiesMacroRequirement: HasMacroRequirement {
+  func macroRequirement() -> Int { 88791 }
+}
+
+#if TEST_DIAGNOSTICS
+struct MissingMacroRequirement: HasMacroRequirement {}
+// expected-error@-1 {{type 'MissingMacroRequirement' does not conform to protocol 'HasMacroRequirement'}}
+// expected-note@-2 {{add stubs for conformance}}
+#endif
+
+func callMacroRequirement(_ value: any HasMacroRequirement) -> Int {
+  value.macroRequirement()
+}
+
+// CHECK: 88791
+print(callMacroRequirement(SatisfiesMacroRequirement()))
+
+protocol HasMacroAssociatedType {
+  #protocolAssociatedType() // expected-note {{in expansion of macro 'protocolAssociatedType' here}}
+  /*
+  expected-expansion@-2:3 {{
+    expected-note@1:16 {{protocol requires nested type 'MacroAssociatedType'}}
+  }}
+  */
+}
+
+struct InfersMacroAssociatedType: HasMacroAssociatedType {
+  func makeMacroAssociatedValue() -> String { "macro-associated" }
+}
+
+#if TEST_DIAGNOSTICS
+struct MissingMacroAssociatedType: HasMacroAssociatedType {}
+// expected-error@-1 {{type 'MissingMacroAssociatedType' does not conform to protocol 'HasMacroAssociatedType'}}
+// expected-note@-2 {{add stubs for conformance}}
+#endif
+
+func callMacroAssociatedType<T: HasMacroAssociatedType>(
+  _ value: T
+) -> T.MacroAssociatedType {
+  value.makeMacroAssociatedValue()
+}
+
+// CHECK: macro-associated
+print(callMacroAssociatedType(InfersMacroAssociatedType()))
+
+protocol HasPeerMacroRequirement {
+  @PeerProtocolRequirement func peerBaseRequirement() -> Int
+}
+
+struct SatisfiesPeerMacroRequirement: HasPeerMacroRequirement {
+  func peerBaseRequirement() -> Int { 88792 }
+  func peerRequirement() -> Int { 88793 }
+}
+
+func callPeerMacroRequirement(_ value: any HasPeerMacroRequirement) -> Int {
+  value.peerRequirement()
+}
+
+// CHECK: 88793
+print(callPeerMacroRequirement(SatisfiesPeerMacroRequirement()))
+
+@MemberProtocolRequirement
+protocol HasMemberMacroRequirement {
+}
+
+struct SatisfiesMemberMacroRequirement: HasMemberMacroRequirement {
+  func memberRequirement() -> Int { 88794 }
+}
+
+func callMemberMacroRequirement(_ value: any HasMemberMacroRequirement) -> Int {
+  value.memberRequirement()
+}
+
+// CHECK: 88794
+print(callMemberMacroRequirement(SatisfiesMemberMacroRequirement()))
 
 // Funkiness with static functions introduced via macro expansions.
 @freestanding(declaration, names: named(foo())) public macro staticFooFunc() = #externalMacro(module: "MacroDefinition", type: "StaticFooFuncMacro")
@@ -785,19 +878,22 @@ func testPropertyWrapperMacro() {
 // Test that macros can't be used in @abi
 
 struct ABIAttrWithFreestandingMacro1 {
-  // expected-error@+1 {{cannot use pound literal in '@abi'}}
+  // expected-cparser-error@+2 {{cannot use pound literal in '@abi'}}
+  // expected-astgen-error@+1 {{macro expansion is not permitted as ABI-providing declaration}}
   @abi(#varValue)
   #varValue
   // expected-note@-1 {{in expansion of macro 'varValue' here}}
   /*
   expected-expansion@-3:3 {{
-    expected-error@2:6{{cannot use pound literal in '@abi'}}
+    expected-cparser-error@3:6{{cannot use pound literal in '@abi'}}
+    expected-astgen-error@3:6{{macro expansion is not permitted as ABI-providing declaration}}
   }}
   */
 }
 
 struct ABIAttrWithFreestandingMacro2 {
-  // expected-error@+1 {{cannot use pound literal in '@abi'}}
+  // expected-cparser-error@+2 {{cannot use pound literal in '@abi'}}
+  // expected-astgen-error@+1 {{macro expansion is not permitted as ABI-providing declaration}}
   @abi(#varValue)
   var value: Int { 0 }
 }

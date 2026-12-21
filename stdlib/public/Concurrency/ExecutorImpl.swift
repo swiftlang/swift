@@ -22,6 +22,7 @@ import Swift
 
 @available(SwiftStdlib 6.2, *)
 @_silgen_name("swift_task_asyncMainDrainQueueImpl")
+@diagnose(UselessAvailabilityCheck, as: ignored)
 internal func drainMainQueue() {
   #if !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
   if #available(StdlibDeploymentTarget 6.3, *) {
@@ -37,10 +38,12 @@ internal func drainMainQueue() {
 
 @available(SwiftStdlib 6.2, *)
 @_silgen_name("swift_task_donateThreadToGlobalExecutorUntilImpl")
+@diagnose(UselessAvailabilityCheck, as: ignored)
 internal func donateToGlobalExecutor(
   condition: @convention(c) (_ ctx: UnsafeMutableRawPointer) -> CBool,
   context: UnsafeMutableRawPointer
 ) {
+  #if !$Embedded
   if #available(StdlibDeploymentTarget 6.3, *) {
     if let runnableExecutor = Task.defaultExecutor as? RunLoopExecutor {
       try! runnableExecutor.runUntil { unsafe Bool(condition(context)) }
@@ -50,20 +53,39 @@ internal func donateToGlobalExecutor(
   } else {
     fatalError("this should never happen")
   }
+  #else
+  fatalError("Global executor does not support thread donation")
+  #endif
 }
 
 @available(SwiftStdlib 6.2, *)
 @_silgen_name("swift_task_getMainExecutorImpl")
+@diagnose(UselessAvailabilityCheck, as: ignored)
 internal func getMainExecutor() -> UnownedSerialExecutor {
   if #available(StdlibDeploymentTarget 6.3, *) {
+    #if $Embedded
+    if _isMainEnqueueReplaced() {
+      return unsafe EmbeddedMainExecutor.shared.asUnownedSerialExecutor()
+    }
+    #endif
     return unsafe _getMainExecutorAsSerialExecutor()
   } else {
     fatalError("this should never happen")
   }
 }
 
+#if $Embedded
+/// Returns `true` when a linked executor defines
+/// `_swift_concurrency_enqueueMainExecutor`.
+@available(StdlibDeploymentTarget 6.3, *)
+@_silgen_name("swift_task_isMainEnqueueReplaced")
+internal func _isMainEnqueueReplaced() -> Bool
+#endif
+
 @available(SwiftStdlib 6.2, *)
 @_silgen_name("swift_task_enqueueMainExecutorImpl")
+@diagnose(UselessAvailabilityCheck, as: ignored)
+@diagnose(DeprecatedDeclaration, as: ignored)
 internal func enqueueOnMainExecutor(job unownedJob: UnownedJob) {
   #if !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
   if #available(StdlibDeploymentTarget 6.3, *) {
@@ -78,6 +100,7 @@ internal func enqueueOnMainExecutor(job unownedJob: UnownedJob) {
 
 @available(SwiftStdlib 6.2, *)
 @_silgen_name("swift_task_enqueueGlobalImpl")
+@diagnose(UselessAvailabilityCheck, as: ignored)
 internal func enqueueOnGlobalExecutor(job unownedJob: UnownedJob) {
   if #available(StdlibDeploymentTarget 6.3, *) {
     Task.defaultExecutor.enqueue(unownedJob)
@@ -89,6 +112,7 @@ internal func enqueueOnGlobalExecutor(job unownedJob: UnownedJob) {
 #if !$Embedded
 @available(SwiftStdlib 6.2, *)
 @_silgen_name("swift_task_enqueueGlobalWithDelayImpl")
+@diagnose(UselessAvailabilityCheck, as: ignored)
 internal func enqueueOnGlobalExecutor(delay: CUnsignedLongLong,
                                       job unownedJob: UnownedJob) {
   #if !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
@@ -106,6 +130,7 @@ internal func enqueueOnGlobalExecutor(delay: CUnsignedLongLong,
 
 @available(SwiftStdlib 6.2, *)
 @_silgen_name("swift_task_enqueueGlobalWithDeadlineImpl")
+@diagnose(UselessAvailabilityCheck, as: ignored)
 internal func enqueueOnGlobalExecutor(seconds: CLongLong,
                                       nanoseconds: CLongLong,
                                       leewaySeconds: CLongLong,
@@ -113,21 +138,26 @@ internal func enqueueOnGlobalExecutor(seconds: CLongLong,
                                       clock: CInt,
                                       job unownedJob: UnownedJob) {
   #if !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
-  let delay = Duration.seconds(seconds) + Duration.nanoseconds(nanoseconds)
-  let leeway = Duration.seconds(leewaySeconds) + Duration.nanoseconds(leewayNanoseconds)
+  // The deadline is an absolute time on `clock`, so schedule it as one.
+  let deadline = Duration(_seconds: seconds, nanoseconds: nanoseconds)
+
+  // A negative tolerance means that none was specified.
+  let leeway: Duration? = leewayNanoseconds < 0 ? nil
+    : Duration.seconds(leewaySeconds) + Duration.nanoseconds(leewayNanoseconds)
+
   if #available(StdlibDeploymentTarget 6.3, *) {
     switch clock {
       case _ClockID.suspending.rawValue:
         Task.defaultExecutor.asSchedulingExecutor!.enqueue(
           ExecutorJob(unownedJob),
-          after: delay,
+          at: SuspendingClock.Instant(_value: deadline),
           tolerance: leeway,
           clock: .suspending
         )
       case _ClockID.continuous.rawValue:
         Task.defaultExecutor.asSchedulingExecutor!.enqueue(
           ExecutorJob(unownedJob),
-          after: delay,
+          at: ContinuousClock.Instant(_value: deadline),
           tolerance: leeway,
           clock: .continuous
         )

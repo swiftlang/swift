@@ -15,10 +15,8 @@
 #include "Explosion.h"
 #include "GenEnum.h"
 #include "IRGenModule.h"
-#include "swift/Basic/Assertions.h"
 
 #include <algorithm>
-#include <map>
 
 using namespace swift;
 using namespace irgen;
@@ -26,19 +24,19 @@ using namespace irgen;
 // FIXME: Everything here brazenly assumes little-endian-ness.
 
 static llvm::Value *forcePayloadValue(EnumPayload::LazyValue &value) {
-  if (auto v = value.dyn_cast<llvm::Value *>())
+  if (auto v = dyn_cast<llvm::Value *>(value))
     return v;
-  
-  auto null = llvm::Constant::getNullValue(value.dyn_cast<llvm::Type*>());
+
+  auto null = llvm::Constant::getNullValue(dyn_cast<llvm::Type *>(value));
   value = null;
   return null;
 }
 
 static llvm::Type *getPayloadType(EnumPayload::LazyValue value) {
-  if (auto t = value.dyn_cast<llvm::Type *>())
+  if (auto t = dyn_cast<llvm::Type *>(value))
     return t;
-  
-  return value.dyn_cast<llvm::Value *>()->getType();
+
+  return dyn_cast<llvm::Value *>(value)->getType();
 }
 
 // Clear bits starting from the most significant until the number
@@ -126,6 +124,22 @@ void EnumPayload::insertValue(IRGenModule &IGM,
                               unsigned payloadOffset) {
   auto &DL = IGM.DataLayout;
 
+  // Fast path: a single pointer-typed payload element (the `.none == null`
+  // optional-reference representation) stores the value directly. The integer
+  // scatter machinery below assumes integer payload values, so handle the
+  // pointer element here and keep the value pointer-typed.
+  if (payloadOffset == 0 && PayloadValues.size() == 1) {
+    auto *storedTy = getPayloadType(PayloadValues.front());
+    if (storedTy->isPointerTy() &&
+        DL.getTypeSizeInBits(storedTy) ==
+            DL.getTypeSizeInBits(value->getType())) {
+      if (value->getType() != storedTy)
+        value = builder.CreateBitOrPointerCast(value, storedTy);
+      PayloadValues.front() = value;
+      return;
+    }
+  }
+
   // Create a mask for the value we are going to insert.
   auto type = value->getType();
   auto payloadSize = getAllocSizeInBits(DL);
@@ -138,6 +152,21 @@ void EnumPayload::insertValue(IRGenModule &IGM,
 llvm::Value *EnumPayload::extractValue(IRGenFunction &IGF, llvm::Type *type,
                                        unsigned payloadOffset) const {
   auto &DL = IGF.IGM.DataLayout;
+
+  // Fast path: a single pointer-typed payload element (the `.none == null`
+  // optional-reference representation) yields the value directly. The integer
+  // gather machinery below assumes integer payload values, so handle the
+  // pointer element here.
+  if (payloadOffset == 0 && PayloadValues.size() == 1) {
+    auto *storedTy = getPayloadType(PayloadValues.front());
+    if (storedTy->isPointerTy() &&
+        DL.getTypeSizeInBits(storedTy) == DL.getTypeSizeInBits(type)) {
+      auto *v = forcePayloadValue(PayloadValues.front());
+      if (v->getType() != type)
+        v = IGF.Builder.CreateBitOrPointerCast(v, type);
+      return v;
+    }
+  }
 
   // Create a mask for the value we are going to extract.
   auto payloadSize = getAllocSizeInBits(DL);
@@ -538,7 +567,7 @@ void EnumPayload::emitScatterBits(IRGenModule &IGM,
     auto partValue = irgen::emitScatterBits(IGM, builder, partMask, value, offset);
 
     // If necessary OR with the existing value.
-    if (auto existingValue = pv.dyn_cast<llvm::Value*>()) {
+    if (auto existingValue = dyn_cast<llvm::Value *>(pv)) {
       if (partType != partValue->getType()) {
         existingValue = builder.CreateBitOrPointerCast(existingValue,
                                                  partValue->getType());
@@ -580,7 +609,7 @@ EnumPayload::emitGatherSpareBits(IRGenFunction &IGF,
   llvm::Value *spareBitValue = nullptr;
   for (auto &pv : PayloadValues) {
     // If this value is zero, it has nothing to add to the spare bits.
-    auto v = pv.dyn_cast<llvm::Value*>();
+    auto v = dyn_cast<llvm::Value *>(pv);
     if (!v) {
       spareBitReader.skip(DL.getTypeSizeInBits(cast<llvm::Type *>(pv)));
       continue;
@@ -601,6 +630,13 @@ EnumPayload::emitGatherSpareBits(IRGenFunction &IGF,
     unsigned offset = usedBits;
     if (DL.isBigEndian()) {
       offset = bitWidth - usedBits - numBitsInPart;
+    }
+    // emitGatherBits operates on integers, so cast a pointer-typed payload
+    // element (the `.none == null` optional-reference representation) to an
+    // integer of the same width first.
+    if (!isa<llvm::IntegerType>(v->getType())) {
+      auto *intTy = llvm::IntegerType::get(C, size);
+      v = IGF.Builder.CreateBitOrPointerCast(v, intTy);
     }
     // Get the spare bits from this part.
     auto bits = irgen::emitGatherBits(IGF, spareBitsPart,
@@ -637,7 +673,7 @@ void EnumPayload::print(llvm::raw_ostream &OS) {
     OS << '\n';
   }
   for (LazyValue pv : PayloadValues) {
-    if (auto *v = pv.dyn_cast<llvm::Value*>()) {
+    if (auto *v = dyn_cast<llvm::Value *>(pv)) {
       OS << "value: ";
       v->print(OS);
       OS << '\n';

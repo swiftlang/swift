@@ -203,11 +203,21 @@ public protocol Strideable<Stride>: Comparable {
 }
 
 extension Strideable {
+  /// Returns a Boolean value that indicates whether the first value is less than the second.
+  ///
+  /// - Parameters:
+  ///   - x: The first value to compare.
+  ///   - y: The second value to compare.
   @inlinable
   public static func < (x: Self, y: Self) -> Bool {
     return x.distance(to: y) > 0
   }
 
+  /// Returns a Boolean value that indicates whether two values are equal.
+  ///
+  /// - Parameters:
+  ///   - x: A value to compare.
+  ///   - y: Another value to compare.
   @inlinable
   public static func == (x: Self, y: Self) -> Bool {
     return x.distance(to: y) == 0
@@ -225,7 +235,7 @@ extension Strideable {
 }
 
 extension Strideable where Self: FixedWidthInteger & SignedInteger {
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public static func _step(
     after current: (index: Int?, value: Self),
     from start: Self, by distance: Self.Stride
@@ -243,7 +253,7 @@ extension Strideable where Self: FixedWidthInteger & SignedInteger {
 }
 
 extension Strideable where Self: FixedWidthInteger & UnsignedInteger {
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public static func _step(
     after current: (index: Int?, value: Self),
     from start: Self, by distance: Self.Stride
@@ -285,6 +295,33 @@ extension Strideable where Self: FloatingPoint, Self == Stride {
       return (i + 1, start.addingProduct(Stride(i + 1), distance))
     }
     return (nil, current.value.advanced(by: distance))
+  }
+}
+
+extension Strideable {
+  @export(implementation)
+  internal mutating func _advance(
+    by distance: inout Stride, limitedBy limit: Self
+  ) {
+    if distance >= 0 {
+      guard limit >= self else {
+        self = self.advanced(by: distance)
+        distance = 0
+        return
+      }
+      let d = Swift.min(distance, self.distance(to: limit))
+      self = self.advanced(by: d)
+      distance -= d
+    } else {
+      guard limit <= self else {
+        self = self.advanced(by: distance)
+        distance = 0
+        return
+      }
+      let d = Swift.max(distance, self.distance(to: limit))
+      self = self.advanced(by: d)
+      distance -= d
+    }
   }
 }
 

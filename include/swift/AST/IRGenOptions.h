@@ -140,6 +140,9 @@ struct PointerAuthOptions : clang::PointerAuthOptions {
   /// Swift heap metadata destructors.
   PointerAuthSchema HeapDestructors;
 
+  /// The metadata pointer in the header of an Embedded Swift heap object.
+  PointerAuthSchema EmbeddedHeapObjectMetadata;
+
   /// Non-constant function pointers captured in a partial-apply context.
   PointerAuthSchema PartialApplyCapture;
 
@@ -207,6 +210,14 @@ struct PointerAuthOptions : clang::PointerAuthOptions {
 
   /// The async context stored in AsyncTask.
   PointerAuthSchema TaskResumeContext;
+
+  /// The function of a cancellation handler with a reason, which the compiler
+  /// stores in the handler's record before a split continuation await.
+  PointerAuthSchema CancellationNotificationWithReasonFunction;
+
+  /// The function of a priority escalation handler, which the compiler stores
+  /// in the handler's record before a split continuation await.
+  PointerAuthSchema EscalationNotificationFunction;
 
   /// The swift async context entry in the extended frame info.
   PointerAuthSchema AsyncContextExtendedFrameEntry;
@@ -278,14 +289,24 @@ class IRGenOptions {
 public:
   std::string ModuleName;
 
-  /// The path to the main binary swiftmodule for the debug info.
+  /// The path/cache key to the main binary swiftmodule for the debug info.
   std::string DebugModulePath;
+
+  /// Use self key as swift module cacke key
+  bool DebugModuleSelfKey = false;
+
+  /// The cache key for PCH.
+  std::string BridgingPCHCacheKey;
 
   /// The compilation directory for the debug info.
   std::string DebugCompilationDir;
 
-  /// The DWARF version of debug info.
-  uint8_t DWARFVersion = 4;
+  /// The compilation directory for the coverage mapping.
+  std::string CoverageCompilationDir;
+
+  /// The DWARF version of debug info. The driver always passes the target's
+  /// default explicitly via -dwarf-version.
+  uint8_t DWARFVersion = 5;
 
   /// The command line string that is to be stored in the debug info.
   std::string DebugFlags;
@@ -609,6 +630,19 @@ public:
 
   TypeInfoDumpFilter TypeInfoFilter;
 
+  /// The compiler-facing layout information to dump for hidden types when
+  /// their abstract layouts are serialized or recovered.
+  enum class AbstractTypeLayoutInfoDumpKind {
+    None,
+    SILType,
+    TypeLowering,
+    TypeInfo,
+    All,
+  };
+
+  AbstractTypeLayoutInfoDumpKind DumpAbstractTypeLayoutInfo =
+      AbstractTypeLayoutInfoDumpKind::None;
+
   /// Pull in runtime compatibility shim libraries by autolinking.
   std::optional<llvm::VersionTuple> AutolinkRuntimeCompatibilityLibraryVersion;
   std::optional<llvm::VersionTuple>
@@ -634,6 +668,10 @@ public:
 
   /// Emit a .casid file next to the object file if CAS Backend is used.
   bool EmitCASIDFile = false;
+
+  /// Print error-severity LLVM backend diagnostics (e.g. object-file emission
+  /// errors) instead of swallowing them in IRGen's diagnostic handler.
+  bool PrintLLVMBackendDiagnostics = false;
 
   /// Paths to the pass plugins registered via -load-pass-plugin.
   std::vector<std::string> LLVMPassPlugins;
@@ -668,7 +706,7 @@ public:
         IndirectAsyncFunctionPointer(false), IndirectCoroFunctionPointer(false),
         CompactAbsoluteFunctionPointer(false), DisableLegacyTypeInfo(false),
         PrespecializeGenericMetadata(false),
-        EmitSingletonMetadataPointers(false), UseIncrementalLLVMCodeGen(true),
+        EmitSingletonMetadataPointers(true), UseIncrementalLLVMCodeGen(true),
         UseTypeLayoutValueHandling(true), ForceStructTypeLayouts(false),
         EnableLargeLoadableTypesReg2Mem(true),
         EnableLayoutStringValueWitnesses(false),

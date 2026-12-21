@@ -750,7 +750,7 @@ func builderStaticMember() -> (Either<String, Int>, Double) {
 
 @Builder
 func builderNotPostfix() -> (Either<String, Int>, Bool) {
-  switch Bool.random() { case true: "" case false: 1 } !.random() // expected-error {{consecutive statements on a line must be separated by ';'}}
+  switch Bool.random() { case true: "" case false: 1 } !.random() // expected-cparser-error {{consecutive statements on a line must be separated by ';'}} expected-astgen-error {{consecutive statements on a line must be separated by newline or ';'}} expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
 }
 
 @Builder
@@ -842,5 +842,13 @@ _ = {
     }
   case false:
     1
+  }
+}
+
+// https://github.com/swiftlang/swift/issues/85353
+func testOptionalMismatch(_ e: E, optStr: String?, i: Int) -> String? {
+  switch e {
+  case .e, .f: optStr
+  case .g: i // expected-error {{cannot convert value of type 'Int' to specified type 'String'}}
   }
 }

@@ -50,8 +50,10 @@ Type QueryTypeSubstitutionMap::operator()(SubstitutableType *type) const {
   if (known != substitutions.end() && known->second)
     return known->second;
 
-  // Not known.
-  return Type();
+  ABORT([&](auto &out) {
+    out << "Failed to substitute type:\n";
+    type->dump(out);
+  });
 }
 
 Type QuerySubstitutionMap::operator()(SubstitutableType *type) const {
@@ -64,7 +66,8 @@ GenericFunctionType::substGenericArgs(SubstitutionMap subs,
   // FIXME: Before dropping the signature, we should assert that
   // subs.getGenericSignature() is equal to this function type's
   // generic signature.
-  Type fnType = FunctionType::get(getParams(), getResult(), getExtInfo());
+  Type fnType =
+      FunctionType::get(getParams(), getYields(), getResult(), getExtInfo());
   return fnType.subst(subs, options)->castTo<FunctionType>();
 }
 
@@ -516,7 +519,8 @@ Type Type::subst(InFlightSubstitution &IFS) const {
 
 static Type getConcreteTypeForSuperclassTraversing(Type t) {
   if (t->isExistentialType()) {
-    return t->getExistentialLayout().getSuperclass();
+    // FIXME: This is broken, see the comment on that getter method.
+    return t->getExistentialLayout().getExplicitSuperclassOrProtocolSuperclass();
   } if (auto archetype = t->getAs<ArchetypeType>()) {
     return archetype->getSuperclass();
   } else if (auto dynamicSelfTy = t->getAs<DynamicSelfType>()) {
@@ -525,8 +529,7 @@ static Type getConcreteTypeForSuperclassTraversing(Type t) {
   return t;
 }
 
-Type TypeBase::getSuperclassForDecl(const ClassDecl *baseClass,
-                                    bool useArchetypes) {
+Type TypeBase::getSuperclassForDecl(const ClassDecl *baseClass) {
   Type t = getConcreteTypeForSuperclassTraversing(this);
 
   while (t) {
@@ -539,12 +542,12 @@ Type TypeBase::getSuperclassForDecl(const ClassDecl *baseClass,
     if (nominalDecl == baseClass)
       return t;
 
-    t = t->getSuperclass(useArchetypes);
+    t = t->getSuperclass();
   }
 
   if (CONDITIONAL_ASSERT_enabled()) {
     auto *currentClass = getConcreteTypeForSuperclassTraversing(this)
-        ->getClassOrBoundGenericClass();
+        ->getClassDecl();
     ASSERT(baseClass->isSuperclassOf(currentClass) &&
            "no inheritance relationship between given classes");
   }
@@ -560,7 +563,7 @@ Type TypeBase::getSuperclassForDecl(const ClassDecl *baseClass,
 
 SubstitutionMap TypeBase::getContextSubstitutionMap() {
   // Fast path.
-  auto *nominalTy = castTo<NominalOrBoundGenericNominalType>();
+  auto *nominalTy = castTo<NominalType>();
   if (nominalTy->ContextSubMap)
     return nominalTy->ContextSubMap;
 
@@ -586,14 +589,24 @@ SubstitutionMap TypeBase::getContextSubstitutionMap() {
   while (baseTy) {
     // For a bound generic type, gather the generic parameter -> generic
     // argument substitutions.
-    if (auto boundGeneric = baseTy->getAs<BoundGenericType>()) {
-      auto args = boundGeneric->getGenericArgs();
+    if (auto nominalTy = baseTy->getAs<NominalType>()) {
+      // Except that if we see a ProtocolType, we have invalid nesting
+      // of types.
+      if (isa<ProtocolType>(nominalTy)) {
+        if (!first)
+          break;
+
+        replacementTypes.push_back(getASTContext().TheErrorType);
+        break;
+      }
+
+      auto args = nominalTy->getGenericArgs();
       for (auto arg : llvm::reverse(args)) {
         replacementTypes.push_back(arg);
       }
 
       // Continue looking into the parent.
-      baseTy = boundGeneric->getParent();
+      baseTy = nominalTy->getParent();
       first = false;
       continue;
     }
@@ -607,22 +620,6 @@ SubstitutionMap TypeBase::getContextSubstitutionMap() {
         (void) paramDecl;
       }
       baseTy = unboundGeneric->getParent();
-      first = false;
-      continue;
-    }
-
-    // This case indicates we have invalid nesting of types.
-    if (baseTy->is<ProtocolType>()) {
-      if (!first)
-        break;
-
-      replacementTypes.push_back(getASTContext().TheErrorType);
-      break;
-    }
-
-    // Continue looking into the parent.
-    if (auto nominalTy = baseTy->getAs<NominalType>()) {
-      baseTy = nominalTy->getParent();
       first = false;
       continue;
     }
@@ -648,8 +645,7 @@ SubstitutionMap TypeBase::getContextSubstitutionMap() {
 }
 
 TypeSubstitutionMap
-TypeBase::getContextSubstitutions(const DeclContext *dc,
-                                  GenericEnvironment *genericEnv) {
+TypeBase::getContextSubstitutions(const DeclContext *dc) {
   assert(dc->isTypeContext());
   Type baseTy(this);
 
@@ -701,8 +697,7 @@ TypeBase::getContextSubstitutions(const DeclContext *dc,
   // existential with a superclass bound. Get the base type's superclass type
   // for the corresponding declaration context.
   if (auto *ownerClass = dyn_cast<ClassDecl>(ownerNominal)) {
-    baseTy = baseTy->getSuperclassForDecl(ownerClass,
-                                      /*usesArchetypes=*/genericEnv != nullptr);
+    baseTy = baseTy->getSuperclassForDecl(ownerClass);
   }
 
   // Gather all of the substitutions for all levels of generic arguments.
@@ -715,29 +710,20 @@ TypeBase::getContextSubstitutions(const DeclContext *dc,
 
     // For a bound generic type, gather the generic parameter -> generic
     // argument substitutions.
-    if (auto boundGeneric = baseTy->getAs<BoundGenericType>()) {
-      auto args = boundGeneric->getGenericArgs();
+    if (auto nominalTy = baseTy->getAs<NominalType>()) {
+      auto args = nominalTy->getGenericArgs();
       for (unsigned i = 0, e = args.size(); i < e; ++i) {
         substitutions[params[n - e + i]->getCanonicalType()
                         ->castTo<GenericTypeParamType>()] = args[i];
       }
 
       // Continue looking into the parent.
-      baseTy = boundGeneric->getParent();
-      n -= args.size();
-      continue;
-    }
-
-    // Continue looking into the parent.
-    if (auto protocolTy = baseTy->getAs<ProtocolType>()) {
-      baseTy = protocolTy->getParent();
-      --n;
-      continue;
-    }
-
-    // Continue looking into the parent.
-    if (auto nominalTy = baseTy->getAs<NominalType>()) {
       baseTy = nominalTy->getParent();
+      if (isa<ProtocolType>(nominalTy)) {
+        n -= 1; // account for Self, which does not have a generic arg
+      } else {
+        n -= args.size();
+      }
       continue;
     }
 
@@ -759,8 +745,6 @@ TypeBase::getContextSubstitutions(const DeclContext *dc,
     Type substTy = gp;
     if (baseTy && baseTy->is<ErrorType>())
       substTy = ErrorType::get(baseTy->getASTContext());
-    else if (genericEnv)
-      substTy = genericEnv->mapTypeIntoEnvironment(gp);
 
     if (gp->isParameterPack() && !substTy->hasError())
       substTy = PackType::getSingletonPackExpansion(substTy);
@@ -776,11 +760,9 @@ TypeBase::getContextSubstitutions(const DeclContext *dc,
 }
 
 SubstitutionMap TypeBase::getContextSubstitutionMap(
-    const DeclContext *dc,
-    GenericEnvironment *genericEnv) {
+    const DeclContext *dc) {
   auto *nominal = getAnyNominal();
-  if (dc == nominal && !isa<ProtocolDecl>(nominal) &&
-      genericEnv == nullptr)
+  if (dc == nominal && !isa<ProtocolDecl>(nominal))
     return getContextSubstitutionMap();
 
   auto genericSig = dc->getGenericSignatureOfContext();
@@ -788,7 +770,7 @@ SubstitutionMap TypeBase::getContextSubstitutionMap(
     return SubstitutionMap();
   return SubstitutionMap::get(
     genericSig,
-    QueryTypeSubstitutionMap{getContextSubstitutions(dc, genericEnv)},
+    QueryTypeSubstitutionMap{getContextSubstitutions(dc)},
     LookUpConformanceInModule());
 }
 
@@ -801,7 +783,7 @@ TypeSubstitutionMap TypeBase::getMemberSubstitutions(
 
   // Compute the set of member substitutions to apply.
   if (memberDC->isTypeContext())
-    substitutions = getContextSubstitutions(memberDC, genericEnv);
+    substitutions = getContextSubstitutions(memberDC);
 
   // If the member itself is generic, preserve its generic parameters.
   // We need this since code completion and diagnostics want to be able
@@ -968,6 +950,11 @@ static bool canSubstituteTypeInto(Type ty, const DeclContext *dc,
   if (!typeDecl) {
     return true;
   }
+
+  // Embedded has no resilient ABI boundary, so all type metadata is accessible
+  // across modules regardless of access level; the access checks below do not apply.
+  if (ty->getASTContext().LangOpts.hasFeature(Feature::Embedded))
+    return true;
 
   switch (kind) {
   case OpaqueSubstitutionKind::DontSubstitute:

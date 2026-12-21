@@ -62,7 +62,7 @@ func donna(_ generator: () throws -> Int) -> Int { return generator() } // expec
 
 _ = donna(rachel)
 
-func barT() throws -> Int { return 0 } // expected-note{{}}
+func barT() throws -> Int { return 0 } // expected-note{{'barT()' previously declared here}}
 func barT() -> Int { return 0 } // expected-error{{invalid redeclaration of 'barT()'}}
 
 func fooT(_ callback: () throws -> Bool) {} //OK

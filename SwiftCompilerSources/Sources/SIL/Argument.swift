@@ -37,6 +37,11 @@ public class Argument : Value, Hashable {
     bridged.setReborrow(reborrow)
   }
 
+  public func set(ownership: Ownership, _ context: some MutatingContext) {
+    context.notifyInstructionsChanged()
+    bridged.setOwnership(ownership._bridged)
+  }
+
   public var isLexical: Bool { false }
 
   public var decl: ValueDecl? { bridged.getDecl().getAs(ValueDecl.self) }
@@ -70,6 +75,10 @@ final public class FunctionArgument : Argument {
 
   public var isClosureCapture: Bool {
     bridged.FunctionArgument_isClosureCapture()
+  }
+
+  public var isNoImplicitCopy: Bool {
+    bridged.FunctionArgument_isNoImplicitCopy()
   }
 
   public var isSelf: Bool {
@@ -113,7 +122,7 @@ public struct Phi {
     var preds = argument.parentBlock.predecessors
     if let pred = preds.next() {
       let term = pred.terminator
-      guard term is BranchInst || term is CondBranchInst else {
+      guard term is BranchInst else {
         return nil
       }
     } else {
@@ -130,9 +139,6 @@ public struct Phi {
     switch operand.instruction {
     case let br as BranchInst:
       self.init(br.getArgument(for: operand))
-    case let condBr as CondBranchInst:
-      guard let arg = condBr.getArgument(for: operand) else { return nil }
-      self.init(arg)
     default:
       return nil
     }
@@ -152,14 +158,6 @@ public struct Phi {
     switch predecessor.terminator {
     case let br as BranchInst:
       return br.operands[blockArgIdx]
-    case let condBr as CondBranchInst:
-      if condBr.trueBlock == successor {
-        assert(condBr.falseBlock != successor)
-        return condBr.trueOperands[blockArgIdx]
-      } else {
-        assert(condBr.falseBlock == successor)
-        return condBr.falseOperands[blockArgIdx]
-      }
     default:
       fatalError("wrong terminator for phi-argument")
     }
@@ -339,7 +337,7 @@ public struct ArgumentConventions : Collection, CustomStringConvertible {
   public var firstParameterIndex: Int { indirectSILResultCount }
 
   /// The SIL argument index of the 'self' parameter.
-  var selfIndex: Int? {
+  public var selfIndex: Int? {
     guard convention.hasSelfParameter else { return nil }
     // self is the last parameter
     return endIndex - 1
@@ -364,7 +362,7 @@ public struct ArgumentConventions : Collection, CustomStringConvertible {
 }
 
 extension ArgumentConventions {
-  private func parameterIndex(ofArgumentIndex argIdx: Int) -> Int? {
+  public func parameterIndex(ofArgumentIndex argIdx: Int) -> Int? {
     let firstParamIdx = firstParameterIndex  // bridging call
     return argIdx < firstParamIdx ? nil : argIdx - firstParamIdx
   }

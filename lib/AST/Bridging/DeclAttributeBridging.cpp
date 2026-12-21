@@ -17,7 +17,7 @@
 #include "swift/AST/AutoDiff.h"
 #include "swift/AST/Expr.h"
 #include "swift/AST/Identifier.h"
-#include "swift/Basic/Assertions.h"
+#include "swift/Parse/Lexer.h"
 
 using namespace swift;
 
@@ -98,6 +98,45 @@ void BridgedDeclAttributes_add(BridgedDeclAttributes *cAttrs,
   *cAttrs = attrs;
 }
 
+BridgedDuplicateAttributeInfo BridgedDeclAttributes_checkDuplicate(
+    BridgedASTContext cContext, const BridgedDeclAttributes *_Nonnull attrs,
+    BridgedDeclAttribute newAttr) {
+  BridgedDuplicateAttributeInfo info{false,        false,        false,
+                                     SourceLoc(),  SourceLoc(),
+                                     CharSourceRange(), CharSourceRange()};
+  auto &SM = cContext.unbridged().SourceMgr;
+  auto *attr = newAttr.unbridged();
+  auto kind = attr->getKind();
+  // Custom attributes (property wrappers, global actors, macros, ...) are not
+  // parsed by `Parser::parseNewDeclAttribute`, and may repeat.
+  if (kind == DeclAttrKind::Custom ||
+      DeclAttribute::allowMultipleAttributes(kind))
+    return info;
+  auto *previous = attrs->unbridged().getAttribute(kind);
+  if (!previous)
+    return info;
+
+  info.isDuplicate = true;
+  info.isModifier = DeclAttribute::isDeclModifier(kind);
+  info.newLoc = attr->getLocation();
+  // For simple attributes, the range starts at the '@' and ends at the name,
+  // and the diagnostic is on the name.
+  if (attr->AtLoc.isValid() && info.newLoc == attr->AtLoc)
+    info.newLoc = attr->getEndLoc();
+  info.previousLoc = previous->getLocation();
+  info.newRange =
+      Lexer::getCharSourceRangeFromSourceRange(SM, attr->getRangeWithAt());
+  info.previousRange =
+      Lexer::getCharSourceRangeFromSourceRange(SM, previous->getRangeWithAt());
+  if (auto *access = dyn_cast<AccessControlAttr>(attr))
+    info.hasDifferentAccessLevel =
+        access->getAccess() != cast<AccessControlAttr>(previous)->getAccess();
+  else if (auto *access = dyn_cast<SetterAccessAttr>(attr))
+    info.hasDifferentAccessLevel =
+        access->getAccess() != cast<SetterAccessAttr>(previous)->getAccess();
+  return info;
+}
+
 bool BridgedDeclAttributes_hasAttribute(
     const BridgedDeclAttributes *_Nonnull attrs, swift::DeclAttrKind kind) {
   return attrs->unbridged().getAttribute(kind) != nullptr;
@@ -143,6 +182,10 @@ BridgedAvailableAttr BridgedAvailableAttr_createUnavailableInEmbedded(
 void BridgedAvailableAttr_setIsGroupMember(BridgedAvailableAttr cAttr) {
   cAttr.unbridged()->setIsGroupMember();
 }
+void BridgedAvailableAttr_setMacroLoc(BridgedAvailableAttr cAttr,
+                                      SourceLoc loc) {
+  cAttr.unbridged()->setMacroLoc(loc);
+}
 void BridgedAvailableAttr_setIsGroupedWithWildcard(BridgedAvailableAttr cAttr) {
   cAttr.unbridged()->setIsGroupedWithWildcard();
 }
@@ -184,11 +227,71 @@ BridgedAllowFeatureSuppressionAttr_createParsed(BridgedASTContext cContext,
                                              features);
 }
 
+BridgedPreInverseGenericsAttr
+BridgedPreInverseGenericsAttr_createParsed(BridgedASTContext cContext,
+                                           SourceLoc atLoc,
+                                           SourceRange range) {
+  return new (cContext.unbridged()) PreInverseGenericsAttr(atLoc, range);
+}
+
+BridgedPreInverseGenericsAttr
+BridgedPreInverseGenericsAttr_createParsedWithExcept(BridgedASTContext cContext,
+                                                     SourceLoc atLoc,
+                                                     SourceRange range,
+                                                     BridgedTypeRepr cExceptType) {
+  return new (cContext.unbridged())
+      PreInverseGenericsAttr(atLoc, range, cExceptType.unbridged());
+}
+
+BridgedPreInverseGenericsAttr
+BridgedPreInverseGenericsAttr_createParsedExceptCopyable(
+    BridgedASTContext cContext, SourceLoc atLoc, SourceRange range) {
+  // Keep this in sync with the `_preInverseGenericsExceptCopyable` case of
+  // DeclAttrKind::PreInverseGenerics in ParseDecl.cpp: the shorthand's 'except:'
+  // type is injected already resolved, since it is not written in source.
+  auto &ctx = cContext.unbridged();
+  Type resolvedExceptType = ProtocolCompositionType::getInverseOf(
+      ctx, InvertibleProtocolKind::Copyable);
+  return new (ctx) PreInverseGenericsAttr(
+      atLoc, range, /*exceptType=*/nullptr, resolvedExceptType);
+}
+
 BridgedBackDeployedAttr BridgedBackDeployedAttr_createParsed(
     BridgedASTContext cContext, SourceLoc atLoc, SourceRange range,
     swift::PlatformKind platform, BridgedVersionTuple cVersion) {
   return new (cContext.unbridged()) BackDeployedAttr(
       atLoc, range, platform, cVersion.unbridged(), /*Implicit=*/false);
+}
+
+static swift::COMThreadingModel unbridge(BridgedCOMThreadingModel value) {
+  switch (value) {
+    case BridgedCOMThreadingModelSingle:
+      return swift::COMThreadingModel::Single;
+    case BridgedCOMThreadingModelApartment:
+      return swift::COMThreadingModel::Apartment;
+    case BridgedCOMThreadingModelFree:
+      return swift::COMThreadingModel::Free;
+    case BridgedCOMThreadingModelBoth:
+      return swift::COMThreadingModel::Both;
+    case BridgedCOMThreadingModelNeutral:
+      return swift::COMThreadingModel::Neutral;
+  }
+  llvm_unreachable("unhandled enum value");
+}
+
+
+BridgedCOMAttr BridgedCOMAttr_createParsed(BridgedASTContext context,
+                                           swift::SourceLoc location,
+                                           swift::SourceRange range,
+                                           BridgedStringRef interface,
+                                           BridgedStringRef implementation,
+                                           BridgedCOMThreadingModel threading) {
+  std::optional<StringRef> CLSID;
+  if (implementation.unbridged().data())
+    CLSID = implementation.unbridged();
+  return new (context.unbridged()) COMAttr(location, range,
+                                           interface.unbridged(), CLSID,
+                                           unbridge(threading));
 }
 
 BridgedCDeclAttr BridgedCDeclAttr_createParsed(BridgedASTContext cContext,
@@ -199,6 +302,14 @@ BridgedCDeclAttr BridgedCDeclAttr_createParsed(BridgedASTContext cContext,
   return new (cContext.unbridged())
       CDeclAttr(cName.unbridged(), atLoc, range,
                 /*Implicit=*/false, /*Underscored*/ underscored);
+}
+
+BridgedCxxDeclAttr BridgedCxxDeclAttr_createParsed(BridgedASTContext cContext,
+                                                   SourceLoc atLoc,
+                                                   SourceRange range,
+                                                   BridgedStringRef cName) {
+  return new (cContext.unbridged())
+      CxxDeclAttr(cName.unbridged(), atLoc, range, /*Implicit=*/false);
 }
 
 BridgedCustomAttr BridgedCustomAttr_createParsed(
@@ -325,16 +436,36 @@ BridgedExposeAttr BridgedExposeAttr_createParsed(BridgedASTContext cContext,
       ExposeAttr(cName.unbridged(), atLoc, range, kind, /*Implicit=*/false);
 }
 
+static NonexhaustiveMode unbridged(BridgedNonexhaustiveMode mode) {
+  switch (mode) {
+  case BridgedNonexhaustiveModeError:
+    return NonexhaustiveMode::Error;
+  case BridgedNonexhaustiveModeWarning:
+    return NonexhaustiveMode::Warning;
+  }
+  llvm_unreachable("unhandled enum value");
+}
+
+BridgedNonexhaustiveAttr
+BridgedNonexhaustiveAttr_createParsed(BridgedASTContext cContext,
+                                      SourceLoc atLoc, SourceRange range,
+                                      BridgedNonexhaustiveMode cMode) {
+  return new (cContext.unbridged())
+      NonexhaustiveAttr(atLoc, range, unbridged(cMode));
+}
+
 BridgedExternAttr BridgedExternAttr_createParsed(
     BridgedASTContext cContext, SourceLoc atLoc, SourceRange range,
     SourceLoc lParenLoc, SourceLoc rParenLoc, swift::ExternKind kind,
     BridgedStringRef cModuleName, BridgedStringRef cName) {
+  // A null string means the argument was not written; an empty one was written
+  // as "".
   std::optional<StringRef> moduleName = cModuleName.unbridged();
-  if (moduleName->empty())
+  if (!moduleName->data())
     moduleName = std::nullopt;
 
   std::optional<StringRef> name = cName.unbridged();
-  if (name->empty())
+  if (!name->data())
     name = std::nullopt;
 
   return new (cContext.unbridged())
@@ -443,6 +574,11 @@ BridgedMacroRole BridgedMacroRole_fromString(BridgedStringRef str) {
   return role.has_value() ? *role : BridgedMacroRoleNone;
 }
 
+bool BridgedMacroRole_isSupported(BridgedMacroRole role,
+                                  BridgedASTContext cContext) {
+  return isMacroSupported(unbridge(role), cContext.unbridged());
+}
+
 MacroSyntax unbridge(BridgedMacroSyntax cSyntax) {
   switch (cSyntax) {
   case BridgedMacroSyntaxAttached:
@@ -450,6 +586,7 @@ MacroSyntax unbridge(BridgedMacroSyntax cSyntax) {
   case BridgedMacroSyntaxFreestanding:
     return MacroSyntax::Freestanding;
   }
+  llvm_unreachable("covered switch");
 }
 
 BridgedMacroRoleAttr BridgedMacroRoleAttr_createParsed(
@@ -500,8 +637,12 @@ BridgedSwiftNativeObjCRuntimeBaseAttr_createParsed(BridgedASTContext cContext,
       SwiftNativeObjCRuntimeBaseAttr(name, atLoc, range, /*Implicit=*/false);
 }
 
-BridgedWarnAttr
-BridgedWarnAttr_createParsed(BridgedASTContext cContext,
+bool BridgedDiagnoseAttr_isKnownGroup(Identifier diagGroupName) {
+  return getDiagGroupIDByName(diagGroupName.str()).has_value();
+}
+
+BridgedDiagnoseAttr
+BridgedDiagnoseAttr_createParsed(BridgedASTContext cContext,
                              SourceLoc atLoc,
                              SourceRange range,
                              Identifier diagGroupName,
@@ -509,7 +650,7 @@ BridgedWarnAttr_createParsed(BridgedASTContext cContext,
                              BridgedStringRef reason) {
   ASTContext &context = cContext.unbridged();
   auto diagGroupID = getDiagGroupIDByName(diagGroupName.str());
-  
+
   WarningGroupBehavior attrBehavior;
   switch (behavior) {
     case None:
@@ -523,12 +664,12 @@ BridgedWarnAttr_createParsed(BridgedASTContext cContext,
       attrBehavior = WarningGroupBehavior::Ignored;
       break;
   }
-  
+
   std::optional<StringRef> reasonText = std::nullopt;
   if (!reason.getIsEmpty())
     reasonText = context.AllocateCopy(reason.unbridged());
 
-  return new (context) WarnAttr(*diagGroupID, attrBehavior,
+  return new (context) DiagnoseAttr(*diagGroupID, attrBehavior,
                                 reasonText, atLoc, range,
                                 /*Implicit=*/false);
 }
@@ -700,9 +841,12 @@ BridgedReferenceOwnershipAttr_createParsed(BridgedASTContext cContext,
 BridgedSectionAttr BridgedSectionAttr_createParsed(BridgedASTContext cContext,
                                                    SourceLoc atLoc,
                                                    SourceRange range,
+                                                   bool isDefault,
                                                    BridgedStringRef cName) {
-  return new (cContext.unbridged()) SectionAttr(cName.unbridged(), atLoc, range,
-                                                /*Implicit=*/false);
+  return new (cContext.unbridged()) SectionAttr(
+      isDefault ? std::nullopt
+                : std::optional<StringRef>(cName.unbridged()),
+      atLoc, range, /*Implicit=*/false);
 }
 
 BridgedSemanticsAttr
@@ -711,6 +855,34 @@ BridgedSemanticsAttr_createParsed(BridgedASTContext cContext, SourceLoc atLoc,
   return new (cContext.unbridged())
       SemanticsAttr(cValue.unbridged(), atLoc, range,
                     /*Implicit=*/false);
+}
+
+BridgedTailAllocatedAttr BridgedTailAllocatedAttr_createParsed(
+    BridgedASTContext cContext, SourceLoc atLoc, SourceRange range,
+    Identifier countsName, SourceLoc countsNameLoc, BridgedArrayRef cTypes) {
+  return TailAllocatedAttr::createParsed(cContext.unbridged(), atLoc, range,
+                                         countsName, countsNameLoc,
+                                         cTypes.unbridged<TypeRepr *>());
+}
+
+BridgedTargetAttr
+BridgedTargetAttr_createParsed(BridgedASTContext cContext, SourceLoc atLoc,
+                               SourceRange range, BridgedStringRef cValue) {
+  return new (cContext.unbridged())
+      TargetAttr(cValue.unbridged(), atLoc, range,
+                /*Implicit=*/false);
+}
+
+BridgedScopeParamsAttr
+BridgedScopeParamsAttr_createParsed(BridgedASTContext cContext,
+                                    SourceLoc atLoc, SourceRange range,
+                                    BridgedArrayRef cParams) {
+  SmallVector<Located<ScopeName>, 2> params;
+  for (auto cParam : cParams.unbridged<BridgedLocatedIdentifier>())
+    params.push_back({ScopeName(cParam.Name), cParam.NameLoc});
+  auto &ctx = cContext.unbridged();
+  return new (ctx)
+      ScopeParamsAttr(atLoc, range, ScopeParamListRepr::create(ctx, params));
 }
 
 BridgedSetterAccessAttr
@@ -813,4 +985,16 @@ BridgedUnavailableFromAsyncAttr_createParsed(BridgedASTContext cContext,
                                              BridgedStringRef cMessage) {
   return new (cContext.unbridged()) UnavailableFromAsyncAttr(
       cMessage.unbridged(), atLoc, range, /*implicit=*/false);
+}
+
+BridgedUnsafeAttr
+BridgedUnsafeAttr_createParsed(BridgedASTContext cContext, SourceLoc atLoc,
+                               SourceRange range, bool isAlways) {
+  return new (cContext.unbridged()) UnsafeAttr(atLoc, range, isAlways);
+}
+
+BridgedCallableAttr BridgedCallableAttr_createParsed(BridgedASTContext cContext,
+                                                     SourceLoc atLoc,
+                                                     SourceRange range) {
+  return new (cContext.unbridged()) CallableAttr(atLoc, range);
 }

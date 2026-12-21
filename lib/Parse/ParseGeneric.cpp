@@ -18,7 +18,6 @@
 #include "swift/AST/DiagnosticsParse.h"
 #include "swift/AST/GenericParamList.h"
 #include "swift/AST/TypeRepr.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Parse/IDEInspectionCallbacks.h"
 #include "swift/Parse/Lexer.h"
 
@@ -346,6 +345,7 @@ ParserStatus Parser::parseGenericWhereClause(
           // There was a bug in the layout constraint.
           Status.setIsParseError();
         }
+
         auto Layout = LayoutInfo;
         // Types in SIL mode may contain layout constraints.
         if (!AllowLayoutConstraints && !isInSILMode()) {

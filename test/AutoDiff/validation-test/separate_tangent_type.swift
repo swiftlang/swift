@@ -10,6 +10,10 @@ import StdlibUnittest
   import Android
 #elseif os(Windows)
   import CRT
+#elseif canImport(WASILibc)
+  import WASILibc
+#elseif canImport(EmscriptenLibc)
+  import EmscriptenLibc
 #else
 #error("Unsupported platform")
 #endif

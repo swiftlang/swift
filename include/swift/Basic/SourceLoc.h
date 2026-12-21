@@ -96,6 +96,9 @@ public:
     return SourceLoc();
   }
 
+  bool operator==(const SourceLoc &RHS) const { return RHS.Pointer == Pointer; }
+  bool operator!=(const SourceLoc &RHS) const { return !operator==(RHS); }
+
 // Not imported into Swift in pure bridging mode.
 #ifdef NOT_COMPILED_WITH_SWIFT_PURE_BRIDGING_MODE
 
@@ -106,9 +109,6 @@ public:
   explicit operator bool() const { return isValid(); }
 
   operator llvm::SMLoc() const { return llvm::SMLoc::getFromPointer(Pointer); }
-
-  bool operator==(const SourceLoc &RHS) const { return RHS.Pointer == Pointer; }
-  bool operator!=(const SourceLoc &RHS) const { return !operator==(RHS); }
 
   /// Print out the SourceLoc.  If this location is in the same buffer
   /// as specified by \c LastBufferID, then we don't print the filename.  If
@@ -339,18 +339,6 @@ namespace llvm {
 template <typename T, typename Enable> struct DenseMapInfo;
 
 template <> struct DenseMapInfo<swift::SourceLoc> {
-  static swift::SourceLoc getEmptyKey() {
-    return swift::SourceLoc::getFromPointer(
-        DenseMapInfo<const char *>::getEmptyKey());
-  }
-
-  static swift::SourceLoc getTombstoneKey() {
-    // Make this different from empty key. See for context:
-    // http://lists.llvm.org/pipermail/llvm-dev/2015-July/088744.html
-    return swift::SourceLoc::getFromPointer(
-        DenseMapInfo<const char *>::getTombstoneKey());
-  }
-
   static unsigned getHashValue(const swift::SourceLoc &Val) {
     return DenseMapInfo<const void *>::getHashValue(
         Val.getOpaquePointerValue());
@@ -363,18 +351,6 @@ template <> struct DenseMapInfo<swift::SourceLoc> {
 };
 
 template <> struct DenseMapInfo<swift::SourceRange> {
-  static swift::SourceRange getEmptyKey() {
-    return swift::SourceRange(swift::SourceLoc::getFromPointer(
-        DenseMapInfo<const char *>::getEmptyKey()));
-  }
-
-  static swift::SourceRange getTombstoneKey() {
-    // Make this different from empty key. See for context:
-    // http://lists.llvm.org/pipermail/llvm-dev/2015-July/088744.html
-    return swift::SourceRange(swift::SourceLoc::getFromPointer(
-        DenseMapInfo<const char *>::getTombstoneKey()));
-  }
-
   static unsigned getHashValue(const swift::SourceRange &Val) {
     return hash_combine(Val.Start.getOpaquePointerValue(),
                         Val.End.getOpaquePointerValue());

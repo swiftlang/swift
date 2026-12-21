@@ -29,7 +29,7 @@ bool RefactoringActionConvertIfLetExprToGuardExpr::isApplicable(
   IfStmt *If = nullptr;
 
   if (Info.ContainedNodes.size() == 1) {
-    if (auto S = Info.ContainedNodes[0].dyn_cast<Stmt *>()) {
+    if (auto S = dyn_cast<Stmt *>(Info.ContainedNodes[0])) {
       If = dyn_cast<IfStmt>(S);
     }
   }
@@ -54,7 +54,7 @@ bool RefactoringActionConvertIfLetExprToGuardExpr::isApplicable(
 
 bool RefactoringActionConvertIfLetExprToGuardExpr::performChange() {
 
-  auto S = RangeInfo.ContainedNodes[0].dyn_cast<Stmt *>();
+  auto S = dyn_cast<Stmt *>(RangeInfo.ContainedNodes[0]);
   IfStmt *If = dyn_cast<IfStmt>(S);
   auto CondList = If->getCond();
 

@@ -20,17 +20,17 @@
 
 #include "swift/AST/Import.h"
 #include "swift/AST/LinkLibrary.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/CXXStdlibKind.h"
 #include "swift/Basic/LLVM.h"
+#include "swift/Basic/LangOptions.h"
 #include "swift/Serialization/Validation.h"
-#include "clang/CAS/CASOptions.h"
-#include "clang/Tooling/DependencyScanning/DependencyScanningService.h"
-#include "clang/Tooling/DependencyScanning/DependencyScanningTool.h"
-#include "clang/Tooling/DependencyScanning/ModuleDepCollector.h"
+#include "clang/DependencyScanning/DependencyScanningService.h"
+#include "clang/DependencyScanning/ModuleDepCollector.h"
+#include "clang/Tooling/DependencyScanningTool.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/StringSet.h"
+#include "llvm/CAS/CASConfiguration.h"
 #include "llvm/Support/Mutex.h"
 #include "llvm/Support/StringSaver.h"
 #include <optional>
@@ -63,6 +63,18 @@ enum class ModuleDependencyKind : int8_t {
   SwiftSource,
   LastKind = SwiftSource + 1
 };
+
+/// Advance to the next kind, to iterate over the kinds from \c FirstKind up to
+/// \c LastKind.
+inline ModuleDependencyKind &operator++(ModuleDependencyKind &e) {
+  if (e == ModuleDependencyKind::LastKind) {
+    llvm_unreachable(
+        "Attempting to increment last enum value on ModuleDependencyKind");
+  }
+  e = ModuleDependencyKind(
+      static_cast<std::underlying_type<ModuleDependencyKind>::type>(e) + 1);
+  return e;
+}
 
 /// This is used to idenfity a specific macro plugin dependency.
 struct MacroPluginDependency {
@@ -146,11 +158,10 @@ public:
   Iterator begin() const { return Iterator(this, 0, 0); }
   Iterator end() const { return Iterator(this, memberCollections.size(), 0); }
 
-  template <typename... Arrays>
-  JoinedArrayRefView(Arrays ...arrs) {
-    memberCollections.reserve(sizeof...(arrs));
-    (memberCollections.push_back(arrs), ...);
-  }
+  // Takes ArrayRefs rather than arbitrary containers, so that converting a
+  // container happens at the call site, where it is alive.
+  template <typename... Ts>
+  JoinedArrayRefView(ArrayRef<Ts>... arrs) : memberCollections{arrs...} {}
 
 private:
   std::vector<ArrayRef<T>> memberCollections;
@@ -283,6 +294,10 @@ public:
   /// ModuleDependencyInfo is finalized (with all transitive dependencies
   /// and inputs).
   bool finalized;
+
+  /// The library level of this module (API, SPI, IPI, or Other),
+  /// computed during dependency scanning.
+  LibraryLevel libraryLevel = LibraryLevel::Other;
 };
 
 struct CommonSwiftTextualModuleDependencyDetails {
@@ -339,6 +354,9 @@ public:
   /// A flag that indicates this dependency is associated with a static archive
   const bool isStatic;
 
+  /// A flag that indicates the module has strict memory safety.
+  const bool isStrictMemorySafety;
+
   /// Details common to Swift textual (interface or source) modules
   CommonSwiftTextualModuleDependencyDetails textualModuleDetails;
 
@@ -351,8 +369,8 @@ public:
       ArrayRef<ScannerImportStatementInfo> moduleImports,
       ArrayRef<ScannerImportStatementInfo> optionalModuleImports,
       ArrayRef<StringRef> buildCommandLine, ArrayRef<LinkLibrary> linkLibraries,
-      bool isFramework, bool isStatic, StringRef RootID,
-      StringRef moduleCacheKey, StringRef userModuleVersion)
+      bool isFramework, bool isStatic, bool isStrictMemorySafety,
+      StringRef RootID, StringRef moduleCacheKey, StringRef userModuleVersion)
       : ModuleDependencyInfoStorageBase(ModuleDependencyKind::SwiftInterface,
                                         moduleImports, optionalModuleImports,
                                         linkLibraries, moduleCacheKey),
@@ -360,6 +378,7 @@ public:
         compiledModuleCandidates(compiledModuleCandidates.begin(),
                                  compiledModuleCandidates.end()),
         isFramework(isFramework), isStatic(isStatic),
+        isStrictMemorySafety(isStrictMemorySafety),
         textualModuleDetails(buildCommandLine, RootID),
         userModuleVersion(userModuleVersion) {}
 
@@ -400,6 +419,9 @@ public:
   /// The chained bridging header source buffer if used.
   std::string chainedBridgingHeaderContent;
 
+  /// A list of dependency only imports.
+  std::vector<std::string> dependencyOnlyImports;
+
   SwiftSourceModuleDependenciesStorage(
       StringRef RootID, ArrayRef<StringRef> buildCommandLine,
       ArrayRef<ScannerImportStatementInfo> moduleImports,
@@ -438,6 +460,14 @@ public:
     chainedBridgingHeaderPath = path.str();
     chainedBridgingHeaderContent = buffer.str();
   }
+
+  void addDependencyOnlyImport(StringRef name) {
+    dependencyOnlyImports.push_back(name.str());
+  }
+
+  const std::vector<std::string> &getDependencyOnlyImports() const {
+    return dependencyOnlyImports;
+  }
 };
 
 /// Describes the dependencies of a pre-built Swift module (with no
@@ -456,16 +486,17 @@ public:
       ArrayRef<serialization::SearchPath> serializedSearchPaths,
       StringRef headerImport, StringRef definingModuleInterface,
       bool isFramework, bool isStatic, bool isBuiltWithCxxInterop,
-      StringRef moduleCacheKey, StringRef userModuleVersion)
+      bool isResilient, bool isStrictMemorySafety, StringRef moduleCacheKey,
+      StringRef userModuleVersion)
       : ModuleDependencyInfoStorageBase(ModuleDependencyKind::SwiftBinary,
                                         moduleImports, optionalModuleImports,
                                         linkLibraries, moduleCacheKey),
         compiledModulePath(compiledModulePath), moduleDocPath(moduleDocPath),
         sourceInfoPath(sourceInfoPath), headerImport(headerImport),
         definingModuleInterfacePath(definingModuleInterface),
-        serializedSearchPaths(serializedSearchPaths),
-        isFramework(isFramework), isStatic(isStatic),
-        isBuiltWithCxxInterop(isBuiltWithCxxInterop),
+        serializedSearchPaths(serializedSearchPaths), isFramework(isFramework),
+        isStatic(isStatic), isBuiltWithCxxInterop(isBuiltWithCxxInterop),
+        isResilient(isResilient), isStrictMemorySafety(isStrictMemorySafety),
         userModuleVersion(userModuleVersion) {}
 
   ModuleDependencyInfoStorageBase *clone() const override {
@@ -506,6 +537,12 @@ public:
   /// A flag that indicates this dependency module was built
   /// with C++ interop enabled
   const bool isBuiltWithCxxInterop;
+
+  /// A flag that indicates the binary module is resilient.
+  const bool isResilient;
+
+  /// A flag that indicates the module has strict memory safety.
+  const bool isStrictMemorySafety;
 
   /// The user module version of this binary module.
   const std::string userModuleVersion;
@@ -548,8 +585,8 @@ public:
   /// The file dependencies
   const std::vector<std::string> fileDependencies;
 
-  /// CASID for the Root of CASFS. Empty if CAS is not used.
-  std::string CASFileSystemRootID;
+  /// The directory dependencies
+  const std::vector<std::string> directoryDependencies;
 
   /// CASID for the Root of ClangIncludeTree. Empty if not used.
   std::string CASClangIncludeTreeRootID;
@@ -561,8 +598,8 @@ public:
                                StringRef moduleMapFile, StringRef contextHash,
                                ArrayRef<std::string> buildCommandLine,
                                ArrayRef<std::string> fileDependencies,
+                               ArrayRef<std::string> directoryDependencies,
                                ArrayRef<LinkLibrary> linkLibraries,
-                               StringRef CASFileSystemRootID,
                                StringRef clangIncludeTreeRoot,
                                StringRef moduleCacheKey, bool IsSystem)
       : ModuleDependencyInfoStorageBase(ModuleDependencyKind::Clang,
@@ -571,7 +608,7 @@ public:
         pcmOutputPath(pcmOutputPath), mappedPCMPath(mappedPCMPath),
         moduleMapFile(moduleMapFile), contextHash(contextHash),
         buildCommandLine(buildCommandLine), fileDependencies(fileDependencies),
-        CASFileSystemRootID(CASFileSystemRootID),
+        directoryDependencies(directoryDependencies),
         CASClangIncludeTreeRootID(clangIncludeTreeRoot), IsSystem(IsSystem) {}
 
   ModuleDependencyInfoStorageBase *clone() const override {
@@ -622,13 +659,14 @@ public:
       ArrayRef<ScannerImportStatementInfo> moduleImports,
       ArrayRef<ScannerImportStatementInfo> optionalModuleImports,
       ArrayRef<LinkLibrary> linkLibraries, bool isFramework, bool isStatic,
-      StringRef CASFileSystemRootID, StringRef moduleCacheKey,
-      StringRef userModuleVersion) {
+      bool isStrictMemorySafety, StringRef CASFileSystemRootID,
+      StringRef moduleCacheKey, StringRef userModuleVersion) {
     return ModuleDependencyInfo(
         std::make_unique<SwiftInterfaceModuleDependenciesStorage>(
             swiftInterfaceFile, compiledCandidates, moduleImports,
             optionalModuleImports, buildCommands, linkLibraries, isFramework,
-            isStatic, CASFileSystemRootID, moduleCacheKey, userModuleVersion));
+            isStatic, isStrictMemorySafety, CASFileSystemRootID, moduleCacheKey,
+            userModuleVersion));
   }
 
   /// Describe the module dependencies for a serialized or parsed Swift module.
@@ -641,13 +679,15 @@ public:
       ArrayRef<serialization::SearchPath> serializedSearchPaths,
       StringRef headerImport, StringRef definingModuleInterface,
       bool isFramework, bool isStatic, bool isBuiltWithCxxInterop,
-      StringRef moduleCacheKey, StringRef userModuleVer) {
+      bool isResilient, bool isStrictMemorySafety, StringRef moduleCacheKey,
+      StringRef userModuleVer) {
     return ModuleDependencyInfo(
         std::make_unique<SwiftBinaryModuleDependencyStorage>(
             compiledModulePath, moduleDocPath, sourceInfoPath, moduleImports,
             optionalModuleImports, linkLibraries, serializedSearchPaths,
-            headerImport, definingModuleInterface,isFramework, isStatic,
-            isBuiltWithCxxInterop, moduleCacheKey, userModuleVer));
+            headerImport, definingModuleInterface, isFramework, isStatic,
+            isBuiltWithCxxInterop, isResilient, isStrictMemorySafety,
+            moduleCacheKey, userModuleVer));
   }
 
   /// Describe the main Swift module.
@@ -679,12 +719,13 @@ public:
       StringRef pcmOutputPath, StringRef mappedPCMPath, StringRef moduleMapFile,
       StringRef contextHash, ArrayRef<std::string> nonPathCommandLine,
       ArrayRef<std::string> fileDependencies,
-      ArrayRef<LinkLibrary> linkLibraries, StringRef CASFileSystemRootID,
-      StringRef clangIncludeTreeRoot, StringRef moduleCacheKey, bool IsSystem) {
+      ArrayRef<std::string> directoryDependencies,
+      ArrayRef<LinkLibrary> linkLibraries, StringRef clangIncludeTreeRoot,
+      StringRef moduleCacheKey, bool IsSystem) {
     return ModuleDependencyInfo(std::make_unique<ClangModuleDependencyStorage>(
         pcmOutputPath, mappedPCMPath, moduleMapFile, contextHash,
-        nonPathCommandLine, fileDependencies, linkLibraries,
-        CASFileSystemRootID, clangIncludeTreeRoot, moduleCacheKey, IsSystem));
+        nonPathCommandLine, fileDependencies, directoryDependencies,
+        linkLibraries, clangIncludeTreeRoot, moduleCacheKey, IsSystem));
   }
 
   /// Retrieve the module-level imports.
@@ -884,9 +925,6 @@ public:
     else if (isSwiftSourceModule())
       cast<SwiftSourceModuleDependenciesStorage>(storage.get())
           ->textualModuleDetails.CASFileSystemRootID = rootID;
-    else if (isClangModule())
-      cast<ClangModuleDependencyStorage>(storage.get())->CASFileSystemRootID =
-          rootID;
     else
       llvm_unreachable("Unexpected module dependency kind");
   }
@@ -903,6 +941,10 @@ public:
   /// have been specified on the command-line recipe for this module.
   bool isFinalized() const { return storage->finalized; }
   void setIsFinalized(bool isFinalized) { storage->finalized = isFinalized; }
+
+  /// The library level of this module, as determined during scanning.
+  LibraryLevel getLibraryLevel() const { return storage->libraryLevel; }
+  void setLibraryLevel(LibraryLevel level) { storage->libraryLevel = level; }
 
   /// For a Source dependency, register a `Testable` import
   void addTestableImport(ImportPath::Module module);
@@ -1005,6 +1047,12 @@ public:
   /// Add bridging header include tree.
   void addBridgingHeaderIncludeTree(StringRef ID);
 
+  /// Add dependency only import.
+  void addDependencyOnlyImport(StringRef Name);
+
+  /// Get dependency only imports.
+  const std::vector<std::string> &getDependencyOnlyImports() const;
+
   /// Set the chained bridging header buffer.
   void setChainedBridgingHeaderBuffer(StringRef path, StringRef buffer);
 
@@ -1026,7 +1074,7 @@ using ModuleDependenciesKindMap =
     std::unordered_map<ModuleDependencyKind, ModuleNameToDependencyMap,
                        ModuleDependencyKindHash>;
 using BridgeClangDependencyCallback = llvm::function_ref<ModuleDependencyInfo(
-    const clang::tooling::dependencies::ModuleDeps &clangModuleDep)>;
+    const clang::dependencies::ModuleDeps &clangModuleDep)>;
 
 // MARK: SwiftDependencyScanningService
 /// A carrier of state shared among possibly multiple invocations of the
@@ -1038,29 +1086,76 @@ class SwiftDependencyScanningService {
   /// StringSaver for data matching the life-time of ScanningService.
   llvm::StringSaver Saver;
 
-  /// The CASOption created the Scanning Service if used.
-  std::optional<clang::CASOptions> CASOpts;
+  /// The CAS configuration created the Scanning Service if used.
+  std::optional<llvm::cas::CASConfiguration> CASConfig;
 
-  /// The persistent Clang dependency scanner service
-  std::optional<clang::tooling::dependencies::DependencyScanningService>
+  /// Escape paths used for the Scanning Service.
+  std::vector<std::string> CASFSEscapePaths;
+
+  /// The persistent Clang dependency scanner service.
+  ///
+  /// Created by the first scan (see \c setupDependencyScanningService), which
+  /// is also what lets this double as the "already configured" flag.
+  std::optional<clang::dependencies::DependencyScanningService>
       ClangScanningService;
+
+  /// Paths reported before \c ClangScanningService was created.
+  std::vector<std::string> PendingInvalidatedPaths;
 
   /// Shared state mutual-exclusivity lock
   mutable llvm::sys::SmartMutex<true> ScanningServiceGlobalLock;
 
 public:
-  SwiftDependencyScanningService();
+  SwiftDependencyScanningService() : Alloc(), Saver(Alloc) {}
   SwiftDependencyScanningService(const SwiftDependencyScanningService &) =
       delete;
   SwiftDependencyScanningService &
   operator=(const SwiftDependencyScanningService &) = delete;
   virtual ~SwiftDependencyScanningService() {}
 
-  /// Setup caching service.
-  bool setupCachingDependencyScanningService(CompilerInstance &Instance);
+  /// Create the Clang dependency scanning service from \p Instance: the base
+  /// file system of its workers, and compiler caching if \p Instance requires
+  /// it.
+  ///
+  /// The service is created by the first scan and reused by every scan after
+  /// it, because re-creating it would drop its caches and dangle the references
+  /// held by an in-flight scan's workers. Creation must therefore happen before
+  /// any worker exists, which is why \c performModuleScan and
+  /// \c performModulePrescan call this before creating their
+  /// \c ModuleDependencyScanner; later calls are no-ops.
+  ///
+  /// \returns true if an error was diagnosed, which happens when \p Instance
+  /// asks for a CAS configuration the existing service cannot provide.
+  bool setupDependencyScanningService(CompilerInstance &Instance);
+
+  /// The CAS the Clang dependency scanning service was created with, or null if
+  /// it has not been created yet or does not use caching.
+  std::shared_ptr<llvm::cas::ObjectStore> getCAS() const {
+    return ClangScanningService ? ClangScanningService->getCAS() : nullptr;
+  }
+
+  /// The action cache the Clang dependency scanning service was created with,
+  /// or null if it has not been created yet or does not use caching.
+  std::shared_ptr<llvm::cas::ActionCache> getActionCache() const {
+    return ClangScanningService ? ClangScanningService->getActionCache()
+                                : nullptr;
+  }
 
   /// Allocate string inside ScanningService.
   StringRef save(StringRef str);
+
+  /// Whether the Clang dependency scanning service has been created; see
+  /// \c setupDependencyScanningService.
+  bool hasClangScanningService() const {
+    return ClangScanningService.has_value();
+  }
+
+  /// Report that \p Path changed since the previous build. Must be called
+  /// before the first scan.
+  void addInvalidatedPath(StringRef Path);
+
+  /// Whether \p Directory was reported via \c addInvalidatedPath.
+  bool isDirectoryInvalidated(StringRef Directory);
 
 private:
   /// Enforce clients not being allowed to query this cache directly, it must be
@@ -1081,8 +1176,11 @@ private:
   /// A map from Clang module name to all visible modules to a client
   /// of a by-name import of this Clang module
   llvm::StringMap<std::vector<std::string>> clangModulesVisibleFromNamedLookup;
+  /// A set of module identifiers for which a scanning action failed
+  /// to discover a Swift module dependency
+  llvm::StringSet<> negativeSwiftDependencyCache;
   /// Set containing all of the Clang modules that have already been seen.
-  llvm::DenseSet<clang::tooling::dependencies::ModuleID> alreadySeenClangModules;
+  llvm::DenseSet<clang::dependencies::ModuleID> alreadySeenClangModules;
   /// Name of the module under scan
   std::string mainScanModuleName;
   /// The context hash of the current scanning invocation
@@ -1115,23 +1213,25 @@ public:
   /// Whether we have cached dependency information for the given module.
   bool hasDependency(StringRef moduleName,
                      std::optional<ModuleDependencyKind> kind) const;
-  /// Whether we have cached dependency information for the given module Name.
-  bool hasDependency(StringRef moduleName) const;
-  /// Whether we have cached dependency information for the given Swift module.
-  bool hasSwiftDependency(StringRef moduleName) const;
   /// Whether we have cached dependency information for the given Clang module.
   bool hasClangDependency(StringRef moduleName) const;
+
+  /// Whether we have cached dependency information for the given Swift module,
+  /// or have previously failed a lookup of a Swift dependency for the
+  /// given identifier.
+  bool hasQueriedSwiftDependency(StringRef moduleName) const;
+
   /// Report the number of recorded Clang dependencies
   int numberOfClangDependencies() const;
   /// Report the number of recorded Swift dependencies
   /// (Textual + Binary)
   int numberOfSwiftDependencies() const;
 
-  const llvm::DenseSet<clang::tooling::dependencies::ModuleID> &
+  const llvm::DenseSet<clang::dependencies::ModuleID> &
   getAlreadySeenClangModules() const {
     return alreadySeenClangModules;
   }
-  void addSeenClangModule(clang::tooling::dependencies::ModuleID newModule) {
+  void addSeenClangModule(clang::dependencies::ModuleID newModule) {
     alreadySeenClangModules.insert(newModule);
   }
 
@@ -1146,6 +1246,10 @@ public:
   /// Query all Clang module dependencies.
   ModuleDependencyIDCollectionView
   getAllClangDependencies(const ModuleDependencyID &moduleID) const;
+
+  /// Query all Swift module dependencies.
+  ModuleDependencyIDCollectionView
+  getAllSwiftDependencies(const ModuleDependencyID &moduleID) const;
 
   /// Query all directly-imported Swift dependencies
   llvm::ArrayRef<ModuleDependencyID>
@@ -1208,13 +1312,13 @@ public:
 
   /// Record dependencies for the given collection of Clang modules.
   void recordClangDependencies(
-      const clang::tooling::dependencies::ModuleDepsGraph &dependencies,
+      const clang::dependencies::ModuleDepsGraph &dependencies,
       DiagnosticEngine &diags,
       BridgeClangDependencyCallback bridgeClangModule);
 
   /// Record Clang module dependency.
   void recordClangDependency(
-      const clang::tooling::dependencies::ModuleDeps &dependency,
+      const clang::dependencies::ModuleDeps &dependency,
       DiagnosticEngine &diags,
       BridgeClangDependencyCallback bridgeClangModule);
 
@@ -1253,6 +1357,8 @@ public:
   void
   setVisibleClangModulesFromLookup(ModuleDependencyID clangModuleID,
                                    const std::vector<std::string> &moduleNames);
+  /// Add an identifier to the set of failed Swift module queries
+  void recordFailedSwiftDependencyLookup(StringRef moduleIdentifier);
 
   StringRef getMainModuleName() const { return mainScanModuleName; }
 

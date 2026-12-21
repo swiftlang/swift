@@ -86,17 +86,27 @@
         "conformances": [
           {
             "kind": "Conformance",
+            "name": "Deinitable",
+            "printedName": "Deinitable",
+            "usr": "s:s10DeinitableP",
+            "mangledName": "$ss10DeinitableP",
+            "isMarkerProtocol": true
+          },
+          {
+            "kind": "Conformance",
             "name": "Escapable",
             "printedName": "Escapable",
             "usr": "s:s9EscapableP",
-            "mangledName": "$ss9EscapableP"
+            "mangledName": "$ss9EscapableP",
+            "isMarkerProtocol": true
           },
           {
             "kind": "Conformance",
             "name": "Copyable",
             "printedName": "Copyable",
             "usr": "s:s8CopyableP",
-            "mangledName": "$ss8CopyableP"
+            "mangledName": "$ss8CopyableP",
+            "isMarkerProtocol": true
           }
         ]
       },
@@ -111,17 +121,27 @@
         "conformances": [
           {
             "kind": "Conformance",
+            "name": "Deinitable",
+            "printedName": "Deinitable",
+            "usr": "s:s10DeinitableP",
+            "mangledName": "$ss10DeinitableP",
+            "isMarkerProtocol": true
+          },
+          {
+            "kind": "Conformance",
             "name": "Escapable",
             "printedName": "Escapable",
             "usr": "s:s9EscapableP",
-            "mangledName": "$ss9EscapableP"
+            "mangledName": "$ss9EscapableP",
+            "isMarkerProtocol": true
           },
           {
             "kind": "Conformance",
             "name": "Copyable",
             "printedName": "Copyable",
             "usr": "s:s8CopyableP",
-            "mangledName": "$ss8CopyableP"
+            "mangledName": "$ss8CopyableP",
+            "isMarkerProtocol": true
           }
         ]
       },
@@ -138,17 +158,27 @@
         "conformances": [
           {
             "kind": "Conformance",
+            "name": "Deinitable",
+            "printedName": "Deinitable",
+            "usr": "s:s10DeinitableP",
+            "mangledName": "$ss10DeinitableP",
+            "isMarkerProtocol": true
+          },
+          {
+            "kind": "Conformance",
             "name": "Escapable",
             "printedName": "Escapable",
             "usr": "s:s9EscapableP",
-            "mangledName": "$ss9EscapableP"
+            "mangledName": "$ss9EscapableP",
+            "isMarkerProtocol": true
           },
           {
             "kind": "Conformance",
             "name": "Copyable",
             "printedName": "Copyable",
             "usr": "s:s8CopyableP",
-            "mangledName": "$ss8CopyableP"
+            "mangledName": "$ss8CopyableP",
+            "isMarkerProtocol": true
           },
           {
             "kind": "Conformance",
@@ -237,35 +267,48 @@
             "name": "BitwiseCopyable",
             "printedName": "BitwiseCopyable",
             "usr": "s:s15BitwiseCopyableP",
-            "mangledName": "$ss15BitwiseCopyableP"
+            "mangledName": "$ss15BitwiseCopyableP",
+            "isMarkerProtocol": true
           },
           {
             "kind": "Conformance",
             "name": "Copyable",
             "printedName": "Copyable",
             "usr": "s:s8CopyableP",
-            "mangledName": "$ss8CopyableP"
+            "mangledName": "$ss8CopyableP",
+            "isMarkerProtocol": true
+          },
+          {
+            "kind": "Conformance",
+            "name": "Deinitable",
+            "printedName": "Deinitable",
+            "usr": "s:s10DeinitableP",
+            "mangledName": "$ss10DeinitableP",
+            "isMarkerProtocol": true
           },
           {
             "kind": "Conformance",
             "name": "Escapable",
             "printedName": "Escapable",
             "usr": "s:s9EscapableP",
-            "mangledName": "$ss9EscapableP"
+            "mangledName": "$ss9EscapableP",
+            "isMarkerProtocol": true
           },
           {
             "kind": "Conformance",
             "name": "Sendable",
             "printedName": "Sendable",
             "usr": "s:s8SendableP",
-            "mangledName": "$ss8SendableP"
+            "mangledName": "$ss8SendableP",
+            "isMarkerProtocol": true
           },
           {
             "kind": "Conformance",
             "name": "SendableMetatype",
             "printedName": "SendableMetatype",
             "usr": "s:s16SendableMetatypeP",
-            "mangledName": "$ss16SendableMetatypeP"
+            "mangledName": "$ss16SendableMetatypeP",
+            "isMarkerProtocol": true
           },
           {
             "kind": "Conformance",
@@ -342,14 +385,24 @@
             "name": "Copyable",
             "printedName": "Copyable",
             "usr": "s:s8CopyableP",
-            "mangledName": "$ss8CopyableP"
+            "mangledName": "$ss8CopyableP",
+            "isMarkerProtocol": true
+          },
+          {
+            "kind": "Conformance",
+            "name": "Deinitable",
+            "printedName": "Deinitable",
+            "usr": "s:s10DeinitableP",
+            "mangledName": "$ss10DeinitableP",
+            "isMarkerProtocol": true
           },
           {
             "kind": "Conformance",
             "name": "Escapable",
             "printedName": "Escapable",
             "usr": "s:s9EscapableP",
-            "mangledName": "$ss9EscapableP"
+            "mangledName": "$ss9EscapableP",
+            "isMarkerProtocol": true
           }
         ]
       },
@@ -601,14 +654,24 @@
             "name": "Copyable",
             "printedName": "Copyable",
             "usr": "s:s8CopyableP",
-            "mangledName": "$ss8CopyableP"
+            "mangledName": "$ss8CopyableP",
+            "isMarkerProtocol": true
+          },
+          {
+            "kind": "Conformance",
+            "name": "Deinitable",
+            "printedName": "Deinitable",
+            "usr": "s:s10DeinitableP",
+            "mangledName": "$ss10DeinitableP",
+            "isMarkerProtocol": true
           },
           {
             "kind": "Conformance",
             "name": "Escapable",
             "printedName": "Escapable",
             "usr": "s:s9EscapableP",
-            "mangledName": "$ss9EscapableP"
+            "mangledName": "$ss9EscapableP",
+            "isMarkerProtocol": true
           }
         ]
       },
@@ -806,7 +869,16 @@
             "name": "Copyable",
             "printedName": "Copyable",
             "usr": "s:s8CopyableP",
-            "mangledName": "$ss8CopyableP"
+            "mangledName": "$ss8CopyableP",
+            "isMarkerProtocol": true
+          },
+          {
+            "kind": "Conformance",
+            "name": "Deinitable",
+            "printedName": "Deinitable",
+            "usr": "s:s10DeinitableP",
+            "mangledName": "$ss10DeinitableP",
+            "isMarkerProtocol": true
           },
           {
             "kind": "Conformance",
@@ -820,7 +892,8 @@
             "name": "Escapable",
             "printedName": "Escapable",
             "usr": "s:s9EscapableP",
-            "mangledName": "$ss9EscapableP"
+            "mangledName": "$ss9EscapableP",
+            "isMarkerProtocol": true
           },
           {
             "kind": "Conformance",
@@ -1052,35 +1125,48 @@
             "name": "BitwiseCopyable",
             "printedName": "BitwiseCopyable",
             "usr": "s:s15BitwiseCopyableP",
-            "mangledName": "$ss15BitwiseCopyableP"
+            "mangledName": "$ss15BitwiseCopyableP",
+            "isMarkerProtocol": true
           },
           {
             "kind": "Conformance",
             "name": "Copyable",
             "printedName": "Copyable",
             "usr": "s:s8CopyableP",
-            "mangledName": "$ss8CopyableP"
+            "mangledName": "$ss8CopyableP",
+            "isMarkerProtocol": true
+          },
+          {
+            "kind": "Conformance",
+            "name": "Deinitable",
+            "printedName": "Deinitable",
+            "usr": "s:s10DeinitableP",
+            "mangledName": "$ss10DeinitableP",
+            "isMarkerProtocol": true
           },
           {
             "kind": "Conformance",
             "name": "Escapable",
             "printedName": "Escapable",
             "usr": "s:s9EscapableP",
-            "mangledName": "$ss9EscapableP"
+            "mangledName": "$ss9EscapableP",
+            "isMarkerProtocol": true
           },
           {
             "kind": "Conformance",
             "name": "Sendable",
             "printedName": "Sendable",
             "usr": "s:s8SendableP",
-            "mangledName": "$ss8SendableP"
+            "mangledName": "$ss8SendableP",
+            "isMarkerProtocol": true
           },
           {
             "kind": "Conformance",
             "name": "SendableMetatype",
             "printedName": "SendableMetatype",
             "usr": "s:s16SendableMetatypeP",
-            "mangledName": "$ss16SendableMetatypeP"
+            "mangledName": "$ss16SendableMetatypeP",
+            "isMarkerProtocol": true
           }
         ]
       },
@@ -1186,17 +1272,27 @@
         "conformances": [
           {
             "kind": "Conformance",
+            "name": "Deinitable",
+            "printedName": "Deinitable",
+            "usr": "s:s10DeinitableP",
+            "mangledName": "$ss10DeinitableP",
+            "isMarkerProtocol": true
+          },
+          {
+            "kind": "Conformance",
             "name": "Escapable",
             "printedName": "Escapable",
             "usr": "s:s9EscapableP",
-            "mangledName": "$ss9EscapableP"
+            "mangledName": "$ss9EscapableP",
+            "isMarkerProtocol": true
           },
           {
             "kind": "Conformance",
             "name": "Copyable",
             "printedName": "Copyable",
             "usr": "s:s8CopyableP",
-            "mangledName": "$ss8CopyableP"
+            "mangledName": "$ss8CopyableP",
+            "isMarkerProtocol": true
           }
         ]
       },
@@ -1386,17 +1482,27 @@
         "conformances": [
           {
             "kind": "Conformance",
+            "name": "Deinitable",
+            "printedName": "Deinitable",
+            "usr": "s:s10DeinitableP",
+            "mangledName": "$ss10DeinitableP",
+            "isMarkerProtocol": true
+          },
+          {
+            "kind": "Conformance",
             "name": "Escapable",
             "printedName": "Escapable",
             "usr": "s:s9EscapableP",
-            "mangledName": "$ss9EscapableP"
+            "mangledName": "$ss9EscapableP",
+            "isMarkerProtocol": true
           },
           {
             "kind": "Conformance",
             "name": "Copyable",
             "printedName": "Copyable",
             "usr": "s:s8CopyableP",
-            "mangledName": "$ss8CopyableP"
+            "mangledName": "$ss8CopyableP",
+            "isMarkerProtocol": true
           }
         ]
       },
@@ -1464,17 +1570,27 @@
         "conformances": [
           {
             "kind": "Conformance",
+            "name": "Deinitable",
+            "printedName": "Deinitable",
+            "usr": "s:s10DeinitableP",
+            "mangledName": "$ss10DeinitableP",
+            "isMarkerProtocol": true
+          },
+          {
+            "kind": "Conformance",
             "name": "Escapable",
             "printedName": "Escapable",
             "usr": "s:s9EscapableP",
-            "mangledName": "$ss9EscapableP"
+            "mangledName": "$ss9EscapableP",
+            "isMarkerProtocol": true
           },
           {
             "kind": "Conformance",
             "name": "Copyable",
             "printedName": "Copyable",
             "usr": "s:s8CopyableP",
-            "mangledName": "$ss8CopyableP"
+            "mangledName": "$ss8CopyableP",
+            "isMarkerProtocol": true
           }
         ]
       },
@@ -1528,17 +1644,27 @@
         "conformances": [
           {
             "kind": "Conformance",
+            "name": "Deinitable",
+            "printedName": "Deinitable",
+            "usr": "s:s10DeinitableP",
+            "mangledName": "$ss10DeinitableP",
+            "isMarkerProtocol": true
+          },
+          {
+            "kind": "Conformance",
             "name": "Escapable",
             "printedName": "Escapable",
             "usr": "s:s9EscapableP",
-            "mangledName": "$ss9EscapableP"
+            "mangledName": "$ss9EscapableP",
+            "isMarkerProtocol": true
           },
           {
             "kind": "Conformance",
             "name": "Copyable",
             "printedName": "Copyable",
             "usr": "s:s8CopyableP",
-            "mangledName": "$ss8CopyableP"
+            "mangledName": "$ss8CopyableP",
+            "isMarkerProtocol": true
           },
           {
             "kind": "Conformance",
@@ -1627,14 +1753,24 @@
             "name": "Copyable",
             "printedName": "Copyable",
             "usr": "s:s8CopyableP",
-            "mangledName": "$ss8CopyableP"
+            "mangledName": "$ss8CopyableP",
+            "isMarkerProtocol": true
+          },
+          {
+            "kind": "Conformance",
+            "name": "Deinitable",
+            "printedName": "Deinitable",
+            "usr": "s:s10DeinitableP",
+            "mangledName": "$ss10DeinitableP",
+            "isMarkerProtocol": true
           },
           {
             "kind": "Conformance",
             "name": "Escapable",
             "printedName": "Escapable",
             "usr": "s:s9EscapableP",
-            "mangledName": "$ss9EscapableP"
+            "mangledName": "$ss9EscapableP",
+            "isMarkerProtocol": true
           }
         ]
       },
@@ -1703,14 +1839,24 @@
             "name": "Copyable",
             "printedName": "Copyable",
             "usr": "s:s8CopyableP",
-            "mangledName": "$ss8CopyableP"
+            "mangledName": "$ss8CopyableP",
+            "isMarkerProtocol": true
+          },
+          {
+            "kind": "Conformance",
+            "name": "Deinitable",
+            "printedName": "Deinitable",
+            "usr": "s:s10DeinitableP",
+            "mangledName": "$ss10DeinitableP",
+            "isMarkerProtocol": true
           },
           {
             "kind": "Conformance",
             "name": "Escapable",
             "printedName": "Escapable",
             "usr": "s:s9EscapableP",
-            "mangledName": "$ss9EscapableP"
+            "mangledName": "$ss9EscapableP",
+            "isMarkerProtocol": true
           },
           {
             "kind": "Conformance",
@@ -1753,14 +1899,24 @@
             "name": "Copyable",
             "printedName": "Copyable",
             "usr": "s:s8CopyableP",
-            "mangledName": "$ss8CopyableP"
+            "mangledName": "$ss8CopyableP",
+            "isMarkerProtocol": true
+          },
+          {
+            "kind": "Conformance",
+            "name": "Deinitable",
+            "printedName": "Deinitable",
+            "usr": "s:s10DeinitableP",
+            "mangledName": "$ss10DeinitableP",
+            "isMarkerProtocol": true
           },
           {
             "kind": "Conformance",
             "name": "Escapable",
             "printedName": "Escapable",
             "usr": "s:s9EscapableP",
-            "mangledName": "$ss9EscapableP"
+            "mangledName": "$ss9EscapableP",
+            "isMarkerProtocol": true
           }
         ]
       },
@@ -1783,14 +1939,24 @@
             "name": "Copyable",
             "printedName": "Copyable",
             "usr": "s:s8CopyableP",
-            "mangledName": "$ss8CopyableP"
+            "mangledName": "$ss8CopyableP",
+            "isMarkerProtocol": true
+          },
+          {
+            "kind": "Conformance",
+            "name": "Deinitable",
+            "printedName": "Deinitable",
+            "usr": "s:s10DeinitableP",
+            "mangledName": "$ss10DeinitableP",
+            "isMarkerProtocol": true
           },
           {
             "kind": "Conformance",
             "name": "Escapable",
             "printedName": "Escapable",
             "usr": "s:s9EscapableP",
-            "mangledName": "$ss9EscapableP"
+            "mangledName": "$ss9EscapableP",
+            "isMarkerProtocol": true
           }
         ]
       },
@@ -1854,14 +2020,24 @@
             "name": "Copyable",
             "printedName": "Copyable",
             "usr": "s:s8CopyableP",
-            "mangledName": "$ss8CopyableP"
+            "mangledName": "$ss8CopyableP",
+            "isMarkerProtocol": true
+          },
+          {
+            "kind": "Conformance",
+            "name": "Deinitable",
+            "printedName": "Deinitable",
+            "usr": "s:s10DeinitableP",
+            "mangledName": "$ss10DeinitableP",
+            "isMarkerProtocol": true
           },
           {
             "kind": "Conformance",
             "name": "Escapable",
             "printedName": "Escapable",
             "usr": "s:s9EscapableP",
-            "mangledName": "$ss9EscapableP"
+            "mangledName": "$ss9EscapableP",
+            "isMarkerProtocol": true
           }
         ]
       },
@@ -1934,16 +2110,96 @@
             "name": "Copyable",
             "printedName": "Copyable",
             "usr": "s:s8CopyableP",
-            "mangledName": "$ss8CopyableP"
+            "mangledName": "$ss8CopyableP",
+            "isMarkerProtocol": true
+          },
+          {
+            "kind": "Conformance",
+            "name": "Deinitable",
+            "printedName": "Deinitable",
+            "usr": "s:s10DeinitableP",
+            "mangledName": "$ss10DeinitableP",
+            "isMarkerProtocol": true
           },
           {
             "kind": "Conformance",
             "name": "Escapable",
             "printedName": "Escapable",
             "usr": "s:s9EscapableP",
-            "mangledName": "$ss9EscapableP"
+            "mangledName": "$ss9EscapableP",
+            "isMarkerProtocol": true
           }
         ]
+      },
+      {
+        "kind": "Function",
+        "name": "availableAnyAppleOS26",
+        "printedName": "availableAnyAppleOS26()",
+        "children": [
+          {
+            "kind": "TypeNominal",
+            "name": "Void",
+            "printedName": "()"
+          }
+        ],
+        "declKind": "Func",
+        "usr": "s:4cake21availableAnyAppleOS26yyF",
+        "mangledName": "$s4cake21availableAnyAppleOS26yyF",
+        "moduleName": "cake",
+        "intro_anyAppleOS": "26",
+        "declAttributes": [
+          "Available"
+        ],
+        "funcSelfKind": "NonMutating"
+      },
+      {
+        "kind": "Function",
+        "name": "availableAnyAppleOS26ButMacOS26_4",
+        "printedName": "availableAnyAppleOS26ButMacOS26_4()",
+        "children": [
+          {
+            "kind": "TypeNominal",
+            "name": "Void",
+            "printedName": "()"
+          }
+        ],
+        "declKind": "Func",
+        "usr": "s:4cake027availableAnyAppleOS26ButMacE2_4yyF",
+        "mangledName": "$s4cake027availableAnyAppleOS26ButMacE2_4yyF",
+        "moduleName": "cake",
+        "intro_Macosx": "26.4",
+        "intro_anyAppleOS": "26",
+        "declAttributes": [
+          "Available",
+          "Available"
+        ],
+        "funcSelfKind": "NonMutating"
+      },
+      {
+        "kind": "Function",
+        "name": "typedThrows",
+        "printedName": "typedThrows(_:)",
+        "children": [
+          {
+            "kind": "TypeNominal",
+            "name": "Void",
+            "printedName": "()"
+          },
+          {
+            "kind": "TypeNominal",
+            "name": "GenericTypeParam",
+            "printedName": "τ_0_0"
+          }
+        ],
+        "declKind": "Func",
+        "usr": "s:4cake11typedThrowsyyxxYKs5ErrorRzlF",
+        "mangledName": "$s4cake11typedThrowsyyxxYKs5ErrorRzlF",
+        "moduleName": "cake",
+        "genericSig": "<τ_0_0 where τ_0_0 : Swift.Error>",
+        "sugared_genericSig": "<E where E : Swift.Error>",
+        "throwing": true,
+        "thrownType": "τ_0_0",
+        "funcSelfKind": "NonMutating"
       },
       {
         "kind": "TypeDecl",
@@ -2030,7 +2286,8 @@
             "name": "BitwiseCopyable",
             "printedName": "BitwiseCopyable",
             "usr": "s:s15BitwiseCopyableP",
-            "mangledName": "$ss15BitwiseCopyableP"
+            "mangledName": "$ss15BitwiseCopyableP",
+            "isMarkerProtocol": true
           },
           {
             "kind": "Conformance",
@@ -2055,10 +2312,27 @@
           },
           {
             "kind": "Conformance",
+            "name": "ConvertibleFromBytes",
+            "printedName": "ConvertibleFromBytes",
+            "usr": "s:s20ConvertibleFromBytesP",
+            "mangledName": "$ss20ConvertibleFromBytesP",
+            "isMarkerProtocol": true
+          },
+          {
+            "kind": "Conformance",
+            "name": "ConvertibleToBytes",
+            "printedName": "ConvertibleToBytes",
+            "usr": "s:s18ConvertibleToBytesP",
+            "mangledName": "$ss18ConvertibleToBytesP",
+            "isMarkerProtocol": true
+          },
+          {
+            "kind": "Conformance",
             "name": "Copyable",
             "printedName": "Copyable",
             "usr": "s:s8CopyableP",
-            "mangledName": "$ss8CopyableP"
+            "mangledName": "$ss8CopyableP",
+            "isMarkerProtocol": true
           },
           {
             "kind": "Conformance",
@@ -2083,6 +2357,14 @@
           },
           {
             "kind": "Conformance",
+            "name": "Deinitable",
+            "printedName": "Deinitable",
+            "usr": "s:s10DeinitableP",
+            "mangledName": "$ss10DeinitableP",
+            "isMarkerProtocol": true
+          },
+          {
+            "kind": "Conformance",
             "name": "Encodable",
             "printedName": "Encodable",
             "usr": "s:SE",
@@ -2100,7 +2382,8 @@
             "name": "Escapable",
             "printedName": "Escapable",
             "usr": "s:s9EscapableP",
-            "mangledName": "$ss9EscapableP"
+            "mangledName": "$ss9EscapableP",
+            "isMarkerProtocol": true
           },
           {
             "kind": "Conformance",
@@ -2279,14 +2562,16 @@
             "name": "Sendable",
             "printedName": "Sendable",
             "usr": "s:s8SendableP",
-            "mangledName": "$ss8SendableP"
+            "mangledName": "$ss8SendableP",
+            "isMarkerProtocol": true
           },
           {
             "kind": "Conformance",
             "name": "SendableMetatype",
             "printedName": "SendableMetatype",
             "usr": "s:s16SendableMetatypeP",
-            "mangledName": "$ss16SendableMetatypeP"
+            "mangledName": "$ss16SendableMetatypeP",
+            "isMarkerProtocol": true
           },
           {
             "kind": "Conformance",
@@ -2355,6 +2640,6 @@
         ]
       }
     ],
-    "json_format_version": 8
+    "json_format_version": 10
   }
 }

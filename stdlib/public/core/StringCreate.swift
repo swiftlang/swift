@@ -2,7 +2,7 @@
 //
 // This source file is part of the Swift.org open source project
 //
-// Copyright (c) 2014 - 2023 Apple Inc. and the Swift project authors
+// Copyright (c) 2014 - 2026 Apple Inc. and the Swift project authors
 // Licensed under Apache License v2.0 with Runtime Library Exception
 //
 // See https://swift.org/LICENSE.txt for license information
@@ -188,12 +188,12 @@ extension String {
     }
   }
 
-  internal static func _fromLargeUTF8Repairing(
+  internal static func _fromLargeUTF8Repairing<E: Error>(
     uninitializedCapacity capacity: Int,
     initializingWith initializer: (
       _ buffer: UnsafeMutableBufferPointer<UInt8>
-    ) throws -> Int
-  ) rethrows -> String {
+    ) throws(E) -> Int
+  ) throws(E) -> String {
     let result = try unsafe __StringStorage.create(
       uninitializedCodeUnitCapacity: capacity,
       initializingUncheckedUTF8With: initializer)
@@ -211,25 +211,55 @@ extension String {
       return unsafe repairUTF8(result.codeUnits, firstKnownBrokenRange: initialRange)
     }
   }
-
-  @usableFromInline
-  internal static func _uncheckedFromUTF8(
-    _ input: UnsafeBufferPointer<UInt8>
-  ) -> String {
-    return unsafe _uncheckedFromUTF8(input, isASCII: _allASCII(input))
-  }
-
+  
   @usableFromInline
   internal static func _uncheckedFromUTF8(
     _ input: UnsafeBufferPointer<UInt8>,
-    isASCII: Bool
+  ) -> String {
+    return unsafe _uncheckedFromUTF8(
+      input,
+      isASCII: _allASCII(input),
+      precalculatedUTF16Count: nil
+    )
+  }
+
+  internal static func _uncheckedFromUTF8(
+    _ input: UnsafeBufferPointer<UInt8>,
+    precalculatedUTF16Count utf16Count: Int?
+  ) -> String {
+    return unsafe _uncheckedFromUTF8(
+      input,
+      isASCII: _allASCII(input),
+      precalculatedUTF16Count: utf16Count
+    )
+  }
+  
+  @usableFromInline
+  internal static func _uncheckedFromUTF8(
+    _ input: UnsafeBufferPointer<UInt8>,
+    isASCII: Bool,
+  ) -> String {
+    return unsafe _uncheckedFromUTF8(
+      input,
+      isASCII: isASCII,
+      precalculatedUTF16Count: nil
+    )
+  }
+
+  internal static func _uncheckedFromUTF8(
+    _ input: UnsafeBufferPointer<UInt8>,
+    isASCII: Bool,
+    precalculatedUTF16Count utf16Count: Int?
   ) -> String {
     if let smol = unsafe _SmallString(input) {
       return String(_StringGuts(smol))
     }
 
     let storage = unsafe __StringStorage.create(
-      initializingFrom: input, isASCII: isASCII)
+      initializingFrom: input,
+      isASCII: isASCII,
+      precalculatedUTF16Count: utf16Count
+    )
     return storage.asString
   }
 
@@ -247,29 +277,64 @@ extension String {
       initializingFrom: input, isASCII: isASCII)
     return storage.asString
   }
+  
+  internal static func _fromUTF16(
+    _ input: UnsafeBufferPointer<UInt16>,
+    repairing: Bool = true
+  ) -> (String, repairsMade: Bool)? {
+    if input.isEmpty { return ("", repairsMade: false) }
+    guard let (utf8Len, isASCII) = unsafe utf8Length(
+      of: input,
+      repairing: repairing
+    ) else {
+      return nil
+    }
+    var repairsMade = false
+    if utf8Len <= _SmallString.capacity {
+      let smol = unsafe _SmallString(initializingUTF8With: {
+        let (count, tmpRepairsMade) = unsafe transcodeUTF16ToUTF8(
+          UTF16CodeUnits: input,
+          intoKnownSufficientlyLarge: $0,
+          repairing: repairing
+        )
+        repairsMade = tmpRepairsMade
+        return count
+      })
+      return (String(_StringGuts(smol)), repairsMade: repairsMade)
+    }
+    let result = unsafe __StringStorage.create(
+      uninitializedCodeUnitCapacity: utf8Len,
+      precalculatedUTF16Count: input.count,
+      initializingUncheckedUTF8With: { buffer -> Int in
+        let (count, tmpRepairsMade) = unsafe transcodeUTF16ToUTF8(
+          UTF16CodeUnits: input,
+          intoKnownSufficientlyLarge: buffer,
+          repairing: repairing
+        )
+        repairsMade = tmpRepairsMade
+        return count
+      }
+    )
+    result._updateCountAndFlags(
+      newCount: result.count,
+      newIsASCII: isASCII,
+      precalculatedUTF16Count: input.count
+    )
+    return (result.asString, repairsMade: repairsMade)
+  }
 
   @usableFromInline
   internal static func _uncheckedFromUTF16(
     _ input: UnsafeBufferPointer<UInt16>
   ) -> String {
-    // TODO(String Performance): Attempt to form smol strings
-
-    // TODO(String performance): Skip intermediary array, transcode directly
-    // into a StringStorage space.
-    var contents: [UInt8] = []
-    contents.reserveCapacity(input.count)
-    let repaired = unsafe transcode(
-      input.makeIterator(),
-      from: UTF16.self,
-      to: UTF8.self,
-      stoppingOnError: false,
-      into: { contents.append($0) })
+    let (result, repaired) = unsafe _fromUTF16(input, repairing: true)!
     _internalInvariant(!repaired, "Error present")
-
-    return unsafe contents.withUnsafeBufferPointer { unsafe String._uncheckedFromUTF8($0) }
+    return result
   }
 
   @inline(never) // slow path
+  @_specialize(
+    where Input == UnsafeBufferPointer<UInt16>, Encoding == Unicode.UTF16)
   private static func _slowFromCodeUnits<
     Input: Collection,
     Encoding: Unicode.Encoding
@@ -293,7 +358,17 @@ extension String {
       into: { contents.append($0) })
     guard repair || !repaired else { return nil }
 
-    let str = unsafe contents.withUnsafeBufferPointer { unsafe String._uncheckedFromUTF8($0) }
+    let str:String
+    if Encoding.self == UTF16.self {
+      str = contents.withUnsafeBufferPointer {
+        unsafe String._uncheckedFromUTF8(
+          $0, precalculatedUTF16Count: input.count)
+      }
+    } else {
+      str = contents.withUnsafeBufferPointer {
+        unsafe String._uncheckedFromUTF8($0)
+      }
+    }
     return (str, repaired)
   }
 
@@ -302,6 +377,10 @@ extension String {
     where Input == UnsafeBufferPointer<UInt8>, Encoding == Unicode.ASCII)
   @_specialize(
     where Input == Array<UInt8>, Encoding == Unicode.ASCII)
+  @_specialize(
+    where Input == UnsafeBufferPointer<UInt16>, Encoding == Unicode.UTF16)
+  @_specialize(
+    where Input == Array<UInt16>, Encoding == Unicode.UTF16)
   internal static func _fromCodeUnits<
     Input: Collection,
     Encoding: Unicode.Encoding
@@ -311,7 +390,30 @@ extension String {
     repair: Bool
   ) -> (String, repairsMade: Bool)?
   where Input.Element == Encoding.CodeUnit {
-    guard _fastPath(encoding == Unicode.ASCII.self) else {
+    if encoding != Unicode.ASCII.self {
+      if encoding == Unicode.UTF16.self {
+        if let str = input.withContiguousStorageIfAvailable({ buffer in
+          unsafe _fromUTF16(
+            UnsafeRawBufferPointer(buffer).assumingMemoryBound(to: UInt16.self),
+            repairing: repair
+          )
+        }) {
+          return str
+        }
+#if !$Embedded
+        if let contigBytes = input as? _HasContiguousBytes,
+           contigBytes._providesContiguousBytesNoCopy {
+          if let str = contigBytes.withUnsafeBytes({ buffer in
+              unsafe _fromUTF16(
+                buffer.assumingMemoryBound(to: UInt16.self),
+                repairing: repair
+              )
+          }) {
+            return str
+          }
+        }
+#endif
+      }
       return _slowFromCodeUnits(input, encoding: encoding, repair: repair)
     }
 
@@ -345,7 +447,7 @@ extension String {
       return resultOrSlow(strOpt)
     }
 
-    return unsafe resultOrSlow(Array(input).withUnsafeBufferPointer {
+    return resultOrSlow(Array(input).withUnsafeBufferPointer {
         let buffer = unsafe UnsafeRawBufferPointer($0).bindMemory(to: UInt8.self)
         return unsafe String._fromASCIIValidating(buffer)
       })
@@ -369,16 +471,16 @@ extension String {
     return String._copying(substring)
   }
 
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @inline(never) // slow-path
   internal static func _copying(_ str: String) -> String {
     return String._copying(str[...])
   }
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @inline(never) // slow-path
   internal static func _copying(_ str: Substring) -> String {
     if _fastPath(str._wholeGuts.isFastUTF8) {
-      var new = unsafe str._wholeGuts.withFastUTF8(range: str._offsetRange) {
+      var new = str._wholeGuts.withFastUTF8(range: str._offsetRange) {
         unsafe String._uncheckedFromUTF8($0)
       }
 #if os(watchOS) && _pointerBitWidth(_32)
@@ -392,84 +494,36 @@ extension String {
 #endif
       return new
     }
-    return unsafe Array(str.utf8).withUnsafeBufferPointer {
+    return Array(str.utf8).withUnsafeBufferPointer {
       unsafe String._uncheckedFromUTF8($0)
     }
   }
 
   @usableFromInline
   @available(SwiftStdlib 6.0, *)
+  @_specialize(where Encoding == Unicode.ASCII)
+  @_specialize(where Encoding == Unicode.UTF8)
+  @_specialize(where Encoding == Unicode.UTF16)
   internal static func _validate<Encoding: Unicode.Encoding>(
     _ input: UnsafeBufferPointer<Encoding.CodeUnit>,
     as encoding: Encoding.Type
   ) -> String? {
-    if encoding.CodeUnit.self == UInt8.self {
+    if encoding.self == Unicode.ASCII.self {
       let bytes = unsafe _identityCast(input, to: UnsafeBufferPointer<UInt8>.self)
-      if encoding.self == UTF8.self {
-        guard case .success(let info) = unsafe validateUTF8(bytes) else { return nil }
-        return unsafe String._uncheckedFromUTF8(bytes, asciiPreScanResult: info.isASCII)
-      } else if encoding.self == Unicode.ASCII.self {
-        guard unsafe _allASCII(bytes) else { return nil }
-        return unsafe String._uncheckedFromASCII(bytes)
-      }
+      guard unsafe _allASCII(bytes) else { return nil }
+      return unsafe String._uncheckedFromASCII(bytes)
+    }
+    if encoding.self == UTF8.self {
+      let bytes = unsafe _identityCast(input, to: UnsafeBufferPointer<UInt8>.self)
+      guard case .success(let info) = unsafe validateUTF8(bytes) else { return nil }
+      return unsafe String._uncheckedFromUTF8(bytes, asciiPreScanResult: info.isASCII)
+    }
+    if encoding.self == Unicode.UTF16.self {
+      let codeUnits = unsafe _identityCast(
+        input, to: UnsafeBufferPointer<UInt16>.self)
+      return unsafe String._fromUTF16(codeUnits, repairing: false)?.0
     }
 
-    // slow-path
-    var isASCII = true
-    var buffer: UnsafeMutableBufferPointer<UInt8>
-    unsafe buffer = UnsafeMutableBufferPointer.allocate(capacity: input.count*3)
-    var written = buffer.startIndex
-
-    var parser = Encoding.ForwardParser()
-    var input = unsafe input.makeIterator()
-
-    transcodingLoop:
-    while true {
-      switch unsafe parser.parseScalar(from: &input) {
-      case .valid(let s):
-        let scalar = Encoding.decode(s)
-        guard let utf8 = Unicode.UTF8.encode(scalar) else {
-          // transcoding error: clean up and return nil
-          fallthrough
-        }
-        if buffer.count < written + utf8.count {
-          let newCapacity = buffer.count + (buffer.count >> 1)
-          let copy: UnsafeMutableBufferPointer<UInt8>
-          unsafe copy = UnsafeMutableBufferPointer.allocate(capacity: newCapacity)
-          let copied = unsafe copy.moveInitialize(
-            fromContentsOf: buffer.prefix(upTo: written)
-          )
-          unsafe buffer.deallocate()
-          unsafe buffer = unsafe copy
-          written = copied
-        }
-        if isASCII && utf8.count > 1 {
-          isASCII = false
-        }
-        written = unsafe buffer.suffix(from: written).initialize(fromContentsOf: utf8)
-        break
-      case .error:
-        // validation error: clean up and return nil
-        unsafe buffer.prefix(upTo: written).deinitialize()
-        unsafe buffer.deallocate()
-        return nil
-      case .emptyInput:
-        break transcodingLoop
-      }
-    }
-
-    let storage = unsafe buffer.baseAddress.map {
-      unsafe __SharedStringStorage(
-        _mortal: $0,
-        countAndFlags: _StringObject.CountAndFlags(
-          count: buffer.startIndex.distance(to: written),
-          isASCII: isASCII,
-          isNFC: isASCII,
-          isNativelyStored: false,
-          isTailAllocated: false
-        )
-      )
-    }
-    return storage?.asString
+    return unsafe String._fromCodeUnits(input, encoding: encoding, repair: false)?.0
   }
 }

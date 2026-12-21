@@ -1,5 +1,6 @@
 // RUN: %target-swift-frontend %s -emit-ir -g -o - | %FileCheck %s
-// RUN: %target-swift-frontend %s -c -g -o %t.o
+// Apple accelerator tables are only emitted for DWARF 4 and earlier.
+// RUN: %target-swift-frontend %s -c -g -dwarf-version=4 -o %t.o
 // RUN: %llvm-dwarfdump --apple-types %t.o \
 // RUN:    | %FileCheck --check-prefix=CHECK-ACCEL %s
 // RUN: %llvm-dwarfdump --debug-info %t.o  \
@@ -13,7 +14,7 @@
 
 // Verify that the mangled names end up in the debug info.
 // CHECK-DWARF: TAG_module
-// CHECK-DWARF-NEXT: AT_name ("main")
+// CHECK-DWARF: AT_name ("main")
 // CHECK-DWARF: TAG_structure_type
 // CHECK-DWARF-NEXT: AT_name ("foo")
 // CHECK-DWARF-NEXT: AT_linkage_name ("$s4main3fooCD")

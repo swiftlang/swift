@@ -1,8 +1,10 @@
 // RUN: %empty-directory(%t/cache)
 // RUN: %target-typecheck-verify-swift -verify-ignore-unrelated -module-cache-path %t/cache
+// RUN: %target-typecheck-verify-swift -verify-ignore-unrelated -module-cache-path %t/cache -enable-experimental-feature ImportInlineArrays -DMODERN_C_ARRAYS -target %target-has-inline-array-triple
 
 // REQUIRES: objc_interop
 // REQUIRES: OS=macosx
+// REQUIRES: swift_feature_ImportInlineArrays
 
 import SceneKit
 import Foundation

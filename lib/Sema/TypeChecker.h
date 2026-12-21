@@ -18,26 +18,26 @@
 #define TYPECHECKING_H
 
 #include "swift/AST/ASTContext.h"
-#include "swift/AST/AccessScope.h"
-#include "swift/AST/AnyFunctionRef.h"
 #include "swift/AST/Attr.h"
 #include "swift/AST/AvailabilityRange.h"
 #include "swift/AST/AvailabilityScope.h"
+#include "swift/AST/Decl.h"
 #include "swift/AST/DiagnosticsSema.h"
 #include "swift/AST/GenericParamList.h"
 #include "swift/AST/GenericSignature.h"
 #include "swift/AST/KnownProtocols.h"
 #include "swift/AST/LazyResolver.h"
+#include "swift/AST/LookupKinds.h"
 #include "swift/AST/NameLookup.h"
 #include "swift/AST/PropertyWrappers.h"
+#include "swift/Basic/LLVMExtras.h"
 #include "swift/Basic/OptionSet.h"
-#include "swift/Config.h"
 #include "swift/Parse/Lexer.h"
 #include "swift/Sema/CompletionContextFinder.h"
 #include "swift/Sema/ConstraintSystem.h"
-#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/TinyPtrVector.h"
 #include <functional>
+#include "llvm/ADT/SetVector.h"
 
 namespace swift {
 
@@ -74,6 +74,10 @@ enum class DeclTypeCheckingSemantics {
   /// The withoutActuallyEscaping(_:do:) declaration, which makes a nonescaping
   /// closure temporarily escapable.
   WithoutActuallyEscaping,
+
+  /// The withoutActuallyDeiniting(_:do:) declaration, which temporarily
+  /// converts an exactly-once function to an at-most-once function.
+  WithoutActuallyDeiniting,
 
   /// The _openExistential(_:do:) declaration, which extracts the value inside
   /// an existential and passes it as a value of its own dynamic type.
@@ -128,21 +132,17 @@ public:
 
 /// Flags that can be used to control type checking.
 enum class TypeCheckExprFlags {
-  /// Whether we know that the result of the expression is discarded.  This
-  /// disables constraints forcing an lvalue result to be loadable.
-  IsDiscarded = 0x01,
-
   /// If set, this expression isn't embedded in a larger expression or
   /// statement. This should only be used for syntactic restrictions, and should
   /// not affect type checking itself.
-  IsExprStmt = 0x02,
+  IsExprStmt = 0x01,
 
   /// Don't expand macros.
-  DisableMacroExpansions = 0x04,
+  DisableMacroExpansions = 0x02,
 
   /// If set, typeCheckExpression will avoid pre-checking and invalidating
   /// the AST if type-checking fails. Do not add new uses of this.
-  AvoidInvalidatingAST = 0x08,
+  AvoidInvalidatingAST = 0x04,
 };
 
 using TypeCheckExprOptions = OptionSet<TypeCheckExprFlags>;
@@ -152,54 +152,22 @@ inline TypeCheckExprOptions operator|(TypeCheckExprFlags flag1,
   return TypeCheckExprOptions(flag1) | flag2;
 }
 
-/// Flags that can be used to control name lookup.
-enum class NameLookupFlags {
-  /// Whether to ignore access control for this lookup, allowing inaccessible
-  /// results to be returned.
-  IgnoreAccessControl = 1 << 0,
-  /// Whether to include results from outside the innermost scope that has a
-  /// result.
-  IncludeOuterResults = 1 << 1,
-  // Whether to include results that are marked @inlinable or @usableFromInline.
-  IncludeUsableFromInline = 1 << 2,
-  /// This lookup should exclude any names introduced by macro expansions.
-  ExcludeMacroExpansions = 1 << 3,
-  /// Whether to include members that would otherwise be filtered out because
-  /// they come from a module that has not been imported.
-  IgnoreMissingImports = 1 << 4,
-  /// If @abi attributes are present, return the decls representing the ABI,
-  /// not the API.
-  ABIProviding = 1 << 5,
-
-  // Reminder: If you add a flag, make sure you update simple_display() below
-};
-
-/// A set of options that control name lookup.
-using NameLookupOptions = OptionSet<NameLookupFlags>;
-
-void simple_display(llvm::raw_ostream &out, NameLookupOptions opts);
-
-inline NameLookupOptions operator|(NameLookupFlags flag1,
-                                   NameLookupFlags flag2) {
-  return NameLookupOptions(flag1) | flag2;
-}
-
 /// Default options for member name lookup.
-const NameLookupOptions defaultMemberLookupOptions;
+const NLOptions defaultMemberLookupOptions;
 
 /// Default options for member name lookup in the constraint solver.
 /// Overloads which come from modules that have not been imported should be
 /// deprioritized by ranking and diagnosed by MiscDiagnostics, so we allow
 /// them to be found in constraint solver lookups to improve diagnostics
 /// overall.
-const NameLookupOptions defaultConstraintSolverMemberLookupOptions(
-    NameLookupFlags::IgnoreMissingImports);
+const NLOptions defaultConstraintSolverMemberLookupOptions(
+    NLFlags::IgnoreMissingImports);
 
 /// Default options for member type lookup.
-const NameLookupOptions defaultMemberTypeLookupOptions;
+const NLOptions defaultMemberTypeLookupOptions;
 
 /// Default options for unqualified name lookup.
-const NameLookupOptions defaultUnqualifiedLookupOptions;
+const NLOptions defaultUnqualifiedLookupOptions;
 
 /// Describes the result of comparing two entities, of which one may be better
 /// or worse than the other, or they are unordered.
@@ -410,10 +378,7 @@ void checkExistentialTypes(ASTContext &ctx,
 /// \param member The member whose type projection is being computed.
 /// \param baseTy The base type that will be substituted for the 'Self' of the
 /// member.
-/// \param useArchetypes Whether to use context archetypes for outer generic
-/// parameters if the class is nested inside a generic function.
-Type substMemberTypeWithBase(TypeDecl *member, Type baseTy,
-                             bool useArchetypes = true);
+Type substMemberTypeWithBase(TypeDecl *member, Type baseTy);
 
 /// Determine whether this is a "pass-through" typealias, which has the
 /// same type parameters as the nominal type it references and specializes
@@ -452,12 +417,8 @@ bool isSubtypeOf(Type t1, Type t2, DeclContext *dc);
 ///
 /// \param dc The context of the conversion.
 ///
-/// \param unwrappedIUO If non-null, will be set to indicate whether the
-/// conversion force-unwrapped an implicitly-unwrapped optional.
-///
 /// \returns true if \c t1 can be implicitly converted to \c t2.
-bool isConvertibleTo(Type t1, Type t2, DeclContext *dc,
-                     bool *unwrappedIUO = nullptr);
+bool isConvertibleTo(Type t1, Type t2, DeclContext *dc);
 
 /// Determine whether one type is explicitly convertible to another,
 /// i.e. using an 'as' expression.
@@ -479,12 +440,8 @@ bool isExplicitlyConvertibleTo(Type t1, Type t2, DeclContext *dc);
 ///
 /// \param dc The context of the conversion.
 ///
-/// \param unwrappedIUO If non-null, will be set to indicate whether the
-/// conversion force-unwrapped an implicitly-unwrapped optional.
-///
 /// \returns true if \c t1 can be explicitly converted to \c t2.
-bool isObjCBridgedTo(Type t1, Type t2, DeclContext *dc,
-                     bool *unwrappedIUO = nullptr);
+bool isObjCBridgedTo(Type t1, Type t2, DeclContext *dc);
 
 /// Return true if performing a checked cast from one type to another
 /// with the "as!" operator could possibly succeed.
@@ -512,13 +469,9 @@ bool checkedCastMaySucceed(Type t1, Type t2, DeclContext *dc);
 ///
 /// \param dc The context of the conversion.
 ///
-/// \param unwrappedIUO   If non-null, will be set to \c true if the coercion
-/// or bridge operation force-unwraps an implicitly-unwrapped optional.
-///
 /// \returns true if \c t1 and \c t2 satisfy the constraint.
 bool typesSatisfyConstraint(Type t1, Type t2, bool openArchetypes,
-                            constraints::ConstraintKind kind, DeclContext *dc,
-                            bool *unwrappedIUO = nullptr);
+                            constraints::ConstraintKind kind, DeclContext *dc);
 
 /// If the inputs to an apply expression use a consistent "sugar" type
 /// (that is, a typealias or shorthand syntax) equivalent to the result type
@@ -549,8 +502,6 @@ void typeCheckASTNode(ASTNode &node, DeclContext *DC,
 std::optional<BraceStmt *> applyResultBuilderBodyTransform(FuncDecl *func,
                                                            Type builderType);
 
-bool typeCheckTapBody(TapExpr *expr, DeclContext *DC);
-
 void collectReferencedGenericParams(Type ty, SmallPtrSet<CanType, 4> &referenced);
 
 Type typeCheckParameterDefault(Expr *&defaultValue, DeclContext *DC,
@@ -565,9 +516,11 @@ void checkCircularOpaqueReturnTypeDecl(OpaqueTypeDecl *opaqueDecl);
 
 void addImplicitDynamicAttribute(Decl *D);
 void checkDeclAttributes(Decl *D);
+void checkTailAllocatedCounts(ClassDecl *classDecl);
 void checkDeclABIAttribute(Decl *apiDecl, ABIAttr *abiAttr);
 void checkClosureAttributes(ClosureExpr *closure);
 void checkParameterList(ParameterList *params, DeclContext *owner);
+void checkYieldList(YieldList *yields, AbstractFunctionDecl *AFD);
 
 void diagnoseDuplicateBoundVars(Pattern *pattern);
 
@@ -627,6 +580,27 @@ CheckGenericArgumentsResult
 checkGenericArgumentsForDiagnostics(GenericSignature signature,
                                     TypeSubstitutionFn substitutions);
 
+/// Check \p requirements (from \p signature, substituted via
+/// \p substitutions) specifically for isolated conformances that conflict
+/// with a `Sendable`/`SendableMetatype` requirement on the corresponding
+/// generic parameter, and report on any failures in detail for diagnostic
+/// needs.
+CheckGenericArgumentsResult
+checkIsolatedConformancesForDiagnostics(GenericSignature signature,
+                                        ArrayRef<Requirement> requirements,
+                                        TypeSubstitutionFn substitutions);
+
+/// Search \p type for bound generic types whose generic arguments were
+/// substituted using an isolated conformance where the corresponding
+/// generic parameter carries a `Sendable` or `SendableMetatype` requirement
+/// that prohibits it, and diagnose each violation at \p loc.
+void checkIsolatedConformancesInType(Type type, SourceLoc loc);
+
+/// Search \p D's interface type for bound generic types whose generic arguments
+/// were substituted using an isolated conformance where the corresponding
+/// generic parameter carries a `Sendable` or `SendableMetatype` requirement
+/// that prohibits it.
+void checkIsolatedConfromancesInDecl(Decl *D);
 
 /// Checks whether the generic requirements imposed on the nested type
 /// declaration \p decl (if present) are in agreement with the substitutions
@@ -728,12 +702,6 @@ bool typeCheckForCodeCompletion(
     constraints::SyntacticElementTarget &target,
     llvm::function_ref<void(const constraints::Solution &)> callback);
 
-/// Check the key-path expression.
-///
-/// Returns the type of the last component of the key-path.
-std::optional<Type> checkObjCKeyPathExpr(DeclContext *dc, KeyPathExpr *expr,
-                                         bool requireResultType = false);
-
 /// Type check whether the given type declaration includes members of
 /// unsupported recursive value types.
 ///
@@ -746,6 +714,12 @@ void checkDeclCircularity(NominalTypeDecl *decl);
 ///
 /// \param D The declaration to check.
 void checkObjCImplementation(Decl *D);
+
+/// The importer makes lvalue reference parameters and the `self` of C++
+/// methods addressable, so that Swift callers pass the C++ object itself.
+/// Mark those of \p fn the same way if it is a `@cxx @implementation`, so
+/// that its body sees the referent rather than a copy.
+void inferCxxImplementationAddressability(AbstractFunctionDecl *fn);
 
 /// Type check whether the given switch statement exhaustively covers
 /// its domain.
@@ -767,6 +741,26 @@ void checkSwitchExhaustiveness(const SwitchStmt *stmt, const DeclContext *DC,
 ///
 /// \returns true if an error occurred, false otherwise.
 bool typeCheckCondition(Expr *&expr, DeclContext *dc);
+
+/// True if a dynamic cast between \p fromType and \p toType can never succeed
+/// because one side is a fully concrete non-`Copyable` type and the other can
+/// only hold `Copyable` values. Casts whose answer depends on a dynamic type --
+/// an existential, a generic parameter, or an Optional the runtime unwraps --
+/// are not decided here.
+bool isStaticallyImpossibleNoncopyableCast(Type fromType, Type toType);
+
+/// If a cast from \p fromType to \p toType should be applied to an Optional
+/// source as it stands rather than to its unwrapped payload, the kind of the
+/// cast of the payload; otherwise None.
+///
+/// This is the case when \p fromType is one level of Optional around a
+/// non-`Copyable` payload and \p toType is not optional. Unwrapping it would
+/// consume it, even when the cast then fails; a cast of the Optional itself
+/// fails on `nil` and otherwise casts the payload, so the runtime unwraps it
+/// only on success.
+std::optional<CheckedCastKind>
+noncopyableOptionalPayloadCastKind(Type fromType, Type toType,
+                                   DeclContext *dc);
 
 /// Determine the semantics of a checked cast operation.
 ///
@@ -927,6 +921,11 @@ void checkConformancesInContext(IterableDeclContext *idc);
 /// Check that the type of the given property conforms to NSCopying.
 ProtocolConformanceRef checkConformanceToNSCopying(VarDecl *var);
 
+/// Simplify generic argument expressions which are type sugar productions that
+/// got parsed as expressions due to the parser not knowing which identifiers
+/// are type names.
+TypeExpr *simplifyGenericArgumentTypeExpr(DeclContext *DC, Expr *E);
+
 /// \name Name lookup
 ///
 /// Routines that perform name lookup.
@@ -940,9 +939,18 @@ ProtocolConformanceRef checkConformanceToNSCopying(VarDecl *var);
 /// \param name The name of the entity to look for.
 /// \param loc The source location at which name lookup occurs.
 /// \param options Options that control name lookup.
-LookupResult lookupUnqualified(
-    DeclContext *dc, DeclNameRef name, SourceLoc loc,
-    NameLookupOptions options = defaultUnqualifiedLookupOptions);
+/// \param filter If provided, only the declarations found by lookup for which
+/// the filter returns true are considered for the result. The filter runs
+/// before overridden and shadowed declarations are removed, which avoids the
+/// cost of computing overrides and shadowing for declarations that the caller
+/// would discard anyway. As a result, the filter must make the same decision
+/// for any declarations that could override or shadow one another, such as
+/// functions with the same signature. Otherwise, a rejected declaration could
+/// fail to hide an accepted one.
+LookupResult
+lookupUnqualified(DeclContext *dc, DeclNameRef name, SourceLoc loc,
+                  NLOptions options = defaultUnqualifiedLookupOptions,
+                  llvm::function_ref<bool(ValueDecl *)> filter = nullptr);
 
 /// Perform unqualified type lookup at the given source location
 /// within a particular declaration context.
@@ -953,7 +961,7 @@ LookupResult lookupUnqualified(
 /// \param options Options that control name lookup.
 LookupResult lookupUnqualifiedType(
     DeclContext *dc, DeclNameRef name, SourceLoc loc,
-    NameLookupOptions options = defaultUnqualifiedLookupOptions);
+    NLOptions options = defaultUnqualifiedLookupOptions);
 
 /// Lookup a member in the given type.
 ///
@@ -966,7 +974,7 @@ LookupResult lookupUnqualifiedType(
 LookupResult
 lookupMember(DeclContext *dc, Type type, DeclNameRef name,
              SourceLoc loc = SourceLoc(),
-             NameLookupOptions options = defaultMemberLookupOptions);
+             NLOptions options = defaultMemberLookupOptions);
 
 /// Look up a member type within the given type.
 ///
@@ -982,7 +990,7 @@ lookupMember(DeclContext *dc, Type type, DeclNameRef name,
 LookupTypeResult
 lookupMemberType(DeclContext *dc, Type type, DeclNameRef name,
                  SourceLoc loc = SourceLoc(),
-                 NameLookupOptions options = defaultMemberTypeLookupOptions);
+                 NLOptions options = defaultMemberTypeLookupOptions);
 
 /// Given an expression that's known to be an infix operator,
 /// look up its precedence group.
@@ -1134,7 +1142,7 @@ void checkConcurrencyAvailability(SourceRange ReferenceRange,
 ///
 /// An ignored expression is one that is not nested within a larger
 /// expression or statement.
-void checkIgnoredExpr(Expr *E);
+void checkIgnoredExpr(Expr *E, const DeclContext *DC);
 
 /// Type check a 'distributed actor' declaration.
 void checkDistributedActor(SourceFile *SF, NominalTypeDecl *decl);
@@ -1143,6 +1151,14 @@ void checkDistributedActor(SourceFile *SF, NominalTypeDecl *decl);
 ///
 /// Returns `true` if there was an error.
 bool checkDistributedFunc(FuncDecl *func);
+
+/// Diagnose a 'distributed' function or computed property that is not
+/// isolated to its distributed actor, e.g. because it is isolated to a global
+/// actor or inferred to be 'nonisolated'. An explicit
+/// '@concurrent distributed func' is allowed.
+///
+/// Returns `true` if there was an error.
+bool checkDistributedMemberIsolation(ValueDecl *decl);
 
 /// If `LangOptions::DebugForbidTypecheckPrefixes` is set and the given decl
 /// name starts with any of those prefixes, an llvm fatal error is triggered.
@@ -1155,14 +1171,9 @@ void checkFunctionEffects(AbstractFunctionDecl *D);
 void checkInitializerEffects(Initializer *I, Expr *E);
 void checkCallerSideDefaultArgumentEffects(DeclContext *I, Expr *E);
 void checkEnumElementEffects(EnumElementDecl *D, Expr *expr);
-void checkPropertyWrapperEffects(PatternBindingDecl *binding, Expr *expr);
 
 /// Whether the given expression can throw, and if so, the thrown type.
 std::optional<Type> canThrow(ASTContext &ctx, Expr *expr);
-
-/// Whether the given for..each statement can throw, and if so, the thrown
-/// error type.
-std::optional<Type> canThrow(ASTContext &ctx, ForEachStmt *forEach);
 
 /// Determine the error type that is thrown out of the body of the given
 /// do-catch statement.
@@ -1190,6 +1201,12 @@ FuncDecl *getForEachIteratorNextFunction(
 /// Otherwise, return nil.
 VarDecl *getSelfForInitDelegationInConstructor(DeclContext *DC,
                                                UnresolvedDotExpr *UDE);
+
+/// If an initializer of a C++ foreign reference type called with `super.init`
+/// from a Swift subclass cannot construct the base subobject of the subclass,
+/// diagnose it.
+bool diagnoseForeignReferenceSuperInit(ConstructorDecl *ctor, SourceLoc loc,
+                                       bool implicitlyGenerated);
 
 /// Diagnose assigning variable to itself.
 bool diagnoseSelfAssignment(const Expr *E);
@@ -1232,7 +1249,7 @@ enum : unsigned {
 /// Check for a typo correction.
 void performTypoCorrection(DeclContext *DC, DeclRefKind refKind,
                            Type baseTypeOrNull,
-                           NameLookupOptions lookupOptions,
+                           NLOptions lookupOptions,
                            TypoCorrectionResults &corrections,
                            GenericSignature genericSig = GenericSignature(),
                            unsigned maxResults = 4);
@@ -1307,6 +1324,10 @@ bool diagnoseInvalidFunctionType(FunctionType *fnTy, SourceLoc loc,
                                  std::optional<FunctionTypeRepr *> repr,
                                  DeclContext *dc,
                                  std::optional<TypeResolutionStage> stage);
+
+/// Emits diagnostics if '_AnyReference' is spelled without the experimental
+/// feature 'AnyReference' enabled. Returns true if a diagnostic was emitted.
+bool diagnoseExperimentalAnyReference(SourceLoc loc, const DeclContext *dc);
 } // namespace TypeChecker
 
 /// Returns the protocol requirement kind of the given declaration.
@@ -1321,32 +1342,6 @@ diag::RequirementKind getProtocolRequirementKind(ValueDecl *Requirement);
 /// `dynamicallyCall(withKeywordArguments:)`.
 bool isValidDynamicCallableMethod(FuncDecl *decl,
                                   bool hasKeywordArguments);
-
-/// Returns true if the given subscript method is an valid implementation of
-/// the `subscript(dynamicMember:)` requirement for @dynamicMemberLookup.
-/// The method is given to be defined as `subscript(dynamicMember:)`.
-bool isValidDynamicMemberLookupSubscript(SubscriptDecl *decl,
-                                         bool ignoreLabel = false);
-
-/// Returns true if the given subscript method is an valid implementation of
-/// the `subscript(dynamicMember:)` requirement for @dynamicMemberLookup.
-/// The method is given to be defined as `subscript(dynamicMember:)` which
-/// takes a single non-variadic parameter that conforms to
-/// `ExpressibleByStringLiteral` protocol.
-bool isValidStringDynamicMemberLookup(SubscriptDecl *decl,
-                                      bool ignoreLabel = false);
-
-/// Returns the KeyPath parameter type for a valid implementation of
-/// the `subscript(dynamicMember: {Writable}KeyPath<...>)` requirement for
-/// @dynamicMemberLookup.
-/// The method is given to be defined as `subscript(dynamicMember:)` which
-/// takes a single non-variadic parameter of `{Writable}KeyPath<T, U>` type.
-///
-/// Returns null if the given subscript is not a valid dynamic member lookup
-/// implementation.
-BoundGenericType *
-getKeyPathTypeForDynamicMemberLookup(SubscriptDecl *decl,
-                                     bool ignoreLabel = false);
 
 /// Compute the wrapped value type for the given property that has attached
 /// property wrappers, when the backing storage is known to have the given type.
@@ -1511,25 +1506,6 @@ diagnoseAndRemoveAttr(const Decl *D, const DeclAttribute *attr,
   return diagnoseAttrWithRemovalFixIt(D, attr, std::forward<ArgTypes>(Args)...);
 }
 
-/// Look for closure discriminators within an AST.
-class DiscriminatorFinder : public ASTWalker {
-  unsigned FirstDiscriminator = AbstractClosureExpr::InvalidDiscriminator;
-  unsigned NextDiscriminator = 0;
-
-public:
-  MacroWalking getMacroWalkingBehavior() const override {
-    return MacroWalking::Expansion;
-  }
-
-  PostWalkResult<Expr *> walkToExprPost(Expr *E) override;
-
-  // Get the next available closure discriminator.
-  unsigned getNextDiscriminator();
-
-  unsigned getFirstDiscriminator() const {
-    return FirstDiscriminator;
-  }
-};
 
 using RequiredImportAccessLevelCallback =
     std::function<void(AttributedImport<ImportedModule>)>;
@@ -1552,6 +1528,11 @@ void recordRequiredImportAccessLevelForDecl(const ValueDecl *decl,
 /// Report imports that are marked public but are not used in API.
 void diagnoseUnnecessaryPublicImports(SourceFile &SF);
 
+/// Returns true if a diagnostic ought to be emitted for any explicit reference
+/// to decl made from within the given DeclContext.
+bool shouldDiagnoseMissingImportForMember(const ValueDecl *decl,
+                                          const DeclContext *dc);
+
 /// Emit or delay a diagnostic that suggests adding a missing import that is
 /// necessary to bring \p decl into scope in the containing source file. If
 /// delayed, the diagnostic will instead be emitted after type checking the
@@ -1564,6 +1545,24 @@ bool maybeDiagnoseMissingImportForMember(
 /// Emit delayed diagnostics regarding imports that should be added to the
 /// source file.
 void diagnoseMissingImports(SourceFile &sf);
+
+/// Emit a note with a fix-it that adds an import of \p mod to \p sf, at least
+/// as permissive as \p requiredAccessLevel and consistent with how other files
+/// in the module import \p mod. Emits nothing if \p mod is imported as
+/// implementation-only elsewhere.
+void noteAddImportOfModule(SourceFile &sf, ModuleDecl *mod,
+                           AccessLevel requiredAccessLevel);
+
+// Guide ForEachStmt type-checking by indicating whether the Iterable
+// protocol should be used, thus enabling Borrowing iteration for a given
+// sequence type.
+bool shouldUseIterable(ASTContext &ctx, Type seqTy, bool isAsync,
+                                SourceLoc loc, DeclContext *dc);
+
+/// Returns true if \p fromModule may define \p symbol. The Swift runtime
+/// reserves a set of symbol names (swift_retain etc.) that only the standard
+/// library and runtime-adjacent modules may implement.
+bool canDeclareSymbolName(StringRef symbol, ModuleDecl *fromModule);
 
 } // end namespace swift
 

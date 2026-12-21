@@ -71,6 +71,11 @@ module MutabilityAnnotations {
   requires cplusplus
 }
 
+module NestedEnums {
+  header "nested-enums.h"
+  requires cplusplus
+}
+
 module NoDiscard {
  header "nodiscard.h"
  requires cplusplus  
@@ -113,6 +118,11 @@ module LinkedRecords {
 
 module InvalidNestedStruct {
   header "invalid-nested-struct.h"
+  requires cplusplus
+}
+
+module LocalClass {
+  header "local-class.h"
   requires cplusplus
 }
 
@@ -171,4 +181,42 @@ module Mirror {
   header "mirror.h"
   requires cplusplus
   export *
+}
+
+module SuppressibleProtocols {
+  header "suppressible-protocols.h"
+  requires cplusplus
+  export *
+}
+
+module FriendFunction {
+  header "friend-function.h"
+  requires cplusplus
+  export *
+}
+
+module FriendType {
+  header "friend-type.h"
+  requires cplusplus
+  export *
+}
+
+module NoncopyableNonmovableGlobal {
+  header "noncopyable-nonmovable-global.h"
+  requires cplusplus
+}
+
+module BitFields {
+  header "bit-fields.h"
+  requires cplusplus
+}
+
+module StaticFactoryAsInit {
+  header "static-factory-as-init.h"
+  requires cplusplus
+}
+
+module StaticFactoryAsInitGeneric {
+  header "static-factory-as-init-generic.h"
+  requires cplusplus
 }

@@ -21,7 +21,9 @@
 /// have unique identities. There's no notion of identity for structures,
 /// enumerations, functions, or tuples.
 @frozen // trivial-implementation
-public struct ObjectIdentifier: Sendable {
+public struct ObjectIdentifier: @unchecked Sendable {
+  // _value is only used as an identity and is never dereferenced, and so
+  // sharing it across isolations is safe, even though Builtin.RawPointer is not Sendable.
   @usableFromInline // trivial-implementation
   internal let _value: Builtin.RawPointer
 
@@ -62,7 +64,7 @@ public struct ObjectIdentifier: Sendable {
   ///
   /// - Parameters:
   ///   - x: A metatype.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public init(_ x: any (~Copyable & ~Escapable).Type) {
     self._value = unsafe unsafeBitCast(x, to: Builtin.RawPointer.self)
   }
@@ -78,7 +80,9 @@ public struct ObjectIdentifier: Sendable {
 #else
 
 @frozen // trivial-implementation
-public struct ObjectIdentifier: Sendable {
+public struct ObjectIdentifier: @unchecked Sendable {
+  // _value is only used as an identity and is never dereferenced, and so
+  // sharing it across isolations is safe, even though Builtin.RawPointer is not Sendable.
   @usableFromInline // trivial-implementation
   internal let _value: Builtin.RawPointer
 
@@ -104,6 +108,11 @@ extension ObjectIdentifier: CustomDebugStringConvertible {
 }
 
 extension ObjectIdentifier: Equatable {
+  /// Returns a Boolean value that indicates whether two values are equal.
+  ///
+  /// - Parameters:
+  ///   - x: A value to compare.
+  ///   - y: Another value to compare.
   @inlinable // trivial-implementation
   public static func == (x: ObjectIdentifier, y: ObjectIdentifier) -> Bool {
     return Bool(Builtin.cmp_eq_RawPointer(x._value, y._value))
@@ -128,7 +137,7 @@ extension ObjectIdentifier: Hashable {
     hasher.combine(Int(Builtin.ptrtoint_Word(_value)))
   }
 
-  @_alwaysEmitIntoClient // For back deployment
+  @export(implementation) // For back deployment
   public func _rawHashValue(seed: Int) -> Int {
     Int(Builtin.ptrtoint_Word(_value))._rawHashValue(seed: seed)
   }
@@ -151,3 +160,5 @@ extension Int {
     self.init(bitPattern: UInt(bitPattern: objectID))
   }
 }
+
+extension ObjectIdentifier: ConvertibleToBytes {}

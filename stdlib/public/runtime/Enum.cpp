@@ -17,10 +17,12 @@
 #include "swift/Runtime/Metadata.h"
 #include "swift/Runtime/Enum.h"
 #include "swift/Runtime/Debug.h"
+#include "swift/Basic/MathUtils.h"
 #include "Private.h"
 #include "BytecodeLayouts.h"
 #include "EnumImpl.h"
 #include "MetadataCache.h"
+#include "llvm/Support/MathExtras.h"
 #include <cstring>
 #include <algorithm>
 
@@ -52,16 +54,55 @@ static EnumValueWitnessTable *getMutableVWTableForInit(EnumMetadata *self,
   return newTable;
 }
 
+/// Add the tag bytes to a payload size, raising a fatal error if the sum is not
+/// representable.
+static size_t addTagBytesOrTrap(const EnumMetadata *enumType,
+                                size_t payloadSize, unsigned numTagBytes) {
+  bool overflowed = false;
+  size_t totalSize =
+      llvm::SaturatingAdd(payloadSize, (size_t)numTagBytes, &overflowed);
+  if (SWIFT_UNLIKELY(overflowed)) {
+    swift::fatalError(0,
+                      "enum %s has a payload size of %zu bytes, which leaves "
+                      "no room for %u tag bytes\n",
+                      enumType->getDescription()->Name.get(), payloadSize,
+                      numTagBytes);
+  }
+  return totalSize;
+}
+
+/// Round a size up to a stride, raising a fatal error if the rounding is not
+/// representable.
+static size_t strideForSizeOrTrap(const EnumMetadata *enumType, size_t size,
+                                  size_t alignMask) {
+  size_t stride;
+  if (SWIFT_UNLIKELY(
+          !roundUpToAlignMaskCheckingOverflow(size, alignMask, stride))) {
+    swift::fatalError(
+        0,
+        "enum %s has a size of %zu bytes, which cannot be rounded "
+        "up to an alignment of %zu\n",
+        enumType->getDescription()->Name.get(), size, alignMask + 1);
+  }
+  return stride == 0 ? 1 : stride;
+}
+
 void
 swift::swift_initEnumMetadataSingleCase(EnumMetadata *self,
                                         EnumLayoutFlags layoutFlags,
                                         const TypeLayout *payloadLayout) {
   auto vwtable = getMutableVWTableForInit(self, layoutFlags);
 
+  bool isCopyable = payloadLayout->flags.isCopyable() &&
+                    !self->getDescription()->isUnconditionallySuppressing(
+                        InvertibleProtocolKind::Copyable);
+
   TypeLayout layout;
   layout.size = payloadLayout->size;
   layout.stride = payloadLayout->stride;
-  layout.flags = payloadLayout->flags.withEnumWitnesses(true);
+  layout.flags = payloadLayout->flags
+      .withCopyable(isCopyable)
+      .withEnumWitnesses(true);
   layout.extraInhabitantCount = payloadLayout->getNumExtraInhabitants();
 
   vwtable->publishLayout(layout);
@@ -75,10 +116,16 @@ static void swift_cvw_initEnumMetadataSingleCaseWithLayoutStringImpl(
   auto payloadLayout = payloadType->getTypeLayout();
   auto vwtable = getMutableVWTableForInit(self, layoutFlags);
 
+  bool isCopyable = payloadLayout->flags.isCopyable() &&
+                    !self->getDescription()->isUnconditionallySuppressing(
+                        InvertibleProtocolKind::Copyable);
+
   TypeLayout layout;
   layout.size = payloadLayout->size;
   layout.stride = payloadLayout->stride;
-  layout.flags = payloadLayout->flags.withEnumWitnesses(true);
+  layout.flags = payloadLayout->flags
+      .withCopyable(isCopyable)
+      .withEnumWitnesses(true);
   layout.extraInhabitantCount = payloadLayout->getNumExtraInhabitants();
 
   auto refCountBytes = _swift_refCountBytesForMetatype(payloadType);
@@ -140,25 +187,31 @@ swift::swift_initEnumMetadataSinglePayload(EnumMetadata *self,
     size = payloadSize;
     unusedExtraInhabitants = payloadNumExtraInhabitants - emptyCases;
   } else {
-    size = payloadSize + getEnumTagCounts(payloadSize,
-                                      emptyCases - payloadNumExtraInhabitants,
-                                        1 /*payload case*/).numTagBytes; ;
+    size = addTagBytesOrTrap(
+        self, payloadSize,
+        getEnumTagCounts(payloadSize, emptyCases - payloadNumExtraInhabitants,
+                         1 /*payload case*/)
+            .numTagBytes);
   }
 
   auto vwtable = getMutableVWTableForInit(self, layoutFlags);
-  
+
+  bool isCopyable = payloadLayout->flags.isCopyable() &&
+                    !self->getDescription()->isUnconditionallySuppressing(
+                        InvertibleProtocolKind::Copyable);
+
   size_t align = payloadLayout->flags.getAlignment();
   bool isBT = payloadLayout->flags.isBitwiseTakable();
   TypeLayout layout;
   layout.size = size;
   layout.flags =
       payloadLayout->flags
+          .withCopyable(isCopyable)
           .withEnumWitnesses(true)
           .withInlineStorage(
               ValueWitnessTable::isValueInline(isBT, size, align));
   layout.extraInhabitantCount = unusedExtraInhabitants;
-  auto rawStride = llvm::alignTo(size, align);
-  layout.stride = rawStride == 0 ? 1 : rawStride;
+  layout.stride = strideForSizeOrTrap(self, size, align - 1);
   
   // Substitute in better common value witnesses if we have them.
   // If the payload type is a single-refcounted pointer, and the enum has
@@ -244,20 +297,26 @@ static void swift_cvw_initEnumMetadataSinglePayloadWithLayoutStringImpl(
         getEnumTagCounts(payloadSize, emptyCases - payloadNumExtraInhabitants,
                          1 /*payload case*/)
             .numTagBytes;
-    size = payloadSize + extraTagBytes;
+    size = addTagBytesOrTrap(self, payloadSize, extraTagBytes);
   }
 
   auto vwtable = getMutableVWTableForInit(self, layoutFlags);
+
+  bool isCopyable = payloadLayout->flags.isCopyable() &&
+                    !self->getDescription()->isUnconditionallySuppressing(
+                        InvertibleProtocolKind::Copyable);
 
   size_t align = payloadLayout->flags.getAlignment();
   bool isBT = payloadLayout->flags.isBitwiseTakable();
   TypeLayout layout;
   layout.size = size;
-  layout.flags = payloadLayout->flags.withEnumWitnesses(true).withInlineStorage(
-      ValueWitnessTable::isValueInline(isBT, size, align));
+  layout.flags = payloadLayout->flags
+      .withCopyable(isCopyable)
+      .withEnumWitnesses(true)
+      .withInlineStorage(
+          ValueWitnessTable::isValueInline(isBT, size, align));
   layout.extraInhabitantCount = unusedExtraInhabitants;
-  auto rawStride = llvm::alignTo(size, align);
-  layout.stride = rawStride == 0 ? 1 : rawStride;
+  layout.stride = strideForSizeOrTrap(self, size, align - 1);
 
   auto xiElement = findXIElement(payloadType);
 
@@ -387,7 +446,7 @@ swift::swift_initEnumMetadataMultiPayload(EnumMetadata *enumType,
                                      const TypeLayout * const *payloadLayouts) {
   // Accumulate the layout requirements of the payloads.
   size_t payloadSize = 0, alignMask = 0;
-  bool isPOD = true, isBT = true, isBB = true;
+  bool isPOD = true, isBT = true, isBB = true, isAFD = false, isCopyable = true;
   for (unsigned i = 0; i < numPayloads; ++i) {
     const TypeLayout *payloadLayout = payloadLayouts[i];
     payloadSize
@@ -396,7 +455,15 @@ swift::swift_initEnumMetadataMultiPayload(EnumMetadata *enumType,
     isPOD &= payloadLayout->flags.isPOD();
     isBT &= payloadLayout->flags.isBitwiseTakable();
     isBB &= payloadLayout->flags.isBitwiseBorrowable();
+    isAFD |= payloadLayout->flags.isAddressableForDependencies();
+    isCopyable &= payloadLayout->flags.isCopyable();
   }
+
+  // If the enum is unconditionally noncopyable, then it doesn't matter if the
+  // payloads are copyable.
+  if (isCopyable && enumType->getDescription()->isUnconditionallySuppressing(
+                        InvertibleProtocolKind::Copyable))
+    isCopyable = false;
   
   // Store the max payload size in the metadata.
   assignUnlessEqual(enumType->getPayloadSize(), payloadSize);
@@ -405,8 +472,9 @@ swift::swift_initEnumMetadataMultiPayload(EnumMetadata *enumType,
   auto tagCounts = getEnumTagCounts(payloadSize,
                                 enumType->getDescription()->getNumEmptyCases(),
                                 numPayloads);
-  unsigned totalSize = payloadSize + tagCounts.numTagBytes;
-  
+  size_t totalSize =
+      addTagBytesOrTrap(enumType, payloadSize, tagCounts.numTagBytes);
+
   // See whether there are extra inhabitants in the tag.
   unsigned numExtraInhabitants = tagCounts.numTagBytes == 4
     ? INT_MAX
@@ -417,17 +485,18 @@ swift::swift_initEnumMetadataMultiPayload(EnumMetadata *enumType,
   auto vwtable = getMutableVWTableForInit(enumType, layoutFlags);
 
   // Set up the layout info in the vwtable.
-  auto rawStride = (totalSize + alignMask) & ~alignMask;
-  TypeLayout layout{totalSize,
-                    rawStride == 0 ? 1 : rawStride,
+  auto stride = strideForSizeOrTrap(enumType, totalSize, alignMask);
+  TypeLayout layout{totalSize, stride,
                     ValueWitnessFlags()
-                     .withAlignmentMask(alignMask)
-                     .withPOD(isPOD)
-                     .withBitwiseTakable(isBT)
-                     .withBitwiseBorrowable(isBB)
-                     .withEnumWitnesses(true)
-                     .withInlineStorage(ValueWitnessTable::isValueInline(
-                         isBT, totalSize, alignMask + 1)),
+                        .withAlignmentMask(alignMask)
+                        .withPOD(isPOD)
+                        .withCopyable(isCopyable)
+                        .withBitwiseTakable(isBT)
+                        .withBitwiseBorrowable(isBB)
+                        .withAddressableForDependencies(isAFD)
+                        .withEnumWitnesses(true)
+                        .withInlineStorage(ValueWitnessTable::isValueInline(
+                            isBT, totalSize, alignMask + 1)),
                     numExtraInhabitants};
 
   installCommonValueWitnesses(layout, vwtable);
@@ -449,7 +518,7 @@ static void swift_cvw_initEnumMetadataMultiPayloadWithLayoutStringImpl(
 
   // Accumulate the layout requirements of the payloads.
   size_t payloadSize = 0, alignMask = 0;
-  bool isPOD = true, isBT = true;
+  bool isPOD = true, isBT = true, isBB = true, isAFD = false, isCopyable = true;
 
   size_t payloadRefCountBytes = 0;
   for (unsigned i = 0; i < numPayloads; ++i) {
@@ -459,11 +528,20 @@ static void swift_cvw_initEnumMetadataMultiPayloadWithLayoutStringImpl(
     alignMask |= payloadLayout->flags.getAlignmentMask();
     isPOD &= payloadLayout->flags.isPOD();
     isBT &= payloadLayout->flags.isBitwiseTakable();
+    isBB &= payloadLayout->flags.isBitwiseBorrowable();
+    isAFD |= payloadLayout->flags.isAddressableForDependencies();
+    isCopyable &= payloadLayout->flags.isCopyable();
 
     payloadRefCountBytes += _swift_refCountBytesForMetatype(payloadLayouts[i]);
     // NUL terminator
     payloadRefCountBytes += sizeof(uint64_t);
   }
+
+  // If the enum is unconditionally noncopyable, then it doesn't matter if the
+  // payloads are copyable.
+  if (isCopyable && enumType->getDescription()->isUnconditionallySuppressing(
+                        InvertibleProtocolKind::Copyable))
+    isCopyable = false;
 
   // Store the max payload size in the metadata.
   assignUnlessEqual(enumType->getPayloadSize(), payloadSize);
@@ -472,7 +550,8 @@ static void swift_cvw_initEnumMetadataMultiPayloadWithLayoutStringImpl(
   auto tagCounts = getEnumTagCounts(payloadSize,
                                 enumType->getDescription()->getNumEmptyCases(),
                                 numPayloads);
-  unsigned totalSize = payloadSize + tagCounts.numTagBytes;
+  size_t totalSize =
+      addTagBytesOrTrap(enumType, payloadSize, tagCounts.numTagBytes);
 
   // See whether there are extra inhabitants in the tag.
   unsigned numExtraInhabitants = tagCounts.numTagBytes == 4
@@ -551,16 +630,18 @@ static void swift_cvw_initEnumMetadataMultiPayloadWithLayoutStringImpl(
   }
 
   // Set up the layout info in the vwtable.
-  auto rawStride = (totalSize + alignMask) & ~alignMask;
-  TypeLayout layout{totalSize,
-                    rawStride == 0 ? 1 : rawStride,
+  auto stride = strideForSizeOrTrap(enumType, totalSize, alignMask);
+  TypeLayout layout{totalSize, stride,
                     ValueWitnessFlags()
-                     .withAlignmentMask(alignMask)
-                     .withPOD(isPOD)
-                     .withBitwiseTakable(isBT)
-                     .withEnumWitnesses(true)
-                     .withInlineStorage(ValueWitnessTable::isValueInline(
-                         isBT, totalSize, alignMask + 1)),
+                        .withAlignmentMask(alignMask)
+                        .withPOD(isPOD)
+                        .withCopyable(isCopyable)
+                        .withBitwiseTakable(isBT)
+                        .withBitwiseBorrowable(isBB)
+                        .withAddressableForDependencies(isAFD)
+                        .withEnumWitnesses(true)
+                        .withInlineStorage(ValueWitnessTable::isValueInline(
+                            isBT, totalSize, alignMask + 1)),
                     numExtraInhabitants};
 
   installCommonValueWitnesses(layout, vwtable);
@@ -592,6 +673,8 @@ struct MultiPayloadLayout {
 static MultiPayloadLayout getMultiPayloadLayout(const EnumMetadata *enumType) {
   size_t payloadSize = enumType->getPayloadSize();
   size_t totalSize = enumType->getValueWitnesses()->size;
+  assert(totalSize >= payloadSize &&
+         "multi-payload enum size is smaller than its payload size");
   return {payloadSize, totalSize - payloadSize};
 }
 

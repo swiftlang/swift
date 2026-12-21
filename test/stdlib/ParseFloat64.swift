@@ -72,6 +72,16 @@ tests.test("Invalids") {
   expectParseFails("&")
   expectParseFails("+x")
   expectParseFails("x")
+  expectParseFails("1e5 ")
+  expectParseFails(" 1e5")
+  expectParseFails(" 1e5 ")
+  expectParseFails("1 e5")
+  expectParseFails("1e 5")
+  expectParseFails("1 ")
+  expectParseFails(" 1")
+  expectParseFails("1. ")
+  expectParseFails("1e ")
+  expectParseFails("1e+ ")
 }
 
 tests.test("Infinities") {
@@ -183,8 +193,17 @@ tests.test("HexFloats") {
   expectParse("0x0.0p999999999", 0.0)
   expectParse("0x.0p-999999999", 0.0)
   expectParse("0x0p-999999999", 0.0)
-
   expectParse("0x.000001", 0x0.000001p0)
+
+  expectParse("0x0.80000000000p-1074", 0.0)
+  expectParse("0x0.8000000000000000000000000000000000000000001p-1074", Float64.leastNonzeroMagnitude)
+  expectParse("0x0.80000000000000008p-1074", Float64.leastNonzeroMagnitude)
+  expectParse("0x0.8000000000000001p-1074", Float64.leastNonzeroMagnitude)
+  expectParse("0x0.80000000001p-1074", Float64.leastNonzeroMagnitude)
+
+  expectParse("0x0.0000000000000fffffffffffp-1022", Float64.leastNonzeroMagnitude)
+  expectParse("0x0.fffffffffffp-1074", Float64.leastNonzeroMagnitude)
+
   expectParse("0x1p-1074", Float64.leastNonzeroMagnitude)
   expectParse("0x1p-1074", Float64(bitPattern:1))
   expectParse("0x1p-1073", Float64(bitPattern:2))
@@ -326,6 +345,9 @@ tests.test("Decimal Floats") {
   expectParse("1e309", Float64.infinity)
   expectParse("1e9999999999999999999999999999999999", Float64.infinity)
   expectParse("999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999.999999999999999999999999999", Float64.infinity)
+
+  expectParse("98888888888888888888888888888888888888888888.88887888888888",
+              9.8888888888888879e+43)
 }
 
 tests.test("Substring - short") {
@@ -336,12 +358,50 @@ tests.test("Substring - short") {
   expectEqual(parsed!.bitPattern, (2.0).bitPattern)
 }
 
+tests.test("Int64.min to -1e19") {
+  expectParse("9223372036854775808e0", 9.2233720368547758E+18)
+  expectParse("-9223372036854775808e0", -9.2233720368547758E+18)
+  expectParse("9223372036854775809e0", 9.2233720368547758E+18)
+  expectParse("-9223372036854775809e0", -9.2233720368547758E+18)
+  expectParse("9999999999999999999e0", 1.0E+19)
+  expectParse("-9999999999999999999e0", -1.0E+19)
+  expectParse("10000000000000000000e0", 1.0E+19)
+  expectParse("-10000000000000000000e0", -1.0E+19)
+}
+
 tests.test("Substring - long") {
   let s1 = "1.00000000000000000000000000000000002.0000000000000000000000000000000000000000000000000000000003.00000000000000004.0000000000000000"
   let s1sub = s1[s1.firstIndex(of: "2")!..<s1.firstIndex(of: "3")!]
   let parsed = Float64(s1sub)
   expectNotNil(parsed)
   expectEqual(parsed!.bitPattern, (2.0).bitPattern)
+}
+
+tests.test("Integers") {
+  expectParse("1", 1.0);
+  expectParse("12", 12.0);
+  expectParse("123", 123.0);
+  expectParse("1234", 1234.0);
+  expectParse("12345", 12345.0);
+  expectParse("123456", 123456.0);
+  expectParse("1234567", 1234567.0);
+  expectParse("12345678", 12345678.0);
+  expectParse("123456789", 123456789.0);
+  expectParse("1234567890", 1234567890.0);
+  expectParse("12345678901", 12345678901.0);
+  expectParse("123456789012", 123456789012.0);
+  expectParse("1234567890123", 1234567890123.0);
+  expectParse("12345678901234", 12345678901234.0);
+  expectParse("123456789012345", 123456789012345.0);
+  expectParse("1234567890123456", 1234567890123456.0);
+  expectParse("12345678901234567", 12345678901234567.0);
+  expectParse("123456789012345678", 123456789012345678.0);
+  expectParse("1234567890123456789", 1234567890123456789.0);
+  expectParse("12345678901234567890", 12345678901234567890.0);
+  expectParse("123456789012345678901", 123456789012345678901.0);
+  expectParse("1234567890123456789012", 1234567890123456789012.0);
+  expectParse("12345678901234567890123", 12345678901234567890123.0);
+  expectParse("123456789012345678901234", 123456789012345678901234.0);
 }
 
 /*
@@ -388,6 +448,24 @@ func viaLegacy(_ text: String) -> Double? {
       return Double?.none
     }
   }
+}
+
+// Digits beyond the maximum needed to resolve a midpoint are summarized by a
+// single digit, which must only be non-zero if one of those digits is non-zero.
+tests.test("Summarized digits") {
+  func zeros(_ count: Int) -> String { String(repeating: "0", count: count) }
+  let midpoint = "9007199254740993"
+  let below: Float64 = 9007199254740992.0
+  let above: Float64 = 9007199254740994.0
+
+  expectParse(midpoint + "." + zeros(752), below)
+  expectParse(midpoint + "." + zeros(753), below)
+  expectParse(midpoint + "." + zeros(800), below)
+  expectParse(midpoint + "." + zeros(800) + "1", above)
+
+  // The decimal point can fall within the summarized digits.
+  expectParse(midpoint + zeros(760) + ".0000e-760", below)
+  expectParse(midpoint + zeros(760) + ".0001e-760", above)
 }
 
 tests.test("Legacy ABI") {

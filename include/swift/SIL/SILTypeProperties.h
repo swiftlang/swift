@@ -13,7 +13,14 @@
 #ifndef SWIFT_SIL_SILTYPEPROPERTIES_H
 #define SWIFT_SIL_SILTYPEPROPERTIES_H
 
+#include <cstdint>
+
 namespace swift {
+
+enum IsLexical_t : bool {
+  IsNotLexical = false,
+  IsLexical = true,
+};
 
 /// Is a lowered SIL type trivial?  That is, are copies ultimately just
 /// bit-copies, and it takes no work to destroy a value?
@@ -21,6 +28,9 @@ enum IsTrivial_t : bool {
   IsNotTrivial = false,
   IsTrivial = true
 };
+
+/// Is the type non-trivial because it is non-Escapable?
+enum IsEscapable_t : bool { IsNonEscapable = false, IsEscapable = true };
 
 /// Is a lowered SIL type the Builtin.RawPointer or a struct/tuple/enum which
 /// contains a Builtin.RawPointer?
@@ -128,6 +138,11 @@ enum MayHaveCustomDeinit_t : bool {
   MayHaveCustomDeinit = true,
 };
 
+enum MayHaveCustomAssign_t : bool {
+  HasOnlyDefaultAssign = false,
+  MayHaveCustomAssign = true,
+};
+
 /// Is this a very large type whose expansion into SSA values is likely
 /// detrimential i.e should be kept indirect.
 enum IsVeryLargeType_t : bool {
@@ -140,25 +155,29 @@ class SILTypeProperties {
   //
   // clang-format off
   enum : unsigned {
-    NonTrivialFlag                 = 1 << 0,
-    NonFixedABIFlag                = 1 << 1,
-    AddressOnlyFlag                = 1 << 2,
-    ResilientFlag                  = 1 << 3,
-    TypeExpansionSensitiveFlag     = 1 << 4,
-    InfiniteFlag                   = 1 << 5,
-    HasRawPointerFlag              = 1 << 6,
-    LexicalFlag                    = 1 << 7,
-    HasPackFlag                    = 1 << 8,
-    AddressableForDependenciesFlag = 1 << 9,
-    HasRawLayoutFlag               = 1 << 10,
-    CustomDeinitFlag               = 1 << 11,
-    IsVeryLargeTypeFlag            = 1 << 12,
+    NonTrivialFlag                           = 1 << 0,
+    NonFixedABIFlag                          = 1 << 1,
+    AddressOnlyFlag                          = 1 << 2,
+    ResilientFlag                            = 1 << 3,
+    TypeExpansionSensitiveFlag               = 1 << 4,
+    InfiniteFlag                             = 1 << 5,
+    HasRawPointerFlag                        = 1 << 6,
+    LexicalFlag                              = 1 << 7,
+    HasPackFlag                              = 1 << 8,
+    AddressableForDependenciesFlag           = 1 << 9,
+    HasRawLayoutFlag                         = 1 << 10,
+    CustomDeinitFlag                         = 1 << 11,
+    IsVeryLargeTypeFlag                      = 1 << 12,
+    DefinitelyAddressableForDependenciesFlag = 1 << 13,
+    DefinitelyHasRawLayoutFlag               = 1 << 14,
+    NonEscapableFlag                         = 1 << 15,
+    CustomAssignFlag                         = 1 << 16
   };
   // clang-format on
 
-  uint16_t Flags;
-
 public:
+  uint32_t Flags;
+
   /// Construct a default SILTypeProperties, which corresponds to
   /// a trivial, loadable, fixed-layout type.
   constexpr SILTypeProperties() : Flags(0) {}
@@ -173,19 +192,25 @@ public:
       IsAddressableForDependencies_t isAFD = IsNotAddressableForDependencies,
       HasRawLayout_t hasRawLayout = DoesNotHaveRawLayout,
       MayHaveCustomDeinit_t customDeinit = HasOnlyDefaultDeinit,
-      IsVeryLargeType_t largeType = IsNotVeryLargeType )
+      IsVeryLargeType_t largeType = IsNotVeryLargeType,
+      IsAddressableForDependencies_t definitelyIsAFD =
+          IsNotAddressableForDependencies,
+      HasRawLayout_t definitelyHasRawLayout = DoesNotHaveRawLayout,
+      IsEscapable_t isEscapable = IsEscapable)
       : Flags((isTrivial ? 0U : NonTrivialFlag) |
               (isFixedABI ? 0U : NonFixedABIFlag) |
               (isAddressOnly ? AddressOnlyFlag : 0U) |
               (isResilient ? ResilientFlag : 0U) |
               (isTypeExpansionSensitive ? TypeExpansionSensitiveFlag : 0U) |
               (hasRawPointer ? HasRawPointerFlag : 0U) |
-              (isLexical ? LexicalFlag : 0U) |
-              (hasPack ? HasPackFlag : 0U) |
+              (isLexical ? LexicalFlag : 0U) | (hasPack ? HasPackFlag : 0U) |
               (isAFD ? AddressableForDependenciesFlag : 0U) |
               (hasRawLayout ? HasRawLayoutFlag : 0U) |
               (customDeinit ? CustomDeinitFlag : 0U) |
-              (largeType ? IsVeryLargeTypeFlag : 0U)) {}
+              (largeType ? IsVeryLargeTypeFlag : 0U) |
+              (definitelyIsAFD ? AddressableForDependenciesFlag : 0U) |
+              (definitelyHasRawLayout ? HasRawLayoutFlag : 0U) |
+              (isEscapable ? 0U : NonEscapableFlag)) {}
 
   constexpr bool operator==(SILTypeProperties p) const {
     return Flags == p.Flags;
@@ -196,9 +221,9 @@ public:
   }
 
   static constexpr SILTypeProperties forTrivialOpaque() {
-    return {IsTrivial, IsFixedABI, IsNotAddressOnly, IsNotResilient,
-            IsNotTypeExpansionSensitive, HasRawPointer, IsNotLexical,
-            HasNoPack, IsAddressableForDependencies};
+    return {IsTrivial, IsNotFixedABI, IsAddressOnly, IsNotResilient,
+            IsNotTypeExpansionSensitive, HasRawPointer, IsLexical,
+            HasNoPack, IsAddressableForDependencies, HasRawLayout};
   }
 
   static constexpr SILTypeProperties forRawPointer() {
@@ -231,7 +256,16 @@ public:
   }
 
   IsTrivial_t isTrivial() const {
-    return IsTrivial_t((Flags & NonTrivialFlag) == 0);
+    // A non-Escapable type is also considered non-trivial.
+    return IsTrivial_t((Flags & (NonTrivialFlag | NonEscapableFlag)) == 0);
+  }
+  IsEscapable_t isEscapable() const {
+    return IsEscapable_t((Flags & NonEscapableFlag) == 0);
+  }
+  // Is the type non-Trivial, and is the only property of the type that makes it
+  // non-trivial the fact that it is non-Escapable?
+  bool isNonTrivialOnlyBecauseNonEscapable() const {
+    return (Flags & (NonTrivialFlag | NonEscapableFlag)) == NonEscapableFlag;
   }
   HasRawPointer_t isOrContainsRawPointer() const {
     return HasRawPointer_t((Flags & HasRawPointerFlag) != 0);
@@ -271,11 +305,31 @@ public:
   MayHaveCustomDeinit_t mayHaveCustomDeinit() const {
     return MayHaveCustomDeinit_t((Flags & CustomDeinitFlag) != 0);
   }
+  MayHaveCustomAssign_t mayHaveCustomAssign() const {
+    return MayHaveCustomAssign_t((Flags & CustomAssignFlag) != 0);
+  }
   IsVeryLargeType_t isVeryLargeType() const {
     return IsVeryLargeType_t((Flags & IsVeryLargeTypeFlag) != 0);
   }
 
+  // This query is different from 'isAddressableForDependencies' because for
+  // opaque types it is assumed positively rather than negatively. Meaning 'T'
+  // will always return true for 'isAddressableForDependencies', but that may
+  // not actually be correct for the real type.
+  IsAddressableForDependencies_t definitelyIsAddressableForDependencies() const {
+    return IsAddressableForDependencies_t(
+                      (Flags & DefinitelyAddressableForDependenciesFlag) != 0);
+  }
+  // This query is different from 'isOrContainsRawLayout' because for opaque
+  // types it is assumed positively rather negatively. Meaning 'T' will always
+  // return true for 'isOrContainsRawLayout', but that may not actually be
+  // correct for the real type.
+  HasRawLayout_t definitelyIsOrContainsRawLayout() const {
+    return HasRawLayout_t((Flags & DefinitelyHasRawLayoutFlag) != 0);
+  }
+
   void setNonTrivial() { Flags |= NonTrivialFlag; }
+  void setNonEscapable() { Flags |= NonEscapableFlag; }
   void setIsOrContainsRawPointer() { Flags |= HasRawPointerFlag; }
 
   void setNonFixedABI() { Flags |= NonFixedABIFlag; }
@@ -300,7 +354,16 @@ public:
     Flags = (Flags & ~CustomDeinitFlag)
       | (hasCustomDeinit ? CustomDeinitFlag : 0);
   }
+  void setCustomAssign() { Flags |= CustomAssignFlag; }
   void setVeryLargeType() { Flags |= IsVeryLargeTypeFlag; }
+  void setDefinitelyAddressableForDependencies() {
+    Flags |= AddressableForDependenciesFlag;
+    Flags |= DefinitelyAddressableForDependenciesFlag;
+  }
+  void setDefinitelyHasRawLayout() {
+    Flags |= HasRawLayoutFlag;
+    Flags |= DefinitelyHasRawLayoutFlag;
+  }
 };
 
 } // end namespace swift

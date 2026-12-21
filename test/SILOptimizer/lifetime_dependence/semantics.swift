@@ -8,14 +8,23 @@
 // RUN:   -enable-experimental-feature AddressableParameters \
 // RUN:   -enable-experimental-feature AddressableTypes
 
-// REQUIRES: swift_in_compiler
 // REQUIRES: swift_feature_Lifetimes
 // REQUIRES: swift_feature_AddressableParameters
 // REQUIRES: swift_feature_AddressableTypes
 
 import Builtin
 
-struct NotEscapable: ~Escapable {}
+struct NotEscapable: ~Escapable {
+  let p: UnsafeRawPointer?
+}
+
+public struct NE: ~Escapable {
+  let p: UnsafeRawPointer?
+}
+
+func getLocalPointer() -> UnsafeRawPointer? {
+  return nil
+}
 
 // Lifetime dependence semantics by example.
 public struct Span<T>: ~Escapable {
@@ -153,6 +162,10 @@ struct AddressableInt {
   }
 }
 
+struct NCAddressableIntHolder: ~Copyable {
+  var addressableInt: AddressableInt
+}
+
 @_addressableForDependencies
 struct AddressableObject {
   let object: AnyObject
@@ -217,8 +230,6 @@ func inheritSpan<T>(_ arg: Span<T>) -> Span<T> { arg }
 @_lifetime(copy arg)
 func inheritGeneric<T: ~Escapable>(_ arg: consuming T) -> T { arg }
 
-public struct NE: ~Escapable {}
-
 @_lifetime(&ne)
 func borrowNE<T: ~Escapable>(ne: inout T) -> T {
   ne
@@ -263,9 +274,21 @@ struct Container<T> {
 // Dependence on an empty initialized value should be scoped to variable decl.
 @_lifetime(copy x)
 func f(x: NotEscapable) -> NotEscapable {
-  let local = NotEscapable() // expected-error {{lifetime-dependent variable 'local' escapes its scope}}
+  let local = NotEscapable(p: getLocalPointer()) // expected-error {{lifetime-dependent variable 'local' escapes its scope}}
   // expected-note @-1{{it depends on the lifetime of this parent value}}
   return local // expected-note {{this use causes the lifetime-dependent value to escape}}
+}
+
+// Test Optional<~E> 'var' properties.
+// The initializer expressions (which return 'nil') should be considered immortal.
+struct OptionalVarInit<Element: ~Escapable>: ~Escapable {
+  var e1: Element? = nil
+  var e2: Element? = nil
+
+  @_lifetime(copy e)
+  init(e: Element) {
+    e1 = e
+  }
 }
 
 // =============================================================================
@@ -574,9 +597,7 @@ func testNoEscapClosureCaptureHasEscaped(spanArg: Span<Int>, array: consuming [I
   let escapedSpan = {
     spanBox = array.span() // expected-error{{lifetime-dependent value escapes its scope}}
     // expected-note@-1{{this use causes the lifetime-dependent value to escape}}
-    return closure() // expected-error{{lifetime-dependent value escapes its scope}}
-    // expected-note@-1{{it depends on the lifetime of this parent value}}
-    // expected-note@-2{{this use causes the lifetime-dependent value to escape}}
+    return closure()
   }()
   _ = consume array
   _ = escapedSpan
@@ -731,10 +752,28 @@ func testBorrowedAddressableInt(arg: Holder) -> Int {
 }
 
 // unsafeAddress generates an addressable value.
-// Error returning a dependence on its local scope.
+// rdar://155572008: the dependence on the unsafeAddress projection is forwarded to 'arg'.
 @_lifetime(borrow arg)
 func testBorrowedAddressableIntReturn(arg: Holder) -> Span<Int> {
   arg.addressableInt.span()
-  // expected-error @-1{{lifetime-dependent value escapes its scope}}
-  // expected-note  @-2{{it depends on the lifetime of this parent value}}
-} // expected-note  {{this use causes the lifetime-dependent value to escape}}
+}
+
+// Variation of testBorrowedAddressableIntReturn: project through UnsafeMutableBufferPointer's unsafeAddress
+// subscript, then a stored property of a ~Copyable element.
+@_lifetime(borrow arg)
+func testBorrowedAddressableIntBufferReturn(arg: UnsafeMutableBufferPointer<NCAddressableIntHolder>, i: Int)
+  -> Span<Int> {
+  arg[i].addressableInt.span()
+}
+
+// =============================================================================
+// Closures
+// =============================================================================
+
+// Implicit dependence on a nonescaping closure context.
+//
+// TODO: remove the _overrideLifetime
+@_lifetime(borrow value)
+func testBasicClosureDependency(value: AnyObject, body: () -> NE) -> NE {
+    return _overrideLifetime(body(), borrowing: value)
+}

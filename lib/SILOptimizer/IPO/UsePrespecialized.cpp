@@ -11,8 +11,6 @@
 //===----------------------------------------------------------------------===//
 
 #define DEBUG_TYPE "use-prespecialized"
-#include "swift/Basic/Assertions.h"
-#include "swift/SIL/SILBuilder.h"
 #include "swift/SIL/SILFunction.h"
 #include "swift/SIL/SILInstruction.h"
 #include "swift/SIL/SILModule.h"
@@ -156,6 +154,7 @@ bool UsePrespecialized::replaceByPrespecialized(SILFunction &F) {
       break;
     case ApplySiteKind::TryApplyInst:
     case ApplySiteKind::BeginApplyInst:
+    case ApplySiteKind::TryBeginApplyInst:
       break;
     }
     recursivelyDeleteTriviallyDeadInstructions(AI.getInstruction(), true);

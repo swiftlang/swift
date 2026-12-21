@@ -24,7 +24,6 @@
 #include "SourceKit/Core/Context.h"
 #include "SourceKit/Core/LangSupport.h"
 #include "SourceKit/Core/NotificationCenter.h"
-#include "SourceKit/Support/CancellationToken.h"
 #include "SourceKit/Support/Concurrency.h"
 #include "SourceKit/Support/Logging.h"
 #include "SourceKit/Support/Statistic.h"
@@ -36,6 +35,7 @@
 #include "swift/Basic/LLVMInitialize.h"
 #include "swift/Basic/Statistic.h"
 #include "swift/Basic/Version.h"
+#include "swift/ClangImporter/ClangImporter.h"
 #include "swift/IDE/SignatureHelpFormatter.h"
 
 #include "llvm/ADT/ArrayRef.h"
@@ -46,7 +46,6 @@
 #include "llvm/ADT/StringSet.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Mutex.h"
-#include "llvm/Support/Path.h"
 #include "llvm/Support/PrettyStackTrace.h"
 #include "llvm/Support/VirtualFileSystem.h"
 #include "llvm/Support/raw_ostream.h"
@@ -1081,6 +1080,38 @@ static void handleRequestEditorOpenSwiftTypeInterface(
       return Rec(createErrorRequestInvalid("missing 'key.usr'"));
     return editorOpenSwiftTypeInterface(*Usr, Args, Rec);
   }
+}
+
+static void handleRequestPolyglotAST(
+    const RequestDict &Req, SourceKitCancellationToken CancellationToken,
+    ResponseReceiver Rec) {
+  using namespace swift;
+  handleSemanticRequest(Req, Rec, [Req, CancellationToken, Rec]() {
+    std::optional<VFSOptions> vfsOptions = getVFSOptions(Req);
+    auto PrimaryFilePath = getPrimaryFilePathForRequestOrEmitError(Req, Rec);
+    if (!PrimaryFilePath)
+      return;
+
+    SmallVector<const char *, 8> Args;
+    if (getCompilerArgumentsForRequestOrEmitError(Req, Args, Rec))
+      return;
+
+    LangSupport &Lang = getGlobalContext().getSwiftLangSupport();
+    Lang.getPolyglotAST(*PrimaryFilePath, Args, std::move(vfsOptions),
+                        CancellationToken,
+                        [Rec](const RequestResult<std::string> &Result) {
+                          if (Result.isCancelled())
+                            return Rec(createErrorRequestCancelled());
+                          if (Result.isError())
+                            return Rec(createErrorRequestFailed(Result.getError()));
+
+                          ResponseBuilder RespBuilder;
+                          auto Elem = RespBuilder.getDictionary();
+                          Elem.set(KeyFilePath, Result.value());
+                          return Rec(RespBuilder.createResponse());
+                        });
+    return;
+  });
 }
 
 static void handleRequestEditorExtractTextFromComment(
@@ -2291,6 +2322,8 @@ void handleRequestImpl(sourcekitd_object_t ReqObj,
   HANDLE_REQUEST(RequestSemanticTokens, handleRequestSemanticTokens)
   HANDLE_REQUEST(RequestSyntacticMacroExpansion,
                  handleRequestSyntacticMacroExpansion)
+  HANDLE_REQUEST(RequestPolyglotAST,
+                 handleRequestPolyglotAST)
 
   {
     SmallString<64> ErrBuf;

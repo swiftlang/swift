@@ -43,6 +43,12 @@ public protocol Countable {
   var count: Int { get }
 }
 
+/// Describes types that can be summed.
+public protocol Summable {
+  var values: [Int] { get }
+  func sum() -> Int
+}
+
 public enum BadError: Error, Equatable {
   /// Indicates badness
   case bad
@@ -97,6 +103,15 @@ extension ReferenceIntArray: Countable {
 @backDeployed(before: BackDeploy 2.0)
 public func trivial() {
   testPrint(handle: #dsohandle, "trivial")
+}
+
+@available(BackDeploy 1.0, *)
+@backDeployed(before: BackDeploy 2.0)
+public func trivialWithNestedFunc() {
+  func nested() {
+    testPrint(handle: #dsohandle, "trivialWithNestedFunc")
+  }
+  nested()
 }
 
 @available(BackDeploy 1.0, *)
@@ -219,6 +234,16 @@ extension ReferenceIntArray {
   }
 }
 
+extension Summable {
+  @available(BackDeploy 1.0, *)
+  @backDeployed(before: BackDeploy 2.0)
+  public func sum() -> Int {
+    let result = values.reduce(0, +)
+    testPrint(handle: #dsohandle, "sum: \(result)")
+    return result
+  }
+}
+
 extension Array {
   @available(BackDeploy 1.0, *)
   @backDeployed(before: BackDeploy 2.0)
@@ -237,6 +262,12 @@ extension BadError {
     default: return nil
     }
   }
+
+  // The autoclosure for the right-hand side of `||` captures `self`, which is
+  // address-only in the serialized closure.
+  @available(BackDeploy 1.0, *)
+  @backDeployed(before: BackDeploy 2.0)
+  public var isBadOrReallyBad: Bool { self == .bad || self == .reallyBad }
 }
 
 #endif // !STRIP_V2_APIS

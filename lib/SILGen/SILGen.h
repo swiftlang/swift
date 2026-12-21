@@ -13,12 +13,9 @@
 #ifndef SILGEN_H
 #define SILGEN_H
 
-#define SWIFT_INCLUDED_IN_SILGEN_SOURCES
-
 #include "ASTVisitor.h"
 #include "Cleanup.h"
 #include "swift/AST/ASTContext.h"
-#include "swift/AST/AnyFunctionRef.h"
 #include "swift/AST/DiagnosticEngine.h"
 #include "swift/SIL/SILDebugScope.h"
 #include "swift/SIL/SILFunction.h"
@@ -59,7 +56,7 @@ public:
   /// Mapping from SILDeclRefs to emitted SILFunctions.
   llvm::DenseMap<SILDeclRef, SILFunction*> emittedFunctions;
   /// Mapping from ProtocolConformances to emitted SILWitnessTables.
-  llvm::DenseMap<NormalProtocolConformance*, SILWitnessTable*> emittedWitnessTables;
+  llvm::DenseMap<RootProtocolConformance*, SILWitnessTable*> emittedWitnessTables;
 
   /// Mapping from SILDeclRefs to where the given function will be inserted
   /// when it's emitted. Used for non-externally visible symbols.
@@ -81,10 +78,10 @@ public:
   llvm::DenseSet<TypeBase *> usedConformancesFromObjectiveCTypes;
 
   /// Queue of delayed conformances that need to be emitted.
-  std::deque<NormalProtocolConformance *> pendingConformances;
+  std::deque<RootProtocolConformance *> pendingConformances;
 
   /// Set of delayed conformances that have already been forced.
-  llvm::DenseSet<NormalProtocolConformance *> forcedConformances;
+  llvm::DenseSet<RootProtocolConformance *> forcedConformances;
 
   /// Imported noncopyable types that we have seen.
   llvm::DenseSet<NominalTypeDecl *> importedNontrivialNoncopyableTypes;
@@ -171,7 +168,14 @@ public:
                                            CanSILFunctionType toType,
                                            CanType dynamicSelfType,
                                            CanType fromGlobalActor);
-  
+
+  /// Get or create the declaration of a conversion thunk with the given
+  /// signature. fromInterfaceType and toInterfaceType must be interface types
+  /// (no archetypes) suitable for mangling.
+  SILFunction *getOrCreateConversionThunk(CanSILFunctionType thunkType,
+                                          CanType fromInterfaceType,
+                                          CanType toInterfaceType);
+
   /// Get or create the declaration of a completion handler block
   /// implementation function for an ObjC API that was imported
   /// as `async` in Swift.
@@ -271,7 +275,10 @@ public:
   void visitDestructorDecl(DestructorDecl *d) {}
   void visitModuleDecl(ModuleDecl *d) { }
   void visitMissingMemberDecl(MissingMemberDecl *d) {}
-  void visitUsingDecl(UsingDecl *) {}
+  void visitFileDefaultDecl(FileDefaultDecl *) {}
+  void visitHiddenTypeLayoutInfoDecl(HiddenTypeLayoutInfoDecl *) {
+    llvm_unreachable("hidden layout declarations do not produce SIL");
+  }
 
   // Emitted as part of its storage.
   void visitAccessorDecl(AccessorDecl *ad) {}
@@ -305,6 +312,22 @@ public:
   /// added to the current SILModule.
   void emitFunction(FuncDecl *fd);
 
+  /// For \p fd, a '@specialized' declaration without a body, prepares the
+  /// exported specialized bodies of the imported function it names: one per
+  /// exported attribute and entry point. Reports an error if one of them can't
+  /// be created.
+  void prepareSpecializationDeclaration(AbstractFunctionDecl *fd);
+
+  /// Prepares this module to create the exported specialized body of
+  /// \p constant, an entry point of an imported function, for
+  /// \p specializedSig, as a declaration without a body or an extension asks
+  /// for: loads its serialized body, makes sure it carries the request as a SIL
+  /// attribute, and records that this module creates the body. The
+  /// EagerSpecializer then creates it. Returns false if there's no body that
+  /// may be specialized.
+  bool prepareExportedSpecialization(SILDeclRef constant,
+                                     GenericSignature specializedSig);
+
   /// Emits the function definition for a given SILDeclRef.
   void emitFunctionDefinition(SILDeclRef constant, SILFunction *f);
 
@@ -314,8 +337,12 @@ public:
 
   /// Generates code for the given closure expression and adds the
   /// SILFunction to the current SILModule under the name SILDeclRef(ce).
-  SILFunction *emitClosure(AbstractClosureExpr *ce,
-                           const FunctionTypeInfo &closureInfo);
+  ///
+  /// Returns false if the closure was emitted, true if it clashed with the
+  /// mangled name of another closure and was diagnosed.
+  [[nodiscard]]
+  bool emitClosure(AbstractClosureExpr *ce,
+                   const FunctionTypeInfo &closureInfo);
 
   /// Generates code for the given ConstructorDecl and adds
   /// the SILFunction to the current SILModule under the name SILDeclRef(decl).
@@ -360,10 +387,21 @@ public:
   /// with it.
   void emitDistributedThunkForDecl(AbstractFunctionDecl * afd);
 
+  /// Emits the distributed 'resolvable proxy adapter' thunk for the decl
+  /// if there is one associated with it.
+  void emitDistributedResolvableProxyAdapterThunkForDecl(
+      AbstractFunctionDecl *afd);
+
   /// Returns true if the given declaration must be referenced through a
   /// back deployment thunk in a context with the given resilience expansion.
   bool requiresBackDeploymentThunk(ValueDecl *decl,
                                    ResilienceExpansion expansion);
+
+  /// Returns a reference to the back deployment thunk for the given constant
+  /// if it must be referenced through one in a context with the given
+  /// resilience expansion. Otherwise, returns the constant unchanged.
+  SILDeclRef getBackDeploymentEntryPoint(SILDeclRef constant,
+                                         ResilienceExpansion expansion);
 
   /// Emits a thunk that calls either the original function if it is available
   /// or otherwise calls a fallback variant of the function that was emitted
@@ -389,7 +427,7 @@ public:
   void emitObjCDestructorThunk(DestructorDecl *destructor);
 
   /// Get or emit the witness table for a protocol conformance.
-  SILWitnessTable *getWitnessTable(NormalProtocolConformance *conformance);
+  SILWitnessTable *getWitnessTable(RootProtocolConformance *conformance);
 
   /// Emit a protocol witness entry point.
   SILFunction *
@@ -406,7 +444,7 @@ public:
   SILFunction *emitDefaultOverride(SILDeclRef replacement, SILDeclRef original);
 
   /// Emit the self-conformance witness table for a protocol.
-  void emitSelfConformanceWitnessTable(ProtocolDecl *protocol);
+  SILWitnessTable *emitSelfConformanceWitnessTable(ProtocolDecl *protocol);
 
   /// Emit the lazy initializer function for a global pattern binding
   /// declaration.
@@ -465,6 +503,11 @@ public:
 
   /// Emit a deinit table for a noncopyable type.
   void emitNonCopyableTypeDeinitTable(NominalTypeDecl *decl);
+
+  /// In Embedded Swift, record a noncopyable type for which IRGen may emit
+  /// type metadata, so that the deinits reachable from its value witnesses can
+  /// be specialized before IRGen runs.
+  void recordNonCopyableTypeWithEmittedMetadata(NominalTypeDecl *decl);
 
   /// Known functions for bridging.
   SILDeclRef getStringToNSStringFn();
@@ -544,6 +587,8 @@ public:
   FuncDecl *getResumeUnsafeThrowingContinuationWithError();
   /// Retrieve the _Concurrency._runTaskForBridgedAsyncMethod intrinsic.
   FuncDecl *getRunTaskForBridgedAsyncMethod();
+  /// Retrieve the _Concurrency._runTaskImmediateForBridgedAsyncMethod intrinsic.
+  FuncDecl *getRunTaskImmediateForBridgedAsyncMethod();
   /// Retrieve the _Concurrency._checkExpectedExecutor intrinsic.
   FuncDecl *getCheckExpectedExecutor();
 
@@ -607,18 +652,25 @@ public:
   void emitLazyConformancesForType(NominalTypeDecl *NTD);
 
   /// Mark a protocol conformance as used, so we know we need to emit it if
-  /// it's in our TU.
-  void useConformance(ProtocolConformanceRef conformance);
+  /// it's in our TU. The SILInstruction is printed for debugging purposes if
+  /// the conformance turns out to be invalid.
+  void useConformance(SILInstruction *inst, ProtocolConformanceRef conformance);
 
   /// Mark protocol conformances from the given type as used.
-  void useConformancesFromType(CanType type);
+  void useConformancesFromType(SILInstruction *inst, CanType type);
 
   /// Mark protocol conformances from the given set of substitutions as used.
-  void useConformancesFromSubstitutions(SubstitutionMap subs);
+  void useConformancesFromSubstitutions(SILInstruction *inst, SubstitutionMap subs);
+
+  /// Whether the given conformance is declared alongside a back-deployed type
+  /// from another module, and so is emitted into this module along with the
+  /// type.
+  static bool
+  isBackDeployedIntoClient(const NormalProtocolConformance *conformance);
 
   /// Mark _ObjectiveCBridgeable conformances as used for any imported types
   /// mentioned by the given type.
-  void useConformancesFromObjectiveCType(CanType type);
+  void useConformancesFromObjectiveCType(SILInstruction *inst, CanType type);
 
   /// Make a note of a member reference expression, which allows us
   /// to ensure that the conformance above is emitted wherever it

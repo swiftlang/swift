@@ -8,13 +8,21 @@
 
 swift_compiler_sources(Optimizer
   AddressUtils.swift
+  BorrowAccessorFixup.swift
+  BoxAccessSummary.swift
+  ControlFlowUtils.swift
   Devirtualization.swift
   EscapeUtils.swift
-  FunctionSignatureTransforms.swift
   GenericSpecialization.swift
+  LifetimeCompletion.swift
   LifetimeDependenceUtils.swift
+  LifetimeResolutionUtils.swift
   LocalVariableUtils.swift
   OptUtils.swift
+  OwnedToGuaranteedConversion.swift
   OwnershipLiveness.swift
+  OwnershipUtilities.swift
+  ReachingDebugValues.swift
+  SignatureOptimizationUtilities.swift
   Test.swift
 )

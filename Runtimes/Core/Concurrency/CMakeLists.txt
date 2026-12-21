@@ -16,10 +16,12 @@ add_library(swift_Concurrency
   ExecutorImpl.cpp
   ExecutorChecks.cpp
   GlobalExecutor.cpp
+  SplitContinuation.cpp
   Task.cpp
   TaskAlloc.cpp
   TaskGroup.cpp
   TaskLocal.cpp
+  TaskRegistry.cpp
   TaskStatus.cpp
   ThreadingError.cpp
   "${PROJECT_SOURCE_DIR}/CompatibilityOverride/CompatibilityOverride.cpp"
@@ -46,6 +48,7 @@ add_library(swift_Concurrency
   AsyncThrowingPrefixWhileSequence.swift
   AsyncThrowingStream.swift
   CheckedContinuation.swift
+  Continuation.swift
   Clock.swift
   ContinuousClock.swift
   CooperativeExecutor.swift
@@ -83,12 +86,15 @@ add_library(swift_Concurrency
   PlatformExecutorOpenBSD.swift
   PlatformExecutorWindows.swift
   PriorityQueue.swift
+  Result+AsyncInit.swift
   SourceCompatibilityShims.swift
   SuspendingClock.swift
   Task.swift
   Task+PriorityEscalation.swift
   Task+TaskExecutor.swift
+  Task+Deadline.swift
   TaskCancellation.swift
+  TaskCancellationScope.swift
   TaskGroup.swift
   TaskLocal.swift
   TaskSleep.swift
@@ -102,7 +108,7 @@ if(SwiftCore_ENABLE_STDLIB_TRACING)
   target_compile_definitions(swift_Concurrency
     PRIVATE SWIFT_STDLIB_TRACING)
   target_sources(swift_Concurrency
-    PRIVATE TracingSignpost.cpp)
+    PRIVATE TracingConcurrencySignpost.cpp)
 endif()
 
 if(APPLE)
@@ -118,13 +124,16 @@ target_compile_definitions(swift_Concurrency PRIVATE
   # NOTE: VS2017 <15.8 would round clamp alignment to alignof(max_align_t) which
   # was non-conformant. Indicate that we wish to use extended alignment.
   $<$<AND:$<PLATFORM_ID:Windows>,$<COMPILE_LANGUAGE:C,CXX>>:-D_ENABLE_EXTENDED_ALIGNED_STORAGE=1>
-  $<$<COMPILE_LANGUAGE:C,CXX>:-D__STDC_WANT_LIB_EXT1__=1>)
+  $<$<COMPILE_LANGUAGE:C,CXX>:-D__STDC_WANT_LIB_EXT1__=1>
+  $<$<AND:$<BOOL:${SwiftCore_ENABLE_STDLIB_LAZY_LINK}>,$<COMPILE_LANGUAGE:Swift>>:-DSWIFT_STDLIB_ENABLE_LAZY_LINK>)
 target_compile_options(swift_Concurrency PRIVATE
   $<$<COMPILE_LANGUAGE:Swift>:-parse-stdlib>
   # NOTE: do not remove until `IsolatedAny` is on by default in all supported
   # compilers.
   "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-enable-experimental-feature IsolatedAny>"
   "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-enable-experimental-feature Extern>"
+  "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-enable-experimental-feature BackDeployFrozenValueTypes>"
+  "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xfrontend -enable-sil-opaque-values>"
   # NOTE: enable the async frame pointer on Darwin to faciliate debugging.
   $<$<AND:$<PLATFORM_ID:Darwin>,$<COMPILE_LANGUAGE:C,CXX>>:-fswift-async-fp=always>
   "$<$<AND:$<PLATFORM_ID:Darwin>,$<COMPILE_LANGUAGE:Swift>>:SHELL:-Xfrontend -swift-async-frame-pointer=always>"

@@ -248,6 +248,76 @@ StringCreateTests.test("Validating.utf16")
   expectEqual(String(validating: AnySequence(i1), as: UTF16.self), s1)
   expectEqual(String(validating: AnySequence(i2), as: UTF16.self), s2)
   expectNil(String(validating: AnyCollection(i3), as: UTF16.self))
+
+  // Cover the contiguous path (the one that goes through String._validate) for
+  // each shape: empty, small enough for a _SmallString, large, all-ASCII, and
+  // surrogate pairs.
+  for simpleString in SimpleString.allCases {
+    let expected = simpleString.rawValue
+    let units = Array(expected.utf16)
+    expectEqual(
+      String(validating: units, as: UTF16.self), expected, "\(simpleString)")
+    expectEqual(
+      units.withUnsafeBufferPointer { String(validating: $0, as: UTF16.self) },
+      expected,
+      "\(simpleString)")
+  }
+
+  // Unpaired surrogates at the end of the buffer, where a truncated pair and a
+  // lone trailing surrogate are easiest to get wrong.
+  expectNil(String(validating: [0x41, 0xd801] as [UInt16], as: UTF16.self))
+  expectNil(String(validating: [0x41, 0xdc01] as [UInt16], as: UTF16.self))
+}
+
+StringCreateTests.test("UTF16.surrogatePairAtBlockBoundary")
+.require(.stdlib_6_0)
+.code {
+  guard #available(SwiftStdlib 6.0, *) else { return }
+
+  // Place a valid surrogate pair (U+10000) so that the lead sits on, or one
+  // before, each of the block-size boundaries the UTF-16 transcoder uses
+  // (8 on 32-bit, 16 on 64-bit). Before the relevant fix, a pair straddling the
+  // boundary was treated as two unpaired surrogates, which caused
+  // String(validating:as:) to return nil for a valid input and
+  // String(decoding:as:) to over-allocate (emitting two U+FFFD repairs
+  // instead of one U+10000).
+  for leadPos in [7, 8, 15, 16, 23, 31] {
+    let length = leadPos + 18
+    var units: [UInt16] = Array(repeating: 0x0800, count: length)
+    units[leadPos] = 0xD800
+    units[leadPos + 1] = 0xDC00
+
+    let validated = units.withUnsafeBufferPointer {
+      String(validating: $0, as: UTF16.self)
+    }
+    expectNotNil(validated, "leadPos=\(leadPos)")
+    expectEqual(Array(validated?.utf16 ?? "".utf16), units, "leadPos=\(leadPos)")
+
+    let decoded = String(decoding: units, as: UTF16.self)
+    expectEqual(Array(decoded.utf16), units, "leadPos=\(leadPos)")
+  }
+}
+
+StringCreateTests.test("UTF16.surrogatePairFillsBlock")
+.require(.stdlib_6_0)
+.code {
+  guard #available(SwiftStdlib 6.0, *) else { return }
+
+  // Buffer length is exactly the SIMD block size, with one surrogate pair
+  // inside and the rest filled with non-ASCII BMP scalars. This verifies that
+  // we don't reintroduce a count overflow that was fixed during development of
+  // the vectorized path for UTF16 decoding
+  for blockSize in [8, 16] {
+    for leadPos in 0 ..< (blockSize - 1) {
+      var units: [UInt16] = Array(repeating: 0x0800, count: blockSize)
+      units[leadPos] = 0xD800
+      units[leadPos + 1] = 0xDC00
+      let decoded = String(decoding: units, as: UTF16.self)
+      expectEqual(
+        Array(decoded.utf16), units,
+        "blockSize=\(blockSize) leadPos=\(leadPos)")
+    }
+  }
 }
 
 StringCreateTests.test("Validating.utf32")

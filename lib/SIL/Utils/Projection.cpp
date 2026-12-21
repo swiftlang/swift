@@ -12,11 +12,8 @@
 
 #define DEBUG_TYPE "sil-projection"
 #include "swift/SIL/Projection.h"
-#include "swift/Basic/Assertions.h"
-#include "swift/Basic/IndexTrie.h"
 #include "swift/Basic/NullablePtr.h"
 #include "swift/SIL/DebugUtils.h"
-#include "swift/SIL/InstructionUtils.h"
 #include "swift/SIL/SILBuilder.h"
 #include "swift/SIL/SILUndef.h"
 #include "llvm/Support/Debug.h"
@@ -131,8 +128,10 @@ Projection::Projection(SingleValueInstruction *I) : Value() {
     assert(getIndex() == int(UEDI->getElementNo()));
     break;
   }
+  case SILInstructionKind::UncheckedBorrowEnumDataAddrInst:
+  case SILInstructionKind::UncheckedInPlaceEnumDataAddrInst:
   case SILInstructionKind::UncheckedTakeEnumDataAddrInst: {
-    auto *UTEDAI = cast<UncheckedTakeEnumDataAddrInst>(I);
+    auto *UTEDAI = cast<UncheckedEnumDataAddrInstBase>(I);
     Value = ValueTy(ProjectionKind::Enum, UTEDAI->getCaseIndex());
     assert(getKind() == ProjectionKind::Enum);
     assert(getIndex() == int(UTEDAI->getCaseIndex()));
@@ -266,7 +265,7 @@ Projection::createAddressProjection(SILBuilder &B, SILLocation Loc,
 
   // We can only create an address projection from an object, unless we have a
   // class.
-  if (BaseTy.getClassOrBoundGenericClass() || !BaseTy.isAddress())
+  if (BaseTy.getClassDecl() || !BaseTy.isAddress())
     return nullptr;
 
   // Ok, we now know that the type of Base and the type represented by the base
@@ -284,11 +283,19 @@ Projection::createAddressProjection(SILBuilder &B, SILLocation Loc,
         B.createIntegerLiteral(Loc, IntLiteralTy, getIndex());
     return B.createIndexAddr(Loc, Base, IntLiteralIndex,
         // TODO: do we need to be conservative here?
-        /*needsStackProtection=*/ true);
+        /*needsStackProtection=*/ true, /*isProjection=*/ true);
   }
-  case ProjectionKind::Enum:
-    return B.createUncheckedTakeEnumDataAddr(Loc, Base,
-                                             getEnumElementDecl(BaseTy));
+  case ProjectionKind::Enum: {
+    if (UncheckedEnumDataAddrInstBase::isDestructive(
+                                            BaseTy.getEnumDecl(),
+                                            &B.getFunction())) {
+      return B.createUncheckedTakeEnumDataAddr(Loc, Base,
+                                               getEnumElementDecl(BaseTy));
+    } else {
+      return B.createUncheckedInPlaceEnumDataAddr(Loc, Base,
+                                               getEnumElementDecl(BaseTy));
+    }
+  }
   case ProjectionKind::Class:
     return B.createRefElementAddr(Loc, Base, getVarDecl(BaseTy));
   case ProjectionKind::TailElems:
@@ -310,7 +317,7 @@ Projection::createAddressProjection(SILBuilder &B, SILLocation Loc,
 void Projection::getFirstLevelProjections(
     SILType Ty, SILModule &Mod, TypeExpansionContext context,
     llvm::SmallVectorImpl<Projection> &Out) {
-  if (auto *S = Ty.getStructOrBoundGenericStruct()) {
+  if (auto *S = Ty.getStructDecl()) {
     unsigned Count = 0;
     for (auto *VDecl : S->getStoredProperties()) {
       (void) VDecl;
@@ -340,7 +347,7 @@ void Projection::getFirstLevelProjections(
     return;
   }
 
-  if (auto *C = Ty.getClassOrBoundGenericClass()) {
+  if (auto *C = Ty.getClassDecl()) {
     unsigned Count = 0;
     for (auto *VDecl : C->getStoredProperties()) {
       (void) VDecl;
@@ -704,7 +711,7 @@ ProjectionPath::expandTypeIntoLeafProjectionPaths(SILType B, SILModule *Mod,
     //
     // The worklist would never be empty in this case !.
     //
-    if (Ty.getClassOrBoundGenericClass()) {
+    if (Ty.getClassDecl()) {
       LLVM_DEBUG(llvm::dbgs() << "    Found class. Finished projection list\n");
       Paths.push_back(PP);
       continue;
@@ -768,7 +775,7 @@ bool ProjectionPath::hasUncoveredNonTrivials(SILType B, const SILFunction &F,
 
     // There is at least one projection path that leads to a type with
     // reference semantics.
-    if (Ty.getClassOrBoundGenericClass()) {
+    if (Ty.getClassDecl()) {
       Paths.push_back(PP);
       continue;
     }
@@ -854,7 +861,7 @@ NullablePtr<SingleValueInstruction>
 Projection::createAggFromFirstLevelProjections(
     SILBuilder &B, SILLocation Loc, SILType BaseType,
     ArrayRef<SILValue> Values) {
-  if (BaseType.getStructOrBoundGenericStruct()) {
+  if (BaseType.getStructDecl()) {
     return B.createStruct(Loc, BaseType, Values);
   }
 
@@ -1077,7 +1084,7 @@ void ProjectionTreeNode::createNextLevelChildren(ProjectionTree &Tree,
     return;
   }
 
-  if (auto *SD = Ty.getStructOrBoundGenericStruct()) {
+  if (auto *SD = Ty.getStructDecl()) {
     LLVM_DEBUG(llvm::dbgs() << "        Found a struct!\n");
     createNextLevelChildrenForStruct(Tree, context, SD);
     return;
@@ -1101,7 +1108,7 @@ createAggregate(SILBuilder &B, SILLocation Loc, ArrayRef<SILValue> Args) const {
 
   SILType Ty = getType();
 
-  if (Ty.getStructOrBoundGenericStruct()) {
+  if (Ty.getStructDecl()) {
     return B.createStruct(Loc, Ty, Args);
   }
 

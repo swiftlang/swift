@@ -30,6 +30,7 @@
 #include "swift/AST/ProtocolConformanceRef.h"
 #include "swift/AST/ThrownErrorDestination.h"
 #include "swift/AST/TypeAlignments.h"
+#include "swift/Basic/AccessControls.h"
 #include "swift/Basic/Debug.h"
 #include "swift/Basic/InlineBitfield.h"
 #include "llvm/Support/TrailingObjects.h"
@@ -188,21 +189,20 @@ protected:
   );
 
   SWIFT_INLINE_BITFIELD_FULL(InterpolatedStringLiteralExpr, LiteralExpr, 32+20,
-    : NumPadBits,
     InterpolationCount : 20,
     LiteralCapacity : 32
   );
 
-  SWIFT_INLINE_BITFIELD(DeclRefExpr, Expr, 2+3+1+1,
+  SWIFT_INLINE_BITFIELD(DeclRefExpr, Expr, 2+4+1+1,
     Semantics : 2, // an AccessSemantics
-    FunctionRefInfo : 3,
+    FunctionRefInfo : 4,
     IsImplicitlyAsync : 1,
     IsImplicitlyThrows : 1
   );
 
-  SWIFT_INLINE_BITFIELD(UnresolvedDeclRefExpr, Expr, 2+3,
+  SWIFT_INLINE_BITFIELD(UnresolvedDeclRefExpr, Expr, 2+4,
     DeclRefKind : 2,
-    FunctionRefInfo : 3
+    FunctionRefInfo : 4
   );
 
   SWIFT_INLINE_BITFIELD(MemberRefExpr, LookupExpr, 2,
@@ -210,7 +210,6 @@ protected:
   );
 
   SWIFT_INLINE_BITFIELD_FULL(TupleElementExpr, Expr, 32,
-    : NumPadBits,
     FieldNo : 32
   );
 
@@ -221,26 +220,25 @@ protected:
     /// Whether this tuple has label locations.
     HasElementNameLocations : 1,
 
-    : NumPadBits,
     NumElements : 32
   );
 
-  SWIFT_INLINE_BITFIELD(UnresolvedDotExpr, Expr, 3,
-    FunctionRefInfo : 3
+  SWIFT_INLINE_BITFIELD(UnresolvedDotExpr, Expr, 4,
+    FunctionRefInfo : 4
   );
 
-  SWIFT_INLINE_BITFIELD_FULL(SubscriptExpr, LookupExpr, 2,
+  SWIFT_INLINE_BITFIELD(SubscriptExpr, LookupExpr, 2,
     Semantics : 2 // an AccessSemantics
   );
 
   SWIFT_INLINE_BITFIELD_EMPTY(DynamicSubscriptExpr, DynamicLookupExpr);
 
-  SWIFT_INLINE_BITFIELD_FULL(UnresolvedMemberExpr, Expr, 3,
-    FunctionRefInfo : 3
+  SWIFT_INLINE_BITFIELD(UnresolvedMemberExpr, Expr, 4,
+    FunctionRefInfo : 4
   );
 
-  SWIFT_INLINE_BITFIELD(OverloadSetRefExpr, Expr, 3,
-    FunctionRefInfo : 3
+  SWIFT_INLINE_BITFIELD(OverloadSetRefExpr, Expr, 4,
+    FunctionRefInfo : 4
   );
 
   SWIFT_INLINE_BITFIELD(BooleanLiteralExpr, LiteralExpr, 1,
@@ -252,7 +250,7 @@ protected:
     StringEncoding : 1
   );
 
-  SWIFT_INLINE_BITFIELD_FULL(ObjectLiteralExpr, LiteralExpr, 3,
+  SWIFT_INLINE_BITFIELD(ObjectLiteralExpr, LiteralExpr, 3,
     LitKind : 3
   );
 
@@ -267,7 +265,7 @@ protected:
     Kind : 2
   );
 
-  SWIFT_INLINE_BITFIELD(ClosureExpr, AbstractClosureExpr, 1+1+1+1+1+1+1+1+1,
+  SWIFT_INLINE_BITFIELD(ClosureExpr, AbstractClosureExpr, 1+1+1+1+1+1+1+1+1+1,
     /// True if closure parameters were synthesized from anonymous closure
     /// variables.
     HasAnonymousClosureVars : 1,
@@ -302,11 +300,18 @@ protected:
     /// Whether this closure was type-checked as an argument to a macro. This
     /// is only populated after type-checking, and only exists for diagnostic
     /// logic. Do not add more uses of this.
-    IsMacroArgument : 1
+    IsMacroArgument : 1,
+
+    /// True if this closure, even though it has a different static isolation,
+    /// should behave like `nonisolated(nonsending)` when lowered. This is important
+    /// for cases where a closure is passed to a non-sending `nonisolated(nonsending)`
+    /// parameter of a `nonisolated(nonsending)` call and doesn't leave isolation of
+    /// the parent context. It's easier to work with statically known isolation than
+    /// make closure dynamically isolated via assuming `nonisolated(nonsending)`.
+    BehavesLikeNonisolatedNonsending: 1
   );
 
   SWIFT_INLINE_BITFIELD_FULL(BindOptionalExpr, Expr, 16,
-    : NumPadBits,
     Depth : 16
   );
 
@@ -330,18 +335,15 @@ protected:
   );
 
   SWIFT_INLINE_BITFIELD_FULL(ErasureExpr, ImplicitConversionExpr, 32+20,
-    : NumPadBits,
-    NumConformances : 32,
-    NumArgumentConversions : 20
+    NumArgumentConversions : 20,
+    NumConformances : 32
   );
 
   SWIFT_INLINE_BITFIELD_FULL(UnresolvedSpecializeExpr, Expr, 32,
-    : NumPadBits,
     NumUnresolvedParams : 32
   );
 
   SWIFT_INLINE_BITFIELD_FULL(CaptureListExpr, Expr, 32,
-    : NumPadBits,
     NumCaptures : 32
   );
 
@@ -376,7 +378,6 @@ protected:
   );
 
   SWIFT_INLINE_BITFIELD_FULL(SequenceExpr, Expr, 32,
-    : NumPadBits,
     NumElements : 32
   );
 
@@ -385,7 +386,6 @@ protected:
   );
 
   SWIFT_INLINE_BITFIELD_FULL(TypeJoinExpr, Expr, 32,
-    : NumPadBits,
     NumElements : 32
   );
 
@@ -540,9 +540,24 @@ public:
   }
   void setImplicit(bool Implicit = true);
 
+  /// Specifies which expressions \c getReferencedDecl() looks through when an
+  /// expression forwards the reference of a sub-expression, such as an
+  /// implicit conversion, `try`, or `&`.
+  enum class ReferencedDeclLookThrough {
+    /// Look through every expression that forwards a reference.
+    All,
+    /// Look through every expression that forwards a reference, except
+    /// parentheses.
+    AllExceptParens,
+    /// Don't look through any expressions, and return a reference only if this
+    /// expression holds it directly.
+    None,
+  };
+
   /// Retrieves the declaration that is being referenced by this
   /// expression, if any.
-  ConcreteDeclRef getReferencedDecl(bool stopAtParenExpr = false) const;
+  ConcreteDeclRef getReferencedDecl(ReferencedDeclLookThrough lookThrough =
+                                        ReferencedDeclLookThrough::All) const;
 
   /// Determine whether this expression is 'super', possibly converted to
   /// a base class.
@@ -590,6 +605,9 @@ public:
 
   /// Whether this expression is a valid parent for a given TypeExpr.
   bool isValidParentOfTypeExpr(Expr *typeExpr) const;
+
+  /// Returns whether this expression comes from expanding a synthetic macro.
+  bool isFromSyntheticMacroExpansion(const DeclContext *DC) const;
 
   SWIFT_DEBUG_DUMP;
   void dump(raw_ostream &OS, unsigned Indent = 0) const;
@@ -3355,10 +3373,20 @@ public:
 /// which might involve renaming the parameters or handling substitutions
 /// of subtypes (in the return) or supertypes (in the input).
 class FunctionConversionExpr : public ImplicitConversionExpr {
+  bool WithoutActuallyDeiniting = false;
+
 public:
   FunctionConversionExpr(Expr *subExpr, Type type)
     : ImplicitConversionExpr(ExprKind::FunctionConversion, subExpr, type) {}
-  
+
+  /// Whether this conversion deliberately drops the exactly-once guarantee of
+  /// the operand. Sema only forms such a conversion for a call to
+  /// \c withoutActuallyDeiniting(_:do:).
+  bool isWithoutActuallyDeiniting() const { return WithoutActuallyDeiniting; }
+  void setWithoutActuallyDeiniting(bool value = true) {
+    WithoutActuallyDeiniting = value;
+  }
+
   static bool classof(const Expr *E) {
     return E->getKind() == ExprKind::FunctionConversion;
   }
@@ -4137,6 +4165,8 @@ public:
   ///
   /// Closures with untyped throws will produce "any Error", functions that
   /// cannot throw or are specified to throw "Never" will return std::nullopt.
+  SWIFT_UNAVAILABLE_IN_SILGEN_MSG(
+      "use 'TypeConverter::getClosureTypeInfo' instead")
   std::optional<Type> getEffectiveThrownType() const;
 
   /// \brief Return whether this closure is async when fully applied.
@@ -4144,6 +4174,13 @@ public:
 
   /// Whether this closure is Sendable.
   bool isSendable() const;
+
+  /// Whether this closure can be called at most once, which is true for both
+  /// at-most-once and exactly-once closures.
+  bool hasCalledAtMostOnceSemantics() const;
+
+  /// Whether calling this closure consumes it.
+  bool isCallConsuming() const;
 
   /// Whether this closure consists of a single expression.
   bool hasSingleExpressionBody() const;
@@ -4175,6 +4212,13 @@ public:
   void setActorIsolation(ActorIsolation actorIsolation) {
     this->actorIsolation = actorIsolation;
   }
+
+  /// Determine the section into which this closure should be placed, based on
+  /// an explicit `@section` attribute or the inference rules for `@section`.
+  ///
+  /// \returns the name of the section, or \c std::nullopt if this closure
+  /// belongs in the platform-appropriate default section.
+  std::optional<StringRef> getSection() const;
 
   static bool classof(const Expr *E) {
     return E->getKind() >= ExprKind::First_AbstractClosureExpr &&
@@ -4314,6 +4358,7 @@ public:
     Bits.ClosureExpr.NoGlobalActorAttribute = false;
     Bits.ClosureExpr.RequiresDynamicIsolationChecking = false;
     Bits.ClosureExpr.IsMacroArgument = false;
+    Bits.ClosureExpr.BehavesLikeNonisolatedNonsending = false;
   }
 
   SourceRange getSourceRange() const;
@@ -4422,6 +4467,21 @@ public:
 
   void setIsMacroArgument(bool value = true) {
     Bits.ClosureExpr.IsMacroArgument = value;
+  }
+
+  /// Determines whether this closure, even though it has a different static
+  /// isolation, should behave like `nonisolated(nonsending)` when lowered. This
+  /// is important for cases where a closure is passed to a non-sending
+  /// `nonisolated(nonsending)` parameter of a `nonisolated(nonsending)` call
+  /// and doesn't leave isolation of the parent context. It's easier to work with
+  /// statically known isolation than make closure dynamically isolated via
+  /// assuming `nonisolated(nonsending)`.
+  bool behavesLikeNonisolatedNonsending() const {
+    return Bits.ClosureExpr.BehavesLikeNonisolatedNonsending;
+  }
+
+  void setBehavesLikeNonisolatedNonsending(bool value = true) {
+    Bits.ClosureExpr.BehavesLikeNonisolatedNonsending = value;
   }
 
   /// Determine whether this closure expression has an
@@ -4615,10 +4675,12 @@ struct CaptureListEntry {
 
   explicit CaptureListEntry(PatternBindingDecl *PBD);
 
-  static CaptureListEntry
-  createParsed(ASTContext &Ctx, ReferenceOwnership ownershipKind,
-               SourceRange ownershipRange, Identifier name, SourceLoc nameLoc,
-               SourceLoc equalLoc, Expr *initializer, DeclContext *DC);
+  static CaptureListEntry createParsed(ASTContext &Ctx,
+                                       ReferenceOwnership ownershipKind,
+                                       SourceRange ownershipRange,
+                                       bool isSending, Identifier name,
+                                       SourceLoc nameLoc, SourceLoc equalLoc,
+                                       Expr *initializer, DeclContext *DC);
 
   VarDecl *getVar() const;
   bool isSimpleSelfCapture(bool excludeWeakCaptures = true) const;
@@ -5535,26 +5597,27 @@ class ArrowExpr : public Expr {
   SourceLoc ThrowsLoc;
   SourceLoc ArrowLoc;
   Expr *Args;
+  Expr *Yields;
   Expr *Result;
   Expr *ThrownType;
 
 public:
   ArrowExpr(Expr *Args, SourceLoc AsyncLoc, SourceLoc ThrowsLoc,
-            Expr *ThrownType, SourceLoc ArrowLoc, Expr *Result)
-    : Expr(ExprKind::Arrow, /*implicit=*/false, Type()),
-      AsyncLoc(AsyncLoc), ThrowsLoc(ThrowsLoc), ArrowLoc(ArrowLoc), Args(Args),
-      Result(Result), ThrownType(ThrownType)
-  { }
+            Expr *ThrownType, Expr *Yields, SourceLoc ArrowLoc, Expr *Result)
+      : Expr(ExprKind::Arrow, /*implicit=*/false, Type()), AsyncLoc(AsyncLoc),
+        ThrowsLoc(ThrowsLoc), ArrowLoc(ArrowLoc), Args(Args), Yields(Yields),
+        Result(Result), ThrownType(ThrownType) {}
 
   ArrowExpr(SourceLoc AsyncLoc, SourceLoc ThrowsLoc, Expr *ThrownType,
             SourceLoc ArrowLoc)
-    : Expr(ExprKind::Arrow, /*implicit=*/false, Type()),
-      AsyncLoc(AsyncLoc), ThrowsLoc(ThrowsLoc), ArrowLoc(ArrowLoc),
-      Args(nullptr), Result(nullptr), ThrownType(ThrownType)
-  { }
+      : Expr(ExprKind::Arrow, /*implicit=*/false, Type()), AsyncLoc(AsyncLoc),
+        ThrowsLoc(ThrowsLoc), ArrowLoc(ArrowLoc), Args(nullptr),
+        Yields(nullptr), Result(nullptr), ThrownType(ThrownType) {}
 
   Expr *getArgsExpr() const { return Args; }
   void setArgsExpr(Expr *E) { Args = E; }
+  Expr *getYieldsExpr() const { return Yields; }
+  void setYieldsExpr(Expr *E) { Yields = E; }
   Expr *getResultExpr() const { return Result; }
   void setResultExpr(Expr *E) { Result = E; }
   Expr *getThrownTypeExpr() const { return ThrownType; }
@@ -5927,6 +5990,8 @@ class KeyPathExpr : public Expr {
   /// a contextual root type.
   bool HasLeadingDot = false;
 
+  friend class ObjCKeyPathStringRequest;
+
 public:
   /// A single stored component, which will be one of:
   /// - an unresolved DeclNameRef, which has to be type-checked
@@ -6061,7 +6126,8 @@ public:
     static Component
     forSubscript(ASTContext &ctx, ConcreteDeclRef subscript,
                  ArgumentList *argList, Type elementType,
-                 ArrayRef<ProtocolConformanceRef> indexHashables);
+                 ArrayRef<ProtocolConformanceRef> indexHashables,
+                 SourceLoc loc);
 
     /// Create an optional-forcing `!` component.
     static Component forOptionalForce(Type forcedType, SourceLoc bangLoc) {
@@ -6392,6 +6458,7 @@ public:
   /// Retrieve the string literal expression, which will be \c NULL prior to
   /// type checking and a string literal after type checking for an
   /// @objc key path.
+  /// FIXME: Ideally this would lazily evaluate ObjCKeyPathStringRequest.
   Expr *getObjCStringLiteralExpr() const {
     return ObjCStringLiteralExpr;
   }
@@ -6434,7 +6501,7 @@ public:
   /// True if this key path expression has a leading dot.
   bool expectsContextualRoot() const { return HasLeadingDot; }
 
-  BoundGenericType *getKeyPathType() const;
+  NominalType *getKeyPathType() const;
 
   Type getRootType() const;
   Type getValueType() const;
@@ -6751,8 +6818,16 @@ void simple_display(llvm::raw_ostream &out, const ClosureExpr *CE);
 void simple_display(llvm::raw_ostream &out, const DefaultArgumentExpr *expr);
 void simple_display(llvm::raw_ostream &out, const Expr *expr);
 
+/// Disambiguate between the \c Expr and \c DeclContext overloads, both of
+/// which \c AbstractClosureExpr inherits.
+void simple_display(llvm::raw_ostream &out, const AbstractClosureExpr *CE);
+
 SourceLoc extractNearestSourceLoc(const ClosureExpr *expr);
 SourceLoc extractNearestSourceLoc(const Expr *expr);
+
+/// Disambiguate between the \c Expr and \c DeclContext overloads, both of
+/// which \c AbstractClosureExpr inherits.
+SourceLoc extractNearestSourceLoc(const AbstractClosureExpr *expr);
 
 } // end namespace swift
 

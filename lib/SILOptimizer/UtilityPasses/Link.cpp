@@ -114,6 +114,18 @@ linkEmbeddedRuntimeFunctionByName(#NAME, EFFECT, StringRef(#CC) == "C_CC");    \
                            SILLinkage::HiddenExternal, /*byAsmName=*/false);
     linkUsedFunctionByName("swift_getDefaultExecutor",
                            SILLinkage::HiddenExternal, /*byAsmName=*/false);
+
+    linkUsedFunctionByName("_task_serialExecutor_checkIsolated",
+                           SILLinkage::HiddenExternal, /*byAsmName=*/false);
+    linkUsedFunctionByName("_task_serialExecutor_getExecutorRef",
+                           SILLinkage::HiddenExternal, /*byAsmName=*/false);
+    linkUsedFunctionByName("_task_serialExecutor_isIsolatingCurrentContext",
+                           SILLinkage::HiddenExternal, /*byAsmName=*/false);
+    linkUsedFunctionByName("_task_serialExecutor_getTaskExecutorRef",
+                           SILLinkage::HiddenExternal, /*byAsmName=*/false);
+    linkUsedFunctionByName("_task_taskExecutor_getTaskExecutorRef",
+                           SILLinkage::HiddenExternal, /*byAsmName=*/false);
+
     linkEmbeddedRuntimeWitnessTables();
   }
 
@@ -123,15 +135,29 @@ linkEmbeddedRuntimeFunctionByName(#NAME, EFFECT, StringRef(#CC) == "C_CC");    \
     SILModule &M = *getModule();
 
     bool allocating = false;
-    for (RuntimeEffect rt : effects)
+    bool exclusivity = false;
+    for (RuntimeEffect rt : effects) {
       if (rt == RuntimeEffect::Allocating || rt == RuntimeEffect::Deallocating)
         allocating = true;
+      if (rt == RuntimeEffect::ExclusivityChecking)
+        exclusivity = true;
+    }
 
     // Don't link allocating runtime functions in -no-allocations mode.
     if (M.getOptions().NoAllocations && allocating) return;
 
-    // Swift Runtime functions are all expected to be SILLinkage::PublicExternal
-    linkUsedFunctionByName(name, SILLinkage::PublicExternal, byAsmName);
+    // Don't link exclusivity-checking functions in
+    // -enforce-exclusivity=unchecked mode.
+    if (!M.getOptions().EnforceExclusivityDynamic && exclusivity) return;
+
+    // Swift Runtime functions are all expected to be SILLinkage::PublicExternal.
+    // The exception is entries looked up by their C name (`@_extern(c)` shims
+    // in the stdlib), whose Swift-level access level is an implementation
+    // detail and can be internal (giving them HiddenExternal linkage).
+    std::optional<SILLinkage> expectedLinkage;
+    if (!byAsmName)
+      expectedLinkage = SILLinkage::PublicExternal;
+    linkUsedFunctionByName(name, expectedLinkage, byAsmName);
   }
 
   void linkEmbeddedRuntimeWitnessTables() {
@@ -156,8 +182,12 @@ linkEmbeddedRuntimeFunctionByName(#NAME, EFFECT, StringRef(#CC) == "C_CC");    \
                                       bool byAsmName) {
     SILModule &M = *getModule();
 
-    // Bail if function is already loaded.
-    if (auto *Fn = M.lookUpFunction(name, byAsmName)) return Fn;
+    // Bail if function is already loaded, unless it's a zombie. Zombies
+    // will need to be re-loaded.
+    if (auto *Fn = M.lookUpFunction(name, byAsmName)) {
+      if (!Fn->isZombie())
+        return Fn;
+    }
 
     SILFunction *Fn =
         M.getSILLoader()->lookupSILFunction(name, Linkage,byAsmName);

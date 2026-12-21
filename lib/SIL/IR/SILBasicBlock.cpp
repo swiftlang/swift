@@ -14,9 +14,9 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "llvm/ADT/STLExtras.h"
 #include "swift/Basic/Assertions.h"
 #include "swift/SIL/ApplySite.h"
+#include "swift/SIL/BasicBlockBits.h"
 #include "swift/SIL/DebugUtils.h"
 #include "swift/SIL/SILBasicBlock.h"
 #include "swift/SIL/SILBuilder.h"
@@ -26,7 +26,7 @@
 #include "swift/SIL/SILInstruction.h"
 #include "swift/SIL/SILModule.h"
 #include "swift/SIL/SILUndef.h"
-#include "swift/Strings.h"
+#include "swift/SIL/Test.h"
 
 using namespace swift;
 
@@ -56,7 +56,7 @@ SILBasicBlock::~SILBasicBlock() {
 }
 
 int SILBasicBlock::getDebugID() const {
-  if (!getParent())
+  if (!getParent() || isDebugReconstructionBlock())
     return -1;
   int idx = 0;
   for (const SILBasicBlock &B : *getParent()) {
@@ -79,16 +79,27 @@ SILModule &SILBasicBlock::getModule() const {
   return getParent()->getModule();
 }
 
+void SILBasicBlock::recomputeInstructionIndices() {
+  uint64_t idx = instructionIndexStride;
+  for (SILInstruction &inst : *this) {
+    inst.asSILNode()->setIndexInList(idx);
+    idx += instructionIndexStride;
+  }
+}
+
 void SILBasicBlock::insert(iterator InsertPt, SILInstruction *I) {
   InstList.insert(InsertPt, I);
+  I->assignNewIndexInList();
 }
 
 void SILBasicBlock::push_back(SILInstruction *I) {
   InstList.push_back(I);
+  I->assignNewIndexInList();
 }
 
 void SILBasicBlock::push_front(SILInstruction *I) {
   InstList.push_front(I);
+  I->assignNewIndexInList();
 }
 
 void SILBasicBlock::eraseAllInstructions(SILModule &module) {
@@ -103,7 +114,7 @@ void SILBasicBlock::erase(SILInstruction *I) {
 }
 
 void SILBasicBlock::erase(SILInstruction *I, SILModule &module) {
-  assert(!I->isDeleted() && "double delete of instruction");
+  ASSERT(!I->isDeleted() && "double delete of instruction");
   module.willDeleteInstruction(I);
   InstList.remove(I);
   I->asSILNode()->markAsDeleted();
@@ -203,6 +214,18 @@ SILFunctionArgument *SILBasicBlock::replaceFunctionArgument(
   return NewArg;
 }
 
+/// Trivial block arguments have no ownership, except SILTokenType.
+static ValueOwnershipKind getPhiArgumentOwnership(SILFunction &F, SILType Ty,
+                                                  ValueOwnershipKind Kind) {
+  if (Ty.isObject() && Ty.is<SILTokenType>()) {
+    return Kind;
+  }
+  if (Ty.isTrivial(F)) {
+    return OwnershipKind::None;
+  }
+  return Kind;
+}
+
 /// Replace the ith BB argument with a new one with type Ty (and optional
 /// ValueDecl D).
 SILPhiArgument *SILBasicBlock::replacePhiArgument(unsigned i, SILType Ty,
@@ -213,8 +236,7 @@ SILPhiArgument *SILBasicBlock::replacePhiArgument(unsigned i, SILType Ty,
   assert(!isEntry() && "PHI Arguments can not be in the entry block");
   SILFunction *F = getParent();
   SILModule &M = F->getModule();
-  if (Ty.isTrivial(*F))
-    Kind = OwnershipKind::None;
+  Kind = getPhiArgumentOwnership(*F, Ty, Kind);
 
   assert(ArgumentList[i]->use_empty() && "Expected no uses of the old BB arg!");
 
@@ -262,8 +284,7 @@ SILPhiArgument *SILBasicBlock::createPhiArgument(SILType Ty,
                                                  bool isReborrow,
                                                  bool isEscaping) {
   assert(!isEntry() && "PHI Arguments can not be in the entry block");
-  if (Ty.isTrivial(*getParent()))
-    Kind = OwnershipKind::None;
+  Kind = getPhiArgumentOwnership(*getParent(), Ty, Kind);
   return new (getModule())
       SILPhiArgument(this, Ty, Kind, D, isReborrow, isEscaping);
 }
@@ -274,8 +295,7 @@ SILPhiArgument *SILBasicBlock::insertPhiArgument(unsigned AtArgPos, SILType Ty,
                                                  bool isReborrow,
                                                  bool isEscaping) {
   assert(!isEntry() && "PHI Arguments can not be in the entry block");
-  if (Ty.isTrivial(*getParent()))
-    Kind = OwnershipKind::None;
+  Kind = getPhiArgumentOwnership(*getParent(), Ty, Kind);
   auto *arg =
       new (getModule()) SILPhiArgument(Ty, Kind, D, isReborrow, isEscaping);
   arg->parentBlock = this;
@@ -305,7 +325,9 @@ void SILBasicBlock::eraseArgument(int Index) {
 SILBasicBlock *SILBasicBlock::split(iterator I) {
   SILBasicBlock *New = Parent->createBasicBlockAfter(this);
   // Move all of the specified instructions from the original basic block into
-  // the new basic block.
+  // the new basic block. Zero their indices since they move to a new block.
+  for (auto it = I; it != end(); ++it)
+    it->clearIndexInList();
   New->InstList.splice(New->end(), InstList, I, end());
   return New;
 }
@@ -315,6 +337,7 @@ void SILBasicBlock::moveTo(SILBasicBlock::iterator To, SILInstruction *I) {
   InstList.splice(To, I->getParent()->InstList, I);
   ScopeCloner ScopeCloner(*Parent);
   I->setDebugScope(ScopeCloner.getOrCreateClonedScope(I->getDebugScope()));
+  I->assignNewIndexInList();
 }
 
 void
@@ -335,6 +358,9 @@ transferNodesFromList(llvm::ilist_traits<SILBasicBlock> &SrcTraits,
   for (; First != Last; ++First) {
     First->Parent = Parent;
     First->index = -1;
+    // The block is entering a new function; give it a fresh block number in
+    // that function so SILBasicBlock::getNumber() stays valid.
+    Parent->assignFreshBlockNumber(*First);
     First->lastInitializedBitfieldID = 0;
     for (auto &II : *First) {
       for (SILValue result : II.getResults()) {
@@ -386,18 +412,17 @@ ScopeCloner::getOrCreateClonedScope(const SILDebugScope *OrigScope) {
     return it->second;
 
   auto ClonedScope = new (NewFn.getModule()) SILDebugScope(*OrigScope);
-  if (OrigScope->InlinedCallSite) {
-    // For inlined functions, we need to rewrite the inlined call site.
-    ClonedScope->InlinedCallSite =
-        getOrCreateClonedScope(OrigScope->InlinedCallSite);
-  } else {
-    if (auto *ParentScope = OrigScope->Parent.dyn_cast<const SILDebugScope *>())
-      ClonedScope->Parent = getOrCreateClonedScope(ParentScope);
-    else
-      ClonedScope->Parent = &NewFn;
-  }
-  // Create an inline scope for the cloned instruction.
-  assert(ClonedScopeCache.find(OrigScope) == ClonedScopeCache.end());
+  // Remap the inlined call site, if any.
+  ClonedScope->InlinedCallSite =
+      getOrCreateClonedScope(OrigScope->InlinedCallSite);
+  // Remap the parent scope.
+  if (auto *ParentScope = dyn_cast<const SILDebugScope *>(OrigScope->Parent))
+    ClonedScope->Parent = getOrCreateClonedScope(ParentScope);
+  else if (!OrigScope->InlinedCallSite)
+    // The root scope of the function. The root scope of an inlined function
+    // keeps the inlined function as its parent.
+    ClonedScope->Parent = &NewFn;
+
   ClonedScopeCache.insert({OrigScope, ClonedScope});
   return ClonedScope;
 }
@@ -455,3 +480,77 @@ const SILDebugScope *SILBasicBlock::getScopeOfFirstNonMetaInstruction() {
       return Inst.getDebugScope();
   return begin()->getDebugScope();
 }
+
+//===--------------------------------------------------------------------===//
+//                              Tests
+//===--------------------------------------------------------------------===//
+
+namespace swift::test {
+static FunctionTest BasicBlockBitsTest(
+    "basic_block_bits", [](auto &function, auto &arguments, auto &test) {
+
+  SILBasicBlock &b = *function.getEntryBlock();
+
+  {
+    BasicBlockFlag A(&function);
+    ASSERT(!A.get(&b));
+
+    ASSERT(!A.testAndSet(&b));
+    ASSERT(A.get(&b));
+
+    ASSERT(A.testAndSet(&b));
+    ASSERT(A.get(&b));
+
+    A.reset(&b);
+    ASSERT(!A.get(&b));
+
+    {
+      BasicBlockBitfield B(&function, 5);
+      ASSERT(B.get(&b) == 0u);
+
+      B.set(&b, 27);
+      ASSERT(!A.get(&b));
+      ASSERT(B.get(&b) == 27u);
+
+      A.set(&b);
+      ASSERT(A.get(&b));
+      ASSERT(B.get(&b) == 27u);
+
+      B.set(&b, 2);
+      ASSERT(A.get(&b));
+      ASSERT(B.get(&b) == 2u);
+
+      B.set(&b, 31);
+      ASSERT(A.get(&b));
+      ASSERT(B.get(&b) == 31u);
+    }
+    {
+      BasicBlockBitfield C(&function, 2);
+      ASSERT(C.get(&b) == 0u);
+
+      BasicBlockFlag D(&function);
+      ASSERT(!D.get(&b));
+
+      BasicBlockBitfield E(&function, 3);
+
+      E.set(&b, 5);
+      ASSERT(A.get(&b));
+      ASSERT(C.get(&b) == 0u);
+      ASSERT(!D.get(&b));
+      ASSERT(E.get(&b) == 5u);
+
+      C.set(&b, 1);
+      ASSERT(A.get(&b));
+      ASSERT(C.get(&b) == 1u);
+      ASSERT(!D.get(&b));
+      ASSERT(E.get(&b) == 5u);
+    }
+  }
+  {
+    BasicBlockBitfield F(&function, 32);
+    ASSERT(F.get(&b) == 0u);
+    F.set(&b, 0xdeadbeaf);
+    ASSERT(F.get(&b) == 0xdeadbeaf);
+  }
+});
+} // end namespace swift::test

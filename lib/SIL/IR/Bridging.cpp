@@ -16,16 +16,18 @@
 //===----------------------------------------------------------------------===//
 
 #define DEBUG_TYPE "libsil"
-#include "swift/SIL/SILType.h"
-#include "swift/SIL/SILModule.h"
+
+#include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/DiagnosticsSIL.h"
 #include "swift/AST/Module.h"
 #include "swift/AST/ModuleLoader.h"
 #include "swift/AST/ProtocolConformance.h"
-#include "swift/Basic/Assertions.h"
-#include "clang/AST/DeclObjC.h"
-#include "llvm/Support/Debug.h"
+#include "swift/SIL/SILModule.h"
+#include "swift/SIL/SILType.h"
+#include "clang/AST/ASTContext.h"
+#include "clang/AST/Attr.h"
+#include "clang/Basic/TargetInfo.h"
 #include "llvm/Support/ErrorHandling.h"
 using namespace swift;
 using namespace swift::Lowering;
@@ -91,6 +93,19 @@ CanType TypeConverter::getBridgedResultType(SILFunctionTypeRepresentation rep,
   return loweredType->getCanonicalType();
 }
 
+clang::CXXRecordDecl *Lowering::getBridgedSmartPtr(AbstractionPattern pattern) {
+  if (!pattern.isClangType())
+    return nullptr;
+
+  auto ty = pattern.getClangType();
+  if (auto rd = ty->getAsCXXRecordDecl())
+    for (auto *swiftAttr : rd->specific_attrs<clang::SwiftAttrAttr>())
+      if (swiftAttr->getAttribute().starts_with("@_refCountedPtr"))
+        return rd;
+
+  return nullptr;
+}
+
 Type TypeConverter::getLoweredBridgedType(AbstractionPattern pattern,
                                           Type t,
                                           Bridgeability bridging,
@@ -111,6 +126,7 @@ Type TypeConverter::getLoweredBridgedType(AbstractionPattern pattern,
   case SILFunctionTypeRepresentation::CFunctionPointer:
   case SILFunctionTypeRepresentation::ObjCMethod:
   case SILFunctionTypeRepresentation::Block:
+  case SILFunctionTypeRepresentation::COMMethod:
   case SILFunctionTypeRepresentation::CXXMethod:
     // Map native types back to bridged types.
 
@@ -119,7 +135,7 @@ Type TypeConverter::getLoweredBridgedType(AbstractionPattern pattern,
       pattern = pattern.getOptionalObjectType();
       auto ty = getLoweredCBridgedType(pattern, valueTy, bridging, rep,
                                       BridgedTypePurpose::ForNonOptionalResult);
-      return ty ? OptionalType::get(ty) : ty;
+      return ty && !getBridgedSmartPtr(pattern) ? OptionalType::get(ty) : ty;
     }
     return getLoweredCBridgedType(pattern, t, bridging, rep, purpose);
   }
@@ -151,17 +167,39 @@ Type TypeConverter::getLoweredCBridgedType(AbstractionPattern pattern,
       return getObjCBoolType();
     }
 
-    // Otherwise, always assume ObjC methods should use ObjCBool.
+    // Otherwise, always assume ObjC methods should use ObjCBool. If the
+    // ObjectiveC module isn't available, fall back to the C _Bool type. That
+    // is only ABI-compatible with BOOL on targets where BOOL is _Bool, so
+    // diagnose on Darwin targets where BOOL is signed char.
+    //
+    // Embedded Swift always uses _Bool here, even where BOOL is signed char.
     if (bridging != Bridgeability::None &&
-        rep == SILFunctionTypeRepresentation::ObjCMethod)
-      return getObjCBoolType();
+        rep == SILFunctionTypeRepresentation::ObjCMethod &&
+        !Context.LangOpts.hasFeature(Feature::Embedded)) {
+      if (auto objcBoolTy = getObjCBoolType())
+        return objcBoolTy;
+
+      auto &clangCtx = Context.getClangModuleLoader()->getClangASTContext();
+      if (Context.LangOpts.Target.isOSDarwin() &&
+          clangCtx.getTargetInfo().useSignedCharForObjCBool())
+        Context.Diags.diagnose(SourceLoc(), diag::could_not_find_bridge_type,
+                               t);
+    }
 
     return t;
   }
 
+  if (t->isForeignReferenceType()) {
+    if (auto rd = getBridgedSmartPtr(pattern)) {
+      return cast<TypeDecl>(
+                 Context.getClangModuleLoader()->lookupImportedDecl(rd))
+          ->getDeclaredInterfaceType();
+    }
+  }
+
   // Class metatypes bridge to ObjC metatypes.
   if (auto metaTy = t->getAs<MetatypeType>()) {
-    if (metaTy->getInstanceType()->getClassOrBoundGenericClass()
+    if (metaTy->getInstanceType()->getClassDecl()
         // Self argument of an ObjC protocol
         || metaTy->getInstanceType()->is<GenericTypeParamType>()) {
       return MetatypeType::get(metaTy->getInstanceType(),
@@ -189,7 +227,8 @@ Type TypeConverter::getLoweredCBridgedType(AbstractionPattern pattern,
     case SILFunctionType::Representation::Thin:
     case SILFunctionType::Representation::Method:
     case SILFunctionType::Representation::ObjCMethod:
-    case SILFunctionTypeRepresentation::CXXMethod:
+    case SILFunctionType::Representation::COMMethod:
+    case SILFunctionType::Representation::CXXMethod:
     case SILFunctionType::Representation::WitnessMethod:
     case SILFunctionType::Representation::Closure:
     case SILFunctionType::Representation::KeyPathAccessorGetter:
@@ -216,7 +255,7 @@ Type TypeConverter::getLoweredCBridgedType(AbstractionPattern pattern,
           newParams, {newResult}, FunctionTypeRepresentation::Block);
 
       return FunctionType::get(
-          newParams, newResult,
+          newParams, /* yields */ {}, newResult,
           funTy->getExtInfo()
               .intoBuilder()
               .withRepresentation(FunctionType::Representation::Block)

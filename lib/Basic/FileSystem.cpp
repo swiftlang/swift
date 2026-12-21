@@ -12,7 +12,6 @@
 
 #include "swift/Basic/FileSystem.h"
 
-#include "swift/Basic/Assertions.h"
 #include "clang/Basic/FileManager.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringRef.h"
@@ -21,6 +20,7 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/Process.h"
+#include "llvm/Support/IOSandbox.h"
 #include "llvm/Support/Signals.h"
 #include "llvm/Support/VirtualFileSystem.h"
 #include <optional>
@@ -95,17 +95,18 @@ tryToOpenTemporaryFile(std::optional<llvm::raw_fd_ostream> &openedStream,
   // Insert a placeholder for a random suffix before the extension (if any).
   // Then because some tools glob for build artifacts (such as clang's own
   // GlobalModuleIndex.cpp), also append .tmp.
-  llvm::SmallString<128> tempPath;
+  llvm::SmallString<128> tempPathModel;
   const llvm::StringRef outputExtension =
       llvm::sys::path::extension(outputPath);
-  tempPath = outputPath.drop_back(outputExtension.size());
-  tempPath += "-%%%%%%%%";
-  tempPath += outputExtension;
-  tempPath += ".tmp";
+  tempPathModel = outputPath.drop_back(outputExtension.size());
+  tempPathModel += "-%%%%%%%%";
+  tempPathModel += outputExtension;
+  tempPathModel += ".tmp";
 
   int fd;
+  llvm::SmallString<128> tempPath;
   const unsigned perms = fs::all_read | fs::all_write;
-  std::error_code EC = fs::createUniqueFile(tempPath, fd, tempPath,
+  std::error_code EC = fs::createUniqueFile(tempPathModel, fd, tempPath,
                                             fs::OF_None, perms);
 
   if (EC) {
@@ -283,8 +284,11 @@ swift::vfs::getFileOrSTDIN(llvm::vfs::FileSystem &FS,
   llvm::SmallString<256> NameBuf;
   llvm::StringRef NameRef = Filename.toStringRef(NameBuf);
 
-  if (NameRef == "-")
+  if (NameRef == "-") {
+    // Standard input is not part of the file system.
+    auto BypassSandbox = llvm::sys::sandbox::scopedDisable();
     return llvm::MemoryBuffer::getSTDIN();
+  }
   llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>> inputFileOrErr = nullptr;
   for (unsigned I = 0; I != BADFRetry + 1; ++ I) {
     inputFileOrErr = FS.getBufferForFile(Filename, FileSize,

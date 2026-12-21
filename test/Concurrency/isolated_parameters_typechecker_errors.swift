@@ -296,7 +296,7 @@ func isolatedClosures() {
   }
 }
 
-// expected-error@+3 {{global function 'allOfEm' has multiple actor-isolation attributes (@MainActor and 'nonisolated')}}
+// expected-error@+3 {{global function 'allOfEm' has multiple actor-isolation attributes ('@MainActor' and 'nonisolated')}}
 // expected-warning@+2 {{global function with 'isolated' parameter cannot be 'nonisolated'; this is an error in the Swift 6 language mode}}{{12-24=}}
 // expected-warning@+1 {{global function with 'isolated' parameter cannot have a global actor; this is an error in the Swift 6 language mode}}{{1-12=}}
 @MainActor nonisolated func allOfEm(_ a: isolated A) {
@@ -371,7 +371,7 @@ func isolated_generic_bad_4<T>(_ t: isolated Array<T>) {}
 func isolated_generic_ok_1<T: Actor>(_ t: isolated T) {}
 
 
-class NotSendable {} // expected-complete-note 5 {{class 'NotSendable' does not conform to the 'Sendable' protocol}}
+class NotSendable {}
 
 func optionalIsolated(_ ns: NotSendable, to actor: isolated (any Actor)?) async {}
 func optionalIsolatedSync(_ ns: NotSendable, to actor: isolated (any Actor)?) {}

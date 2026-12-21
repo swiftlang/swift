@@ -576,6 +576,25 @@ internal final class _SequenceBox<S: Sequence>: _AnySequenceBox<S.Element> {
     return (AnyIterator(it),idx)
   }
 
+#if $Embedded
+  // In embedded Swift, the vtable of every allocated box must be specialized.
+  // Wrapping `S` itself would create infinitely many box types, like
+  // `_SequenceBox<PrefixSequence<PrefixSequence<...<S>>>>`. Instead, wrap this
+  // type-erased box, so that the boxes created from it have a bounded number
+  // of types.
+  @inlinable
+  internal override func _dropFirst(_ n: Int) -> _AnySequenceBox<Element> {
+    return _SequenceBox<DropFirstSequence<AnySequence<Element>>>(
+      _base: DropFirstSequence(AnySequence(_box: self), dropping: n))
+  }
+  @inlinable
+  internal override func _drop(
+    while predicate: (Element) throws -> Bool
+  ) rethrows -> _AnySequenceBox<Element> {
+    return try _SequenceBox<DropWhileSequence<AnySequence<Element>>>(
+      _base: DropWhileSequence(AnySequence(_box: self), predicate: predicate))
+  }
+#else
   @inlinable
   internal override func _dropFirst(_ n: Int) -> _AnySequenceBox<Element> {
     return _SequenceBox<DropFirstSequence<S>>(_base: _base.dropFirst(n))
@@ -586,14 +605,23 @@ internal final class _SequenceBox<S: Sequence>: _AnySequenceBox<S.Element> {
   ) rethrows -> _AnySequenceBox<Element> {
     return try _SequenceBox<DropWhileSequence<S>>(_base: _base.drop(while: predicate))
   }
+#endif
   @inlinable
   internal override func _dropLast(_ n: Int) -> [Element] {
     return _base.dropLast(n)
   }
+#if $Embedded
+  @inlinable
+  internal override func _prefix(_ n: Int) -> _AnySequenceBox<Element> {
+    return _SequenceBox<PrefixSequence<AnySequence<Element>>>(
+      _base: PrefixSequence(AnySequence(_box: self), maxLength: n))
+  }
+#else
   @inlinable
   internal override func _prefix(_ n: Int) -> _AnySequenceBox<Element> {
     return _SequenceBox<PrefixSequence<S>>(_base: _base.prefix(n))
   }
+#endif
   @inlinable
   internal override func _prefix(
     while predicate: (Element) throws -> Bool
@@ -1335,8 +1363,7 @@ extension AnySequence {
   }
 
 #if !$Embedded
-  @inlinable
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public func map<T, E>(
     _ transform: (Element) throws(E) -> T
   ) throws(E) -> [T] {
@@ -1441,8 +1468,7 @@ extension AnyCollection {
   }
 
 #if !$Embedded
-  @inlinable
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public func map<T, E>(
     _ transform: (Element) throws(E) -> T
   ) throws(E) -> [T] {
@@ -1553,8 +1579,7 @@ extension AnyBidirectionalCollection {
   }
 
 #if !$Embedded
-  @inlinable
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public func map<T, E>(
     _ transform: (Element) throws(E) -> T
   ) throws(E) -> [T] {
@@ -1667,8 +1692,7 @@ extension AnyRandomAccessCollection {
   }
 
 #if !$Embedded
-  @inlinable
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public func map<T, E>(
     _ transform: (Element) throws(E) -> T
   ) throws(E) -> [T] {
@@ -2026,11 +2050,31 @@ extension AnyCollection: Collection {
     }
   }
 
+  /// Returns an index that is the specified distance from the given index.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
+  /// - Returns: An index offset by `n` from the index `i`.
   @inlinable
   public func index(_ i: Index, offsetBy n: Int) -> Index {
     return AnyIndex(_box: _box._index(i._box, offsetBy: n))
   }
 
+  /// Returns an index that is the specified distance from the given index,
+  /// unless that distance is beyond a given limiting index.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
+  ///   - limit: A valid index of the collection to use as a limit. If `n > 0`,
+  ///     a limit that is less than `i` has no effect. Likewise, if `n < 0`, a
+  ///     limit that is greater than `i` has no effect.
+  /// - Returns: An index offset by `n` from the index `i`, unless that index
+  ///   would be beyond `limit` in the direction of movement. In that case, the
+  ///   method returns `nil`.
   @inlinable
   public func index(
     _ i: Index, offsetBy n: Int, limitedBy limit: Index
@@ -2039,6 +2083,13 @@ extension AnyCollection: Collection {
       .map { AnyIndex(_box:$0) }
   }
 
+  /// Offsets the given index by the specified distance.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection. On return, the index is offset by
+  ///     `n`.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
   @inlinable
   public func formIndex(_ i: inout Index, offsetBy n: Int) {
     if _isUnique(&i._box) {
@@ -2048,6 +2099,19 @@ extension AnyCollection: Collection {
     }
   }
 
+  /// Offsets the given index by the specified distance, unless that distance is
+  /// beyond a given limiting index.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection. On return, the index is offset by
+  ///     `n`, unless the offset would pass `limit`.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
+  ///   - limit: A valid index of the collection to use as a limit. If `n > 0`,
+  ///     a limit that is less than `i` has no effect. Likewise, if `n < 0`, a
+  ///     limit that is greater than `i` has no effect.
+  /// - Returns: `true` if `i` was offset by `n`; `false` if the limit was
+  ///   reached first, in which case `i` is set to `limit`.
   @inlinable
   public func formIndex(
     _ i: inout Index,
@@ -2242,11 +2306,31 @@ extension AnyBidirectionalCollection: BidirectionalCollection {
     }
   }
 
+  /// Returns an index that is the specified distance from the given index.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
+  /// - Returns: An index offset by `n` from the index `i`.
   @inlinable
   public func index(_ i: Index, offsetBy n: Int) -> Index {
     return AnyIndex(_box: _box._index(i._box, offsetBy: n))
   }
 
+  /// Returns an index that is the specified distance from the given index,
+  /// unless that distance is beyond a given limiting index.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
+  ///   - limit: A valid index of the collection to use as a limit. If `n > 0`,
+  ///     a limit that is less than `i` has no effect. Likewise, if `n < 0`, a
+  ///     limit that is greater than `i` has no effect.
+  /// - Returns: An index offset by `n` from the index `i`, unless that index
+  ///   would be beyond `limit` in the direction of movement. In that case, the
+  ///   method returns `nil`.
   @inlinable
   public func index(
     _ i: Index, offsetBy n: Int, limitedBy limit: Index
@@ -2255,6 +2339,13 @@ extension AnyBidirectionalCollection: BidirectionalCollection {
       .map { AnyIndex(_box:$0) }
   }
 
+  /// Offsets the given index by the specified distance.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection. On return, the index is offset by
+  ///     `n`.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
   @inlinable
   public func formIndex(_ i: inout Index, offsetBy n: Int) {
     if _isUnique(&i._box) {
@@ -2264,6 +2355,19 @@ extension AnyBidirectionalCollection: BidirectionalCollection {
     }
   }
 
+  /// Offsets the given index by the specified distance, unless that distance is
+  /// beyond a given limiting index.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection. On return, the index is offset by
+  ///     `n`, unless the offset would pass `limit`.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
+  ///   - limit: A valid index of the collection to use as a limit. If `n > 0`,
+  ///     a limit that is less than `i` has no effect. Likewise, if `n < 0`, a
+  ///     limit that is greater than `i` has no effect.
+  /// - Returns: `true` if `i` was offset by `n`; `false` if the limit was
+  ///   reached first, in which case `i` is set to `limit`.
   @inlinable
   public func formIndex(
     _ i: inout Index,
@@ -2466,11 +2570,31 @@ extension AnyRandomAccessCollection: RandomAccessCollection {
     }
   }
 
+  /// Returns an index that is the specified distance from the given index.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
+  /// - Returns: An index offset by `n` from the index `i`.
   @inlinable
   public func index(_ i: Index, offsetBy n: Int) -> Index {
     return AnyIndex(_box: _box._index(i._box, offsetBy: n))
   }
 
+  /// Returns an index that is the specified distance from the given index,
+  /// unless that distance is beyond a given limiting index.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
+  ///   - limit: A valid index of the collection to use as a limit. If `n > 0`,
+  ///     a limit that is less than `i` has no effect. Likewise, if `n < 0`, a
+  ///     limit that is greater than `i` has no effect.
+  /// - Returns: An index offset by `n` from the index `i`, unless that index
+  ///   would be beyond `limit` in the direction of movement. In that case, the
+  ///   method returns `nil`.
   @inlinable
   public func index(
     _ i: Index, offsetBy n: Int, limitedBy limit: Index
@@ -2479,6 +2603,13 @@ extension AnyRandomAccessCollection: RandomAccessCollection {
       .map { AnyIndex(_box:$0) }
   }
 
+  /// Offsets the given index by the specified distance.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection. On return, the index is offset by
+  ///     `n`.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
   @inlinable
   public func formIndex(_ i: inout Index, offsetBy n: Int) {
     if _isUnique(&i._box) {
@@ -2488,6 +2619,19 @@ extension AnyRandomAccessCollection: RandomAccessCollection {
     }
   }
 
+  /// Offsets the given index by the specified distance, unless that distance is
+  /// beyond a given limiting index.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection. On return, the index is offset by
+  ///     `n`, unless the offset would pass `limit`.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
+  ///   - limit: A valid index of the collection to use as a limit. If `n > 0`,
+  ///     a limit that is less than `i` has no effect. Likewise, if `n < 0`, a
+  ///     limit that is greater than `i` has no effect.
+  /// - Returns: `true` if `i` was offset by `n`; `false` if the limit was
+  ///   reached first, in which case `i` is set to `limit`.
   @inlinable
   public func formIndex(
     _ i: inout Index,

@@ -22,7 +22,6 @@ add_swift_host_library(swiftIDE STATIC
   SignatureHelpFormatter.cpp
   CursorInfo.cpp
   ExprCompletion.cpp
-  ExprContextAnalysis.cpp
   Formatting.cpp
   FuzzyStringMatcher.cpp
   IDEBridging.cpp
@@ -55,6 +54,7 @@ target_link_libraries(swiftIDE PRIVATE
   clangAST
   clangBasic
   clangIndex
+  clangUnifiedSymbolResolution
   clangLex)
 
 if (SWIFT_BUILD_SWIFT_SYNTAX)

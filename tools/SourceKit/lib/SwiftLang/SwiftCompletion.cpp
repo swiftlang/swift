@@ -13,14 +13,9 @@
 #include "CodeCompletionOrganizer.h"
 #include "SwiftASTManager.h"
 #include "SwiftLangSupport.h"
-#include "SwiftEditorDiagConsumer.h"
-#include "SourceKit/Support/FileSystemProvider.h"
 #include "SourceKit/Support/Logging.h"
 #include "SourceKit/Support/UIdent.h"
 
-#include "swift/AST/ASTPrinter.h"
-#include "swift/Frontend/Frontend.h"
-#include "swift/Frontend/PrintingDiagnosticConsumer.h"
 #include "swift/IDE/CodeCompletionCache.h"
 #include "swift/IDE/CodeCompletionResultPrinter.h"
 #include "swift/IDETool/IDEInspectionInstance.h"
@@ -105,8 +100,7 @@ static void swiftCodeCompleteImpl(
   CompletionContext.setVerifyUSRToDecl(opts.verifyUSRToDecl);
 
   Lang.performWithParamsToCompletionLikeOperation(
-      UnresolvedInputFile, Offset, /*InsertCodeCompletionToken=*/true, Args,
-      FileSystem, CancellationToken,
+      UnresolvedInputFile, Offset, Args, FileSystem, CancellationToken,
       [&](CancellableResult<SwiftLangSupport::CompletionLikeOperationParams>
               ParamsResult) {
         ParamsResult.mapAsync<CodeCompleteResult>(

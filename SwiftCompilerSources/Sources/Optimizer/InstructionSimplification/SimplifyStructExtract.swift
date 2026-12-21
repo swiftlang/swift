@@ -12,12 +12,22 @@
 
 import SIL
 
-extension StructExtractInst : OnoneSimplifiable {
+extension StructExtractInst : OnoneSimplifiable, SILCombineSimplifiable {
   func simplify(_ context: SimplifyContext) {
     guard let structInst = self.struct as? StructInst else {
       return
     }
     context.tryReplaceRedundantInstructionPair(first: structInst, second: self,
                                                with: structInst.operands[fieldIndex].value)
+  }
+}
+
+extension StructExtractInst : DebugReconstructionBlockSimplifiable {
+  /// Folds `struct_extract undef` to `undef`, and fold `struct_extract(struct(x)) -> x`
+  func simplifyForDebugReconstructionBlock(_ context: SimplifyContext) {
+    if foldUndefOperands(context) {
+      return
+    }
+    simplify(context)
   }
 }

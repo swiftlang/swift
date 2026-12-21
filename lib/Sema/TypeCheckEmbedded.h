@@ -25,6 +25,8 @@ class AbstractFunctionDecl;
 class DeclContext;
 struct DiagnosticBehavior;
 class CheckedCastExpr;
+class Expr;
+class KeyPathExpr;
 class SourceLoc;
 class Type;
 class ValueDecl;
@@ -46,19 +48,31 @@ shouldDiagnoseEmbeddedLimitations(const DeclContext *dc, SourceLoc loc,
 /// Check embedded restrictions in the signature of the given function.
 void checkEmbeddedRestrictionsInSignature(const AbstractFunctionDecl *func);
 
-/// Diagnose a declaration of typed throws at the given location.
-void diagnoseUntypedThrowsInEmbedded(const DeclContext *dc, SourceLoc throwsLoc);
-
 /// Diagnose references to a generic member via an existential type, which are
 /// not available in Embedded Swift.
 void diagnoseGenericMemberOfExistentialInEmbedded(
     const DeclContext *dc, SourceLoc loc,
     Type baseType, const ValueDecl *member);
 
+/// Diagnose the implicit opening of an existential argument, which Embedded
+/// Swift cannot support because the callee would have to be specialized for
+/// the opened archetype.
+///
+/// When the existential could have been passed without opening it, suggests
+/// coercing the argument with a fix-it.
+void diagnoseOpenedExistentialArgumentInEmbedded(
+    const DeclContext *dc, Expr *argExpr, Type existentialType,
+    ValueDecl *callee, unsigned paramIdx);
+
 /// Diagnose dynamic casts (is/as?/as!) to a type, which is not always available
 /// in Embedded Swift.
 void diagnoseDynamicCastInEmbedded(
     const DeclContext *dc, const CheckedCastExpr *cast);
+
+/// Diagnose key path components that refer to protocol members, which are not
+/// available in Embedded Swift.
+void diagnoseKeyPathProtocolMembersInEmbedded(
+    const DeclContext *dc, const KeyPathExpr *keyPath);
 
 }
 #endif // SWIFT_SEMA_TYPECHECKEMBEDDED_H

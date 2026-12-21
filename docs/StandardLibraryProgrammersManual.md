@@ -4,7 +4,7 @@ This is meant to be a guide to people working on the standard library. It covers
 
 TODO: Should this subsume or link to [StdlibRationales.rst](https://github.com/swiftlang/swift/blob/main/docs/StdlibRationales.rst)?
 
-TODO: Should this subsume or link to [AccessControlInStdlib.rst](https://github.com/swiftlang/swift/blob/main/docs/AccessControlInStdlib.rst)
+TODO: Should this subsume or link to [AccessControlInStdlib.md](AccessControlInStdlib.md)
 
 In this document, "stdlib" refers to the core standard library (`stdlib/public/core`), our Swift overlays for system frameworks (`stdlib/public/Darwin/*`, `stdlib/public/Windows/*`, etc.), as well as the auxiliary and prototype libraries under `stdlib/private`.
 
@@ -479,17 +479,6 @@ The standard library cannot import the Darwin module (much less an ICU module), 
 
 
 ### Internal structures
-
-#### Thread Local Storage
-
-The standard library utilizes thread local storage (TLS) to cache expensive computations or operations in a thread-safe fashion. This is currently used for tracking some ICU state for Strings. Adding new things to this struct is a little more involved, as Swift lacks some of the features required for it to be expressed elegantly (e.g. move-only structs):
-
-1. Add the new member to `_ThreadLocalStorage` and a static `getMyNewMember` method to access it. `getMyNewMember` should be implemented using `getPointer`.
-2. If the member is not trivially initializable, update `_initializeThreadLocalStorage` and `_ThreadLocalStorage.init`.
-3. If the field is not trivially destructable, update `_destroyTLS` to properly destroy the value.
-
-See [ThreadLocalStorage.swift](https://github.com/swiftlang/swift/blob/main/stdlib/public/core/ThreadLocalStorage.swift) for more details.
-
 
 ## Working with Resilience
 

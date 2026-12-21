@@ -19,12 +19,38 @@ import SwiftDiagnostics
 @_spi(ExperimentalLanguageFeatures) import SwiftSyntax
 
 extension BridgedASTContext {
+  private var staticBuildConfigurationStorage: UnsafeMutablePointer<StaticBuildConfigurationStorage> {
+    staticBuildConfigurationPtr.assumingMemoryBound(
+      to: StaticBuildConfigurationStorage.self
+    )
+  }
+
   /// Retrieve the (cached) static build configuration for this ASTContext.
   public var staticBuildConfiguration: StaticBuildConfiguration {
-    staticBuildConfigurationPtr.assumingMemoryBound(
-      to: StaticBuildConfiguration.self
-    ).pointee
+    staticBuildConfigurationStorage.pointee.configuration
   }
+
+  /// Retrieve the (cached) JSON representation of the static build
+  /// configuration for this ASTContext.
+  public var staticBuildConfigurationJSON: String {
+    get throws {
+      try staticBuildConfigurationStorage.pointee.json()
+    }
+  }
+}
+
+/// Distinguishes the canonical, parser-driven evaluation of `#if canImport`
+/// from the side-effect-free queries performed by later analyses.
+enum CanImportMode {
+  /// Run the live module-loader query, emit any
+  /// `cannot_find_module_version` diagnostics, and record the result in
+  /// `ASTContext::CanImportModuleVersions`.
+  case driving
+
+  /// Side-effect-free queries: answer from the module loaders without
+  /// emitting diagnostics or mutating the version cache. Use for any analysis
+  /// that re-derives `#if` activity after the canonical drive has run.
+  case analyzing
 }
 
 /// A build configuration that uses the compiler's ASTContext to answer
@@ -34,10 +60,22 @@ struct CompilerBuildConfiguration: BuildConfiguration {
   let staticBuildConfiguration: StaticBuildConfiguration
   let sourceBuffer: UnsafeBufferPointer<UInt8>
 
-  init(ctx: BridgedASTContext, sourceBuffer: UnsafeBufferPointer<UInt8>) {
+  /// Selects whether `canImport(...)` performs the canonical, diagnostic-
+  /// emitting query or a side-effect-free query. Defaults to
+  /// `.analyzing` so that only the explicitly-marked effectful drive sites
+  /// emit `canImport` diagnostics; every other walk re-derives `#if` activity
+  /// without duplicating them.
+  let canImportMode: CanImportMode
+
+  init(
+    ctx: BridgedASTContext,
+    sourceBuffer: UnsafeBufferPointer<UInt8>,
+    canImportMode: CanImportMode = .analyzing
+  ) {
     self.ctx = ctx
     self.staticBuildConfiguration = ctx.staticBuildConfiguration
     self.sourceBuffer = sourceBuffer
+    self.canImportMode = canImportMode
   }
 
   func isCustomConditionSet(name: String) -> Bool {
@@ -76,16 +114,26 @@ struct CompilerBuildConfiguration: BuildConfiguration {
 
     return importPathStr.withBridgedString { bridgedImportPathStr in
       versionComponents.withUnsafeBufferPointer { versionComponentsBuf in
-        ctx.canImport(
-          importPath: bridgedImportPathStr,
-          location: SourceLoc(
-            at: importPath.first!.0.position,
-            in: sourceBuffer
-          ),
-          versionKind: cVersionKind,
-          versionComponents: versionComponentsBuf.baseAddress,
-          numVersionComponents: versionComponentsBuf.count
-        )
+        switch canImportMode {
+        case .analyzing:
+          return ctx.testCanImport(
+            importPath: bridgedImportPathStr,
+            versionKind: cVersionKind,
+            versionComponents: versionComponentsBuf.baseAddress,
+            numVersionComponents: versionComponentsBuf.count
+          )
+        case .driving:
+          return ctx.canImport(
+            importPath: bridgedImportPathStr,
+            location: SourceLoc(
+              at: importPath.first!.0.position,
+              in: sourceBuffer
+            ),
+            versionKind: cVersionKind,
+            versionComponents: versionComponentsBuf.baseAddress,
+            numVersionComponents: versionComponentsBuf.count
+          )
+        }
       }
     }
   }
@@ -159,15 +207,47 @@ extension ExportedSourceFile {
       return _configuredRegions
     }
 
+    // Compute the regions in `.analyzing` mode: the parser's primary
+    // `EvaluateIfConditionRequest` path is the canonical `canImport` drive
+    // that emits diagnostics and populates `CanImportModuleVersions`, so this
+    // secondary walk must not duplicate those effects.
     let configuration = CompilerBuildConfiguration(
       ctx: astContext,
-      sourceBuffer: buffer
+      sourceBuffer: buffer,
+      canImportMode: .analyzing
     )
 
     let regions = syntax.configuredRegions(in: configuration)
     _configuredRegions = regions
     return regions
   }
+
+  /// Perform the canonical evaluation of this file's `#if` directives for
+  /// ASTGen mode, where the C++ parser's `EvaluateIfConditionRequest`
+  /// never runs and would otherwise be the site that emits `canImport`
+  /// diagnostics and populates `CanImportModuleVersions`.
+  mutating func evaluateConfiguredRegionsForDiagnostics(astContext: BridgedASTContext) {
+    guard _configuredRegions == nil else {
+      return
+    }
+
+    _configuredRegions = syntax.configuredRegions(
+      in: CompilerBuildConfiguration(
+        ctx: astContext, sourceBuffer: buffer, canImportMode: .driving))
+  }
+}
+
+/// In ASTGen-only mode, perform the canonical `#if` evaluation for this source
+/// file, emitting `canImport` diagnostics and populating the version cache
+/// exactly once, before any analysis path consumes the configured-regions
+/// cache.
+@_cdecl("swift_ASTGen_evaluateConfiguredRegionsForDiagnostics")
+public func evaluateConfiguredRegionsForDiagnostics(
+  astContext: BridgedASTContext,
+  sourceFilePtr: UnsafeMutableRawPointer
+) {
+  let sourceFilePtr = sourceFilePtr.bindMemory(to: ExportedSourceFile.self, capacity: 1)
+  sourceFilePtr.pointee.evaluateConfiguredRegionsForDiagnostics(astContext: astContext)
 }
 
 /// Extract the #if clause range information for the given source file.
@@ -229,8 +309,19 @@ public func configuredRegions(
     ifConfigStack.append(currentIfConfigDecl)
   }
 
+  // The most recent inactive clause. Clauses inside it aren't evaluated, so they aren't recorded, but
+  // `ConfiguredRegions` reports the unparsed ones among them, e.g. a nested `#if compiler(...)`.
+  var lastInactiveClause: IfConfigClauseSyntax? = nil
+
   // Translate all of the configured regions.
   for (ifConfig, state) in regions {
+    if let lastInactiveClause, lastInactiveClause.isAncestor(of: ifConfig) {
+      continue
+    }
+    if state != .active {
+      lastInactiveClause = ifConfig
+    }
+
     // Note that we're handling an #if now.
     if let currentIfConfigDecl = ifConfig.parent?.parent?.as(IfConfigDeclSyntax.self) {
       pushIfConfig(currentIfConfigDecl)
@@ -387,10 +478,13 @@ public func inactiveCodeContainsReference(
     let searchRangeBuffer = UnsafeBufferPointer<UInt8>(start: searchRange.data, count: searchRange.count)
     syntax = Parser.parse(source: searchRangeBuffer)
 
-    // Compute the configured regions within the search range.
+    // Compute the configured regions within the search range. This runs during
+    // diagnostics, after the canonical `canImport` drive, so use `.analyzing`
+    // to re-derive `#if` activity without re-emitting `canImport` diagnostics.
     let configuration = CompilerBuildConfiguration(
       ctx: astContext,
-      sourceBuffer: searchRangeBuffer
+      sourceBuffer: searchRangeBuffer,
+      canImportMode: .analyzing
     )
     configuredRegions = syntax.configuredRegions(in: configuration)
 
@@ -416,10 +510,13 @@ public func inactiveCodeContainsTryOrThrow(
   let searchRangeBuffer = UnsafeBufferPointer<UInt8>(start: searchRange.data, count: searchRange.count)
   let syntax = Parser.parse(source: searchRangeBuffer)
 
-  // Compute the configured regions within the search range.
+  // Compute the configured regions within the search range. This runs during
+  // diagnostics, after the canonical `canImport` drive, so use `.analyzing`
+  // to re-derive `#if` activity without re-emitting `canImport` diagnostics.
   let configuration = CompilerBuildConfiguration(
     ctx: astContext,
-    sourceBuffer: searchRangeBuffer
+    sourceBuffer: searchRangeBuffer,
+    canImportMode: .analyzing
   )
   let configuredRegions = syntax.configuredRegions(in: configuration)
 
@@ -457,10 +554,13 @@ public func evaluatePoundIfCondition(
   let syntaxErrorsAllowed: Bool
   let diagnostics: [Diagnostic]
   if shouldEvaluate {
-    // Evaluate the condition against the compiler's build configuration.
+    // Evaluate the condition against the compiler's build configuration. This
+    // is the C++ parser's canonical per-`#if` evaluation, so it drives the
+    // `canImport` query: emitting diagnostics and populating the version cache.
     let configuration = CompilerBuildConfiguration(
       ctx: astContext,
-      sourceBuffer: textBuffer
+      sourceBuffer: textBuffer,
+      canImportMode: .driving
     )
 
     let state: IfConfigRegionState
@@ -497,7 +597,7 @@ public func extractInlinableText(
   var parser = Parser(
     textBuffer,
     swiftVersion: Parser.SwiftVersion(from: astContext),
-    experimentalFeatures: Parser.ExperimentalFeatures(from: astContext)
+    languageFeatures: Parser.LanguageFeatures(from: astContext)
   )
   let syntax = SourceFileSyntax.parse(from: &parser)
 

@@ -12,7 +12,7 @@
 
 import ASTBridging
 import BasicBridging
-import SwiftDiagnostics
+@_spi(Compiler) import SwiftDiagnostics
 import SwiftSyntax
 
 fileprivate struct PerFrontendDiagnosticState {
@@ -28,7 +28,9 @@ fileprivate func emitDiagnosticParts(
   position: AbsolutePosition,
   offset: Int,
   highlights: [Syntax] = [],
-  edits: [SourceEdit] = []
+  edits: [SourceEdit] = [],
+  canonicalizeEdits: Bool = false,
+  trimEdits: Bool = true
 ) {
   // Map severity
   let bridgedSeverity = severity.bridged
@@ -56,13 +58,113 @@ fileprivate func emitDiagnosticParts(
     )
   }
 
-  // Emit changes for a Fix-It.
-  for edit in edits {
-    var newText: String = edit.replacement
+  // Emit changes for a Fix-It. When asked to, make the edits one change that
+  // spans them all, as the C++ parser does for the Fix-Its it attaches to notes.
+  // An insertion right next to the text another edit replaces is one change,
+  // as in the C++ parser. Such a change is left as it is.
+  var mergedEdits: [SourceEdit] = []
+  var wasMerged: [Bool] = []
+  for edit in edits.sorted(by: { $0.range.lowerBound < $1.range.lowerBound }) {
+    if let last = mergedEdits.last,
+      canonicalizeEdits
+        || (edit.range.lowerBound <= last.range.upperBound
+          && (edit.range.isEmpty || last.range.isEmpty || wasMerged[wasMerged.count - 1]))
+    {
+      mergedEdits[mergedEdits.count - 1] = SourceEdit(
+        range: last.range.lowerBound..<max(last.range.upperBound, edit.range.upperBound),
+        replacement: last.replacement + edit.replacement
+      )
+      wasMerged[wasMerged.count - 1] = true
+    } else {
+      mergedEdits.append(edit)
+      wasMerged.append(false)
+    }
+  }
+  for (editIndex, edit) in mergedEdits.enumerated() {
+    var lower = edit.range.lowerBound
+    var upper = edit.range.upperBound
+    var replacement = Array(edit.replacement.utf8)
+
+    // Leave out the text that the edit leaves as it was, e.g., the newline in
+    // front of the indentation whose spaces it changes.
+    let start = offset + lower.utf8Offset
+    let end = offset + upper.utf8Offset
+    if trimEdits, !canonicalizeEdits, !wasMerged[editIndex], start >= 0, end <= sourceFileBuffer.count, start <= end {
+      let original = Array(sourceFileBuffer[start..<end])
+      func isContinuation(_ byte: UInt8) -> Bool { byte & 0xC0 == 0x80 }
+      // Trim what is common at the end first, so that an insertion lands right
+      // after the text it follows, as in `else` + ` if`.
+      var suffix = 0
+      while suffix < original.count, suffix < replacement.count,
+        original[original.count - 1 - suffix] == replacement[replacement.count - 1 - suffix]
+      {
+        suffix += 1
+      }
+      // Do not stop in the middle of a character.
+      while suffix > 0,
+        (suffix < original.count && isContinuation(original[original.count - suffix]))
+          || (suffix < replacement.count && isContinuation(replacement[replacement.count - suffix]))
+      {
+        suffix -= 1
+      }
+      var prefix = 0
+      while prefix < original.count - suffix, prefix < replacement.count - suffix,
+        original[prefix] == replacement[prefix]
+      {
+        prefix += 1
+      }
+      while prefix > 0,
+        (prefix < original.count && isContinuation(original[prefix]))
+          || (prefix < replacement.count && isContinuation(replacement[prefix]))
+      {
+        prefix -= 1
+      }
+      // Only drop trivia that the edit repeats: leading whitespace, and
+      // trailing whitespace and comments. A fix-it that replaces a node
+      // together with the comment after it should not edit that comment.
+      func isSpace(_ byte: UInt8) -> Bool {
+        byte == UInt8(ascii: " ") || byte == UInt8(ascii: "\t") || byte == UInt8(ascii: "\n")
+          || byte == UInt8(ascii: "\r")
+      }
+      var leadingSpaces = 0
+      while leadingSpaces < prefix, isSpace(original[leadingSpaces]) { leadingSpaces += 1 }
+      prefix = leadingSpaces
+      let suffixStart = original.count - suffix
+      var keep = suffix
+      var i = suffixStart
+      keep = 0
+      while i < original.count {
+        var j = i
+        while j < original.count, isSpace(original[j]) { j += 1 }
+        let isComment = j + 1 < original.count && original[j] == UInt8(ascii: "/")
+          && (original[j + 1] == UInt8(ascii: "/") || original[j + 1] == UInt8(ascii: "*"))
+        if j == original.count || isComment {
+          keep = original.count - i
+          break
+        }
+        i += 1
+      }
+      suffix = keep
+      lower = lower.advanced(by: prefix)
+      upper = upper.advanced(by: -suffix)
+      replacement = Array(replacement[prefix..<(replacement.count - suffix)])
+    }
+
+    // A joined name does not swallow the whitespace after it.
+    if canonicalizeEdits, !replacement.isEmpty, let last = replacement.last, last != UInt8(ascii: " ") {
+      let s = offset + lower.utf8Offset
+      var e = offset + upper.utf8Offset
+      while e > s, e <= sourceFileBuffer.count, sourceFileBuffer[e - 1] == UInt8(ascii: " ") {
+        e -= 1
+        upper = upper.advanced(by: -1)
+      }
+    }
+
+    var newText = String(decoding: replacement, as: UTF8.self)
     newText.withBridgedString { bridgedMessage in
       diag.fixItReplace(
-        start: sourceLoc(at: edit.range.lowerBound),
-        end: sourceLoc(at: edit.range.upperBound),
+        start: sourceLoc(at: lower),
+        end: sourceLoc(at: upper),
         replacement: bridgedMessage
       )
     }
@@ -80,7 +182,19 @@ public func emitDiagnostic(
   diagnosticSeverity: DiagnosticSeverity,
   messageSuffix: String? = nil
 ) {
-  // Emit the main diagnostic
+  // SwiftParser diagnostics: attach a Fix-It to the diagnostic itself, as the
+  // C++ parser does, rather than emitting it as a separate note. When
+  // SwiftParser offers several Fix-Its for one diagnostic, they are
+  // alternatives (e.g. "join the identifiers together" or "join the
+  // identifiers together with camel-case") that cannot all be applied, so each
+  // becomes a note carrying its Fix-It, as the C++ parser reports alternatives.
+  //
+  // Other sources, such as SwiftIfConfig, have no C++-parser counterpart that
+  // attaches the Fix-It; the C++ side reports those as notes, so keep that.
+  let domain = diagnostic.diagnosticID.domain
+  let isParserDiagnostic = domain == "SwiftParser" || domain == "SwiftLexer"
+  let fixItsAreAlternatives = isParserDiagnostic && diagnostic.fixIts.count > 1
+  let attachFixIt = isParserDiagnostic && !fixItsAreAlternatives
   emitDiagnosticParts(
     diagnosticEngine: diagnosticEngine,
     sourceFileBuffer: sourceFileBuffer,
@@ -88,21 +202,24 @@ public func emitDiagnostic(
     severity: diagnosticSeverity,
     position: diagnostic.position,
     offset: sourceFileBufferOffset,
-    highlights: diagnostic.highlights
+    highlights: diagnostic.highlights,
+    edits: attachFixIt ? (diagnostic.fixIts.first?.edits ?? []) : []
   )
 
-  // Emit Fix-Its.
-  // FIXME: Ths assumes the fixIt is on the same tree/buffer, which is not guaranteed.
-  for fixIt in diagnostic.fixIts {
-    emitDiagnosticParts(
-      diagnosticEngine: diagnosticEngine,
-      sourceFileBuffer: sourceFileBuffer,
-      message: fixIt.message.message,
-      severity: .note,
-      position: diagnostic.position,
-      offset: sourceFileBufferOffset,
-      edits: fixIt.edits
-    )
+  if !attachFixIt {
+    for fixIt in diagnostic.fixIts {
+      // FIXME: Ths assumes the fixIt is on the same tree/buffer, which is not guaranteed.
+      emitDiagnosticParts(
+        diagnosticEngine: diagnosticEngine,
+        sourceFileBuffer: sourceFileBuffer,
+        message: fixIt.message.message,
+        severity: .note,
+        position: diagnostic.position,
+        offset: sourceFileBufferOffset,
+        edits: fixIt.edits,
+        canonicalizeEdits: fixItsAreAlternatives
+      )
+    }
   }
 
   // Emit any notes as follow-ons.
@@ -139,6 +256,11 @@ struct QueuedDiagnostics {
 
   /// The known source files
   var sourceFiles: [ExportedSourceFile] = []
+
+  /// Diagnostics raised without a source location.
+  ///
+  /// 'grouped' does not hold them since they have no matching source.
+  var unlocated: [SimpleDiagnostic] = []
 }
 
 /// Create a grouped diagnostics structure in which we can add osou
@@ -165,15 +287,30 @@ public func destroyQueuedDiagnostics(
 }
 
 /// Diagnostic message used for thrown errors.
-fileprivate struct SimpleDiagnostic: DiagnosticMessage {
+struct SimpleDiagnostic: DiagnosticMessage {
+  let diagnosticID: MessageID
+
   let message: String
 
   let severity: DiagnosticSeverity
 
   let category: DiagnosticCategory?
 
-  var diagnosticID: MessageID {
-    .init(domain: "SwiftCompiler", id: "SimpleDiagnostic")
+  /// Full category chain (leaf-first).
+  let categoryChain: [DiagnosticCategory]
+
+  init(
+    id: String,
+    message: String,
+    severity: DiagnosticSeverity,
+    category: DiagnosticCategory?,
+    categoryChain: [DiagnosticCategory]
+  ) {
+    self.diagnosticID = MessageID(domain: "SwiftCompiler", id: id)
+    self.message = message
+    self.severity = severity
+    self.category = category
+    self.categoryChain = categoryChain
   }
 }
 
@@ -194,7 +331,7 @@ extension swift.DiagnosticKind {
 public func addQueuedSourceFile(
   queuedDiagnosticsPtr: UnsafeMutableRawPointer,
   bufferID: Int,
-  sourceFilePtr: UnsafeRawPointer,
+  sourceFilePtr: UnsafeMutableRawPointer,
   displayNamePtr: UnsafePointer<UInt8>,
   displayNameLength: Int,
   parentID: Int,
@@ -243,6 +380,25 @@ private struct BridgedFixItMessage: FixItMessage {
   }
 }
 
+/// Convert a bridged category chain array to [DiagnosticCategory].
+private func convertCategoryChain(
+  _ ptr: UnsafePointer<BridgedDiagnosticCategoryEntry>?,
+  count: Int
+) -> [DiagnosticCategory] {
+  guard count > 0, let ptr = ptr else { return [] }
+  return (0..<count).map { i in
+    let entry = ptr[i]
+    let name = String(bridged: entry.name)
+    let docPath = String(bridged: entry.documentationPath)
+    let url: String? = if !docPath.isEmpty {
+        docPath.looksLikeURL ? docPath : "file://\(docPath)"
+      } else {
+        nil
+      }
+    return DiagnosticCategory(name: name, documentationURL: url)
+  }
+}
+
 /// Add a new diagnostic to the queue.
 @_cdecl("swift_ASTGen_addQueuedDiagnostic")
 public func addQueuedDiagnostic(
@@ -251,8 +407,9 @@ public func addQueuedDiagnostic(
   text: BridgedStringRef,
   severity: swift.DiagnosticKind,
   loc: SourceLoc,
-  categoryName: BridgedStringRef,
-  documentationPath: BridgedStringRef,
+  diagnosticID: BridgedStringRef,
+  categoryChainPtr: UnsafePointer<BridgedDiagnosticCategoryEntry>?,
+  numCategoryChainEntries: Int,
   highlightRangesPtr: UnsafePointer<CharSourceRange>?,
   numHighlightRanges: Int,
   fixItsUntyped: BridgedArrayRef
@@ -265,22 +422,42 @@ public func addQueuedDiagnostic(
     to: PerFrontendDiagnosticState.self
   )
 
+  let categoryChain = convertCategoryChain(categoryChainPtr, count: numCategoryChainEntries)
+  let category: DiagnosticCategory? = categoryChain.first
+
+  // Register all groups for footnote generation.
+  for category in categoryChain {
+    diagnosticState.pointee.referencedCategories.insert(category)
+  }
+
   guard let rawPosition = loc.raw else {
+    // A diagnostic raised without a source location has nothing to render it
+    // against, so it is added to `unlocated`.
+    queuedDiagnostics.pointee.unlocated.append(
+      SimpleDiagnostic(
+        id: String(bridged: diagnosticID),
+        message: String(bridged: text),
+        severity: severity.asSeverity,
+        category: category,
+        categoryChain: categoryChain
+      )
+    )
     return
   }
 
   // Find the source file that contains this location.
-  let sourceFile = queuedDiagnostics.pointee.sourceFiles.first { sf in
+  let sourceFileIndex = queuedDiagnostics.pointee.sourceFiles.firstIndex { sf in
     guard let baseAddress = sf.buffer.baseAddress else {
       return false
     }
 
     return rawPosition >= baseAddress && rawPosition <= baseAddress + sf.buffer.count
   }
-  guard let sourceFile = sourceFile else {
+  guard let sourceFileIndex = sourceFileIndex else {
     // FIXME: Hard to report an error here...
     return
   }
+  let sourceFile = queuedDiagnostics.pointee.sourceFiles[sourceFileIndex]
 
   let sourceFileBaseAddress = UnsafeRawPointer(sourceFile.buffer.baseAddress!)
   let sourceFileEndAddress = sourceFileBaseAddress + sourceFile.buffer.count
@@ -354,32 +531,6 @@ public func addQueuedDiagnostic(
     }
   }
 
-  let documentationPath = String(bridged: documentationPath)
-  let documentationURL: String? = if !documentationPath.isEmpty {
-      // If this looks doesn't look like a URL, prepend file://.
-      documentationPath.looksLikeURL ? documentationPath : "file://\(documentationPath)"
-    } else {
-      nil
-    }
-
-  let categoryName = String(bridged: categoryName)
-  // If the data comes from serialized diagnostics, it's possible that
-  // the category name is empty because StringRef() is serialized into
-  // an empty string.
-  let category: DiagnosticCategory? = if !categoryName.isEmpty {
-      DiagnosticCategory(
-        name: categoryName,
-        documentationURL: documentationURL
-      )
-    } else {
-      nil
-    }
-
-  // Note that we referenced this category.
-  if let category {
-    diagnosticState.pointee.referencedCategories.insert(category)
-  }
-
   // Map the Fix-Its
   let fixItChanges: [FixIt.Change] = fixItsUntyped.withElements(ofType: BridgedFixIt.self) { fixIts in
     fixIts.compactMap { fixIt in
@@ -409,9 +560,11 @@ public func addQueuedDiagnostic(
     node: node,
     position: position,
     message: SimpleDiagnostic(
+      id: String(bridged: diagnosticID),
       message: String(bridged: text),
       severity: severity.asSeverity,
-      category: category
+      category: category,
+      categoryChain: categoryChain
     ),
     highlights: highlights,
     fixIts: fixIts
@@ -426,8 +579,8 @@ public func renderSingleDiagnostic(
   perFrontendDiagnosticStatePtr: UnsafeMutableRawPointer,
   text: BridgedStringRef,
   severity: swift.DiagnosticKind,
-  categoryName: BridgedStringRef,
-  documentationPath: BridgedStringRef,
+  categoryChainPtr: UnsafePointer<BridgedDiagnosticCategoryEntry>?,
+  numCategoryChainEntries: Int,
   colorize: Int,
   renderedStringOutPtr: UnsafeMutablePointer<BridgedStringRef>
 ) {
@@ -435,29 +588,12 @@ public func renderSingleDiagnostic(
     to: PerFrontendDiagnosticState.self
   )
 
-  let documentationPath = String(bridged: documentationPath)
-  let documentationURL: String? = if !documentationPath.isEmpty {
-      // If this looks doesn't look like a URL, prepend file://.
-      documentationPath.looksLikeURL ? documentationPath : "file://\(documentationPath)"
-    } else {
-      nil
-    }
+  // Convert the category chain from bridged data.
+  let categoryChain = convertCategoryChain(categoryChainPtr, count: numCategoryChainEntries)
+  let category: DiagnosticCategory? = categoryChain.first
 
-  let categoryName = String(bridged: categoryName)
-  // If the data comes from serialized diagnostics, it's possible that
-  // the category name is empty because StringRef() is serialized into
-  // an empty string.
-  let category: DiagnosticCategory? = if !categoryName.isEmpty {
-      DiagnosticCategory(
-        name: categoryName,
-        documentationURL: documentationURL
-      )
-    } else {
-      nil
-    }
-
-  // Note that we referenced this category.
-  if let category {
+  // Register all groups for footnote generation.
+  for category in categoryChain {
     diagnosticState.pointee.referencedCategories.insert(category)
   }
 
@@ -465,9 +601,12 @@ public func renderSingleDiagnostic(
 
   let renderedStr = formatter.formattedMessage(
     SimpleDiagnostic(
+      // This path only renders; nothing reads the identifier.
+      id: "SimpleDiagnostic",
       message: String(bridged: text),
       severity: severity.asSeverity,
-      category: category
+      category: category,
+      categoryChain: categoryChain
     )
   )
 

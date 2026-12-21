@@ -110,12 +110,23 @@ struct BridgedDeadEndBlocksAnalysis {
   BRIDGED_INLINE bool isDeadEnd(BridgedBasicBlock block) const;
 };
 
+struct BridgedDomTree;
+
+class BridgedDomChildrenIterator {
+  void *_Nullable node;
+
+public:
+  BRIDGED_INLINE BridgedDomChildrenIterator(BridgedDomTree tree,
+                                            BridgedBasicBlock bb);
+
+  SWIFT_IMPORT_UNSAFE BRIDGED_INLINE OptionalBridgedBasicBlock next();
+};
+
 struct BridgedDomTree {
   swift::DominanceInfo * _Nonnull di;
 
   BRIDGED_INLINE bool dominates(BridgedBasicBlock dominating, BridgedBasicBlock dominated) const;
-  BRIDGED_INLINE SwiftInt getNumberOfChildren(BridgedBasicBlock bb) const;
-  SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedBasicBlock getChildAt(BridgedBasicBlock bb, SwiftInt index) const;
+  SWIFT_IMPORT_UNSAFE BRIDGED_INLINE OptionalBridgedBasicBlock getImmediateDominator(BridgedBasicBlock block) const;
 };
 
 struct BridgedPostDomTree {
@@ -124,11 +135,29 @@ struct BridgedPostDomTree {
   BRIDGED_INLINE bool postDominates(BridgedBasicBlock dominating, BridgedBasicBlock dominated) const;
 };
 
+struct BridgedOptimizerUtilities {
+  typedef void (* _Nonnull UpdateFunctionFn)(BridgedContext, BridgedFunction);
+  typedef bool (* _Nonnull ChangeFunctionFn)(BridgedContext, BridgedFunction);
+  typedef void (* _Nonnull UpdateLifetimeFunctionFn)(BridgedContext, BridgedFunction, bool);
+  typedef void (* _Nonnull UpdateLifetimeValuesFn)(BridgedContext, BridgedArrayRef, BridgedArrayRef);
+  typedef BridgedInstruction (* _Nonnull UpdateInstructionFn)(BridgedContext, BridgedInstruction);
+
+  static void registerLifetimeCompletion(UpdateLifetimeFunctionFn completeAllLifetimesFn,
+                                         UpdateLifetimeValuesFn completeLifetimeFn);
+  static void registerControlFlowUtils(UpdateFunctionFn breakInfiniteLoopsFn);
+  static void registerDebugReconstructionSimplification(
+      UpdateFunctionFn simplifyDebugReconstructionBlocksFn,
+      UpdateInstructionFn simplifyDebugReconstructionBlockFn);
+  static void registerBorrowAccessorFixup(ChangeFunctionFn fixupBorrowAccessorsFn);
+};
+
 struct BridgedLoopTree {
   swift::SILLoopInfo * _Nonnull li;
   
   BRIDGED_INLINE SwiftInt getTopLevelLoopCount() const;
   BRIDGED_INLINE BridgedLoop getLoop(SwiftInt index) const;
+  BRIDGED_INLINE bool isInLoop(BridgedBasicBlock block) const;
+  BRIDGED_INLINE BridgedLoop getInnermostLoop(BridgedBasicBlock block) const;
   
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedBasicBlock splitEdge(BridgedBasicBlock bb, SwiftInt edgeIndex, BridgedDomTree domTree) const;
 };
@@ -141,6 +170,8 @@ struct BridgedPassContext {
 
   BRIDGED_INLINE bool hadError() const;
   BRIDGED_INLINE void notifyDependencyOnBodyOf(BridgedFunction otherFunction) const;
+
+  BRIDGED_INLINE void updateAnalysis() const;
 
   // Analysis
 
@@ -160,10 +191,17 @@ struct BridgedPassContext {
   BRIDGED_INLINE bool canHoistArraySemanticsCall(BridgedInstruction inst, BridgedInstruction toInst) const;
   BRIDGED_INLINE void hoistArraySemanticsCall(BridgedInstruction inst, BridgedInstruction beforeInst) const;
 
+  // Closures
+
+  static SWIFT_IMPORT_UNSAFE OptionalBridgedInstruction
+  getNonEscapingClosureConversion(BridgedInstruction partialApply);
+
   // AST
 
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE
   BridgedDiagnosticEngine getDiagnosticEngine() const;
+  BRIDGED_INLINE bool isWholeModule() const;
+  SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedDeclObj getModuleDecl() const;
 
   // SIL modifications
 
@@ -174,9 +212,28 @@ struct BridgedPassContext {
 
   bool tryOptimizeApplyOfPartialApply(BridgedInstruction closure) const;
   bool tryDeleteDeadClosure(BridgedInstruction closure, bool needKeepArgsAlive) const;
+
+  /// Visits the type of every non-copyable nominal type declared in this
+  /// module for which IRGen may emit type metadata (and therefore value
+  /// witnesses, which destroy the type).
+  /// Also every exported type specialization.
+  void visitTypesWithEmittedMetadata(
+      void *_Nonnull context,
+      void (*_Nonnull callback)(void *_Nonnull context, BridgedType type)) const;
+
+  /// Visits the conformance of every non-generic witness table in this module
+  /// which IRGen emits eagerly in Embedded Swift, i.e. the ones of
+  /// `@export(interface)` conformances.
+  /// Also the conformances of exported type specializations.
+  void visitConformancesWithEagerlyEmittedWitnessTables(
+      void *_Nonnull context,
+      void (*_Nonnull callback)(void *_Nonnull context,
+                                BridgedConformance conformance)) const;
+
   SWIFT_IMPORT_UNSAFE DevirtResult tryDevirtualizeApply(BridgedInstruction apply, bool isMandatory) const;
   bool tryOptimizeKeypath(BridgedInstruction apply) const;
   SWIFT_IMPORT_UNSAFE OptionalBridgedValue constantFoldBuiltin(BridgedInstruction builtin) const;
+  SWIFT_IMPORT_UNSAFE OptionalBridgedValue simplifyInstruction(BridgedInstruction inst) const;
   SWIFT_IMPORT_UNSAFE OptionalBridgedFunction specializeFunction(BridgedFunction function,
                                                                  BridgedSubstitutionMap substitutions,
                                                                  bool convertIndirectToDirect,
@@ -184,7 +241,9 @@ struct BridgedPassContext {
   void deserializeAllCallees(BridgedFunction function, bool deserializeAll) const;
   bool specializeClassMethodInst(BridgedInstruction cm) const;
   bool specializeWitnessMethodInst(BridgedInstruction wm) const;
+  bool specializeKeyPathInst(BridgedInstruction kpi) const;
   bool specializeAppliesInFunction(BridgedFunction function, bool isMandatory) const;
+  bool unrollPackLoopsInFunction(BridgedFunction function) const;
   BridgedOwnedString mangleOutlinedVariable(BridgedFunction function) const;
   BridgedOwnedString mangleAsyncRemoved(BridgedFunction function) const;
 
@@ -194,7 +253,27 @@ struct BridgedPassContext {
     SwiftInt otherArgIdx;
   };
 
+  struct DifferentiableFunctionArgMangling {
+    SwiftInt argIdx;
+    BridgedInstruction inst;
+    BridgedInstruction originalRoot;
+    BridgedInstruction jvpRoot;
+    BridgedInstruction vjpRoot;
+  };
+
   BridgedOwnedString mangleWithDeadArgs(BridgedArrayRef bridgedDeadArgIndices, BridgedFunction function) const;
+
+  struct SignatureSpecializedArgMangling {
+    SwiftInt argIdx;
+
+    enum class Kind {
+      ownedToGuaranteed, guaranteedToOwned, dead, explode
+    } kind;
+  };
+
+  BridgedOwnedString mangleWithSignatureSpecializedArgs(BridgedArrayRef bridgedArgSpecializations,
+                                                        bool resultOwnedToGuaranteed,
+                                                        BridgedFunction function) const;
   BridgedOwnedString mangleWithClosureArgs(BridgedArrayRef closureArgManglings, BridgedFunction applySiteCallee) const;
   BridgedOwnedString mangleWithConstCaptureArgs(BridgedArrayRef bridgedConstArgs,
                                                 BridgedFunction applySiteCallee) const;
@@ -202,10 +281,12 @@ struct BridgedPassContext {
                                                       BridgedFunction bridgedOriginalFunction) const;
   BridgedOwnedString mangleWithExplodedPackArgs(BridgedArrayRef bridgedPackArgs,
                                                 BridgedFunction applySiteCallee) const;
+  BridgedOwnedString mangleWithDifferentiableFunctionArgs(
+      BridgedArrayRef bridgedDifferentiableFunctionArgs,
+      BridgedFunction applySiteCallee) const;
   BridgedOwnedString mangleWithChangedRepresentation(BridgedFunction applySiteCallee) const;
 
-  void inlineFunction(BridgedInstruction apply, bool mandatoryInline) const;
-  BRIDGED_INLINE bool eliminateDeadAllocations(BridgedFunction f) const;
+  bool inlineFunction(BridgedInstruction apply, bool mandatoryInline) const;
   void eraseFunction(BridgedFunction function) const;
 
   BRIDGED_INLINE bool shouldExpand(BridgedType type) const;
@@ -216,12 +297,19 @@ struct BridgedPassContext {
   SwiftInt getStaticAlignment(BridgedType type) const;
   SwiftInt getStaticStride(BridgedType type) const;
   bool canMakeStaticObjectReadOnly(BridgedType type) const;
+  bool hasClassFixedMetadataLayout(BridgedDeclObj classDecl) const;
+  bool fitsInOpaqueExistentialPayload(BridgedType type) const;
 
-  // Stack nesting
+  // Stack nesting and other notifications
 
   BRIDGED_INLINE void notifyInvalidatedStackNesting() const;
   BRIDGED_INLINE bool getNeedFixStackNesting() const;
   void fixStackNesting(BridgedFunction function) const;
+
+  BRIDGED_INLINE bool getNeedBreakInfiniteLoops() const;
+  BRIDGED_INLINE void setNeedBreakInfiniteLoops(bool value) const;
+  BRIDGED_INLINE bool getNeedCompleteLifetimes() const;
+  BRIDGED_INLINE void setNeedCompleteLifetimes(bool value) const;
 
   // Access SIL module data structures
 
@@ -241,6 +329,7 @@ struct BridgedPassContext {
   // Passmanager housekeeping
 
   BRIDGED_INLINE bool continueWithNextSubpassRun(OptionalBridgedInstruction inst) const;
+  BRIDGED_INLINE bool continueWithNextSubpassRun(OptionalBridgedValue value) const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedContext initializeNestedPassContext(BridgedFunction newFunction) const;
   BRIDGED_INLINE void deinitializedNestedPassContext() const;
   BRIDGED_INLINE void
@@ -259,14 +348,15 @@ struct BridgedPassContext {
   BRIDGED_INLINE bool enableStackProtection() const;
   BRIDGED_INLINE bool enableMergeableTraps() const;
   BRIDGED_INLINE bool hasFeature(BridgedFeature feature) const;
+  BRIDGED_INLINE bool shouldRemoveCondFail(BridgedStringRef message, BridgedStringRef function) const;
   BRIDGED_INLINE bool enableMoveInoutStackProtection() const;
   BRIDGED_INLINE AssertConfiguration getAssertConfiguration() const;
   bool enableSimplificationFor(BridgedInstruction inst) const;
+  bool enableMandatoryVerification(BridgedFunction function) const;
   BRIDGED_INLINE bool enableWMORequiredDiagnostics() const;
   BRIDGED_INLINE bool noAllocations() const;
 
   // Temporary for AddressableParameters Bootstrapping.
-  BRIDGED_INLINE bool enableAddressDependencies() const;
 
   // Closure specializer
   SWIFT_IMPORT_UNSAFE BridgedFunction createSpecializedFunctionDeclaration(BridgedStringRef specializedName,
@@ -283,6 +373,16 @@ struct BridgedPassContext {
 };
 
 bool BeginApply_canInline(BridgedInstruction beginApply);
+
+struct BridgedInferredVariableName {
+  /// Empty if no name could be inferred.
+  BridgedStringRef name;
+  OptionalBridgedValue root;
+};
+
+/// See `VariableNameInferrer::inferNameAndRoot()`.
+BridgedInferredVariableName
+VariableNameInferrer_inferNameAndRoot(BridgedValue value);
 
 enum class BridgedDynamicCastResult {
   willSucceed,

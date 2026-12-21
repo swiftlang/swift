@@ -246,6 +246,11 @@ array.mutate_unknown
   mutating functionality. This may be more efficient than cleanly
   isolating the copy and mutation code.
 
+array.realloc_array_buffer
+
+  This operation re-allocates the array buffer, but does not release any
+  array elements. Therefore this operation is not a deinit-barrier.
+
 To complete the semantics understood by the optimizer, we define these relations:
 
 interferes-with
@@ -312,6 +317,56 @@ string.makeUTF16(start: RawPointer, utf16CodeUnitCount: Word) -> String
 Dictionary
 ~~~~~~~~~~
 TBD.
+
+Fixed Storage Types (Span, MutableSpan, InlineArray)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The Swift standard library includes several types that provide fixed storage
+semantics: ``Span<Element>``, ``MutableSpan<Element>``, and
+``InlineArray<count, Element>``. Unlike Array, which may reallocate its storage
+during mutations, these types maintain fixed references to existing storage
+throughout their lifetime. This enables more aggressive optimizations by the
+SIL optimizer.
+
+**Span**: Provides a read-only view over a contiguous sequence of elements
+with fixed storage.
+**MutableSpan**: Provides a mutable view over a contiguous sequence of elements
+with fixed storage.
+**InlineArray**: Provides a fixed-size array that stores elements inline
+without separate heap allocation.
+
+The following semantic tags describe operations shared by these fixed storage
+types:
+
+fixed_storage.get_count() -> Int
+
+  Read the count. No elements are read. No state is written. Due to fixed
+  storage semantics, the count is immutable and can be aggressively cached by
+  the optimizer. This semantic is implemented by the ``count`` property in
+  Span, MutableSpan, and InlineArray.
+
+fixed_storage.check_index(position: Index)
+
+  Ensures ``position`` is within valid bounds of the fixed storage. Executes a
+  ``trap`` if ``!indices.contains(position)``. No elements are read. No state
+  is written. The fixed storage semantics allow the optimizer to hoist this
+  operation from loops without reasoning about memory aliasing or considering
+  storage mutations. This semantic is implemented by the ``_checkIndex``
+  method in Span, MutableSpan, and InlineArray.
+
+fixed_storage.check_range(lowerBound: Index, upperBound: Index)
+
+  Ensures the range ``lowerBound...upperBound`` lies within the valid
+  bounds of the fixed storage. Similar to fixed_storage.check_index, this aids
+  in SIL's bounds check optimizations.
+
+fixed_storage.check_range_offset(offset: Index, length: Index)
+
+  Ensures the range ``offset...offset + length`` lies within the valid
+  bounds of the fixed storage. Similar to fixed_storage.check_range, this aids
+  in SIL's bounds check optimizations. It is used where a range is described by
+  a starting offset and a length, such as loading a value of a given size from a
+  raw span.
 
 @_effects attribute
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -428,3 +483,12 @@ The availability attribute supports the following tags:
 availability.osversion(major: Builtin.Word, minor: Builtin.Word, patch: Builtin.Word) -> Builtin.Int1
 
   Returns true if the OS version matches the parameters.
+
+  The tag may carry the kind of query function in parentheses, e.g.,
+  ``availability.osversion(isOSVersionAtLeast)``. The kinds are
+  ``isOSVersionAtLeast``, ``isVariantOSVersionAtLeast``, and
+  ``isOSVersionAtLeastOrVariantVersionAtLeast``. When the kind is omitted, the
+  type checker infers it for the standard library's query functions and adds it
+  as an additional, implicit ``availability.osversion(<kind>)`` tag. Functions
+  with neither an explicit nor an inferred kind are not treated as queries by
+  the optimizer.

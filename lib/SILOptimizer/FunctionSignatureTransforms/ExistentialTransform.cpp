@@ -17,18 +17,16 @@
 #define DEBUG_TYPE "sil-existential-transform"
 #include "ExistentialTransform.h"
 #include "swift/AST/ConformanceLookup.h"
-#include "swift/AST/ExistentialLayout.h"
 #include "swift/AST/GenericEnvironment.h"
-#include "swift/AST/TypeCheckRequests.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/SIL/OptimizationRemark.h"
 #include "swift/SIL/SILFunction.h"
 #include "swift/SIL/SILInstruction.h"
 #include "swift/SIL/TypeSubstCloner.h"
 #include "swift/SILOptimizer/PassManager/Transforms.h"
 #include "swift/SILOptimizer/Utils/BasicBlockOptUtils.h"
-#include "swift/SILOptimizer/Utils/Existential.h"
+#include "swift/SILOptimizer/Utils/CFGOptUtils.h"
 #include "swift/SILOptimizer/Utils/Generics.h"
+#include "swift/SILOptimizer/Utils/OwnershipOptUtils.h"
 #include "swift/SILOptimizer/Utils/SILOptFunctionBuilder.h"
 #include "swift/SILOptimizer/Utils/SpecializationMangler.h"
 #include "llvm/ADT/SmallVector.h"
@@ -243,6 +241,13 @@ void ExistentialSpecializerCloner::cloneArguments(
                                             StoreOwnershipQualifier::Init);
         InitRef = alloc;
         AllocStackInsts.push_back(alloc);
+        // When the argument is not consumed (@in_guaranteed), the
+        // load [copy] created a +1 that was stored into the stack. The
+        // original function body borrows but doesn't consume it, so we
+        // must destroy_addr before dealloc_stack.
+        if (NewFBuilder.hasOwnership() && !origConsumed) {
+          CleanupValues.push_back(alloc);
+        }
       }
 
       entryArgs.push_back(InitRef);
@@ -334,7 +339,7 @@ ExistentialTransform::createExistentialSpecializedFunctionType() {
   NewGenericSig = buildGenericSignature(Ctx, OrigGenericSig,
                                         std::move(GenericParams),
                                         std::move(Requirements),
-                                        /*allowInverses=*/true);
+                                        ExpandDefaults);
 
   /// Original list of parameters
   SmallVector<SILParameterInfo, 4> params;
@@ -422,6 +427,10 @@ void ExistentialTransform::populateThunkBody() {
   struct Temp {
     SILValue DeallocStackEntry;
     SILValue DestroyValue;
+    // If set, we moved the (non-copyable) value out of an existential box and
+    // so we need to clean up the empty box with deinit_existential_addr instead
+    // of destroy_addr.
+    bool DestroyEmptyBox = false;
   };
   SmallVector<Temp, 8> Temps;
   SmallDenseMap<GenericTypeParamType *, Type> GenericToOpenedTypeMap;
@@ -448,12 +457,16 @@ void ExistentialTransform::populateThunkBody() {
         if (OriginallyConsumed) {
           // open_existential_addr projects a borrowed address into the
           // existential box. Since the callee consumes the generic value, we
-          // must pass in a copy.
+          // must pass in a copy -- unless the value is move-only, in which
+          // case we use a take instead: the callee already consumes the whole
+          // existential, so nothing else can observe OrigOperand's payload afterward.
+          bool isMoveOnly = OpenedSILType.isMoveOnly();
           auto *ASI =
             Builder.createAllocStack(Loc, OpenedSILType);
-          Builder.createCopyAddr(Loc, archetypeValue, ASI, IsNotTake,
+          Builder.createCopyAddr(Loc, archetypeValue, ASI,
+                                 isMoveOnly ? IsTake : IsNotTake,
                                  IsInitialization_t::IsInitialization);
-          Temps.push_back({ASI, OrigOperand});
+          Temps.push_back({ASI, OrigOperand, isMoveOnly});
           calleeArg = ASI;
         }
         ApplyArgs.push_back(calleeArg);
@@ -462,16 +475,20 @@ void ExistentialTransform::populateThunkBody() {
       case ExistentialRepresentation::Class: {
         // If the operand is not object type, we need an explicit load.
         SILValue OrigValue = OrigOperand;
+        // A guaranteed object argument can be opened and passed to the callee
+        // directly. A copy is not needed and would even be wrong if the callee
+        // returns a guaranteed value which depends on the argument.
+        bool NeedsCopy =
+            Builder.hasOwnership() && !OriginallyConsumed &&
+            OrigOperand->getOwnershipKind() != OwnershipKind::Guaranteed;
         if (!OrigOperand->getType().isObject()) {
           auto qual = LoadOwnershipQualifier::Take;
           if (Builder.hasOwnership() && !OriginallyConsumed) {
             qual = LoadOwnershipQualifier::Copy;
           }
           OrigValue = Builder.emitLoadValueOperation(Loc, OrigValue, qual);
-        } else {
-          if (Builder.hasOwnership() && !OriginallyConsumed) {
-            OrigValue = Builder.emitCopyValueOperation(Loc, OrigValue);
-          }
+        } else if (NeedsCopy) {
+          OrigValue = Builder.emitCopyValueOperation(Loc, OrigValue);
         }
 
         // OpenExistentialRef forwards ownership, so it does the right thing
@@ -485,7 +502,15 @@ void ExistentialTransform::populateThunkBody() {
           SILValue ASI = Builder.createAllocStack(Loc, OpenedSILType);
           Builder.emitStoreValueOperation(Loc, archetypeValue, ASI,
                                           StoreOwnershipQualifier::Init);
-          Temps.push_back({ASI, SILValue()});
+          // When the argument is not consumed (@in_guaranteed), the load [copy]
+          // created a +1 that was forwarded through open_existential_ref and
+          // stored into the stack. The callee borrows but doesn't consume it,
+          // so we must destroy_addr before dealloc_stack.
+          if (Builder.hasOwnership() && !OriginallyConsumed) {
+            Temps.push_back({ASI, ASI});
+          } else {
+            Temps.push_back({ASI, SILValue()});
+          }
           archetypeValue = ASI;
         } else {
           // Otherwise in ossa, we need to add open_existential_ref as something
@@ -493,7 +518,7 @@ void ExistentialTransform::populateThunkBody() {
           // do not need to do it then.
           //
           // TODO: This would be simpler if we had managed value/cleanup scopes.
-          if (Builder.hasOwnership() && !OriginallyConsumed) {
+          if (NeedsCopy) {
             Temps.push_back({SILValue(), archetypeValue});
           }
         }
@@ -542,7 +567,9 @@ void ExistentialTransform::populateThunkBody() {
   /// Obtain the Result Type.
   SILValue ReturnValue;
   auto FunctionTy = NewF->getLoweredFunctionType();
-  SILFunctionConventions Conv(SubstCalleeType, M);
+  SILFunctionConventions Conv(
+      SubstCalleeType,
+      SILAddressConventions::forFunction(Builder.getFunction()));
   SILType ResultType = Conv.getSILResultType(Builder.getTypeExpansionContext());
 
   /// If the original function has error results,  we need to generate a
@@ -583,8 +610,17 @@ void ExistentialTransform::populateThunkBody() {
     //     dealloc_stack %temp : $*T
     //
     // Otherwise, if we had an object, we just emit a destroy_value.
-    if (Temp.DestroyValue)
-      Builder.emitDestroyOperation(cleanupLoc, Temp.DestroyValue);
+    //
+    // If the payload is move-only, the copy_addr above was actually a take,
+    // so %consumedExistential's payload is already gone; only the (now
+    // empty) existential container itself still needs to be torn down, via
+    // deinit_existential_addr rather than destroy_addr.
+    if (Temp.DestroyValue) {
+      if (Temp.DestroyEmptyBox)
+        Builder.createDeinitExistentialAddr(cleanupLoc, Temp.DestroyValue);
+      else
+        Builder.emitDestroyOperation(cleanupLoc, Temp.DestroyValue);
+    }
     if (Temp.DeallocStackEntry)
       Builder.createDeallocStack(cleanupLoc, Temp.DeallocStackEntry);
   }
@@ -592,7 +628,7 @@ void ExistentialTransform::populateThunkBody() {
   if (NewF->isNoReturnFunction(Builder.getTypeExpansionContext())) {
     Builder.createUnreachable(Loc);
   } else {
-    Builder.createReturn(Loc, ReturnValue);
+    createThunkReturn(Builder, Loc, ReturnValue);
   }
 }
 
@@ -608,6 +644,7 @@ void ExistentialTransform::createExistentialSpecializedFunction() {
   auto NewFTy = createExistentialSpecializedFunctionType();
 
   /// Step 1: Create the new protocol constrained generic function.
+  bool isNewlyCloned = false;
   if (auto *CachedFn = F->getModule().lookUpFunction(Name)) {
     // The specialized body still exists (because it is now called directly),
     // but the thunk has been dead-code eliminated.
@@ -618,12 +655,21 @@ void ExistentialTransform::createExistentialSpecializedFunction() {
     auto NewFGenericEnv = NewFGenericSig.getGenericEnvironment();
     SILLinkage linkage = getSpecializedLinkage(F, F->getLinkage());
 
+    // The specialized function is an internal detail, so we need to
+    // disconnect it from a parent class, if one exists, thus the override
+    // of the classSubclassScope. Inheriting the original's scope would give
+    // the clone external visibility (a private method of an open class gets
+    // effective public linkage for vtable layout), but a specialization has
+    // no vtable slot and no TBD entry, so an exported symbol for it trips
+    // TBD-vs-IR validation.
     NewF = FunctionBuilder.createFunction(
-        linkage, Name, NewFTy, NewFGenericEnv, F->getLocation(), F->isBare(),
-        F->isTransparent(), F->getSerializedKind(), IsNotDynamic,
-        IsNotDistributed, IsNotRuntimeAccessible, F->getEntryCount(),
-        F->isThunk(), F->getClassSubclassScope(), F->getInlineStrategy(),
-        F->getEffectsKind(), nullptr, F->getDebugScope());
+        linkage, Name, NewFTy, F->getActorIsolation(), NewFGenericEnv,
+        F->getLocation(), F->isBare(), F->isTransparent(),
+        F->getSerializedKind(), IsNotDynamic, IsNotDistributed,
+        IsNotRuntimeAccessible, F->getEntryCount(), F->isThunk(),
+        /*classSubclassScope=*/SubclassScope::NotApplicable,
+        F->getInlineStrategy(), F->getEffectsKind(),
+        nullptr, F->getDebugScope());
 
     /// Set the semantics attributes for the new function.
     for (auto &Attr : F->getSemanticsAttrs())
@@ -644,11 +690,42 @@ void ExistentialTransform::createExistentialSpecializedFunction() {
                                         ArgToGenericTypeMap,
                                         ExistentialArgDescriptor);
     cloner.cloneAndPopulateFunction();
+    isNewlyCloned = true;
   }
   /// Step 2: Create the thunk with always_inline and populate its body.
   populateThunkBody();
 
   assert(F->getDebugScope()->Parent != NewF->getDebugScope()->Parent);
+
+  SILPassManager *pm = &FunctionBuilder.getPassManager();
+  auto *invocation = pm->getSwiftPassInvocation()->getCurrent();
+  invocation->initializeNestedSwiftPassInvocation(F);
+
+  removeUnreachableBlocks(*F);
+
+  if (F->needBreakInfiniteLoops()) {
+    breakInfiniteLoops(pm, F);
+  }
+  if (F->needCompleteLifetimes()) {
+    pm->invalidateAnalysis(F, SILAnalysis::InvalidationKind::FunctionBody);
+    completeAllLifetimes(pm, F);
+  }
+
+  invocation->deinitializeNestedSwiftPassInvocation();
+
+  // We didn't introduce any incomplete lifetimes in the specialized function.
+  NewF->setNeedCompleteLifetimes(false);
+
+  // The original existential argument is replaced by a forwarding instruction
+  // (e.g. `init_existential_ref`) of the new generic argument. Therefore cloned
+  // `borrowed-from` instructions, which had the original argument as enclosing
+  // value, now refer to a value which is not a borrow introducer. Re-compute
+  // the enclosing values.
+  if (isNewlyCloned && NewF->hasOwnership()) {
+    invocation->initializeNestedSwiftPassInvocation(NewF);
+    updateAllGuaranteedPhis(pm, NewF);
+    invocation->deinitializeNestedSwiftPassInvocation();
+  }
 
   LLVM_DEBUG(llvm::dbgs() << "After ExistentialSpecializer Pass\n"; F->dump();
              NewF->dump(););

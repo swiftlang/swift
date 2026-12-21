@@ -23,7 +23,6 @@
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/AST/TypeLoc.h"
 #include "swift/AST/TypeRepr.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/Statistic.h"
 #include "llvm/ADT/APFloat.h"
 #include "llvm/Support/raw_ostream.h"
@@ -50,6 +49,8 @@ DescriptivePatternKind Pattern::getDescriptiveKind() const {
     TRIVIAL_PATTERN_KIND(OptionalSome);
     TRIVIAL_PATTERN_KIND(Bool);
     TRIVIAL_PATTERN_KIND(Expr);
+  case PatternKind::Opaque:
+    return cast<OpaquePattern>(this)->getSubPattern()->getDescriptiveKind();
 
   case PatternKind::Binding:
     switch (cast<BindingPattern>(this)->getIntroducer()) {
@@ -161,6 +162,16 @@ Type Pattern::getType() const {
   return Ty;
 }
 
+void Pattern::setType(Type ty) {
+  if (ty) {
+    ASSERT(!ty->hasTypeVariableOrHole());
+    // Placeholder vars can currently have placeholder types.
+    // FIXME: We should find a better way of handling those.
+    ASSERT(isImplicit() || !ty->hasPlaceholder());
+  }
+  Ty = ty;
+}
+
 /// getLoc - Return the caret location of the pattern.
 SourceLoc Pattern::getLoc() const {
   switch (getKind()) {
@@ -259,6 +270,9 @@ void Pattern::forEachVariable(llvm::function_ref<void(VarDecl *)> fn) const {
     fn(cast<NamedPattern>(this)->getDecl());
     return;
 
+  case PatternKind::Opaque:
+    return;
+
   case PatternKind::Paren:
   case PatternKind::Typed:
   case PatternKind::Binding:
@@ -311,6 +325,9 @@ void Pattern::forEachNode(llvm::function_ref<void(Pattern*)> f) {
     return cast<TypedPattern>(this)->getSubPattern()->forEachNode(f);
   case PatternKind::Binding:
     return cast<BindingPattern>(this)->getSubPattern()->forEachNode(f);
+
+  case PatternKind::Opaque:
+    return;
 
   case PatternKind::Tuple:
     for (auto elt : cast<TuplePattern>(this)->getElements())
@@ -410,33 +427,55 @@ static bool isIrrefutableExprPattern(const ExprPattern *EP) {
   }
 }
 
-/// Return true if this pattern (or a subpattern) is refutable.
-bool Pattern::isRefutablePattern() const {
-  bool foundRefutablePattern = false;
-  const_cast<Pattern*>(this)->forEachNode([&](Pattern *Node) {
-
+bool Pattern::isSingleRefutablePattern(bool allowIsPatternCoercion) const {
+  if (allowIsPatternCoercion) {
     // If this is an always matching 'is' pattern, then it isn't refutable.
-    if (auto *is = dyn_cast<IsPattern>(Node))
+    // FIXME: This behavior is currently broken since the 'coercion' is
+    // implemented using a runtime cast which cannot properly handle things like
+    // function type subtyping. We ought to properly implement coercion handling
+    // such that it matches what we do for expressions.
+    // https://github.com/swiftlang/swift/issues/86705
+    if (auto *is = dyn_cast<IsPattern>(this))
       if (is->getCastKind() == CheckedCastKind::Coercion ||
           is->getCastKind() == CheckedCastKind::BridgingCoercion)
-        return;
+        return false;
+  }
 
-    // If this is an ExprPattern that isn't resolved yet, do some simple
-    // syntactic checks.
-    // FIXME: This is unsound, since type checking will turn other more
-    // complicated patterns into non-refutable forms.
-    if (auto *ep = dyn_cast<ExprPattern>(Node))
-      if (isIrrefutableExprPattern(ep))
-        return;
+  // If this is an ExprPattern that isn't resolved yet, do some simple
+  // syntactic checks.
+  // FIXME: This is unsound, since type checking will turn other more
+  // complicated patterns into non-refutable forms.
+  if (auto *ep = dyn_cast<ExprPattern>(this))
+    if (isIrrefutableExprPattern(ep))
+      return false;
 
-    switch (Node->getKind()) {
-#define PATTERN(ID, PARENT) case PatternKind::ID: break;
-#define REFUTABLE_PATTERN(ID, PARENT) \
-case PatternKind::ID: foundRefutablePattern = true; break;
+  switch (getKind()) {
+#define PATTERN(ID, PARENT)                                                    \
+  case PatternKind::ID:                                                        \
+    break;
+#define REFUTABLE_PATTERN(ID, PARENT)                                          \
+  case PatternKind::ID:                                                        \
+    return true;
 #include "swift/AST/PatternNodes.def"
+  }
+  return false;
+}
+
+/// Return true if this pattern (or a subpattern) is refutable.
+bool Pattern::isRefutablePattern(bool allowIsPatternCoercion) const {
+  bool foundRefutablePattern = false;
+  const_cast<Pattern *>(this)->forEachNode([&](Pattern *Node) {
+    if (foundRefutablePattern)
+      return;
+    if (auto *opaque = dyn_cast<OpaquePattern>(Node)) {
+      foundRefutablePattern =
+          opaque->getSubPattern()->isRefutablePattern(allowIsPatternCoercion);
+    } else {
+      foundRefutablePattern =
+          Node->isSingleRefutablePattern(allowIsPatternCoercion);
     }
   });
-    
+
   return foundRefutablePattern;
 }
 
@@ -729,7 +768,7 @@ DeclContext *ContextualPattern::getDeclContext() const {
 }
 
 PatternBindingDecl *ContextualPattern::getPatternBindingDecl() const {
-  return declOrContext.dyn_cast<PatternBindingDecl *>();
+  return dyn_cast<PatternBindingDecl *>(declOrContext);
 }
 
 bool ContextualPattern::allowsInference() const {
@@ -754,16 +793,14 @@ SourceLoc swift::extractNearestSourceLoc(const Pattern *pattern) {
   return pattern->getLoc();
 }
 
-ValueOwnership
-Pattern::getOwnership(
-  SmallVectorImpl<Pattern *> *mostRestrictiveSubpatterns) const
-{
+LoweredOwnership Pattern::getOwnership(
+    SmallVectorImpl<Pattern *> *mostRestrictiveSubpatterns) const {
   class GetPatternOwnership: public PatternVisitor<GetPatternOwnership, void> {
   public:
-    ValueOwnership Ownership = ValueOwnership::Shared;
+    LoweredOwnership Ownership = LoweredOwnership::Shared;
     SmallVectorImpl<Pattern *> *RestrictingPatterns = nullptr;
 
-    void increaseOwnership(ValueOwnership newOwnership, Pattern *p) {
+    void increaseOwnership(LoweredOwnership newOwnership, Pattern *p) {
       // If the new ownership is stricter than the current ownership, then
       // clear the restricting patterns we'd collected and start over with the
       // new stricter ownership.
@@ -773,10 +810,9 @@ Pattern::getOwnership(
           RestrictingPatterns->clear();
         }
       }
-      
-      if (RestrictingPatterns
-          && newOwnership == Ownership
-          && Ownership > ValueOwnership::Shared) {
+
+      if (RestrictingPatterns && newOwnership == Ownership &&
+          Ownership > LoweredOwnership::Shared) {
         RestrictingPatterns->push_back(p);
       }
     }
@@ -789,6 +825,7 @@ Pattern::getOwnership(
     USE_SUBPATTERN(Paren)
     USE_SUBPATTERN(Typed)
     USE_SUBPATTERN(Binding)
+    USE_SUBPATTERN(Opaque)
 #undef USE_SUBPATTERN
     void visitTuplePattern(TuplePattern *p) {
       for (auto &element : p->getElements()) {
@@ -797,35 +834,8 @@ Pattern::getOwnership(
     }
     
     void visitNamedPattern(NamedPattern *p) {
-      switch (p->getDecl()->getIntroducer()) {
-      case VarDecl::Introducer::Let:
-        // `let` defaults to the prevailing ownership of the switch.
-        break;
-      
-      case VarDecl::Introducer::Var:
-        // If the subpattern type is copyable, then we can bind the variable
-        // by copying without requiring more than a borrow of the original.
-        if (!p->hasType() || p->getType()->isCopyable()) {
-          break;
-        }
-        // TODO: An explicit `consuming` binding kind consumes regardless of
-        // type.
-      
-        // Noncopyable `var` consumes the bound value to move it into
-        // a new independent variable.
-        increaseOwnership(ValueOwnership::Owned, p);
-        break;
-        
-      case VarDecl::Introducer::InOut:
-        // `inout` bindings modify the value in-place.
-        increaseOwnership(ValueOwnership::InOut, p);
-        break;
-        
-      case VarDecl::Introducer::Borrowing:
-        // `borrow` bindings borrow parts of the value in-place.
-        increaseOwnership(ValueOwnership::Shared, p);        
-        break;
-      }
+      if (auto ownership = p->getDecl()->getBindingOwnership())
+        increaseOwnership(*ownership, p);
     }
     
     void visitAnyPattern(AnyPattern *p) {

@@ -27,23 +27,21 @@
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/Builtins.h"
 #include "swift/AST/DistributedDecl.h"
-#include "swift/AST/DiagnosticsSema.h"
 #include "swift/AST/ExistentialLayout.h"
 #include "swift/AST/GenericEnvironment.h"
+#include "swift/AST/KnownProtocols.h"
 #include "swift/AST/Module.h"
 #include "swift/AST/NameLookup.h"
 #include "swift/AST/NameLookupRequests.h"
 #include "swift/AST/PackConformance.h"
 #include "swift/AST/PrettyStackTrace.h"
 #include "swift/AST/ProtocolConformance.h"
+#include "swift/AST/Requirement.h"
 #include "swift/AST/TypeCheckRequests.h"
+#include "swift/AST/Types.h"
 #include "swift/Basic/Assertions.h"
-#include "swift/Basic/Compiler.h"
 #include "swift/Basic/SourceManager.h"
-#include "llvm/ADT/DenseMap.h"
-#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
-#include "llvm/Support/raw_ostream.h"
 
 using namespace swift;
 
@@ -112,7 +110,12 @@ swift::lookupExistentialConformance(Type type, ProtocolDecl *protocol) {
       auto layout = type->getExistentialLayout();
       if (llvm::all_of(layout.getProtocols(),
                        [](const auto *P) { return P->isMarkerProtocol(); })) {
-        if (auto conformance = lookupSuperclassConformance(layout.explicitSuperclass)) {
+        // Since we know we have a marker protocol or something similar at
+        // point, this usage of getExplicitSuperclassOrProtocolSuperclass()
+        // is _probably_ OK. However, we should still clean it up. See the
+        // comment on that getter method.
+        if (auto conformance = lookupSuperclassConformance(
+            layout.getExplicitSuperclassOrProtocolSuperclass())) {
           return ProtocolConformanceRef(
               ctx.getInheritedConformance(type, conformance.getConcrete()));
         }
@@ -152,7 +155,8 @@ swift::lookupExistentialConformance(Type type, ProtocolDecl *protocol) {
 
   // If the existential is class-constrained, the class might conform
   // concretely.
-  if (auto conformance = lookupSuperclassConformance(layout.getSuperclass()))
+  if (auto conformance = lookupSuperclassConformance(
+        layout.getExplicitSuperclassOrProtocolSuperclass()))
     return conformance;
 
   // If the protocol is SendableMetatype, and there are no non-marker protocol
@@ -166,8 +170,7 @@ swift::lookupExistentialConformance(Type type, ProtocolDecl *protocol) {
   return ProtocolConformanceRef::forInvalid();
 }
 
-/// Whether we should create missing conformances to the given protocol.
-static bool shouldCreateMissingConformances(Type type, ProtocolDecl *proto) {
+bool ProtocolConformanceRef::canBeMissing(ProtocolDecl *proto) {
   // Sendable may be able to be synthesized.
   if (proto->isSpecificProtocol(KnownProtocolKind::Sendable)) {
     return true;
@@ -185,10 +188,11 @@ ProtocolConformanceRef ProtocolConformanceRef::forMissingOrInvalid(
   // Introduce "missing" conformances when appropriate, so that type checking
   // (and even code generation) can continue.
   ASTContext &ctx = proto->getASTContext();
-  if (shouldCreateMissingConformances(type, proto)) {
+  if (canBeMissing(proto)) {
     return ProtocolConformanceRef(
         ctx.getBuiltinConformance(
-          type, proto, BuiltinConformanceKind::Missing));
+          type, proto, BuiltinConformanceKind::Missing,
+          ArrayRef<Requirement>()));
   }
 
   return ProtocolConformanceRef::forInvalid();
@@ -219,7 +223,7 @@ ProtocolConformanceRef swift::lookupConformance(Type type,
   // If we aren't supposed to allow missing conformances but we have one,
   // replace the result with an "invalid" result.
   if (!allowMissing &&
-      shouldCreateMissingConformances(type, protocol) &&
+      ProtocolConformanceRef::canBeMissing(protocol) &&
       result.hasMissingConformance())
     return ProtocolConformanceRef::forInvalid();
 
@@ -281,7 +285,7 @@ using EitherFunctionType =
 static bool isSendableFunctionType(EitherFunctionType eitherFnTy) {
   FunctionTypeRepresentation representation;
 
-  if (auto silFnTy = eitherFnTy.dyn_cast<const SILFunctionType *>()) {
+  if (auto silFnTy = dyn_cast<const SILFunctionType *>(eitherFnTy)) {
     if (silFnTy->isSendable())
       return true;
 
@@ -311,30 +315,46 @@ static bool isSendableFunctionType(EitherFunctionType eitherFnTy) {
   case FunctionTypeRepresentation::Thin:
     return true;
   }
+  llvm_unreachable("covered switch");
+}
+
+/// Whether the given function type conforms to Copyable.
+static bool isCopyableFunctionType(EitherFunctionType eitherFnTy) {
+  if (auto fnTy = dyn_cast<const AnyFunctionType *>(eitherFnTy))
+    return !fnTy->isNoncopyable();
+
+  return !cast<const SILFunctionType *>(eitherFnTy)->isNoncopyable();
+}
+
+/// Whether the given function type conforms to Deinitable.
+static bool isDeinitableFunctionType(EitherFunctionType eitherFnTy) {
+  if (auto fnTy = dyn_cast<const AnyFunctionType *>(eitherFnTy))
+    return !fnTy->isNondeinitable();
+
+  return !cast<const SILFunctionType *>(eitherFnTy)->isNondeinitable();
 }
 
 /// Whether the given function type conforms to Escapable.
 static bool isEscapableFunctionType(EitherFunctionType eitherFnTy) {
-//  if (auto silFnTy = eitherFnTy.dyn_cast<const SILFunctionType *>()) {
-//    return !silFnTy->isNoEscape();
-//  }
-//
-// auto functionType = cast<const FunctionType *>(eitherFnTy);
-//
-//  // TODO: what about autoclosures?
-//  return !functionType->isNoEscape();
+  if (auto silFnTy = dyn_cast<const SILFunctionType *>(eitherFnTy)) {
+    return !silFnTy->isNoEscape();
+  }
+
+  auto functionType = cast<const AnyFunctionType *>(eitherFnTy);
+
+  return !functionType->isNoEscape();
 
   // FIXME: unify TypeBase::isNoEscape with TypeBase::isEscapable
   // LazyConformanceEmitter::visitDestroyValueInst chokes on these instructions
   // destroy_value %2 : $@convention(block) @noescape () -> ()
-  //
-  // Wrongly claim that all functions today conform to Escapable for now:
-  return true;
 }
 
 static bool isBitwiseCopyableFunctionType(EitherFunctionType eitherFnTy) {
+  if (!isCopyableFunctionType(eitherFnTy))
+    return false;
+
   SILFunctionTypeRepresentation representation;
-  if (auto silFnTy = eitherFnTy.dyn_cast<const SILFunctionType *>()) {
+  if (auto silFnTy = dyn_cast<const SILFunctionType *>(eitherFnTy)) {
     representation = silFnTy->getRepresentation();
   } else {
     auto fnTy = cast<const AnyFunctionType *>(eitherFnTy);
@@ -346,6 +366,7 @@ static bool isBitwiseCopyableFunctionType(EitherFunctionType eitherFnTy) {
   case SILFunctionTypeRepresentation::Block:
     return false;
   case SILFunctionTypeRepresentation::Thin:
+  case SILFunctionTypeRepresentation::COMMethod:
   case SILFunctionTypeRepresentation::CXXMethod:
   case SILFunctionTypeRepresentation::CFunctionPointer:
   case SILFunctionTypeRepresentation::Method:
@@ -358,6 +379,7 @@ static bool isBitwiseCopyableFunctionType(EitherFunctionType eitherFnTy) {
   case SILFunctionTypeRepresentation::KeyPathAccessorHash:
     return true;
   }
+  llvm_unreachable("covered switch");
 }
 
 /// Synthesize a builtin function type conformance to the given protocol, if
@@ -369,7 +391,8 @@ static ProtocolConformanceRef getBuiltinFunctionTypeConformance(
   auto synthesizeConformance = [&]() -> ProtocolConformanceRef {
     return ProtocolConformanceRef(
         ctx.getBuiltinConformance(type, protocol,
-                                  BuiltinConformanceKind::Synthesized));
+                                  BuiltinConformanceKind::Synthesized,
+                                  ArrayRef<Requirement>()));
   };
 
   if (auto kp = protocol->getKnownProtocolKind()) {
@@ -386,7 +409,13 @@ static ProtocolConformanceRef getBuiltinFunctionTypeConformance(
     case KnownProtocolKind::Copyable:
       // Functions cannot permanently destroy a move-only var/let
       // that they capture, so it's safe to copy functions, like classes.
-      return synthesizeConformance();
+      if (isCopyableFunctionType(functionType))
+        return synthesizeConformance();
+      break;
+    case KnownProtocolKind::Deinitable:
+      if (isDeinitableFunctionType(functionType))
+        return synthesizeConformance();
+      break;
     case KnownProtocolKind::BitwiseCopyable:
       if (isBitwiseCopyableFunctionType(functionType))
         return synthesizeConformance();
@@ -420,6 +449,8 @@ static bool metatypeWithInstanceTypeIsSendable(Type instanceType) {
   // If the instance type is a type parameter, it is not necessarily
   // SendableMetatype. There will need to be a SendableMetatype requirement,
   // but we do not have the generic environment to check that.
+  //
+  // FIXME: Form a conditional builtin conformance here.
   if (instanceType->isTypeParameter())
     return false;
 
@@ -460,11 +491,13 @@ static ProtocolConformanceRef getBuiltinMetaTypeTypeConformance(
 
     case KnownProtocolKind::Copyable:
     case KnownProtocolKind::Escapable:
+    case KnownProtocolKind::Deinitable:
     case KnownProtocolKind::BitwiseCopyable:
     case KnownProtocolKind::SendableMetatype:
       return ProtocolConformanceRef(
           ctx.getBuiltinConformance(type, protocol,
-                                    BuiltinConformanceKind::Synthesized));
+                                    BuiltinConformanceKind::Synthesized,
+                                    ArrayRef<Requirement>()));
     default:
       break;
     }
@@ -478,45 +511,120 @@ static ProtocolConformanceRef getBuiltinMetaTypeTypeConformance(
 static ProtocolConformanceRef
 getBuiltinBuiltinTypeConformance(Type type, const BuiltinType *builtinType,
                                  ProtocolDecl *protocol) {
-  if (auto kp = protocol->getKnownProtocolKind()) {
+  auto kp = protocol->getKnownProtocolKind();
+  if (!kp)
+    return ProtocolConformanceRef::forMissingOrInvalid(type, protocol);
+
+  ASTContext &ctx = protocol->getASTContext();
+  auto conforms = [&](ArrayRef<Requirement> condReqs = {}) {
+    return ProtocolConformanceRef(ctx.getBuiltinConformance(
+        type, protocol, BuiltinConformanceKind::Synthesized, condReqs));
+  };
+  auto doesNotConform = [&] {
+    return ProtocolConformanceRef::forMissingOrInvalid(type, protocol);
+  };
+  auto conformsIf = [&](Type elementType) {
+    return conforms(Requirement(RequirementKind::Conformance, elementType,
+                                protocol->getDeclaredInterfaceType()));
+  };
+
+  // We can delegate to `isBitwiseCopyable` to make the judgment for `BitwiseCopyable`.
+  if (*kp == KnownProtocolKind::BitwiseCopyable)
+    return builtinType->isBitwiseCopyable() ? conforms() : doesNotConform();
+
+  switch (builtinType->getBuiltinTypeKind()) {
+  // Plain values are Sendable, as are references to actors, executors, and
+  // continuations, which the runtime synchronizes and which exist to be shared
+  // across isolation domains.
+  case BuiltinTypeKind::BuiltinInteger:
+  case BuiltinTypeKind::BuiltinIntegerLiteral:
+  case BuiltinTypeKind::BuiltinFloat:
+  case BuiltinTypeKind::BuiltinPackIndex:
+  case BuiltinTypeKind::BuiltinImplicitActor:
+  case BuiltinTypeKind::BuiltinExecutor:
+  case BuiltinTypeKind::BuiltinRawUnsafeContinuation:
     switch (*kp) {
     case KnownProtocolKind::Sendable:
     case KnownProtocolKind::SendableMetatype:
     case KnownProtocolKind::Copyable:
-    case KnownProtocolKind::Escapable: {
-      ASTContext &ctx = protocol->getASTContext();
-
-      // FixedArray is Sendable, Copyable, or Escapable if its element type is.
-      if (auto bfa = dyn_cast<BuiltinFixedArrayType>(builtinType)) {
-        if (lookupConformance(bfa->getElementType(), protocol)) {
-          return ProtocolConformanceRef(
-            ctx.getBuiltinConformance(type, protocol,
-                                      BuiltinConformanceKind::Synthesized));
-        }
-        break;
-      }
-    
-      // All other builtin types are Sendable, SendableMetatype, Copyable, and
-      // Escapable.
-      return ProtocolConformanceRef(
-          ctx.getBuiltinConformance(type, protocol,
-                                  BuiltinConformanceKind::Synthesized));
-    }
-    // Some builtin types are BitwiseCopyable.
-    case KnownProtocolKind::BitwiseCopyable: {
-      if (builtinType->isBitwiseCopyable()) {
-        ASTContext &ctx = protocol->getASTContext();
-        return ProtocolConformanceRef(ctx.getBuiltinConformance(
-            type, protocol, BuiltinConformanceKind::Synthesized));
-      }
-      break;
-    }
+    case KnownProtocolKind::Escapable:
+    case KnownProtocolKind::Deinitable:
+    case KnownProtocolKind::BitwiseCopyable:
+        return conforms();
     default:
-      break;
+        return doesNotConform();
+    }
+
+  // Builtins that reference shared mutable state should not be `Sendable`.
+  // Standarrd library types that use them in safe ways can be `@unchecked Sendable`.
+  case BuiltinTypeKind::BuiltinJob:
+  case BuiltinTypeKind::BuiltinRawPointer:
+  case BuiltinTypeKind::BuiltinNativeObject:
+  case BuiltinTypeKind::BuiltinBridgeObject:
+  case BuiltinTypeKind::BuiltinUnsafeValueBuffer:
+  case BuiltinTypeKind::BuiltinDefaultActorStorage:
+  case BuiltinTypeKind::BuiltinNonDefaultDistributedActorStorage:
+  case BuiltinTypeKind::BuiltinUnboundGeneric:
+    switch (*kp) {
+    case KnownProtocolKind::SendableMetatype:
+    case KnownProtocolKind::Copyable:
+    case KnownProtocolKind::Escapable:
+    case KnownProtocolKind::Deinitable:
+    case KnownProtocolKind::BitwiseCopyable:
+        return conforms();
+    default:
+        return doesNotConform();
+    }
+
+  // Vectors are Sendable if their element type is.
+  case BuiltinTypeKind::BuiltinVector:
+    switch (*kp) {
+    case KnownProtocolKind::Sendable:
+      return conformsIf(cast<BuiltinVectorType>(builtinType)->getElementType());
+    case KnownProtocolKind::SendableMetatype:
+    case KnownProtocolKind::Copyable:
+    case KnownProtocolKind::Escapable:
+    case KnownProtocolKind::Deinitable:
+    case KnownProtocolKind::BitwiseCopyable:
+        return conforms();
+    default:
+        return doesNotConform();
+    }
+
+  // FixedArray is Sendable, SendableMetatype, Copyable, Escapable, or
+  // Deinitable if its element type is.
+  case BuiltinTypeKind::BuiltinFixedArray:
+    switch (*kp) {
+    case KnownProtocolKind::Sendable:
+    case KnownProtocolKind::SendableMetatype:
+    case KnownProtocolKind::Copyable:
+    case KnownProtocolKind::Escapable:
+    case KnownProtocolKind::Deinitable:
+    case KnownProtocolKind::BitwiseCopyable:
+      return conformsIf(
+          cast<BuiltinFixedArrayType>(builtinType)->getElementType());
+    default:
+        return doesNotConform();
+    }
+
+  // Borrow is always Copyable, never Escapable, and Sendable[Metatype] if its
+  // referent type is.
+  case BuiltinTypeKind::BuiltinBorrow:
+    switch (*kp) {
+    case KnownProtocolKind::Copyable:
+    case KnownProtocolKind::Deinitable:
+      return conforms();
+    case KnownProtocolKind::Escapable:
+      return doesNotConform();
+    case KnownProtocolKind::Sendable:
+    case KnownProtocolKind::SendableMetatype:
+      return conformsIf(
+          cast<BuiltinBorrowType>(builtinType)->getReferentType());
+    default:
+        return doesNotConform();
     }
   }
-
-  return ProtocolConformanceRef::forMissingOrInvalid(type, protocol);
+  llvm_unreachable("fully enumerated switch");
 }
 
 static ProtocolConformanceRef getPackTypeConformance(
@@ -614,6 +722,10 @@ LookupConformanceRequest::evaluate(Evaluator &evaluator,
   if (type->is<PlaceholderType>())
     return ProtocolConformanceRef::forAbstract(type, protocol);
 
+  // Same goes for HoleType.
+  if (type->is<HoleType>())
+    return ProtocolConformanceRef::forAbstract(type, protocol);
+
   // Pack types can conform to protocols.
   if (auto packType = type->getAs<PackType>()) {
     return getPackTypeConformance(packType, protocol);
@@ -669,7 +781,8 @@ LookupConformanceRequest::evaluate(Evaluator &evaluator,
   if (protocol->isSpecificProtocol(KnownProtocolKind::SendableMetatype)) {
     return ProtocolConformanceRef(
       ctx.getBuiltinConformance(type, protocol,
-                                BuiltinConformanceKind::Synthesized));
+                                BuiltinConformanceKind::Synthesized,
+                                ArrayRef<Requirement>()));
   }
 
   // Expand conformances added by extension macros.
@@ -678,10 +791,21 @@ LookupConformanceRequest::evaluate(Evaluator &evaluator,
   // extension macro can generate a conformance to the
   // given protocol, but conformance macros do not specify
   // that information upfront.
-  (void)evaluateOrDefault(
-      ctx.evaluator,
-      ExpandExtensionMacros{nominal},
-      { });
+  //
+  // As a special case, skip the expansion when looking up an invertible
+  // protocol (Copyable/Escapable) conformance on a Clang-imported type. An
+  // invertible conformance must be declared in the same source file as the
+  // type (see diag::invertible_conformance_other_source_file), so a
+  // macro-generated extension can never introduce one for an imported type.
+  // Skipping the expansion here also breaks a cycle: expanding extension macros
+  // on a Clang-imported type pretty-prints the declaration, which computes the
+  // interface types of its members, which queries invertible conformances,
+  // which would otherwise re-enter extension macro expansion.
+  auto knownProtocol = protocol->getKnownProtocolKind();
+  if (!(nominal->hasClangNode() && knownProtocol &&
+        getInvertibleProtocolKind(*knownProtocol))) {
+    (void)evaluateOrDefault(ctx.evaluator, ExpandExtensionMacros{nominal}, {});
+  }
 
   // Find the root conformance in the nominal type declaration's
   // conformance lookup table.
@@ -734,6 +858,19 @@ LookupConformanceRequest::evaluate(Evaluator &evaluator,
       } else {
         return ProtocolConformanceRef::forMissingOrInvalid(type, protocol);
       }
+    } else if (protocol->isSpecificProtocol(KnownProtocolKind::IUnknown) ||
+               protocol->isSpecificProtocol(KnownProtocolKind::ISwiftObject)) {
+      // Synthesize COM protocol conformances for @com classes.
+      auto KP = protocol->isSpecificProtocol(KnownProtocolKind::IUnknown)
+                    ? KnownProtocolKind::IUnknown
+                    : KnownProtocolKind::ISwiftObject;
+      ImplicitKnownProtocolConformanceRequest request{nominal, KP};
+      if (auto conformance = evaluateOrDefault(ctx.evaluator, request, nullptr)) {
+        conformances.clear();
+        conformances.push_back(conformance);
+      } else {
+        return ProtocolConformanceRef::forMissingOrInvalid(type, protocol);
+      }
     } else {
       // Was unable to infer the missing conformance.
       return ProtocolConformanceRef::forMissingOrInvalid(type, protocol);
@@ -773,7 +910,7 @@ LookupConformanceRequest::evaluate(Evaluator &evaluator,
     // Dig out the conforming nominal type.
     auto rootConformance = inherited->getRootConformance();
     auto conformingClass
-      = rootConformance->getType()->getClassOrBoundGenericClass();
+      = rootConformance->getType()->getClassDecl();
 
     // Map up to our superclass's type.
     auto superclassTy = type->getSuperclassForDecl(conformingClass);
@@ -799,9 +936,11 @@ LookupConformanceRequest::evaluate(Evaluator &evaluator,
       // conformances. Avoid building a substitution map and just return the
       // correct builtin conformance for the specialized type.
       if (auto *builtinConf = dyn_cast<BuiltinProtocolConformance>(conformance)) {
+        ASSERT(builtinConf->getConditionalRequirements().empty());
         return ProtocolConformanceRef(
             ctx.getBuiltinConformance(type, protocol,
-                                      builtinConf->getBuiltinConformanceKind()));
+                                      builtinConf->getBuiltinConformanceKind(),
+                                      ArrayRef<Requirement>()));
       }
 
       // Otherwise, we have a normal conformance, so we're going to build a
@@ -936,6 +1075,14 @@ void TypeBase::computeInvertibleConformances() {
       canType, InvertibleProtocolKind::Copyable);
   Bits.TypeBase.IsEscapable = conformsToInvertible(
       canType, InvertibleProtocolKind::Escapable);
+
+  // A Copyable type is Deinitable if the Copyable protocol inherits from
+  // Deinitable, so only look for the conformance of other types.
+  Bits.TypeBase.IsDeinitable =
+      (Bits.TypeBase.IsCopyable &&
+       InverseRequirement::copyableImpliesDeinitable(
+           canType->getASTContext())) ||
+      conformsToInvertible(canType, InvertibleProtocolKind::Deinitable);
 }
 
 /// \returns true iff this type lacks conformance to Copyable.
@@ -955,6 +1102,13 @@ bool TypeBase::isEscapable() {
   if (!Bits.TypeBase.ComputedInvertibleConformances)
     computeInvertibleConformances();
   return Bits.TypeBase.IsEscapable;
+}
+
+/// \returns true iff this type conforms to Deinitable.
+bool TypeBase::isDeinitable() {
+  if (!Bits.TypeBase.ComputedInvertibleConformances)
+    computeInvertibleConformances();
+  return Bits.TypeBase.IsDeinitable;
 }
 
 bool TypeBase::isEscapable(GenericSignature sig) {

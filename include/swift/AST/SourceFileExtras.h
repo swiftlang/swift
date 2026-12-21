@@ -13,11 +13,11 @@
 #ifndef SWIFT_AST_SOURCEFILEEXTRAS_H
 #define SWIFT_AST_SOURCEFILEEXTRAS_H
 
-#include "llvm/ADT/DenseMap.h"
-#include <vector>
+#include "llvm/ADT/DenseSet.h"
 
 namespace swift {
 
+class ConstructorDecl;
 class Decl;
 
 /// Extra information associated with a source file that is lazily created and
@@ -27,7 +27,6 @@ struct SourceFileExtras {
   /// warning for.
   llvm::DenseSet<const ConstructorDecl *> DiagnosedCompatMemberwiseInits;
 };
-  
 }
 
 #endif // SWIFT_AST_SOURCEFILEEXTRAS_H

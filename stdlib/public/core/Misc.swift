@@ -62,7 +62,7 @@ public // SPI (Distributed)
 func _getFunctionFullNameFromMangledName(mangledName: String) -> String? {
   let mangledNameUTF8 = Array(mangledName.utf8)
   let (stringPtr, count) =
-    unsafe mangledNameUTF8.withUnsafeBufferPointer { (mangledNameUTF8) in
+    mangledNameUTF8.withUnsafeBufferPointer { (mangledNameUTF8) in
     return unsafe _getFunctionFullNameFromMangledNameImpl(
       mangledNameUTF8.baseAddress!,
       UInt(mangledNameUTF8.endIndex))
@@ -126,7 +126,7 @@ func _mangledTypeName(_ type: any (~Copyable & ~Escapable).Type) -> String? {
 public // SPI(Foundation)
 func _typeByName(_ name: String) -> Any.Type? {
   let nameUTF8 = Array(name.utf8)
-  return unsafe nameUTF8.withUnsafeBufferPointer { (nameUTF8) in
+  return nameUTF8.withUnsafeBufferPointer { (nameUTF8) in
     return  unsafe _getTypeByMangledNameUntrusted(nameUTF8.baseAddress!,
                                   UInt(nameUTF8.endIndex))
   }
@@ -154,8 +154,19 @@ public func _getTypeByMangledNameInContext(
   genericArguments: UnsafeRawPointer?)
   -> Any.Type?
 
+/// A variant of `_getTypeByMangledNameInContext` that never logs lookup
+/// failures, for probing callers that treat a `nil` result as an expected
+/// outcome rather than an error.
+@_silgen_name("swift_getTypeByMangledNameInContextQuiet")
+internal func _getTypeByMangledNameInContextQuiet(
+  _ name: UnsafePointer<UInt8>,
+  _ nameLength: UInt,
+  genericContext: UnsafeRawPointer?,
+  genericArguments: UnsafeRawPointer?)
+  -> Any.Type?
+
 /// Prevents performance diagnostics in the passed closure.
-@_alwaysEmitIntoClient
+@export(implementation)
 @_semantics("no_performance_analysis")
 @unsafe
 public func _unsafePerformance<T>(_ c: () -> T) -> T {
@@ -165,16 +176,19 @@ public func _unsafePerformance<T>(_ c: () -> T) -> T {
 // Helper function that exploits a bug in rethrows checking to
 // allow us to call rethrows functions from generic typed-throws functions
 // and vice-versa.
-@usableFromInline
-@_alwaysEmitIntoClient
+@export(implementation)
 @inline(__always)
 func _rethrowsViaClosure(_ fn: () throws -> ()) rethrows {
   try fn()
 }
 
+// July 2026:  The compiler no longer emits references to this
+// symbol (the compiler instead synthesizes an equivalent symbol that
+// also works with Embedded Swift).
+// It is retained purely to preserve compatibility with binaries that
+// used the experimental version of CoroutineAccessors.
 @available(SwiftStdlib 9999, *)
 @usableFromInline internal var swift_deletedCalleeAllocatedCoroutineMethodError: () {
-  // TODO: CoroutineAccessors: Change to read from _read.
   @_silgen_name("swift_deletedCalleeAllocatedCoroutineMethodError")
   _read {
     fatalError("Fatal error: Call of deleted method")
@@ -237,7 +251,7 @@ func _rethrowsViaClosure(_ fn: () throws -> ()) rethrows {
 ///     protocol NoRequirements: ~Copyable { }
 ///
 /// Extensions to the `Copyable` protocol are not allowed.
-@_marker public protocol Copyable/*: ~Escapable*/ {}
+@_marker public protocol Copyable: Deinitable/*, ~Escapable*/ {}
 
 /// A type whose values can persist beyond their immediate local scope.
 ///
@@ -254,6 +268,18 @@ func _rethrowsViaClosure(_ fn: () throws -> ()) rethrows {
 /// arguments. A conformance requirement for `Escapable` is automatically inferred in extensions and for generic type
 /// parameters, unless suppressed with `~Escapable`.
 @_marker public protocol Escapable/*: ~Copyable*/ {}
+
+/// A type whose values can be destroyed implicitly.
+///
+/// When a value of a `Deinitable` type reaches the end of its lifetime, Swift
+/// destroys it implicitly, running its `deinit` if it has one. Every
+/// `Copyable` type is `Deinitable`, and so are all of today's noncopyable
+/// types. A value of a type that suppresses this conformance can't be
+/// destroyed implicitly; code must consume it explicitly instead.
+///
+/// The compiler reserves this protocol for its own use. Source code can't
+/// refer to it yet.
+@_marker public protocol Deinitable/*: ~Copyable, ~Escapable*/ {}
 
 @_marker public protocol BitwiseCopyable: ~Escapable { }
 

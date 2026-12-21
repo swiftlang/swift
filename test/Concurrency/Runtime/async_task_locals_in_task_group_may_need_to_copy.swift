@@ -1,5 +1,5 @@
 // RUN: %target-run-simple-swift( -plugin-path %swift-plugin-dir -Xfrontend -strict-concurrency=complete -target %target-swift-5.1-abi-triple -parse-as-library %import-libdispatch) | %FileCheck %s --dump-input=always
-// RUN: %target-run-simple-swift( -plugin-path %swift-plugin-dir -Xfrontend -strict-concurrency=complete -target %target-swift-5.1-abi-triple -parse-as-library %import-libdispatch -swift-version 5 -strict-concurrency=complete -enable-upcoming-feature NonisolatedNonsendingByDefault)  | %FileCheck %s --dump-input=always
+// RUN: %target-run-simple-swift( -plugin-path %swift-plugin-dir -Xfrontend -strict-concurrency=complete -target %target-swift-5.1-abi-triple -parse-as-library %import-libdispatch -strict-concurrency=complete -enable-upcoming-feature NonisolatedNonsendingByDefault)  | %FileCheck %s --dump-input=always
 // REQUIRES: swift_feature_NonisolatedNonsendingByDefault
 
 // REQUIRES: executable_test
@@ -10,6 +10,11 @@
 
 // rdar://143894191
 // REQUIRES: swift_test_mode_optimize_none
+
+// RUN: %if embedded_cooperative_executor %{ %target-run-embedded-cooperative-swift(-plugin-path %swift-plugin-dir -strict-concurrency=complete) | %FileCheck %s --dump-input=always %}
+// RUN: %if embedded_dispatch_executor %{ %target-run-embedded-dispatch-swift(-plugin-path %swift-plugin-dir -strict-concurrency=complete) | %FileCheck %s --dump-input=always %}
+
+import _Concurrency
 
 enum TL {
   @TaskLocal

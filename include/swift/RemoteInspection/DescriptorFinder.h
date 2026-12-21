@@ -14,6 +14,7 @@
 #define SWIFT_REFLECTION_DESCRIPTOR_FINDER_H
 
 #include "swift/Demangling/Demangle.h"
+#include "swift/Demangling/ManglingFlavor.h"
 #include "swift/RemoteInspection/Records.h"
 #include "llvm/ADT/StringRef.h"
 
@@ -22,19 +23,38 @@ namespace reflection {
 
 class TypeRef;
 
+/// Enum representing the bitwise-takability and/or borrowability of a type.
+///
+/// A type is bitwise-takable if it can be moved with a `memmove`-equivalent
+/// operation. A type is bitwise-borrowable if it can be passed as a borrow
+/// with memcpy-equivalent behavior (such as passing the value in registers
+/// instead of passing its address). A type must be bitwise-takable if it is
+/// bitwise-borrowable, but the inverse is not true.
+enum class BitwiseBorrowability : unsigned {
+  None,
+  TakableOnly,
+  TakableAndBorrowable
+};
+
 /// An abstract interface for a builtin type descriptor.
 struct BuiltinTypeDescriptorBase {
   const uint32_t Size;
   const uint32_t Alignment;
   const uint32_t Stride;
   const uint32_t NumExtraInhabitants;
-  const bool IsBitwiseTakable;
+  const BitwiseBorrowability Borrowability;
+  const bool AddressableForDependencies;
 
   BuiltinTypeDescriptorBase(uint32_t Size, uint32_t Alignment, uint32_t Stride,
-                            uint32_t NumExtraInhabitants, bool IsBitwiseTakable)
+                            uint32_t NumExtraInhabitants,
+                            BitwiseBorrowability Borrowability,
+                            bool AFD)
       : Size(Size), Alignment(Alignment), Stride(Stride),
         NumExtraInhabitants(NumExtraInhabitants),
-        IsBitwiseTakable(IsBitwiseTakable) {}
+        Borrowability(Borrowability),
+        AddressableForDependencies(AFD) {}
+
+  bool hasKnownAlignment() const { return Alignment != 0; }
 
   virtual ~BuiltinTypeDescriptorBase(){};
 
@@ -46,11 +66,12 @@ struct FieldRecordBase {
   const bool IsIndirectCase;
   const bool IsVar;
   const bool HasMangledTypeName;
+  const bool IsArtificial;
 
-  FieldRecordBase(bool IsIndirectCase, bool IsVar,
-                       bool HasMangledTypeName)
+  FieldRecordBase(bool IsIndirectCase, bool IsVar, bool HasMangledTypeName,
+                  bool IsArtificial = false)
       : IsIndirectCase(IsIndirectCase), IsVar(IsVar),
-        HasMangledTypeName(HasMangledTypeName) {}
+        HasMangledTypeName(HasMangledTypeName), IsArtificial(IsArtificial) {}
 
   virtual ~FieldRecordBase(){};
 
@@ -67,19 +88,52 @@ struct FieldDescriptorBase {
       : Kind(Kind), HasSuperClass(HasSuperClass) {}
 
   bool isEnum() const {
-    return (Kind == FieldDescriptorKind::Enum ||
-            Kind == FieldDescriptorKind::MultiPayloadEnum);
+    switch (Kind) {
+    case FieldDescriptorKind::Enum:
+    case FieldDescriptorKind::MultiPayloadEnum:
+      return true;
+    case FieldDescriptorKind::Struct:
+    case FieldDescriptorKind::Class:
+    case FieldDescriptorKind::ObjCClass:
+    case FieldDescriptorKind::Protocol:
+    case FieldDescriptorKind::ObjCProtocol:
+    case FieldDescriptorKind::ClassProtocol:
+    case FieldDescriptorKind::COMProtocol:
+      return false;
+    }
+    llvm_unreachable("covered switch");
   }
 
   bool isClass() const {
-    return (Kind == FieldDescriptorKind::Class ||
-            Kind == FieldDescriptorKind::ObjCClass);
+    switch (Kind) {
+    case FieldDescriptorKind::Class:
+    case FieldDescriptorKind::ObjCClass:
+      return true;
+    case FieldDescriptorKind::Struct:
+    case FieldDescriptorKind::Protocol:
+    case FieldDescriptorKind::ObjCProtocol:
+    case FieldDescriptorKind::ClassProtocol:
+    case FieldDescriptorKind::COMProtocol:
+    case FieldDescriptorKind::Enum:
+    case FieldDescriptorKind::MultiPayloadEnum:
+      return false;
+    }
   }
 
   bool isProtocol() const {
-    return (Kind == FieldDescriptorKind::Protocol ||
-            Kind == FieldDescriptorKind::ClassProtocol ||
-            Kind == FieldDescriptorKind::ObjCProtocol);
+    switch (Kind) {
+    case FieldDescriptorKind::Protocol:
+    case FieldDescriptorKind::ClassProtocol:
+    case FieldDescriptorKind::ObjCProtocol:
+    case FieldDescriptorKind::COMProtocol:
+      return true;
+    case FieldDescriptorKind::Enum:
+    case FieldDescriptorKind::MultiPayloadEnum:
+    case FieldDescriptorKind::Class:
+    case FieldDescriptorKind::ObjCClass:
+    case FieldDescriptorKind::Struct:
+      return false;
+    }
   }
 
   bool isStruct() const {
@@ -93,40 +147,17 @@ struct FieldDescriptorBase {
   getFieldRecords() = 0;
 };
 
-struct MultiPayloadEnumDescriptorBase {
-  virtual ~MultiPayloadEnumDescriptorBase(){};
-
-  virtual llvm::StringRef getMangledTypeName() = 0;
-
-  virtual uint32_t getContentsSizeInWords() const = 0;
-
-  virtual size_t getSizeInBytes() const = 0;
-
-  virtual uint32_t getFlags() const = 0;
-
-  virtual bool usesPayloadSpareBits() const = 0;
-
-  virtual uint32_t getPayloadSpareBitMaskByteOffset() const = 0;
-
-  virtual uint32_t getPayloadSpareBitMaskByteCount() const = 0;
-
-  virtual const uint8_t *getPayloadSpareBits() const = 0;
-
-};
 /// Interface for finding type descriptors. Implementors may provide descriptors
 /// that live inside or outside reflection metadata.
 struct DescriptorFinder {
   virtual ~DescriptorFinder(){};
 
   virtual std::unique_ptr<BuiltinTypeDescriptorBase>
-  getBuiltinTypeDescriptor(const TypeRef *TR) = 0;
-
+  getBuiltinTypeDescriptor(const TypeRef *TR,
+                           Mangle::ManglingFlavor Flavor) = 0;
 
   virtual std::unique_ptr<FieldDescriptorBase>
-  getFieldDescriptor(const TypeRef *TR) = 0;
-
-  virtual std::unique_ptr<MultiPayloadEnumDescriptorBase>
-  getMultiPayloadEnumDescriptor(const TypeRef *TR) { abort(); };
+  getFieldDescriptor(const TypeRef *TR, Mangle::ManglingFlavor Flavor) = 0;
 };
 
 } // namespace reflection

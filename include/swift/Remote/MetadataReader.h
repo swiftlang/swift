@@ -47,6 +47,14 @@ using FunctionParam = swift::Demangle::FunctionParam<BuiltType>;
 template <typename BuilderType>
 using TypeDecoder = swift::Demangle::TypeDecoder<BuilderType>;
 
+/// The depth limit for recursive walks over metadata in the inspected process,
+/// which can be malformed or cyclic.
+constexpr int defaultTypeRecursionLimit = 50;
+
+/// The limit on the length of a superclass chain walked in the inspected
+/// process, to protect against corrupt/cyclic data.
+constexpr unsigned maxSuperclassChainLength = 1024;
+
 /// The kind of mangled name to read.
 enum class MangledNameKind {
   Type,
@@ -160,6 +168,13 @@ struct RemoteExistential {
       IsBridgedError(IsBridgedError) {}
 };
 
+enum class DemangleFailureReason {
+  None,
+  /// The mangled name contained an accessor-function symbolic reference,
+  /// e.g., a noncopyable stored property built for a pre-macOS 27 runtime.
+  AccessorFunctionReference,
+};
+
 /// A generic reader of metadata.
 ///
 /// BuilderType must implement a particular interface which is currently
@@ -182,8 +197,6 @@ public:
   using StoredSignedPointer = typename Runtime::StoredSignedPointer;
   using StoredSize = typename Runtime::StoredSize;
   using TargetClassMetadata = TargetClassMetadataType<Runtime>;
-
-  static const int defaultTypeRecursionLimit = 50;
 
 private:
   /// The maximum number of bytes to read when reading metadata. Anything larger
@@ -437,6 +450,11 @@ public:
   MetadataReader(const MetadataReader &other) = delete;
   MetadataReader &operator=(const MetadataReader &other) = delete;
 
+  /// Whether this reader is reading an Embedded Swift program.
+  bool isEmbedded() {
+    return Builder.getManglingFlavor() == Mangle::ManglingFlavor::Embedded;
+  }
+
   /// Clear all of the caches in this reader.
   void clear() {
     TypeCache.clear();
@@ -448,7 +466,10 @@ public:
   Demangle::NodePointer demangle(RemoteRef<char> mangledName,
                                  MangledNameKind kind,
                                  Demangler &dem,
-                                 bool useOpaqueTypeSymbolicReferences = false) {
+                                 bool useOpaqueTypeSymbolicReferences = false,
+                                 DemangleFailureReason *failureReason = nullptr) {
+    if (failureReason)
+      *failureReason = DemangleFailureReason::None;
     // Symbolic reference resolver for the demangle operation below.
     auto symbolicReferenceResolver = [&](SymbolicReferenceKind kind,
                                          Directness directness,
@@ -496,6 +517,8 @@ public:
       case Demangle::SymbolicReferenceKind::AccessorFunctionReference: {
         // The symbolic reference points at a resolver function, but we can't
         // execute code in the target process to resolve it from here.
+        if (failureReason)
+          *failureReason = DemangleFailureReason::AccessorFunctionReference;
         return nullptr;
       }
       case Demangle::SymbolicReferenceKind::UniqueExtendedExistentialTypeShape: {
@@ -520,8 +543,9 @@ public:
         // without symbolic references.
 
         auto addr = resolved.getResolvedAddress() + sizeof(int32_t);
-        int32_t offset;
-        Reader->readInteger(addr, &offset);
+        int32_t offset = 0;
+        if (!Reader->readInteger(addr, &offset))
+          return nullptr;
         auto addrOfTypeRef = addr + offset;
         resolved = Reader->getSymbol(addrOfTypeRef);
 
@@ -625,8 +649,8 @@ public:
     return stripSignedPointer(classMeta->Superclass);
   }
 
-  /// Given a remote pointer to class metadata, attempt to discover its class
-  /// instance size and whether fields should use the resilient layout strategy.
+  /// Given a remote pointer to class metadata, attempt to read the offset at
+  /// which the stored properties declared by that class begin.
   std::optional<unsigned>
   readInstanceStartFromClassMetadata(RemoteAddress MetadataAddress) {
     auto meta = readMetadata(MetadataAddress);
@@ -653,21 +677,20 @@ public:
       // All swift class instances start with an isa pointer,
       // followed by the retain counts (which are the size of a long long).
       size_t isaAndRetainCountSize = sizeof(StoredSize) + sizeof(long long);
-      size_t start = isaAndRetainCountSize;
 
       auto classMeta = cast<TargetClassMetadata>(meta);
-      while (stripSignedPointer(classMeta->Superclass)) {
-        meta = readMetadata(stripSignedPointer(classMeta->Superclass));
-        if (!meta || meta->getKind() != MetadataKind::Class)
-          return std::nullopt;
+      auto superclassAddress = stripSignedPointer(classMeta->Superclass);
+      if (!superclassAddress)
+        return isaAndRetainCountSize;
 
-        classMeta = cast<TargetClassMetadata>(meta);
+      meta = readMetadata(superclassAddress);
+      if (!meta || meta->getKind() != MetadataKind::Class)
+        return std::nullopt;
 
-        // Subtract the size contribution of the isa and retain counts from
-        // the super class.
-        start += classMeta->InstanceSize - isaAndRetainCountSize;
-      }
-      return start;
+      auto superclassSize = cast<TargetClassMetadata>(meta)->InstanceSize;
+      if (superclassSize < isaAndRetainCountSize)
+        return std::nullopt;
+      return superclassSize;
     }
   }
 
@@ -781,8 +804,9 @@ public:
       return std::nullopt;
     auto MetadataAddress =
         RemoteAddress(Container.Type, ExistentialAddress.getAddressSpace());
-    auto Metadata = readMetadata(MetadataAddress);
-    if (!Metadata)
+
+    // This is a sanity check that only makes sense for regular Swift programs.
+    if (!isEmbedded() && !readMetadata(MetadataAddress))
       return std::nullopt;
 
     auto VWT = readValueWitnessTable(MetadataAddress);
@@ -820,8 +844,8 @@ public:
     auto MetadataAddress =
         RemoteAddress(Container.Type, ExistentialAddress.getAddressSpace());
 
-    auto Metadata = readMetadata(MetadataAddress);
-    if (!Metadata)
+    // This is a sanity check that only makes sense for regular Swift programs.
+    if (!isEmbedded() && !readMetadata(MetadataAddress))
       return std::nullopt;
 
     auto VWT = readValueWitnessTable(MetadataAddress);
@@ -1234,7 +1258,7 @@ public:
         return BuiltType();
 
       auto mangling =
-          Demangle::mangleNode(node, Mangle::ManglingFlavor::Default);
+          Demangle::mangleNode(node, Builder.getManglingFlavor());
       if (!mangling.isSuccess())
         return BuiltType();
       auto name = mangling.result();
@@ -1242,6 +1266,35 @@ public:
       auto BuiltForeign = Builder.createForeignClassType(std::move(name));
       TypeCache[TypeCacheKey] = BuiltForeign;
       return BuiltForeign;
+    }
+    case MetadataKind::FixedArray: {
+      auto fixedArray = cast<TargetFixedArrayTypeMetadata<Runtime>>(Meta);
+      auto elementAddress = RemoteAddress(
+          fixedArray->Element, MetadataAddress.getAddressSpace());
+      auto Element =
+          readTypeFromMetadata(elementAddress, false, recursion_limit);
+      if (!Element) return BuiltType();
+
+      auto count = static_cast<intptr_t>(fixedArray->Count);
+      BuiltType Size = (count < 0) ? Builder.createNegativeIntegerType(count)
+                                   : Builder.createIntegerType(count);
+      if (!Size) return BuiltType();
+
+      auto BuiltFixedArray = Builder.createBuiltinFixedArrayType(Size, Element);
+      TypeCache[TypeCacheKey] = BuiltFixedArray;
+      return BuiltFixedArray;
+    }
+    case MetadataKind::Borrow: {
+      auto borrow = cast<TargetBorrowTypeMetadata<Runtime>>(Meta);
+      auto referentAddress =
+          RemoteAddress(borrow->Referent, MetadataAddress.getAddressSpace());
+      auto Referent =
+          readTypeFromMetadata(referentAddress, false, recursion_limit);
+      if (!Referent) return BuiltType();
+
+      auto BuiltBorrow = Builder.createBuiltinBorrowType(Referent);
+      TypeCache[TypeCacheKey] = BuiltBorrow;
+      return BuiltBorrow;
     }
     case MetadataKind::HeapLocalVariable:
     case MetadataKind::HeapGenericLocalVariable:
@@ -1423,40 +1476,10 @@ public:
       return ShapeRef(
           address, reinterpret_cast<const ShapeHeader *>(cached->second.get()));
 
-    ExtendedExistentialTypeShapeFlags flags;
-    if (!Reader->readBytes(address, (uint8_t *)&flags, sizeof(flags)))
-      return nullptr;
-
-    // Read the size of the requirement signature.
-    uint64_t descriptorSize;
-    {
-      auto readResult =
-          Reader->readBytes(RemoteAddress(address), sizeof(ShapeHeader));
-      if (!readResult)
-        return nullptr;
-      auto shapeHeader =
-          reinterpret_cast<const ShapeHeader *>(readResult.get());
-
-      // Read the size of the requirement signature.
-      uint64_t reqSigGenericSize = 0;
-      auto flags = shapeHeader->Flags;
-      auto &reqSigHeader = shapeHeader->ReqSigHeader;
-      reqSigGenericSize =
-          reqSigGenericSize + (reqSigHeader.NumParams + 3u & ~3u) +
-          reqSigHeader.NumRequirements *
-              sizeof(TargetGenericRequirementDescriptor<Runtime>);
-      uint64_t typeExprSize =
-          flags.hasTypeExpression() ? sizeof(StoredPointer) : 0;
-      uint64_t suggestedVWSize =
-          flags.hasSuggestedValueWitnesses() ? sizeof(StoredPointer) : 0;
-
-      descriptorSize = sizeof(shapeHeader) + typeExprSize + suggestedVWSize +
-                       reqSigGenericSize;
-    }
-    if (descriptorSize > MaxMetadataSize)
-      return nullptr;
-    auto readResult = Reader->readBytes(RemoteAddress(address), descriptorSize);
-    if (!readResult)
+    MemoryReader::ReadBytesResult readResult;
+    auto descriptorSize =
+        readFullTrailingObjects<ShapeHeader>(address, readResult, 0);
+    if (descriptorSize == 0 || descriptorSize > MaxMetadataSize || !readResult)
       return nullptr;
 
     auto descriptor = reinterpret_cast<const ShapeHeader *>(readResult.get());
@@ -1540,15 +1563,16 @@ public:
   ///   - address: The address of the value.
   ///   - ptr: The bytes that have been read so far. On return, the full object.
   ///   - existingByteCount: The number of bytes in ptr.
+  /// Returns the full size, or 0 if an error occurred.
   template <typename BaseTy>
-  bool readFullTrailingObjects(RemoteAddress address,
-                               MemoryReader::ReadBytesResult &ptr,
-                               size_t existingByteCount) {
+  size_t readFullTrailingObjects(RemoteAddress address,
+                                 MemoryReader::ReadBytesResult &ptr,
+                                 size_t existingByteCount) {
     // Read the full base descriptor if it's bigger than what we have so far.
     if (sizeof(BaseTy) > existingByteCount) {
       ptr = Reader->template readObj<BaseTy>(address);
       if (!ptr)
-        return false;
+        return 0;
     }
 
     // We don't know how much memory we need to read to get all the trailing
@@ -1571,43 +1595,62 @@ public:
       if (thisSize > sizeSoFar) {
         // Make sure we haven't ended up with a ridiculous size.
         if (thisSize > MaxMetadataSize)
-          return false;
+          return 0;
 
         ptr = Reader->readBytes(address, thisSize);
         if (!ptr)
-          return false;
+          return 0;
         sizeSoFar = thisSize;
       }
     }
-    return true;
+    return sizeSoFar;
   }
 
   /// Demangle the entity represented by a symbolic reference to a given symbol name.
   Demangle::NodePointer
   buildContextManglingForSymbol(StringRef symbol, Demangler &dem) {
     auto demangledSymbol = dem.demangleSymbol(symbol);
+    if (!demangledSymbol)
+      return nullptr;
     if (demangledSymbol->getKind() == Demangle::Node::Kind::Global) {
-      demangledSymbol = demangledSymbol->getChild(0);
+      auto *global = demangledSymbol;
+      demangledSymbol = global->getChild(0);
+      if (!demangledSymbol)
+        return nullptr;
+
+      // A module's copy of a back-deployed type's descriptor is prefixed with
+      // a marker node. It describes the same type as the descriptor it
+      // copies.
+      if (demangledSymbol->getKind() ==
+          Demangle::Node::Kind::BackDeploymentCopy) {
+        demangledSymbol = global->getChild(1);
+        if (!demangledSymbol)
+          return nullptr;
+      }
     }
-    
+
     switch (demangledSymbol->getKind()) {
     // Pointers to nominal type or protocol descriptors would demangle to
     // the type they represent.
     case Demangle::Node::Kind::NominalTypeDescriptor:
     case Demangle::Node::Kind::ProtocolDescriptor:
       demangledSymbol = demangledSymbol->getChild(0);
-      assert(demangledSymbol->getKind() == Demangle::Node::Kind::Type);
+      if (!demangledSymbol ||
+          demangledSymbol->getKind() != Demangle::Node::Kind::Type)
+        return nullptr;
       break;
     // Pointers to opaque type descriptors demangle to the name of the opaque
     // type declaration.
     case Demangle::Node::Kind::OpaqueTypeDescriptor:
       demangledSymbol = demangledSymbol->getChild(0);
+      if (!demangledSymbol)
+        return nullptr;
       break;
       // We don't handle pointers to other symbols yet.
     default:
       return nullptr;
     }
-  
+
     return demangledSymbol;
   }
 
@@ -1635,7 +1678,8 @@ public:
   Demangle::NodePointer
   buildContextMangling(ContextDescriptorRef descriptor,
                        Demangler &dem) {
-    auto demangling = buildContextDescriptorMangling(descriptor, dem, 50);
+    auto demangling = buildContextDescriptorMangling(
+        descriptor, dem, defaultTypeRecursionLimit);
     if (!demangling)
       return nullptr;
 
@@ -1843,7 +1887,8 @@ public:
 
   // This follows getMetadataBounds in ABI/Metadata.h.
   std::optional<ClassMetadataBounds>
-  getClassMetadataBounds(ContextDescriptorRef classRef) {
+  getClassMetadataBounds(ContextDescriptorRef classRef,
+                         int recursion_limit = defaultTypeRecursionLimit) {
     auto classDescriptor = cast<TargetClassDescriptor<Runtime>>(classRef);
 
     if (!classDescriptor->hasResilientSuperclass()) {
@@ -1861,12 +1906,17 @@ public:
       return bounds;
     }
 
-    return computeMetadataBoundsFromSuperclass(classRef);
+    return computeMetadataBoundsFromSuperclass(classRef, recursion_limit);
   }
 
   // This follows computeMetadataBoundsFromSuperclass in Metadata.cpp.
-  std::optional<ClassMetadataBounds>
-  computeMetadataBoundsFromSuperclass(ContextDescriptorRef subclassRef) {
+  std::optional<ClassMetadataBounds> computeMetadataBoundsFromSuperclass(
+      ContextDescriptorRef subclassRef,
+      int recursion_limit = defaultTypeRecursionLimit) {
+    if (recursion_limit <= 0) {
+      return std::nullopt;
+    }
+
     auto subclass = cast<TargetClassDescriptor<Runtime>>(subclassRef);
     std::optional<ClassMetadataBounds> bounds;
 
@@ -1885,7 +1935,7 @@ public:
               -> std::optional<ClassMetadataBounds> {
             if (!isa<TargetClassDescriptor<Runtime>>(superclass))
               return std::nullopt;
-            return getClassMetadataBounds(superclass);
+            return getClassMetadataBounds(superclass, recursion_limit - 1);
           },
           [&](MetadataRef metadata) -> std::optional<ClassMetadataBounds> {
             auto cls = dyn_cast<TargetClassMetadata>(metadata);
@@ -2145,9 +2195,13 @@ protected:
                          reinterpret_cast<const TargetMetadata<Runtime> *>(
                              cached->second.get()));
 
+    return readMetadataAndSize(address).first;
+  }
+
+  std::pair<MetadataRef, size_t> readMetadataAndSize(RemoteAddress address) {
     StoredPointer KindValue = 0;
     if (!Reader->readInteger(address, &KindValue))
-      return nullptr;
+      return {nullptr, 0};
 
     switch (getEnumeratedMetadataKind(KindValue)) {
       case MetadataKind::Class:
@@ -2171,12 +2225,12 @@ protected:
         RemoteAddress signedShapePtr;
         if (!Reader->template readRemoteAddress<StoredPointer>(shapeAddress,
                                                                signedShapePtr))
-          return nullptr;
+          return {nullptr, 0};
         auto shapePtr = stripSignedPointer(signedShapePtr);
 
         auto shape = readShape(shapePtr);
         if (!shape)
-          return nullptr;
+          return {nullptr, 0};
 
         auto totalSize =
             sizeof(TargetExtendedExistentialTypeMetadata<Runtime>)
@@ -2208,13 +2262,13 @@ protected:
           TargetTupleTypeMetadata<Runtime>::getOffsetToNumElements();
         StoredSize numElements;
         if (!Reader->readInteger(numElementsAddress, &numElements))
-          return nullptr;
+          return {nullptr, 0};
         auto totalSize = sizeof(TargetTupleTypeMetadata<Runtime>) +
                          numElements * sizeof(TupleTypeMetadata::Element);
 
         // Make sure the number of elements is reasonable
         if (numElements >= 256)
-          return nullptr;
+          return {nullptr, 0};
 
         return _readMetadata(address, totalSize);
       }
@@ -2225,7 +2279,7 @@ protected:
 
     // We can fall out here if the value wasn't actually a valid
     // MetadataKind.
-    return nullptr;
+    return {nullptr, 0};
   }
 
   RemoteAddress
@@ -2234,7 +2288,11 @@ protected:
     switch (metadata->getKind()) {
     case MetadataKind::Class: {
       auto classMeta = cast<TargetClassMetadata>(metadata);
+      unsigned i = 0;
       while (true) {
+        if (i++ >= maxSuperclassChainLength)
+          return RemoteAddress();
+
         if (!classMeta->isTypeMetadata())
           return RemoteAddress();
 
@@ -2298,7 +2356,7 @@ protected:
 
 private:
   template <template <class R> class M>
-  MetadataRef _readMetadataFixedSize(RemoteAddress address) {
+  std::pair<MetadataRef, size_t> _readMetadataFixedSize(RemoteAddress address) {
     static_assert(!ABI::typeHasTrailingObjects<M<Runtime>>(),
                   "Type must not have trailing objects. Use "
                   "_readMetadataVariableSize for types that have them.");
@@ -2307,23 +2365,23 @@ private:
   }
 
   template <template <class R> class M>
-  MetadataRef _readMetadataVariableSize(RemoteAddress address) {
+  std::pair<MetadataRef, size_t> _readMetadataVariableSize(RemoteAddress address) {
     static_assert(ABI::typeHasTrailingObjects<M<Runtime>>(),
                   "Type must have trailing objects. Use _readMetadataFixedSize "
                   "for types that don't.");
 
     MemoryReader::ReadBytesResult bytes;
     auto readResult = readFullTrailingObjects<M<Runtime>>(address, bytes, 0);
-    if (!readResult)
-      return nullptr;
-    return _cacheMetadata(address, bytes);
+    if (readResult == 0)
+      return {nullptr, 0};
+    return {_cacheMetadata(address, bytes), readResult};
   }
 
-  MetadataRef _readMetadata(RemoteAddress address, size_t sizeAfter) {
+  std::pair<MetadataRef, size_t> _readMetadata(RemoteAddress address, size_t sizeAfter) {
     if (sizeAfter > MaxMetadataSize)
-      return nullptr;
+      return {nullptr, 0};
     auto readResult = Reader->readBytes(address, sizeAfter);
-    return _cacheMetadata(address, readResult);
+    return {_cacheMetadata(address, readResult), sizeAfter};
   }
 
   MetadataRef _cacheMetadata(RemoteAddress address,
@@ -2408,6 +2466,7 @@ private:
       importInfo.emplace();
       nameAddress += name.size() + 1;
 
+      uint64_t importInfoSize = 0;
       while (true) {
         // Read the next string.
         std::string temp;
@@ -2417,6 +2476,12 @@ private:
         // If we read an empty string, we're done.
         if (temp.empty())
           break;
+
+        // The remote process may never provide the empty string that ends
+        // the list, so stop once it grows implausibly large.
+        importInfoSize += temp.size() + 1;
+        if (importInfoSize > MaxMetadataSize)
+          return std::nullopt;
 
         // Advance past the string.
         nameAddress += temp.size() + 1;
@@ -2473,6 +2538,11 @@ private:
       // Move the address forward and add the next chunk.
       currentAddress = currentAddress + chunk.size() + 1;
       mangledName += std::move(chunk);
+
+      // The remote process may never terminate the name outside of a symbolic
+      // reference, so stop once it grows implausibly large.
+      if (mangledName.size() > MaxMetadataSize)
+        return nullptr;
 
       // Scan through the mangled name to skip over symbolic references.
       unsigned end = mangledName.size();
@@ -2631,6 +2701,11 @@ private:
     // Low bit set in the offset indicates that the offset leads to the absolute
     // address in memory.
     if (indirect) {
+      // The hook's contract only covers offsets whose low bit encodes
+      // directness; ObjC references also encode isObjC in the next bit.
+      if (!isObjC)
+        resultAddress = Reader->resolveIndirectAddressAtOffset(
+            targetAddress, signext, /*directnessEncodedInOffset=*/true);
       if (!Reader->template readRemoteAddress<StoredPointer>(resultAddress,
                                                              resultAddress))
         return RemoteAddress();
@@ -2677,6 +2752,29 @@ private:
     // Try to demangle the symbol name to figure out what context it would
     // point to.
     return buildContextDescriptorManglingForSymbol(descriptor.getSymbol(), dem);
+  }
+
+  /// Given a demangled type, returns the unbound nominal a bound generic type
+  /// was formed from, or null if the type is not a bound generic type.
+  Demangle::NodePointer stripBoundGenericArgs(Demangle::NodePointer type) {
+    auto bound = type;
+    if (bound->getKind() == Node::Kind::Type && bound->getNumChildren() == 1)
+      bound = bound->getFirstChild();
+
+    switch (bound->getKind()) {
+    case Node::Kind::BoundGenericClass:
+    case Node::Kind::BoundGenericStructure:
+    case Node::Kind::BoundGenericEnum:
+    case Node::Kind::BoundGenericOtherNominalType:
+    case Node::Kind::BoundGenericTypeAlias:
+      break;
+    default:
+      return nullptr;
+    }
+
+    if (bound->getNumChildren() < 1)
+      return nullptr;
+    return bound->getFirstChild();
   }
 
   Demangle::NodePointer
@@ -2784,6 +2882,13 @@ private:
       if (!demangledExtendedContext)
         return nullptr;
 
+      // An extension of a constrained generic type records its extended
+      // context as a bound generic type, but an Extension node's extended
+      // context has to be an unbound nominal, with the arguments described by
+      // the generic signature below. Strip the arguments off.
+      if (auto unbound = stripBoundGenericArgs(demangledExtendedContext))
+        demangledExtendedContext = unbound;
+
       auto demangling = dem.createNode(Node::Kind::Extension);
       demangling->addChild(parentDemangling, dem);
       demangling->addChild(demangledExtendedContext, dem);
@@ -2857,7 +2962,8 @@ private:
           }
 
           case GenericRequirementKind::SameType:
-          case GenericRequirementKind::BaseClass: {
+          case GenericRequirementKind::BaseClass:
+          case GenericRequirementKind::SameShape: {
             // Demangle the right-hand type.
             auto typeAddress = resolveRelativeField(descriptor, req.Type);
             swift::Demangle::NodePointer type =
@@ -2870,6 +2976,8 @@ private:
             Node::Kind nodeKind;
             if (req.Flags.getKind() == GenericRequirementKind::SameType)
               nodeKind = Node::Kind::DependentGenericSameTypeRequirement;
+            else if (req.Flags.getKind() == GenericRequirementKind::SameShape)
+              nodeKind = Node::Kind::DependentGenericSameShapeRequirement;
             else
               nodeKind = Node::Kind::DependentGenericConformanceRequirement;
 
@@ -2911,10 +3019,56 @@ private:
             break;
           }
 
-          case GenericRequirementKind::SameShape:
-            llvm_unreachable("Implement me");
-          case GenericRequirementKind::InvertedProtocols:
-            llvm_unreachable("Implement me");
+          case GenericRequirementKind::InvertedProtocols: {
+            auto protocols = req.InvertedProtocols.Protocols;
+            if (req.InvertedProtocols.GenericParamIndex == 0xFFFF) {
+              // InvertibleProtocolSet::allExcept(*invertible) encodes a
+              // positive conformance to the single omitted invertible protocol.
+              const char *protoName = nullptr;
+#define INVERTIBLE_PROTOCOL(Name, Bit)                                         \
+              if (protocols == InvertibleProtocolSet::allExcept(               \
+                                   InvertibleProtocolKind::Name))              \
+                protoName = #Name;
+#include "swift/ABI/InvertibleProtocols.def"
+              if (!protoName) {
+                failed = true;
+                break;
+              }
+              auto protoNode = dem.createNode(Node::Kind::Protocol);
+              protoNode->addChild(
+                  dem.createNode(Node::Kind::Module, "Swift"), dem);
+              protoNode->addChild(
+                  dem.createNode(Node::Kind::Identifier, protoName), dem);
+              auto typeNode = dem.createNode(Node::Kind::Type);
+              typeNode->addChild(protoNode, dem);
+
+              auto reqNode = dem.createNode(
+                  Node::Kind::DependentGenericConformanceRequirement);
+              reqNode->addChild(subject, dem);
+              reqNode->addChild(typeNode, dem);
+              signatureNode->addChild(reqNode, dem);
+            } else {
+#define INVERTIBLE_PROTOCOL(Name, Bit)                                         \
+              if (protocols.contains(InvertibleProtocolKind::Name)) {          \
+                auto reqNode = dem.createNode(                                 \
+                    Node::Kind::DependentGenericInverseConformanceRequirement); \
+                reqNode->addChild(subject, dem);                               \
+                reqNode->addChild(                                             \
+                    dem.createNode(                                            \
+                        Node::Kind::Index,                                     \
+                        static_cast<uint64_t>(InvertibleProtocolKind::Name)),  \
+                    dem);                                                      \
+                signatureNode->addChild(reqNode, dem);                         \
+                protocols.remove(InvertibleProtocolKind::Name);                \
+              }
+#include "swift/ABI/InvertibleProtocols.def"
+              if (!protocols.empty()) {
+                failed = true;
+                break;
+              }
+            }
+            break;
+          }
           }
         }
 
@@ -3088,12 +3242,16 @@ private:
       return BuiltTypeDecl();
     std::vector<size_t> paramsPerLevel;
     size_t runningCount = 0;
-    std::function<void(ContextDescriptorRef current, size_t &)> countLevels =
-        [&](ContextDescriptorRef current, size_t &runningCount) {
+    std::function<void(ContextDescriptorRef current, size_t &, int)>
+        countLevels = [&](ContextDescriptorRef current, size_t &runningCount,
+                          int recursion_limit) {
+          if (recursion_limit <= 0)
+            return;
+
           if (auto parentContextRef = readParentContextDescriptor(current))
             if (parentContextRef->isResolved())
               if (auto parentContext = parentContextRef->getResolved())
-                countLevels(parentContext, runningCount);
+                countLevels(parentContext, runningCount, recursion_limit - 1);
 
           auto genericContext = current->getGenericContext();
           // Only consider generic contexts of type class, enum or struct.
@@ -3108,7 +3266,7 @@ private:
             runningCount += paramsPerLevel.back();
           }
         };
-    countLevels(descriptor, runningCount);
+    countLevels(descriptor, runningCount, defaultTypeRecursionLimit);
     BuiltTypeDecl decl = Builder.createTypeDecl(node, paramsPerLevel);
     return decl;
   }
@@ -3150,16 +3308,112 @@ private:
     
     auto numGenericArgs =
       generics->getGenericContextHeader().getNumArguments();
-    
+
     auto offsetToGenericArgs = readGenericArgsOffset(metadata, descriptor);
     if (!offsetToGenericArgs)
       return {};
 
-    auto genericArgsAddr = getAddress(metadata)
+    auto genericArgsBaseAddr = getAddress(metadata)
       + sizeof(StoredPointer) * *offsetToGenericArgs;
 
+    // The generic argument layout begins with one StoredSize "shape class"
+    // entry per same-shape equivalence class. These hold pack lengths for
+    // pack-typed key arguments. Skip past them to reach the metadata pointers.
+    auto packShapeHeader = generics->getGenericPackShapeHeader();
+    auto packShapeDescriptors = generics->getGenericPackShapeDescriptors();
+    if (numGenericArgs < packShapeHeader.NumShapeClasses)
+      return {};
+    numGenericArgs -= packShapeHeader.NumShapeClasses;
+
+    auto genericArgsAddr = genericArgsBaseAddr
+      + sizeof(StoredPointer) * packShapeHeader.NumShapeClasses;
+
+    unsigned packIndex = 0;
+
+    // Parameters concretized by a same-type constraint carry no key argument,
+    // so their substitution has to come from the constraint instead. Map each
+    // parameter's position in the flattened parameter list to its depth and
+    // index the same way buildNominalTypeDecl counts levels, since that is how
+    // a constraint's subject names it.
+    std::vector<size_t> paramsPerLevel;
+    {
+      size_t runningCount = 0;
+      std::function<void(ContextDescriptorRef)> countLevels =
+          [&](ContextDescriptorRef current) {
+            if (auto parentContextRef = readParentContextDescriptor(current))
+              if (parentContextRef->isResolved())
+                if (auto parentContext = parentContextRef->getResolved())
+                  countLevels(parentContext);
+
+            auto genericContext = current->getGenericContext();
+            if (genericContext &&
+                (current->getKind() == ContextDescriptorKind::Class ||
+                 current->getKind() == ContextDescriptorKind::Enum ||
+                 current->getKind() == ContextDescriptorKind::Struct)) {
+              auto contextHeader = genericContext->getGenericContextHeader();
+              paramsPerLevel.emplace_back(contextHeader.NumParams -
+                                          runningCount);
+              runningCount += paramsPerLevel.back();
+            }
+          };
+      countLevels(descriptor);
+    }
+
+    // Returns the substitution a same-type constraint fixes the parameter at
+    // the given flattened position to, or a null type if no constraint does.
+    auto substFromSameTypeConstraint = [&](unsigned flatIndex) -> BuiltType {
+      // Find the depth and index this flattened position corresponds to.
+      unsigned depth = 0;
+      unsigned index = flatIndex;
+      for (auto count : paramsPerLevel) {
+        if (index < count)
+          break;
+        index -= count;
+        ++depth;
+      }
+
+      for (auto &req : generics->getGenericRequirements()) {
+        if (req.Flags.getKind() != GenericRequirementKind::SameType) {
+          continue;
+        }
+
+        Demangler dem;
+        auto subjectAddress = resolveRelativeField(descriptor, req.Param);
+        auto subject =
+            readMangledName(subjectAddress, MangledNameKind::Type, dem);
+        if (!subject)
+          continue;
+        if (subject->getKind() == Node::Kind::Type &&
+            subject->getNumChildren() == 1)
+          subject = subject->getFirstChild();
+        if (subject->getKind() != Node::Kind::DependentGenericParamType ||
+            subject->getNumChildren() != 2)
+          continue;
+        auto subjectDepth = subject->getChild(0);
+        auto subjectIndex = subject->getChild(1);
+        if (!subjectDepth->hasIndex() || !subjectIndex->hasIndex())
+          continue;
+        if (subjectDepth->getIndex() != depth ||
+            subjectIndex->getIndex() != index)
+          continue;
+
+        auto typeAddress = resolveRelativeField(descriptor, req.Type);
+        auto type = readMangledName(typeAddress, MangledNameKind::Type, dem);
+        if (!type)
+          continue;
+        auto result = decodeMangledType(type);
+        if (result.isError()) {
+          continue;
+        }
+        return result.getType();
+      }
+      return BuiltType();
+    };
+
+    unsigned flatParamIndex = 0;
     std::vector<BuiltType> builtSubsts;
     for (auto param : generics->getGenericParams()) {
+      unsigned thisParamIndex = flatParamIndex++;
       switch (param.getKind()) {
       case GenericParamKind::Type:
         // The type should have a key argument unless it's been same-typed
@@ -3181,16 +3435,74 @@ private:
             return {};
           builtSubsts.push_back(builtArg);
         } else {
-          // TODO: If the key argument has been concretized by a same-type
-          // constraint, that should be reflected in the built nominal type
-          // decl's generic constraints. This isn't handled correctly yet.
+          // The parameter has been concretized by a same-type constraint, so
+          // the constraint holds the substitution.
+          auto builtArg = substFromSameTypeConstraint(thisParamIndex);
+          if (!builtArg) {
+            return {};
+          }
+          builtSubsts.push_back(builtArg);
+        }
+        break;
+
+      case GenericParamKind::TypePack:
+        if (param.hasKeyArgument()) {
+          if (numGenericArgs == 0)
+            return {};
+          --numGenericArgs;
+
+          // Find the matching pack shape descriptor. By invariant the
+          // metadata pack descriptors come before any witness table pack
+          // descriptors, in the same order as the pack-typed parameters
+          // with key arguments, so the next descriptor is ours.
+          if (packIndex >= packShapeDescriptors.size())
+            return {};
+          const auto &packDescriptor = packShapeDescriptors[packIndex++];
+          if (packDescriptor.Kind != GenericPackKind::Metadata)
+            return {};
+
+          // The pack length is stored in the shape class slot at the
+          // start of the generic argument layout.
+          auto packLengthAddr = genericArgsBaseAddr
+            + sizeof(StoredPointer) * packDescriptor.ShapeClass;
+          StoredSize packLength;
+          if (!Reader->readInteger(packLengthAddr, &packLength))
+            return {};
+
+          // Read the pack pointer. Its low bit indicates heap vs. stack
+          // lifetime; the actual element array is at the address with the
+          // low bit cleared.
+          StoredPointer rawPackPtr;
+          if (!Reader->readInteger(genericArgsAddr, &rawPackPtr))
+            return {};
+          genericArgsAddr += sizeof(StoredPointer);
+
+          auto packElementsAddr = RemoteAddress(
+              rawPackPtr & ~StoredPointer(1),
+              genericArgsAddr.getAddressSpace());
+
+          std::vector<BuiltType> elements;
+          elements.reserve(packLength);
+          for (StoredSize i = 0; i < packLength; ++i) {
+            RemoteAddress elementMetadata;
+            if (!Reader->template readRemoteAddress<StoredPointer>(
+                    packElementsAddr, elementMetadata)) {
+              return {};
+            }
+            packElementsAddr += sizeof(StoredPointer);
+
+            auto builtElement = readTypeFromMetadata(
+                elementMetadata, false, recursion_limit);
+            if (!builtElement)
+              return {};
+            elements.push_back(builtElement);
+          }
+
+          builtSubsts.push_back(Builder.createPackType(elements));
+        } else {
           return {};
         }
         break;
-        
-      case GenericParamKind::TypePack:
-        // assert(false && "Packs not supported here yet");
-        return {};
 
       default:
         // We don't know about this kind of parameter.
@@ -3217,8 +3529,9 @@ private:
       auto it =
           TypeCache.find({getAddress(metadata), skipArtificialSubclasses});
       if (it != TypeCache.end()) {
+        BuiltType cached = it->second;
         TypeCache.erase({getAddress(origMetadata), skipArtificialSubclasses});
-        return it->second;
+        return cached;
       }
     }
 

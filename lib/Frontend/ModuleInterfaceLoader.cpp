@@ -20,8 +20,8 @@
 #include "swift/AST/FileSystem.h"
 #include "swift/AST/Module.h"
 #include "swift/AST/SearchPathOptions.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/Platform.h"
+#include "swift/Basic/Sanitizers.h"
 #include "swift/Basic/StringExtras.h"
 #include "swift/Frontend/CachingUtils.h"
 #include "swift/Frontend/CompileJobCacheResult.h"
@@ -33,8 +33,6 @@
 #include "swift/Serialization/Validation.h"
 #include "swift/Strings.h"
 #include "clang/Basic/Module.h"
-#include "clang/Frontend/CompileJobCacheResult.h"
-#include "clang/Frontend/CompilerInstance.h"
 #include "clang/Lex/HeaderSearch.h"
 #include "clang/Lex/Preprocessor.h"
 #include "clang/Lex/PreprocessorOptions.h"
@@ -47,7 +45,6 @@
 #include "llvm/CAS/ObjectStore.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
-#include "llvm/Support/Errc.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/VirtualOutputBackend.h"
@@ -331,10 +328,11 @@ struct ModuleRebuildInfo {
                 StringRef prebuiltCacheDir, SourceLoc loc,
                 DiagArgs &&...diagArgs) {
     diags.diagnose(loc, std::forward<DiagArgs>(diagArgs)...);
-    auto SDKVer = getSDKBuildVersion(ctx.SearchPathOpts.getSDKPath());
+    auto &FS = *ctx.SourceMgr.getFileSystem();
+    auto SDKVer = getSDKBuildVersion(ctx.SearchPathOpts.getSDKPath(), FS);
     llvm::SmallString<64> buffer = prebuiltCacheDir;
     llvm::sys::path::append(buffer, "SystemVersion.plist");
-    auto PBMVer = getSDKBuildVersionFromPlist(buffer.str());
+    auto PBMVer = getSDKBuildVersionFromPlist(buffer.str(), FS);
     if (!SDKVer.empty() && !PBMVer.empty()) {
       // Remark the potential version difference.
       diags.diagnose(loc, diag::sdk_version_pbm_version, SDKVer,
@@ -518,7 +516,7 @@ public:
     if (!buf)
       return DependencyStatus::Missing;
 
-    return xxHash64(buf.get()->getBuffer()) == dep.getContentHash() ?
+    return xxh3_64bits(buf.get()->getBuffer()) == dep.getContentHash() ?
         DependencyStatus::UpToDate :
         DependencyStatus::OutOfDate;
   }
@@ -1110,7 +1108,7 @@ class ModuleInterfaceLoaderImpl {
     }
     InterfaceSubContextDelegateImpl astDelegate(
         ctx.SourceMgr, &ctx.Diags, ctx.SearchPathOpts, ctx.LangOpts,
-        ctx.ClangImporterOpts, ctx.CASOpts, Opts,
+        ctx.ClangImporterOpts, ctx.CASOpts, ctx.SILOpts, Opts,
         /*buildModuleCacheDirIfAbsent*/ true, cacheDir, prebuiltCacheDir,
         backupInterfaceDir, /*replayPrefixMap=*/{},
         /*serializeDependencyHashes*/ false, trackSystemDependencies);
@@ -1481,6 +1479,7 @@ bool ModuleInterfaceLoader::buildSwiftModuleFromSwiftInterface(
     SourceManager &SourceMgr, DiagnosticEngine &Diags,
     const SearchPathOptions &SearchPathOpts, const LangOptions &LangOpts,
     const ClangImporterOptions &ClangOpts, const CASOptions &CASOpts,
+    const SILOptions &SILOpts,
     StringRef CacheDir, StringRef PrebuiltCacheDir,
     StringRef BackupInterfaceDir, StringRef ModuleName, StringRef InPath,
     StringRef OutPath, StringRef ABIOutputPath,
@@ -1489,7 +1488,7 @@ bool ModuleInterfaceLoader::buildSwiftModuleFromSwiftInterface(
     ModuleInterfaceLoaderOptions LoaderOpts,
     bool silenceInterfaceDiagnostics) {
   InterfaceSubContextDelegateImpl astDelegate(
-      SourceMgr, &Diags, SearchPathOpts, LangOpts, ClangOpts, CASOpts,
+      SourceMgr, &Diags, SearchPathOpts, LangOpts, ClangOpts, CASOpts, SILOpts,
       LoaderOpts,
       /*CreateCacheDirIfAbsent*/ true, CacheDir, PrebuiltCacheDir,
       BackupInterfaceDir, replayPrefixMap, SerializeDependencyHashes,
@@ -1646,6 +1645,7 @@ void InterfaceSubContextDelegateImpl::inheritOptionsForBuildingInterface(
     FrontendOptions::ActionType requestedAction,
     const SearchPathOptions &SearchPathOpts, const LangOptions &LangOpts,
     const ClangImporterOptions &clangImporterOpts, const CASOptions &casOpts,
+    const SILOptions &silOpts,
     bool suppressNotes, bool suppressRemarks,
     PrintDiagnosticNamesMode printDiagnosticNames) {
   GenericArgs.push_back("-frontend");
@@ -1699,6 +1699,27 @@ void InterfaceSubContextDelegateImpl::inheritOptionsForBuildingInterface(
   GenericArgs.push_back("-swift-version");
   GenericArgs.push_back(ArgSaver.save(genericSubInvocation.getLangOptions()
     .EffectiveLanguageVersion.asAPINotesVersionString()));
+
+  // Forward the parent's sanitizer selection so the child's ClangImporter
+  // propagates the same flags into its Clang cc1 args. This is important because
+  // -sanitize options can add target-features (e.g. MTE). These are checked when
+  // loading a PCM (and mismatches are fatal).
+  //
+  // All sanitizers must be passed as a single comma-joined '-sanitize' flag.
+  // Swift has no '-fno-sanitize' equivalent, so if inheriting
+  // '-sanitize=undefined,address' it would not be possible to disable one of
+  // sanitizers without this 'last occurrence wins' behavior.
+  genericSubInvocation.getSILOptions().Sanitizers = silOpts.Sanitizers;
+  std::string SanitizerList;
+#define SANITIZER(_, kind, name, __)                                           \
+  if (silOpts.Sanitizers & SanitizerKind::kind) {                              \
+    if (!SanitizerList.empty())                                                \
+      SanitizerList += ',';                                                    \
+    SanitizerList += #name;                                                    \
+  }
+#include "swift/Basic/Sanitizers.def"
+  if (!SanitizerList.empty())
+    GenericArgs.push_back(ArgSaver.save("-sanitize=" + SanitizerList).data());
 
   genericSubInvocation.setImportSearchPaths(
       SearchPathOpts.getImportSearchPaths());
@@ -1801,9 +1822,11 @@ void InterfaceSubContextDelegateImpl::inheritOptionsForBuildingInterface(
     GenericArgs.push_back(clangImporterOpts.BuildSessionFilePath);
   }
 
-  if (casOpts.EnableCaching) {
+  if (casOpts.EnableCaching || casOpts.ImportModuleFromCAS) {
     genericSubInvocation.getCASOptions().EnableCaching = casOpts.EnableCaching;
-    genericSubInvocation.getCASOptions().CASOpts = casOpts.CASOpts;
+    genericSubInvocation.getCASOptions().ImportModuleFromCAS =
+        casOpts.ImportModuleFromCAS;
+    genericSubInvocation.getCASOptions().Config = casOpts.Config;
     genericSubInvocation.getCASOptions().HasImmutableFileSystem =
         casOpts.HasImmutableFileSystem;
     casOpts.enumerateCASConfigurationFlags(
@@ -1832,7 +1855,10 @@ bool InterfaceSubContextDelegateImpl::extractSwiftInterfaceVersionAndArgs(
   }
 
   SmallString<32> ExpectedModuleName = subInvocation.getModuleName();
-  if (subInvocation.parseArgs(interfaceInfo.Arguments, subInstanceDiags)) {
+  if (subInvocation.parseArgs(interfaceInfo.Arguments, subInstanceDiags,
+                              /*ConfigurationFileBuffers=*/nullptr,
+                              /*workingDirectory=*/{},
+                              /*mainExecutablePath=*/{}, SM.getFileSystem())) {
     return true;
   }
 
@@ -1852,15 +1878,20 @@ InterfaceSubContextDelegateImpl::InterfaceSubContextDelegateImpl(
     SourceManager &SM, DiagnosticEngine *Diags,
     const SearchPathOptions &searchPathOpts, const LangOptions &langOpts,
     const ClangImporterOptions &clangImporterOpts, const CASOptions &casOpts,
+    const SILOptions &silOpts,
     ModuleInterfaceLoaderOptions LoaderOpts, bool buildModuleCacheDirIfAbsent,
     StringRef moduleCachePath, StringRef prebuiltCachePath,
     StringRef backupModuleInterfaceDir,
     ArrayRef<std::pair<std::string, std::string>> replayPrefixMap,
-    bool serializeDependencyHashes, bool trackSystemDependencies)
-    : SM(SM), Diags(Diags), ArgSaver(Allocator) {
+    bool serializeDependencyHashes, bool trackSystemDependencies,
+    std::shared_ptr<llvm::cas::ObjectStore> CAS,
+    std::shared_ptr<llvm::cas::ActionCache> ActionCache)
+    : SM(SM), Diags(Diags), ArgSaver(Allocator),
+      CAS(std::move(CAS)), ActionCache(std::move(ActionCache)) {
   genericSubInvocation.setMainExecutablePath(LoaderOpts.mainExecutablePath);
   inheritOptionsForBuildingInterface(LoaderOpts.requestedAction, searchPathOpts,
                                      langOpts, clangImporterOpts, casOpts,
+                                     silOpts,
                                      Diags->getSuppressNotes(),
                                      Diags->getSuppressRemarks(),
                                      Diags->getPrintDiagnosticNamesMode());
@@ -2043,6 +2074,29 @@ InterfaceSubContextDelegateImpl::InterfaceSubContextDelegateImpl(
     GenericArgs.push_back("Embedded");
   }
 
+  // Inherit COM interop and its selected model. Textual interfaces can use
+  // compiler-owned COM model conditions, so both the in-process invocation and
+  // its reproducible build arguments must agree with the importing context.
+  genericSubInvocation.getLangOptions().EnableCOMInterop =
+      langOpts.EnableCOMInterop;
+  genericSubInvocation.getLangOptions().COMModel = langOpts.COMModel;
+  if (langOpts.EnableCOMInterop) {
+    assert(langOpts.COMModel && "enabled COM interop requires a model");
+    GenericArgs.push_back("-enable-experimental-com-interop");
+
+    StringRef modelName;
+    switch (*langOpts.COMModel) {
+    case LangOptions::COMInteropModel::Microsoft:
+      modelName = "microsoft";
+      break;
+    case LangOptions::COMInteropModel::CoreFoundation:
+      modelName = "corefoundation";
+      break;
+    }
+    GenericArgs.push_back(
+        ArgSaver.save((Twine("-com-interop-model=") + modelName).str()));
+  }
+
   if (langOpts.DebuggerSupport) {
     if (clangImporterOpts.DirectClangCC1ModuleBuild) {
       subClangImporterOpts.ExtraArgs.push_back("-dwarf-ext-refs");
@@ -2064,7 +2118,8 @@ void InterfaceSubContextDelegateImpl::getCachedOutputPath(
       resolvedOutputPath, moduleName, interfacePath, sdkPath,
       genericSubInvocation,
       genericSubInvocation.getClangImporterOptions()
-          .getReducedExtraArgsForSwiftModuleDependency());
+          .getReducedExtraArgsForSwiftModuleDependency(),
+      *SM.getFileSystem());
 }
 
 std::error_code
@@ -2151,9 +2206,11 @@ InterfaceSubContextDelegateImpl::runInSubCompilerInstance(StringRef moduleName,
   subInvocation.getFrontendOptions().InputsAndOutputs
     .setMainAndSupplementaryOutputs(outputFiles, ModuleOutputPaths);
 
-  CompilerInstance subInstance;
+  // Diagnostic consumers must outlive subInstance, since subInstance's
+  // DiagnosticEngine holds raw pointers to them.
   ForwardingDiagnosticConsumer FDC(*Diags);
   NullDiagnosticConsumer noopConsumer;
+  CompilerInstance subInstance(SM.getFileSystem());
   if (!silenceErrors) {
     subInstance.addDiagnosticConsumer(&FDC);
   } else {
@@ -2181,9 +2238,9 @@ InterfaceSubContextDelegateImpl::runInSubCompilerInstance(StringRef moduleName,
   info.Instance = &subInstance;
   info.CompilerVersion = interfaceInfo.CompilerVersion;
 
-  subInstance.getSourceMgr().setFileSystem(SM.getFileSystem());
-
   std::string InstanceSetupError;
+  if (CAS)
+    subInstance.setSharedCASInstances(CAS, ActionCache);
   if (subInstance.setup(subInvocation, InstanceSetupError)) {
     return std::make_error_code(std::errc::not_supported);
   }
@@ -2206,16 +2263,33 @@ static void addModuleAliasesFromExplicitSwiftModuleMap(
 struct ExplicitSwiftModuleLoader::Implementation {
   ASTContext &Ctx;
   llvm::BumpPtrAllocator Allocator;
-  llvm::StringMap<ExplicitSwiftModuleInputInfo> ExplicitModuleMap;
-  Implementation(ASTContext &Ctx) : Ctx(Ctx) {}
+  std::unique_ptr<ExplicitSwiftModuleMap> ExplicitModuleMap;
+  std::unique_ptr<ExplicitClangModuleMap> ExplicitClangModuleMap;
+  llvm::StringMap<std::string> ModuleAliases;
+  Implementation(
+      ASTContext &Ctx,
+      std::unique_ptr<swift::ExplicitSwiftModuleMap> ExplicitSwiftModuleMapPtr,
+      std::unique_ptr<swift::ExplicitClangModuleMap> ExplicitClangModuleMapPtr)
+      : Ctx(Ctx), ExplicitModuleMap(std::move(ExplicitSwiftModuleMapPtr)),
+        ExplicitClangModuleMap(std::move(ExplicitClangModuleMapPtr)) {
+    if (!ExplicitModuleMap)
+      ExplicitModuleMap = std::make_unique<swift::ExplicitSwiftModuleMap>();
+    if (!ExplicitClangModuleMap)
+      ExplicitClangModuleMap =
+          std::make_unique<swift::ExplicitClangModuleMap>();
+    for (auto &entry : *ExplicitModuleMap)
+      if (auto alias = entry.getValue().moduleAlias)
+        ModuleAliases.insert({entry.getKey(), *alias});
+    for (auto &entry : *ExplicitClangModuleMap)
+      if (auto alias = entry.getValue().moduleAlias)
+        ModuleAliases.insert({entry.getKey(), *alias});
+  }
 
   void parseSwiftExplicitModuleMap(StringRef fileName) {
     ExplicitModuleMapParser parser(Allocator);
-    llvm::StringMap<ExplicitClangModuleInputInfo> ExplicitClangModuleMap;
-    llvm::StringMap<std::string> ModuleAliases;
     // Load the input file.
     llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>> fileBufOrErr =
-        llvm::MemoryBuffer::getFile(fileName);
+        Ctx.SourceMgr.getFileSystem()->getBufferForFile(fileName);
     if (!fileBufOrErr) {
       Ctx.Diags.diagnose(SourceLoc(), diag::explicit_swift_module_map_missing,
                          fileName);
@@ -2223,19 +2297,21 @@ struct ExplicitSwiftModuleLoader::Implementation {
     }
 
     auto error = parser.parseSwiftExplicitModuleMap(
-        (*fileBufOrErr)->getMemBufferRef(), ExplicitModuleMap,
-        ExplicitClangModuleMap, ModuleAliases);
+        (*fileBufOrErr)->getMemBufferRef(), *ExplicitModuleMap,
+        *ExplicitClangModuleMap, ModuleAliases);
     llvm::handleAllErrors(std::move(error), [this, &fileName](
                                                 const llvm::StringError &E) {
       Ctx.Diags.diagnose(SourceLoc(), diag::explicit_swift_module_map_corrupted,
                          fileName, E.getMessage());
     });
+  }
 
+  void setupModuleLoader() {
     // A single module map can define multiple modules; keep track of the ones
     // we've seen so that we don't generate duplicate flags.
     std::set<std::string> moduleMapsSeen;
     std::vector<std::string> &extraClangArgs = Ctx.ClangImporterOpts.ExtraArgs;
-    for (auto &entry : ExplicitClangModuleMap) {
+    for (auto &entry : *ExplicitClangModuleMap) {
       const auto &moduleMapPath = entry.getValue().moduleMapPath;
       if (!moduleMapPath.empty() &&
           entry.getValue().isBridgingHeaderDependency &&
@@ -2258,22 +2334,30 @@ struct ExplicitSwiftModuleLoader::Implementation {
   void addCommandLineExplicitInputs(
     const llvm::StringMap<std::string> &commandLineExplicitInputs) {
     for (const auto &moduleInput : commandLineExplicitInputs) {
-      ExplicitSwiftModuleInputInfo entry(moduleInput.getValue(), {}, {}, {});
-      ExplicitModuleMap.try_emplace(moduleInput.first(), std::move(entry));
+      ExplicitSwiftModuleInputInfo entry(moduleInput.getValue(), {}, {}, {},
+                                         {});
+      ExplicitModuleMap->try_emplace(moduleInput.first(), std::move(entry));
     }
   }
 };
 
 ExplicitSwiftModuleLoader::ExplicitSwiftModuleLoader(
-      ASTContext &ctx,
-      DependencyTracker *tracker,
-      ModuleLoadingMode loadMode,
-      bool IgnoreSwiftSourceInfoFile):
-        SerializedModuleLoaderBase(ctx, tracker, loadMode,
-                                   IgnoreSwiftSourceInfoFile),
-        Impl(*new Implementation(ctx)) {}
+    ASTContext &ctx, DependencyTracker *tracker, ModuleLoadingMode loadMode,
+    bool IgnoreSwiftSourceInfoFile,
+    std::unique_ptr<ExplicitSwiftModuleMap> ExplicitModuleMap,
+    std::unique_ptr<ExplicitClangModuleMap> ExplicitClangModuleMap)
+    : SerializedModuleLoaderBase(ctx, tracker, loadMode,
+                                 IgnoreSwiftSourceInfoFile),
+      Impl(*new Implementation(ctx, std::move(ExplicitModuleMap),
+                               std::move(ExplicitClangModuleMap))) {}
 
 ExplicitSwiftModuleLoader::~ExplicitSwiftModuleLoader() { delete &Impl; }
+ExplicitSwiftModuleMap *ExplicitSwiftModuleLoader::getExplicitSwiftModuleMap() {
+  return Impl.ExplicitModuleMap.get();
+}
+ExplicitClangModuleMap *ExplicitSwiftModuleLoader::getExplicitClangModuleMap() {
+  return Impl.ExplicitClangModuleMap.get();
+}
 
 bool ExplicitSwiftModuleLoader::findModule(
     ImportPath::Element ModuleID, SmallVectorImpl<char> *ModuleInterfacePath,
@@ -2282,7 +2366,8 @@ bool ExplicitSwiftModuleLoader::findModule(
     std::unique_ptr<llvm::MemoryBuffer> *ModuleDocBuffer,
     std::unique_ptr<llvm::MemoryBuffer> *ModuleSourceInfoBuffer,
     std::string *cacheKey, bool IsCanImportLookup,
-    bool isTestableDependencyLookup, bool &IsFramework, bool &IsSystemModule) {
+    bool isTestableDependencyLookup, bool &IsFramework, bool &IsSystemModule,
+    bool isSourceCanImport) {
   // Find a module with an actual, physical name on disk, in case
   // -module-alias is used (otherwise same).
   //
@@ -2290,10 +2375,10 @@ bool ExplicitSwiftModuleLoader::findModule(
   // input file has 'import Foo', a module called Bar (real name) should be searched.
   StringRef moduleName = Ctx.getRealModuleName(ModuleID.Item).str();
 
-  auto it = Impl.ExplicitModuleMap.find(moduleName);
+  auto it = Impl.ExplicitModuleMap->find(moduleName);
   // If no explicit module path is given matches the name, return with an
   // error code.
-  if (it == Impl.ExplicitModuleMap.end()) {
+  if (it == Impl.ExplicitModuleMap->end()) {
     return false;
   }
   auto &moduleInfo = it->getValue();
@@ -2367,7 +2452,7 @@ std::error_code ExplicitSwiftModuleLoader::findModuleFilesInDirectory(
 
 bool ExplicitSwiftModuleLoader::canImportModule(
     ImportPath::Module path, SourceLoc loc, ModuleVersionInfo *versionInfo,
-    bool isTestableDependencyLookup) {
+    bool isTestableDependencyLookup, bool isSourceCanImport) {
   // FIXME: Swift submodules?
   if (path.hasSubmodule())
     return false;
@@ -2378,9 +2463,9 @@ bool ExplicitSwiftModuleLoader::canImportModule(
   // maps Foo appearing in source files, e.g. 'import Foo', to the real module
   // name Bar (on-disk name), which should be searched for loading.
   StringRef moduleName = Ctx.getRealModuleName(mID.Item).str();
-  auto it = Impl.ExplicitModuleMap.find(moduleName);
+  auto it = Impl.ExplicitModuleMap->find(moduleName);
   // If no provided explicit module matches the name, then it cannot be imported.
-  if (it == Impl.ExplicitModuleMap.end()) {
+  if (it == Impl.ExplicitModuleMap->end()) {
     return false;
   }
 
@@ -2420,26 +2505,29 @@ bool ExplicitSwiftModuleLoader::canImportModule(
 
 void ExplicitSwiftModuleLoader::collectVisibleTopLevelModuleNames(
       SmallVectorImpl<Identifier> &names) const {
-  for (auto &entry: Impl.ExplicitModuleMap) {
+  for (auto &entry : *Impl.ExplicitModuleMap) {
     names.push_back(Ctx.getIdentifier(entry.getKey()));
   }
 }
 
-std::unique_ptr<ExplicitSwiftModuleLoader>
-ExplicitSwiftModuleLoader::create(ASTContext &ctx,
-    DependencyTracker *tracker, ModuleLoadingMode loadMode,
-    StringRef ExplicitSwiftModuleMap,
+std::unique_ptr<ExplicitSwiftModuleLoader> ExplicitSwiftModuleLoader::create(
+    ASTContext &ctx, DependencyTracker *tracker, ModuleLoadingMode loadMode,
+    StringRef ExplicitSwiftModuleMapPath,
     const llvm::StringMap<std::string> &ExplicitSwiftModuleInputs,
-    bool IgnoreSwiftSourceInfoFile) {
-  auto result = std::unique_ptr<ExplicitSwiftModuleLoader>(
-    new ExplicitSwiftModuleLoader(ctx, tracker, loadMode,
-                                  IgnoreSwiftSourceInfoFile));
+    bool IgnoreSwiftSourceInfoFile,
+    std::unique_ptr<swift::ExplicitSwiftModuleMap> ExplicitModuleMap,
+    std::unique_ptr<swift::ExplicitClangModuleMap> ExplicitClangModuleMap) {
+  auto result =
+      std::unique_ptr<ExplicitSwiftModuleLoader>(new ExplicitSwiftModuleLoader(
+          ctx, tracker, loadMode, IgnoreSwiftSourceInfoFile,
+          std::move(ExplicitModuleMap), std::move(ExplicitClangModuleMap)));
   auto &Impl = result->Impl;
   // If the explicit module map is given, try parse it.
-  if (!ExplicitSwiftModuleMap.empty()) {
+  if (!ExplicitSwiftModuleMapPath.empty()) {
     // Parse a JSON file to collect explicitly built modules.
-    Impl.parseSwiftExplicitModuleMap(ExplicitSwiftModuleMap);
+    Impl.parseSwiftExplicitModuleMap(ExplicitSwiftModuleMapPath);
   }
+  Impl.setupModuleLoader();
   // If some modules are provided with explicit
   // '-swift-module-file' options, add those as well.
   if (!ExplicitSwiftModuleInputs.empty()) {
@@ -2449,23 +2537,38 @@ ExplicitSwiftModuleLoader::create(ASTContext &ctx,
   return result;
 }
 
-void ExplicitSwiftModuleLoader::addExplicitModulePath(StringRef name,
-                                                      std::string path) {
-  ExplicitSwiftModuleInputInfo entry(path, {}, {}, {});
-  Impl.ExplicitModuleMap.try_emplace(name, std::move(entry));
-}
-
 struct ExplicitCASModuleLoader::Implementation {
   ASTContext &Ctx;
   llvm::BumpPtrAllocator Allocator;
   llvm::cas::ObjectStore &CAS;
   llvm::cas::ActionCache &Cache;
 
-  llvm::StringMap<ExplicitSwiftModuleInputInfo> ExplicitModuleMap;
+  std::unique_ptr<ExplicitSwiftModuleMap> ExplicitModuleMap;
+  std::unique_ptr<ExplicitClangModuleMap> ExplicitClangModuleMap;
+  llvm::StringMap<std::string> ModuleAliases;
 
-  Implementation(ASTContext &Ctx, llvm::cas::ObjectStore &CAS,
-                 llvm::cas::ActionCache &Cache)
-      : Ctx(Ctx), CAS(CAS), Cache(Cache) {}
+  Implementation(
+      ASTContext &Ctx, llvm::cas::ObjectStore &CAS,
+      llvm::cas::ActionCache &Cache,
+      std::unique_ptr<swift::ExplicitSwiftModuleMap> ExplicitSwiftModuleMapPtr,
+      std::unique_ptr<swift::ExplicitClangModuleMap> ExplicitClangModuleMapPtr)
+      : Ctx(Ctx), CAS(CAS), Cache(Cache),
+        ExplicitModuleMap(std::move(ExplicitSwiftModuleMapPtr)),
+        ExplicitClangModuleMap(std::move(ExplicitClangModuleMapPtr)) {
+    {
+      if (!ExplicitModuleMap)
+        ExplicitModuleMap = std::make_unique<swift::ExplicitSwiftModuleMap>();
+      if (!ExplicitClangModuleMap)
+        ExplicitClangModuleMap =
+            std::make_unique<swift::ExplicitClangModuleMap>();
+      for (auto &entry : *ExplicitModuleMap)
+        if (auto alias = entry.getValue().moduleAlias)
+          ModuleAliases.insert({entry.getKey(), *alias});
+      for (auto &entry : *ExplicitClangModuleMap)
+        if (auto alias = entry.getValue().moduleAlias)
+          ModuleAliases.insert({entry.getKey(), *alias});
+    }
+  }
 
   std::unique_ptr<llvm::MemoryBuffer> loadBuffer(StringRef ID) {
     auto key = CAS.parseID(ID);
@@ -2500,26 +2603,24 @@ struct ExplicitCASModuleLoader::Implementation {
       return;
 
     ExplicitModuleMapParser parser(Allocator);
-    llvm::StringMap<ExplicitClangModuleInputInfo> ExplicitClangModuleMap;
-    llvm::StringMap<std::string> ModuleAliases;
     auto buf = loadBuffer(ID);
     if (!buf) {
       Ctx.Diags.diagnose(SourceLoc(), diag::explicit_swift_module_map_missing,
                          ID);
       return;
     }
-    llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>> fileBufOrErr =
-        llvm::MemoryBuffer::getFile(ID);
 
     auto error = parser.parseSwiftExplicitModuleMap(
-        buf->getMemBufferRef(), ExplicitModuleMap, ExplicitClangModuleMap,
+        buf->getMemBufferRef(), *ExplicitModuleMap, *ExplicitClangModuleMap,
         ModuleAliases);
     llvm::handleAllErrors(std::move(error), [this,
                                              &ID](const llvm::StringError &E) {
       Ctx.Diags.diagnose(SourceLoc(), diag::explicit_swift_module_map_corrupted,
                          ID, E.getMessage());
     });
+  }
 
+  void setupModuleLoader() {
     std::set<std::string> moduleMapsSeen;
     std::vector<std::string> &extraClangArgs = Ctx.ClangImporterOpts.ExtraArgs;
     // Append -Xclang if we are not in direct cc1 mode.
@@ -2527,7 +2628,7 @@ struct ExplicitCASModuleLoader::Implementation {
       if (!Ctx.ClangImporterOpts.DirectClangCC1ModuleBuild)
         extraClangArgs.push_back("-Xclang");
     };
-    for (auto &entry : ExplicitClangModuleMap) {
+    for (auto &entry : *ExplicitClangModuleMap) {
       const auto &moduleMapPath = entry.getValue().moduleMapPath;
       if (!moduleMapPath.empty() && !Ctx.CASOpts.EnableCaching &&
           moduleMapsSeen.find(moduleMapPath) == moduleMapsSeen.end()) {
@@ -2558,8 +2659,9 @@ struct ExplicitCASModuleLoader::Implementation {
   void addCommandLineExplicitInputs(
       const llvm::StringMap<std::string> &commandLineExplicitInputs) {
     for (const auto &moduleInput : commandLineExplicitInputs) {
-      ExplicitSwiftModuleInputInfo entry(moduleInput.getValue(), {}, {}, {});
-      ExplicitModuleMap.try_emplace(moduleInput.getKey(), std::move(entry));
+      ExplicitSwiftModuleInputInfo entry(moduleInput.getValue(), {}, {}, {},
+                                         {});
+      ExplicitModuleMap->try_emplace(moduleInput.getKey(), std::move(entry));
     }
   }
 
@@ -2617,7 +2719,7 @@ struct ExplicitCASModuleLoader::Implementation {
 
   llvm::Expected<std::unique_ptr<llvm::MemoryBuffer>>
   loadModuleFromPath(StringRef Path, DiagnosticEngine &Diags) {
-    for (auto &Deps : ExplicitModuleMap) {
+    for (auto &Deps : *ExplicitModuleMap) {
       if (Deps.second.modulePath == Path) {
         if (!Deps.second.moduleCacheKey)
           return nullptr;
@@ -2630,17 +2732,24 @@ struct ExplicitCASModuleLoader::Implementation {
   }
 };
 
-ExplicitCASModuleLoader::ExplicitCASModuleLoader(ASTContext &ctx,
-                                                 llvm::cas::ObjectStore &CAS,
-                                                 llvm::cas::ActionCache &cache,
-                                                 DependencyTracker *tracker,
-                                                 ModuleLoadingMode loadMode,
-                                                 bool IgnoreSwiftSourceInfoFile)
+ExplicitCASModuleLoader::ExplicitCASModuleLoader(
+    ASTContext &ctx, llvm::cas::ObjectStore &CAS, llvm::cas::ActionCache &cache,
+    DependencyTracker *tracker, ModuleLoadingMode loadMode,
+    bool IgnoreSwiftSourceInfoFile,
+    std::unique_ptr<ExplicitSwiftModuleMap> ExplicitModuleMap,
+    std::unique_ptr<ExplicitClangModuleMap> ExplicitClangModuleMap)
     : SerializedModuleLoaderBase(ctx, tracker, loadMode,
                                  IgnoreSwiftSourceInfoFile),
-      Impl(*new Implementation(ctx, CAS, cache)) {}
+      Impl(*new Implementation(ctx, CAS, cache, std::move(ExplicitModuleMap),
+                               std::move(ExplicitClangModuleMap))) {}
 
 ExplicitCASModuleLoader::~ExplicitCASModuleLoader() { delete &Impl; }
+ExplicitSwiftModuleMap *ExplicitCASModuleLoader::getExplicitSwiftModuleMap() {
+  return Impl.ExplicitModuleMap.get();
+}
+ExplicitClangModuleMap *ExplicitCASModuleLoader::getExplicitClangModuleMap() {
+  return Impl.ExplicitClangModuleMap.get();
+}
 
 bool ExplicitCASModuleLoader::findModule(
     ImportPath::Element ModuleID, SmallVectorImpl<char> *ModuleInterfacePath,
@@ -2649,7 +2758,8 @@ bool ExplicitCASModuleLoader::findModule(
     std::unique_ptr<llvm::MemoryBuffer> *ModuleDocBuffer,
     std::unique_ptr<llvm::MemoryBuffer> *ModuleSourceInfoBuffer,
     std::string *CacheKey, bool IsCanImportLookup,
-    bool IsTestableDependencyLookup, bool &IsFramework, bool &IsSystemModule) {
+    bool IsTestableDependencyLookup, bool &IsFramework, bool &IsSystemModule,
+    bool isSourceCanImport) {
   // Find a module with an actual, physical name on disk, in case
   // -module-alias is used (otherwise same).
   //
@@ -2658,10 +2768,10 @@ bool ExplicitCASModuleLoader::findModule(
   // searched.
   StringRef moduleName = Ctx.getRealModuleName(ModuleID.Item).str();
 
-  auto it = Impl.ExplicitModuleMap.find(moduleName);
+  auto it = Impl.ExplicitModuleMap->find(moduleName);
   // If no explicit module path is given matches the name, return with an
   // error code.
-  if (it == Impl.ExplicitModuleMap.end()) {
+  if (it == Impl.ExplicitModuleMap->end()) {
     return false;
   }
   auto &moduleInfo = it->getValue();
@@ -2714,7 +2824,7 @@ std::error_code ExplicitCASModuleLoader::findModuleFilesInDirectory(
 
 bool ExplicitCASModuleLoader::canImportModule(
     ImportPath::Module path, SourceLoc loc, ModuleVersionInfo *versionInfo,
-    bool isTestableDependencyLookup) {
+    bool isTestableDependencyLookup, bool isSourceCanImport) {
   // FIXME: Swift submodules?
   if (path.hasSubmodule())
     return false;
@@ -2725,10 +2835,10 @@ bool ExplicitCASModuleLoader::canImportModule(
   // Foo=Bar' maps Foo appearing in source files, e.g. 'import Foo', to the real
   // module name Bar (on-disk name), which should be searched for loading.
   StringRef moduleName = Ctx.getRealModuleName(mID.Item).str();
-  auto it = Impl.ExplicitModuleMap.find(moduleName);
+  auto it = Impl.ExplicitModuleMap->find(moduleName);
   // If no provided explicit module matches the name, then it cannot be
   // imported.
-  if (it == Impl.ExplicitModuleMap.end()) {
+  if (it == Impl.ExplicitModuleMap->end()) {
     return false;
   }
 
@@ -2756,42 +2866,30 @@ bool ExplicitCASModuleLoader::canImportModule(
 
 void ExplicitCASModuleLoader::collectVisibleTopLevelModuleNames(
     SmallVectorImpl<Identifier> &names) const {
-  for (auto &entry : Impl.ExplicitModuleMap) {
+  for (auto &entry : *Impl.ExplicitModuleMap) {
     names.push_back(Ctx.getIdentifier(entry.getKey()));
   }
-}
-
-void ExplicitCASModuleLoader::addExplicitModulePath(StringRef name,
-                                                    std::string path) {
-  // This is used by LLDB to discover the paths to dependencies of binary Swift
-  // modules. Only do this if path exists in CAS, since there are use-cases
-  // where a binary Swift module produced on a different machine is provided and
-  // replacements for its dependencies are provided via the explicit module map.
-  auto ID = Impl.CAS.parseID(path);
-  if (!ID)
-    return llvm::consumeError(ID.takeError());
-  if (!Impl.CAS.getReference(*ID))
-    return;
-
-  ExplicitSwiftModuleInputInfo entry(path, {}, {}, {});
-  Impl.ExplicitModuleMap.try_emplace(name, std::move(entry));
 }
 
 std::unique_ptr<ExplicitCASModuleLoader> ExplicitCASModuleLoader::create(
     ASTContext &ctx, llvm::cas::ObjectStore &CAS, llvm::cas::ActionCache &cache,
     DependencyTracker *tracker, ModuleLoadingMode loadMode,
-    StringRef ExplicitSwiftModuleMap,
+    StringRef ExplicitSwiftModuleMapPath,
     const llvm::StringMap<std::string> &ExplicitSwiftModuleInputs,
-    bool IgnoreSwiftSourceInfoFile) {
+    bool IgnoreSwiftSourceInfoFile,
+    std::unique_ptr<ExplicitSwiftModuleMap> ExplicitModuleMap,
+    std::unique_ptr<ExplicitClangModuleMap> ExplicitClangModuleMap) {
   auto result =
       std::unique_ptr<ExplicitCASModuleLoader>(new ExplicitCASModuleLoader(
-          ctx, CAS, cache, tracker, loadMode, IgnoreSwiftSourceInfoFile));
+          ctx, CAS, cache, tracker, loadMode, IgnoreSwiftSourceInfoFile,
+          std::move(ExplicitModuleMap), std::move(ExplicitClangModuleMap)));
   auto &Impl = result->Impl;
   // If the explicit module map is given, try parse it.
-  if (!ExplicitSwiftModuleMap.empty()) {
+  if (!ExplicitSwiftModuleMapPath.empty()) {
     // Parse a JSON file to collect explicitly built modules.
-    Impl.parseSwiftExplicitModuleMap(ExplicitSwiftModuleMap);
+    Impl.parseSwiftExplicitModuleMap(ExplicitSwiftModuleMapPath);
   }
+  Impl.setupModuleLoader();
   // If some modules are provided with explicit
   // '-swift-module-file' options, add those as well.
   if (!ExplicitSwiftModuleInputs.empty()) {
@@ -2802,6 +2900,20 @@ std::unique_ptr<ExplicitCASModuleLoader> ExplicitCASModuleLoader::create(
 }
 
 namespace swift::SwiftInterfaceModuleOutputPathResolution {
+static unsigned getCOMInteropCacheState(const LangOptions &langOpts) {
+  if (!langOpts.EnableCOMInterop)
+    return 0;
+
+  assert(langOpts.COMModel && "enabled COM interop requires a model");
+  switch (*langOpts.COMModel) {
+  case LangOptions::COMInteropModel::Microsoft:
+    return 1;
+  case LangOptions::COMInteropModel::CoreFoundation:
+    return 2;
+  }
+  llvm_unreachable("unhandled COM interop model");
+}
+
 /// Construct a key for the .swiftmodule being generated. There is a
 /// balance to be struck here between things that go in the cache key and
 /// things that go in the "up to date" check of the cache entry. We want to
@@ -2815,7 +2927,8 @@ namespace swift::SwiftInterfaceModuleOutputPathResolution {
 static std::string getContextHash(const CompilerInvocation &CI,
                                   const StringRef &interfacePath,
                                   const StringRef &sdkPath,
-                                  const ArgListTy &extraArgs) {
+                                  const ArgListTy &extraArgs,
+                                  llvm::vfs::FileSystem &FS) {
   // When doing dependency scanning for explicit module, use strict context hash
   // to ensure sound module hash.
   bool useStrictCacheHash = CI.getFrontendOptions().RequestedAction ==
@@ -2833,7 +2946,22 @@ static std::string getContextHash(const CompilerInvocation &CI,
           ? CI.getLangOptions().Target
           : getTargetSpecificModuleTriple(CI.getLangOptions().Target);
 
-  std::string sdkBuildVersion = getSDKBuildVersion(sdkPath);
+  // Similarly, include the target variant triple. A zippered target passes the
+  // variant down to Clang as '-darwin-target-variant-triple'. A zippered and a
+  // plain target that share a '-target' therefore depend on different PCMs. If
+  // the variant was absent here, both would also agree on one '.swiftmodule'
+  // path, so the two configurations would share a single file in the module
+  // store that was built against only one of those PCMs.
+  std::string targetVariantStr = "";
+  if (CI.getLangOptions().TargetVariant) {
+    auto targetVariantToHash =
+        useStrictCacheHash
+            ? *CI.getLangOptions().TargetVariant
+            : getTargetSpecificModuleTriple(*CI.getLangOptions().TargetVariant);
+    targetVariantStr = targetVariantToHash.str();
+  }
+
+  std::string sdkBuildVersion = getSDKBuildVersion(sdkPath, FS);
 
   llvm::hash_code H = llvm::hash_combine(
       // Start with the compiler version (which will be either tag names or
@@ -2849,6 +2977,9 @@ static std::string getContextHash(const CompilerInvocation &CI,
 
       // The target triple to hash.
       targetToHash.str(),
+
+      // The target variant to hash.
+      targetVariantStr,
 
       // The SDK path is going to affect how this module is imported, so
       // include it.
@@ -2880,15 +3011,23 @@ static std::string getContextHash(const CompilerInvocation &CI,
       unsigned(CI.getLangOptions().EnableCXXInterop),
 
       // Is Embedded Swift enabled?
-      unsigned(CI.getLangOptions().hasFeature(Feature::Embedded))
-  );
+      unsigned(CI.getLangOptions().hasFeature(Feature::Embedded)),
+
+      // COM model conditions can select different declarations from the same
+      // textual interface.
+      getCOMInteropCacheState(CI.getLangOptions()),
+
+      // Sanitizers are forwarded to interface builds and change both the
+      // serialized SIL (e.g. TSan instrumentation) and the Clang dependencies.
+      CI.getSILOptions().Sanitizers.toRaw());
 
   return llvm::toString(llvm::APInt(64, H), 36, /*Signed=*/false);
 }
 
 void setOutputPath(ResultTy &resolvedOutputPath, const StringRef &moduleName,
                    const StringRef &interfacePath, const StringRef &sdkPath,
-                   const CompilerInvocation &CI, const ArgListTy &extraArgs) {
+                   const CompilerInvocation &CI, const ArgListTy &extraArgs,
+                   llvm::vfs::FileSystem &FS) {
   auto &outputPath = resolvedOutputPath.outputPath;
   outputPath = CI.getClangModuleCachePath();
   auto isPrefixedWith = [interfacePath](StringRef path) {
@@ -2911,7 +3050,7 @@ void setOutputPath(ResultTy &resolvedOutputPath, const StringRef &moduleName,
   llvm::sys::path::append(outputPath, moduleName);
   outputPath.append("-");
   auto hashStart = outputPath.size();
-  outputPath.append(getContextHash(CI, interfacePath, sdkPath, extraArgs));
+  outputPath.append(getContextHash(CI, interfacePath, sdkPath, extraArgs, FS));
   resolvedOutputPath.hash = outputPath.str().substr(hashStart);
   outputPath.append(".");
   auto outExt = file_types::getExtension(file_types::TY_SwiftModuleFile);

@@ -26,7 +26,6 @@
 #include "swift/SIL/SILValue.h"
 #define DEBUG_TYPE "sil-ownership-model-eliminator"
 
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/BlotSetVector.h"
 #include "swift/SIL/DebugUtils.h"
 #include "swift/SIL/Projection.h"
@@ -39,15 +38,9 @@
 #include "swift/SILOptimizer/PassManager/Transforms.h"
 #include "swift/SILOptimizer/Utils/InstOptUtils.h"
 #include "swift/SILOptimizer/Utils/StackNesting.h"
-#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/ErrorHandling.h"
 
 using namespace swift;
-
-// Utility command line argument to dump the module before we eliminate
-// ownership from it.
-static llvm::cl::opt<std::string>
-DumpBefore("sil-dump-before-ome-to-path", llvm::cl::Hidden);
 
 //===----------------------------------------------------------------------===//
 //                               Implementation
@@ -206,6 +199,25 @@ struct OwnershipModelEliminatorVisitor
     eraseInstructionAndRAUW(uoci, uoci->getOperand());
     return true;
   }
+
+  /// In OSSA a non-immortal `raw_pointer_to_ref` produces an owned value.
+  /// Without ownership the reference count has to be incremented explicitly.
+  bool visitRawPointerToRefInst(RawPointerToRefInst *rptr) {
+    if (rptr->isImmortal())
+      return false;
+
+    SILBuilder builder(rptr->getNextInstruction(), builderCtx,
+                       rptr->getDebugScope());
+    builder.createStrongRetain(rptr->getLoc(), rptr,
+                               builder.getDefaultAtomicity());
+    return true;
+  }
+
+  bool visitUncheckedOwnershipInst(UncheckedOwnershipInst *uoi) {
+    eraseInstructionAndRAUW(uoi, uoi->getOperand());
+    return true;
+  }
+
   bool visitUnmanagedRetainValueInst(UnmanagedRetainValueInst *urvi);
   bool visitUnmanagedReleaseValueInst(UnmanagedReleaseValueInst *urvi);
   bool visitUnmanagedAutoreleaseValueInst(UnmanagedAutoreleaseValueInst *uavi);
@@ -251,6 +263,7 @@ struct OwnershipModelEliminatorVisitor
   HANDLE_FORWARDING_INST(Enum)
   HANDLE_FORWARDING_INST(UncheckedEnumData)
   HANDLE_FORWARDING_INST(OpenExistentialRef)
+  HANDLE_FORWARDING_INST(OpenCOMExistential)
   HANDLE_FORWARDING_INST(InitExistentialRef)
   HANDLE_FORWARDING_INST(MarkDependence)
   HANDLE_FORWARDING_INST(DifferentiableFunction)
@@ -320,16 +333,20 @@ bool OwnershipModelEliminatorVisitor::visitStoreBorrowInst(
 }
 
 bool OwnershipModelEliminatorVisitor::visitLoadBorrowInst(LoadBorrowInst *lbi) {
-  // Break down the load borrow into an unqualified load.
-  auto newLoad =
-      withBuilder<SILValue>(lbi, [&](SILBuilder &b, SILLocation loc) {
-        return b.createLoad(loc, lbi->getOperand(),
-                            LoadOwnershipQualifier::Unqualified);
-      });
+  SILValue newValue;
+  if (lbi->hasValueHint()) {
+    newValue = lbi->getValueHint();
+  } else {
+    // Break down the load borrow into an unqualified load.
+    newValue = withBuilder<SILValue>(lbi, [&](SILBuilder &b, SILLocation loc) {
+          return b.createLoad(loc, lbi->getAddress(),
+                              LoadOwnershipQualifier::Unqualified);
+        });
+  }
 
   // Then remove the qualified load and use the unqualified load as the def of
   // all of LI's uses.
-  eraseInstructionAndRAUW(lbi, newLoad);
+  eraseInstructionAndRAUW(lbi, newValue);
   return true;
 }
 
@@ -401,7 +418,8 @@ bool OwnershipModelEliminatorVisitor::visitApplyInst(ApplyInst *ai) {
 
   // Insert destroy_addr for @in_cxx arguments.
   auto fnTy = callee->getType().castTo<SILFunctionType>();
-  SILFunctionConventions fnConv(fnTy, ai->getModule());
+  SILFunctionConventions fnConv(
+      fnTy, SILAddressConventions::forFunction(*ai->getFunction()));
   bool changed = false;
 
   for (int i = fnConv.getSILArgIndexOfFirstParam(),
@@ -466,72 +484,37 @@ bool OwnershipModelEliminatorVisitor::visitUnmanagedAutoreleaseValueInst(
   return true;
 }
 
-// Poison every debug variable associated with \p value.
-static void injectDebugPoison(DestroyValueInst *destroy) {
-  // TODO: SILDebugVariable should define it's key. Until then, we try to be
-  // consistent with IRGen.
-  using StackSlotKey =
-      std::pair<unsigned, std::pair<const SILDebugScope *, StringRef>>;
-  // This DenseSet points to StringRef memory into the debug_value insts.
-  llvm::SmallDenseSet<StackSlotKey> poisonedVars;
-
-  SILValue destroyedValue = destroy->getOperand();
-  for (Operand *use : getDebugUses(destroyedValue)) {
-    auto debugVal = dyn_cast<DebugValueInst>(use->getUser());
-    if (!debugVal || debugVal->poisonRefs())
-      continue;
-
-    const SILDebugScope *scope = debugVal->getDebugScope();
-    auto loc = debugVal->getLoc();
-
-    std::optional<SILDebugVariable> varInfo = debugVal->getVarInfo();
-    if (!varInfo)
-      continue;
-
-    unsigned argNo = varInfo->ArgNo;
-    if (!poisonedVars.insert({argNo, {scope, varInfo->Name}}).second)
-      continue;
-
-    SILBuilder builder(destroy);
-    // The poison DebugValue's DebugLocation must be identical to the original
-    // DebugValue. The DebugScope is used to identify the variable's unique
-    // shadow copy. The SILLocation is used to determine the VarDecl, which is
-    // necessary in some cases to derive a unique variable name.
-    //
-    // This debug location is obviously inconsistent with surrounding code, but
-    // IRGen is responsible for fixing this.
-    builder.setCurrentDebugScope(scope);
-    auto *newDebugVal =
-        builder.createDebugValue(loc, destroyedValue, *varInfo, PoisonRefs);
-    assert(*(newDebugVal->getVarInfo()) == *varInfo && "lost in translation");
-    (void)newDebugVal;
-  }
-}
-
 bool OwnershipModelEliminatorVisitor::visitPartialApplyInst(
     PartialApplyInst *inst) {
   // Escaping closures don't need attention beyond what we already perform.
   if (!inst->isOnStack())
     return false;
-  
-  // A nonescaping closure borrows its captures, but now that we've lowered
-  // those borrows away, we need to make those dependence relationships explicit
-  // so that the optimizer continues respecting them.
+
+  // A nonescaping closure borrows its captures (note that a noncopyable
+  // closure is allowed to also consume its captures), but now
+  // that we've lowered those borrows away, we need to make those dependence
+  // relationships explicit so that the optimizer continues respecting them.
   MarkDependenceInst *firstNewMDI = nullptr;
   auto newValue = withBuilder<SILValue>(inst->getNextInstruction(),
                                         [&](SILBuilder &b, SILLocation loc) {
     SILValue newValue = inst;
-    for (auto op : inst->getArguments()) {
+    for (auto &argOp : inst->getArgumentOperands()) {
+      SILValue op = argOp.get();
       // Trivial types have infinite lifetimes already.
       if (op->getType().isTrivial(*inst->getFunction())) {
-        break;
+        continue;
       }
       // Address operands should already have their dependence marked, since
       // borrowing doesn't model values in memory.
       if (op->getType().isAddress()) {
-        break;
+        continue;
       }
-      
+
+      // In the noncopyable case, consumed captures don't need the
+      // dependence but the borrowed ones still do.
+      if (!inst->contextBorrowsArgument(argOp))
+        continue;
+
       // If this is a nontrivial value argument, insert the mark_dependence.
       auto mdi = b.createMarkDependence(loc, newValue, op,
                                         MarkDependenceKind::Escaping);
@@ -574,7 +557,7 @@ void OwnershipModelEliminatorVisitor::splitDestroy(DestroyValueInst *destroy) {
   auto loc = destroy->getLoc();
   auto operand = destroy->getOperand();
   auto operandTy = operand->getType();
-  NominalTypeDecl *nominalDecl = operandTy.getNominalOrBoundGenericNominal();
+  NominalTypeDecl *nominalDecl = operandTy.getNominalDecl();
 
   if (isa<StructDecl>(nominalDecl)) {
     withBuilder<void>(destroy, [&](SILBuilder &builder, SILLocation loc) {
@@ -650,9 +633,6 @@ bool OwnershipModelEliminatorVisitor::visitDestroyValueInst(
   withBuilder<void>(dvi, [&](SILBuilder &b, SILLocation loc) {
     b.emitDestroyValueOperation(loc, operand);
   });
-  if (dvi->poisonRefs()) {
-    injectDebugPoison(dvi);
-  }
   eraseInstruction(dvi);
   return true;
 }
@@ -832,16 +812,31 @@ static bool stripOwnership(SILFunction &func) {
   func.setOwnershipEliminated();
 
   // Now that we are in non-ossa, create dealloc_stack at partial_apply's
-  // lifetime ends
+  // lifetime ends. If a call consumes the context of a noncopyable closure,
+  // the `dealloc_stack` may need its nesting fixed afterwards, e.g. if the
+  // context is allocated before a stack location that is deallocated after the
+  // call.
+  bool madeChange = false;
   for (auto &it : lifetimeEnds) {
     auto *pai = it.first;
     for (auto *lifetimeEnd : it.second) {
+      // A noncopyable closure's context can be consumed directly by a
+      // `try_apply`, which is a terminator, so the `dealloc_stack` has to
+      // go at the start of every successor block instead.
+      if (auto *term = dyn_cast<TermInst>(lifetimeEnd)) {
+        for (auto *successor : term->getSuccessorBlocks()) {
+          SILBuilderWithScope(successor->begin())
+              .createDeallocStack(lifetimeEnd->getLoc(), pai);
+          madeChange = true;
+        }
+        continue;
+      }
       SILBuilderWithScope(lifetimeEnd->getNextInstruction())
           .createDeallocStack(lifetimeEnd->getLoc(), pai);
+      madeChange = true;
     }
   }
 
-  bool madeChange = false;
   SmallVector<SILInstruction *, 32> createdInsts;
   OwnershipModelEliminatorVisitor visitor(func);
 
@@ -909,55 +904,58 @@ static void prepareSILFunctionForOptimization(ModuleDecl *, SILFunction *f) {
 
 namespace {
 
-struct OwnershipModelEliminator : SILFunctionTransform {
+// The OwnershipModelEliminator must be a module pass because it installs a
+// deserialization handler, which affects all functions in the module.
+// If it would be a function pass, the deserialization handler eliminates
+// ownership in de-serialized functions which might be used by other
+// functions (than the currently optimized) which still require OSSA.
+struct OwnershipModelEliminator : SILModuleTransform {
   OwnershipModelEliminator() {}
 
   void run() override {
-    if (DumpBefore.size()) {
-      getFunction()->dump(DumpBefore.c_str());
-    }
+    for (SILFunction &f : *getModule()) {
+      if (!f.hasOwnership())
+        continue;
 
-    auto *f = getFunction();
-    auto &mod = getFunction()->getModule();
+      // Verify here to make sure ownership is correct before we strip.
+      {
+        // Add a pretty stack trace entry to tell users who see a verification
+        // failure triggered by this verification check that they need to re-run
+        // with -sil-verify-all to actually find the pass that introduced the
+        // verification error.
+        //
+        // DISCUSSION: This occurs due to the crash from the verification
+        // failure happening in the pass itself. This causes us to dump the
+        // SILFunction and emit a msg that this pass (OME) is the culprit. This
+        // is generally correct for most passes, but not for OME since we are
+        // verifying before we have even modified the function to ensure that
+        // all ownership invariants have been respected before we lower
+        // ownership from the function.
+        llvm::PrettyStackTraceString silVerifyAllMsgOnFailure(
+            "Found verification error when verifying before lowering "
+            "ownership. Please re-run with -sil-verify-all to identify the "
+            "actual pass that introduced the verification error.");
+        // The mandatory verification checks linear lifetimes and additional
+        // OSSA invariants, such as borrowed-from and reborrow flags. In
+        // contrast to the SIL verifier, it also runs in compilers built without
+        // assertions.
+        getPassManager()->runVerification(&f);
+      }
 
-    if (!f->hasOwnership())
-      return;
-
-    // Verify here to make sure ownership is correct before we strip.
-    {
-      // Add a pretty stack trace entry to tell users who see a verification
-      // failure triggered by this verification check that they need to re-run
-      // with -sil-verify-all to actually find the pass that introduced the
-      // verification error.
-      //
-      // DISCUSSION: This occurs due to the crash from the verification
-      // failure happening in the pass itself. This causes us to dump the
-      // SILFunction and emit a msg that this pass (OME) is the culprit. This
-      // is generally correct for most passes, but not for OME since we are
-      // verifying before we have even modified the function to ensure that
-      // all ownership invariants have been respected before we lower
-      // ownership from the function.
-      llvm::PrettyStackTraceString silVerifyAllMsgOnFailure(
-          "Found verification error when verifying before lowering "
-          "ownership. Please re-run with -sil-verify-all to identify the "
-          "actual pass that introduced the verification error.");
-      f->verify(getAnalysis<BasicCalleeAnalysis>()->getCalleeCache());
-      getPassManager()->runSwiftFunctionVerification(f);
-    }
-
-    if (stripOwnership(*f)) {
-      auto InvalidKind = SILAnalysis::InvalidationKind::BranchesAndInstructions;
-      invalidateAnalysis(InvalidKind);
+      if (stripOwnership(f)) {
+        auto InvalidKind = SILAnalysis::InvalidationKind::BranchesAndInstructions;
+        invalidateAnalysis(&f, InvalidKind);
+      }
     }
 
     // Register a handler so that all future things we deserialize have ownership stripped.
     using NotificationHandlerTy =
         FunctionBodyDeserializationNotificationHandler;
     std::unique_ptr<DeserializationNotificationHandler> ptr;
-    if (!mod.hasRegisteredDeserializationNotificationHandlerForAllFuncOME()) {
+    if (!getModule()->hasRegisteredDeserializationNotificationHandlerForAllFuncOME()) {
       ptr.reset(new NotificationHandlerTy(prepareSILFunctionForOptimization));
-      mod.registerDeserializationNotificationHandler(std::move(ptr));
-      mod.setRegisteredDeserializationNotificationHandlerForAllFuncOME();
+      getModule()->registerDeserializationNotificationHandler(std::move(ptr));
+      getModule()->setRegisteredDeserializationNotificationHandlerForAllFuncOME();
     }
   }
 };

@@ -18,6 +18,8 @@
 #ifndef SWIFT_SEMA_DERIVEDCONFORMANCE_DERIVEDCONFORMANCE_H
 #define SWIFT_SEMA_DERIVEDCONFORMANCE_DERIVEDCONFORMANCE_H
 
+#include "swift/AST/AvailabilityContext.h"
+#include "swift/AST/AvailabilityQuery.h"
 #include "swift/AST/Builtins.h"
 #include "swift/Basic/LLVM.h"
 #include <utility>
@@ -27,6 +29,7 @@ class AbstractFunctionDecl;
 class AccessorDecl;
 class AssociatedTypeDecl;
 class ASTContext;
+enum class BuiltinDerivedConformanceMacroKind : uint8_t;
 struct ASTNode;
 class CallExpr;
 class CaseStmt;
@@ -408,6 +411,20 @@ public:
                                                      Expr *testExpr,
                                                      Type optionalWrappedType);
 
+  /// Returns a generated guard statement that returns `nil` from a failable
+  /// initializer if the given availability query fails, e.g.
+  /// `guard #available(iOS 10, *) else { return nil }`.
+  static GuardStmt *
+  returnNilIfAvailabilityQueryFailsGuard(ASTContext &C,
+                                         const AvailabilityQuery &query);
+
+  /// Returns a generated guard statement that runs \p exitStmt if the given
+  /// availability query fails, e.g.
+  /// `guard #available(iOS 10, *) else { throw error }`.
+  static GuardStmt *createAvailabilityQueryGuard(ASTContext &C,
+                                                 const AvailabilityQuery &query,
+                                                 Stmt *exitStmt);
+
   // return lhs < rhs
   static GuardStmt *
   returnComparisonIfNotEqualGuard(ASTContext &C, Expr *lhsExpr, Expr *rhsExpr);
@@ -465,6 +482,35 @@ public:
 /// because they involve mutable state.
 bool memberwiseAccessorsRequireActorIsolation(NominalTypeDecl *nominal);
 
+/// Returns the value decl expanded from the macro in `code` in the context of
+/// the \p derived derived conformance for the \p requirement requirement.
+ValueDecl *
+deriveRequirementViaMacro(DerivedConformance &derived, ValueDecl *requirement,
+                          StringRef code,
+                          BuiltinDerivedConformanceMacroKind macroKind);
+
+/// Get a string describing the nominal type we are deriving a conformance
+/// for by producing valid swift syntax.
+std::string getNominalTypeInfoString(DerivedConformance &derived);
+
+/// Returns the availability context in which to check the elements of an enum
+/// that a member derived in \p conformanceDC refers to. \p conformanceDC is
+/// the enum or the extension that declares the conformance.
+AvailabilityContext
+availabilityContextForDerivedMembers(const DeclContext *conformanceDC);
+
+/// Checks whether the case may be reached at runtime. If it can never be
+/// reached, returns false. Otherwise, returns true and appends a query to
+/// \c availabilityQueries for each domain that the case must be checked in at
+/// runtime.
+bool checkAvailabilityForElement(
+    const EnumElementDecl *elt, AvailabilityContext availabilityContext,
+    SmallVectorImpl<AvailabilityQuery> &availabilityQueries);
+
+/// Get a string describing the enum type we are deriving a conformance
+/// for by producing valid swift syntax.
+std::string getEnumTypeInfoString(EnumDecl *decl,
+                                  const DeclContext *conformanceDC);
 } // namespace swift
 
 #endif

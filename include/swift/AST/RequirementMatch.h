@@ -12,7 +12,7 @@
 #ifndef SWIFT_AST_REQUIREMENTMATCH_H
 #define SWIFT_AST_REQUIREMENTMATCH_H
 
-#include "swift/AST/AvailabilityConstraint.h"
+#include "swift/AST/AvailabilityRestriction.h"
 #include "swift/AST/RequirementEnvironment.h"
 #include "swift/AST/Type.h"
 #include "swift/AST/Types.h"
@@ -56,6 +56,10 @@ enum class MatchKind : uint8_t {
   /// The types conflict.
   TypeConflict,
 
+  /// The types would match, but one of them is an implicitly unwrapped
+  /// optional and the other is a regular optional.
+  ImplicitlyUnwrappedOptionalConflict,
+
   /// The witness would match if an additional requirement were met.
   MissingRequirement,
 
@@ -98,13 +102,21 @@ enum class MatchKind : uint8_t {
 
   /// The witness is missing a `@differentiable` attribute from the requirement.
   MissingDifferentiableAttr,
-  
+
   /// The witness did not match because it is an enum case with
   /// associated values.
   EnumCaseWithAssociatedValues,
 
   /// The witness did not match due to _const/non-_const differences.
   CompileTimeLiteralConflict,
+
+  /// The witness did not match because it cannot satisy borrow/mutate
+  /// requirement.
+  BorrowMutateConflict,
+
+  /// The witness did not match because it has lifetime dependencies that do not
+  /// match those of the requirement.
+  LifetimeConflict,
 };
 
 // Describes the kind of optional adjustment performed when
@@ -218,9 +230,6 @@ enum class CheckKind : unsigned {
   /// The witness is less accessible than the requirement.
   Access,
 
-  /// Strict check for access holes making swiftinterface not usable
-  AccessStrict,
-
   /// The witness needs to be @usableFromInline.
   UsableFromInline,
 
@@ -256,7 +265,7 @@ class RequirementCheck {
 
     /// Storage for `CheckKind::Availability`.
     struct {
-      AvailabilityConstraint constraint;
+      AvailabilityRestriction restriction;
       AvailabilityContext requiredContext;
     } Availability;
   };
@@ -268,17 +277,13 @@ public:
     ASSERT(kind != CheckKind::Availability);
   }
 
-  RequirementCheck(CheckKind accessKind, AccessScope requiredAccessScope,
-                   bool forSetter)
-      : Kind(accessKind), Access{requiredAccessScope, forSetter} {
-    ASSERT(accessKind == CheckKind::Access ||
-           accessKind == CheckKind::AccessStrict);
-  }
+  RequirementCheck(AccessScope requiredAccessScope, bool forSetter)
+      : Kind(CheckKind::Access), Access{requiredAccessScope, forSetter} {}
 
-  RequirementCheck(AvailabilityConstraint constraint,
+  RequirementCheck(AvailabilityRestriction restriction,
                    AvailabilityContext requiredContext)
       : Kind(CheckKind::Availability),
-        Availability{constraint, requiredContext} {}
+        Availability{restriction, requiredContext} {}
 
   CheckKind getKind() const { return Kind; }
 
@@ -291,22 +296,22 @@ public:
   /// True if the witness is less available than the requirement.
   bool isLessAvailable() const {
     return (Kind == CheckKind::Availability)
-               ? !Availability.constraint.isUnavailable()
+               ? !Availability.restriction.isUnavailable()
                : false;
   }
 
   /// The required access scope for checks that failed due to the witness being
   /// less accessible than the requirement.
   AccessScope getRequiredAccessScope() const {
-    ASSERT(Kind == CheckKind::Access || Kind == CheckKind::AccessStrict);
+    ASSERT(Kind == CheckKind::Access);
     return Access.requiredScope;
   }
 
-  /// The availability constraint that would fail if the witness were accessed
+  /// The availability restriction that would fail if the witness were accessed
   /// from contexts in which the requirement is available.
-  AvailabilityConstraint getAvailabilityConstraint() const {
+  AvailabilityRestriction getAvailabilityRestriction() const {
     ASSERT(Kind == CheckKind::Availability);
-    return Availability.constraint;
+    return Availability.restriction;
   }
 
   /// The required availability range for checks that failed due to the witness
@@ -370,6 +375,11 @@ struct RequirementMatch {
   /// Requirement not met.
   std::optional<Requirement> MissingRequirement;
 
+  /// For \c MatchKind::ImplicitlyUnwrappedOptionalConflict, the index of the
+  /// parameter whose implicit unwrapping differs. If this is \c std::nullopt,
+  /// the difference is in the value type or the result type instead.
+  std::optional<unsigned> IUOConflictParamIndex;
+
   /// Unmet attribute from the requirement.
   const DeclAttribute *UnmetAttribute = nullptr;
 
@@ -401,6 +411,7 @@ struct RequirementMatch {
     case MatchKind::Circularity:
     case MatchKind::KindConflict:
     case MatchKind::TypeConflict:
+    case MatchKind::ImplicitlyUnwrappedOptionalConflict:
     case MatchKind::MissingRequirement:
     case MatchKind::StaticNonStaticConflict:
     case MatchKind::CompileTimeLiteralConflict:
@@ -417,6 +428,8 @@ struct RequirementMatch {
     case MatchKind::NonObjC:
     case MatchKind::MissingDifferentiableAttr:
     case MatchKind::EnumCaseWithAssociatedValues:
+    case MatchKind::BorrowMutateConflict:
+    case MatchKind::LifetimeConflict:
       return false;
     }
 
@@ -438,6 +451,7 @@ struct RequirementMatch {
     case MatchKind::Circularity:
     case MatchKind::KindConflict:
     case MatchKind::TypeConflict:
+    case MatchKind::ImplicitlyUnwrappedOptionalConflict:
     case MatchKind::MissingRequirement:
     case MatchKind::StaticNonStaticConflict:
     case MatchKind::CompileTimeLiteralConflict:
@@ -454,6 +468,8 @@ struct RequirementMatch {
     case MatchKind::NonObjC:
     case MatchKind::MissingDifferentiableAttr:
     case MatchKind::EnumCaseWithAssociatedValues:
+    case MatchKind::BorrowMutateConflict:
+    case MatchKind::LifetimeConflict:
       return false;
     }
 
@@ -468,6 +484,7 @@ struct RequirementMatch {
     case MatchKind::RequiresNonSendable:
     case MatchKind::RenamedMatch:
     case MatchKind::TypeConflict:
+    case MatchKind::ImplicitlyUnwrappedOptionalConflict:
     case MatchKind::MissingRequirement:
     case MatchKind::OptionalityConflict:
       return true;
@@ -490,6 +507,8 @@ struct RequirementMatch {
     case MatchKind::NonObjC:
     case MatchKind::MissingDifferentiableAttr:
     case MatchKind::EnumCaseWithAssociatedValues:
+    case MatchKind::BorrowMutateConflict:
+    case MatchKind::LifetimeConflict:
       return false;
     }
 

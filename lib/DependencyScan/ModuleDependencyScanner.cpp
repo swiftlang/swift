@@ -15,27 +15,28 @@
 #include "swift/AST/DiagnosticEngine.h"
 #include "swift/AST/DiagnosticSuppression.h"
 #include "swift/AST/DiagnosticsCommon.h"
-#include "swift/AST/DiagnosticsFrontend.h"
 #include "swift/AST/DiagnosticsSema.h"
 #include "swift/AST/ModuleDependencies.h"
 #include "swift/AST/ModuleLoader.h"
 #include "swift/AST/PluginLoader.h"
 #include "swift/AST/SourceFile.h"
-#include "swift/AST/TypeCheckRequests.h"
-#include "swift/Basic/Assertions.h"
-#include "swift/Basic/Defer.h"
 #include "swift/Basic/FileTypes.h"
 #include "swift/Basic/PrettyStackTrace.h"
+#include "swift/Basic/Statistic.h"
 #include "swift/ClangImporter/ClangImporter.h"
-#include "swift/Frontend/CompileJobCacheKey.h"
 #include "swift/Frontend/ModuleInterfaceLoader.h"
 #include "swift/Serialization/ScanningLoaders.h"
 #include "swift/Serialization/SerializedModuleLoader.h"
 #include "swift/Subsystems.h"
+#include "clang/Basic/DiagnosticOptions.h"
 #include "clang/CAS/IncludeTree.h"
+#include "clang/DependencyScanning/DependencyScanningUtils.h"
+#include "clang/DependencyScanning/DependencyScanningWorker.h"
 #include "clang/Frontend/CompilerInstance.h"
+#include "clang/Frontend/TextDiagnosticPrinter.h"
+#include "clang/Lex/HeaderSearchOptions.h"
 #include "llvm/ADT/IntrusiveRefCntPtr.h"
-#include "llvm/ADT/SetOperations.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/CAS/CASProvidingFileSystem.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/MemoryBuffer.h"
@@ -44,9 +45,7 @@
 #include "llvm/Support/Threading.h"
 #include "llvm/Support/VersionTuple.h"
 #include "llvm/Support/VirtualFileSystem.h"
-#include "llvm/Support/VirtualOutputBackend.h"
 #include "llvm/Support/VirtualOutputBackends.h"
-#include "llvm/Support/VirtualOutputFile.h"
 #include "llvm/Support/raw_ostream.h"
 #include <algorithm>
 #include <optional>
@@ -119,18 +118,25 @@ static bool isSwiftDependencyKind(ModuleDependencyKind Kind) {
 static std::string
 computeClangWorkingDirectory(const std::vector<std::string> &commandLineArgs,
                              const ASTContext &ctx) {
+  auto currentWorkingDirectory = [&ctx]() -> std::string {
+    if (auto cwd =
+            ctx.SourceMgr.getFileSystem()->getCurrentWorkingDirectory())
+      return *cwd;
+    ctx.Diags.diagnose(SourceLoc(), diag::clang_dependency_scan_error,
+                       "Could not determine current working directory");
+    return std::string();
+  };
+
   std::string workingDir;
   auto clangWorkingDirPos = std::find(
       commandLineArgs.rbegin(), commandLineArgs.rend(), "-working-directory");
   if (clangWorkingDirPos == commandLineArgs.rend())
-    workingDir =
-        ctx.SourceMgr.getFileSystem()->getCurrentWorkingDirectory().get();
+    workingDir = currentWorkingDirectory();
   else {
     if (clangWorkingDirPos - 1 == commandLineArgs.rend()) {
       ctx.Diags.diagnose(SourceLoc(), diag::clang_dependency_scan_error,
                          "Missing '-working-directory' argument");
-      workingDir =
-          ctx.SourceMgr.getFileSystem()->getCurrentWorkingDirectory().get();
+      workingDir = currentWorkingDirectory();
     } else
       workingDir = *(clangWorkingDirPos - 1);
   }
@@ -138,8 +144,8 @@ computeClangWorkingDirectory(const std::vector<std::string> &commandLineArgs,
 }
 
 std::string ModuleDependencyScanner::clangModuleOutputPathLookup(
-    const clang::tooling::dependencies::ModuleDeps &clangDeps,
-    clang::tooling::dependencies::ModuleOutputKind moduleOutputKind) const {
+    const clang::dependencies::ModuleDeps &clangDeps,
+    clang::dependencies::ModuleOutputKind moduleOutputKind) const {
   llvm::SmallString<128> outputPath(ModuleOutputPath);
   if (clangDeps.IsInStableDirectories)
     outputPath = SDKModuleOutputPath;
@@ -159,23 +165,36 @@ std::string ModuleDependencyScanner::clangModuleOutputPathLookup(
   llvm::sys::path::append(outputPath, clangDeps.ID.ModuleName + "-" +
                                           clangDeps.ID.ContextHash);
   switch (moduleOutputKind) {
-  case clang::tooling::dependencies::ModuleOutputKind::ModuleFile:
+  case clang::dependencies::ModuleOutputKind::ModuleFile:
     llvm::sys::path::replace_extension(
         outputPath, getExtension(swift::file_types::TY_ClangModuleFile));
     break;
-  case clang::tooling::dependencies::ModuleOutputKind::DependencyFile:
+  case clang::dependencies::ModuleOutputKind::DependencyFile:
     llvm::sys::path::replace_extension(
         outputPath, getExtension(swift::file_types::TY_Dependencies));
     break;
-  case clang::tooling::dependencies::ModuleOutputKind::DependencyTargets:
+  case clang::dependencies::ModuleOutputKind::DependencyTargets:
     return clangDeps.ID.ModuleName + "-" + clangDeps.ID.ContextHash;
-  case clang::tooling::dependencies::ModuleOutputKind::
+  case clang::dependencies::ModuleOutputKind::
       DiagnosticSerializationFile:
     llvm::sys::path::replace_extension(
         outputPath, getExtension(swift::file_types::TY_SerializedDiagnostics));
     break;
   }
   return outputPath.str().str();
+}
+
+/// The clang system VFS overlay created by ClangImporter (see
+/// ClangImporter::getClangSystemOverlayFile) is a virtual in-memory file that
+/// does not exist on disk, so exclude it from any list of paths that is
+/// expected to name only files that build systems can track or validate:
+/// the Clang dependency scanner reports every -ivfsoverlay file as a file
+/// dependency, and the -vfsoverlay options forwarded to the swift frontend
+/// are similarly filtered to drop entries that clang cannot re-read.
+static void filterClangSystemVFSOverlay(std::vector<std::string> &files,
+                                         const SearchPathOptions &Opts) {
+  std::string overlay = ClangImporter::getClangSystemOverlayFile(Opts);
+  llvm::erase(files, overlay);
 }
 
 static std::vector<std::string> inputSpecificClangScannerCommand(
@@ -193,21 +212,140 @@ static std::vector<std::string> inputSpecificClangScannerCommand(
   return result;
 }
 
-static llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem>
-getClangScanningFS(SwiftDependencyScanningService &service,
-                   std::shared_ptr<llvm::cas::ObjectStore> cas,
-                   ASTContext &ctx) {
-  auto *importer = static_cast<ClangImporter *>(ctx.getClangModuleLoader());
-  // Dependency scanner needs to create its own file system per worker.
-  auto fs = ClangImporter::computeClangImporterFileSystem(
-      ctx, importer->getClangFileMapping(),
-      llvm::vfs::createPhysicalFileSystem(), true,
-      [&](StringRef str) { return service.save(str); });
+namespace {
+/// Aggregates the results of a stream of by-name Clang module queries into
+/// result containers shared by all workers.
+///
+/// Clang reports a query's results before the query can still fail, so they
+/// are buffered in queryModuleDeps and queryVisibleModules, and folded into
+/// discoveredDependencyInfos and visibleModules only once finishQuery reports
+/// success.
+///
+/// Each drainClangModuleQueries call creates its own consumer, so the buffers
+/// need no synchronization. The shared containers are updated under
+/// resultAccessLock.
+class AggregatingDependencyConsumer
+    : public clang::dependencies::DependencyConsumer {
+  const llvm::DenseSet<clang::dependencies::ModuleID> &alreadySeen;
+  llvm::StringMap<clang::dependencies::ModuleDeps> &discoveredDependencyInfos;
+  llvm::StringMap<std::vector<std::string>> &visibleModules;
+  std::mutex &resultAccessLock;
+  std::function<void(StringRef, bool)> onFinishQuery;
 
-  if (cas)
-    return llvm::cas::createCASProvidingFileSystem(cas, fs);
-  return fs;
-}
+  // Results of the current query.
+  std::vector<clang::dependencies::ModuleDeps> queryModuleDeps;
+  std::vector<std::string> queryVisibleModules;
+
+public:
+  AggregatingDependencyConsumer(
+      const llvm::DenseSet<clang::dependencies::ModuleID> &alreadySeen,
+      llvm::StringMap<clang::dependencies::ModuleDeps>
+          &discoveredDependencyInfos,
+      llvm::StringMap<std::vector<std::string>> &visibleModules,
+      std::mutex &resultAccessLock,
+      std::function<void(StringRef, bool)> onFinishQuery)
+      : alreadySeen(alreadySeen),
+        discoveredDependencyInfos(discoveredDependencyInfos),
+        visibleModules(visibleModules), resultAccessLock(resultAccessLock),
+        onFinishQuery(std::move(onFinishQuery)) {}
+
+  // A clang module lookup only needs to record the module graph and the visible
+  // modules.
+  void
+  handleDependencyOutputOpts(const clang::DependencyOutputOptions &) override {}
+  void handleFileDependency(StringRef) override {}
+  void handlePrebuiltModuleDependency(
+      clang::dependencies::PrebuiltModuleDep) override {}
+  void handleDirectModuleDependency(clang::dependencies::ModuleID) override {}
+  void handleContextHash(std::string) override {}
+
+  void handleModuleDependency(clang::dependencies::ModuleDeps deps) override {
+    if (!alreadySeen.contains(deps.ID))
+      queryModuleDeps.push_back(std::move(deps));
+  }
+  void handleVisibleModule(std::string moduleName) override {
+    queryVisibleModules.push_back(std::move(moduleName));
+  }
+
+  void finishQuery(StringRef moduleName, bool success) override {
+    if (success) {
+      std::lock_guard<std::mutex> guard(resultAccessLock);
+      for (auto &deps : queryModuleDeps) {
+        // Copy the name out before moving from deps.
+        std::string depName = deps.ID.ModuleName;
+        discoveredDependencyInfos.try_emplace(depName, std::move(deps));
+      }
+      visibleModules.insert_or_assign(moduleName,
+                                      std::move(queryVisibleModules));
+    }
+    queryModuleDeps.clear();
+    queryVisibleModules.clear();
+    onFinishQuery(moduleName, success);
+  }
+};
+
+/// A fixed list of module names that workers take from concurrently. Each
+/// name is handed out exactly once.
+class ConcurrentModuleNameQueue {
+  std::vector<std::string> names;
+  std::atomic<size_t> next{0};
+
+public:
+  explicit ConcurrentModuleNameQueue(std::vector<std::string> names)
+      : names(std::move(names)) {}
+
+  size_t size() const { return names.size(); }
+
+  std::optional<std::string> pop() {
+    size_t index = next.fetch_add(1);
+    if (index >= names.size())
+      return std::nullopt;
+    // Nobody else reads names[index] once it has been handed out.
+    return std::move(names[index]);
+  }
+};
+
+/// Captures the Clang scanner's diagnostics as text, and reports the text of
+/// each failed by-name query through Swift's diagnostic engine.
+///
+/// FIXME: Consider reporting each Clang diagnostic directly through the
+/// worker's DiagnosticEngine instead of capturing them as text.
+class ClangScanDiagnosticCapture {
+  DiagnosticEngine &diags;
+  std::string buffer;
+  llvm::raw_string_ostream bufferOS{buffer};
+  std::unique_ptr<clang::DiagnosticOptions> diagOpts;
+  clang::TextDiagnosticPrinter printer;
+
+public:
+  ClangScanDiagnosticCapture(DiagnosticEngine &diags,
+                             ArrayRef<std::string> commandLine)
+      : diags(diags),
+        diagOpts(clang::dependencies::createScanningDiagOptions(commandLine)),
+        printer(bufferOS, *diagOpts) {}
+
+  clang::DiagnosticConsumer &getConsumer() { return printer; }
+
+  /// Report the diagnostics of a query if it failed, then clear them.
+  void finishQuery(StringRef moduleName, bool success) {
+    // Empty messages are cached clang loadModule failures whose diagnostic
+    // was already reported on the first lookup.
+    if (!success && !buffer.empty() &&
+        buffer.find("fatal error: module '" + moduleName.str() +
+                    "' not found") == std::string::npos)
+      diags.diagnose(SourceLoc(), diag::clang_dependency_scan_error, buffer);
+    buffer.clear();
+  }
+
+  /// Report the diagnostics left after a failed scan. They come from setting up
+  /// the compiler instance, before any query ran, so no module name is
+  /// associated with them.
+  void finishScan(bool success) {
+    if (!success && !buffer.empty())
+      diags.diagnose(SourceLoc(), diag::clang_dependency_scan_error, buffer);
+  }
+};
+} // namespace
 
 ModuleDependencyScanningWorker::ModuleDependencyScanningWorker(
     SwiftDependencyScanningService &globalScanningService,
@@ -220,15 +358,19 @@ ModuleDependencyScanningWorker::ModuleDependencyScanningWorker(
     llvm::PrefixMapper *Mapper)
     : workerCompilerInvocation(
           std::make_unique<CompilerInvocation>(ScanCompilerInvocation)),
-      clangScanningTool(
-          *globalScanningService.ClangScanningService,
-          getClangScanningFS(globalScanningService, CAS, ScanASTContext)),
-      CAS(CAS), ActionCache(ActionCache),
-      diagnosticReporter(DiagnosticReporter) {
+      workerSourceMgr(ScanASTContext.SourceMgr.getFileSystem()), CAS(CAS),
+      ActionCache(ActionCache), diagnosticReporter(DiagnosticReporter) {
+  assert(globalScanningService.ClangScanningService->getCAS() == CAS &&
+         "Need to be the same CAS instance");
+  assert(globalScanningService.ClangScanningService->getActionCache() ==
+             ActionCache &&
+         "Need to be the same ActionCache instance");
+
   // Instantiate a worker-specific diagnostic engine and copy over
   // the scanner's diagnostic consumers (expected to be thread-safe).
-  workerDiagnosticEngine = std::make_unique<DiagnosticEngine>(ScanASTContext.SourceMgr);
-  for (auto &scannerDiagConsumer : DiagnosticReporter.Diagnostics.getConsumers())
+  workerDiagnosticEngine = std::make_unique<DiagnosticEngine>(workerSourceMgr);
+  for (auto &scannerDiagConsumer :
+       DiagnosticReporter.Diagnostics.getConsumers())
     workerDiagnosticEngine->addConsumer(*scannerDiagConsumer);
 
   workerASTContext = std::unique_ptr<ASTContext>(
@@ -240,13 +382,13 @@ ModuleDependencyScanningWorker::ModuleDependencyScanningWorker(
                       workerCompilerInvocation->getSymbolGraphOptions(),
                       workerCompilerInvocation->getCASOptions(),
                       workerCompilerInvocation->getSerializationOptions(),
-                      ScanASTContext.SourceMgr, *workerDiagnosticEngine,
-                      workerCompilerInvocation->getSDKInfo()));
+                      workerSourceMgr, *workerDiagnosticEngine));
 
   scanningASTDelegate = std::make_unique<InterfaceSubContextDelegateImpl>(
       workerASTContext->SourceMgr, workerDiagnosticEngine.get(),
       workerASTContext->SearchPathOpts, workerASTContext->LangOpts,
       workerASTContext->ClangImporterOpts, workerASTContext->CASOpts,
+      workerASTContext->SILOpts,
       workerCompilerInvocation->getFrontendOptions(),
       /* buildModuleCacheDirIfAbsent */ false,
       getModuleCachePathFromClang(
@@ -259,7 +401,8 @@ ModuleDependencyScanningWorker::ModuleDependencyScanningWorker(
       workerCompilerInvocation->getFrontendOptions()
           .SerializeModuleInterfaceDependencyHashes,
       workerCompilerInvocation->getFrontendOptions()
-          .shouldTrackSystemDependencies()
+          .shouldTrackSystemDependencies(),
+      CAS, ActionCache
       );
 
   auto loader = std::make_unique<PluginLoader>(
@@ -301,15 +444,33 @@ ModuleDependencyScanningWorker::ModuleDependencyScanningWorker(
       workerCompilerInvocation->getSearchPathOptions().ModuleLoadMode,
       *scanningASTDelegate, swiftModuleClangCC1CommandLineArgs,
       workerCompilerInvocation->getSearchPathOptions().ExplicitSwiftModuleInputs);
-}
 
-llvm::Error ModuleDependencyScanningWorker::initializeClangScanningTool() {
-  return clangScanningTool.initializeCompilerInstanceWithContext(
-      clangScanningWorkingDirectoryPath, clangScanningModuleCommandLineArgs);
-}
+  // The VFS that is specific to the invocation. It will be overlayed over the
+  // global scan service VFS.
+  auto LocalClangScanVFS =
+      [&]() -> llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> {
+    CASOptions &CASOpts = workerCompilerInvocation->getCASOptions();
+    if (!CAS || CASOpts.DepscanCASFileSystemRootID.empty())
+      return nullptr;
 
-llvm::Error ModuleDependencyScanningWorker::finalizeClangScanningTool() {
-  return clangScanningTool.finalizeCompilerInstanceWithContext();
+    auto reportError = [&](llvm::Error &&E)
+        -> llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> {
+      workerDiagnosticEngine->diagnose(SourceLoc(),
+                                       diag::clang_dependency_scan_error,
+                                       llvm::toString(std::move(E)));
+      return nullptr;
+    };
+    auto ID = CAS->parseID(CASOpts.DepscanCASFileSystemRootID);
+    if (!ID)
+      return reportError(ID.takeError());
+    auto CASFS = llvm::cas::createCASFileSystem(CAS, *ID);
+    if (!CASFS)
+      return reportError(CASFS.takeError());
+    return std::move(*CASFS);
+  }();
+
+  clangScanningTool = std::make_unique<clang::tooling::DependencyScanningTool>(
+      *globalScanningService.ClangScanningService, LocalClangScanVFS);
 }
 
 SwiftModuleScannerQueryResult
@@ -320,69 +481,160 @@ ModuleDependencyScanningWorker::scanFilesystemForSwiftModuleDependency(
                                                      isTestableImport);
 }
 
-std::optional<clang::tooling::dependencies::TranslationUnitDeps>
-ModuleDependencyScanningWorker::scanFilesystemForClangModuleDependency(
-    Identifier moduleName, LookupModuleOutputCallback lookupModuleOutput,
-    const llvm::DenseSet<clang::tooling::dependencies::ModuleID>
-        &alreadySeenModules) {
-  diagnosticReporter.registerNamedClangModuleQuery();
-  auto clangModuleDependencies =
-      clangScanningTool.computeDependenciesByNameWithContext(
-          moduleName.str(), alreadySeenModules, lookupModuleOutput);
-  if (!clangModuleDependencies) {
-    llvm::handleAllErrors(
-        clangModuleDependencies.takeError(),
-        [this, &moduleName](const llvm::StringError &E) {
-          auto &message = E.getMessage();
-          if (message.find("fatal error: module '" + moduleName.str().str() +
-                           "' not found") == std::string::npos)
-            workerDiagnosticEngine->diagnose(
-                SourceLoc(), diag::clang_dependency_scan_error, message);
-        });
+bool ModuleDependencyScanningWorker::checkClangCompilerInstanceSetup(
+    LookupModuleOutputCallback lookupModuleCallback) {
+  ClangScanDiagnosticCapture diagCapture(*workerDiagnosticEngine,
+                                         clangScanningModuleCommandLineArgs);
+  auto controller =
+      clangScanningTool->createActionController(lookupModuleCallback);
+
+  // No query runs, so the consumer receives nothing. It keeps a reference to
+  // the set of already-seen modules, so the set must outlive it.
+  llvm::DenseSet<clang::dependencies::ModuleID> noSeenModules;
+  clang::dependencies::FullDependencyConsumer depConsumer(noSeenModules);
+
+  // With no names, getByNameDependencies sets up the compiler instance and
+  // returns without running a query.
+  auto noModuleNames = []() -> std::optional<std::string> {
     return std::nullopt;
-  }
-  return clangModuleDependencies.get();
+  };
+
+  bool success = clangScanningTool->getByNameDependencies(
+      clangScanningWorkingDirectoryPath, clangScanningModuleCommandLineArgs,
+      diagCapture.getConsumer(), *controller, noModuleNames, depConsumer);
+  diagCapture.finishScan(success);
+  return success;
 }
 
-std::optional<clang::tooling::dependencies::TranslationUnitDeps>
+bool ModuleDependencyScanningWorker::drainClangModuleQueries(
+    GetNextNameCallback getNextModuleName,
+    LookupModuleOutputCallback lookupModuleCallback,
+    const llvm::DenseSet<clang::dependencies::ModuleID> &alreadySeenModules,
+    llvm::StringMap<clang::dependencies::ModuleDeps> &discoveredDependencyInfos,
+    llvm::StringMap<std::vector<std::string>> &visibleModules,
+    std::mutex &resultAccessLock) {
+  ClangScanDiagnosticCapture diagCapture(*workerDiagnosticEngine,
+                                         clangScanningModuleCommandLineArgs);
+
+  auto controller =
+      clangScanningTool->createActionController(lookupModuleCallback);
+
+  AggregatingDependencyConsumer depConsumer(
+      alreadySeenModules, discoveredDependencyInfos, visibleModules,
+      resultAccessLock, [&](StringRef moduleName, bool success) {
+        diagCapture.finishQuery(moduleName, success);
+      });
+
+  // The by-name API is a drain: it pulls names from the callback
+  // getNextModuleName until the names are exhausted, reusing one Clang
+  // compiler instance for all of them.
+  bool success = clangScanningTool->getByNameDependencies(
+      clangScanningWorkingDirectoryPath, clangScanningModuleCommandLineArgs,
+      diagCapture.getConsumer(), *controller, getNextModuleName, depConsumer);
+
+  // The compiler instance setup should be checked already. This check catches
+  // the rare situation where the setup succeeded when the scanner was created
+  // but fails later.
+  diagCapture.finishScan(success);
+  return success;
+}
+
+std::optional<clang::dependencies::TranslationUnitDeps>
+ModuleDependencyScanningWorker::scanFilesystemForClangModuleDependency(
+    Identifier moduleName, LookupModuleOutputCallback lookupModuleOutput,
+    const llvm::DenseSet<clang::dependencies::ModuleID> &alreadySeenModules) {
+  diagnosticReporter.registerNamedClangModuleQuery();
+
+  ClangScanDiagnosticCapture diagCapture(*workerDiagnosticEngine,
+                                         clangScanningModuleCommandLineArgs);
+  auto controller =
+      clangScanningTool->createActionController(lookupModuleOutput);
+
+  clang::dependencies::FullDependencyConsumer depConsumer(alreadySeenModules);
+
+  // Hand the clang scanner one name in contrast to sending a stream of names
+  // to the clang scanner. Sending the scanner a single name has the effect of
+  // asking clang to create a new compiler instance for each name it queries.
+  bool delivered = false;
+  auto getNextName = [&]() -> std::optional<std::string> {
+    if (delivered)
+      return std::nullopt;
+    delivered = true;
+    return moduleName.str().str();
+  };
+
+  bool success = clangScanningTool->getByNameDependencies(
+      clangScanningWorkingDirectoryPath, clangScanningModuleCommandLineArgs,
+      diagCapture.getConsumer(), *controller, getNextName, depConsumer);
+  diagCapture.finishQuery(moduleName.str(), success);
+  if (!success)
+    return std::nullopt;
+
+  return depConsumer.takeTranslationUnitDeps();
+}
+
+std::optional<clang::dependencies::TranslationUnitDeps>
 ModuleDependencyScanningWorker::scanHeaderDependenciesOfSwiftModule(
     ModuleDependencyID moduleID,
     std::optional<StringRef> headerPath,
     std::optional<llvm::MemoryBufferRef> sourceBuffer,
     LookupModuleOutputCallback lookupModuleOutput,
-    const llvm::DenseSet<clang::tooling::dependencies::ModuleID>
+    const llvm::DenseSet<clang::dependencies::ModuleID>
        &alreadySeenModules) {
+  // Capture any diagnostics the Clang scanner emits into a string so that we
+  // can surface them through the Swift diagnostic engine on failure. Unlike the
+  // by-name scan, the translation-unit scan reports errors via a diagnostic
+  // consumer rather than returning them as an llvm::Error.
+  std::string errorStr;
+  llvm::raw_string_ostream errorOS(errorStr);
+  clang::DiagnosticOptions diagOpts;
+  clang::TextDiagnosticPrinter diagConsumer(errorOS, diagOpts);
+
   // Scan the specified textual header file and collect its dependencies
-  auto scanHeaderDependencies = [&]()
-      -> llvm::Expected<clang::tooling::dependencies::TranslationUnitDeps> {
-    auto dependencies = clangScanningTool.getTranslationUnitDependencies(
-        inputSpecificClangScannerCommand(clangScanningBaseCommandLineArgs,
-                                         headerPath),
-        clangScanningWorkingDirectoryPath, alreadySeenModules,
-        lookupModuleOutput, sourceBuffer);
-    if (!dependencies)
-      return dependencies.takeError();
-    return dependencies;
-  };
+  auto clangModuleDependencies =
+      clangScanningTool->getTranslationUnitDependencies(
+          inputSpecificClangScannerCommand(clangScanningBaseCommandLineArgs,
+                                           headerPath),
+          clangScanningWorkingDirectoryPath, diagConsumer, alreadySeenModules,
+          lookupModuleOutput, sourceBuffer);
 
   // - If a generated header is provided, scan the generated header.
   // - Textual module dependencies require us to process their bridging header.
   // - Binary module dependnecies may have arbitrary header inputs.
-  auto clangModuleDependencies = scanHeaderDependencies();
   if (!clangModuleDependencies) {
-    auto errorStr = toString(clangModuleDependencies.takeError());
     workerDiagnosticEngine->diagnose(
-        SourceLoc(), diag::clang_header_dependency_scan_error, errorStr);
+        SourceLoc(), diag::clang_header_dependency_scan_error, errorOS.str());
     return std::nullopt;
   }
 
   return *clangModuleDependencies;
 }
 
-template <typename Function, typename... Args>
+llvm::StringMap<std::string>
+ModuleDependencyScanningWorker::findClangModuleMapFiles(
+    ArrayRef<StringRef> moduleNames) {
+  auto controller = clangScanningTool->createActionController(
+      clang::dependencies::CallbackActionController::
+          lookupUnreachableModuleOutput);
+  // Ignore diagnostics here as Clang setup errors were already reported when
+  // the scanner that owns this worker was created.
+  clang::IgnoringDiagConsumer diagConsumer;
+  auto moduleMapFiles = clangScanningTool->getModuleMapsForModules(
+      clangScanningWorkingDirectoryPath, clangScanningModuleCommandLineArgs,
+      diagConsumer, *controller, moduleNames);
+  if (!moduleMapFiles)
+    return {};
+  return std::move(*moduleMapFiles);
+}
+
+template <bool CountLookup, typename Function, typename... Args>
 auto ModuleDependencyScanner::withDependencyScanningWorker(Function &&F,
                                                            Args &&...ArgList) {
-  NumLookups++;
+  // It is not always the case that we need to increment NumLookups,
+  // because it is not necessarily true that a single withDependencyScanningWorker
+  // call maps to a single lookup.
+  if constexpr (CountLookup)
+    NumLookups++;
   auto getWorker = [this]() -> std::unique_ptr<ModuleDependencyScanningWorker> {
     std::lock_guard<std::mutex> guard(WorkersLock);
     // If we have run out of workers, something has gone wrong as we must never
@@ -409,6 +661,16 @@ auto ModuleDependencyScanner::withDependencyScanningWorker(Function &&F,
   auto result = Task();
   releaseWorker(std::move(worker));
   return result;
+}
+
+llvm::StringMap<std::string> ModuleDependencyScanner::findClangModuleMapFiles(
+    ArrayRef<StringRef> moduleNames) {
+  // Count each name as one lookup.
+  NumLookups += moduleNames.size();
+  return withDependencyScanningWorker</*CountLookup=*/false>(
+      [&](ModuleDependencyScanningWorker *ScanningWorker) {
+        return ScanningWorker->findClangModuleMapFiles(moduleNames);
+      });
 }
 
 llvm::Error ModuleDependencyScanningWorker::createCacheKeyForEmbeddedHeader(
@@ -439,7 +701,7 @@ ModuleDependencyScanner::getModuleImportIdentifier(StringRef moduleName) {
 
 SwiftDependencyTracker::SwiftDependencyTracker(
     std::shared_ptr<llvm::cas::ObjectStore> CAS, llvm::PrefixMapper *Mapper,
-    const CompilerInvocation &CI)
+    const CompilerInvocation &CI, ArrayRef<std::string> ExtraFiles)
     : CAS(CAS), Mapper(Mapper) {
   auto &SearchPathOpts = CI.getSearchPathOptions();
 
@@ -469,6 +731,13 @@ SwiftDependencyTracker::SwiftDependencyTracker(
                           "SDKSettings.json");
   addCommonFile(SDKSettingPath);
 
+  // Add SDK version file.
+  SmallString<256> SDKVersionPath;
+  llvm::sys::path::append(SDKVersionPath, SearchPathOpts.getSDKPath(), "System",
+                          "Library", "CoreServices");
+  llvm::sys::path::append(SDKVersionPath, "SystemVersion.plist");
+  addCommonFile(SDKVersionPath);
+
   // Add VFSOverlay file.
   for (auto &Overlay: SearchPathOpts.VFSOverlayFiles)
     addCommonFile(Overlay);
@@ -477,10 +746,28 @@ SwiftDependencyTracker::SwiftDependencyTracker(
   for (auto &File: CI.getFrontendOptions().BlocklistConfigFilePaths)
     addCommonFile(File);
 
+  // Add extra files that are needed at replay time but are not otherwise
+  // named in the Swift invocation (e.g. sanitizer ignorelists auto-injected
+  // by the Clang driver).
+  for (auto &File : ExtraFiles)
+    addCommonFile(File);
+
   // Add access notes.
   StringRef AccessNotePath = CI.getLangOptions().AccessNotesPath;
   if (!AccessNotePath.empty())
     addCommonFile(AccessNotePath);
+
+  // Add localized diagnostic messages.
+  std::string LocalizationPath = CI.getLocalizationPath(*FS);
+  if (!LocalizationPath.empty()) {
+    SmallString<256> LocalizationFile(LocalizationPath);
+    llvm::sys::path::append(LocalizationFile,
+                            CI.getDiagnosticOptions().LocalizationCode);
+    for (StringRef Ext : {".db", ".strings"}) {
+      llvm::sys::path::replace_extension(LocalizationFile, Ext);
+      addCommonFile(LocalizationFile);
+    }
+  }
 }
 
 void SwiftDependencyTracker::startTracking(bool includeCommonDeps) {
@@ -537,29 +824,40 @@ llvm::ErrorOr<std::unique_ptr<ModuleDependencyScanner>>
 ModuleDependencyScanner::create(SwiftDependencyScanningService &service,
                                 CompilerInstance *instance,
                                 ModuleDependenciesCache &cache) {
+  // The workers created below build their file systems from the Clang scanning
+  // service, so it must exist by now.
+  assert(service.hasClangScanningService() &&
+         "dependency scanning service was not set up");
+
   auto scanner =
       std::unique_ptr<ModuleDependencyScanner>(new ModuleDependencyScanner(
           service, cache, instance->getInvocation(), instance->getSILOptions(),
           instance->getASTContext(), *instance->getDependencyTracker(),
-          instance->getSharedCASInstance(), instance->getSharedCacheInstance(),
           instance->getDiags(),
           instance->getInvocation().getFrontendOptions().ParallelDependencyScan,
           instance->getInvocation()
               .getFrontendOptions()
+              .ShareClangCompilerInstance,
+          instance->getInvocation()
+              .getFrontendOptions()
               .EmitDependencyScannerRemarks));
 
-  auto initError = scanner->initializeWorkerClangScanningTool();
-
-  if (initError) {
-    llvm::handleAllErrors(
-        std::move(initError), [&](const llvm::StringError &E) {
-          instance->getDiags().diagnose(
-              SourceLoc(), diag::clang_dependency_scan_error, E.getMessage());
-        });
+  if (!scanner->checkClangCompilerInstanceSetup())
     return std::make_error_code(std::errc::invalid_argument);
-  }
 
   return scanner;
+}
+
+bool ModuleDependencyScanner::checkClangCompilerInstanceSetup() {
+  // The check is not a module lookup, so don't count it as one.
+  return withDependencyScanningWorker</*CountLookup=*/false>(
+      [this](ModuleDependencyScanningWorker *ScanningWorker) {
+        auto lookupModuleOutput = [this](const auto &cd, auto mok) -> auto {
+          return clangModuleOutputPathLookup(cd, mok);
+        };
+        return ScanningWorker->checkClangCompilerInstanceSetup(
+            lookupModuleOutput);
+      });
 }
 
 ModuleDependencyScanner::ModuleDependencyScanner(
@@ -567,33 +865,35 @@ ModuleDependencyScanner::ModuleDependencyScanner(
     ModuleDependenciesCache &Cache,
     const CompilerInvocation &ScanCompilerInvocation,
     const SILOptions &SILOptions, ASTContext &ScanASTContext,
-    swift::DependencyTracker &DependencyTracker,
-    std::shared_ptr<llvm::cas::ObjectStore> CAS,
-    std::shared_ptr<llvm::cas::ActionCache> ActionCache,
-    DiagnosticEngine &Diagnostics, bool ParallelScan,
-    bool EmitScanRemarks)
+    swift::DependencyTracker &DependencyTracker, DiagnosticEngine &Diagnostics,
+    bool ParallelScan, bool ShareClangCompilerInstance, bool EmitScanRemarks)
     : ScanCompilerInvocation(ScanCompilerInvocation),
       ScanASTContext(ScanASTContext),
       ScanDiagnosticReporter(Diagnostics, EmitScanRemarks),
       ModuleOutputPath(ScanCompilerInvocation.getFrontendOptions()
-                       .ExplicitModulesOutputPath),
+                           .ExplicitModulesOutputPath),
       SDKModuleOutputPath(ScanCompilerInvocation.getFrontendOptions()
-                          .ExplicitSDKModulesOutputPath),
+                              .ExplicitSDKModulesOutputPath),
       DependencyCache(Cache),
       NumThreads(ParallelScan
                      ? llvm::hardware_concurrency().compute_thread_count()
                      : 1),
-      ScanningThreadPool(llvm::hardware_concurrency(NumThreads)), CAS(CAS),
-      ActionCache(ActionCache) {
+      ScanningThreadPool(llvm::hardware_concurrency(NumThreads)),
+      CAS(ScanningService.ClangScanningService->getCAS()),
+      ActionCache(ScanningService.ClangScanningService->getActionCache()),
+      ShareClangCompilerInstance(ShareClangCompilerInstance) {
   // Setup prefix mapping.
   auto &ScannerPrefixMapper =
       ScanCompilerInvocation.getSearchPathOptions().ScannerPrefixMapper;
   if (!ScannerPrefixMapper.empty()) {
     PrefixMapper = std::make_unique<llvm::PrefixMapper>();
+    ReversePrefixMapping = std::make_unique<llvm::PrefixMapper>();
     SmallVector<llvm::MappedPrefix, 4> Prefixes;
     llvm::MappedPrefix::transformPairs(ScannerPrefixMapper, Prefixes);
     PrefixMapper->addRange(Prefixes);
     PrefixMapper->sort();
+    ReversePrefixMapping->addInverseRange(Prefixes);
+    ReversePrefixMapping->sort();
   }
 
   if (CAS)
@@ -609,26 +909,7 @@ ModuleDependencyScanner::ModuleDependencyScanner(
         PrefixMapper.get()));
 }
 
-ModuleDependencyScanner::~ModuleDependencyScanner() {
-  auto finError = finalizeWorkerClangScanningTool();
-  assert(!finError && "ClangScanningTool finalization must succeed.");
-}
-
-llvm::Error ModuleDependencyScanner::initializeWorkerClangScanningTool() {
-  for (auto &W : Workers) {
-    if (auto error = W->initializeClangScanningTool())
-      return error;
-  }
-  return llvm::Error::success();
-}
-
-llvm::Error ModuleDependencyScanner::finalizeWorkerClangScanningTool() {
-  for (auto &W : Workers) {
-    if (auto error = W->finalizeClangScanningTool())
-      return error;
-  }
-  return llvm::Error::success();
-}
+ModuleDependencyScanner::~ModuleDependencyScanner() = default;
 
 static std::set<ModuleDependencyID>
 collectBinarySwiftDeps(const ModuleDependenciesCache &cache) {
@@ -672,6 +953,7 @@ ModuleDependencyScanner::getMainModuleDependencyInfo(ModuleDecl *mainModule) {
 
   auto mainDependencies =
       ModuleDependencyInfo::forSwiftSourceModule({}, buildCommands, {}, {}, {});
+  mainDependencies.setLibraryLevel(ScanASTContext.LangOpts.LibraryLevel);
 
   llvm::StringSet<> alreadyAddedModules;
   // Compute Implicit dependencies of the main module
@@ -777,6 +1059,20 @@ ModuleDependencyScanner::getMainModuleDependencyInfo(ModuleDecl *mainModule) {
           }
         });
     mainDependencies.updateCommandLine(buildArgs);
+  }
+
+  // Dependency only imports
+  {
+    for (auto &m : ScanASTContext.SearchPathOpts.DependencyOnlyModuleImports) {
+      // If module is seen, then it is not dependency only, ignore.
+      if (alreadyAddedModules.contains(m))
+        continue;
+
+      mainDependencies.addModuleImport(
+          m,
+          /*isExported=*/false, AccessLevel::Public, &alreadyAddedModules);
+      mainDependencies.addDependencyOnlyImport(m);
+    }
   }
 
   return mainDependencies;
@@ -1201,7 +1497,67 @@ void ModuleDependencyScanner::performClangModuleLookup(
     const ImportStatementInfoMap &unresolvedImportsMap,
     const ImportStatementInfoMap &unresolvedOptionalImportsMap,
     BatchClangModuleLookupResult &result) {
+  llvm::SetVector<StringRef> moduleNames;
+  for (const auto *importsMap :
+       {&unresolvedImportsMap, &unresolvedOptionalImportsMap})
+    for (const auto &imports : llvm::make_second_range(*importsMap))
+      for (const auto &importInfo : imports)
+        moduleNames.insert(importInfo.importIdentifier);
+
   auto seenClangModules = DependencyCache.getAlreadySeenClangModules();
+  if (ShareClangCompilerInstance)
+    performClangModuleLookupSharingCompilerInstances(moduleNames.getArrayRef(),
+                                                     seenClangModules, result);
+  else
+    performClangModuleLookupPerName(moduleNames.getArrayRef(), seenClangModules,
+                                    result);
+}
+
+void ModuleDependencyScanner::performClangModuleLookupSharingCompilerInstances(
+    ArrayRef<StringRef> moduleNames,
+    const llvm::DenseSet<clang::dependencies::ModuleID> &seenClangModules,
+    BatchClangModuleLookupResult &result) {
+  std::mutex resultAccessLock;
+  ConcurrentModuleNameQueue moduleNameQueue(
+      {moduleNames.begin(), moduleNames.end()});
+
+  auto getNextModuleName = [&]() -> std::optional<std::string> {
+    auto moduleName = moduleNameQueue.pop();
+    if (moduleName)
+      ScanDiagnosticReporter.registerNamedClangModuleQuery();
+    return moduleName;
+  };
+
+  auto scanForClangModuleDependencies = [&]() {
+    withDependencyScanningWorker</*CountLookup=*/false>(
+        [&](ModuleDependencyScanningWorker *ScanningWorker) {
+          auto lookupModuleOutput = [this](const auto &cd, auto mok) -> auto {
+            return clangModuleOutputPathLookup(cd, mok);
+          };
+          return ScanningWorker->drainClangModuleQueries(
+              getNextModuleName, lookupModuleOutput, seenClangModules,
+              result.discoveredDependencyInfos, result.visibleModules,
+              resultAccessLock);
+        });
+  };
+
+  // Count each name as one lookup here: a single
+  // withDependencyScanningWorker call below drains many names, so those
+  // calls don't count.
+  NumLookups += moduleNames.size();
+
+  // A worker builds its compiler instance before it takes a name, so don't
+  // start more workers than there are names.
+  for (size_t i = 0, e = std::min<size_t>(NumThreads, moduleNames.size());
+       i < e; ++i)
+    ScanningThreadPool.async(scanForClangModuleDependencies);
+  ScanningThreadPool.wait();
+}
+
+void ModuleDependencyScanner::performClangModuleLookupPerName(
+    ArrayRef<StringRef> moduleNames,
+    const llvm::DenseSet<clang::dependencies::ModuleID> &seenClangModules,
+    BatchClangModuleLookupResult &result) {
   std::mutex resultAccessLock;
   auto scanForClangModuleDependency = [this, &result, &resultAccessLock,
                                        &seenClangModules](
@@ -1227,21 +1583,9 @@ void ModuleDependencyScanner::performClangModuleLookup(
   };
 
   // Enque asynchronous lookup tasks
-  llvm::StringSet<> queriedIdentifiers;
-  for (const auto &unresolvedImports : unresolvedImportsMap)
-    for (const auto &unresolvedImportInfo : unresolvedImports.second)
-      if (queriedIdentifiers.insert(unresolvedImportInfo.importIdentifier).second)
-        ScanningThreadPool.async(
-            scanForClangModuleDependency,
-            getModuleImportIdentifier(unresolvedImportInfo.importIdentifier));
-
-  for (const auto &unresolvedImports : unresolvedOptionalImportsMap)
-    for (const auto &unresolvedImportInfo : unresolvedImports.second)
-      if (queriedIdentifiers.insert(unresolvedImportInfo.importIdentifier).second)
-        ScanningThreadPool.async(
-            scanForClangModuleDependency,
-            getModuleImportIdentifier(unresolvedImportInfo.importIdentifier));
-
+  for (StringRef moduleName : moduleNames)
+    ScanningThreadPool.async(scanForClangModuleDependency,
+                             getModuleImportIdentifier(moduleName));
   ScanningThreadPool.wait();
 }
 
@@ -1294,7 +1638,7 @@ void ModuleDependencyScanner::processBatchClangModuleQueryResult(
             // a `ModuleDeps` info for the queried module itself, then
             // it has to have been included in the set of already-seen
             // module dependencies from a prior query.
-            assert(DependencyCache.hasDependency(dependencyID));
+            assert(DependencyCache.hasClangDependency(moduleIdentifier));
           }
         } else if (!optionalImport) {
           // Otherwise, we failed to resolve this dependency. We will try
@@ -1446,6 +1790,7 @@ void ModuleDependencyScanner::resolveSwiftOverlayDependencies(
       resolveImportedModuleDependencies(batchOverlayQueryModuleID);
   // Remove the dummy module
   allNewModules.remove(batchOverlayQueryModuleID);
+  DependencyCache.removeDependency(batchOverlayQueryModuleID);
 
   allDiscoveredDependencies.insert(allNewModules.begin(), allNewModules.end());
 }
@@ -1467,46 +1812,45 @@ void ModuleDependencyScanner::resolveSwiftImportsForModule(
   auto scanForSwiftModuleDependency =
       [this, &lookupResultLock,
        &moduleLookupResult](Identifier moduleIdentifier, bool isTestable) {
-        auto moduleName = moduleIdentifier.str().str();
-        {
-          std::lock_guard<std::mutex> guard(lookupResultLock);
-          if (DependencyCache.hasSwiftDependency(moduleName))
-            return;
-        }
-
         auto moduleDependencies = withDependencyScanningWorker(
             [moduleIdentifier,
              isTestable](ModuleDependencyScanningWorker *ScanningWorker) {
               return ScanningWorker->scanFilesystemForSwiftModuleDependency(
                   moduleIdentifier, isTestable);
             });
-
         {
           std::lock_guard<std::mutex> guard(lookupResultLock);
-          moduleLookupResult.insert_or_assign(moduleName, moduleDependencies);
+          moduleLookupResult.insert_or_assign(moduleIdentifier.str().str(),
+                                              moduleDependencies);
         }
       };
 
+  llvm::StringSet<> enquedIdentifiers;
+  auto enqueIfNeeded = [&](const ScannerImportStatementInfo &importInfo) {
+    // Avoid querying the underlying Clang module
+    if (moduleID.ModuleName == importInfo.importIdentifier)
+      return;
+    // Avoid querying Swift module dependencies previously looked up
+    if (DependencyCache.hasQueriedSwiftDependency(importInfo.importIdentifier))
+      return;
+    // If we have already enqued this module here, avoid doing it
+    // again. For example, if there's an optional import with the
+    // same identifier as a non-optional import
+    if (!enquedIdentifiers.insert(importInfo.importIdentifier).second)
+      return;
+
+    ScanningThreadPool.async(
+        scanForSwiftModuleDependency,
+        getModuleImportIdentifier(importInfo.importIdentifier),
+        moduleDependencyInfo.isTestableImport(importInfo.importIdentifier));
+  };
+
   // Enque asynchronous lookup tasks
-  for (const auto &dependsOn : moduleDependencyInfo.getModuleImports()) {
-    // Avoid querying the underlying Clang module here
-    if (moduleID.ModuleName == dependsOn.importIdentifier)
-      continue;
-    ScanningThreadPool.async(
-        scanForSwiftModuleDependency,
-        getModuleImportIdentifier(dependsOn.importIdentifier),
-        moduleDependencyInfo.isTestableImport(dependsOn.importIdentifier));
-  }
-  for (const auto &dependsOn :
-       moduleDependencyInfo.getOptionalModuleImports()) {
-    // Avoid querying the underlying Clang module here
-    if (moduleID.ModuleName == dependsOn.importIdentifier)
-      continue;
-    ScanningThreadPool.async(
-        scanForSwiftModuleDependency,
-        getModuleImportIdentifier(dependsOn.importIdentifier),
-        moduleDependencyInfo.isTestableImport(dependsOn.importIdentifier));
-  }
+  for (const auto &dependsOn : moduleDependencyInfo.getModuleImports())
+    enqueIfNeeded(dependsOn);
+  for (const auto &dependsOn : moduleDependencyInfo.getOptionalModuleImports())
+    enqueIfNeeded(dependsOn);
+
   ScanningThreadPool.wait();
 
   auto recordResolvedModuleImport =
@@ -1523,18 +1867,21 @@ void ModuleDependencyScanner::resolveSwiftImportsForModule(
           importedSwiftDependencies.insert(
               {moduleImport.importIdentifier,
                lookupResult.foundDependencyInfo->getKind()});
-          ScanDiagnosticReporter.warnOnIncompatibleCandidates(
-              moduleImport.importIdentifier,
-              lookupResult.incompatibleCandidates);
+          ScanDiagnosticReporter.diagnoseIncompatibleCandidates(
+              moduleImport, lookupResult.incompatibleCandidates,
+              /*moduleResolved=*/true, DependencyCache, std::nullopt);
           // Module was resolved from a cache
         } else if (auto cachedInfo = DependencyCache.findSwiftDependency(
                        moduleImport.importIdentifier))
           importedSwiftDependencies.insert(
               {moduleImport.importIdentifier, cachedInfo.value()->getKind()});
-        else
-          ScanDiagnosticReporter.diagnoseFailureOnOnlyIncompatibleCandidates(
-                     moduleImport, lookupResult.incompatibleCandidates,
-                     DependencyCache, std::nullopt);
+        else {
+          ScanDiagnosticReporter.diagnoseIncompatibleCandidates(
+              moduleImport, lookupResult.incompatibleCandidates,
+              /*moduleResolved=*/false, DependencyCache, std::nullopt);
+          DependencyCache
+            .recordFailedSwiftDependencyLookup(moduleImport.importIdentifier);
+        }
       };
 
   for (const auto &importInfo : moduleDependencyInfo.getModuleImports())
@@ -1553,7 +1900,6 @@ void ModuleDependencyScanner::resolveHeaderDependenciesForModule(
   PrettyStackTraceStringAction trace(
       "Resolving header dependencies of Swift module", moduleID.ModuleName);
   std::vector<std::string> allClangModules;
-  llvm::StringSet<> alreadyKnownModules;
   auto moduleDependencyInfo = DependencyCache.findKnownDependency(moduleID);
 
   bool isTextualModuleWithABridgingHeader =
@@ -1573,7 +1919,10 @@ void ModuleDependencyScanner::resolveHeaderDependenciesForModule(
   auto extractHeaderContent =
       [&](const SwiftBinaryModuleDependencyStorage &binaryMod)
       -> std::unique_ptr<llvm::MemoryBuffer> {
-    auto header = binaryMod.headerImport;
+    auto header =
+        ReversePrefixMapping
+            ? ReversePrefixMapping->mapToString(binaryMod.headerImport)
+            : binaryMod.headerImport;
     // Check to see if the header input exists on disk.
     auto FS = ScanASTContext.SourceMgr.getFileSystem();
     if (FS->exists(header))
@@ -1620,6 +1969,8 @@ void ModuleDependencyScanner::resolveHeaderDependenciesForModule(
               });
           llvm::copy(headerScanResult->FileDeps,
                      std::back_inserter(headerFileInputs));
+          filterClangSystemVFSOverlay(headerFileInputs,
+                                      ScanASTContext.SearchPathOpts);
           auto bridgedDependencyIDs = llvm::map_range(
               headerScanResult->ClangModuleDeps, [](auto &input) {
                 return ModuleDependencyID{input.ModuleName,
@@ -1672,43 +2023,36 @@ void ModuleDependencyScanner::resolveSwiftOverlayDependenciesForModule(
 
   // A scanning task to query a Swift module by-name. If the module already
   // exists in the cache, do nothing and return.
-  auto scanForSwiftDependency = [this, &moduleID, &lookupResultLock,
-                                 &swiftOverlayLookupResult](
-                                    Identifier moduleIdentifier) {
-    auto moduleName = moduleIdentifier.str();
-    {
-      std::lock_guard<std::mutex> guard(lookupResultLock);
-      if (DependencyCache.hasDependency(moduleName,
-                                        ModuleDependencyKind::SwiftInterface) ||
-          DependencyCache.hasDependency(moduleName,
-                                        ModuleDependencyKind::SwiftBinary))
-        return;
-    }
+  auto scanForSwiftDependency =
+      [this, &lookupResultLock,
+       &swiftOverlayLookupResult](Identifier moduleIdentifier) {
+        auto moduleDependencies = withDependencyScanningWorker(
+            [moduleIdentifier](ModuleDependencyScanningWorker *ScanningWorker) {
+              return ScanningWorker->scanFilesystemForSwiftModuleDependency(
+                  moduleIdentifier, /* isTestableImport */ false);
+            });
+        {
+          std::lock_guard<std::mutex> guard(lookupResultLock);
+          swiftOverlayLookupResult.insert_or_assign(moduleIdentifier.str(),
+                                                    moduleDependencies);
+        }
+      };
 
+  // Enque asynchronous lookup tasks
+  for (const auto &clangDep : visibleClangDependencies) {
+    auto clangDepName = clangDep.getKey().str();
     // Avoid Swift overlay lookup for the underlying clang module of a known
     // Swift module. i.e. When computing set of Swift Overlay dependencies
     // for module 'A', which depends on a Clang module 'A', ensure we don't
     // lookup Swift module 'A' itself here.
-    if (moduleName == moduleID.ModuleName)
-      return;
-
-    auto moduleDependencies = withDependencyScanningWorker(
-        [moduleIdentifier](ModuleDependencyScanningWorker *ScanningWorker) {
-          return ScanningWorker->scanFilesystemForSwiftModuleDependency(
-              moduleIdentifier, /* isTestableImport */ false);
-        });
-                                      
-    {
-      std::lock_guard<std::mutex> guard(lookupResultLock);
-      swiftOverlayLookupResult.insert_or_assign(moduleName, moduleDependencies);
-    }
-  };
-
-  // Enque asynchronous lookup tasks
-  for (const auto &clangDep : visibleClangDependencies)
-    ScanningThreadPool.async(
-        scanForSwiftDependency,
-        getModuleImportIdentifier(clangDep.getKey().str()));
+    if (clangDepName == moduleID.ModuleName)
+      continue;
+    // Avoid querying Swift module dependencies previously looked up
+    if (DependencyCache.hasQueriedSwiftDependency(clangDepName))
+      continue;
+    ScanningThreadPool.async(scanForSwiftDependency,
+                             getModuleImportIdentifier(clangDepName));
+  }
   ScanningThreadPool.wait();
 
   // Aggregate both previously-cached and freshly-scanned module results
@@ -1724,18 +2068,20 @@ void ModuleDependencyScanner::resolveSwiftOverlayDependenciesForModule(
                                          *(lookupResult.foundDependencyInfo));
         swiftOverlayDependencies.insert(
             {moduleName, lookupResult.foundDependencyInfo->getKind()});
-        ScanDiagnosticReporter.warnOnIncompatibleCandidates(
-            moduleName, lookupResult.incompatibleCandidates);
+        ScanDiagnosticReporter.diagnoseIncompatibleCandidates(
+            ScannerImportStatementInfo(moduleName),
+            lookupResult.incompatibleCandidates, /*moduleResolved=*/true,
+            DependencyCache, std::nullopt);
         // Module was resolved from a cache
       } else if (auto cachedInfo =
                      DependencyCache.findSwiftDependency(moduleName))
         swiftOverlayDependencies.insert(
             {moduleName, cachedInfo.value()->getKind()});
       else
-        ScanDiagnosticReporter.diagnoseFailureOnOnlyIncompatibleCandidates(
+        ScanDiagnosticReporter.diagnoseIncompatibleCandidates(
             ScannerImportStatementInfo(moduleName),
-            lookupResult.incompatibleCandidates, DependencyCache,
-            std::nullopt);
+            lookupResult.incompatibleCandidates, /*moduleResolved=*/false,
+            DependencyCache, std::nullopt);
     }
   };
   for (const auto &clangDep : visibleClangDependencies)
@@ -1809,6 +2155,24 @@ void ModuleDependencyScanner::resolveCrossImportOverlayDependencies(
   discoverCrossImportOverlayFiles(DependencyCache, ScanASTContext, newOverlays,
                                   overlayFiles);
 
+  auto mainModuleID = ModuleDependencyID{DependencyCache.getMainModuleName().str(),
+                                         ModuleDependencyKind::SwiftSource};
+
+  // Update the command-line on the main module to disable implicit
+  // cross-import overlay search.
+  auto mainModuleInfo = DependencyCache.findKnownDependency(mainModuleID);
+  std::vector<std::string> cmdCopy = mainModuleInfo.getCommandline();
+  cmdCopy.push_back("-disable-cross-import-overlay-search");
+  for (auto &entry : overlayFiles) {
+    mainModuleInfo.addAuxiliaryFile(entry.second);
+    cmdCopy.push_back("-swift-module-cross-import");
+    cmdCopy.push_back(entry.first);
+    auto overlayPath = remapPath(entry.second);
+    cmdCopy.push_back(overlayPath);
+  }
+  mainModuleInfo.updateCommandLine(cmdCopy);
+  DependencyCache.updateDependency(mainModuleID, mainModuleInfo);
+
   // No new cross-import overlays are found, return.
   if (newOverlays.empty())
     return;
@@ -1819,8 +2183,6 @@ void ModuleDependencyScanner::resolveCrossImportOverlayDependencies(
       "_" + DependencyCache.getMainModuleName().str() + "-CrossImportOverlays";
   auto queryModuleID = ModuleDependencyID{batchCrossImportQueryModuleName,
                                         ModuleDependencyKind::SwiftSource};
-  auto mainModuleID = ModuleDependencyID{DependencyCache.getMainModuleName().str(),
-                                         ModuleDependencyKind::SwiftSource};
   auto queryModuleInfo = ModuleDependencyInfo::forSwiftSourceModule();
   llvm::for_each(
       newOverlays, [&](Identifier modName) {
@@ -1845,21 +2207,7 @@ void ModuleDependencyScanner::resolveCrossImportOverlayDependencies(
   // Update main module's dependencies to include these new overlays.
   DependencyCache.setCrossImportOverlayDependencies(
       mainModuleID, DependencyCache.getAllDependencies(queryModuleID));
-
-  // Update the command-line on the main module to disable implicit
-  // cross-import overlay search.
-  auto mainModuleInfo = DependencyCache.findKnownDependency(mainModuleID);
-  std::vector<std::string> cmdCopy = mainModuleInfo.getCommandline();
-  cmdCopy.push_back("-disable-cross-import-overlay-search");
-  for (auto &entry : overlayFiles) {
-    mainModuleInfo.addAuxiliaryFile(entry.second);
-    cmdCopy.push_back("-swift-module-cross-import");
-    cmdCopy.push_back(entry.first);
-    auto overlayPath = remapPath(entry.second);
-    cmdCopy.push_back(overlayPath);
-  }
-  mainModuleInfo.updateCommandLine(cmdCopy);
-  DependencyCache.updateDependency(mainModuleID, mainModuleInfo);
+  DependencyCache.removeDependency(queryModuleID);
 
   // Report any discovered modules to the clients, which include all overlays
   // and their dependencies.
@@ -1876,26 +2224,42 @@ llvm::Error ModuleDependencyScanner::performBridgingHeaderChaining(
   llvm::SmallString<256> chainedHeaderBuffer;
   llvm::raw_svector_ostream outOS(chainedHeaderBuffer);
 
-  // If prefix mapping is used, don't try to import header since that will add
-  // a path-relative component into dependency scanning and defeat the purpose
-  // of prefix mapping. Additionally, if everything is prefix mapped, the
-  // embedded header path is also prefix mapped, thus it can't be found anyway.
-  bool useImportHeader = !hasPathMapping();
   auto FS = ScanASTContext.SourceMgr.getFileSystem();
 
+  llvm::StringSet<> SeenBridgingHeader;
+
+  // Chaining bridging header together. If the header can be found in file
+  // system, chain the header by include the file directly. Otherwise, directly
+  // importing the preprocessed file content. If prefix mapping is used,
+  // including the prefix mapped path because clang dependency scanner knows how
+  // to remap the path to look for the actual file.
   auto chainBridgingHeader = [&](StringRef moduleName, StringRef headerPath,
-                                 StringRef binaryModulePath,
-                                 bool useHeader) -> llvm::Error {
-    if (useHeader) {
-      if (auto buffer = FS->getBufferForFile(headerPath)) {
-        outOS << "#include \"" << headerPath << "\"\n";
-        return llvm::Error::success();
-      }
+                                 StringRef binaryModulePath) -> llvm::Error {
+    // Ideally, the check can be done in dependency scanner via `__has_include`
+    // but that will return error if the path returns permission error. Since
+    // this is a hard-coded path from upstream binary module, thus user can't
+    // workaround it. Do the check when generating the header using a reverse
+    // prefix mapping.
+    std::string lookupPath = ReversePrefixMapping
+                                 ? ReversePrefixMapping->mapToString(headerPath)
+                                 : headerPath.str();
+
+    // Check to see if the bridging header has been included before. This is a
+    // workaround for legacy code that uses the same bridging header (without
+    // header guard) for multiple modules and they are depending on each other.
+    if (!SeenBridgingHeader.insert(lookupPath).second)
+      return llvm::Error::success();
+
+    // Use openFileForRead to check if file can be open (with permission).
+    if (FS->openFileForRead(lookupPath)) {
+      outOS << "#include \"" << remapPath(headerPath) << "\"\n";
+      return llvm::Error::success();
     }
 
     if (binaryModulePath.empty())
-      return llvm::createStringError("failed to load bridging header " +
-                                     headerPath);
+      return llvm::createStringError(
+          "No fallback binary module for bridging header in module " +
+          moduleName);
 
     // Extract the embedded bridging header
     auto moduleBuf = FS->getBufferForFile(binaryModulePath);
@@ -1911,6 +2275,7 @@ llvm::Error ModuleDependencyScanner::performBridgingHeaderChaining(
     outOS << "# 1 \"<module-" << moduleName
           << "-embedded-bridging-header>\" 1\n";
     outOS << content->getBuffer() << "\n";
+
     return llvm::Error::success();
   };
 
@@ -1927,9 +2292,9 @@ llvm::Error ModuleDependencyScanner::performBridgingHeaderChaining(
       if (binaryMod->headerImport.empty())
         continue;
 
-      if (auto E = chainBridgingHeader(
-              moduleID.ModuleName, binaryMod->headerImport,
-              binaryMod->compiledModulePath, useImportHeader))
+      if (auto E =
+              chainBridgingHeader(moduleID.ModuleName, binaryMod->headerImport,
+                                  binaryMod->compiledModulePath))
         return E;
     }
   }
@@ -1959,8 +2324,7 @@ llvm::Error ModuleDependencyScanner::performBridgingHeaderChaining(
     if (mainModule->textualModuleDetails.bridgingHeaderFile) {
       if (auto E = chainBridgingHeader(
               rootModuleID.ModuleName,
-              *mainModule->textualModuleDetails.bridgingHeaderFile, "",
-              /*useHeader=*/true))
+              *mainModule->textualModuleDetails.bridgingHeaderFile, ""))
         return E;
     }
 
@@ -2022,6 +2386,8 @@ llvm::Error ModuleDependencyScanner::performBridgingHeaderChaining(
             });
         llvm::copy(headerScanResult->FileDeps,
                    std::back_inserter(headerFileInputs));
+        filterClangSystemVFSOverlay(headerFileInputs,
+                                    ScanASTContext.SearchPathOpts);
         auto bridgedDependencyIDs =
             llvm::map_range(headerScanResult->ClangModuleDeps, [](auto &input) {
               return ModuleDependencyID{input.ModuleName,
@@ -2099,8 +2465,50 @@ std::string ModuleDependencyScanner::remapPath(StringRef Path) const {
   return PrefixMapper->mapToString(Path);
 }
 
+std::optional<SwiftDependencyTracker>
+ModuleDependencyScanner::createSwiftDependencyTracker(
+    const CompilerInvocation &CI) {
+  if (!CAS)
+    return std::nullopt;
+
+  // Files referenced by cc1 args that the Clang driver implicitly injects
+  // (e.g. sanitizer ignorelists for `-fsanitize=...`) live on the parsed
+  // Clang invocation and must be added to the CAS input tree.
+  const auto &clangLangOpts =
+      ScanASTContext.getClangModuleLoader()->getClangInstance().getLangOpts();
+  return SwiftDependencyTracker(CAS, PrefixMapper.get(), CI,
+                                clangLangOpts.NoSanitizeFiles);
+}
+
+LibraryLevel swift::libraryLevelFromPath(StringRef modulePath,
+                                         StringRef sdkPath,
+                                         const llvm::Triple &target) {
+  if (!target.isOSDarwin())
+    return LibraryLevel::API;
+
+  namespace path = llvm::sys::path;
+
+  auto hasSDKPrefix = [&](const Twine &a, const Twine &b = "",
+                          const Twine &c = "", const Twine &d = "",
+                          const Twine &e = "") -> bool {
+    SmallString<128> prefix(sdkPath);
+    path::append(prefix, a, b, c, d);
+    path::append(prefix, e);
+    return modulePath.starts_with(prefix);
+  };
+
+  if (hasSDKPrefix("AppleInternal", "Library", "Frameworks") ||
+      hasSDKPrefix("System", "Library", "PrivateFrameworks") ||
+      hasSDKPrefix("System", "iOSSupport", "System", "Library",
+                   "PrivateFrameworks") ||
+      hasSDKPrefix("usr", "local", "include"))
+    return LibraryLevel::SPI;
+
+  return LibraryLevel::API;
+}
+
 ModuleDependencyInfo ModuleDependencyScanner::bridgeClangModuleDependency(
-    const clang::tooling::dependencies::ModuleDeps &clangModuleDep) {
+    const clang::dependencies::ModuleDeps &clangModuleDep) {
   // File dependencies for this module.
   std::vector<std::string> fileDeps;
   clangModuleDep.forEachFileDep(
@@ -2122,7 +2530,7 @@ ModuleDependencyInfo ModuleDependencyScanner::bridgeClangModuleDependency(
 
   auto pcmPath = clangModuleOutputPathLookup(
       clangModuleDep,
-      clang::tooling::dependencies::ModuleOutputKind::ModuleFile);
+      clang::dependencies::ModuleOutputKind::ModuleFile);
   swiftArgs.push_back("-o");
   swiftArgs.push_back(pcmPath);
 
@@ -2145,11 +2553,7 @@ ModuleDependencyInfo ModuleDependencyScanner::bridgeClangModuleDependency(
 
   if (!ScanASTContext.CASOpts.EnableCaching) {
     auto &overlayFiles = invocation.getMutHeaderSearchOpts().VFSOverlayFiles;
-
-    // clang system overlay file is a virtual file that is not an actual file.
-    auto clangSystemOverlayFile =
-        ClangImporter::getClangSystemOverlayFile(ScanASTContext.SearchPathOpts);
-    llvm::erase(overlayFiles, clangSystemOverlayFile);
+    filterClangSystemVFSOverlay(overlayFiles, ScanASTContext.SearchPathOpts);
 
     // FIXME: workaround for rdar://105684525: find the -ivfsoverlay option
     // from clang scanner and pass to swift.
@@ -2167,14 +2571,22 @@ ModuleDependencyInfo ModuleDependencyScanner::bridgeClangModuleDependency(
     swiftArgs.push_back(SDKPath.str());
   }
 
+  // Pass the -target flag so the Swift frontend uses the correct target
+  // triple for the -direct-clang-cc1-module-build action.
+  swiftArgs.push_back("-target");
+  swiftArgs.push_back(ScanASTContext.LangOpts.Target.str());
+
+  // If the scanner was invoked with -clang-target, forward it so the
+  // frontend can distinguish the Clang target from the Swift target
+  // (e.g. zippered Mac Catalyst builds).
+  if (ScanASTContext.LangOpts.ClangTarget.has_value()) {
+    swiftArgs.push_back("-clang-target");
+    swiftArgs.push_back(ScanASTContext.LangOpts.ClangTarget->str());
+  }
+
   // Add args reported by the scanner.
   auto clangArgs = invocation.getCC1CommandLine();
   llvm::for_each(clangArgs, addClangArg);
-
-  // CASFileSystemRootID.
-  std::string RootID = clangModuleDep.CASFileSystemRootID
-                           ? clangModuleDep.CASFileSystemRootID.value()
-                           : "";
 
   std::string IncludeTree =
       clangModuleDep.IncludeTreeID ? *clangModuleDep.IncludeTreeID : "";
@@ -2199,8 +2611,15 @@ ModuleDependencyInfo ModuleDependencyScanner::bridgeClangModuleDependency(
   llvm::StringSet<> alreadyAddedModules;
   auto bridgedDependencyInfo = ModuleDependencyInfo::forClangModule(
       pcmPath, mappedPCMPath, clangModuleDep.ClangModuleMapFile,
-      clangModuleDep.ID.ContextHash, swiftArgs, fileDeps, LinkLibraries, RootID,
-      IncludeTree, /*module-cache-key*/ "", clangModuleDep.IsSystem);
+      clangModuleDep.ID.ContextHash, swiftArgs, fileDeps,
+      clangModuleDep.DirectoryDeps, LinkLibraries, IncludeTree,
+      /*module-cache-key*/ "", clangModuleDep.IsSystem);
+  bridgedDependencyInfo.setLibraryLevel(
+      clangModuleDep.ModuleMapIsPrivate
+          ? LibraryLevel::SPI
+          : libraryLevelFromPath(clangModuleDep.ClangModuleMapFile,
+                                 ScanASTContext.SearchPathOpts.getSDKPath(),
+                                 ScanASTContext.LangOpts.Target));
 
   std::vector<ModuleDependencyID> directDependencyIDs;
   for (const auto &moduleName : clangModuleDep.ClangModuleDeps) {
@@ -2330,30 +2749,52 @@ void DependencyScannerDiagnosticReporter::diagnoseModuleNotFoundFailure(
   ReportedMissing.insert(moduleImport.importIdentifier);
 }
 
-void DependencyScannerDiagnosticReporter::diagnoseFailureOnOnlyIncompatibleCandidates(
+void DependencyScannerDiagnosticReporter::diagnoseIncompatibleCandidates(
     const ScannerImportStatementInfo &moduleImport,
     const std::vector<SwiftModuleScannerQueryResult::IncompatibleCandidate>
         &candidates,
-    const ModuleDependenciesCache &cache,
+    bool moduleResolved, const ModuleDependenciesCache &cache,
     std::optional<ModuleDependencyID> dependencyOf) {
-  // If no incompatible candidates were discovered,
-  // the dependency scanning failure will be caught downstream.
+  // No incompatible candidates: nothing to diagnose here. If the query
+  // also failed, the failure is diagnosed downstream.
   if (candidates.empty())
     return;
 
+  auto isForOtherTarget = [](const auto &candidate) {
+    return candidate.incompatibilityReason ==
+           SwiftModuleScannerQueryResult::BUILT_FOR_INCOMPATIBLE_TARGET;
+  };
+  auto warn = [&](const auto &candidate) {
+    Diagnostics.diagnose(SourceLoc(), diag::dependency_scan_module_incompatible,
+                         candidate.path, candidate.incompatibilityReason);
+  };
+
+  // 1. The module was resolved, e.g. on a later search path. A
+  // '.swiftmodule' directory lacking a variant for the current target is
+  // expected on an earlier one, e.g. a macOS-only twin when building for
+  // Mac Catalyst, so only warn about the other candidates.
+  if (moduleResolved) {
+    for (const auto &candidate : candidates)
+      if (!isForOtherTarget(candidate))
+        warn(candidate);
+    return;
+  }
+
+  // 2. The query failed and every candidate only lacks a variant for the
+  // current target. Warn to explain why no Swift module was used.
   // FIXME: There are known cases where clients are relying on
   // loading the underlying Clang module in the presence of a Swift
   // module which is lacking the required target-specific variant,
   // such as MacCatalyst. Eventually, we should pursue making this
   // an error as well.
-  if (llvm::all_of(candidates, [](auto &incompatibleCandidate) {
-        return incompatibleCandidate.incompatibilityReason ==
-            SwiftModuleScannerQueryResult::BUILT_FOR_INCOMPATIBLE_TARGET;
-      })) {
-    warnOnIncompatibleCandidates(moduleImport.importIdentifier, candidates);
+  if (llvm::all_of(candidates, isForOtherTarget)) {
+    for (const auto &candidate : candidates)
+      warn(candidate);
     return;
   }
 
+  // 3. The query failed and some candidate is incompatible for another
+  // reason, e.g. malformed or built by a different compiler: an error.
   diagnoseModuleNotFoundFailure(moduleImport, cache, dependencyOf,
                                 /* resolvingSerializedSearchPath */ std::nullopt,
                                 candidates);
@@ -2364,18 +2805,6 @@ DependencyScannerDiagnosticReporter::DependencyScannerDiagnosticReporter(
     : Diagnostics(Diagnostics), EmitScanRemarks(EmitScanRemarks) {
   if (EmitScanRemarks)
     ScanMetrics = std::make_unique<ScannerMetrics>();
-}
-
-void DependencyScannerDiagnosticReporter::warnOnIncompatibleCandidates(
-    StringRef moduleName,
-    const std::vector<SwiftModuleScannerQueryResult::IncompatibleCandidate>
-        &candidates) {
-  // If the dependency was ultimately resolved to a different
-  // binary module or a textual module, emit warnings about
-  // having encountered incompatible binary modules.
-  for (const auto &candidate : candidates)
-    Diagnostics.diagnose(SourceLoc(), diag::dependency_scan_module_incompatible,
-                         candidate.path, candidate.incompatibilityReason);
 }
 
 void DependencyScannerDiagnosticReporter::registerSwiftModuleQuery() {
@@ -2460,7 +2889,7 @@ ModuleDependencyScanner::attemptToFindResolvingSerializedSearchPath(
                   [this](const auto &cd, auto mok) -> std::string {
                     return clangModuleOutputPathLookup(cd, mok);
                   }, {});
-          if (clangResult)
+          if (clangResult && !clangResult->ModuleGraph.empty())
             return std::make_pair(
                 binaryDepID, clangResult->ModuleGraph[0].ClangModuleMapFile);
           return std::nullopt;

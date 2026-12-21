@@ -40,64 +40,8 @@ public protocol Clock<Duration>: Sendable {
 
 #if !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
   func sleep(until deadline: Instant, tolerance: Instant.Duration?) async throws
-
-  /// Run the given job on an unspecified executor at some point
-  /// after the given instant.
-  ///
-  /// Parameters:
-  ///
-  /// - job:         The job we wish to run
-  /// - at instant:  The time at which we would like it to run.
-  /// - tolerance:   The ideal maximum delay we are willing to tolerate.
-  ///
-  @available(StdlibDeploymentTarget 6.3, *)
-  func run(_ job: consuming ExecutorJob,
-           at instant: Instant, tolerance: Duration?)
-
-  /// Enqueue the given job on the specified executor at some point after the
-  /// given instant.
-  ///
-  /// The default implementation uses the `run` method to trigger a job that
-  /// does `executor.enqueue(job)`.  If a particular `Clock` knows that the
-  /// executor it has been asked to use is the same one that it will run jobs
-  /// on, it can short-circuit this behaviour and directly use `run` with
-  /// the original job.
-  ///
-  /// Parameters:
-  ///
-  /// - job:         The job we wish to run
-  /// - on executor: The executor on which we would like it to run.
-  /// - at instant:  The time at which we would like it to run.
-  /// - tolerance:   The ideal maximum delay we are willing to tolerate.
-  ///
-  @available(StdlibDeploymentTarget 6.3, *)
-  func enqueue(_ job: consuming ExecutorJob,
-               on executor: some Executor,
-               at instant: Instant, tolerance: Duration?)
 #endif
 }
-
-#if !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
-extension Clock {
-  // The default implementation works by creating a trampoline and calling
-  // the run() method.
-  @available(StdlibDeploymentTarget 6.3, *)
-  public func enqueue(_ job: consuming ExecutorJob,
-                      on executor: some Executor,
-                      at instant: Instant, tolerance: Duration?) {
-    let trampoline = job.createTrampoline(to: executor)
-    run(trampoline, at: instant, tolerance: tolerance)
-  }
-
-  // Clocks that do not implement run will fatalError() if you try to use
-  // them with an executor that does not understand them.
-  @available(StdlibDeploymentTarget 6.3, *)
-  public func run(_ job: consuming ExecutorJob,
-                  at instant: Instant, tolerance: Duration?) {
-    fatalError("\(Self.self) does not implement run(_:at:tolerance:).")
-  }
-}
-#endif // !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
 
 @available(StdlibDeploymentTarget 5.7, *)
 extension Clock {
@@ -122,7 +66,19 @@ extension Clock {
   ///          await someWork()
   ///       }
   @available(StdlibDeploymentTarget 5.7, *)
-  @_alwaysEmitIntoClient
+  @export(implementation)
+  public nonisolated(nonsending) func measure(
+    _ work: nonisolated(nonsending) () async throws -> Void
+  ) async rethrows -> Instant.Duration {
+    let start = now
+    try await work()
+    let end = now
+    return start.duration(to: end)
+  }
+
+  @available(StdlibDeploymentTarget 5.7, *)
+  @export(implementation)
+  @available(*, deprecated, message: "Replaced by nonisolated(nonsending) overload")
   public func measure(
     isolation: isolated (any Actor)? = #isolation,
     _ work: () async throws -> Void
@@ -160,7 +116,7 @@ extension Clock {
   /// Prefer to use the `sleep(until:tolerance:)` method on `Clock` if you have
   /// access to an absolute instant.
   @available(StdlibDeploymentTarget 5.7, *)
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public func sleep(
     for duration: Instant.Duration,
     tolerance: Instant.Duration? = nil
@@ -170,10 +126,42 @@ extension Clock {
 }
 #endif
 
+@available(StdlibDeploymentTarget 5.7, *)
+extension Duration {
+  /// The duration as whole seconds and nanoseconds, rather than trapping if
+  /// the seconds don't fit in an `Int64`.
+  ///
+  /// Durations beyond the range of `Int64` seconds saturate at the
+  /// corresponding limit, `Int64.max` or `Int64.min`.
+  internal var _saturatedSecondsAndNanoseconds:
+    (seconds: Int64, nanoseconds: Int64)
+  {
+    // The duration is a 128-bit count of attoseconds, so its whole seconds
+    // only fit in an Int64 when the high word is within +/- (2^63 * 1e18) / 2^64.
+    let limit: Int64 = 500_000_000_000_000_000
+    if _high >= limit {
+      return (seconds: Int64.max, nanoseconds: 999_999_999)
+    }
+    if _high < -limit {
+      return (seconds: Int64.min, nanoseconds: -999_999_999)
+    }
+    let (seconds, attoseconds) = components
+    return (seconds: seconds, nanoseconds: attoseconds / 1_000_000_000)
+  }
+}
+
 enum _ClockID: Int32 {
   case continuous = 1
   case suspending = 2
   case walltime = 3
+}
+
+/// Identifier for the standard library clocks.
+@nonexhaustive
+@available(StdlibDeploymentTarget 6.5, *)
+public enum SystemClockID: UInt8, Sendable, Hashable {
+  case continuous = 1
+  case suspending = 2
 }
 
 @available(StdlibDeploymentTarget 5.7, *)
@@ -195,3 +183,25 @@ internal func _getClockRes(
 internal func _sleep(
   seconds: Int64,
   nanoseconds: Int64)
+
+#if $Embedded
+@_extern(c, "_swift_clockContinuous_getTime")
+internal func _platformContinuousTime(
+  _ seconds: UnsafeMutablePointer<Int64>,
+  _ nanoseconds: UnsafeMutablePointer<Int64>)
+
+@_extern(c, "_swift_clockContinuous_getResolution")
+internal func _platformContinuousResolution(
+  _ seconds: UnsafeMutablePointer<Int64>,
+  _ nanoseconds: UnsafeMutablePointer<Int64>)
+
+@_extern(c, "_swift_clockSuspending_getTime")
+internal func _platformSuspendingTime(
+  _ seconds: UnsafeMutablePointer<Int64>,
+  _ nanoseconds: UnsafeMutablePointer<Int64>)
+
+@_extern(c, "_swift_clockSuspending_getResolution")
+internal func _platformSuspendingResolution(
+  _ seconds: UnsafeMutablePointer<Int64>,
+  _ nanoseconds: UnsafeMutablePointer<Int64>)
+#endif

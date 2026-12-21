@@ -1,10 +1,8 @@
-// RUN: %target-run-simple-swift(-I %S/Inputs -Xfrontend -enable-experimental-cxx-interop)
-// RUN: %target-run-simple-swift(-I %S/Inputs -Xfrontend -enable-experimental-cxx-interop -D USE_CUSTOM_STRING_API)
-// RUN: %target-run-simple-swift(-I %S/Inputs -cxx-interoperability-mode=swift-6 -D USE_CUSTOM_STRING_API)
-// RUN: %target-run-simple-swift(-I %S/Inputs -cxx-interoperability-mode=upcoming-swift -D USE_CUSTOM_STRING_API)
-// RUN: %target-run-simple-swift(-I %S/Inputs -cxx-interoperability-mode=upcoming-swift -D USE_CUSTOM_STRING_API -Xcc -std=c++14)
-// RUN: %target-run-simple-swift(-I %S/Inputs -cxx-interoperability-mode=upcoming-swift -D USE_CUSTOM_STRING_API -Xcc -std=c++17)
-// RUN: %target-run-simple-swift(-I %S/Inputs -cxx-interoperability-mode=upcoming-swift -D USE_CUSTOM_STRING_API -Xcc -std=c++20)
+// RUN: %target-run-simple-swift(-I %S/Inputs -cxx-interoperability-mode=default)
+// RUN: %target-run-simple-swift(-I %S/Inputs -cxx-interoperability-mode=default -D USE_CUSTOM_STRING_API)
+// RUN: %target-run-simple-swift(-I %S/Inputs -cxx-interoperability-mode=default -D USE_CUSTOM_STRING_API -Xcc -std=c++14)
+// RUN: %target-run-simple-swift(-I %S/Inputs -cxx-interoperability-mode=default -D USE_CUSTOM_STRING_API -Xcc -std=c++17)
+// RUN: %target-run-simple-swift(-I %S/Inputs -cxx-interoperability-mode=default -D USE_CUSTOM_STRING_API -Xcc -std=c++20)
 //
 // REQUIRES: executable_test
 
@@ -281,6 +279,15 @@ StdStringTestSuite.test("std::string as Hashable") {
     expectNotEqual(h0, h3)
     expectNotEqual(h1, h2)
     expectNotEqual(h2, h3)
+
+    var stringSet: Set<std.string> = ["something"]
+    expectEqual(stringSet.count, 1)
+    stringSet.insert(s1)
+    expectEqual(stringSet.count, 1)
+    stringSet.insert(s2)
+    expectEqual(stringSet.count, 2)
+    stringSet.insert(s0)
+    expectEqual(stringSet.count, 3)
 }
 
 StdStringTestSuite.test("std::u16string as Hashable") {
@@ -302,6 +309,15 @@ StdStringTestSuite.test("std::u16string as Hashable") {
     expectNotEqual(h0, h3)
     expectNotEqual(h1, h2)
     expectNotEqual(h2, h3)
+
+    var stringSet: Set<std.u16string> = ["something"]
+    expectEqual(stringSet.count, 1)
+    stringSet.insert(s1)
+    expectEqual(stringSet.count, 1)
+    stringSet.insert(s2)
+    expectEqual(stringSet.count, 2)
+    stringSet.insert(s0)
+    expectEqual(stringSet.count, 3)
 }
 
 StdStringTestSuite.test("std::u32string as Hashable") {
@@ -323,6 +339,15 @@ StdStringTestSuite.test("std::u32string as Hashable") {
     expectNotEqual(h0, h3)
     expectNotEqual(h1, h2)
     expectNotEqual(h2, h3)
+
+    var stringSet: Set<std.u32string> = ["something"]
+    expectEqual(stringSet.count, 1)
+    stringSet.insert(s1)
+    expectEqual(stringSet.count, 1)
+    stringSet.insert(s2)
+    expectEqual(stringSet.count, 2)
+    stringSet.insert(s0)
+    expectEqual(stringSet.count, 3)
 }
 
 StdStringTestSuite.test("std::wstring as Hashable") {
@@ -344,6 +369,15 @@ StdStringTestSuite.test("std::wstring as Hashable") {
     expectNotEqual(h0, h3)
     expectNotEqual(h1, h2)
     expectNotEqual(h2, h3)
+
+    var stringSet: Set<std.wstring> = ["something"]
+    expectEqual(stringSet.count, 1)
+    stringSet.insert(s1)
+    expectEqual(stringSet.count, 1)
+    stringSet.insert(s2)
+    expectEqual(stringSet.count, 2)
+    stringSet.insert(s0)
+    expectEqual(stringSet.count, 3)
 }
 
 StdStringTestSuite.test("std::u16string <=> Swift.String") {
@@ -543,7 +577,7 @@ StdStringTestSuite.test("std::u32string as Swift.CustomStringConvertible") {
       .compactMap { Unicode.Scalar($0) }
     var cxx4 = std.u32string()
     for scalar: Unicode.Scalar in scalars2 {
-        cxx4.push_back(scalar)
+        cxx4.push_back(scalar.value)
     }
     expectEqual(cxx4.description, "Hello, 世界")
 }

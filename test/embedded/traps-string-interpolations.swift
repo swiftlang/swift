@@ -1,7 +1,6 @@
 // RUN: %empty-directory(%t)
 // RUN: %target-swift-frontend %s -enable-experimental-feature Embedded -emit-ir -Osize -disable-llvm-merge-functions-pass | %FileCheck %s
 
-// REQUIRES: swift_in_compiler
 // REQUIRES: optimized_stdlib
 // REQUIRES: OS=macosx || OS=linux-gnu
 // REQUIRES: swift_feature_Embedded
@@ -28,8 +27,7 @@ public func test5(i: Int) {
 
 // CHECK:      define {{.*}}@"$e4main5test11iySi_tF"
 // CHECK-NEXT: entry:
-// CHECK-NEXT:   tail call void asm sideeffect ""
-// CHECK-NEXT:   tail call void @llvm.trap()
+// CHECK-NEXT:   tail call void @llvm.trap() [[NOMERGE:#[0-9]+]]
 // CHECK-NEXT:   unreachable
 // CHECK-NEXT: }
 
@@ -42,13 +40,12 @@ public func test5(i: Int) {
 // CHECK-NEXT: entry:
 // CHECK-NEXT:   %.not = icmp eq i64 %0, 42
 // CHECK-NEXT:   br i1 %.not, label %1, label %2
-// CHECK-EMPTY: 
+// CHECK-EMPTY:
 // CHECK-NEXT: 1:
 // CHECK-NEXT:   ret void
-// CHECK-EMPTY: 
+// CHECK-EMPTY:
 // CHECK-NEXT: 2:
-// CHECK-NEXT:   tail call void asm sideeffect ""
-// CHECK-NEXT:   tail call void @llvm.trap()
+// CHECK-NEXT:   tail call void @llvm.trap() [[NOMERGE]]
 // CHECK-NEXT:   unreachable
 // CHECK-NEXT: }
 
@@ -59,7 +56,7 @@ public func test5(i: Int) {
 
 // CHECK:      define {{.*}}@"$e4main5test51iySi_tF"
 // CHECK-NEXT: entry:
-// CHECK-NEXT:   tail call void asm sideeffect ""
-// CHECK-NEXT:   tail call void @llvm.trap()
+// CHECK-NEXT:   tail call void @llvm.trap() [[NOMERGE]]
 // CHECK-NEXT:   unreachable
 // CHECK-NEXT: }
+// CHECK: attributes [[NOMERGE]] = {{{.*}}nomerge{{.*}}}

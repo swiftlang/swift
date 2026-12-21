@@ -13,6 +13,9 @@
 #include "swift/Index/Index.h"
 
 #include "swift/AST/ASTContext.h"
+#include "swift/AST/AvailabilityDomain.h"
+#include "swift/AST/AvailabilitySpec.h"
+#include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/Comment.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/Expr.h"
@@ -27,7 +30,6 @@
 #include "swift/AST/TypeRepr.h"
 #include "swift/AST/Types.h"
 #include "swift/AST/USRGeneration.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/SourceManager.h"
 #include "swift/Basic/StringExtras.h"
 #include "swift/IDE/SourceEntityWalker.h"
@@ -35,12 +37,11 @@
 #include "swift/Markup/Markup.h"
 #include "swift/Parse/Lexer.h"
 #include "swift/Sema/IDETypeChecking.h"
+#include "clang/AST/DeclObjC.h"
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/ErrorHandling.h"
-#include "llvm/Support/FileSystem.h"
 #include <optional>
-#include <tuple>
 
 using namespace swift;
 using namespace swift::index;
@@ -108,6 +109,17 @@ static SourceLoc getLocForExtension(ExtensionDecl *D) {
   return SourceLoc();
 }
 
+static bool hasUsefulRoleInSystemModule(SymbolRoleSet roles) {
+  return roles & ((SymbolRoleSet)SymbolRole::Definition |
+                  (SymbolRoleSet)SymbolRole::Declaration |
+                  (SymbolRoleSet)SymbolRole::RelationChildOf |
+                  (SymbolRoleSet)SymbolRole::RelationBaseOf |
+                  (SymbolRoleSet)SymbolRole::RelationOverrideOf |
+                  (SymbolRoleSet)SymbolRole::RelationExtendedBy |
+                  (SymbolRoleSet)SymbolRole::RelationAccessorOf |
+                  (SymbolRoleSet)SymbolRole::RelationIBTypeOf);
+}
+
 namespace {
 // Adapter providing a common interface for a SourceFile/Module.
 class SourceFileOrModule {
@@ -118,13 +130,15 @@ public:
   SourceFileOrModule(ModuleDecl &Mod) : SFOrMod(&Mod) {}
 
   SourceFile *getAsSourceFile() const {
-    return SFOrMod.dyn_cast<SourceFile *>();
+    return dyn_cast<SourceFile *>(SFOrMod);
   }
 
-  ModuleDecl *getAsModule() const { return SFOrMod.dyn_cast<ModuleDecl *>(); }
+  ModuleDecl *getAsModule() const {
+    return dyn_cast<ModuleDecl *>(SFOrMod);
+  }
 
   ModuleDecl &getModule() const {
-    if (auto SF = SFOrMod.dyn_cast<SourceFile *>())
+    if (auto SF = dyn_cast<SourceFile *>(SFOrMod))
       return *SF->getParentModule();
     return *cast<ModuleDecl *>(SFOrMod);
   }
@@ -139,7 +153,7 @@ public:
   }
 
   StringRef getFilename() const {
-    if (auto *SF = SFOrMod.dyn_cast<SourceFile *>())
+    if (auto *SF = dyn_cast<SourceFile *>(SFOrMod))
       return SF->getFilename();
     return cast<ModuleDecl *>(SFOrMod)->getModuleFilename();
   }
@@ -149,7 +163,7 @@ public:
     constexpr ModuleDecl::ImportFilter ImportFilter =
       ModuleDecl::getImportFilterLocal();
 
-    if (auto *SF = SFOrMod.dyn_cast<SourceFile *>()) {
+    if (auto *SF = dyn_cast<SourceFile *>(SFOrMod)) {
       SF->getImportedModules(Modules, ImportFilter);
     } else {
       cast<ModuleDecl *>(SFOrMod)->getImportedModules(Modules, ImportFilter);
@@ -247,7 +261,7 @@ public:
         hadViableContainer = true;
       };
       if (auto C = MapEntry->second) {
-        if (auto *D = C.dyn_cast<const Decl *>()) {
+        if (auto *D = dyn_cast<const Decl *>(C)) {
           tryContainer(D);
         } else {
           auto *P = cast<const Pattern *>(C);
@@ -352,13 +366,13 @@ private:
       return;
     }
 
-    if (auto *VD = Element.dyn_cast<const VarDecl *>()) {
+    if (auto *VD = dyn_cast<const VarDecl *>(Element)) {
       if (TR)
         Entry.Containers[TR] = VD;
 
       if (E)
         Entry.Containers[E] = VD;
-    } else if (auto *TP = Element.dyn_cast<const TuplePattern *>()) {
+    } else if (auto *TP = dyn_cast<const TuplePattern *>(Element)) {
       forEachPatternElementPreservingIndex(
           TP, [&](PatternElement Element, size_t Index) {
             associatePatternElement(Element, Index, TR, E, Entry);
@@ -439,6 +453,7 @@ struct MappedLoc {
 class IndexSwiftASTWalker : public SourceEntityWalker {
   IndexDataConsumer &IdxConsumer;
   SourceManager &SrcMgr;
+  SourceFile *SF;
   std::optional<unsigned> BufferID;
   bool enableWarnings;
 
@@ -601,7 +616,7 @@ class IndexSwiftASTWalker : public SourceEntityWalker {
 public:
   IndexSwiftASTWalker(IndexDataConsumer &IdxConsumer, ASTContext &Ctx,
                       SourceFile *SF = nullptr)
-      : IdxConsumer(IdxConsumer), SrcMgr(Ctx.SourceMgr),
+      : IdxConsumer(IdxConsumer), SrcMgr(Ctx.SourceMgr), SF(SF),
         BufferID(SF ? std::optional(SF->getBufferID()) : std::nullopt),
         enableWarnings(IdxConsumer.enableWarnings()) {}
 
@@ -638,6 +653,10 @@ private:
           ManuallyVisitedAccessorStack.back() != AD)
         return false; // already handled as part of the var decl.
     }
+
+    if (!handleAvailabilityDomainRefs(D))
+      return false;
+
     if (auto *VD = dyn_cast<ValueDecl>(D)) {
       if (!report(VD))
         return false;
@@ -684,6 +703,90 @@ private:
             return false;
         }
       }
+    }
+    return true;
+  }
+
+  /// Reports a reference to the declaration that defines \p domain, if the
+  /// domain has one.
+  ///
+  /// If \p container is non-null, the reference is contained by it rather than
+  /// by the active container. An `@available` attribute needs this because the
+  /// active container is not the attributed decl when the walker visits a
+  /// variable in a pattern binding with more than one variable.
+  bool reportAvailabilityDomainRef(AvailabilityDomain domain, SourceLoc loc,
+                                   Decl *container = nullptr) {
+    auto *domainDecl = domain.getDecl();
+    if (!domainDecl)
+      return true;
+
+    if (!shouldIndex(domainDecl, /*IsRef=*/true))
+      return true;
+
+    IndexSymbol Info;
+    auto updateInfo = [&](IndexSymbol &info) {
+      if (!container)
+        return false;
+
+      // Keep the active container if the decl will not appear in the index.
+      if (auto *VD = dyn_cast<ValueDecl>(container))
+        if (!shouldIndex(VD, /*IsRef=*/true))
+          return false;
+
+      info.Relations.clear();
+      info.roles &= ~(SymbolRoleSet)SymbolRole::RelationContainedBy;
+      return addRelation(info, (SymbolRoleSet)SymbolRole::RelationContainedBy,
+                         container);
+    };
+    if (initIndexSymbol(domainDecl, loc, /*IsRef=*/true, Info, updateInfo))
+      return true;
+
+    // Like any other plain reference, a reference to a domain is not useful
+    // enough to record for a system module.
+    if (isSystemModule && !hasUsefulRoleInSystemModule(Info.roles))
+      return true;
+
+    if (!startEntity(domainDecl, Info, /*IsRef=*/true))
+      return !Cancelled;
+    return finishCurrentEntity();
+  }
+
+  /// Reports refs to the declarations behind the custom availability domains
+  /// named by the `@available` attributes attached to \p D, as in
+  /// `\@available(SomeDomain)`.
+  bool handleAvailabilityDomainRefs(Decl *D) {
+    for (auto *attr : D->getAttrs().getAttributes<AvailableAttr, true>()) {
+      if (attr->isImplicit())
+        continue;
+
+      // Resolve the domain with the singular request rather than
+      // `getSemanticAvailableAttrs()`, which synthesizes attributes as a side
+      // effect.
+      auto semanticAttr = D->getSemanticAvailableAttr(attr);
+      if (!semanticAttr)
+        continue;
+
+      auto macroLoc = attr->getMacroLoc();
+      auto loc = macroLoc.isValid() ? macroLoc : attr->getDomainLoc();
+      if (!reportAvailabilityDomainRef(semanticAttr->getDomain(), loc, D))
+        return false;
+    }
+    return true;
+  }
+
+  /// Reports refs to the declarations behind the custom availability domains
+  /// queried by an `if #available` or `if #unavailable` condition.
+  bool handleAvailabilityDomainRefs(PoundAvailableInfo *info) {
+    for (auto *spec : info->getQueries()) {
+      if (spec->isInvalid())
+        continue;
+      auto domain = spec->getDomainOrIdentifier().getAsDomain();
+      if (!domain)
+        continue;
+      auto macroLoc = spec->getMacroLoc();
+      auto loc = macroLoc.isValid() ? macroLoc : spec->getStartLoc();
+      if (!reportAvailabilityDomainRef(*domain, loc))
+        return false;
     }
     return true;
   }
@@ -804,11 +907,20 @@ private:
     if (Cancelled)
       return false;
 
-    // Record any same named captures/shorthand if let bindings so we can
-    // treat their references as references to the original decl.
     if (auto *condition = dyn_cast<LabeledConditionalStmt>(stmt)) {
+      // Record any same named captures/shorthand if let bindings so we can
+      // treat their references as references to the original decl.
       for (auto shadows : getShorthandShadows(condition)) {
         sameNamedCaptures[shadows.first] = shadows.second;
+      }
+
+      // `PoundAvailableInfo` is neither a `Stmt` nor an `Expr`, so the walker
+      // never reaches it on its own.
+      for (auto &elt : condition->getCond()) {
+        if (elt.getKind() != StmtConditionElement::CK_Availability)
+          continue;
+        if (!handleAvailabilityDomainRefs(elt.getAvailability()))
+          return false;
       }
     }
     return true;
@@ -895,6 +1007,29 @@ private:
     if (Loc.isInvalid() || isSuppressed(Loc))
       return true;
 
+    // When Clang's indexing encounters a "@compatibility_alias", it emits
+    // references to the underlying type. ClangImporter generates a typealias
+    // that is never emitted, so references to that typealias have no
+    // corresponding definition. Match Clang's behavior and reach through
+    // the alias to the underlying type.
+    auto resolveCompatibilityAlias = [](auto &decl) -> bool {
+      if (!decl)
+        return false;
+      if (auto *TAD = dyn_cast<TypeAliasDecl>(decl)) {
+        if (ClangNode ClangN = swift::ide::getEffectiveClangNode(TAD)) {
+          if (isa<clang::ObjCCompatibleAliasDecl>(ClangN.getAsDecl())) {
+            decl = TAD->getUnderlyingType()->getAnyNominal();
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    if (resolveCompatibilityAlias(D)) {
+      Data.isImplicit = true;
+    }
+
     IndexSymbol Info;
 
     // Dig back to the original captured variable
@@ -912,6 +1047,9 @@ private:
 
     if (CtorTyRef) {
       IndexSymbol CtorInfo(Info);
+      if (resolveCompatibilityAlias(CtorTyRef)) {
+        CtorInfo.roles |= (unsigned)SymbolRole::Implicit;
+      }
       if (Data.isImplicitCtorType)
         CtorInfo.roles |= (unsigned)SymbolRole::Implicit;
       if (!reportRef(CtorTyRef, Loc, CtorInfo, Data.AccKind))
@@ -1220,6 +1358,8 @@ private:
     return false;
   }
 
+  bool shouldWalkIntoForEachDesugaredStmt() override { return true; }
+
   /// Reports all implicit member value decl conformances that \p D introduces
   /// as implicit overrides at the source location of \p D, and returns the
   /// explicit ones so we can check against them later on when visiting them as
@@ -1280,9 +1420,6 @@ void IndexSwiftASTWalker::visitModule(ModuleDecl &Mod) {
     if (!handleSourceOrModuleFile(*SrcFile))
       return;
     walk(*SrcFile);
-    if (auto *synthesizedSF = SrcFile->getSynthesizedFile()) {
-      walk(synthesizedSF);
-    }
   } else {
     IsModuleFile = true;
     isSystemModule = Mod.isNonUserModule();
@@ -1607,11 +1744,23 @@ bool IndexSwiftASTWalker::reportRelatedTypeRefImpl(const TypeLoc &TL,
     return true;
 
   if (auto *TAD = dyn_cast<TypeAliasDecl>(VD)) {
-    IndexSymbol Info;
-    if (Implicit)
-      Info.roles |= (unsigned)SymbolRole::Implicit;
-    if (!reportRef(TAD, Loc, Info, std::nullopt))
-      return false;
+    bool isObjcCompAlias = false;
+    if (ClangNode ClangN = swift::ide::getEffectiveClangNode(TAD)) {
+      if (isa<clang::ObjCCompatibleAliasDecl>(ClangN.getAsDecl())) {
+        isObjcCompAlias = true;
+      }
+    }
+
+    // Skip the reference to the typealias for an Objective-C compatibility
+    // alias. Match Clang's behavior by only emitting references to the
+    // underlying type.
+    if (!isObjcCompAlias) {
+      IndexSymbol Info;
+      if (Implicit)
+        Info.roles |= (unsigned)SymbolRole::Implicit;
+      if (!reportRef(TAD, Loc, Info, std::nullopt))
+        return false;
+    }
 
     // Recurse into the underlying type and report any found references as
     // implicit references at the location of the typealias reference.
@@ -1832,17 +1981,6 @@ bool IndexSwiftASTWalker::report(ValueDecl *D) {
   }
 
   return !Cancelled;
-}
-
-static bool hasUsefulRoleInSystemModule(SymbolRoleSet roles) {
-  return roles & ((SymbolRoleSet)SymbolRole::Definition |
-  (SymbolRoleSet)SymbolRole::Declaration |
-  (SymbolRoleSet)SymbolRole::RelationChildOf |
-  (SymbolRoleSet)SymbolRole::RelationBaseOf |
-  (SymbolRoleSet)SymbolRole::RelationOverrideOf |
-  (SymbolRoleSet)SymbolRole::RelationExtendedBy |
-  (SymbolRoleSet)SymbolRole::RelationAccessorOf |
-  (SymbolRoleSet)SymbolRole::RelationIBTypeOf);
 }
 
 bool IndexSwiftASTWalker::reportRef(ValueDecl *D, SourceLoc Loc,

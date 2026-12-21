@@ -3,7 +3,7 @@
 // RUN: %empty-directory(%t)
 
 /// Compile the SPI lib
-// RUN: %target-swift-frontend -emit-module %S/Inputs/spi_helper.swift -module-name SPIHelper -emit-module-path %t/SPIHelper.swiftmodule -emit-module-interface-path %t/SPIHelper.swiftinterface -emit-private-module-interface-path %t/SPIHelper.private.swiftinterface -enable-library-evolution -swift-version 5 -parse-as-library
+// RUN: %target-swift-frontend -emit-module %S/Inputs/spi_helper.swift -module-name SPIHelper -emit-module-path %t/SPIHelper.swiftmodule -emit-module-interface-path %t/SPIHelper.swiftinterface -emit-private-module-interface-path %t/SPIHelper.private.swiftinterface -enable-library-evolution -parse-as-library
 
 /// Reading from swiftmodule
 // RUN: %target-typecheck-verify-swift -verify-ignore-unrelated -I %t -verify-ignore-unknown \
@@ -55,3 +55,7 @@ public func inlinable() -> SPIClass { // expected-error {{cannot find type 'SPIC
 }
 
 let _ = o1 - o2 // expected-error {{binary operator '-' cannot be applied to two 'PublicType' operands}}
+
+public struct ConformsToPublicProtoWithSPIRequirement {
+  func publicReq() { }
+}

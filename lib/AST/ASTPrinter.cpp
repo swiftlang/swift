@@ -15,23 +15,27 @@
 
 #include "swift/AST/ASTPrinter.h"
 #include "FeatureSet.h"
-#include "InlinableText.h"
 #include "swift/AST/ASTContext.h"
+#include "swift/AST/CArrayProjection.h"
 #include "swift/AST/ASTMangler.h"
 #include "swift/AST/ASTVisitor.h"
+#include "swift/AST/ActorIsolation.h"
 #include "swift/AST/Attr.h"
-#include "swift/AST/AvailabilityConstraint.h"
+#include "swift/AST/AttrKind.h"
 #include "swift/AST/AvailabilityContext.h"
 #include "swift/AST/Builtins.h"
 #include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/Comment.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/Decl.h"
+#include "swift/AST/DeclContext.h"
 #include "swift/AST/Expr.h"
 #include "swift/AST/FileUnit.h"
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/GenericParamList.h"
 #include "swift/AST/GenericSignature.h"
+#include "swift/AST/ImportCache.h"
+#include "swift/AST/InlinableText.h"
 #include "swift/AST/MacroDefinition.h"
 #include "swift/AST/Module.h"
 #include "swift/AST/NameLookup.h"
@@ -43,18 +47,15 @@
 #include "swift/AST/Stmt.h"
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/AST/TypeVisitor.h"
-#include "swift/AST/TypeWalker.h"
 #include "swift/AST/Types.h"
 #include "swift/Basic/Assertions.h"
 #include "swift/Basic/Defer.h"
 #include "swift/Basic/Feature.h"
 #include "swift/Basic/PrimitiveParsing.h"
 #include "swift/Basic/QuotedString.h"
-#include "swift/Basic/STLExtras.h"
 #include "swift/Basic/StringExtras.h"
 #include "swift/Basic/Unicode.h"
 #include "swift/ClangImporter/ClangImporterRequests.h"
-#include "swift/Config.h"
 #include "swift/Parse/Lexer.h"
 #include "swift/Strings.h"
 #include "clang/AST/ASTContext.h"
@@ -72,7 +73,6 @@
 #include "llvm/Support/SaveAndRestore.h"
 #include "llvm/Support/raw_ostream.h"
 #include <algorithm>
-#include <queue>
 
 using namespace swift;
 
@@ -112,47 +112,67 @@ void PrintOptions::initForSynthesizedExtensionInScope(TypeOrExtensionDecl D,
                                       TypeTransformContext(D));
 }
 
-void PrintOptions::clearSynthesizedExtension() {
-  TransformContext.reset();
+/// Whether \p D is unavailable at runtime in an availability domain that has
+/// been `@_spiOnly` imported. Such decls should be hidden from the public
+/// interface of a -library-level=api module.
+static bool isUnavailableInSPIOnlyImportedDomain(const Decl *D) {
+  auto &ctx = D->getDeclContext()->getASTContext();
+  if (ctx.LangOpts.LibraryLevel != LibraryLevel::API)
+    return false;
+
+  auto *SF = D->getDeclContext()->getParentSourceFile();
+  if (!SF)
+    return false;
+
+  auto restrictions =
+      AvailabilityContext::forDeploymentTarget(ctx).allRestrictionsForDecl(D);
+  llvm::SmallVector<AvailabilityDomain, 4> unavailableDomains;
+  getRuntimeUnavailableDomains(restrictions, unavailableDomains, ctx);
+
+  for (auto domain : unavailableDomains) {
+    if (auto *domainDecl = domain.getDecl()) {
+      if (SF->getRestrictedImportKind(domainDecl->getModuleContext()) ==
+          RestrictedImportKind::SPIOnly)
+        return true;
+    }
+  }
+
+  return false;
 }
 
-static bool isPublicOrUsableFromInline(const ValueDecl *VD) {
-  AccessScope scope =
-      VD->getFormalAccessScope(/*useDC*/nullptr,
-                               /*treatUsableFromInlineAsPublic*/true);
-  return scope.isPublic();
+InterfaceVisibility swift::getInterfaceVisibility(const Decl *D) {
+  if (auto *VD = dyn_cast<ValueDecl>(D)) {
+    AccessScope scope =
+        VD->getFormalAccessScope(/*useDC*/nullptr,
+                                 /*treatUsableFromInlineAsPublic*/true);
+    if (scope.isPackage())
+      return InterfaceVisibility::Package;
+    if (!scope.isPublic())
+      return InterfaceVisibility::None;
+  }
+
+  if (D->isSPI() || isUnavailableInSPIOnlyImportedDomain(D))
+    return InterfaceVisibility::SPI;
+  return InterfaceVisibility::Public;
 }
 
-static bool isPublicOrUsableFromInline(Type ty) {
-  // Note the double negative here: we're looking for any referenced decls that
-  // are *not* public-or-usableFromInline.
-  return !ty.findIf([](Type typePart) -> bool {
+InterfaceVisibility swift::getInterfaceVisibility(Type ty) {
+  auto visibility = InterfaceVisibility::Public;
+  ty.findIf([&](Type typePart) -> bool {
     // FIXME: If we have an internal typealias for a non-internal type, we ought
     // to be able to print it by desugaring.
+    const ValueDecl *VD = nullptr;
     if (auto *aliasTy = dyn_cast<TypeAliasType>(typePart.getPointer()))
-      return !isPublicOrUsableFromInline(aliasTy->getDecl());
-    if (auto *nominal = typePart->getAnyNominal())
-      return !isPublicOrUsableFromInline(nominal);
-    return false;
-  });
-}
+      VD = aliasTy->getDecl();
+    else if (auto *nominal = typePart->getAnyNominal())
+      VD = nominal;
+    if (VD)
+      visibility = std::max(visibility, getInterfaceVisibility(VD));
 
-static bool isPackage(const ValueDecl *VD) {
-  AccessScope scope =
-      VD->getFormalAccessScope(/*useDC*/nullptr,
-                               /*treatUsableFromInlineAsPublic*/true);
-  return scope.isPackage();
-}
-
-static bool isPackage(Type ty) {
-  // \see isPublicOrUsableFromInline(Type ty)
-  return !ty.findIf([](Type typePart) -> bool {
-    if (auto *aliasTy = dyn_cast<TypeAliasType>(typePart.getPointer()))
-      return !isPackage(aliasTy->getDecl());
-    if (auto *nominal = typePart->getAnyNominal())
-      return !isPackage(nominal);
-    return false;
+    // Stop walking once the type can't get any more restricted.
+    return visibility == InterfaceVisibility::None;
   });
+  return visibility;
 }
 
 static bool isPrespecilizationDeclWithTarget(const ValueDecl *vd) {
@@ -174,6 +194,11 @@ static bool contributesToParentTypeStorage(const AbstractStorageDecl *ASD) {
   return !ND->isResilient() && ASD->hasStorage() && !ASD->isStatic();
 }
 
+bool swift::isPrintedInModuleInterfaceDespiteAccessLevel(const ValueDecl *VD) {
+  // Keep this in sync with `ShouldPrintForModuleInterface`.
+  return isPrespecilizationDeclWithTarget(VD);
+}
+
 static bool isInObjCImpl(const ValueDecl *VD) {
   auto *ED = dyn_cast<ExtensionDecl>(VD->getDeclContext());
   return ED && ED->isObjCImplementation();
@@ -187,38 +212,6 @@ static bool isInObjCImpl(const ValueDecl *VD) {
 static bool shouldPrintAllSemanticDetails(const PrintOptions &options) {
   if (options.IsForSwiftInterface)
     return true;
-
-  return false;
-}
-
-static bool shouldSkipDeclInPublicInterface(const Decl *D) {
-  // @_spi should be skipped in the public interface.
-  if (D->isSPI())
-    return true;
-
-  // Decls that are unavailable at runtime in an availability domain that has
-  // been @_spiOnly imported should be hidden from the public interface of
-  // a -library-level=api module.
-  auto &ctx = D->getDeclContext()->getASTContext();
-  if (ctx.LangOpts.LibraryLevel != LibraryLevel::API)
-    return false;
-
-  auto *SF = D->getDeclContext()->getParentSourceFile();
-  if (!SF)
-    return false;
-
-  auto constraints = getAvailabilityConstraintsForDecl(
-      D, AvailabilityContext::forDeploymentTarget(ctx));
-  llvm::SmallVector<AvailabilityDomain, 4> unavailableDomains;
-  getRuntimeUnavailableDomains(constraints, unavailableDomains, ctx);
-
-  for (auto domain : unavailableDomains) {
-    if (auto *domainDecl = domain.getDecl()) {
-      if (SF->getRestrictedImportKind(domainDecl->getModuleContext()) ==
-          RestrictedImportKind::SPIOnly)
-        return true;
-    }
-  }
 
   return false;
 }
@@ -269,7 +262,8 @@ PrintOptions PrintOptions::printSwiftInterfaceFile(ModuleDecl *ModuleToPrint,
                                                    bool preferTypeRepr,
                                                    bool printFullConvention,
                                                    InterfaceMode interfaceMode,
-                                                   bool useExportedModuleNames,
+                                                   ExportedModuleNameUsage
+                                                    useExportedModuleNames,
                                                    bool aliasModuleNames,
                                                    llvm::SmallSet<StringRef, 4>
                                                      *aliasModuleNamesTargets
@@ -331,23 +325,49 @@ PrintOptions PrintOptions::printSwiftInterfaceFile(ModuleDecl *ModuleToPrint,
       if (D->getAttrs().hasAttribute<ImplementationOnlyAttr>())
         return false;
 
-      if (options.printPublicInterface() && shouldSkipDeclInPublicInterface(D))
+      // Skip a '@specialized' declaration without a body: it only asks to
+      // export a specialization of another module's function, but without a
+      // body, the interface would declare a new function this module doesn't
+      // define.
+      if (SpecializedAttr::isSpecializationDeclaration(D))
         return false;
 
-      if (auto *VD = dyn_cast<ValueDecl>(D)) {
-        // Skip anything that isn't 'public' or '@usableFromInline' or has a
-        // _specialize attribute with a targetFunction parameter.
-        if (!isPublicOrUsableFromInline(VD) &&
-            !isPrespecilizationDeclWithTarget(VD)) {
+      // Skip the backing storage property of a wrapped property when the
+      // wrapped property itself is printed. The attached wrapper attribute is
+      // printed too, so the backing storage property is synthesized again when
+      // the interface is compiled. Printing it here as well would be an
+      // invalid redeclaration.
+      if (auto *VD = dyn_cast<VarDecl>(D)) {
+        if (auto *wrappedVar = VD->getOriginalWrappedProperty(
+                PropertyWrapperSynthesizedPropertyKind::Backing)) {
+          if (shouldPrint(wrappedVar, options))
+            return false;
+        }
+      }
+
+      // Skip anything that isn't visible in this interface. SPI is always
+      // skipped in the public interface, but non-public decls can still be
+      // printed for the reasons below.
+      auto visibility = getInterfaceVisibility(D);
+      if (!options.printsInterfaceVisibility(visibility)) {
+        auto *VD = dyn_cast<ValueDecl>(D);
+        if (!VD || visibility == InterfaceVisibility::SPI)
+          return false;
+
+        // Print decls that have a _specialize attribute with a targetFunction
+        // parameter.
+        if (!isPrespecilizationDeclWithTarget(VD)) {
           // We do want to print private stored properties, without their
           // original names present.
           if (auto *ASD = dyn_cast<AbstractStorageDecl>(VD))
             if (contributesToParentTypeStorage(ASD))
               return true;
 
-          if (!options.printPackageInterface() || !isPackage(VD))
-            return false;
+          return false;
         }
+      }
+
+      if (auto *VD = dyn_cast<ValueDecl>(D)) {
 
         // Skip member implementations and @objc overrides in @objcImpl
         // extensions.
@@ -357,10 +377,17 @@ PrintOptions PrintOptions::printSwiftInterfaceFile(ModuleDecl *ModuleToPrint,
         }
       }
 
-      // Skip @c @implementation functions along with the attribute.
+      // Skip C-exported @implementation functions along with the attribute.
+      // Clients call them via the imported C declarations that they implement
+      // so they don't need to be exported.
+      //
+      // A Safe Foreign Function Implementation (SafeFFImpl) is the exception:
+      // no C declaration declares its Swift signature, and clients can call it
+      // directly, so print it.
       if (auto AFD = dyn_cast<AbstractFunctionDecl>(D)) {
         if (options.excludeAttrKind(DeclAttrKind::ObjCImplementation) &&
-            AFD->isObjCImplementation() && AFD->getCDeclKind())
+            AFD->isObjCImplementation() && AFD->getCDeclKind() &&
+            !AFD->isSafeFFImpl())
           return false;
       }
 
@@ -387,19 +414,17 @@ PrintOptions PrintOptions::printSwiftInterfaceFile(ModuleDecl *ModuleToPrint,
         }
 
         for (const Requirement &req : ED->getGenericRequirements()) {
-          if (!isPublicOrUsableFromInline(req.getFirstType())) {
-            if (!options.printPackageInterface() || !isPackage(req.getSecondType()))
-              return false;
-          }
+          if (!options.printsInterfaceVisibility(
+                  getInterfaceVisibility(req.getFirstType())))
+            return false;
 
           switch (req.getKind()) {
           case RequirementKind::Conformance:
           case RequirementKind::Superclass:
           case RequirementKind::SameType:
-            if (!isPublicOrUsableFromInline(req.getSecondType())) {
-              if (!options.printPackageInterface() || !isPackage(req.getSecondType()))
-                return false;
-            }
+            if (!options.printsInterfaceVisibility(
+                    getInterfaceVisibility(req.getSecondType())))
+              return false;
             break;
           case RequirementKind::SameShape:
           case RequirementKind::Layout:
@@ -443,9 +468,9 @@ PrintOptions PrintOptions::printSwiftInterfaceFile(ModuleDecl *ModuleToPrint,
         }
       }
 
-      // The `using` declarations are private to the file at the moment
+      // The `default` declarations are private to the file at the moment
       // and shouldn't appear in swift interfaces.
-      if (isa<UsingDecl>(D))
+      if (isa<FileDefaultDecl>(D))
         return false;
 
       return ShouldPrintChecker::shouldPrint(D, options);
@@ -465,6 +490,7 @@ PrintOptions PrintOptions::printSwiftInterfaceFile(ModuleDecl *ModuleToPrint,
       DeclAttrKind::RestatedObjCConformance,
       DeclAttrKind::NonSendable,
       DeclAttrKind::AllowFeatureSuppression,
+      DeclAttrKind::Diagnose,
   };
 
   return result;
@@ -477,7 +503,7 @@ TypeTransformContext::TypeTransformContext(Type T)
 
 TypeTransformContext::TypeTransformContext(TypeOrExtensionDecl D)
     : BaseType(nullptr), Decl(D) {
-  if (auto NTD = Decl.Decl.dyn_cast<NominalTypeDecl *>())
+  if (auto NTD = dyn_cast<NominalTypeDecl *>(Decl.Decl))
     BaseType = NTD->getDeclaredTypeInContext().getPointer();
   else {
     auto *ED = cast<ExtensionDecl *>(Decl.Decl);
@@ -499,6 +525,126 @@ bool TypeTransformContext::isPrintingSynthesizedExtension() const {
   return !Decl.isNull();
 }
 
+/// Format a lifetime dependence annotation as a string.
+///
+/// When \p params is provided, Swift-style formatting is used: parameter
+/// labels are printed when available, the target is included when it is not
+/// the result, and scope dependencies on inout parameters use '&'. When
+/// \p params is \c std::nullopt, SIL-style formatting is used: sources and
+/// targets are always identified by numeric index.
+static std::string
+formatLifetimeDependence(LifetimeDependenceInfo const &info,
+                         std::optional<ArrayRef<AnyFunctionType::Param>> params,
+                         const PrintOptions &options) {
+  bool isSIL = !params;
+  bool isDump = options.PrintTypesForDebugging;
+
+  std::string result;
+  if (!isDump) {
+    result = isSIL ? "@lifetime(" : "@_lifetime(";
+  }
+
+  // Determine whether implicit self is present by comparing the param indices
+  // length (which includes self) against the params array size (which doesn't).
+  std::optional<unsigned> selfIndex;
+  if (params && info.hasDependencySource()) {
+    unsigned indicesLen = info.getParamIndicesLength();
+    if (indicesLen > params->size()) {
+      selfIndex = params->size();
+    }
+  }
+
+  // Get a string identifier for a parameter at the given index.
+  auto getIdentifier = [&](unsigned index) -> std::string {
+    if (params) {
+      if (index < params->size() && (*params)[index].hasInternalLabel()) {
+        return (*params)[index].getInternalLabel().get();
+      }
+      if (index == selfIndex) {
+        return "self";
+      }
+    }
+    return std::to_string(index);
+  };
+
+  // In Swift mode, print the target if it is not the result.
+  if (!isSIL && params) {
+    const auto resultIndex = selfIndex ? params->size() + 1 : params->size();
+    if (info.getTargetIndex() != resultIndex) {
+      result += getIdentifier(info.getTargetIndex());
+      result += ": ";
+    }
+  }
+
+  auto addressable = info.getAddressableIndices();
+  auto condAddressable = info.getConditionallyAddressableIndices();
+
+  bool isFirst = true;
+  auto appendSources = [&](IndexSubset *bitvector,
+                           LifetimeDependenceKind kind) {
+    for (unsigned i = 0; i < bitvector->getCapacity(); i++) {
+      if (!bitvector->contains(i))
+        continue;
+      if (!isFirst)
+        result += ", ";
+
+      switch (kind) {
+      case LifetimeDependenceKind::Inherit:
+        result += "copy ";
+        break;
+      case LifetimeDependenceKind::Scope:
+        // In Swift mode, scope+inout uses "&".
+        if (!isSIL && params && i < params->size() && (*params)[i].isInOut()) {
+          result += "&";
+        } else {
+          result += "borrow ";
+        }
+        break;
+      }
+
+      if (addressable && addressable->contains(i))
+        result += "address ";
+      else if (condAddressable && condAddressable->contains(i))
+        result += "address_for_deps ";
+
+      result += isSIL ? std::to_string(i) : getIdentifier(i);
+      isFirst = false;
+    }
+  };
+
+  if (info.hasCaptures()) {
+    if (!isFirst)
+      result += ", ";
+    result += LifetimeDescriptor::CapturesContextSpecifier;
+    isFirst = false;
+  }
+  if (info.hasImmortalSpecifier()) {
+    if (!isFirst)
+      result += ", ";
+    result += "immortal";
+    isFirst = false;
+  }
+  if (auto *inherit = info.getInheritIndices()) {
+    assert(!inherit->isEmpty());
+    appendSources(inherit, LifetimeDependenceKind::Inherit);
+  }
+  if (auto *scope = info.getScopeIndices()) {
+    assert(!scope->isEmpty());
+    appendSources(scope, LifetimeDependenceKind::Scope);
+  }
+
+  if (!isDump)
+    result += ") ";
+  return result;
+}
+
+void ASTPrinter::printLifetimeDependence(
+    LifetimeDependenceInfo const &info,
+    std::optional<ArrayRef<AnyFunctionType::Param>> params,
+    const PrintOptions &options) {
+  *this << formatLifetimeDependence(info, params, options);
+}
+
 void ASTPrinter::anchor() {}
 
 void ASTPrinter::printIndent() {
@@ -507,6 +653,28 @@ void ASTPrinter::printIndent() {
     Str += ' ';
 
   printText(Str);
+}
+
+IntRange<unsigned> ASTPrinter::pushScopeParams(unsigned numScopeParams) {
+  if (EnclosingScopeParamNames.empty())
+    NextScopeParamName = 0;
+  auto names = range(NextScopeParamName, NextScopeParamName + numScopeParams);
+  EnclosingScopeParamNames.push_back(names);
+  NextScopeParamName += numScopeParams;
+  return names;
+}
+
+void ASTPrinter::popScopeParams() {
+  EnclosingScopeParamNames.pop_back();
+}
+
+std::optional<unsigned> ASTPrinter::getScopeParamName(ScopeRef scope) const {
+  if (scope.getKind() != ScopeRef::Kind::Param)
+    return std::nullopt;
+  auto *names = scope.getDepth().lookUpIn(EnclosingScopeParamNames);
+  if (!names || scope.getIndex() >= names->size())
+    return std::nullopt;
+  return (*names)[scope.getIndex()];
 }
 
 void ASTPrinter::printTextImpl(StringRef Text) {
@@ -580,13 +748,6 @@ ASTPrinter &ASTPrinter::operator<<(unsigned long long N) {
   return *this;
 }
 
-ASTPrinter &ASTPrinter::operator<<(UUID UU) {
-  llvm::SmallString<UUID::StringBufferSize> Str;
-  UU.toString(Str);
-  printTextImpl(Str);
-  return *this;
-}
-
 ASTPrinter &ASTPrinter::operator<<(Identifier name) {
   return *this << DeclName(name);
 }
@@ -645,15 +806,16 @@ ASTPrinter &operator<<(ASTPrinter &printer, tok keyword) {
   return printer;
 }
 
+namespace swift {
+
 /// Determine whether to escape the given keyword in the given context.
-bool swift::escapeIdentifierInContext(Identifier name, PrintNameContext context,
+static bool escapeIdentifierInContext(StringRef name, PrintNameContext context,
                                       bool isSpecializedCxxTemplate) {
-  StringRef keyword = name.str();
-  bool isKeyword = llvm::StringSwitch<bool>(keyword)
+  bool isKeyword = llvm::StringSwitch<bool>(name)
 #define KEYWORD(KW) \
       .Case(#KW, true)
 #include "swift/AST/TokenKinds.def"
-      .Default(false);
+                       .Default(false);
 
   // NB: ClangImporter synthesizes C++ template specializations with Identifiers
   // that contain the full type signature; e.g., a type named literally
@@ -663,29 +825,61 @@ bool swift::escapeIdentifierInContext(Identifier name, PrintNameContext context,
   switch (context) {
   case PrintNameContext::Normal:
   case PrintNameContext::Attribute:
-    return isKeyword ||
-           (!isSpecializedCxxTemplate && name.mustAlwaysBeEscaped());
+    return isKeyword || (!isSpecializedCxxTemplate &&
+                         Lexer::identifierMustAlwaysBeEscaped(name));
   case PrintNameContext::Keyword:
   case PrintNameContext::IntroducerKeyword:
     return false;
 
   case PrintNameContext::ClassDynamicSelf:
   case PrintNameContext::GenericParameter:
-    return isKeyword && keyword != "Self";
+    return isKeyword && name != "Self";
 
   case PrintNameContext::TypeMember:
-    return isKeyword || !canBeMemberName(keyword) ||
-           (!isSpecializedCxxTemplate && name.mustAlwaysBeEscaped());
+    return isKeyword || !canBeMemberName(name) ||
+           (!isSpecializedCxxTemplate &&
+            Lexer::identifierMustAlwaysBeEscaped(name));
 
   case PrintNameContext::FunctionParameterExternal:
   case PrintNameContext::FunctionParameterLocal:
   case PrintNameContext::TupleElement:
-    return !canBeArgumentLabel(keyword) ||
-           (!isSpecializedCxxTemplate && name.mustAlwaysBeEscaped());
+    return !canBeArgumentLabel(name) ||
+           (!isSpecializedCxxTemplate &&
+            Lexer::identifierMustAlwaysBeEscaped(name));
   }
 
   llvm_unreachable("Unhandled PrintNameContext in switch.");
 }
+
+bool escapeIdentifierInContext(Identifier name, PrintNameContext context,
+                               bool isSpecializedCxxTemplate) {
+  return escapeIdentifierInContext(name.str(), context,
+                                   isSpecializedCxxTemplate);
+}
+
+void printIdentifierEscapingIfNeeded(StringRef identifier,
+                                     llvm::raw_ostream &os,
+                                     PrintNameContext context) {
+  bool mustEscape = escapeIdentifierInContext(
+      identifier, context, /*isSpecializedCxxTemplate=*/false);
+  if (mustEscape) {
+    os << '`';
+  }
+  os << identifier;
+  if (mustEscape) {
+    os << '`';
+  }
+}
+
+std::string identifierEscapingIfNeeded(StringRef identifier,
+                                       PrintNameContext context) {
+  std::string result;
+  llvm::raw_string_ostream os(result);
+  printIdentifierEscapingIfNeeded(identifier, os, context);
+  return result;
+}
+
+} // namespace swift
 
 void ASTPrinter::printName(Identifier Name, PrintNameContext Context,
                            bool IsSpecializedCxxTemplate) {
@@ -937,7 +1131,14 @@ class PrintAST : public ASTVisitor<PrintAST> {
     if (auto storageDecl = dyn_cast<AbstractStorageDecl>(D)) {
       if (auto setter = storageDecl->getAccessor(AccessorKind::Set)) {
         AccessLevel setterAccess = setter->getFormalAccess();
-        if (setterAccess != D->getFormalAccess() && !shouldSkipSetterAccess)
+        // Module interfaces usually convey a less accessible setter by omitting
+        // it. A setter that is still printed in the accessor list (e.g. because
+        // it is '@inlinable' or '@usableFromInline') must spell out its access
+        // level. Simply stored properties are always printed as '{ get }'.
+        bool setterIsPrinted = !storageDecl->getImplInfo().isSimpleStored() &&
+                               Options.shouldPrint(setter);
+        if (setterAccess != D->getFormalAccess() &&
+            (!shouldSkipSetterAccess || setterIsPrinted))
           printAccess(setterAccess, "(set)");
       }
     }
@@ -1120,7 +1321,7 @@ private:
   bool shouldPrint(const Decl *D, bool Notify = false);
   bool shouldPrintPattern(const Pattern *P);
   void printPatternType(const Pattern *P);
-  void printAccessors(const AbstractStorageDecl *ASD);
+  void printAccessors(const AbstractStorageDecl *ASD, bool printedInitializer);
   void printSelfAccessKindModifiersIfNeeded(const FuncDecl *FD);
   void printMembersOfDecl(Decl *NTD, bool needComma = false,
                           bool openBracket = true, bool closeBracket = true,
@@ -1305,16 +1506,19 @@ static bool hasLessAccessibleSetter(const AbstractStorageDecl *ASD) {
   return ASD->getSetterFormalAccess() < ASD->getFormalAccess();
 }
 
-bool canPrintSyntheticSILGenName(const Decl *D) {
-  ASSERT(!D->getAttrs().hasAttribute<SILGenNameAttr>());
-
-  // Only print on functions, and only those functions with no barriers to use.
-  if (auto FD = dyn_cast<AbstractFunctionDecl>(D); !FD
-        || FD->getAttrs().hasAttribute<BackDeployedAttr>()
-        || FD->getOpaqueResultTypeDecl())
-    return false;
-
-  return true;
+/// Whether the given declaration has an attached global actor attribute.
+///
+/// Unlike \c Decl::getGlobalActorAttr() this inspects the attribute list
+/// directly. Actor isolation inference attaches implicit global actor
+/// attributes, and it may do so after \c GlobalActorAttributeRequest has
+/// already been evaluated for the declaration, leaving a stale cached result.
+static bool hasGlobalActorAttr(const Decl *D) {
+  for (auto *attr : D->getAttrs().getAttributes<CustomAttr>()) {
+    auto *nominal = attr->getNominalDecl();
+    if (nominal && nominal->isGlobalActor())
+      return true;
+  }
+  return false;
 }
 
 void PrintAST::printAttributes(const Decl *D) {
@@ -1346,27 +1550,6 @@ void PrintAST::printAttributes(const Decl *D) {
     if (Options.PrintImplicitAttrs && !Options.excludeAttr(abiAttr)) {
       abiAttr->print(Printer, Options, D);
       scope.Options.ExcludeAttrList.push_back(DeclAttrKind::ABI);
-    }
-  }
-
-  if (Options.PrintSyntheticSILGenName
-        && !D->getAttrs().hasAttribute<SILGenNameAttr>()) {
-    if (canPrintSyntheticSILGenName(D)) {
-      auto mangledName =
-          Mangle::ASTMangler(D->getASTContext())
-              .mangleAnyDecl(cast<ValueDecl>(D), /*addPrefix*/ true);
-      Printer.printAttrName("@_silgen_name");
-      Printer << "(";
-      Printer.printEscapedStringLiteral(mangledName);
-      Printer << ")\n";
-    }
-    else {
-      Printer.printAttrName("@available");
-      Printer << "(*, unavailable, message: ";
-      Printer.printEscapedStringLiteral(
-          "this compiler cannot match the ABI specified by the @abi attribute");
-      Printer << ")\n";
-      scope.Options.ExcludeAttrList.push_back(DeclAttrKind::Available);
     }
   }
 
@@ -1430,6 +1613,25 @@ void PrintAST::printAttributes(const Decl *D) {
       }
     }
 
+    // Implicit deinits get printed in interfaces, making them effectively
+    // explicit in the context of the interface. Implicit deinits in subclasses
+    // also have isolation that is inferred from their super deinits, but don't
+    // have attributes reflecting that inferred isolation in the AST. As a
+    // result, an inferred global actor isolation for such a deinit needs to be
+    // printed explicitly to ensure that the decl round-trips successfully.
+    if (auto *dtor = dyn_cast<DestructorDecl>(D); dtor && dtor->isImplicit()) {
+      auto inferred =
+          getInferredActorIsolation(const_cast<DestructorDecl *>(dtor));
+      if (inferred.source.kind == IsolationSource::Override &&
+          inferred.isolation.isGlobalActor() && !hasGlobalActorAttr(dtor)) {
+        Printer.callPrintNamePre(PrintNameContext::Attribute);
+        Printer << "@";
+        inferred.isolation.getGlobalActor().print(Printer, Options);
+        Printer.printNamePost(PrintNameContext::Attribute);
+        Printer << " ";
+      }
+    }
+
     // If the declaration has designated inits that won't be visible to
     // clients, or if it inherits superclass convenience initializers,
     // then print those attributes specially.
@@ -1438,8 +1640,36 @@ void PrintAST::printAttributes(const Decl *D) {
         Printer.printAttrName("@_inheritsConvenienceInitializers");
         Printer << " ";
       }
-      if (CD->hasMissingDesignatedInitializers()) {
+      bool hasMissing = CD->hasMissingDesignatedInitializers();
+      // When emitting a public-only interface, SPI designated initializers
+      // are filtered out, so the class effectively has missing designated
+      // initializers from the perspective of public clients.
+      if (!hasMissing && Options.printPublicInterface()) {
+        auto ctors = const_cast<ClassDecl *>(CD)->lookupDirect(
+            DeclBaseName::createConstructor());
+        hasMissing = llvm::any_of(ctors, [](ValueDecl *member) {
+          auto init = cast<ConstructorDecl>(member);
+          return init->isDesignatedInit() && init->isSPI();
+        });
+      }
+      if (hasMissing) {
         Printer.printAttrName("@_hasMissingDesignatedInitializers");
+        Printer << " ";
+      }
+    }
+  }
+
+  // A compiler without CoroutineAccessors can't spell a protocol requirement
+  // declared with `yielding borrow` instead of `get`.  The binary module's
+  // requirement has an old-ABI `read` accessor, so print `@_borrowed`, which
+  // makes such a compiler compute the same `read` requirement.
+  if (Options.SuppressCoroutineAccessors) {
+    if (auto *ASD = dyn_cast<AbstractStorageDecl>(D)) {
+      if (isa<ProtocolDecl>(ASD->getDeclContext()) &&
+          ASD->getParsedAccessor(AccessorKind::YieldingBorrow) &&
+          !ASD->getParsedAccessor(AccessorKind::Get) &&
+          !attrs.hasAttribute<BorrowedAttr>()) {
+        Printer.printAttrName("@_borrowed");
         Printer << " ";
       }
     }
@@ -1450,6 +1680,20 @@ void PrintAST::printAttributes(const Decl *D) {
     if (ED->isObjCImplementation() &&
             Options.excludeAttrKind(DeclAttrKind::ObjCImplementation)) {
       scope.Options.ExcludeAttrList.push_back(DeclAttrKind::ObjC);
+    }
+  }
+
+  // Suppress @c on a Safe Foreign Function Implementation
+  // (SafeFFImpl) printed without @implementation. Without @implementation, @c
+  // would declare an ordinary C function but it wouldn't be allowed because it
+  // uses Safe non-C types in its interface.
+  // TODO: This is here specifically for generating `.swiftinterface` files
+  // but the correct design needs to be decided for other users of this code
+  // (#95293).
+  if (auto *AFD = dyn_cast<AbstractFunctionDecl>(D)) {
+    if (AFD->isSafeFFImpl() &&
+        Options.excludeAttrKind(DeclAttrKind::ObjCImplementation)) {
+      scope.Options.ExcludeAttrList.push_back(DeclAttrKind::CDecl);
     }
   }
 
@@ -1473,6 +1717,12 @@ void PrintAST::printAttributes(const Decl *D) {
           scope.Options.ExcludeCustomAttrList.push_back(attr);
       }
     }
+  }
+
+  // Attributes that are not permitted to appear should not be printed
+  for (auto *attr : attrs) {
+    if (!attr->canAppearOnDecl(D))
+      scope.Options.ExcludeAttrList.push_back(attr->getKind());
   }
 
   attrs.print(Printer, Options, D);
@@ -1508,13 +1758,10 @@ static bool mustPrintPropertyName(VarDecl *decl, const PrintOptions &opts) {
   //        if we serialized references to them using field indices.
   if (contributesToParentTypeStorage(decl)) return true;
 
-  // Print a package decl if in print package mode (for .package.swiftinterface),
-  if (opts.printPackageInterface() && isPackage(decl))
-    return true;
-
-  // If it's public or @usableFromInline, we must print the name because it's a
+  // If it's visible in this interface, we must print the name because it's a
   // visible entry-point.
-  if (isPublicOrUsableFromInline(decl)) return true;
+  if (opts.printsInterfaceVisibility(getInterfaceVisibility(decl)))
+    return true;
 
   // If it has an initial value, we must print the name because it's used in
   // the mangled name of the initializer expression generator function.
@@ -1537,6 +1784,9 @@ static PrintNameContext getTypeMemberPrintNameContext(const Decl *d) {
 
 void PrintAST::printPattern(const Pattern *pattern) {
   switch (pattern->getKind()) {
+  case PatternKind::Opaque:
+    printPattern(cast<OpaquePattern>(pattern)->getSubPattern());
+    break;
   case PatternKind::Any:
     Printer << "_";
     break;
@@ -1841,7 +2091,7 @@ InversesAtDepth::InversesAtDepth(GenericContext *level) {
 }
 bool InversesAtDepth::operator()(const InverseRequirement &inverse) const {
   if (includedDepth) {
-    auto d = inverse.subject->castTo<GenericTypeParamType>()->getDepth();
+    auto d = inverse.subject->getRootGenericParam()->getDepth();
     return d == includedDepth.value();
   }
   return false;
@@ -1868,7 +2118,7 @@ void PrintAST::printGenericSignature(
     requirements.append(genericSig.getRequirements().begin(),
                         genericSig.getRequirements().end());
   } else if (flags & PrintInverseRequirements) {
-    genericSig->getRequirementsWithInverses(requirements, inverses);
+    genericSig->getRequirementsWithInversesForPrinting(requirements, inverses);
     llvm::erase_if(inverses, [&](InverseRequirement inverse) -> bool {
       return !inverseFilter(inverse);
     });
@@ -1912,7 +2162,7 @@ void PrintAST::printGenericSignature(
 
     SmallVector<InverseRequirement, 2> inversesAtDepth;
     for (auto inverseReq : inverses) {
-      if (inverseReq.subject->castTo<GenericTypeParamType>()->getDepth() == depth)
+      if (inverseReq.subject->getRootGenericParam()->getDepth() == depth)
         inversesAtDepth.push_back(inverseReq);
     }
 
@@ -1941,6 +2191,16 @@ void PrintAST::printSingleDepthOfGenericSignature(
   bool isFirstReq = true;
   printSingleDepthOfGenericSignature(genericParams, requirements, inverses,
                                      isFirstReq, flags, filter);
+}
+
+/// Whether \p param is a protocol's 'Self' that \p options omit.
+static bool isSkippedSelfGenericParam(GenericTypeParamType *param,
+                                      const PrintOptions &options) {
+  if (!options.SkipSelfGenericParam)
+    return false;
+  auto *decl = param->getDecl();
+  return decl && decl->getDepth() == 0 && decl->getIndex() == 0 &&
+         decl->getDeclContext()->getSelfProtocolDecl();
 }
 
 void PrintAST::printSingleDepthOfGenericSignature(
@@ -1975,6 +2235,10 @@ void PrintAST::printSingleDepthOfGenericSignature(
     return param.subst(replacer, replacer,
                        SubstFlags::PreservePackExpansionLevel);
   };
+
+  if (!genericParams.empty() &&
+      isSkippedSelfGenericParam(genericParams.front(), Options))
+    genericParams = genericParams.drop_front();
 
   /// Separate the explicit generic parameters from the implicit, opaque
   /// generic parameters. We only print the former.
@@ -2164,6 +2428,19 @@ void PrintAST::printRequirementSignature(ProtocolDecl *owner,
                         sig.getRequirements().end());
   }
 
+  // Compilers without the Deinitable protocol can't parse requirements that
+  // mention it.
+  if (Options.SuppressDeinitableProtocol) {
+    llvm::erase_if(requirements, [](Requirement req) {
+      return req.getKind() == RequirementKind::Conformance &&
+             req.getProtocolDecl()->isSpecificProtocol(
+                 KnownProtocolKind::Deinitable);
+    });
+    llvm::erase_if(inverses, [](InverseRequirement inverse) {
+      return inverse.getKind() == InvertibleProtocolKind::Deinitable;
+    });
+  }
+
   if (attachingTo) {
     llvm::erase_if(requirements,
                    [&](Requirement req) {
@@ -2301,6 +2578,58 @@ bool isNonSendableExtension(const Decl *D) {
 
 bool ShouldPrintChecker::shouldPrint(const Decl *D,
                                      const PrintOptions &Options) {
+  // Skip constructors defined in Objective-C categories that are not
+  // publicly imported according to the interface type being generated
+  if (auto *CD = dyn_cast<ConstructorDecl>(D)) {
+    if (CD->isImplicit() && Options.IsForSwiftInterface &&
+        Options.CurrentModule) {
+      // For inherited constructors, check the original declaration
+      auto *checkDecl = CD;
+      if (auto *overridden = CD->getOverriddenDecl()) {
+        checkDecl = overridden;
+      }
+      auto definingModule = checkDecl->getModuleContext();
+      // Check how the defining module is imported
+      if (auto *SF = CD->getDeclContext()->getParentSourceFile()) {
+        // Don't check import status for self-imports
+        if (definingModule != SF->getParentModule()) {
+          auto restrictedKind = SF->getRestrictedImportKind(definingModule);
+          switch (restrictedKind) {
+          // MissingImport and ImplementationOnly: skip in all interfaces
+          case RestrictedImportKind::MissingImport:
+          case RestrictedImportKind::ImplementationOnly:
+            return false;
+          // SPIOnly: skip in public interfaces
+          case RestrictedImportKind::SPIOnly:
+            if (Options.printPublicInterface())
+              return false;
+            break;
+          case RestrictedImportKind::None:
+            break;
+          }
+          // Check access level
+          if (auto importAccess = SF->getImportAccessLevel(definingModule)) {
+            auto accessLevel = importAccess->accessLevel;
+            switch (accessLevel) {
+            // Internal and below: skip in all interfaces
+            case AccessLevel::Private:
+            case AccessLevel::FilePrivate:
+            case AccessLevel::Internal:
+              return false;
+            // Package: skip in non-package interfaces only
+            case AccessLevel::Package:
+              if (!Options.printPackageInterface())
+                return false;
+              break;
+            default:
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
+
   if (auto *ED = dyn_cast<ExtensionDecl>(D)) {
     if (Options.printExtensionContentAsMembers(ED))
       return false;
@@ -2317,11 +2646,29 @@ bool ShouldPrintChecker::shouldPrint(const Decl *D,
     return false;
   }
 
+  // Don't print a synthesized, back-deployed member at all. They will be
+  // synthesized by the client.
+  if (Options.IsForSwiftInterface && D->isImplicit() &&
+      !Options.excludeAttrKind(DeclAttrKind::BackDeployed)) {
+    if (auto *VD = dyn_cast<ValueDecl>(D))
+      if (VD->isSynthesized() && VD->getDeclContext()->isTypeContext() &&
+          VD->isBackDeployed())
+        return false;
+  }
+
   // Optionally skip these checks for extensions synthesized for '@_nonSendable'
   if (!Options.AlwaysPrintNonSendableExtensions || !isNonSendableExtension(D)) {
     if (Options.SkipImplicit && D->isImplicit()) {
-      const auto &IgnoreList = Options.TreatAsExplicitDeclList;
-      if (!llvm::is_contained(IgnoreList, D))
+      auto keepSynthesized = false;
+      if (Options.AlwaysPrintSynthesized) {
+        if (auto *VD = dyn_cast<ValueDecl>(D))
+          keepSynthesized = VD->isSynthesized();
+      }
+
+      auto keepAsExplicit =
+          llvm::is_contained(Options.TreatAsExplicitDeclList, D);
+
+      if (!keepSynthesized && !keepAsExplicit)
         return false;
     }
 
@@ -2360,6 +2707,9 @@ bool ShouldPrintChecker::shouldPrint(const Decl *D,
         return false;
     }
   }
+
+  if (Options.SkipHiddenCArrayProjections && isHiddenCArrayProjection(D))
+    return false;
 
   if (Options.SkipPrivateSystemDecls &&
       D->isPrivateSystemDecl(!Options.SkipUnderscoredSystemProtocols))
@@ -2465,6 +2815,23 @@ void PrintAST::printBodyIfNecessary(const AbstractFunctionDecl *decl) {
   printBraceStmt(decl->getBody(), /*newlineIfEmpty*/!isa<AccessorDecl>(decl));
 }
 
+static StringRef getPrintedSelfOwnershipModifier(SelfAccessKind kind,
+                                                 const PrintOptions &options) {
+  switch (kind) {
+  case SelfAccessKind::Consuming:
+    return options.excludeAttrKind(DeclAttrKind::Consuming) ? "" : "consuming";
+  case SelfAccessKind::LegacyConsuming:
+    return options.excludeAttrKind(DeclAttrKind::LegacyConsuming) ? ""
+                                                                  : "__consuming";
+  case SelfAccessKind::Borrowing:
+    return options.excludeAttrKind(DeclAttrKind::Borrowing) ? "" : "borrowing";
+  case SelfAccessKind::Mutating:
+  case SelfAccessKind::NonMutating:
+    return "";
+  }
+  llvm_unreachable("covered switch");
+}
+
 void PrintAST::printSelfAccessKindModifiersIfNeeded(const FuncDecl *FD) {
   if (!Options.PrintSelfAccessKindKeyword)
     return;
@@ -2483,21 +2850,40 @@ void PrintAST::printSelfAccessKindModifiersIfNeeded(const FuncDecl *FD) {
       Printer.printKeyword("nonmutating", Options, " ");
     break;
   case SelfAccessKind::LegacyConsuming:
-    if (!Options.excludeAttrKind(DeclAttrKind::LegacyConsuming))
-      Printer.printKeyword("__consuming", Options, " ");
-    break;
   case SelfAccessKind::Consuming:
-    if (!Options.excludeAttrKind(DeclAttrKind::Consuming))
-      Printer.printKeyword("consuming", Options, " ");
+  case SelfAccessKind::Borrowing: {
+    StringRef keyword =
+        getPrintedSelfOwnershipModifier(FD->getSelfAccessKind(), Options);
+    if (!keyword.empty())
+      Printer.printKeyword(keyword, Options, " ");
     break;
-  case SelfAccessKind::Borrowing:
-    if (!Options.excludeAttrKind(DeclAttrKind::Borrowing))
-      Printer.printKeyword("borrowing", Options, " ");
-    break;
+  }
   }
 }
 
-void PrintAST::printAccessors(const AbstractStorageDecl *ASD) {
+/// When printing an inlineable `yielding borrow`/`yielding mutate` accessor,
+/// we emit two blocks depending on whether CoroutineAccessors is enabled.
+/// For older compilers, we emit the feature-disabled block using the
+/// legacy `_read`/`_modify` keyword so it can be correctly inlined.
+static bool printsWithLegacyCoroutineKeyword(const AccessorDecl *accessor,
+                                             const PrintOptions &options) {
+  return requiresFeatureCoroutineAccessors(accessor->getAccessorKind()) &&
+         options.SuppressCoroutineAccessors;
+}
+
+static AccessorKind getLegacyCoroutineAccessorKind(AccessorKind kind) {
+  switch (kind) {
+  case AccessorKind::YieldingBorrow:
+    return AccessorKind::Read;
+  case AccessorKind::YieldingMutate:
+    return AccessorKind::Modify;
+  default:
+    return kind;
+  }
+}
+
+void PrintAST::printAccessors(const AbstractStorageDecl *ASD,
+                              bool printedInitializer) {
   if (isa<VarDecl>(ASD) && !Options.PrintPropertyAccessors)
     return;
   if (isa<SubscriptDecl>(ASD) && !Options.PrintSubscriptAccessors)
@@ -2508,6 +2894,16 @@ void PrintAST::printAccessors(const AbstractStorageDecl *ASD) {
   // AbstractAccessors is suppressed by FunctionDefinitions.
   bool PrintAbstract =
     Options.AbstractAccessors && !Options.FunctionDefinitions;
+
+  // For var decls, if it has an initializer, the parser only expects observing
+  // accessors. But sometimes for example in '.swiftinterface', we want to print
+  // both the initializer and the accessors. So when we print the initializer
+  // *and* the accessor block not starting with willSet/didSet, print an
+  // attribute as a disambiguation marker.
+  auto printDisambiguationMarkerIfNeeded = [&]() {
+    if (printedInitializer)
+      Printer << " @_accessorBlock";
+  };
 
   // Don't print accessors for trivially stored properties...
   if (impl.isSimpleStored()) {
@@ -2520,10 +2916,11 @@ void PrintAST::printAccessors(const AbstractStorageDecl *ASD) {
     // ...or you're private/internal(set), at which point we'll print
     //    @_hasStorage var x: T { get }
     else if (ASD->isSettable(nullptr) && hasLessAccessibleSetter(ASD)) {
+      Printer << " {";
+      printDisambiguationMarkerIfNeeded();
       if (PrintAbstract) {
-        Printer << " { get }";
+        Printer << " get }";
       } else {
-        Printer << " {";
         {
           IndentRAII indentMore(*this);
           indent();
@@ -2566,9 +2963,61 @@ void PrintAST::printAccessors(const AbstractStorageDecl *ASD) {
     }
 
     Printer << " {";
+
+    // A lifetime dependence is part of an accessor's signature, so print it
+    // even when the accessor is printed abstractly.
+    auto printLifetimeAttrs = [&](AccessorKind kind) {
+      auto *accessor = ASD->getAccessor(kind);
+      if (!accessor)
+        return;
+      // Print the attribute inline: by default a long attribute such as
+      // '@lifetime' would get its own line.
+      PrintOptions inlineOptions;
+      inlineOptions.SuppressLifetimes = Options.SuppressLifetimes;
+      for (auto *attr : accessor->getAttrs().getAttributes<LifetimeAttr>()) {
+        SmallString<64> buffer;
+        llvm::raw_svector_ostream os(buffer);
+        StreamPrinter attrPrinter(os);
+        attr->print(attrPrinter, inlineOptions, accessor);
+        Printer << " " << buffer.str().rtrim();
+      }
+    };
+
+    printLifetimeAttrs(AccessorKind::Get);
     if (mutatingGetter) printWithSpace("mutating");
 
-    printWithSpace("get");
+    if (Options.PrintSelfAccessKindKeyword) {
+      if (auto *getter = ASD->getAccessor(AccessorKind::Get)) {
+        StringRef keyword =
+            getPrintedSelfOwnershipModifier(getter->getSelfAccessKind(), Options);
+        if (!keyword.empty())
+          printWithSpace(keyword);
+      }
+    }
+
+    // A requirement declared with `yielding borrow` instead of `get` (or
+    // `yielding mutate` instead of `set`) has a different witness table
+    // layout, so it must be printed as declared.  Older compilers get
+    // `get`/`set`; printAttributes() adds `@_borrowed` for a requirement
+    // declared with `yielding borrow`.  (Requirements can't
+    // use the legacy `_read`/`_modify` spelling, but abstractly printed
+    // concrete storage can.)
+    auto *yieldingBorrow = ASD->getParsedAccessor(AccessorKind::YieldingBorrow);
+    auto *yieldingMutate = ASD->getParsedAccessor(AccessorKind::YieldingMutate);
+    if (Options.SuppressCoroutineAccessors) {
+      yieldingBorrow = nullptr;
+      yieldingMutate = nullptr;
+    }
+
+    if (ASD->getParsedAccessor(AccessorKind::Borrow)) {
+      printWithSpace("borrow");
+    } else if (yieldingBorrow && !ASD->getParsedAccessor(AccessorKind::Get)) {
+      printWithSpace(yieldingBorrow->isSpelledWithLegacyCoroutineSyntax()
+                         ? getAccessorLabel(AccessorKind::Read)
+                         : StringRef("yielding borrow"));
+    } else {
+      printWithSpace("get");
+    }
 
     if (asyncGet) printWithSpace("async");
 
@@ -2578,9 +3027,18 @@ void PrintAST::printAccessors(const AbstractStorageDecl *ASD) {
     }
 
     if (settable) {
+      printLifetimeAttrs(AccessorKind::Set);
       if (nonmutatingSetter) printWithSpace("nonmutating");
 
-      printWithSpace("set");
+      if (ASD->getParsedAccessor(AccessorKind::Mutate)) {
+        printWithSpace("mutate");
+      } else if (yieldingMutate && !ASD->getParsedAccessor(AccessorKind::Set)) {
+        printWithSpace(yieldingMutate->isSpelledWithLegacyCoroutineSyntax()
+                           ? getAccessorLabel(AccessorKind::Modify)
+                           : StringRef("yielding mutate"));
+      } else {
+        printWithSpace("set");
+      }
     }
     Printer << " }";
     return;
@@ -2639,12 +3097,19 @@ void PrintAST::printAccessors(const AbstractStorageDecl *ASD) {
   // Collect the accessor declarations that we should print.
   SmallVector<AccessorDecl *, 4> accessorsToPrint;
   auto AddAccessorToPrint = [&](AccessorKind kind) {
-    if (Options.SuppressCoroutineAccessors &&
-        requiresFeatureCoroutineAccessors(kind))
-      return;
     auto *Accessor = ASD->getAccessor(kind);
     if (!Accessor)
       return;
+    // A `yielding` accessor printed with the legacy keyword stands in for the
+    // legacy accessor; don't print both.
+    if (kind == AccessorKind::Read || kind == AccessorKind::Modify) {
+      auto yieldingKind = kind == AccessorKind::Read
+                              ? AccessorKind::YieldingBorrow
+                              : AccessorKind::YieldingMutate;
+      if (auto *yielding = ASD->getAccessor(yieldingKind))
+        if (printsWithLegacyCoroutineKeyword(yielding, Options))
+          return;
+    }
     if (shouldPrint(Accessor))
       accessorsToPrint.push_back(Accessor);
   };
@@ -2720,30 +3185,17 @@ void PrintAST::printAccessors(const AbstractStorageDecl *ASD) {
     }
   }
 
+  // Don't print an empty accessor block after an initializer, e.g. for a
+  // non-public observed property in a '@frozen' type whose accessors are all
+  // filtered out. Such a block carries no information.
+  if (accessorsToPrint.empty() && printedInitializer)
+    return;
+
   Printer << " {";
 
-  // For var decls, if it has an initializer, the parser only expects observing
-  // accessors. But sometimes for example in '.swiftinterface', we want to print
-  // both the initializer and the accessors. So when we print the initializer
-  // *and* the accessor block not starting with willSet/didSet, print an
-  // attribute as a disambiguation marker.
-  bool needsDisambiguationAttr = false;
-  if (auto *VD = dyn_cast<VarDecl>(ASD)) {
-    if (auto *PBD = VD->getParentPatternBinding()) {
-      if (accessorsToPrint.empty() ||
-          !accessorsToPrint.front()->isObservingAccessor()) {
-        const auto i = PBD->getPatternEntryIndexForVarDecl(VD);
-        if (Options.PrintExprs) {
-          needsDisambiguationAttr |= bool(PBD->getInit(i));
-        } else if (Options.VarInitializers) {
-          needsDisambiguationAttr |= bool(PBD->hasInitStringRepresentation(i) &&
-                                          VD->isInitExposedToClients());
-        }
-      }
-    }
-  }
-  if (needsDisambiguationAttr) {
-    Printer << " @_accessorBlock";
+  if (accessorsToPrint.empty() ||
+      !accessorsToPrint.front()->isObservingAccessor()) {
+    printDisambiguationMarkerIfNeeded();
   }
 
   // If we're not printing the accessor bodies and none of the accessors have
@@ -2793,103 +3245,126 @@ void PrintAST::printAccessors(const AbstractStorageDecl *ASD) {
   indent();
 }
 
-// This provides logic for looking up all members of a namespace. This is
-// intentionally implemented only in the printer and should *only* be used for
-// debugging, testing, generating module dumps, etc. (In other words, if you're
-// trying to get all the members of a namespace in another part of the compiler,
-// you're probably doing something wrong. This is a very expensive operation,
-// so we want to do it only when absolutely necessary.)
-static void addNamespaceMembers(Decl *decl,
-                                llvm::SmallVector<Decl *, 16> &members) {
-  auto &ctx = decl->getASTContext();
-  auto namespaceDecl = cast<clang::NamespaceDecl>(decl->getClangDecl());
+/// Sort and print Clang record members in the following order:
+///
+///   struct PrintMe {
+///     // non-Clang init()
+///     // non-Clang init(...)
+///     // Clang decls (in source order)
+///     // non-Clang decls
+///   }
+///
+///  Doing so keeps the commonly-synthesized constructors near the top,
+///  and the rarely synthesized other decls near the bottom.
+///
+///  Within each section, members are sorted according to source order.
+static bool sortClangDecls(Decl *lhs, Decl *rhs) {
+  auto &SM = lhs->getASTContext().SourceMgr;
+  auto *CML = lhs->getASTContext().getClangModuleLoader();
 
-  // This is only to keep track of the members we've already seen.
-  llvm::SmallPtrSet<Decl *, 16> addedMembers;
-  const auto *declOwner = namespaceDecl->getOwningModule();
-  if (declOwner)
-    declOwner = declOwner->getTopLevelModule();
-  auto Redecls = llvm::SmallVector<clang::NamespaceDecl *, 2>(namespaceDecl->redecls());
-  std::stable_sort(Redecls.begin(), Redecls.end(), [&](clang::NamespaceDecl *LHS, clang::NamespaceDecl *RHS) {
-    // A namespace redeclaration will not have an owning Clang module if it is
-    // declared in a bridging header.
-    if (!LHS->getOwningModule() || !RHS->getOwningModule())
-      return (bool)LHS->getOwningModule() < (bool)RHS->getOwningModule();
-    return LHS->getOwningModule()->Name < RHS->getOwningModule()->Name;
-  });
-  for (auto redecl : Redecls) {
-    // Skip namespace declarations that come from other top-level modules.
-    if (const auto *redeclOwner = redecl->getOwningModule()) {
-      if (declOwner && declOwner != redeclOwner->getTopLevelModule())
-        continue;
-    }
-    for (auto member : redecl->decls()) {
-      if (auto classTemplate = dyn_cast<clang::ClassTemplateDecl>(member)) {
-        // Add all specializations to a worklist so we don't accidentally mutate
-        // the list of decls we're iterating over.
-        llvm::SmallPtrSet<const clang::ClassTemplateSpecializationDecl *, 16> specWorklist;
-        for (auto spec : classTemplate->specializations())
-          specWorklist.insert(spec);
-        for (auto spec : specWorklist) {
-          if (auto import =
-                  ctx.getClangModuleLoader()->importDeclDirectly(spec))
-            if (addedMembers.insert(import).second)
-              members.push_back(import);
-        }
-      }
+  // If this is a decl from a macro expansion, sort it with its original.
+  Decl *lhsOrig = lhs->getMacroExpansionOriginatingDecl();
+  Decl *rhsOrig = rhs->getMacroExpansionOriginatingDecl();
 
-      auto lookupAndAddMembers = [&](DeclName name) {
-        auto allResults = evaluateOrDefault(
-            ctx.evaluator, ClangDirectLookupRequest({decl, redecl, name}), {});
+  // The original comes first, followed by aux decls.
+  if (lhsOrig == rhs)
+    return false;
+  if (rhsOrig == lhs)
+    return true;
 
-        for (auto found : allResults) {
-          auto clangMember = cast<clang::NamedDecl *>(found);
-          if (auto importedDecl =
-                  ctx.getClangModuleLoader()->importDeclDirectly(clangMember)) {
-            if (addedMembers.insert(importedDecl).second) {
-              members.push_back(importedDecl);
+  if (lhsOrig)
+    lhs = lhsOrig;
+  if (rhsOrig)
+    rhs = rhsOrig;
 
-              // Handle macro-expanded declarations.
-              importedDecl->visitAuxiliaryDecls([&](Decl *decl) {
-                auto valueDecl = dyn_cast<ValueDecl>(decl);
-                if (!valueDecl)
-                  return;
+  auto getClangDecl = [&CML](Decl *d) -> const clang::Decl * {
+    // Has an attached clang::Decl
+    if (auto *D = d->getClangDecl())
+      return D;
 
-                // Bail out if the auxiliary decl was not produced by a macro.
-                auto module = decl->getDeclContext()->getParentModule();
-                auto *sf = module->getSourceFileContainingLocation(decl->getLoc());
-                if (!sf || sf->Kind != SourceFileKind::MacroExpansion)
-                  return;
+    // Cloned from some base member associated with some clang::Decl
+    if (auto *vd = dyn_cast<ValueDecl>(d); vd && CML)
+      if (auto *ovd = CML->getOriginalForClonedMember(vd))
+        return ovd->getClangDecl();
 
-                members.push_back(valueDecl);
-              });
-            }
-          }
-        }
-      };
+    return nullptr;
+  };
 
-      auto namedDecl = dyn_cast<clang::NamedDecl>(member);
-      if (!namedDecl)
-        continue;
-      auto name = ctx.getClangModuleLoader()->importName(namedDecl);
-      if (!name)
-        continue;
-      lookupAndAddMembers(name);
+  auto *LHS = getClangDecl(lhs), *RHS = getClangDecl(rhs);
+  if (LHS && RHS) {
+    // Both lhs and rhs are directly imported from Clang
+    // First, sort based on module name, if any. Decls without an owning module
+    // (e.g., members of implicit template instantiations) fall through.
+    auto *LMod = LHS->getOwningModule(), *RMod = RHS->getOwningModule();
+    if (!LMod != !RMod)
+      return (bool)LMod < (bool)RMod;
+    if (LMod && LMod != RMod)
+      return LMod->Name < RMod->Name;
 
-      // Unscoped enums could have their enumerators present
-      // in the parent namespace.
-      if (auto *ed = dyn_cast<clang::EnumDecl>(member)) {
-        if (!ed->isScoped()) {
-          for (const auto *ecd : ed->enumerators()) {
-            auto name = ctx.getClangModuleLoader()->importName(ecd);
-            if (!name)
-              continue;
-            lookupAndAddMembers(name);
-          }
-        }
-      }
-    }
+    // Same (or no) module; sort based on location, if any
+    auto LLoc = LHS->getLocation(), RLoc = RHS->getLocation();
+    if (!LLoc.isValid() || !RLoc.isValid())
+      return LLoc.isValid() < RLoc.isValid();
+    auto &ClangSM = LHS->getASTContext().getSourceManager();
+    return ClangSM.isBeforeInTranslationUnit(LLoc, RLoc);
   }
+
+  // At least one of lhs or rhs does not have an associated Clang decl,
+  // i.e., synthesized in some way.
+
+  auto *lctor = LHS ? nullptr : dyn_cast<ConstructorDecl>(lhs),
+       *rctor = RHS ? nullptr : dyn_cast<ConstructorDecl>(rhs);
+  if (!lctor ^ !rctor)
+    // One of these is a non-Clang constructor, and the other is not.
+    return !lctor < !rctor;
+
+  if (lctor && rctor) {
+    // Both of these are non-Clang constructors.
+
+    // If only one of these has zero arguments, prioritize that
+    auto l0 = !lctor->getParameters() || lctor->getParameters()->size() == 0,
+         r0 = !rctor->getParameters() || rctor->getParameters()->size() == 0;
+    if (!l0 ^ !r0)
+      return !l0 < !r0;
+
+    auto *lmod = lhs->getDeclContext()->getModuleScopeContext(),
+         *rmod = rhs->getDeclContext()->getModuleScopeContext();
+    if (lmod != rmod) {
+      // They are somehow from different modules; sort by file name
+      auto *lfile = dyn_cast<SourceFile>(lmod),
+           *rfile = dyn_cast<SourceFile>(rmod);
+      if (!lfile || !rfile)
+        return (bool)lfile < (bool)rfile;
+
+      return lfile->getFilename() < rfile->getFilename();
+    }
+
+    // Same module; use SourceManager to break all other ties
+    return SM.isBeforeInBuffer(lhs->getLoc(), rhs->getLoc());
+  }
+
+  // Neither are non-Clang constructors
+
+  if (!LHS ^ !RHS)
+    // One of these is from Clang; that goes before the other
+    return !LHS < !RHS;
+
+  // Neither are from Clang
+
+  auto *lmod = lhs->getDeclContext()->getModuleScopeContext(),
+       *rmod = rhs->getDeclContext()->getModuleScopeContext();
+  if (lmod != rmod) {
+    // They are somehow from different modules; sort by file name
+    auto *lfile = dyn_cast<SourceFile>(lmod),
+         *rfile = dyn_cast<SourceFile>(rmod);
+    if (!lfile || !rfile)
+      return (bool)lfile < (bool)rfile;
+
+    return lfile->getFilename() < rfile->getFilename();
+  }
+
+  // Same module; use SourceManager to break all other ties
+  return SM.isBeforeInBuffer(lhs->getLoc(), rhs->getLoc());
 }
 
 void PrintAST::printMembersOfDecl(Decl *D, bool needComma, bool openBracket,
@@ -2923,8 +3398,17 @@ void PrintAST::printMembersOfDecl(Decl *D, bool needComma, bool openBracket,
         }
       }
     }
-    if (isa_and_nonnull<clang::NamespaceDecl>(D->getClangDecl()))
-      addNamespaceMembers(D, Members);
+    if (isa_and_nonnull<clang::NamespaceDecl>(D->getClangDecl())) {
+      swift::importer::forEachCXXNamespaceMember(
+          cast<EnumDecl>(D),
+          [&](ValueDecl *member) { Members.push_back(member); },
+          /*includeSpecializations=*/true,
+          /*includeOtherModules=*/false);
+    } else if (isa_and_nonnull<clang::RecordDecl>(D->getClangDecl())) {
+      // For Clang records, sort their members, because we may import them
+      // in an unstable order.
+      std::stable_sort(Members.begin(), Members.end(), sortClangDecls);
+    }
   }
   printMembers(Members, needComma, openBracket, closeBracket, doIndent);
 }
@@ -3026,6 +3510,8 @@ void PrintAST::printInherited(const Decl *decl) {
         Printer << "@retroactive ";
       if (inherited.isPreconcurrency())
         Printer << "@preconcurrency ";
+      if (inherited.isReparented())
+        Printer << "@reparented ";
       switch (inherited.getExplicitSafety()) {
       case ExplicitSafety::Unspecified:
       case ExplicitSafety::Safe:
@@ -3141,9 +3627,15 @@ void PrintAST::visitImportDecl(ImportDecl *decl) {
                    [&] { Printer << "."; });
 }
 
-void PrintAST::visitUsingDecl(UsingDecl *decl) {
-  Printer.printIntroducerKeyword("using", Options, " ");
-  Printer << decl->getSpecifierName();
+void PrintAST::visitFileDefaultDecl(FileDefaultDecl *decl) {
+  Printer.printIntroducerKeyword("default", Options, " ");
+  for (auto attr : decl->getSpecifiedAttributes()) {
+    attr->print(Printer, Options, decl);
+  }
+}
+
+void PrintAST::visitHiddenTypeLayoutInfoDecl(HiddenTypeLayoutInfoDecl *decl) {
+  Printer << "/* hidden type layout */";
 }
 
 void PrintAST::printExtendedTypeName(TypeLoc ExtendedTypeLoc) {
@@ -3175,7 +3667,7 @@ void PrintAST::printSynthesizedExtensionImpl(Type ExtendedType,
     SmallVector<Requirement, 2> requirements;
     SmallVector<InverseRequirement, 2> inverses;
     auto Sig = ED->getGenericSignature();
-    Sig->getRequirementsWithInverses(requirements, inverses);
+    Sig->getRequirementsWithInversesForPrinting(requirements, inverses);
     printSingleDepthOfGenericSignature(
         Sig.getGenericParams(),
         requirements,
@@ -3319,6 +3811,13 @@ static void suppressingFeatureTildeSendable(PrintOptions &options,
 }
 
 static void
+suppressingFeatureDeinitableProtocol(PrintOptions &options,
+                                     llvm::function_ref<void()> action) {
+  llvm::SaveAndRestore<bool> scope(options.SuppressDeinitableProtocol, true);
+  action();
+}
+
+static void
 suppressingFeatureCAttribute(PrintOptions &options,
                                      llvm::function_ref<void()> action) {
   llvm::SaveAndRestore<bool> scope(options.SuppressCAttribute, true);
@@ -3352,10 +3851,10 @@ suppressingFeatureCoroutineAccessors(PrintOptions &options,
 }
 
 static void
-suppressingFeatureABIAttributeSE0479(PrintOptions &options,
-                                     llvm::function_ref<void()> action) {
-  llvm::SaveAndRestore<bool> scope1(options.PrintSyntheticSILGenName, true);
-  ExcludeAttrRAII scope2(options.ExcludeAttrList, DeclAttrKind::ABI);
+suppressingFeaturePreInverseGenericsExcept(PrintOptions &options,
+                                           llvm::function_ref<void()> action) {
+  ExcludeAttrRAII scope(options.ExcludeAttrList,
+                        DeclAttrKind::PreInverseGenerics);
   action();
 }
 
@@ -3364,6 +3863,13 @@ suppressingFeatureAddressableTypes(PrintOptions &options,
                                    llvm::function_ref<void()> action) {
   ExcludeAttrRAII scope(options.ExcludeAttrList,
                         DeclAttrKind::AddressableForDependencies);
+  action();
+}
+
+static void
+suppressingFeatureBackDeployFrozenValueTypes(
+    PrintOptions &options, llvm::function_ref<void()> action) {
+  ExcludeAttrRAII scope(options.ExcludeAttrList, DeclAttrKind::BackDeployed);
   action();
 }
 
@@ -3378,6 +3884,27 @@ static void
 suppressingFeatureInlineAlways(PrintOptions &options,
                                llvm::function_ref<void()> action) {
   llvm::SaveAndRestore<bool> scope(options.SuppressInlineAlways, true);
+  action();
+}
+
+static void
+suppressingFeatureAlwaysUnsafeAttribute(PrintOptions &options,
+                                        llvm::function_ref<void()> action) {
+  llvm::SaveAndRestore<bool> scope(options.SuppressUnsafeAlways, true);
+  action();
+}
+
+static void
+suppressingFeatureAvailabilityOSVersionQueryKind(
+    PrintOptions &options, llvm::function_ref<void()> action) {
+  llvm::SaveAndRestore<bool> scope(options.SuppressOSVersionQueryKind, true);
+  action();
+}
+
+static void
+suppressingFeatureCChar32IsUInt32(PrintOptions &options,
+                                  llvm::function_ref<void()> action) {
+  llvm::SaveAndRestore<bool> scope(options.SuppressCChar32IsUInt32, true);
   action();
 }
 
@@ -3481,6 +4008,52 @@ static void printWithSuppressibleFeatureChecks(ASTPrinter &printer,
   });
 }
 
+// Returns true if the given declaration is CxxIterable,
+// CxxBorrowingIterator or an extension of one of these.
+static bool isCxxIterableOrBorrowingIterator(Decl *decl) {
+  if (auto *ext = dyn_cast<ExtensionDecl>(decl))
+    decl = ext->getExtendedNominal();
+
+  if (auto *proto = dyn_cast<ProtocolDecl>(decl))
+    return proto->getNameStr() == "CxxIterable";
+  if (auto *sd = dyn_cast<StructDecl>(decl))
+    return sd->getNameStr() == "CxxBorrowingIterator";
+  return false;
+}
+
+// Returns true if the given nominal type is Span or MutableSpan from the Swift
+// stdlib.
+static bool isStdlibSpanType(const NominalTypeDecl *nominal) {
+  if (!nominal)
+    return false;
+  if (!nominal->getParentModule()->isStdlibModule())
+    return false;
+  auto name = nominal->getNameStr();
+  return name == "Span" || name == "MutableSpan";
+}
+
+// Returns true if a declaration in the Cxx overlay module references Span or
+// MutableSpan from the Swift stdlib in its type signature, or is an extension
+// of Span/MutableSpan.
+static bool isCxxDeclReferencingSpan(const Decl *decl) {
+  if (decl->getModuleContext()->getNameStr() != "Cxx")
+    return false;
+
+  if (const auto *ext = dyn_cast<ExtensionDecl>(decl)) {
+    if (isStdlibSpanType(ext->getExtendedNominal()))
+      return true;
+  }
+
+  if (const auto *vd = dyn_cast<ValueDecl>(decl)) {
+    if (auto ty = vd->getInterfaceType()) {
+      return ty.findIf(
+          [](Type t) -> bool { return isStdlibSpanType(t->getAnyNominal()); });
+    }
+  }
+
+  return false;
+}
+
 /// Generate the appropriate #if block(s) necessary to protect the use
 /// of compiler-version-dependent features in the given function.
 ///
@@ -3510,9 +4083,39 @@ void swift::printWithCompatibilityFeatureChecks(ASTPrinter &printer,
     return;
   }
 
+  // CxxIterable and CxxBorrowingIterator, defined in the Cxx overlay,
+  // conform to Iterable and BorrowingIteratorProtocol. When a newer
+  // compiler is used with an older SDK, the Cxx module interface may reference
+  // these Swift stdlib protocols even though they don't exist in the SDK's
+  // stdlib. To handle this, we guard them behind a Swift version.
+  if (isCxxIterableOrBorrowingIterator(decl)) {
+    // Iterable exists on 6.4.0.30+ and 6.5.0.7+,
+    // but it is absent in [6.5, 6.5.0.7).
+    printer << "#if canImport(Swift, _version: 6.5.0.7) || "
+                  "(canImport(Swift, _version: 6.4.0.30) && "
+                  "!canImport(Swift, _version: 6.5))\n";
+    printBody();
+    printer.printNewline();
+    printer << "#endif";
+    return;
+  }
+
+  // Span and MutableSpan were introduced in Swift 6.2. When a newer toolchain
+  // is used with an older SDK whose stdlib predates 6.2, references to these
+  // types in the Cxx module interface will fail to resolve. Guard individual
+  // declarations that reference Span/MutableSpan behind a version check.
+  bool needsSpanGuard = isCxxDeclReferencingSpan(decl);
+  if (needsSpanGuard) {
+    printer << "#if canImport(Swift, _version: 6.2)\n";
+  }
+
   FeatureSet features = getUniqueFeaturesUsed(decl);
   if (features.empty()) {
     printBody();
+    if (needsSpanGuard) {
+      printer.printNewline();
+      printer << "#endif";
+    }
     return;
   }
 
@@ -3543,6 +4146,11 @@ void swift::printWithCompatibilityFeatureChecks(ASTPrinter &printer,
 
   // Close the `#if` for the required features.
   if (hasRequiredFeatures) {
+    printer.printNewline();
+    printer << "#endif";
+  }
+
+  if (needsSpanGuard) {
     printer.printNewline();
     printer << "#endif";
   }
@@ -3588,8 +4196,11 @@ void PrintAST::visitPatternBindingDecl(PatternBindingDecl *decl) {
 
   bool printAsVar = false;
   if (anyVar) {
-    printAsVar = (anyVar->isSettable(anyVar->getDeclContext()) ||
-                  isInObjCImpl(anyVar));
+    if (Options.PrintPatternBindingIntroducerAsWritten)
+      printAsVar = anyVar->getIntroducer() != VarDecl::Introducer::Let;
+    else
+      printAsVar = (anyVar->isSettable(anyVar->getDeclContext()) ||
+                    isInObjCImpl(anyVar));
   }
 
   Printer << (printAsVar ? "var " : "let ");
@@ -3628,10 +4239,12 @@ void PrintAST::visitPatternBindingDecl(PatternBindingDecl *decl) {
       printPatternType(pattern);
     }
 
+    bool printedInitializer = false;
     if (Options.PrintExprs) {
       if (auto initExpr = decl->getInit(idx)) {
         Printer << " = ";
         visit(initExpr);
+        printedInitializer = true;
       }
     } else if (Options.VarInitializers) {
       auto *vd = decl->getAnchoringVarDecl(idx);
@@ -3639,6 +4252,7 @@ void PrintAST::visitPatternBindingDecl(PatternBindingDecl *decl) {
           vd->isInitExposedToClients()) {
         SmallString<128> scratch;
         Printer << " = " << decl->getInitStringRepresentation(idx, scratch);
+        printedInitializer = true;
       }
     }
 
@@ -3646,7 +4260,7 @@ void PrintAST::visitPatternBindingDecl(PatternBindingDecl *decl) {
     // print the accessors here. It is an error to add accessors to a
     // pattern binding with multiple entries.
     if (auto var = decl->getSingleVar()) {
-      printAccessors(var);
+      printAccessors(var, printedInitializer);
     }
   }
 }
@@ -3682,7 +4296,14 @@ void PrintAST::visitTypeAliasDecl(TypeAliasDecl *decl) {
 
   if (ShouldPrint) {
     Printer << " = ";
-    printTypeLoc(TypeLoc(decl->getUnderlyingTypeRepr(), Ty));
+    if (Options.SuppressCChar32IsUInt32 && usesFeatureCChar32IsUInt32(decl)) {
+      // Compilers without $CChar32IsUInt32 expect the old definition.
+      // Unqualified lookup is fine: this is only printed in the stdlib's own
+      // interface, where 'Unicode' always refers to Swift.Unicode.
+      Printer << "Unicode.Scalar";
+    } else {
+      printTypeLoc(TypeLoc(decl->getUnderlyingTypeRepr(), Ty));
+    }
     printDeclGenericRequirements(decl);
   }
 }
@@ -3740,7 +4361,7 @@ void PrintAST::visitEnumDecl(EnumDecl *decl) {
   printAttributes(decl);
   printAccess(decl);
 
-  if (Options.PrintOriginalSourceText && decl->getStartLoc().isValid()) {
+  if (Options.PrintOriginalSourceText && !decl->isImplicit()) {
     ASTContext &Ctx = decl->getASTContext();
     printSourceRange(CharSourceRange(Ctx.SourceMgr, decl->getStartLoc(),
                               decl->getBraces().Start.getAdvancedLoc(-1)), Ctx);
@@ -3771,7 +4392,7 @@ void PrintAST::visitStructDecl(StructDecl *decl) {
   printAttributes(decl);
   printAccess(decl);
 
-  if (Options.PrintOriginalSourceText && decl->getStartLoc().isValid()) {
+  if (Options.PrintOriginalSourceText && !decl->isImplicit()) {
     ASTContext &Ctx = decl->getASTContext();
     printSourceRange(CharSourceRange(Ctx.SourceMgr, decl->getStartLoc(),
                               decl->getBraces().Start.getAdvancedLoc(-1)), Ctx);
@@ -3802,7 +4423,7 @@ void PrintAST::visitClassDecl(ClassDecl *decl) {
   printAttributes(decl);
   printAccess(decl);
 
-  if (Options.PrintOriginalSourceText && decl->getStartLoc().isValid()) {
+  if (Options.PrintOriginalSourceText && !decl->isImplicit()) {
     ASTContext &Ctx = decl->getASTContext();
     printSourceRange(CharSourceRange(Ctx.SourceMgr, decl->getStartLoc(),
                               decl->getBraces().Start.getAdvancedLoc(-1)), Ctx);
@@ -3862,7 +4483,7 @@ void PrintAST::visitProtocolDecl(ProtocolDecl *decl) {
   printAttributes(decl);
   printAccess(decl);
 
-  if (Options.PrintOriginalSourceText && decl->getStartLoc().isValid()) {
+  if (Options.PrintOriginalSourceText && !decl->isImplicit()) {
     ASTContext &Ctx = decl->getASTContext();
     printSourceRange(CharSourceRange(Ctx.SourceMgr, decl->getStartLoc(),
                               decl->getBraces().Start.getAdvancedLoc(-1)), Ctx);
@@ -3912,12 +4533,36 @@ static bool isEscaping(Type type) {
   return false;
 }
 
-static void printParameterFlags(ASTPrinter &printer,
-                                const PrintOptions &options,
-                                const ParamDecl *param,
-                                ParameterTypeFlags flags,
-                                bool escaping,
-                                bool isIsolatedToCaller = false) {
+/// Returns true if printing a parameter with \p flags and type \p type
+/// shows that it's consuming without printing `consuming`, as printing a
+/// function type with at-most-once semantics does.
+static bool isImplicitlyConsuming(Type type, ParameterTypeFlags flags,
+                                  const PrintOptions &options) {
+  if (!options.SuppressImpliedConsumingParams)
+    return false;
+
+  // A `sending` parameter that isn't written as `consuming` has a different
+  // specifier.
+  if (!type || flags.isSending())
+    return false;
+
+  // A parameter whose type is written as a typealias isn't consuming unless
+  // it's written as such.
+  auto *funcType = dyn_cast<AnyFunctionType>(type.getPointer());
+  if (!funcType)
+    return false;
+
+  auto semantics = funcType->getExecutionSemantics();
+  return semantics &&
+         !options.excludeAttrKind(*semantics == ExecutionSemantics::Once
+                                      ? TypeAttrKind::Once
+                                      : TypeAttrKind::Callable);
+}
+
+static void
+printParameterFlags(ASTPrinter &printer, const PrintOptions &options,
+                    const ParamDecl *param, ParameterTypeFlags flags, Type type,
+                    bool escaping, bool isIsolatedToCaller = false) {
   // Always print `nonisolated(nonsending)` specifier on a parameter
   // first, to avoid any issues with ordering.
   if (isIsolatedToCaller) {
@@ -3935,7 +4580,8 @@ static void printParameterFlags(ASTPrinter &printer,
     printer.printKeyword("borrowing", options, " ");
     break;
   case ParamSpecifier::Consuming:
-    printer.printKeyword("consuming", options, " ");
+    if (!isImplicitlyConsuming(type, flags, options))
+      printer.printKeyword("consuming", options, " ");
     break;
   case ParamSpecifier::LegacyShared:
     printer.printKeyword("__shared", options, " ");
@@ -3968,13 +4614,21 @@ static void printParameterFlags(ASTPrinter &printer,
   if (!options.excludeAttrKind(TypeAttrKind::NoDerivative) &&
       flags.isNoDerivative())
     printer.printAttrName("@noDerivative ");
+  // Only print `@_addressable` on parameters of Swift declarations. The clang
+  // importer implicitly marks C++ reference parameters as addressable, which
+  // is not expressible in source (e.g. `inout @_addressable T`) and gets
+  // re-derived when the clang declaration is imported again.
+  if (!options.excludeAttrKind(TypeAttrKind::Addressable) &&
+      flags.isAddressable() && param &&
+      !param->getModuleContext()->isNonSwiftModule())
+    printer.printAttrName("@_addressable ");
 
   // `inout` implies `@escaping`
   if (flags.getOwnershipSpecifier() != ParamSpecifier::InOut) {
     if (!options.excludeAttrKind(TypeAttrKind::Escaping) && escaping)
       printer.printAttrName("@escaping ");
   }
-
+  
   if (flags.isConstValue())
     printer.printAttrName("@const ");
 }
@@ -3982,10 +4636,13 @@ static void printParameterFlags(ASTPrinter &printer,
 void PrintAST::visitVarDecl(VarDecl *decl) {
   printDocumentationComment(decl);
   // Print @_hasStorage when the attribute is not already
-  // on, decl has storage and it is on a class.
+  // on, decl has storage and it is in a struct or class. An ABI-only
+  // counterpart reports the storage of its API counterpart, but `@abi`
+  // forbids the attribute.
   if (Options.PrintForSIL && decl->hasStorage() &&
       isStructOrClassContext(decl->getDeclContext()) &&
-      !decl->getAttrs().hasAttribute<HasStorageAttr>())
+      !decl->getAttrs().hasAttribute<HasStorageAttr>() &&
+      ABIRoleInfo(decl).providesAPI())
     Printer << "@_hasStorage ";
   printAttributes(decl);
   printAccess(decl);
@@ -4032,7 +4689,7 @@ void PrintAST::visitVarDecl(VarDecl *decl) {
     printTypeLoc(tyLoc, getNonRecursiveOptions(decl));
   }
 
-  printAccessors(decl);
+  printAccessors(decl, /*printedInitializer=*/false);
 }
 
 void PrintAST::visitParamDecl(ParamDecl *decl) {
@@ -4110,14 +4767,17 @@ void PrintAST::printOneParameter(const ParamDecl *param,
         !willUseTypeReprPrinting(TheTypeLoc, CurrentType, Options)) {
       auto type = TheTypeLoc.getType();
 
-      bool isCallerIsolated = false;
-      if (auto *funcTy = dyn_cast<AnyFunctionType>(interfaceTy.getPointer()))
-        isCallerIsolated = funcTy->getIsolation().isNonIsolatedCaller();
+      bool isNonisolatedNonsending = false;
+      if (auto *funcTy = dyn_cast<AnyFunctionType>(interfaceTy.getPointer())) {
+        isNonisolatedNonsending =
+            funcTy->getIsolation().isNonisolatedNonsending();
+      }
 
       // We suppress `@escaping` on enum element parameters because it cannot
       // be written explicitly in this position.
-      printParameterFlags(Printer, Options, param, paramFlags,
-                          isEscaping(type) && !isEnumElement, isCallerIsolated);
+      printParameterFlags(Printer, Options, param, paramFlags, type,
+                          isEscaping(type) && !isEnumElement,
+                          isNonisolatedNonsending);
     }
 
     printTypeLoc(TheTypeLoc, getNonRecursiveOptions(param));
@@ -4161,9 +4821,6 @@ void PrintAST::printParameterList(ParameterList *PL,
                                   ArrayRef<AnyFunctionType::Param> params,
                                   bool isAPINameByDefault,
                                   bool isEnumElement) {
-  PrintOptions::OverrideScope scope(Options);
-  OVERRIDE_PRINT_OPTION(scope, PrintSyntheticSILGenName, false);
-
   Printer.printStructurePre(PrintStructureKind::FunctionParameterList);
   SWIFT_DEFER {
     Printer.printStructurePost(PrintStructureKind::FunctionParameterList);
@@ -4244,20 +4901,23 @@ bool PrintAST::printASTNodes(const ArrayRef<ASTNode> &Elements,
   IndentRAII IndentMore(*this, NeedIndent);
   bool PrintedSomething = false;
 
-  std::function<void(Decl *)> printDecl;
-  printDecl = [&](Decl *d) {
+  auto printDecl = [&](Decl *d) {
     if (d->shouldPrintInContext(Options))
       visit(d);
-    d->visitAuxiliaryDecls(printDecl);
+  };
+  auto printDeclWithAuxiliaryDecls = [&](Decl *d) {
+    printDecl(d);
+    d->visitAuxiliaryDecls(printDecl, /*visitFreestandingExpanded=*/true,
+                           /*visitExtensions=*/false, /*recursive=*/true);
   };
 
   for (auto element : Elements) {
     PrintedSomething = true;
     Printer.printNewline();
     indent();
-    if (auto decl = element.dyn_cast<Decl*>()) {
-      printDecl(decl);
-    } else if (auto stmt = element.dyn_cast<Stmt*>()) {
+    if (auto decl = dyn_cast<Decl *>(element)) {
+      printDeclWithAuxiliaryDecls(decl);
+    } else if (auto stmt = dyn_cast<Stmt *>(element)) {
       visit(stmt);
     } else {
       visit(cast<Expr *>(element));
@@ -4267,10 +4927,6 @@ bool PrintAST::printASTNodes(const ArrayRef<ASTNode> &Elements,
 }
 
 void PrintAST::visitAccessorDecl(AccessorDecl *decl) {
-  if (Options.SuppressCoroutineAccessors &&
-      requiresFeatureCoroutineAccessors(decl->getAccessorKind())) {
-    return;
-  }
   printDocumentationComment(decl);
   printAttributes(decl);
   // Explicitly print 'mutating' and 'nonmutating' if needed.
@@ -4289,7 +4945,10 @@ void PrintAST::visitAccessorDecl(AccessorDecl *decl) {
   case AccessorKind::Borrow:
     recordDeclLoc(decl,
       [&]{
-        Printer << getAccessorLabel(decl->getAccessorKind());
+        auto kind = decl->getAccessorKind();
+        if (printsWithLegacyCoroutineKeyword(decl, Options))
+          kind = getLegacyCoroutineAccessorKind(kind);
+        Printer << getAccessorLabel(kind);
       });
     break;
   case AccessorKind::Set:
@@ -4331,7 +4990,7 @@ void PrintAST::visitFuncDecl(FuncDecl *decl) {
   printAttributes(decl);
   printAccess(decl);
 
-  if (Options.PrintOriginalSourceText && decl->getStartLoc().isValid()) {
+  if (Options.PrintOriginalSourceText && !decl->isImplicit()) {
     SourceLoc StartLoc = decl->getStartLoc();
     SourceLoc EndLoc;
     if (decl->getResultTypeRepr()) {
@@ -4366,6 +5025,67 @@ void PrintAST::visitFuncDecl(FuncDecl *decl) {
         printFunctionParameters(decl);
       });
 
+    if (decl->isSingleYieldFunction()) {
+      auto yield = decl->getSingleYieldType();
+      Printer.printStructurePre(PrintStructureKind::CoroutineYieldsTypes);
+      SWIFT_DEFER {
+        Printer.printStructurePost(PrintStructureKind::CoroutineYieldsTypes);
+      };
+      Printer << " -> ";
+      Printer.printKeyword("yield", Options);
+      switch (yield.getFlags().getOwnershipSpecifier()) {
+      case ParamSpecifier::Borrowing:
+        Printer << " ";
+        Printer.printKeyword("borrow", Options);
+        break;
+      case ParamSpecifier::InOut:
+        Printer << " ";
+        Printer.printKeyword("inout", Options);
+        break;
+      default:
+        break;
+      }
+      Printer << " ";
+      TypeRepr *yieldRepr = decl->getYields()->get(0).getTypeRepr();
+      if (auto *repr = dyn_cast_or_null<YieldTypeRepr>(yieldRepr)) {
+        yieldRepr = repr->getBase();
+      }
+      TypeLoc TheTypeLoc(yieldRepr, yield.getType());
+      printTypeLoc(TheTypeLoc, getNonRecursiveOptions(decl));
+    } else if (decl->isCoroutine()) {
+      SmallVector<AnyFunctionType::Yield, 1> yields;
+      decl->getYieldInterfaceTypes(yields);
+      auto *bodyYields = decl->getYields();
+
+      Printer.printStructurePre(PrintStructureKind::CoroutineYieldsTypes);
+      SWIFT_DEFER {
+        Printer.printStructurePost(PrintStructureKind::CoroutineYieldsTypes);
+      };
+      Printer << " ";
+      Printer.printKeyword("yields", Options);
+      Printer << " (";
+
+      for (auto [idx, yield] : llvm::enumerate(yields)) {
+        if (idx > 0)
+          Printer << ", ";
+
+        Type interfaceTy = yield.getType();
+        TypeLoc TheTypeLoc;
+        if (bodyYields) {
+          TheTypeLoc = TypeLoc(bodyYields->get(idx).getTypeRepr(), interfaceTy);
+        } else {
+          TheTypeLoc = TypeLoc::withoutLoc(interfaceTy);
+        }
+
+        if (!willUseTypeReprPrinting(TheTypeLoc, CurrentType, Options))
+          printParameterFlags(Printer, Options, nullptr,
+                              yield.getFlags().asParamFlags(), Type(), false);
+
+        printTypeLoc(TheTypeLoc, getNonRecursiveOptions(decl));
+      }
+      Printer << ")";
+    }
+
     Type ResultTy = decl->getResultInterfaceType();
     if (ResultTy && !ResultTy->isVoid()) {
       Printer.printStructurePre(PrintStructureKind::DeclResultTypeClause);
@@ -4381,7 +5101,7 @@ void PrintAST::visitFuncDecl(FuncDecl *decl) {
       auto *proto = dyn_cast<ProtocolDecl>(decl->getDeclContext());
       if (proto && Options.TransformContext) {
         auto BaseType = Options.TransformContext->getBaseType();
-        if (BaseType->getClassOrBoundGenericClass()) {
+        if (BaseType->getClassDecl()) {
           ResultTy = ResultTy.transformRec(
             [&](TypeBase *t) -> std::optional<Type> {
               if (isa<DependentMemberType>(t))
@@ -4494,8 +5214,15 @@ void PrintAST::printEnumElement(EnumElementDecl *elt) {
     break;
   }
 
-  auto *raw = elt->getStructuralRawValueExpr();
-  if (!raw || raw->isImplicit())
+  // Whether a raw value was written explicitly is determined from the original
+  // (pre-folded) expression: constant folding produces an implicit literal.
+  // The folded value is what gets printed (e.g. '2 + 3' prints as '5').
+  if (auto *original = elt->getOriginalRawValueExpr();
+      !original || original->isImplicit())
+    return;
+
+  auto *raw = elt->getRawValueExpr();
+  if (!raw)
     return;
 
   // Print the explicit raw value expression.
@@ -4597,7 +5324,7 @@ void PrintAST::visitSubscriptDecl(SubscriptDecl *decl) {
   }
 
   printDeclGenericRequirements(decl);
-  printAccessors(decl);
+  printAccessors(decl, /*printedInitializer=*/false);
 }
 
 void PrintAST::visitConstructorDecl(ConstructorDecl *decl) {
@@ -4613,7 +5340,7 @@ void PrintAST::visitConstructorDecl(ConstructorDecl *decl) {
     // printing onto a class.
     bool isClassContext;
     if (CurrentType) {
-      isClassContext = CurrentType->getClassOrBoundGenericClass() != nullptr;
+      isClassContext = CurrentType->getClassDecl() != nullptr;
     } else {
       const DeclContext *dc = decl->getDeclContext();
       isClassContext = dc->getSelfClassDecl() != nullptr;
@@ -4834,6 +5561,10 @@ void PrintAST::visitMacroDecl(MacroDecl *decl) {
         // Nothing to do.
         break;
 
+      case MacroDefinition::Kind::Internal:
+        // Internal macros are compiler-synthesized and never printed.
+        break;
+
       case MacroDefinition::Kind::External: {
         auto external = def.getExternalMacro();
         Printer << " = #externalMacro(module: \"" << external.moduleName
@@ -5042,7 +5773,8 @@ void PrintAST::visitAwaitExpr(AwaitExpr *expr) {
 }
 
 void PrintAST::visitUnsafeExpr(UnsafeExpr *expr) {
-  Printer << "unsafe ";
+  if (!expr->isImplicit() || Options.PrintImplicitUnsafe)
+    Printer << "unsafe ";
   visit(expr->getSubExpr());
 }
 
@@ -5090,9 +5822,11 @@ void PrintAST::visitTypeJoinExpr(TypeJoinExpr *expr) {
 }
 
 void PrintAST::visitAssignExpr(AssignExpr *expr) {
-  visit(expr->getDest());
+  if (auto dest = expr->getDest())
+    visit(dest);
   Printer << " = ";
-  visit(expr->getSrc());
+  if (auto src = expr->getSrc())
+    visit(src);
 }
 
 void PrintAST::visitBinaryExpr(BinaryExpr *expr) {
@@ -5645,6 +6379,8 @@ void PrintAST::visitTypeValueExpr(TypeValueExpr *expr) {
   expr->getType()->print(Printer, Options);
 }
 
+void PrintAST::visitOpaqueStmt(OpaqueStmt *stmt) {}
+
 void PrintAST::visitBraceStmt(BraceStmt *stmt) {
   printBraceStmt(stmt);
 }
@@ -5653,7 +6389,7 @@ void PrintAST::visitReturnStmt(ReturnStmt *stmt) {
   if (!stmt->hasResult()) {
     if (auto *FD = dyn_cast<AbstractFunctionDecl>(Current)) {
       if (auto *Body = FD->getBody()) {
-        if (Body->getLastElement().dyn_cast<Stmt *>() == stmt) {
+        if (dyn_cast<Stmt *>(Body->getLastElement()) == stmt) {
           // Don't print empty return.
           return;
         }
@@ -5821,18 +6557,7 @@ void PrintAST::visitForEachStmt(ForEachStmt *stmt) {
   Printer << tok::kw_for << " ";
   printPattern(stmt->getPattern());
   Printer << " " << tok::kw_in << " ";
-  // FIXME: print container
-  if (auto *seq = stmt->getTypeCheckedSequence()) {
-    // Look through the call to '.makeIterator()'
-    
-    if (auto *CE = dyn_cast<CallExpr>(seq)) {
-      if (auto *SAE = dyn_cast<SelfApplyExpr>(CE->getFn()))
-        seq = SAE->getBase();
-    }
-    visit(seq);
-  } else {
-    visit(stmt->getParsedSequence());
-  }
+  visit(stmt->getSequence());
   Printer << " ";
   visit(stmt->getBody());
 }
@@ -6071,6 +6796,66 @@ class TypePrinter : public TypeVisitor<TypePrinter, void, NonRecursivePrintOptio
     return Options.CurrentModule->getVisibleClangModules(Options.InterfaceContentKind);
   }
 
+  /// Returns true if clients of the interface being printed can refer to
+  /// \p clangModule by name, because the interface imports it, directly or
+  /// through re-exports.
+  bool isClangModuleVisibleFromInterface(const clang::Module *clangModule) {
+    return getVisibleClangModules().count(clangModule);
+  }
+
+  /// If \p TyDecl belongs to an explicit submodule, return the \c ModuleDecl
+  /// for that submodule; otherwise just return the parent module.
+  ModuleDecl *getParentSubModuleOrModule(GenericTypeDecl *TyDecl) {
+    // Only clang declarations can belong to a submodule
+    if (auto clangNode = TyDecl->getClangNode()) {
+      auto importer = TyDecl->getASTContext().getClangModuleLoader();
+      if (auto clangMod = importer->getClangOwningModule(clangNode)) {
+        // Explicit submodules are only visible if specifically imported;
+        // everything else has the visibility of its top-level module.
+        if (clangMod->isSubModule() && clangMod->IsExplicit) {
+          return importer->getWrapperForModule(clangMod);
+        }
+      }
+    }
+
+    return TyDecl->getParentModule();
+  }
+
+  bool shouldUseExportedModuleName(GenericTypeDecl *TyDecl,
+                                   StringRef exportedModuleName) {
+    auto &ctx = TyDecl->getASTContext();
+    if (exportedModuleName.empty())
+      return false;
+
+    switch (Options.UseExportedModuleNames) {
+    case PrintOptions::ExportedModuleNameUsage::Always:
+      return true;
+    case PrintOptions::ExportedModuleNameUsage::Never:
+      return false;
+    case PrintOptions::ExportedModuleNameUsage::IfLoaded:
+      // Has the module we're exporting as been loaded? If not, we might be
+      // in a dependency of the exported-as module, so we can't use its name.
+      auto exportAsModule = ctx.getLoadedModule(
+                                ctx.getIdentifier(exportedModuleName));
+      if (!exportAsModule)
+        return false;
+
+      // Modules backed by a Clang module must also be visible from the
+      // interface. Swift modules aren't tracked by getVisibleClangModules().
+      if (auto exportAsClangModule = exportAsModule->findUnderlyingClangModule())
+        if (!isClangModuleVisibleFromInterface(exportAsClangModule))
+          return false;
+
+      // Is the specific submodule TyDecl belongs to actually visible through
+      // exportAsModule? There are some subtleties about re-exports from
+      // submodules that are captured by querying the ImportCache.
+      auto tyDeclParent = getParentSubModuleOrModule(TyDecl);
+      return ctx.getImportCache().isImportedBy(tyDeclParent, exportAsModule);
+    }
+
+    llvm_unreachable("Unrecognized ExportedModuleNameUsage");
+  }
+
   void printModuleContext(GenericTypeDecl *TyDecl) {
     FileUnit *File = cast<FileUnit>(TyDecl->getModuleScopeContext());
     ModuleDecl *Mod = File->getParentModule();
@@ -6098,6 +6883,22 @@ class TypePrinter : public TypeVisitor<TypePrinter, void, NonRecursivePrintOptio
           break;
         }
       }
+
+      // Cxx namespaces and their members reside in the Clang header module,
+      // which clients can't name. Like any other Clang declaration, name the
+      // module that declares it instead.
+      if (Mod->isClangBridgingHeaderImportModule()) {
+        if (auto *owningModule = ClangDecl->getOwningModule()) {
+          auto *ClangModule = owningModule->getTopLevelModule();
+          if (ModuleDecl *DeclaringModule =
+                  Mod->getASTContext()
+                      .getClangModuleLoader()
+                      ->getWrapperForModule(ClangModule)) {
+            Mod = DeclaringModule;
+            ExportedModuleName = ClangModule->ExportAsModule;
+          }
+        }
+      }
     }
 
     if (Options.MapCrossImportOverlaysToDeclaringModule) {
@@ -6108,7 +6909,7 @@ class TypePrinter : public TypeVisitor<TypePrinter, void, NonRecursivePrintOptio
     // Should use the module real (binary) name here and everywhere else the
     // module is printed in case module aliasing is used (see -module-alias)
     Identifier Name = Mod->getRealName();
-    if (Options.UseExportedModuleNames && !ExportedModuleName.empty()) {
+    if (shouldUseExportedModuleName(TyDecl, ExportedModuleName)) {
       Name = Mod->getASTContext().getIdentifier(ExportedModuleName);
     }
 
@@ -6150,14 +6951,15 @@ class TypePrinter : public TypeVisitor<TypePrinter, void, NonRecursivePrintOptio
   }
 
   bool isMemberOfGenericParameter(TypeBase *T) {
+    if (T->is<DependentMemberType>())    // desugars typealiases
+      // Parent is always a generic parameter.
+      return true;
+
     Type parent = nullptr;
     if (auto alias = dyn_cast<TypeAliasType>(T))    // don't desugar
       parent = alias->getParent();
     else if (auto generic = T->getAs<AnyGenericType>())
       parent = generic->getParent();
-    else if (T->is<DependentMemberType>())
-      // Parent is always a generic parameter.
-      return true;
     return parent && (parent->is<SubstitutableType>() ||
                         isMemberOfGenericParameter(parent.getPointer()));
   }
@@ -6260,6 +7062,55 @@ public:
     printTypeDeclName(Ty, NameContext);
   }
 
+  void printScopeParamName(unsigned name) { Printer << "σ_" << name; }
+
+  // FIXME: This prints scopes whose binder isn't being printed, like those of
+  // parameters in module interfaces, as `^depth.index`, which can't be parsed.
+  void printScope(ScopeRef scope) {
+    if (auto name = Printer.getScopeParamName(scope)) {
+      printScopeParamName(*name);
+      return;
+    }
+    llvm::SmallString<16> buffer;
+    llvm::raw_svector_ostream os(buffer);
+    scope.print(os);
+    Printer << buffer;
+  }
+
+  void printScopeArgs(NominalType *Ty) {
+    if (!Ty->hasScopeArgs())
+      return;
+    Printer.printAttrName("@_scoped");
+    Printer << "(";
+    interleave(
+        Ty->getScopeArgs(), [&](ScopeRef scope) { printScope(scope); },
+        [&] { Printer << ", "; });
+    Printer << ") ";
+  }
+
+  /// Reserves unique names for the scope parameters of \p T until
+  /// `popScopeParams` is called, and prints them as `@_scopeParams(σ_0, ...)`.
+  void printScopeParams(AnyFunctionType *T) {
+    auto names = Printer.pushScopeParams(T->getScopeSignature().getNumParams());
+    if (!names.empty()) {
+      Printer.printAttrName("@_scopeParams");
+      Printer << "(";
+      llvm::interleave(
+          names, [&](unsigned name) { printScopeParamName(name); },
+          [&] { Printer << ", "; });
+      Printer << ") ";
+    }
+  }
+
+  void printAccessScope(const AnyFunctionType::Param &param) {
+    if (param.hasBodyAccess())
+      return;
+    Printer.printAttrName("@_accessScope");
+    Printer << "(";
+    printScope(param.getAccessScope());
+    Printer << ") ";
+  }
+
   void visit(Type T, NonRecursivePrintOptions nrOptions = std::nullopt) {
     Printer.printTypePre(TypeLoc::withoutLoc(T));
     SWIFT_DEFER { Printer.printTypePost(TypeLoc::withoutLoc(T)); };
@@ -6291,29 +7142,18 @@ public:
     Printer << ")";
   }
 
-  void visitPlaceholderType(PlaceholderType *T,
-                            NonRecursivePrintOptions nrOptions) {
+  void visitPlaceholderType(PlaceholderType *, NonRecursivePrintOptions) {
     if (Options.PrintTypesForDebugging) {
-      Printer << "<<placeholder for ";
-      auto originator = T->getOriginator();
-      if (auto *typeVar = originator.dyn_cast<TypeVariableType *>()) {
-        visit(typeVar);
-      } else if (auto *VD = originator.dyn_cast<VarDecl *>()) {
-        Printer << "decl = ";
-        Printer << VD->getName();
-      } else if (isa<ErrorExpr *>(originator)) {
-        Printer << "error_expr";
-      } else if (auto *errTy = originator.dyn_cast<ErrorType *>()) {
-        visit(errTy);
-      } else if (auto *DMT = originator.dyn_cast<DependentMemberType *>()) {
-        visit(DMT);
-      } else if (isa<TypeRepr *>(originator)) {
-        Printer << "type_repr";
-      } else if (isa<Pattern *>(originator)) {
-        Printer << "pattern";
-      } else {
-        assert(false && "unknown originator");
-      }
+      Printer << "<<placeholder>>";
+    } else {
+      Printer << "_";
+    }
+  }
+
+  void visitHoleType(HoleType *T, NonRecursivePrintOptions nrOptions) {
+    if (Options.PrintTypesForDebugging) {
+      Printer << "<<hole for ";
+      visit(T->getOriginator());
       Printer << ">>";
     } else {
       Printer << "<<hole>>";
@@ -6360,13 +7200,37 @@ public:
     Printer << ">";
   }
 
+  void visitBuiltinBorrowType(BuiltinBorrowType *T,
+                              NonRecursivePrintOptions nrOptions) {
+    SmallString<32> buffer;
+    T->getTypeName(buffer);
+    Printer << buffer;
+    Printer << "<";
+    visit(T->getReferentType());
+    Printer << ">";
+  }
+
   void visitSILTokenType(SILTokenType *T,
                          NonRecursivePrintOptions nrOptions) {
     Printer << BUILTIN_TYPE_NAME_SILTOKEN;
   }
 
   bool shouldDesugarTypeAliasType(TypeAliasType *T) {
-    return Options.PrintForSIL || Options.PrintTypeAliasUnderlyingType;
+    if (Options.PrintForSIL || Options.PrintTypeAliasUnderlyingType)
+      return true;
+
+    // Implicit typealiases for generic parameters (such as the witness
+    // `typealias Element = Element` inferred for an associated type) are not
+    // printed in module interfaces, so references to them would not resolve.
+    // Print the underlying type instead.
+    if (Options.IsForSwiftInterface) {
+      auto *alias = T->getDecl();
+      if (alias->isImplicit() &&
+          alias->getUnderlyingType()->is<GenericTypeParamType>())
+        return true;
+    }
+
+    return false;
   }
 
   void visitTypeAliasType(TypeAliasType *T,
@@ -6455,6 +7319,22 @@ public:
     Printer << "(";
 
     auto Fields = T->getElements();
+
+    // Compact printing for homogeneous unlabeled tuples with 5+ elements.
+    if (Options.PrintHomogeneousTuplesCompactly && Fields.size() > 4) {
+      Type FirstEltType = Fields[0].getType();
+      bool IsHomogeneous = llvm::all_of(Fields, [&](const TupleTypeElt &elt) {
+        return !elt.hasName() && 
+               elt.getType()->isEqual(FirstEltType);
+      });
+
+      if (IsHomogeneous) {
+        visit(FirstEltType);
+        Printer << " /* ... repeated " << Fields.size() << " times ... */)";
+        return;
+      }
+    }
+
     for (unsigned i = 0, e = Fields.size(); i != e; ++i) {
       if (i)
         Printer << ", ";
@@ -6482,37 +7362,6 @@ public:
   void visitUnboundGenericType(UnboundGenericType *T,
                                NonRecursivePrintOptions nrOptions) {
     printQualifiedType(T);
-  }
-
-  void visitBoundGenericType(BoundGenericType *T,
-                             NonRecursivePrintOptions nrOptions) {
-    if (Options.SynthesizeSugarOnTypes) {
-      if (T->isArray()) {
-        Printer << "[";
-        visit(T->getGenericArgs()[0]);
-        Printer << "]";
-        return;
-      }
-      if (T->isDictionary()) {
-        Printer << "[";
-        visit(T->getGenericArgs()[0]);
-        Printer << " : ";
-        visit(T->getGenericArgs()[1]);
-        Printer << "]";
-        return;
-      }
-      if (T->isOptional()) {
-        printWithParensIfNotSimple(T->getGenericArgs()[0]);
-        Printer << "?";
-        return;
-      }
-    }
-    printQualifiedType(T);
-
-    if (Options.PrintTypesForDebugging)
-      printGenericArgs(T->getGenericArgs());
-    else
-      printGenericArgs(T->getExpandedGenericArgs());
   }
 
   void printParentType(Type T) {
@@ -6559,16 +7408,38 @@ public:
     Printer << ".";
   }
 
-  void visitEnumType(EnumType *T, NonRecursivePrintOptions nrOptions) {
-    printQualifiedType(T);
-  }
+  void visitNominalType(NominalType *T, NonRecursivePrintOptions nrOptions) {
+    if (Options.SynthesizeSugarOnTypes) {
+      if (T->isArray()) {
+        Printer << "[";
+        visit(T->getGenericArgs()[0]);
+        Printer << "]";
+        return;
+      }
+      if (T->isDictionary()) {
+        Printer << "[";
+        visit(T->getGenericArgs()[0]);
+        Printer << " : ";
+        visit(T->getGenericArgs()[1]);
+        Printer << "]";
+        return;
+      }
+      if (T->isOptional()) {
+        printWithParensIfNotSimple(T->getGenericArgs()[0]);
+        Printer << "?";
+        return;
+      }
+    }
 
-  void visitStructType(StructType *T, NonRecursivePrintOptions nrOptions) {
+    printScopeArgs(T);
     printQualifiedType(T);
-  }
 
-  void visitClassType(ClassType *T, NonRecursivePrintOptions nrOptions) {
-    printQualifiedType(T);
+    if (T->hasGenericArgs()) {
+      if (Options.PrintTypesForDebugging)
+        printGenericArgs(T->getGenericArgs());
+      else
+        printGenericArgs(T->getExpandedGenericArgs());
+    }
   }
 
   void visitAnyMetatypeType(AnyMetatypeType *T,
@@ -6644,6 +7515,14 @@ public:
     visit(staticSelfT);
   }
 
+  /// Prints `@once` or `@callable(once)`, followed by a space.
+  void printExecutionSemanticsAttr(ExecutionSemantics semantics) {
+    Printer.callPrintStructurePre(PrintStructureKind::BuiltinAttribute);
+    Printer.printAttrName(getExecutionSemanticsAttrSpelling(semantics));
+    Printer.printStructurePost(PrintStructureKind::BuiltinAttribute);
+    Printer << " ";
+  }
+
   void printFunctionExtInfo(AnyFunctionType *fnType,
                             NonRecursivePrintOptions nrOptions) {
     if (!fnType->hasExtInfo()) {
@@ -6713,7 +7592,31 @@ public:
       Printer.printSimpleAttr("@Sendable") << " ";
     }
 
-    SmallString<64> buf;
+    if (auto semantics = info.getExecutionSemantics()) {
+      if (!Options.excludeAttrKind(*semantics == ExecutionSemantics::Once
+                                       ? TypeAttrKind::Once
+                                       : TypeAttrKind::Callable))
+        printExecutionSemanticsAttr(*semantics);
+    }
+
+    // Print lifetime dependencies using Swift syntax.
+    if (!Options.PrintInSILBody && fnType->hasLifetimeDependencies()) {
+      ArrayRef<AnyFunctionType::Param> params = fnType->getParams();
+
+      for (const auto &lifetimeDependence : info.getLifetimeDependencies()) {
+        // In .swiftinterface files, only print lifetime dependencies that
+        // originated from explicit @lifetime annotations.
+        if (!Options.IsForSwiftInterface ||
+            lifetimeDependence.isFromAnnotation()) {
+          Printer.printLifetimeDependence(lifetimeDependence, params, Options);
+        }
+      }
+    }
+    
+    if (!Options.excludeAttrKind(TypeAttrKind::YieldOnce) && info.isCoroutine()) {
+      Printer.printSimpleAttr("@yield_once") << " ";
+    }
+
     switch (Options.PrintFunctionRepresentationAttrs) {
     case PrintOptions::FunctionRepresentationMode::None:
       return;
@@ -6747,6 +7650,9 @@ public:
         break;
       case SILFunctionType::Representation::Method:
         Printer << "method";
+        break;
+      case SILFunctionType::Representation::COMMethod:
+        Printer << "com_method";
         break;
       case SILFunctionType::Representation::CXXMethod:
         Printer << "cxx_method";
@@ -6807,7 +7713,6 @@ public:
       }
     }
 
-    SmallString<64> buf;
     switch (Options.PrintFunctionRepresentationAttrs) {
     case PrintOptions::FunctionRepresentationMode::None:
       break;
@@ -6840,6 +7745,9 @@ public:
         break;
       case SILFunctionType::Representation::Method:
         Printer << "method";
+        break;
+      case SILFunctionType::Representation::COMMethod:
+        Printer << "com_method";
         break;
       case SILFunctionType::Representation::CXXMethod:
         Printer << "cxx_method";
@@ -6874,6 +7782,10 @@ public:
       Printer << " ";
     }
 
+    if (info.hasNonisolatedNonsendingIsolation()) {
+      Printer.printSimpleAttr("@caller_isolated") << " ";
+    }
+
     if (info.hasErasedIsolation()) {
       Printer.callPrintStructurePre(PrintStructureKind::BuiltinAttribute);
       Printer.printAttrName("@isolated");
@@ -6896,10 +7808,20 @@ public:
     if (info.isAsync()) {
       Printer.printSimpleAttr("@async") << " ";
     }
+    if (auto semantics = info.getExecutionSemantics())
+      printExecutionSemanticsAttr(*semantics);
   }
 
+  /// Print a function type's parameter list.
+  ///
+  /// * printExternalLabels: Whether to print the parameters' external labels.
+  ///
+  /// * printAllLabels: Whether to print all parameter labels (external and
+  ///   internal). This is used when a function has explicit lifetime
+  ///   dependencies, which may refer to the parameters by their labels.
   void visitAnyFunctionTypeParams(
-      ArrayRef<AnyFunctionType::Param> Params, bool printLabels,
+      ArrayRef<AnyFunctionType::Param> Params, bool printExternalLabels,
+      bool printAllLabels,
       ArrayRef<LifetimeDependenceInfo> lifetimeDependencies) {
     Printer << "(";
 
@@ -6913,16 +7835,23 @@ public:
         Printer.printStructurePost(PrintStructureKind::FunctionParameter);
       };
 
-      if ((Options.AlwaysTryPrintParameterLabels || printLabels) &&
+      bool hasValidInternalLabel = Param.hasInternalLabel() &&
+                                   !Param.getInternalLabel().hasDollarPrefix();
+
+      if ((Options.AlwaysTryPrintParameterLabels || printExternalLabels ||
+           printAllLabels) &&
           Param.hasLabel()) {
         // Label printing was requested and we have an external label. Print it
         // and omit the internal label.
         Printer.printName(Param.getLabel(),
                           PrintNameContext::FunctionParameterExternal);
+        if (printAllLabels && hasValidInternalLabel) {
+          Printer << ' ';
+          Printer.printName(Param.getInternalLabel());
+        }
         Printer << ": ";
-      } else if (Options.AlwaysTryPrintParameterLabels &&
-                 Param.hasInternalLabel() &&
-                 !Param.getInternalLabel().hasDollarPrefix()) {
+      } else if ((Options.AlwaysTryPrintParameterLabels || printAllLabels) &&
+                 hasValidInternalLabel) {
         // We didn't have an external parameter label but were requested to
         // always try and print parameter labels.
         // If the internal label is a valid internal parameter label (does not
@@ -6934,19 +7863,46 @@ public:
         Printer << ": ";
       }
 
-      Printer.printLifetimeDependenceAt(lifetimeDependencies, i);
+      if (Options.PrintInSILBody) {
+        Printer.printLifetimeDependenceAt(lifetimeDependencies, i, std::nullopt,
+                                          Options);
+      }
 
       auto type = Param.getPlainType();
       if (Param.isVariadic()) {
+        printAccessScope(Param);
         visit(type);
         Printer << "...";
       } else {
-        printParameterFlags(Printer, Options, nullptr, Param.getParameterFlags(),
-                            isEscaping(type));
+        printParameterFlags(Printer, Options, nullptr,
+                            Param.getParameterFlags(), type, isEscaping(type));
+        printAccessScope(Param);
         visit(type);
       }
     }
 
+    Printer << ")";
+  }
+
+  static bool shouldPrintLabelsForLifetimeAttributes(AnyFunctionType const *T) {
+    // If the type has explicit lifetime dependencies, print the labels, because
+    // explicit lifetimes use them to describe their sources and targets.
+    return T->hasExplicitLifetimeDependencies();
+  }
+  
+  void visitAnyFunctionTypeYields(ArrayRef<AnyFunctionType::Yield> yields) {
+    Printer << "(";
+    for (auto [index, yield] : llvm::enumerate(yields)) {
+      if (index)
+        Printer << ", ";
+      Printer.callPrintStructurePre(PrintStructureKind::CoroutineYield);
+      SWIFT_DEFER {
+        Printer.printStructurePost(PrintStructureKind::CoroutineYield);
+      };
+      if (yield.isInOut())
+        Printer << "inout ";
+      visit(yield.getType());
+    }
     Printer << ")";
   }
 
@@ -6958,9 +7914,14 @@ public:
     };
 
     printFunctionExtInfo(T, nrOptions);
+    printScopeParams(T);
+    SWIFT_DEFER { Printer.popScopeParams(); };
 
     // If we're stripping argument labels from types, do it when printing.
-    visitAnyFunctionTypeParams(T->getParams(), /*printLabels*/ false,
+    visitAnyFunctionTypeParams(T->getParams(),
+                               /*printExternalLabels*/ false,
+                               /*printAllLabels*/
+                               shouldPrintLabelsForLifetimeAttributes(T),
                                T->getLifetimeDependencies());
 
     if (T->hasExtInfo()) {
@@ -6980,13 +7941,25 @@ public:
       }
     }
 
+    if (T->hasExtInfo() && T->isCoroutine()) {
+      Printer.callPrintStructurePre(PrintStructureKind::CoroutineYieldsTypes);
+      Printer << " ";
+      Printer.printKeyword("yields ", Options);
+      visitAnyFunctionTypeYields(T->getYields());
+      Printer.printStructurePost(PrintStructureKind::CoroutineYieldsTypes);
+    }
+
     Printer << " -> ";
 
     if (T->hasExtInfo() && T->hasSendingResult()) {
       Printer.printKeyword("sending ", Options);
     }
 
-    Printer.printLifetimeDependence(T->getLifetimeDependenceForResult());
+    if (Options.PrintInSILBody) {
+      Printer.printLifetimeDependenceAt(T->getLifetimeDependencies(),
+                                        T->getParams().size(), std::nullopt,
+                                        Options);
+    }
 
     Printer.callPrintStructurePre(PrintStructureKind::FunctionReturnType);
     T->getResult().print(Printer, Options);
@@ -7016,12 +7989,25 @@ public:
     };
 
     printFunctionExtInfo(T, nrOptions);
-    printGenericSignature(T->getGenericSignature(),
-                          PrintAST::PrintParams |
-                          PrintAST::defaultGenericRequirementFlags(Options));
-    Printer << " ";
+    printScopeParams(T);
+    SWIFT_DEFER { Printer.popScopeParams(); };
+    // Print no generic parameter list, and no space after it, when every
+    // parameter is opaque or an omitted 'Self'.
+    auto genericSig = T->getGenericSignature();
+    if (llvm::any_of(genericSig.getGenericParams(),
+                     [&](GenericTypeParamType *param) {
+                       return !param->getOpaqueDecl() &&
+                              !isSkippedSelfGenericParam(param, Options);
+                     })) {
+      printGenericSignature(genericSig,
+                            PrintAST::PrintParams |
+                            PrintAST::defaultGenericRequirementFlags(Options));
+      Printer << " ";
+    }
 
-    visitAnyFunctionTypeParams(T->getParams(), /*printLabels*/ true,
+    visitAnyFunctionTypeParams(T->getParams(),
+                               /*printExternalLabels*/ true, /*printAllLabels*/
+                               shouldPrintLabelsForLifetimeAttributes(T),
                                T->getLifetimeDependencies());
 
     if (T->hasExtInfo()) {
@@ -7041,10 +8027,21 @@ public:
       }
    }
 
+   if (T->hasExtInfo() && T->isCoroutine()) {
+     Printer.callPrintStructurePre(PrintStructureKind::CoroutineYieldsTypes);
+     Printer << " ";
+     Printer.printKeyword("yields ", Options);
+     visitAnyFunctionTypeYields(T->getYields());
+     Printer.printStructurePost(PrintStructureKind::CoroutineYieldsTypes);
+   }
+
     Printer << " -> ";
 
-    Printer.printLifetimeDependenceAt(T->getLifetimeDependencies(),
-                                      T->getParams().size());
+    if (Options.PrintInSILBody) {
+      Printer.printLifetimeDependenceAt(T->getLifetimeDependencies(),
+                                        T->getParams().size(), std::nullopt,
+                                        Options);
+    }
 
     Printer.callPrintStructurePre(PrintStructureKind::FunctionReturnType);
     T->getResult().print(Printer, Options);
@@ -7149,7 +8146,8 @@ public:
       }
       Printer << ") -> ";
 
-      Printer.printLifetimeDependence(T->getLifetimeDependenceForResult());
+      if (auto dep = T->getLifetimeDependenceForResult())
+        Printer.printLifetimeDependence(*dep, std::nullopt, Options);
 
       bool parenthesizeResults = mustParenthesizeResults(T);
       if (parenthesizeResults)
@@ -7355,6 +8353,9 @@ public:
     if (T->hasExplicitAnyObject())
       printSpecial("AnyObject");
 
+    if (T->hasExplicitAnyReference())
+      printSpecial("_AnyReference");
+
     for (auto ip : T->getInverses())
       printSpecial(getProtocolName(getKnownProtocolKind(ip)), true);
 
@@ -7414,7 +8415,7 @@ public:
       if (!T->isRoot())
         Printer << '(';
 
-      Printer << "@opened(\"" << env->getOpenedExistentialUUID() << "\", ";
+      Printer << "@opened(" << env->getOpenedExistentialID() << ", ";
       auto existentialTy = env->maybeApplyOuterContextSubstitutions(
           env->getOpenedExistentialType());
       visit(existentialTy);
@@ -7485,7 +8486,7 @@ public:
   void visitElementArchetypeType(ElementArchetypeType *T,
                                  NonRecursivePrintOptions nrOptions) {
     if (Options.PrintForSIL) {
-      Printer << "@pack_element(\"" << T->getOpenedElementID() << "\") ";
+      Printer << "@pack_element(" << T->getOpenedElementID() << ") ";
       auto packTy = findPackForElementArchetype(T);
       visit(packTy);
     } else {
@@ -7500,9 +8501,11 @@ public:
         Printer.printName(Assoc->getProtocol()->getName());
         Printer << "]";
       }
-      Printer.printTypeRef(T, Assoc, T->getName());
+      Printer.printTypeRef(T, Assoc, T->getName(),
+                           PrintNameContext::TypeMember);
     } else {
-      Printer.printName(T->getName());
+      Printer.printName(T->getName(),
+                        PrintNameContext::TypeMember);
     }
   }
 
@@ -7758,12 +8761,26 @@ public:
     Printer << "_";
   }
 
+  void visitJoinType(JoinType *T,
+                     NonRecursivePrintOptions nrOptions) {
+    Printer << "∨";
+  }
+
+  void visitMeetType(MeetType *T,
+                     NonRecursivePrintOptions nrOptions) {
+    Printer << "∧";
+  }
+
   void visitIntegerType(IntegerType *T, NonRecursivePrintOptions nrOptions) {
     if (T->isNegative()) {
       Printer << "-";
     }
 
     Printer << T->getDigitsText();
+  }
+
+  void visitHiddenType(HiddenType *T, NonRecursivePrintOptions nrOptions) {
+    Printer << "@_hidden(\"" << T->getMangledName() << "\")";
   }
 };
 } // unnamed namespace
@@ -7793,12 +8810,13 @@ void AnyFunctionType::printParams(ArrayRef<AnyFunctionType::Param> Params,
   printParams(Params, Printer, PO);
 }
 void AnyFunctionType::printParams(ArrayRef<AnyFunctionType::Param> Params,
-                                  ASTPrinter &Printer,
-                                  const PrintOptions &PO) {
-  // TODO: Handle lifetime dependence printing here
+                                  ASTPrinter &Printer, const PrintOptions &PO) {
+  // Function type lifetimes are printed as part of the ExtInfo, not the
+  // parameter list, so we do not need to print them here.
   TypePrinter(Printer, PO)
       .visitAnyFunctionTypeParams(Params,
-                                  /*printLabels*/ true, {});
+                                  /*printExternalLabels*/ true,
+                                  /*printAllLabels*/ false, {});
 }
 
 std::string
@@ -7829,6 +8847,7 @@ void LayoutConstraintInfo::print(ASTPrinter &Printer,
   case LayoutConstraintKind::UnknownLayout:
   case LayoutConstraintKind::RefCountedObject:
   case LayoutConstraintKind::NativeRefCountedObject:
+  case LayoutConstraintKind::ObjectReference:
   case LayoutConstraintKind::Class:
   case LayoutConstraintKind::NativeClass:
   case LayoutConstraintKind::Trivial:
@@ -7987,7 +9006,7 @@ void SILParameterInfo::print(
   }
 
   if (lifetimeDependence) {
-    Printer.printLifetimeDependence(*lifetimeDependence);
+    Printer.printLifetimeDependence(*lifetimeDependence, std::nullopt, Opts);
   }
 
   if (options.contains(SILParameterInfo::ImplicitLeading)) {
@@ -8287,7 +9306,8 @@ static Type stripParameterizedProtocolArgs(Type type) {
       return ProtocolCompositionType::get(
           type->getASTContext(), processedMembers,
           compositionType->getInverses(),
-          compositionType->hasExplicitAnyObject());
+          compositionType->hasExplicitAnyObject(),
+          compositionType->hasExplicitAnyReference());
     }
     return type;
   }
@@ -8310,6 +9330,7 @@ swift::getInheritedForPrinting(
 
   InheritedTypes inherited = InheritedTypes(decl);
 
+  bool explicitSendable = false;
   // Collect explicit inherited types.
   for (auto i : inherited.getIndices()) {
     if (auto ty = inherited.getResolvedType(i)) {
@@ -8375,6 +9396,10 @@ swift::getInheritedForPrinting(
         entry = InheritedEntry(TypeLoc::withoutLoc(strippedType),
                                entry.getOptions());
       }
+
+      if (auto P = type->getKnownProtocol()) {
+        explicitSendable |= *P == KnownProtocolKind::Sendable;
+      }
     }
 
     Results.push_back(entry);
@@ -8405,6 +9430,39 @@ swift::getInheritedForPrinting(
         uncheckedProtocols.push_back(proto);
       if (attr->isSuppressed())
         suppressedProtocols.push_back(proto);
+    }
+  }
+
+  if (auto *T = dyn_cast<NominalTypeDecl>(decl)) {
+    auto *sendable =
+        T->getASTContext().getProtocol(KnownProtocolKind::Sendable);
+
+    // If printing is for a package interface, let's add derived/implied `Sendable`
+    // conformance to avoid having to infer it while type-checking the interface
+    // file later. Such inference is not always possible, because i.e. a package
+    // declaration can have private storage that won't be printed in a package
+    // interface file and attempting inference would produce an invalid result.
+    bool shouldPrintSynthesizedSendable = [&] {
+      // If `Sendable` is stated explicit or imported from ObjC, were are done.
+      if (explicitSendable || protocols.contains(sendable))
+        return false;
+
+      // Otherwise only do this for package declarations.
+      return options.printPackageInterface() &&
+             getInterfaceVisibility(T) == InterfaceVisibility::Package;
+    }();
+
+    if (shouldPrintSynthesizedSendable) {
+      auto conformance =
+          lookupConformance(T->getDeclaredInterfaceType(), sendable,
+                            /*allowMissing=*/false);
+      if (conformance.isConcrete() &&
+          !conformance.hasUnavailableConformance()) {
+        auto *concrete = conformance.getConcrete();
+        if (concrete->getSourceKind() == ConformanceEntryKind::Synthesized ||
+            concrete->getSourceKind() == ConformanceEntryKind::Implied)
+          protocols.insert(sendable);
+      }
     }
   }
 

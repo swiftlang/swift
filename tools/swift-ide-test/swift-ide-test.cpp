@@ -32,8 +32,10 @@
 #include "swift/Basic/LLVMInitialize.h"
 #include "swift/Basic/LangOptions.h"
 #include "swift/Basic/PrimitiveParsing.h"
+#include "swift/Basic/PathRemapper.h"
 #include "swift/Config.h"
 #include "swift/Demangling/Demangle.h"
+#include "swift/Strings.h"
 #include "swift/Driver/FrontendUtil.h"
 #include "swift/Frontend/Frontend.h"
 #include "swift/Frontend/PrintingDiagnosticConsumer.h"
@@ -60,14 +62,12 @@
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/FileSystem.h"
-#include "llvm/Support/ManagedStatic.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/PrettyStackTrace.h"
 #include "llvm/Support/Process.h"
 #include "llvm/Support/Program.h"
 #include "llvm/Support/Signals.h"
-#include "llvm/Support/TargetSelect.h"
 #include "llvm/Support/raw_ostream.h"
 #include <system_error>
 
@@ -664,6 +664,12 @@ AnnotatePrint("annotate-print",
               llvm::cl::cat(Category),
               llvm::cl::init(false));
 
+static llvm::cl::list<std::string>
+SourceinfoPrefixMap("sourceinfo-prefix-map",
+                    llvm::cl::desc("Prefix map for paths in sourceinfo, "
+                                   "applied during module printing"),
+                    llvm::cl::cat(Category));
+
 // AST and module printing options.
 
 static llvm::cl::opt<bool>
@@ -839,6 +845,11 @@ static llvm::cl::opt<std::string>
                       llvm::cl::cat(Category));
 
 static llvm::cl::opt<bool>
+    DisableSafeInterop("disable-safe-interop-wrappers",
+                       llvm::cl::desc("Disable safe interop wrappers."),
+                       llvm::cl::cat(Category), llvm::cl::init(false));
+
+static llvm::cl::opt<bool>
     CxxInteropGettersSettersAsProperties("cxx-interop-getters-setters-as-properties",
         llvm::cl::desc("Imports getters and setters as computed properties."),
         llvm::cl::cat(Category), llvm::cl::init(false));
@@ -877,15 +888,20 @@ DisableImplicitStringProcessingImport("disable-implicit-string-processing-module
                                       llvm::cl::desc("Disable implicit import of _StringProcessing module"),
                                       llvm::cl::init(false));
 
-static llvm::cl::opt<bool> EnableExperimentalNamedOpaqueTypes(
-    "enable-experimental-named-opaque-types",
-    llvm::cl::desc("Enable experimental support for named opaque result types"),
-    llvm::cl::Hidden, llvm::cl::cat(Category), llvm::cl::init(false));
-
 static llvm::cl::opt<bool>
 EnableExperimentalDistributed("enable-experimental-distributed",
                               llvm::cl::desc("Enable experimental distributed actors and functions"),
                               llvm::cl::init(false));
+
+static llvm::cl::opt<bool>
+EnableLibraryEvolution("enable-library-evolution",
+                       llvm::cl::desc("Build the module to allow binary-compatible library evolution"),
+                       llvm::cl::cat(Category), llvm::cl::init(false));
+
+static llvm::cl::opt<bool>
+LazyTypecheck("experimental-lazy-typecheck",
+              llvm::cl::desc("Type-check lazily as needed instead of eagerly; requires -enable-library-evolution"),
+              llvm::cl::cat(Category), llvm::cl::init(false));
 
 static llvm::cl::opt<bool> EnableBareSlashRegexLiterals(
     "enable-bare-slash-regex",
@@ -1156,8 +1172,6 @@ static bool performWithCompletionLikeOperationParams(
   llvm::outs() << "found code completion token " << CodeCompletionToken
                << " at offset " << Offset << "\n";
 
-  auto CompletionBuffer = ide::makeCodeCompletionMemoryBuffer(CleanFile.get(), Offset, CleanFile->getBufferIdentifier());
-
   CompilerInvocation Invocation(InitInvok);
 
   if (!SecondSourceFileName.empty()) {
@@ -1169,8 +1183,8 @@ static bool performWithCompletionLikeOperationParams(
 
   CompletionLikeOperationParams Params{Invocation,
                                        /*Args=*/{},
-                                       llvm::vfs::getRealFileSystem(),
-                                       CompletionBuffer.get(),
+                                       llvm::vfs::createPhysicalFileSystem(),
+                                       CleanFile.get(),
                                        Offset,
                                        CodeCompletionDiagnostics ? &PrintDiags
                                                                  : nullptr};
@@ -1425,7 +1439,6 @@ static void printCodeCompletionResultsImpl(
         case CodeCompletionDiagnosticSeverity::None:
           llvm_unreachable("none");
         }
-        SmallString<256> Scratch;
         OS << ":" << DiagSeverityAndMessage.second;
       }
     }
@@ -1709,7 +1722,8 @@ static int doBatchCodeCompletion(const CompilerInvocation &InitInvok,
   }
 
   CompilerInvocation Invocation(InitInvok);
-  auto FileSystem = llvm::vfs::getRealFileSystem();
+  llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> FileSystem =
+      llvm::vfs::createPhysicalFileSystem();
 
   IDEInspectionInstance IDEInspectionInst(std::make_shared<PluginRegistry>());
 
@@ -1784,8 +1798,6 @@ static int doBatchCodeCompletion(const CompilerInvocation &InitInvok,
     OS << "// Token: "  << Token.Name << "\n";
 
     auto Offset = Token.Offset;
-    auto completionBuffer = ide::makeCodeCompletionMemoryBuffer(
-        CleanFile.get(), Offset, CleanFile->getBufferIdentifier());
 
     ide::CodeCompletionContext CompletionContext(CompletionCache);
     CompletionContext.setAnnotateResult(CodeCompletionAnnotateResults);
@@ -1800,7 +1812,7 @@ static int doBatchCodeCompletion(const CompilerInvocation &InitInvok,
     std::string completionError = "";
     bool CallbackCalled = false;
     IDEInspectionInst.codeComplete(
-        Invocation, /*Args=*/{}, FileSystem, completionBuffer.get(), Offset,
+        Invocation, /*Args=*/{}, FileSystem, CleanFile.get(), Offset,
         CodeCompletionDiagnostics ? &PrintDiags : nullptr, CompletionContext,
         /*CancellationFlag=*/nullptr,
         [&](CancellableResult<CodeCompleteResult> Result) {
@@ -3150,7 +3162,14 @@ static int doPrintModuleGroups(const CompilerInvocation &InitInvok,
   return ExitCode;
 }
 
-static void printModuleMetadata(ModuleDecl *MD) {
+static void printModuleMetadata(ModuleDecl *MD,
+                                const std::vector<std::string> &SourceinfoPrefixMap) {
+  PathRemapper remapper;
+  for (const auto &mapping : SourceinfoPrefixMap) {
+    auto split = StringRef(mapping).split('=');
+    remapper.addMapping(split.first, split.second);
+  }
+
   auto &OS = llvm::outs();
   OS << "user module version: " << MD->getUserModuleVersion().getAsString() << "\n";
   OS << "fingerprint=" << MD->getFingerprint().getRawValue() << "\n";
@@ -3159,7 +3178,7 @@ static void printModuleMetadata(ModuleDecl *MD) {
        << ", force load: " << (lib.shouldForceLoad() ? "true" : "false") << "\n";
   });
   MD->collectBasicSourceFileInfo([&](const BasicSourceFileInfo &info) {
-    OS << "filepath=" << info.getFilePath() << "; ";
+    OS << "filepath=" << remapper.remapPath(info.getFilePath()) << "; ";
     OS << "hash=" << info.getInterfaceHashIncludingTypeMembers().getRawValue() << "; ";
     OS << "hashExcludingTypeMembers="
        << info.getInterfaceHashExcludingTypeMembers().getRawValue() << "; ";
@@ -3176,7 +3195,8 @@ static void printModuleMetadata(ModuleDecl *MD) {
 }
 
 static int doPrintModuleMetaData(const CompilerInvocation &InitInvok,
-                                 const std::vector<std::string> ModulesToPrint) {
+                                 const std::vector<std::string> ModulesToPrint,
+                                 const std::vector<std::string> SourceinfoPrefixMap) {
   CompilerInvocation Invocation(InitInvok);
 
   CompilerInstance CI;
@@ -3234,7 +3254,7 @@ static int doPrintModuleMetaData(const CompilerInvocation &InitInvok,
         continue;
       }
     }
-    printModuleMetadata(M);
+    printModuleMetadata(M, SourceinfoPrefixMap);
   }
 
   return ExitCode;
@@ -3290,6 +3310,28 @@ static int doPrintModules(const CompilerInvocation &InitInvok,
   for (StringRef ModuleToPrint : ModulesToPrint) {
     if (ModuleToPrint.empty()) {
       ExitCode = 1;
+      continue;
+    }
+
+    // The declarations imported from a bridging header live in the special
+    // __ObjC module, which cannot be resolved by name. Recognize that name and
+    // map it to the bridging header passed via -import-objc-header.
+    if (ModuleToPrint == CLANG_HEADER_MODULE_NAME) {
+      auto &FEOpts = Invocation.getFrontendOptions();
+      if (FEOpts.ImplicitObjCHeaderPath.empty()) {
+        llvm::errs() << "error: module '" << ModuleToPrint
+                     << "' requires a bridging header passed with "
+                        "-import-objc-header\n";
+        ExitCode = 1;
+        continue;
+      }
+      auto *Importer =
+          static_cast<ClangImporter *>(Context.getClangModuleLoader());
+      Importer->importBridgingHeader(FEOpts.ImplicitObjCHeaderPath,
+                                     CI.getMainModule(), /*diagLoc=*/{},
+                                     /*trackParsedSymbols=*/true);
+      printHeaderInterface(FEOpts.ImplicitObjCHeaderPath, Context, *Printer,
+                           Options);
       continue;
     }
 
@@ -4579,6 +4621,9 @@ int main(int argc, char *argv[]) {
 
   InitInvok.getFrontendOptions().RequestedAction = FrontendOptions::ActionType::Typecheck;
 
+  if (options::DisableSafeInterop)
+    InitInvok.getLangOptions().DisableSafeInteropWrappers = true;
+
   for (auto &File : options::InputFilenames)
     InitInvok.getFrontendOptions().InputsAndOutputs.addInputFile(File);
 
@@ -4646,9 +4691,13 @@ int main(int argc, char *argv[]) {
     InitInvok.getLangOptions().DisableImplicitStringProcessingModuleImport = true;
   }
 
-  if (options::EnableExperimentalNamedOpaqueTypes) {
-    InitInvok.getLangOptions().enableFeature(Feature::NamedOpaqueTypes);
+  if (options::EnableLibraryEvolution) {
+    InitInvok.getLangOptions().enableFeature(Feature::LibraryEvolution);
+    // Mirror the frontend, which ignores this without library evolution.
+    InitInvok.getTypeCheckerOptions().EnableLazyTypecheck =
+        options::LazyTypecheck;
   }
+
   if (options::EnableBareSlashRegexLiterals) {
     InitInvok.getLangOptions().enableFeature(Feature::BareSlashRegexLiterals);
     InitInvok.getLangOptions().EnableExperimentalStringProcessing = true;
@@ -4660,8 +4709,8 @@ int main(int argc, char *argv[]) {
     // Honor the *last* -swift-version specified.
     const auto &LastSwiftVersion =
       options::SwiftVersion[options::SwiftVersion.size()-1];
-    if (auto swiftVersion = VersionParser::parseVersionString(
-            LastSwiftVersion, SourceLoc(), nullptr)) {
+    if (auto swiftVersion =
+            VersionParser::parseLanguageMode(LastSwiftVersion, nullptr)) {
       if (auto actual = swiftVersion.value().getEffectiveLanguageVersion())
         InitInvok.getLangOptions().EffectiveLanguageVersion = actual.value();
     }
@@ -4770,10 +4819,7 @@ int main(int argc, char *argv[]) {
     }
   }
 
-  if (InitInvok.getLangOptions().EnableCXXInterop) {
-    InitInvok.computeCXXStdlibOptions();
-  }
-
+  InitInvok.computeCXXStdlibOptions();
   InitInvok.computeAArch64TBIOptions();
 
   if (!options::InProcessPluginServerPath.empty()) {
@@ -5022,7 +5068,8 @@ int main(int argc, char *argv[]) {
     break;
   }
   case ActionType::PrintModuleMetadata: {
-    ExitCode = doPrintModuleMetaData(InitInvok, options::ModuleToPrint);
+    ExitCode = doPrintModuleMetaData(InitInvok, options::ModuleToPrint,
+                                     options::SourceinfoPrefixMap);
     break;
   }
   case ActionType::PrintHeader: {

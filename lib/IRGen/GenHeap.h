@@ -20,9 +20,11 @@
 
 #include "NecessaryBindings.h"
 #include "StructLayout.h"
+#include "TypeLayout.h"
 
 namespace llvm {
   class Constant;
+  class BitVector;
   template <class T> class SmallVectorImpl;
 }
 
@@ -39,7 +41,8 @@ class HeapLayout : public StructLayout {
   NecessaryBindings Bindings;
   unsigned BindingsIndex;
   mutable llvm::Constant *privateMetadata = nullptr;
-  
+  mutable llvm::Function *privateDestructor = nullptr;
+
 public:
   HeapLayout(IRGenModule &IGM, LayoutStrategy strategy,
              ArrayRef<SILType> elementTypes,
@@ -75,8 +78,31 @@ public:
 
   /// As a convenience, build a metadata object with internal linkage
   /// consisting solely of the standard heap metadata.
+  ///
+  /// \param unownedFields Indices of fields that the generated destructor must
+  /// never destroy because they aren't owned. For example, an
+  /// at-most-once on-stack closure with a borrowed ~Copyable capture.
+  ///
+  /// \param isStackAllocated True if the object this metadata describes lives
+  /// on the stack. Its destructor must not try to free the object's memory.
+  ///
+  /// \param trapsOnDestroy True if the generated destructor must terminate the
+  /// program instead of destroying the fields. This is the case for the context
+  /// of an exactly-once closure.
   llvm::Constant *getPrivateMetadata(IRGenModule &IGM,
-                                     llvm::Constant *captureDescriptor) const;
+                                     llvm::Constant *captureDescriptor,
+                                     std::optional<uint64_t> mallocTypeId,
+                                     const llvm::Twine &name,
+                                     const llvm::BitVector &unownedFields,
+                                     bool isStackAllocated = false,
+                                     bool trapsOnDestroy = false) const;
+
+  /// Returns the destructor in the metadata that getPrivateMetadata() built,
+  /// or null if it hasn't built any or if the destructor traps.
+  llvm::Function *getPrivateDestructor() const { return privateDestructor; }
+
+  std::optional<uint64_t>
+  computeTypedMallocTypeDescriptor(IRGenModule &IGM, bool isAllocation) const;
 };
 
 class HeapNonFixedOffsets : public NonFixedOffsetsImpl {
@@ -108,20 +134,53 @@ public:
 void emitDeallocateHeapObject(IRGenFunction &IGF,
                               llvm::Value *object,
                               llvm::Value *size,
-                              llvm::Value *alignMask);
+                              llvm::Value *alignMask,
+                              std::optional<uint64_t> mallocTypeId);
+
+void emitDeallocateHeapObjectTyped(IRGenFunction &IGF,
+                                   llvm::Value *object,
+                                   llvm::Value *size,
+                                   llvm::Value *alignMask,
+                                   llvm::Value *typeDescriptor);
+
+/// Emit a heap object deallocation for an object none of whose fields were
+/// ever initialized (skips running any field destructors).
+void emitDeallocateUninitializedHeapObject(IRGenFunction &IGF,
+                                           llvm::Value *object,
+                                           llvm::Value *size,
+                                           llvm::Value *alignMask,
+                                           std::optional<uint64_t> mallocTypeId);
 
 /// Emit a class instance deallocation.
 void emitDeallocateClassInstance(IRGenFunction &IGF,
                                  llvm::Value *object,
                                  llvm::Value *size,
-                                 llvm::Value *alignMask);
+                                 llvm::Value *alignMask,
+                                 std::optional<uint64_t> mallocTypeId);
+
+/// Emit a class instance deallocation with malloc type
+void emitDeallocateClassInstanceTyped(IRGenFunction &IGF,
+                                      llvm::Value *object,
+                                      llvm::Value *size,
+                                      llvm::Value *alignMask,
+                                      llvm::Value *typeDescriptor);
   
 /// Emit a partial class instance deallocation from a failing constructor.
 void emitDeallocatePartialClassInstance(IRGenFunction &IGF,
                                         llvm::Value *object,
                                         llvm::Value *metadata,
                                         llvm::Value *size,
-                                        llvm::Value *alignMask);
+                                        llvm::Value *alignMask,
+                                        std::optional<uint64_t> mallocTypeId);
+
+/// Emit a partial class instance deallocation from a failing
+/// constructor with malloc type
+void emitDeallocatePartialClassInstanceTyped(IRGenFunction &IGF,
+                                             llvm::Value *object,
+                                             llvm::Value *metadata,
+                                             llvm::Value *size,
+                                             llvm::Value *alignMask,
+                                             llvm::Value *typeDescriptor);
 
 /// Allocate a boxed value.
 ///
@@ -178,8 +237,37 @@ llvm::Value *emitHeapMetadataRefForHeapObject(IRGenFunction &IGF,
                                               SILType objectType,
                                               bool suppressCast = false);
 
+/// Returns true if destroying a value of function type \p fnType destroys its
+/// context with emitDestroyEmbeddedNoncopyableClosureContext() instead of
+/// releasing it. Partial application gives every such value a context of its
+/// own, so that the destructor of a captured object never runs in its place.
+bool isClosureContextDestroyedDirectly(IRGenModule &IGM,
+                                       CanSILFunctionType fnType);
+
+/// Destroy the context of a noncopyable closure in Embedded Swift by calling
+/// the destructor in its metadata, without going through the runtime. Only the
+/// closure refers to such a context, so this is equivalent to releasing it,
+/// except that it also works with -no-allocations.
+void emitDestroyEmbeddedNoncopyableClosureContext(IRGenFunction &IGF,
+                                                  llvm::Value *context);
+
 /// What isa-encoding mechanism does a type use?
 IsaEncoding getIsaEncodingForType(IRGenModule &IGM, CanType type);
+
+/// The header at the start of an allocation.
+enum class HeapHeaderKind { None, Swift, ObjC };
+
+/// Compute the typed memory descriptor of an allocation laid out as
+/// `fieldTypes`, followed by a union of `tailElementTypes` if it isn't empty.
+/// `isAllocation` says whether the descriptor is for an allocation, as opposed
+/// to a deallocation.
+std::optional<uint64_t>
+computeTypedMallocTypeDescriptor(IRGenModule &IGM, HeapHeaderKind header,
+                                 llvm::SmallVectorImpl<SILType> &fieldTypes,
+                                 bool isAllocation,
+                                 TypedMemoryCallsiteFlags callsiteFlags =
+                                     TypedMemoryCallsiteFlags::FixedSize,
+                                 ArrayRef<SILType> tailElementTypes = {});
 
 } // end namespace irgen
 } // end namespace swift

@@ -1,0 +1,67 @@
+// RUN: %empty-directory(%t)
+// RUN: %target-build-swift -Xfrontend -experimental-serialize-debug-info -Xfrontend -sil-verify-none -emit-module -module-name debug_block_refs -o %t/debug_block_refs.swiftmodule %s
+// RUN: %target-sil-opt -sil-verify-none %t/debug_block_refs.swiftmodule -o %t/debug_block_refs.sil
+// RUN: %FileCheck --check-prefix=DROPPED %s < %t/debug_block_refs.sil
+// RUN: %FileCheck --check-prefix=KEPT %s < %t/debug_block_refs.sil
+// RUN: %FileCheck --check-prefix=ABSENT %s < %t/debug_block_refs.sil
+
+// A debug reconstruction block doesn't keep the functions it refers to alive.
+// A reference to a shared function whose body isn't serialized is serialized
+// as undef; a reference to a serialized shared function is kept.
+
+// ABSENT-NOT: @not_serialized_callee
+
+sil_stage canonical
+
+import Builtin
+import Swift
+
+sil shared @not_serialized_callee : $@convention(thin) () -> () {
+bb0:
+  %r = tuple ()
+  return %r : $()
+}
+
+sil shared [serialized] @serialized_callee : $@convention(thin) () -> () {
+bb0:
+  %r = tuple ()
+  return %r : $()
+}
+
+// DROPPED-LABEL: sil [serialized] [canonical] [stage=canonical] @test_dropped_function_ref :
+// DROPPED:       debug_value (), let, name "f", transform {
+// DROPPED-NEXT:    bb0:
+// DROPPED-NEXT:      thin_to_thick_function undef : $@convention(thin) () -> () to $@callee_guaranteed () -> ()
+// DROPPED-NOT:       function_ref
+// DROPPED:       } // end sil function 'test_dropped_function_ref'
+sil [serialized] @test_dropped_function_ref : $@convention(thin) () -> () {
+bb0:
+  debug_value (), let, name "f", transform {
+  bb0:
+    %0 = function_ref @not_serialized_callee : $@convention(thin) () -> ()
+    %1 = thin_to_thick_function %0 : $@convention(thin) () -> () to $@callee_guaranteed () -> ()
+    return %1 : $@callee_guaranteed () -> ()
+  }
+  %r = tuple ()
+  return %r : $()
+}
+
+// KEPT-LABEL: sil [serialized] [canonical] [stage=canonical] @test_kept_function_ref :
+// KEPT:       debug_value (), let, name "g", transform {
+// KEPT-NEXT:    bb0:
+// KEPT-NEXT:      // function_ref serialized_callee
+// KEPT-NEXT:      [[FN:%[0-9]+]] = function_ref @serialized_callee
+// KEPT-NEXT:      [[THICK:%[0-9]+]] = thin_to_thick_function [[FN]]
+// KEPT-NEXT:      return [[THICK]]
+// KEPT:       } // end sil function 'test_kept_function_ref'
+sil [serialized] @test_kept_function_ref : $@convention(thin) () -> () {
+bb0:
+  debug_value (), let, name "g", transform {
+  bb0:
+    %0 = function_ref @serialized_callee : $@convention(thin) () -> ()
+    %1 = thin_to_thick_function %0 : $@convention(thin) () -> () to $@callee_guaranteed () -> ()
+    return %1 : $@callee_guaranteed () -> ()
+  }
+  %r = tuple ()
+  return %r : $()
+}

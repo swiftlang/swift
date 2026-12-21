@@ -3,6 +3,9 @@
 // RUN: %target-build-swift -target %target-swift-5.7-abi-triple -module-name main -j2 -parse-as-library -I %t %s %S/../Inputs/FakeDistributedActorSystems.swift  -o %t/a.out
 // RUN: %target-codesign %t/a.out
 // RUN: %target-run %t/a.out
+// RUN: %target-build-swift -Xfrontend -enable-sil-opaque-values -target %target-swift-5.7-abi-triple -module-name main -j2 -parse-as-library -I %t %s %S/../Inputs/FakeDistributedActorSystems.swift  -o %t/a-opaque-values.out
+// RUN: %target-codesign %t/a-opaque-values.out
+// RUN: %target-run %t/a-opaque-values.out
 
 // REQUIRES: executable_test
 // REQUIRES: concurrency
@@ -12,9 +15,6 @@
 // UNSUPPORTED: use_os_stdlib
 // UNSUPPORTED: back_deployment_runtime
 // UNSUPPORTED: freestanding
-
-// FIXME(distributed): Distributed actors currently have some issues on windows rdar://82593574
-// UNSUPPORTED: OS=windows-msvc
 
 import StdlibUnittest
 import Distributed

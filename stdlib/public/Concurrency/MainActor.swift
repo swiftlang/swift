@@ -12,8 +12,6 @@
 
 import Swift
 
-#if os(WASI) || !$Embedded
-
 #if SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
 @available(SwiftStdlib 5.1, *)
 @available(*, unavailable, message: "Unavailable in task-to-thread concurrency model")
@@ -36,8 +34,13 @@ import Swift
   }
 }
 #else
-/// A singleton actor whose executor is equivalent to the main
-/// dispatch queue.
+/// A global actor whose executor is equivalent to the main thread.
+///
+/// - Note: For additional information about the main actor,
+/// see [Concurrency][concurrency] in [The Swift Programming Language][tspl].
+///
+/// [concurrency]: https://docs.swift.org/swift-book/documentation/the-swift-programming-language/concurrency/#The-Main-Actor
+/// [tspl]: https://docs.swift.org/swift-book/documentation/the-swift-programming-language/
 @available(SwiftStdlib 5.1, *)
 @globalActor public final actor MainActor: GlobalActor {
   public static let shared = MainActor()
@@ -76,7 +79,7 @@ extension MainActor {
   }
 
   /// Execute the given body closure on the main actor.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public static func run<T: Sendable>(
     resultType: T.Type = T.self,
     body: @MainActor @Sendable () throws -> T
@@ -100,7 +103,7 @@ extension MainActor {
   ///
   /// If the current context is not running on the actor's serial executor, or
   /// if the actor is a reference to a remote actor, this method will crash
-  /// with a fatal error (similar to ``preconditionIsolated()``).
+  /// with a fatal error (similar to ``preconditionIsolated(_:file:line:)``).
   ///
   /// This method can only be used from synchronous functions, as asynchronous
   /// functions should instead perform a normal method call to the actor, which
@@ -121,17 +124,14 @@ extension MainActor {
   ///   - line: The line number to print if the assertion fails The default is
   ///           where this method was called.
   /// - Returns: the return value of the `operation`
-  /// - Throws: rethrows the `Error` thrown by the operation if it threw
+  /// - Throws: the error thrown by the operation, if it threw
   @available(SwiftStdlib 5.1, *)
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @_unavailableFromAsync(message: "await the call to the @MainActor closure directly")
-  public static func assumeIsolated<T : Sendable>(
-      _ operation: @MainActor () throws -> T,
+  public static func assumeIsolated<T: Sendable & ~Copyable, E: Error>(
+      _ operation: @MainActor () throws(E) -> T,
       file: StaticString = #fileID, line: UInt = #line
-  ) rethrows -> T {
-    typealias YesActor = @MainActor () throws -> T
-    typealias NoActor = () throws -> T
-
+  ) throws(E) -> T {
     /// This is guaranteed to be fatal if the check fails,
     /// as this is our "safe" version of this API.
     let executor: Builtin.Executor = unsafe Self.shared.unownedExecutor.executor
@@ -144,12 +144,24 @@ extension MainActor {
       #endif
     }
 
-    // To do the unsafe cast, we have to pretend it's @escaping.
+#if $BuiltinApplyIsolatedUnchecked
+    // Apply the closure directly, ignoring its isolation: no escaping
+    // conversion, so no closure context allocation and no escape check
+    return try Builtin.applyGlobalActorIsolatedUnchecked(operation)
+#else
+    typealias YesActor = @MainActor () throws(E) -> T
+    typealias NoActor = () throws(E) -> T
+
+    // To do the unsafe cast, we have to pretend it's @escaping
+    // Use a builtin cast rather than unsafeBitCast, which would require runtime
+    // metadata for the typed throws function type (only available since
+    // Swift 6.0 runtimes)
     return try withoutActuallyEscaping(operation) {
-      (_ fn: @escaping YesActor) throws -> T in
-      let rawFn = unsafe unsafeBitCast(fn, to: NoActor.self)
+      (_ fn: @escaping YesActor) throws(E) -> T in
+      let rawFn: NoActor = Builtin.reinterpretCast(fn)
       return try rawFn()
     }
+#endif
   }
 
   @available(SwiftStdlib 5.9, *)
@@ -163,13 +175,13 @@ extension MainActor {
   }
 }
 
-#if os(macOS) || os(iOS) || os(watchOS) || os(tvOS) || os(visionOS)
+#if os(anyAppleOS)
 @_extern(c, "pthread_main_np")
 @usableFromInline
 internal func pthread_main_np() -> CInt
 
 @available(SwiftStdlib 5.1, *)
-@_alwaysEmitIntoClient
+@export(implementation)
 @_silgen_name("swift_task_deinitOnExecutorMainActorBackDeploy")
 public func _deinitOnExecutorMainActorBackDeploy(
   _ object: __owned AnyObject,
@@ -196,5 +208,3 @@ public func _deinitOnExecutorMainActorBackDeploy(
 #endif
 
 #endif // !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
-
-#endif // os(WASI) || !$Embedded

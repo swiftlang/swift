@@ -1,12 +1,16 @@
-// RUN: %target-typecheck-verify-swift -swift-version 5
+// RUN: %target-typecheck-verify-swift
 
 // Simple case.
 var fn : @autoclosure () -> Int = 4  // expected-error {{'@autoclosure' may only be used on parameters}}
 
 @autoclosure func func1() {}  // expected-error {{attribute can only be applied to types, not declarations}}
 
-func func1a(_ v1 : @autoclosure Int) {} // expected-error {{'@autoclosure' only applies to function types}}
-
+func funcInvalid1(_: @autoclosure Int) {} // expected-error {{'@autoclosure' only applies to function types}}
+func funcInvalid2(_: @escaping @autoclosure Int) {}
+// expected-error@-1 {{'@escaping' only applies to function types}}
+// expected-error@-2 {{'@autoclosure' only applies to function types}}
+func funcInvalid3(_: sending @autoclosure Int) {} // expected-error {{'@autoclosure' only applies to function types}}
+func funcInvalid3(_: _const @autoclosure Int) {} // expected-error {{'@autoclosure' only applies to function types}}
 
 func func2(_ fp : @autoclosure () -> Int) { func2(4)}
 
@@ -70,12 +74,12 @@ struct AutoclosureEscapeTest {
 
 // @autoclosure(escaping) is no longer a thing; just make sure we don't crash
 // expected-error @+1 {{attribute can only be applied to types, not declarations}}
-func func10(@autoclosure(escaping _: () -> ()) { } // expected-error{{expected parameter name followed by ':'}}
+func func10(@autoclosure(escaping _: () -> ()) { } // expected-cparser-error{{expected parameter name followed by ':'}} expected-astgen-error {{expected ')' to end attribute}} expected-astgen-note {{to match this opening '('}}
 
 func func11(_: @autoclosure(escaping) @noescape () -> ()) { } // expected-error{{cannot find type 'escaping' in scope}}
 // expected-error @-1 {{attribute can only be applied to types, not declarations}}
-// expected-error @-2 {{expected ',' separator}}
-// expected-error @-3 {{expected parameter name followed by ':'}}
+// expected-cparser-error @-2 {{expected ',' separator}} expected-astgen-error@-2 {{expected identifier and ':' in parameter}}
+// expected-cparser-error @-3 {{expected parameter name followed by ':'}} expected-astgen-error@-3 {{expected ',' in parameter}}
 
 func func12_sink(_ x: @escaping () -> Int) { }
 

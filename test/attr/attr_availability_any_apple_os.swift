@@ -1,6 +1,4 @@
-// RUN: %target-typecheck-verify-swift -swift-version 5 -parse-as-library -enable-experimental-feature AnyAppleOSAvailability
-
-// REQUIRES: swift_feature_AnyAppleOSAvailability
+// RUN: %target-typecheck-verify-swift -parse-as-library
 
 @available(anyAppleOS 26, *)
 func availableIn26Short() { }
@@ -8,7 +6,7 @@ func availableIn26Short() { }
 @available(anyAppleOS 26.0, *)
 func availableIn26_0Short() { }
 
-@available(AnyAppleOS 26, *) // expected-warning {{unrecognized platform name 'AnyAppleOS'; did you mean 'anyAppleOS'}}
+@available(AnyAppleOS 26, *) // expected-warning {{cannot find availability domain 'AnyAppleOS'; did you mean 'anyAppleOS'}}
 func miscapitalized() { }
 
 @available(anyAppleOS 25, *) // expected-warning {{'25' is not a valid version number for any Apple OS}}

@@ -53,9 +53,6 @@ CFPointeeInfo
 CFPointeeInfo::classifyTypedef(const clang::TypedefNameDecl *typedefDecl) {
   clang::QualType type = typedefDecl->getUnderlyingType();
 
-  if (auto elaborated = type->getAs<clang::ElaboratedType>())
-    type = elaborated->desugar();
-
   if (auto subTypedef = type->getAs<clang::TypedefType>()) {
     if (classifyTypedef(subTypedef->getDecl()))
       return forTypedef(subTypedef->getDecl());
@@ -92,9 +89,7 @@ CFPointeeInfo::classifyTypedef(const clang::TypedefNameDecl *typedefDecl) {
 
 bool importer::isCFTypeDecl(
        const clang::TypedefNameDecl *Decl) {
-  if (CFPointeeInfo::classifyTypedef(Decl))
-    return true;
-  return false;
+  return static_cast<bool>(CFPointeeInfo::classifyTypedef(Decl));
 }
 
 StringRef importer::getCFTypeName(
@@ -102,8 +97,7 @@ StringRef importer::getCFTypeName(
   if (auto pointee = CFPointeeInfo::classifyTypedef(decl)) {
     auto name = decl->getName();
     if (pointee.isRecord() || pointee.isTypedef())
-      if (name.ends_with(SWIFT_CFTYPE_SUFFIX))
-        return name.drop_back(strlen(SWIFT_CFTYPE_SUFFIX));
+      name.consume_back(CFTypeSuffix);
 
     return name;
   }

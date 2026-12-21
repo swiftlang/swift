@@ -13,25 +13,6 @@
 import Swift
 @_implementationOnly import SwiftConcurrencyInternalShims
 
-// ==== Task.startSynchronously ------------------------------------------------
-
-% METHOD_VARIANTS = [
-%   'THROWING',
-%   'NON_THROWING',
-% ]
-% for THROWING_VARIANT in METHOD_VARIANTS:
-
-% IS_THROWING = THROWING_VARIANT == 'THROWING'
-% if IS_THROWING:
-%   FAILURE_TYPE = 'Error'
-%   THROWS = 'throws '
-% else:
-%   FAILURE_TYPE = 'Never'
-%   THROWS = ''
-% end
-
-% end
-
 // ==== Task.immediate(Detached) ---------------------------------------------------------
 
 % METHOD_VARIANTS = [
@@ -74,9 +55,9 @@ extension Task where Failure == ${FAILURE_TYPE} {
   /// Other than the execution semantics discussed above, the created task
   /// is semantically equivalent to a task created using
   % if IS_DETACHED:
-  /// the ``Task/detached`` function.
+  /// the `Task/detached(name:priority:operation:)` function.
   % else:
-  /// the ``Task/init`` initializer.
+  /// the `Task/init(name:priority:operation:)` initializer.
   % end
   ///
   /// - Parameters:
@@ -90,7 +71,7 @@ extension Task where Failure == ${FAILURE_TYPE} {
   ///   - operation: the operation to be run immediately upon entering the task.
   /// - Returns: A reference to the unstructured task which may be awaited on.
   @available(SwiftStdlib 6.2, *)
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @discardableResult
   public static func ${METHOD_NAME}(
     name: String? = nil,
@@ -128,7 +109,7 @@ extension Task where Failure == ${FAILURE_TYPE} {
     if let name {
       #if $BuiltinCreateAsyncTaskOwnedTaskExecutor
       task =
-        unsafe name.utf8CString.withUnsafeBufferPointer { nameBytes in
+        name.utf8CString.withUnsafeBufferPointer { nameBytes in
           Builtin.createTask(
             flags: flags,
             initialSerialExecutor: builtinSerialExecutor,
@@ -138,7 +119,7 @@ extension Task where Failure == ${FAILURE_TYPE} {
         }
       #else // no $BuiltinCreateAsyncTaskOwnedTaskExecutor
       task =
-        unsafe name.utf8CString.withUnsafeBufferPointer { nameBytes in
+        name.utf8CString.withUnsafeBufferPointer { nameBytes in
           Builtin.createTask(
             flags: flags,
             initialSerialExecutor: builtinSerialExecutor,
@@ -258,7 +239,7 @@ extension ${GROUP_TYPE} {
   ///
   /// Other than the execution semantics discussed above, the created task
   /// is semantically equivalent to its basic version which can be
-  /// created using ``${GROUP_TYPE}/addTask``.
+  /// created using ``${GROUP_TYPE}/addTask(priority:operation:)``.
   ///
   /// - Parameters:
   ///   - name: Human readable name of this task.
@@ -275,7 +256,7 @@ extension ${GROUP_TYPE} {
   ///   otherwise `false`.
   % end
   @available(SwiftStdlib 6.2, *)
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public mutating func ${METHOD_NAME}( // in ${GROUP_TYPE}
     name: String? = nil,
     priority: TaskPriority? = nil,
@@ -317,7 +298,7 @@ extension ${GROUP_TYPE} {
     #if $BuiltinCreateAsyncTaskName
     if let name {
       task =
-        unsafe name.utf8CString.withUnsafeBufferPointer { nameBytes in
+        name.utf8CString.withUnsafeBufferPointer { nameBytes in
           ${TASK_CREATE_FN}(
             flags: flags,
             initialSerialExecutor: builtinSerialExecutor,

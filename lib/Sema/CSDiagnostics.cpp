@@ -23,16 +23,19 @@
 #include "TypoCorrection.h"
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/ASTPrinter.h"
+#include "swift/AST/CArrayProjection.h"
 #include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/DiagnosticsClangImporter.h"
+#include "swift/AST/DiagnosticsSema.h"
 #include "swift/AST/ExistentialLayout.h"
 #include "swift/AST/Expr.h"
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/GenericSignature.h"
 #include "swift/AST/ImportCache.h"
 #include "swift/AST/Initializer.h"
+#include "swift/AST/KnownProtocols.h"
 #include "swift/AST/ParameterList.h"
 #include "swift/AST/Pattern.h"
 #include "swift/AST/ProtocolConformance.h"
@@ -44,7 +47,12 @@
 #include "swift/Basic/SourceLoc.h"
 #include "swift/ClangImporter/ClangImporterRequests.h"
 #include "swift/Parse/Lexer.h"
+#include "swift/Sema/ConstraintLocator.h"
+#include "swift/Sema/ConstraintSystem.h"
 #include "swift/Sema/IDETypeChecking.h"
+#include "swift/Sema/Subtyping.h"
+#include "swift/Sema/TypeVariableType.h"
+#include "clang/AST/DeclCXX.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/PointerUnion.h"
 #include "llvm/ADT/SmallString.h"
@@ -54,10 +62,15 @@
 using namespace swift;
 using namespace constraints;
 
-static bool hasFixFor(const Solution &solution, ConstraintLocator *locator) {
-  return llvm::any_of(solution.Fixes, [&locator](const ConstraintFix *fix) {
-    return fix->getLocator() == locator;
-  });
+static bool hasFixFor(const Solution &solution, ConstraintLocator *locator,
+                      std::optional<FixKind> expectedKind = std::nullopt) {
+  return llvm::any_of(
+      solution.Fixes, [&locator, &expectedKind](const ConstraintFix *fix) {
+        if (fix->getLocator() == locator) {
+          return !expectedKind || fix->getKind() == *expectedKind;
+        }
+        return false;
+      });
 }
 
 FailureDiagnostic::~FailureDiagnostic() {}
@@ -294,13 +307,6 @@ ValueDecl *RequirementFailure::getDeclRef() const {
     return opaqueLocator->getDecl();
   }
 
-  // If the locator is for a result builder body result type, the requirement
-  // came from the function's return type.
-  if (getLocator()->isForResultBuilderBodyResult()) {
-    auto *func = getAsDecl<FuncDecl>(getAnchor());
-    return getAffectedDeclFromType(func->getResultInterfaceType());
-  }
-
   if (isFromContextualType()) {
     auto anchor = getRawAnchor();
     auto contextualPurpose = getContextualTypePurpose(anchor);
@@ -383,12 +389,19 @@ ValueDecl *RequirementFailure::getDeclRef() const {
     }
   }
 
-  // If this is a key path to function conversion, the requirements come
-  // from a key path type implicitly formed by the solver.
+  // The requirements of a key path literal come from a key path class that is
+  // either implicitly formed by the solver for a key path to function
+  // conversion, or composed with Sendable as `any KeyPath<...> & Sendable`.
   if (isExpr<KeyPathExpr>(getRawAnchor()) &&
-      getLocator()->isFirstElement<LocatorPathElt::KeyPathType>() &&
-      getOwnerType()->is<FunctionType>()) {
-    return getASTContext().getKeyPathDecl();
+      getLocator()->isFirstElement<LocatorPathElt::KeyPathType>()) {
+    auto ownerTy = getOwnerType();
+    if (ownerTy->is<FunctionType>())
+      return getASTContext().getKeyPathDecl();
+
+    if (ownerTy->isExistentialType()) {
+      if (auto superclassTy = ownerTy->getSuperclass())
+        return getAffectedDeclFromType(superclassTy);
+    }
   }
 
   return getAffectedDeclFromType(getOwnerType());
@@ -426,7 +439,11 @@ const DeclContext *RequirementFailure::getRequirementDC() const {
     }
   } while ((DC = DC->getParent()));
 
-  return AffectedDecl->getAsGenericContext();
+  // None of the enclosing contexts satisfy the requirement, which can
+  // happen e.g. when the requirements of an extension conflict with each
+  // other. The affected declaration is not always a generic context itself
+  // (e.g. a property), so fall back to its innermost declaration context.
+  return AffectedDecl->getInnermostDeclContext();
 }
 
 bool RequirementFailure::isStaticOrInstanceMember(const ValueDecl *decl) {
@@ -517,6 +534,18 @@ bool RequirementFailure::diagnoseAsError() {
   }
 
   maybeEmitRequirementNote(reqDC->getAsDecl(), lhs, rhs);
+
+  // If this conformance couldn't be satisfied because a witness of a
+  // deserialized conformance referenced a module that was never loaded, tell
+  // the user which import restores it.
+  if (getRequirement().getKind() == RequirementKind::Conformance) {
+    if (auto *nominal = lhs->getAnyNominal()) {
+      for (auto moduleName :
+           getASTContext().getUnloadedModulesForConformingType(nominal))
+        emitDiagnostic(diag::missing_conformance_unloaded_module, lhs, rhs,
+                       moduleName);
+    }
+  }
 
   return true;
 }
@@ -680,7 +709,9 @@ bool MissingConformanceFailure::diagnoseAsError() {
   }
 
   if (isExpr<KeyPathExpr>(anchor)) {
-    if (auto *P = dyn_cast<ProtocolDecl>(protocolType->getAnyNominal())) {
+    // Note that we may not have a nominal here for a layout constraint.
+    auto *NTD = protocolType->getAnyNominal();
+    if (auto *P = dyn_cast_or_null<ProtocolDecl>(NTD)) {
       if (P->isSpecificProtocol(KnownProtocolKind::Copyable)) {
         emitDiagnostic(diag::expr_keypath_noncopyable_type, nonConformingType);
         return true;
@@ -727,20 +758,42 @@ bool MissingConformanceFailure::diagnoseTypeCannotConform(
   emitDiagnostic(diag::type_cannot_conform,
                  nonConformingType, protocolType);
 
-  bool emittedSpecializedNote = false;
+  bool emitCanNeverConformNote = true;
   if (auto protoType = protocolType->getAs<ProtocolType>()) {
-    if (protoType->getDecl()->isSpecificProtocol(KnownProtocolKind::Sendable)) {
-      if (nonConformingType->is<FunctionType>()) {
-        emitDiagnostic(diag::nonsendable_function_type);
-        emittedSpecializedNote = true;
-      } else if (nonConformingType->is<TupleType>()) {
-        emitDiagnostic(diag::nonsendable_tuple_type);
-        emittedSpecializedNote = true;
+    auto *protoDecl = protoType->getDecl();
+
+    auto emitSpecializedNote = [&](Diag<> note) {
+      emitDiagnostic(note);
+      emitCanNeverConformNote = false;
+    };
+
+    if (nonConformingType->is<FunctionType>()) {
+      if (auto known = protoDecl->getKnownProtocolKind()) {
+        switch (*known) {
+        case KnownProtocolKind::Sendable:
+          emitSpecializedNote(diag::nonsendable_function_type);
+          break;
+
+        case KnownProtocolKind::Escapable:
+          emitSpecializedNote(diag::nonescapable_function_type);
+          break;
+
+        case KnownProtocolKind::Copyable:
+        case KnownProtocolKind::Deinitable:
+          emitCanNeverConformNote = false;
+          break;
+
+        default:
+          break;
+        }
       }
+    } else if (nonConformingType->is<TupleType>() &&
+               protoDecl->isSpecificProtocol(KnownProtocolKind::Sendable)) {
+      emitSpecializedNote(diag::nonsendable_tuple_type);
     }
   }
 
-  if (!emittedSpecializedNote)
+  if (emitCanNeverConformNote)
     emitDiagnostic(diag::only_concrete_types_conform_to_protocols);
 
   if (auto *OTD = dyn_cast<OpaqueTypeDecl>(AffectedDecl)) {
@@ -756,7 +809,7 @@ bool MissingConformanceFailure::diagnoseTypeCannotConform(
   auto &req = getRequirement();
   auto *reqDC = getRequirementDC();
   auto *genericCtx = getGenericContext();
-  auto noteLocation = reqDC->getAsDecl()->getLoc();
+  auto noteLocation = reqDC->getAsDecl()->getLoc(/*SerializedOK=*/false);
 
   if (!noteLocation.isValid())
     noteLocation = getLoc();
@@ -868,6 +921,7 @@ GenericArgumentsMismatchFailure::getDiagnosticFor(
   case CTP_Unused:
   case CTP_YieldByReference:
   case CTP_EnumCaseRawValue:
+  case CTP_IntGenericParam:
   case CTP_ExprPattern:
   case CTP_SingleValueStmtBranch:
     break;
@@ -947,6 +1001,9 @@ bool GenericArgumentsMismatchFailure::diagnoseAsError() {
   while (!path.empty()) {
     auto last = path.back();
     if (last.is<LocatorPathElt::OptionalInjection>() ||
+        last.is<LocatorPathElt::OptionalPayload>() ||
+        last.is<LocatorPathElt::OpenedGeneric>() ||
+        last.is<LocatorPathElt::AnyRequirement>() ||
         last.is<LocatorPathElt::GenericType>() ||
         last.is<LocatorPathElt::GenericArgument>()) {
       path = path.drop_back();
@@ -957,15 +1014,7 @@ bool GenericArgumentsMismatchFailure::diagnoseAsError() {
   }
 
   std::optional<Diag<Type, Type>> diagnostic;
-  if (path.empty()) {
-    if (isExpr<AssignExpr>(anchor)) {
-      diagnostic = getDiagnosticFor(CTP_AssignSource);
-    } else if (locator->isForCoercion()) {
-      diagnostic = getDiagnosticFor(CTP_CoerceOperand);
-    } else {
-      return false;
-    }
-  } else {
+  if (!path.empty()) {
     const auto &last = path.back();
     switch (last.getKind()) {
     case ConstraintLocator::TernaryBranch:
@@ -975,6 +1024,9 @@ bool GenericArgumentsMismatchFailure::diagnoseAsError() {
     case ConstraintLocator::ContextualType: {
       auto purpose = getContextualTypePurpose();
       assert(purpose != CTP_Unused);
+
+      if (diagnoseThrowsTypeMismatch())
+        return true;
 
       // If this is call to a closure e.g. `let _: A = { B() }()`
       // let's point diagnostic to its result.
@@ -1004,10 +1056,6 @@ bool GenericArgumentsMismatchFailure::diagnoseAsError() {
       diagnostic = getDiagnosticFor(purpose);
       break;
     }
-
-    case ConstraintLocator::ResultBuilderBodyResult:
-      diagnostic = diag::cannot_convert_result_builder_result_to_return_type;
-      break;
 
     case ConstraintLocator::AutoclosureResult:
     case ConstraintLocator::ApplyArgToParam:
@@ -1085,8 +1133,11 @@ bool GenericArgumentsMismatchFailure::diagnoseAsError() {
   }
 
   if (!diagnostic) {
-    // Handle all mismatches involving an `AssignExpr`
-    if (auto *assignExpr = getAsExpr<AssignExpr>(anchor)) {
+    // Handle all mismatches involving an `OptionalTryExpr`.
+    if (isExpr<OptionalTryExpr>(anchor)) {
+      diagnostic = diag::cannot_convert_initializer_value;
+    // Handle all mismatches involving an `AssignExpr`.
+    } else if (auto *assignExpr = getAsExpr<AssignExpr>(anchor)) {
       diagnostic = getDiagnosticFor(CTP_AssignSource);
       fromType = getType(assignExpr->getSrc());
       toType = getType(assignExpr->getDest());
@@ -1178,8 +1229,8 @@ bool ArrayLiteralToDictionaryConversionFailure::diagnoseAsError() {
     return true;
   }
 
-  auto CTP = getConstraintSystem().getContextualTypePurpose(AE);
-  emitDiagnostic(diag::should_use_dictionary_literal,
+  auto CTP = FailureDiagnostic::getContextualTypePurpose(AE);
+  emitDiagnostic(diag::should_use_dictionary_literal_not_array_literal,
                  getToType()->lookThroughAllOptionalTypes(),
                  CTP == CTP_Initialization);
 
@@ -1199,6 +1250,58 @@ bool ArrayLiteralToDictionaryConversionFailure::diagnoseAsError() {
       }
     }
   }
+  return true;
+}
+
+bool ArrayLiteralToTupleConversionFailure::diagnoseAsError() {
+  ArrayExpr *AE = getAsExpr<ArrayExpr>(getAnchor());
+  assert(AE);
+
+  auto CTP = FailureDiagnostic::getContextualTypePurpose(AE);
+  emitDiagnostic(diag::should_use_tuple_not_array_literal,
+                 getToType()->lookThroughAllOptionalTypes(),
+                 CTP == CTP_Initialization);
+
+  emitDiagnostic(diag::meant_tuple)
+    .fixItReplace(AE->getLBracketLoc(), "(")
+    .fixItReplace(AE->getRBracketLoc(), ")");
+  
+  return true;
+}
+
+bool TupleToArrayConversionFailure::diagnoseAsError() {
+  TupleExpr *TE = getAsExpr<TupleExpr>(getAnchor());
+  assert(TE);
+
+  auto CTP = FailureDiagnostic::getContextualTypePurpose(TE);
+  emitDiagnostic(diag::should_use_array_literal_not_tuple,
+                 getToType()->lookThroughAllOptionalTypes(),
+                 CTP == CTP_Initialization);
+
+  emitDiagnostic(diag::meant_array)
+    .fixItReplace(TE->getLParenLoc(), "[")
+    .fixItReplace(TE->getRParenLoc(), "]");
+
+  return true;
+}
+
+bool AttributedFuncToTypeConversionFailure::diagnoseAsNote() {
+  if (!getToType()->is<FunctionType>())
+    return false;
+
+  auto argApplyInfo = getFunctionArgApplyInfo(getLocator());
+  if (!argApplyInfo)
+    return false;
+
+  auto overload = getCalleeOverloadChoiceIfAvailable(getLocator());
+  if (!(overload && overload->choice.isDecl()))
+    return false;
+
+  SmallString<4> scratch;
+  emitDiagnosticAt(overload->choice.getDecl(),
+                   diag::candidate_expects_escaping_argument, attributeKind,
+                   argApplyInfo->getParamPosition(),
+                   argApplyInfo->getArgDescription(scratch));
   return true;
 }
 
@@ -1565,23 +1668,6 @@ bool MemberAccessOnOptionalBaseFailure::diagnoseAsError() {
   auto baseType = getMemberBaseType();
   auto locator = getLocator();
 
-  // If this is an issue with `makeIterator` having an optional
-  // result, it would be diagnosed by fix on the base type.
-  if (auto anchor = locator->getAnchor()) {
-    if (auto *UDE = getAsExpr<UnresolvedDotExpr>(anchor)) {
-      if (UDE->isImplicit()) {
-        auto &solution = getSolution();
-        auto *baseLoc = solution.getConstraintLocator(
-            UDE->getBase(),
-            LocatorPathElt::ContextualType(CTP_ForEachSequence));
-
-        if (hasFixFor(solution, baseLoc))
-          return false;
-      }
-    }
-  }
-
-
   bool resultIsOptional = ResultTypeIsOptional;
 
   // If we've resolved the member overload to one that returns an optional
@@ -1805,7 +1891,8 @@ bool MissingOptionalUnwrapFailure::diagnoseAsError() {
   auto *unwrappedExpr = anchor->getValueProvidingExpr();
 
   if (auto *tryExpr = dyn_cast<OptionalTryExpr>(unwrappedExpr)) {
-    bool isSwift5OrGreater = getASTContext().isLanguageModeAtLeast(5);
+    bool isSwift5OrGreater =
+        getASTContext().isLanguageModeAtLeast(LanguageMode::v5);
     auto subExprType = getType(tryExpr->getSubExpr());
     bool subExpressionIsOptional = (bool)subExprType->getOptionalObjectType();
 
@@ -1828,12 +1915,11 @@ bool MissingOptionalUnwrapFailure::diagnoseAsError() {
 
   assert(!baseType->hasTypeVariable() &&
          "Base type must not be a type variable");
-  assert(!baseType->isPlaceholder() &&
-         "Base type must not be a type placeholder");
+  assert(!baseType->is<HoleType>() && "Base type must not be a type hole");
   assert(!unwrappedType->hasTypeVariable() &&
          "Unwrapped type must not be a type variable");
-  assert(!unwrappedType->isPlaceholder() &&
-         "Unwrapped type must not be a type placeholder");
+  assert(!unwrappedType->is<HoleType>() &&
+         "Unwrapped type must not be a type hole");
 
   if (!baseType->getOptionalObjectType())
     return false;
@@ -2186,6 +2272,25 @@ AssignmentFailure::AssignmentFailure(Expr *destExpr, const Solution &solution,
       DeclDiagnostic(findDeclDiagnostic(getASTContext(), destExpr)),
       TypeDiagnostic(diag::assignment_lhs_not_lvalue) {}
 
+/// If \p param holds a non-escaping exactly-once or at-most-once function of
+/// type \p type, returns why it can't be reassigned, such as
+/// " is a non-escaping '@once' parameter".
+static std::optional<std::string>
+describeNonEscapingCalledAtMostOnceParameter(const ParamDecl *param,
+                                             Type type) {
+  if (param->isInOut())
+    return std::nullopt;
+  auto *fnType = type->getRValueType()->getAs<AnyFunctionType>();
+  if (!fnType || !fnType->isNoEscape() ||
+      !fnType->hasCalledAtMostOnceSemantics())
+    return std::nullopt;
+
+  std::string description = " is a non-escaping ";
+  description += fnType->isCalledOnce() ? "'@once'" : "'@callable(once)'";
+  description += " parameter";
+  return description;
+}
+
 bool AssignmentFailure::diagnoseAsError() {
   auto *DC = getDC();
 
@@ -2233,12 +2338,28 @@ bool AssignmentFailure::diagnoseAsError() {
 
       auto type = getType(immutableExpr);
 
+      // The type of a closure parameter is only known from the solution, and
+      // its specifier is only updated to match once the closure is applied.
+      std::optional<std::string> onceDescription;
+      if (auto *PD = dyn_cast<ParamDecl>(VD)) {
+        Type paramType;
+        if (getSolution().hasType(PD))
+          paramType = getType(PD);
+        else if (PD->hasInterfaceType())
+          paramType = PD->getInterfaceType();
+        if (paramType)
+          onceDescription =
+              describeNonEscapingCalledAtMostOnceParameter(PD, paramType);
+      }
+
       if (type->isKnownKeyPathType())
         message += " is read-only";
       else if (VD->isCaptureList())
         message += " is an immutable capture";
       else if (VD->isImplicit())
         message += " is immutable";
+      else if (onceDescription)
+        message += *onceDescription;
       else if (VD->isLet())
         message += " is a 'let' constant";
       else if (!VD->isSettable(DC))
@@ -2255,52 +2376,52 @@ bool AssignmentFailure::diagnoseAsError() {
       // If there is a masked property of the same type, emit a
       // note to fixit prepend a 'self.' or 'Type.'.
       if (auto typeContext = DC->getInnermostTypeContext()) {
-        SmallVector<ValueDecl *, 2> results;
-        DC->lookupQualified(typeContext->getSelfNominalTypeDecl(),
-                            VD->createNameRef(), Loc,
-                            NL_QualifiedDefault, results);
+        if (auto *nominal = typeContext->getSelfNominalTypeDecl()) {
+          SmallVector<ValueDecl *, 2> results;
+          DC->lookupQualified(nominal, VD->createNameRef(), Loc,
+                              NLFlags::QualifiedDefault, results);
 
-        auto foundProperty = llvm::find_if(results, [&](ValueDecl *decl) {
-          // We're looking for a settable property that is the same type as the
-          // var we found.
-          auto *var = dyn_cast<VarDecl>(decl);
-          if (!var || var == VD)
-            return false;
-
-          if (!var->isSettable(DC) || !var->isSetterAccessibleFrom(DC))
-            return false;
-
-          if (!var->getTypeInContext()->isEqual(VD->getTypeInContext()))
-            return false;
-
-          // Don't suggest a property if we're in one of its accessors.
-          auto *methodDC = DC->getInnermostMethodContext();
-          if (auto *AD = dyn_cast_or_null<AccessorDecl>(methodDC))
-            if (AD->getStorage() == var)
+          auto foundProperty = llvm::find_if(results, [&](ValueDecl *decl) {
+            // We're looking for a settable property that is the same type as
+            // the var we found.
+            auto *var = dyn_cast<VarDecl>(decl);
+            if (!var || var == VD)
               return false;
 
-          return true;
-        });
+            if (!var->isSettable(DC) || !var->isSetterAccessibleFrom(DC))
+              return false;
 
-        if (foundProperty != results.end()) {
-          auto startLoc = immutableExpr->getStartLoc();
-          auto *property = cast<VarDecl>(*foundProperty);
-          auto selfTy = typeContext->getSelfTypeInContext();
+            if (!var->getTypeInContext()->isEqual(VD->getTypeInContext()))
+              return false;
 
-          // If we found an instance property, suggest inserting "self.",
-          // otherwise suggest "Type." for a static property.
-          std::string fixItText;
-          if (property->isInstanceMember()) {
-            fixItText = "self.";
-          } else {
-            fixItText = selfTy->getString() + ".";
+            // Don't suggest a property if we're in one of its accessors.
+            auto *methodDC = DC->getInnermostMethodContext();
+            if (auto *AD = dyn_cast_or_null<AccessorDecl>(methodDC))
+              if (AD->getStorage() == var)
+                return false;
+
+            return true;
+          });
+
+          if (foundProperty != results.end()) {
+            auto startLoc = immutableExpr->getStartLoc();
+            auto *property = cast<VarDecl>(*foundProperty);
+            auto selfTy = typeContext->getSelfTypeInContext();
+
+            // If we found an instance property, suggest inserting "self.",
+            // otherwise suggest "Type." for a static property.
+            std::string fixItText;
+            if (property->isInstanceMember()) {
+              fixItText = "self.";
+            } else {
+              fixItText = selfTy->getString() + ".";
+            }
+            emitDiagnosticAt(startLoc, diag::masked_mutable_property, fixItText,
+                             property, selfTy)
+            .fixItInsert(startLoc, fixItText);
           }
-          emitDiagnosticAt(startLoc, diag::masked_mutable_property, fixItText,
-                           property, selfTy)
-              .fixItInsert(startLoc, fixItText);
         }
       }
-
       // If this is a simple variable marked with a 'let', emit a note to fixit
       // hint it to 'var'.
       VD->emitLetToVarNoteIfSimple(DC);
@@ -2543,36 +2664,43 @@ AssignmentFailure::getMemberRef(ConstraintLocator *locator) const {
   if (!member)
     return std::nullopt;
 
-  if (!member->choice.isDecl())
+  // If the member is a subscript, it might be a dynamic member lookup access,
+  // in which case we need to peer through the keypath parameter to get the
+  // underlying member.
+  auto *SD = member->choice.isDecl()
+                 ? dyn_cast<SubscriptDecl>(member->choice.getDecl())
+                 : nullptr;
+
+  auto kind = SD ? SD->getDynamicMemberLookupKind() : std::nullopt;
+  if (!kind) {
+    // Not a decl, subscript, or dynamic member lookup subscript; stick with the
+    // existing overload choice.
     return member->choice;
-
-  auto *decl = member->choice.getDecl();
-  if (isa<SubscriptDecl>(decl) &&
-      isValidDynamicMemberLookupSubscript(cast<SubscriptDecl>(decl))) {
-    auto *subscript = cast<SubscriptDecl>(decl);
-    // If this is a keypath dynamic member lookup, we have to
-    // adjust the locator to find member referred by it.
-    if (isValidKeyPathDynamicMemberLookup(subscript)) {
-      // Type has a following format:
-      // `(Self) -> (dynamicMember: {Writable}KeyPath<T, U>) -> U`
-      auto *fullType = member->adjustedOpenedFullType->castTo<FunctionType>();
-      auto *fnType = fullType->getResult()->castTo<FunctionType>();
-
-      auto paramTy = fnType->getParams()[0].getPlainType();
-      auto keyPath = paramTy->getAnyNominal();
-      auto memberLoc = getConstraintLocator(
-          locator, LocatorPathElt::KeyPathDynamicMember(keyPath));
-
-      auto memberRef = getOverloadChoiceIfAvailable(memberLoc);
-      return memberRef ? std::optional<OverloadChoice>(memberRef->choice)
-                       : std::nullopt;
-    }
-
-    // If this is a string based dynamic lookup, there is no member declaration.
-    return std::nullopt;
   }
 
-  return member->choice;
+  switch (*kind) {
+  case SubscriptDecl::DynamicMemberLookupKind::String:
+    // There is no member declaration for string-based dynamic member lookup
+    // subscripts.
+    return std::nullopt;
+
+  case SubscriptDecl::DynamicMemberLookupKind::KeyPath: {
+    // Access control has already been checked above when fetching `kind`; no
+    // need to repeat here.
+    auto keyPathType = SD->getDynamicMemberLookupKeyPathType();
+    ASSERT(keyPathType && "KeyPath-based dynamic member lookup subscripts must "
+                          "have a valid dynamic member type");
+
+    auto memberLoc = getConstraintLocator(
+        locator,
+        LocatorPathElt::KeyPathDynamicMember(keyPathType->getAnyNominal()));
+
+    auto memberRef = getOverloadChoiceIfAvailable(memberLoc);
+    return memberRef ? std::optional<OverloadChoice>(memberRef->choice)
+                     : std::nullopt;
+  }
+  }
+  llvm_unreachable("covered switch");
 }
 
 Diag<StringRef> AssignmentFailure::findDeclDiagnostic(ASTContext &ctx,
@@ -2634,6 +2762,9 @@ bool ContextualFailure::diagnoseAsError() {
     return true;
 
   if (diagnoseConversionToNil())
+    return true;
+
+  if (diagnoseConversionFromStdNullopt())
     return true;
 
   if (path.empty()) {
@@ -2723,11 +2854,7 @@ bool ContextualFailure::diagnoseAsError() {
     break;
   }
   case ConstraintLocator::CoercionOperand:
-  case ConstraintLocator::InstanceType: {
-    if (diagnoseCoercionToUnrelatedType())
-      return true;
-    break;
-  }
+    return diagnoseCoercionToUnrelatedType();
 
   case ConstraintLocator::TernaryBranch: {
     auto *ternaryExpr = castToExpr<TernaryExpr>(getRawAnchor());
@@ -2858,11 +2985,6 @@ bool ContextualFailure::diagnoseAsError() {
     return true;
   }
 
-  case ConstraintLocator::ResultBuilderBodyResult: {
-    diagnostic = *getDiagnosticFor(CTP_Initialization, toType);
-    break;
-  }
-
   case ConstraintLocator::OptionalInjection: {
     // If this is an attempt at a Double <-> CGFloat conversion
     // through optional chaining, let's produce a tailored diagnostic.
@@ -2971,6 +3093,7 @@ getContextualNilDiagnostic(ContextualTypePurpose CTP) {
     return std::nullopt;
 
   case CTP_EnumCaseRawValue:
+  case CTP_IntGenericParam:
     return diag::cannot_convert_raw_initializer_value_nil;
   case CTP_DefaultParameter:
   case CTP_AutoclosureDefaultParameter:
@@ -3028,8 +3151,8 @@ bool ContextualFailure::diagnoseKeyPathLiteralMutabilityMismatch() const {
       continue;
 
     if (auto *setter = storageDecl->getOpaqueAccessor(AccessorKind::Set)) {
-      if (getUnsatisfiedAvailabilityConstraint(setter, S.getDC(),
-                                               component.getLoc())) {
+      if (getUnsatisfiedAvailabilityRestriction(setter, S.getDC(),
+                                                component.getLoc())) {
         auto where =
             ExportContext::forFunctionBody(S.getDC(), component.getLoc());
         return diagnoseDeclAvailability(setter, component.getLoc(),
@@ -3152,6 +3275,56 @@ bool ContextualFailure::diagnoseConversionToNil() const {
       diag.fixItInsertAfter(patternTR->getEndLoc(), ")?");
     }
   }
+
+  return true;
+}
+
+static bool isStdNulloptType(Type type) {
+  auto nominal = type->getAnyNominal();
+  if (!nominal)
+    return false;
+
+  auto clangDecl =
+      dyn_cast_or_null<clang::CXXRecordDecl>(nominal->getClangDecl());
+  if (!clangDecl)
+    return false;
+
+  return clangDecl->isInStdNamespace() && clangDecl->getIdentifier() &&
+         clangDecl->getName() == "nullopt_t";
+}
+
+bool ContextualFailure::diagnoseConversionFromStdNullopt() const {
+  if (!isStdNulloptType(getFromType()))
+    return false;
+  if (!conformsToKnownProtocol(getToType(), KnownProtocolKind::CxxOptional))
+    return false;
+
+  // Pick the appropriate "cannot convert" diagnostic.
+  auto diagnostic = getDiagnosticFor(CTP, getToType());
+  if (!diagnostic)
+    return false;
+
+  emitDiagnostic(*diagnostic, getFromType(), getToType())
+      .highlight(getSourceRange());
+
+  // Locate the source expression that has `nullopt_t` type so we can produce a
+  // fix-it that replaces it with `nil`. Only emit the fix-it when we can
+  // pinpoint the offending expression — otherwise the range could include
+  // unrelated code.
+  SourceRange replaceRange;
+  if (auto anchor = getAsExpr(getAnchor())) {
+    if (auto assignExpr = dyn_cast<AssignExpr>(anchor)) {
+      if (auto src = assignExpr->getSrc())
+        replaceRange = src->getSourceRange();
+    } else if (auto type = getType(anchor);
+               type && type->isEqual(getFromType())) {
+      replaceRange = anchor->getSourceRange();
+    }
+  }
+
+  auto note = emitDiagnostic(diag::note_use_nil_for_cxx_optional);
+  if (replaceRange.isValid())
+    note.fixItReplace(replaceRange, "nil");
 
   return true;
 }
@@ -3515,8 +3688,8 @@ bool ContextualFailure::tryTypeCoercionFixIt(
   // type, let's suggest a force unwrap "!". Otherwise fallback to potential
   // coercion or force cast.
   if (!bothOptional && fromType->getOptionalObjectType()) {
-    if (TypeChecker::isSubtypeOf(fromType->lookThroughAllOptionalTypes(),
-                                 toType, getDC())) {
+    ConformanceCache cache;
+    if (canConvertTo(cache, fromType->lookThroughAllOptionalTypes(), toType)) {
       diagnostic.fixItInsert(
           Lexer::getLocForEndOfToken(getASTContext().SourceMgr,
                                      getSourceRange().End),
@@ -3600,8 +3773,12 @@ bool ContextualFailure::tryProtocolConformanceFixIt() const {
     }
   }
 
-  assert(!missingProtoTypeStrings.empty() &&
-         "type already conforms to all the protocols?");
+  if (missingProtoTypeStrings.empty()) {
+    // This can happen if a type is declared as implementing all the
+    // protocols, but where the conformance to one or more protocols is
+    // invalid.
+    return false;
+  }
 
   // Combine all protocol names together, separated by commas.
   std::string protoString = llvm::join(missingProtoTypeStrings, ", ");
@@ -3673,7 +3850,7 @@ void MissingCallFailure::tryComputedPropertyFixIts() const {
 
   if (auto TLCD = dyn_cast<TopLevelCodeDecl>(getDC())) {
     if (TLCD->getBody()->isImplicit()) {
-      if (auto decl = TLCD->getBody()->getFirstElement().dyn_cast<Decl *>()) {
+      if (auto decl = dyn_cast<Decl *>(TLCD->getBody()->getFirstElement())) {
         if (auto binding = dyn_cast<PatternBindingDecl>(decl)) {
           PBD = binding;
         }
@@ -3735,6 +3912,7 @@ ContextualFailure::getDiagnosticFor(ContextualTypePurpose context,
                        : diag::cannot_convert_to_return_type;
   }
   case CTP_EnumCaseRawValue:
+  case CTP_IntGenericParam:
     return diag::cannot_convert_raw_initializer_value;
   case CTP_DefaultParameter:
   case CTP_AutoclosureDefaultParameter:
@@ -3802,17 +3980,28 @@ ContextualFailure::getDiagnosticFor(ContextualTypePurpose context,
 
 bool NonClassTypeToAnyObjectConversionFailure::diagnoseAsError() {
   auto locator = getLocator();
-  if (locator->isForContextualType()) {
-    return ContextualFailure::diagnoseAsError();
-  }
-
   auto fromType = getFromType();
   auto toType = getToType();
   assert(fromType);
   assert(toType);
+
+  if (fromType->isNoncopyable()) {
+    emitDiagnostic(diag::cannot_convert_noncopyable_value_to_anyobject,
+                   fromType, toType);
+    return true;
+  }
+
+  if (locator->isForContextualType()) {
+    return ContextualFailure::diagnoseAsError();
+  }
+
   if (locator->isLastElement<LocatorPathElt::ApplyArgToParam>()) {
-    ArgumentMismatchFailure failure(getSolution(), fromType, toType, locator);
-    return failure.diagnoseAsError();
+    std::optional<ArgumentMismatchFailure> failure =
+        ArgumentMismatchFailure::create(getSolution(), fromType, toType,
+                                        locator);
+    if (!failure)
+      return false;
+    return failure.value().diagnoseAsError();
   }
 
   std::optional<Diag<Type, Type>> diagnostic;
@@ -3852,9 +4041,12 @@ bool NonClassTypeToAnyObjectConversionFailure::diagnoseAsNote() {
   }
 
   if (locator->isLastElement<LocatorPathElt::ApplyArgToParam>()) {
-    ArgumentMismatchFailure failure(getSolution(), getFromType(), getToType(),
-                                    getLocator());
-    return failure.diagnoseAsNote();
+    std::optional<ArgumentMismatchFailure> failure =
+        ArgumentMismatchFailure::create(getSolution(), getFromType(),
+                                        getToType(), getLocator());
+    if (!failure)
+      return false;
+    return failure.value().diagnoseAsNote();
   }
 
   return false;
@@ -3938,9 +4130,12 @@ bool MissingCallFailure::diagnoseAsError() {
       auto fnType = type->castTo<FunctionType>();
 
       if (MissingArgumentsFailure::isMisplacedMissingArgument(getSolution(), locator)) {
-        ArgumentMismatchFailure failure(
-            getSolution(), fnType, fnType->getResult(), locator);
-        return failure.diagnoseMisplacedMissingArgument();
+        std::optional<ArgumentMismatchFailure> failure =
+            ArgumentMismatchFailure::create(getSolution(), fnType,
+                                            fnType->getResult(), locator);
+        if (!failure)
+          return false;
+        return failure.value().diagnoseMisplacedMissingArgument();
       }
 
       emitDiagnostic(diag::missing_nullary_call, fnType->getResult())
@@ -4127,6 +4322,12 @@ void MissingMemberFailure::diagnoseUnsafeCxxMethod(SourceLoc loc,
                                                    DeclName name) const {
   auto &ctx = baseType->getASTContext();
 
+  // None of this applies to a special name like 'init' or 'subscript': there is
+  // no '__<name>Unsafe' spelling of those, and getBaseIdentifier() below would
+  // assert on one.
+  if (name.getBaseName().isSpecial())
+    return;
+
   if (baseType->getAnyNominal() == nullptr ||
       // Don't waist time on non-cxx-methods.
       !isa_and_nonnull<clang::CXXRecordDecl>(
@@ -4260,10 +4461,8 @@ void MissingMemberFailure::diagnoseUnsafeCxxMethod(SourceLoc loc,
     } else if (cxxMethod->getReturnType()->isRecordType()) {
       if (auto cxxRecord = dyn_cast<clang::CXXRecordDecl>(
               cxxMethod->getReturnType()->getAsRecordDecl())) {
-        // `importerImpl` is set to nullptr here to avoid diagnostics during
-        // this CxxRecordSemantics evaluation.
         auto methodSemantics = evaluateOrDefault(
-            ctx.evaluator, CxxRecordSemantics({cxxRecord, ctx, nullptr}), {});
+            ctx.evaluator, CxxRecordSemantics({cxxRecord, ctx}), {});
         if (methodSemantics == CxxRecordSemanticsKind::Iterator) {
           ctx.Diags.diagnose(loc, diag::iterator_method_unavailable,
                              name.getBaseIdentifier().str());
@@ -4297,7 +4496,7 @@ DeclName MissingMemberFailure::findCorrectEnumCaseName(
     Type Ty, TypoCorrectionResults &corrections, DeclNameRef memberName) {
   if (memberName.isSpecial() || !memberName.isSimpleName())
     return DeclName();
-  if (!Ty->getEnumOrBoundGenericEnum())
+  if (!Ty->getEnumDecl())
     return DeclName();
   auto candidate =
       corrections.getUniqueCandidateMatching([&](ValueDecl *candidate) {
@@ -4314,10 +4513,10 @@ ValueDecl *MissingMemberFailure::
 findImportedCaseWithMatchingSuffix(Type instanceTy, DeclNameRef name) {
   IterableDeclContext *idc = nullptr;
 
-  if (auto ED = instanceTy->getEnumOrBoundGenericEnum()) {
+  if (auto ED = instanceTy->getEnumDecl()) {
     idc = ED;
   }
-  else if (auto SD = instanceTy->getStructOrBoundGenericStruct()) {
+  else if (auto SD = instanceTy->getStructDecl()) {
     // Did ClangImporter add OptionSet to this struct?
     for (auto protoAttr :
             SD->getAttrs().getAttributes<SynthesizedProtocolAttr>()) {
@@ -4351,6 +4550,7 @@ findImportedCaseWithMatchingSuffix(Type instanceTy, DeclNameRef name) {
     // Is one more available than the other?
     WORSE(->isUnavailable());
     WORSE(->isDeprecated());
+    WORSE(->isClangDeclDeprecated());
 
     // Does one have a shorter name (so the non-matching prefix is shorter)?
     WORSE(->getName().getBaseName().userFacingName().size());
@@ -4396,6 +4596,9 @@ bool MissingMemberFailure::diagnoseAsError() {
     return true;
 
   if (diagnoseForSubscriptMemberWithTupleBase())
+    return true;
+
+  if (diagnoseForTupleElementWithSubscriptMemberBase())
     return true;
 
   auto baseType = resolveType(getBaseType())->getWithoutSpecifierType();
@@ -4491,8 +4694,8 @@ bool MissingMemberFailure::diagnoseAsError() {
       auto result = cs.performMemberLookup(
           ConstraintKind::ValueMember,
           getName().withoutArgumentLabels(getASTContext()), metatypeTy,
-          FunctionRefInfo::doubleBaseNameApply(), getLocator(),
-          /*includeInaccessibleMembers=*/true);
+          FunctionRefInfo::doubleBaseNameApply(getName().hasModuleSelector()),
+          getLocator(), /*includeInaccessibleMembers=*/true);
 
       // If there are no `init` members at all produce a tailored
       // diagnostic for that, otherwise fallback to generic
@@ -4524,7 +4727,7 @@ bool MissingMemberFailure::diagnoseAsError() {
     return true;
   } else {
     // Check for a few common cases that can cause missing members.
-    auto *ED = baseType->getEnumOrBoundGenericEnum();
+    auto *ED = baseType->getEnumDecl();
     if (ED && getName().isSimpleName("rawValue")) {
       auto loc = ED->getNameLoc();
       if (loc.isValid()) {
@@ -4640,6 +4843,18 @@ bool MissingMemberFailure::diagnoseInLiteralCollectionContext() const {
   return false;
 }
 
+static std::optional<unsigned> getFieldNumber(StringRef memberName) {
+  llvm::Regex NumericRegex("^[0-9]+$");
+
+  if (!NumericRegex.match(memberName))
+    return std::nullopt;
+
+  unsigned int literalValue = 0;
+  if (memberName.getAsInteger(/*Radix=*/10, literalValue))
+    return std::nullopt;
+  return literalValue;
+}
+
 bool MissingMemberFailure::diagnoseForSubscriptMemberWithTupleBase() const {
   auto locator = getLocator();
   auto baseType = resolveType(getBaseType())->getWithoutSpecifierType();
@@ -4659,26 +4874,24 @@ bool MissingMemberFailure::diagnoseForSubscriptMemberWithTupleBase() const {
     auto *literal =
         dyn_cast<IntegerLiteralExpr>(argExpr->getSemanticsProvidingExpr());
 
-    llvm::Regex NumericRegex("^[0-9]+$");
     // Literal expressions may have other types of representations e.g. 0x01,
     // 0b01. So let's make sure to only suggest this tailored literal fix-it for
     // number only literals.
-    if (literal && NumericRegex.match(literal->getDigitsText())) {
-      unsigned int literalValue = 0;
-      literal->getDigitsText().getAsInteger(/*Radix=*/0, literalValue);
+    if (literal) {
+      if (auto literalValue = getFieldNumber(literal->getDigitsText())) {
+        // Verify if the literal value is within the bounds of tuple elements.
+        if (!literal->isNegative() &&
+            *literalValue < tupleType->getNumElements()) {
+          llvm::SmallString<4> dotAccess;
+          llvm::raw_svector_ostream OS(dotAccess);
+          OS << "." << *literalValue;
 
-      // Verify if the literal value is within the bounds of tuple elements.
-      if (!literal->isNegative() &&
-          literalValue < tupleType->getNumElements()) {
-        llvm::SmallString<4> dotAccess;
-        llvm::raw_svector_ostream OS(dotAccess);
-        OS << "." << literalValue;
-
-        emitDiagnostic(
-            diag::could_not_find_subscript_member_tuple_did_you_mean_use_dot,
-            baseType, literal->getDigitsText())
-            .fixItReplace(args->getSourceRange(), OS.str());
-        return true;
+          emitDiagnostic(
+                         diag::could_not_find_subscript_member_tuple_did_you_mean_use_dot,
+                         baseType, literal->getDigitsText())
+          .fixItReplace(args->getSourceRange(), OS.str());
+          return true;
+        }
       }
     }
 
@@ -4705,6 +4918,70 @@ bool MissingMemberFailure::diagnoseForSubscriptMemberWithTupleBase() const {
 
   emitDiagnostic(diag::could_not_find_subscript_member_tuple, baseType);
   return true;
+}
+
+bool MissingMemberFailure::diagnoseForTupleElementWithSubscriptMemberBase() const {
+  auto locator = getLocator();
+  auto baseType = resolveType(getBaseType())->getWithoutSpecifierType();
+
+  // Are we using the tuple element syntax?
+  if (getName().hasModuleSelector() || getName().isCompoundName()
+        || getName().isSpecial())
+    return false;
+
+  auto fieldNumber = getFieldNumber(this->getName().getBaseIdentifier().str());
+  if (!fieldNumber)
+    return false;
+
+  // Don't suggest a subscript if the field number would be out of bounds
+  // for an InlineArray with a known count.
+  if (auto count = baseType->getInlineArrayCount())
+    if (*fieldNumber >= count->getLimitedValue())
+      return false;
+
+  SourceRange lookupRange;
+  if (auto *UDE = getAsExpr<UnresolvedDotExpr>(locator->getAnchor()))
+    lookupRange = SourceRange(UDE->getDotLoc(), UDE->getNameLoc().getEndLoc());
+  else
+    return false;
+
+  // Does the base type have a subscript with a single unlabeled parameter which
+  // conforms to `ExpressibleByIntegerLiteral`?
+  // FIXME: Could be refined further to handle default arguments
+  if (!baseType->mayHaveMembers())
+    return false;
+
+  auto subscriptName = DeclNameRef::createSubscript()
+                           .withArgumentLabels(getASTContext(), {Identifier()});
+  auto subscripts = TypeChecker::lookupMember(getDC(), baseType, subscriptName);
+
+  for (auto &subscript : subscripts) {
+    auto SD = cast<SubscriptDecl>(subscript.getValueDecl());
+
+    if (SD->getParameterList()->size() != 1)
+      continue;
+
+    auto PD = SD->getParameterList()->get(0);
+    if (!PD->getArgumentName().empty() ||
+        !conformsToKnownProtocol(PD->getTypeInContext(),
+            KnownProtocolKind::ExpressibleByIntegerLiteral))
+      continue;
+
+    // Found at least one; emit tailored diagnostic and return.
+    llvm::SmallString<8> subscriptAccess;
+    llvm::raw_svector_ostream os(subscriptAccess);
+
+    os << '[' << *fieldNumber << ']';
+
+    emitDiagnostic(diag::could_not_find_tuple_member_did_you_mean_use_subscript,
+                   baseType, *fieldNumber)
+        .fixItReplace(lookupRange, os.str());
+
+    return true;
+  }
+
+  // Loop did not find a suitable subscript.
+  return false;
 }
 
 bool UnintendedExtraGenericParamMemberFailure::diagnoseAsError() {
@@ -5182,6 +5459,16 @@ bool AllowTypeOrInstanceMemberFailure::diagnoseAsError() {
   return false;
 }
 
+bool InvalidMetatypeExtensionMemberRefFailure::diagnoseAsError() {
+  auto baseType = resolveType(BaseType)->getWithoutSpecifierType();
+  baseType = baseType->getMetatypeInstanceType();
+
+  emitDiagnostic(diag::metatype_extension_member_on_conforming_type, baseType,
+                 Member)
+      .highlight(getSourceRange());
+  return true;
+}
+
 bool PartialApplicationFailure::diagnoseAsError() {
   auto *anchor = castToExpr<UnresolvedDotExpr>(getRawAnchor());
 
@@ -5259,11 +5546,71 @@ SourceLoc MissingArgumentsFailure::getLoc() const {
 bool MissingArgumentsFailure::diagnoseAsError() {
   auto *locator = getLocator();
 
+  if (locator->directlyAt<AssignExpr>()) {
+    auto *assignment = castToExpr<AssignExpr>(locator->getAnchor());
+    auto destTy = getType(assignment->getDest());
+    if (auto *closure = getAsExpr<ClosureExpr>(assignment->getSrc())) {
+      return diagnoseClosure(
+          closure,
+          destTy->lookThroughAllOptionalTypes()->castTo<FunctionType>());
+    }
+
+    // TODO: Attempting to assign a function value results in a generic
+    // conversion mismatch just like initialization would. But it would
+    // be great to pin-point what is missing.
+    emitDiagnostic(diag::cannot_convert_assign, getType(assignment->getSrc()),
+                   destTy);
+    return true;
+  }
+
+  auto formatNewArgumentsForDiagnostic =
+      [&](SmallVectorImpl<char> &diagnosticScratch) -> StringRef {
+    llvm::raw_svector_ostream arguments(diagnosticScratch);
+
+    interleave(
+        SynthesizedArgs,
+        [&](const SynthesizedArg &e) {
+          const auto paramIdx = e.paramIdx;
+          const auto &arg = e.param;
+
+          if (arg.hasLabel()) {
+            arguments << "'" << arg.getLabel().str() << "'";
+          } else {
+            arguments << "#" << (paramIdx + 1);
+          }
+        },
+        [&] { arguments << ", "; });
+
+    return arguments.str();
+  };
+
+  auto formFixIt = [&](SmallVectorImpl<char> &fixItScratch, bool needsParens,
+                       bool forNonEmpty = false) -> StringRef {
+    llvm::raw_svector_ostream fixIt(fixItScratch);
+
+    if (needsParens)
+      fixIt << "(";
+
+    if (forNonEmpty)
+      fixIt << ", ";
+
+    interleave(
+        SynthesizedArgs,
+        [&](const SynthesizedArg &arg) { forFixIt(fixIt, arg.param); },
+        [&] { fixIt << ", "; });
+
+    if (needsParens)
+      fixIt << ")";
+
+    return fixIt.str();
+  };
+
   if (!(locator->isLastElement<LocatorPathElt::ApplyArgToParam>() ||
         locator->isLastElement<LocatorPathElt::ContextualType>() ||
         locator->isLastElement<LocatorPathElt::ApplyArgument>() ||
         locator->isLastElement<LocatorPathElt::ClosureResult>() ||
-        locator->isLastElement<LocatorPathElt::ClosureBody>()))
+        locator->isLastElement<LocatorPathElt::ClosureBody>() ||
+        locator->isLastElement<LocatorPathElt::PatternMatch>()))
     return false;
 
   // If this is a misplaced `missing argument` situation, it would be
@@ -5286,13 +5633,15 @@ bool MissingArgumentsFailure::diagnoseAsError() {
   // foo(bar) // `() -> Void` vs. `(Int) -> Void`
   // ```
   if (locator->isLastElement<LocatorPathElt::ApplyArgToParam>()) {
-    auto info = *(getFunctionArgApplyInfo(locator));
+    if (auto info = getFunctionArgApplyInfo(locator)) {
 
-    auto *argExpr = info.getArgExpr();
-    emitDiagnosticAt(argExpr->getLoc(), diag::cannot_convert_argument_value,
-                     info.getArgType(), info.getParamType());
-    // TODO: It would be great so somehow point out which arguments are missing.
-    return true;
+      auto *argExpr = info->getArgExpr();
+      emitDiagnosticAt(argExpr->getLoc(), diag::cannot_convert_argument_value,
+                       info->getArgType(), info->getParamType());
+      // TODO: It would be great so somehow point out which arguments are
+      // missing.
+      return true;
+    }
   }
 
   // Function type has fewer arguments than expected by context:
@@ -5305,6 +5654,30 @@ bool MissingArgumentsFailure::diagnoseAsError() {
     emitDiagnostic(diag::cannot_convert_initializer_value, getType(anchor),
                    resolveType(getContextualType(getAnchor())));
     // TODO: It would be great so somehow point out which arguments are missing.
+    return true;
+  }
+
+  // `case let .test(_, ...) = <enum>`
+  if (auto patternElt =
+          locator->getLastElementAs<LocatorPathElt::PatternMatch>()) {
+    SmallString<32> argumentsScratch;
+    SmallString<32> fixItScratch;
+    auto diag =
+        emitDiagnostic(diag::missing_patterns_in_enum_associated_value_match,
+                       formatNewArgumentsForDiagnostic(argumentsScratch),
+                       SynthesizedArgs.size() > 1);
+
+    auto *pattern = patternElt->getPattern();
+    if (auto *eltPattern = dyn_cast<EnumElementPattern>(pattern)) {
+      if (auto *tuplePattern =
+              dyn_cast_or_null<TuplePattern>(eltPattern->getSubPattern())) {
+        diag.fixItInsert(
+            tuplePattern->getRParenLoc(),
+            formFixIt(fixItScratch, /*needsParens=*/false,
+                      /*forNonEmpty=*/tuplePattern->getNumElements() > 0));
+      }
+    }
+
     return true;
   }
 
@@ -5322,52 +5695,25 @@ bool MissingArgumentsFailure::diagnoseAsError() {
   // a diagnostic which lists all of them and a fix-it
   // to add arguments at appropriate positions.
 
-  SmallString<32> diagnostic;
-  llvm::raw_svector_ostream arguments(diagnostic);
+  {
+    SmallString<32> argumentsScratch;
+    SmallString<32> fixItScratch;
+    auto paramContext = getParameterContextForDiag(getRawAnchor());
+    auto diag =
+        emitDiagnostic(diag::missing_arguments_in_call,
+                       formatNewArgumentsForDiagnostic(argumentsScratch),
+                       static_cast<unsigned>(paramContext));
 
-  interleave(
-      SynthesizedArgs,
-      [&](const SynthesizedArg &e) {
-        const auto paramIdx = e.paramIdx;
-        const auto &arg = e.param;
+    auto callInfo = getCallInfo(anchor);
+    auto *args = callInfo ? callInfo->second : nullptr;
 
-        if (arg.hasLabel()) {
-          arguments << "'" << arg.getLabel().str() << "'";
-        } else {
-          arguments << "#" << (paramIdx + 1);
-        }
-      },
-      [&] { arguments << ", "; });
-
-  auto paramContext = getParameterContextForDiag(getRawAnchor());
-  auto diag = emitDiagnostic(
-      diag::missing_arguments_in_call, arguments.str(),
-      static_cast<unsigned>(paramContext));
-
-  auto callInfo = getCallInfo(anchor);
-  auto *args = callInfo ? callInfo->second : nullptr;
-
-  // TODO(diagnostics): We should be able to suggest this fix-it
-  // unconditionally.
-  SmallString<32> scratch;
-  llvm::raw_svector_ostream fixIt(scratch);
-  auto appendMissingArgsToFix = [&]() {
-    interleave(
-        SynthesizedArgs,
-        [&](const SynthesizedArg &arg) {
-          forFixIt(fixIt, arg.param);
-        },
-        [&] { fixIt << ", "; });
-  };
-
-  if (args && args->empty() && !args->isImplicit()) {
-    appendMissingArgsToFix();
-    diag.fixItInsertAfter(args->getLParenLoc(), fixIt.str());
-  } else if (isExpr<MacroExpansionExpr>(getRawAnchor())) {
-    fixIt << "(";
-    appendMissingArgsToFix();
-    fixIt << ")";
-    diag.fixItInsertAfter(getRawAnchor().getEndLoc(), fixIt.str());
+    // TODO(diagnostics): We should be able to suggest this fix-it
+    // unconditionally.
+    if (args && args->empty()) {
+      diag.fixItInsertAfter(args->isImplicit() ? getRawAnchor().getEndLoc()
+                                               : args->getLParenLoc(),
+                            formFixIt(fixItScratch, args->isImplicit()));
+    }
   }
 
   if (auto selectedOverload = getCalleeOverloadChoiceIfAvailable(locator)) {
@@ -5559,15 +5905,17 @@ bool MissingArgumentsFailure::diagnoseClosure(const ClosureExpr *closure) {
   auto *locator = getLocator();
   if (locator->isForContextualType()) {
     if (auto contextualType = getContextualType(locator->getAnchor())) {
-      funcType = contextualType->getAs<FunctionType>();
+      funcType = resolveType(contextualType)->getAs<FunctionType>();
     }
   } else if (auto info = getFunctionArgApplyInfo(locator)) {
-    auto paramType = info->getParamType();
+    auto paramType = resolveType(info->getParamType());
     // Drop a single layer of optionality because argument could get injected
     // into optional and that doesn't contribute to the problem.
     if (auto objectType = paramType->getOptionalObjectType())
       paramType = objectType;
     funcType = paramType->getAs<FunctionType>();
+  } else if (locator->directlyAt<ClosureExpr>()) {
+    funcType = getType(getRawAnchor())->castTo<FunctionType>();
   } else if (locator->isLastElement<LocatorPathElt::ClosureResult>() ||
              locator->isLastElement<LocatorPathElt::ClosureBody>()) {
     // Based on the locator we know this is something like this:
@@ -5581,8 +5929,13 @@ bool MissingArgumentsFailure::diagnoseClosure(const ClosureExpr *closure) {
   if (!funcType)
     return false;
 
+  return diagnoseClosure(closure, funcType);
+}
+
+bool MissingArgumentsFailure::diagnoseClosure(const ClosureExpr *closure,
+                                              FunctionType *expectedType) {
   unsigned numSynthesized = SynthesizedArgs.size();
-  auto diff = funcType->getNumParams() - numSynthesized;
+  auto diff = expectedType->getNumParams() - numSynthesized;
 
   // If the closure didn't specify any arguments and it is in a context that
   // needs some, produce a fixit to turn "{...}" into "{ _,_ in ...}".
@@ -5592,10 +5945,10 @@ bool MissingArgumentsFailure::diagnoseClosure(const ClosureExpr *closure) {
                          diag::closure_argument_list_missing, numSynthesized);
 
     std::string fixText; // Let's provide fixits for up to 10 args.
-    if (funcType->getNumParams() <= 10) {
+    if (expectedType->getNumParams() <= 10) {
       fixText += " ";
       interleave(
-          funcType->getParams(),
+          expectedType->getParams(),
           [&fixText](const AnyFunctionType::Param &param) {
             if (param.hasLabel()) {
               fixText += param.getLabel().str();
@@ -5629,9 +5982,9 @@ bool MissingArgumentsFailure::diagnoseClosure(const ClosureExpr *closure) {
       std::all_of(params->begin(), params->end(),
                   [](ParamDecl *param) { return !param->hasName(); });
 
-  auto diag = emitDiagnosticAt(
-      params->getStartLoc(), diag::closure_argument_list_tuple,
-      resolveType(funcType), funcType->getNumParams(), diff, diff == 1);
+  auto diag = emitDiagnosticAt(params->getStartLoc(),
+                               diag::closure_argument_list_tuple, expectedType,
+                               expectedType->getNumParams(), diff, diff == 1);
 
   // If the number of parameters is less than number of inferred
   // let's try to suggest a fix-it with the rest of the missing parameters.
@@ -6027,6 +6380,17 @@ bool OutOfOrderArgumentFailure::diagnoseAsError() {
   auto firstRange = argRange(ArgIdx, first);
   auto secondRange = argRange(PrevArgIdx, second);
 
+  // A highlighted range has to cover a whole syntax node in order to be
+  // rendered, and a label together with its expression is not one: the syntax
+  // node for a labeled argument also covers its trailing comma. Highlight the
+  // label on its own, which is what this diagnostic is about anyway, and fall
+  // back to the expression for an unlabeled argument.
+  auto argHighlight = [&](unsigned argIdx, Identifier label) -> SourceRange {
+    if (!label.empty())
+      return SourceRange(args->getLabelLoc(argIdx));
+    return args->getExpr(argIdx)->getSourceRange();
+  };
+
   SourceLoc diagLoc = firstRange.Start;
 
   auto addFixIts = [&](InFlightDiagnostic diag) {
@@ -6039,7 +6403,8 @@ bool OutOfOrderArgumentFailure::diagnoseAsError() {
         !SM.rangeContains(argsRange, secondRange))
       return;
 
-    diag.highlight(firstRange).highlight(secondRange);
+    diag.highlight(argHighlight(ArgIdx, first))
+        .highlight(argHighlight(PrevArgIdx, second));
 
     // Move the misplaced argument by removing it from one location and
     // inserting it in another location. To maintain argument comma
@@ -6097,6 +6462,38 @@ bool OutOfOrderArgumentFailure::diagnoseAsError() {
     addFixIts(emitDiagnosticAt(diagLoc, diag::argument_out_of_order_named_named,
                                first, second));
   }
+  return true;
+}
+
+bool OutOfOrderArgumentFailure::diagnoseAsNote() {
+  auto overload = getCalleeOverloadChoiceIfAvailable(getLocator());
+  if (!(overload && overload->choice.isDecl()))
+    return false;
+
+  auto *argList = getArgumentListFor(getLocator());
+  if (!argList)
+    return false;
+
+  auto first = argList->getLabel(ArgIdx);
+  auto second = argList->getLabel(PrevArgIdx);
+
+  if (first.nonempty() && second.nonempty()) {
+    emitDiagnosticAt(overload->choice.getDecl(),
+                     diag::argument_out_of_order_note_named, first, second);
+  } else if (first.empty() && second.empty()) {
+    emitDiagnosticAt(overload->choice.getDecl(),
+                     diag::argument_out_of_order_note_unnamed, ArgIdx + 1,
+                     PrevArgIdx + 1);
+  } else if (first.empty()) {
+    emitDiagnosticAt(overload->choice.getDecl(),
+                     diag::argument_out_of_order_note_unnamed_named, ArgIdx + 1,
+                     second);
+  } else {
+    emitDiagnosticAt(overload->choice.getDecl(),
+                     diag::argument_out_of_order_note_named_unnamed, first,
+                     PrevArgIdx + 1);
+  }
+
   return true;
 }
 
@@ -6218,7 +6615,7 @@ bool ExtraneousArgumentsFailure::diagnoseAsError() {
       auto paramContext = getParameterContextForDiag(getRawAnchor());
       emitDiagnostic(diag::extra_argument_to_nullary_call,
                      static_cast<unsigned>(paramContext))
-          .highlight(args->getSourceRange())
+          .highlight(getRawAnchor().getSourceRange())
           .fixItRemove(args->getSourceRange());
       return true;
     }
@@ -6268,8 +6665,8 @@ bool ExtraneousArgumentsFailure::diagnoseAsNote() {
                      (numArgs == 1));
   } else {
     emitDiagnosticAt(decl, diag::candidate_with_extraneous_args,
-                     overload->adjustedOpenedType, numArgs, ContextualType,
-                     ContextualType->getNumParams());
+                     resolveType(overload->adjustedOpenedType), numArgs,
+                     ContextualType, ContextualType->getNumParams());
   }
   return true;
 }
@@ -6286,7 +6683,7 @@ bool ExtraneousArgumentsFailure::diagnoseSingleExtraArgument() const {
     if (TE && getType(TE)->getMetatypeInstanceType()->isVoid()) {
       emitDiagnosticAt(call->getLoc(), diag::extra_argument_to_nullary_call,
                        static_cast<unsigned>(paramContext))
-          .highlight(call->getArgs()->getSourceRange());
+          .highlight(call->getSourceRange());
       return true;
     }
   }
@@ -6314,16 +6711,16 @@ bool ExtraneousArgumentsFailure::diagnoseSingleExtraArgument() const {
     } else {
       emitDiagnosticAt(loc, diag::extra_argument_to_nullary_call,
                        static_cast<unsigned>(paramContext))
-          .highlight(arguments->getSourceRange());
+          .highlight(getRawAnchor().getSourceRange());
     }
   } else if (argument.hasLabel()) {
     emitDiagnosticAt(loc, diag::extra_argument_named, argument.getLabel(),
                      static_cast<unsigned>(paramContext))
-        .highlight(arguments->getSourceRange());
+        .highlight(getRawAnchor().getSourceRange());
   } else {
     emitDiagnosticAt(loc, diag::extra_argument_positional,
                      static_cast<unsigned>(paramContext))
-        .highlight(arguments->getSourceRange());
+        .highlight(getRawAnchor().getSourceRange());
   }
   return true;
 }
@@ -6364,7 +6761,14 @@ bool InaccessibleMemberFailure::diagnoseAsError() {
 
   auto loc = nameLoc.isValid() ? nameLoc.getStartLoc() : ::getLoc(anchor);
   auto accessLevel = Member->getFormalAccessScope().accessLevelForDiagnostics();
-  if (auto *CD = dyn_cast<ConstructorDecl>(Member)) {
+  if (accessLevel == AccessLevel::Internal &&
+      isHiddenCArrayProjection(Member)) {
+    // This is a C array projection that isn't visible in the current mode.
+    // (Hidden projections are limited to `internal`, so a member that's
+    // inaccessible for another reason, like `private` in C++, isn't one.)
+    emitDiagnosticAt(loc, diag::candidate_inaccessible_c_array, Member)
+        .highlight(nameLoc.getSourceRange());
+  } else if (auto *CD = dyn_cast<ConstructorDecl>(Member)) {
     emitDiagnosticAt(loc, diag::init_candidate_inaccessible,
                      CD->getResultInterfaceType(), accessLevel)
         .highlight(nameLoc.getSourceRange());
@@ -6507,6 +6911,16 @@ bool InvalidStaticMemberRefInKeyPath::diagnoseAsError() {
   return true;
 }
 
+bool InvalidProtocolMetatypeStaticMemberRefInKeyPath::diagnoseAsError() {
+  auto baseType = BaseType;
+  if (auto *metatype = baseType->getAs<AnyMetatypeType>())
+    baseType = metatype->getInstanceType();
+
+  emitDiagnostic(diag::expr_keypath_protocol_metatype_static_member,
+                 DeclNameRef(getMember()->getName()), baseType);
+  return true;
+}
+
 bool UnsupportedStaticMemberRefInKeyPath::diagnoseAsError() {
   auto *member = getMember();
   auto *module = member->getDeclContext()->getParentModule();
@@ -6633,6 +7047,16 @@ bool InvalidPackExpansion::diagnoseAsError() {
     if (auto argInfo = getFunctionArgApplyInfo(locator)) {
       emitDiagnostic(diag::invalid_expansion_argument,
                      argInfo->getParamInterfaceType());
+      // If the pack expansion is being passed to a param that expects a tuple
+      // containing a pack, note this and add a fix-it.
+      if (auto tuple = argInfo->getParamInterfaceType()->getAs<TupleType>()) {
+        if (containsPackExpansionType(tuple)) {
+          auto range = getSourceRange();
+          emitDiagnostic(diag::did_you_mean_tuple_pack_expansion)
+              .fixItInsert(range.Start, "(")
+              .fixItInsertAfter(range.End, ")");
+        }
+      }
       return true;
     }
   }
@@ -6961,7 +7385,7 @@ void MissingGenericArgumentsFailure::emitGenericSignatureNote(
     return (type == params.end()) ? Type() : type->second;
   };
 
-  auto baseType = anchor.dyn_cast<TypeRepr *>();
+  auto baseType = dyn_cast<TypeRepr *>(anchor);
   if (!baseType)
     return;
 
@@ -7061,7 +7485,7 @@ bool MissingGenericArgumentsFailure::findArgumentLocations(
 }
 
 SourceLoc SkipUnhandledConstructInResultBuilderFailure::getLoc() const {
-  if (auto stmt = unhandled.dyn_cast<Stmt *>())
+  if (auto stmt = dyn_cast<Stmt *>(unhandled))
     return stmt->getStartLoc();
 
   return cast<Decl *>(unhandled)->getLoc();
@@ -7150,13 +7574,13 @@ bool SkipUnhandledConstructInResultBuilderFailure::diagnoseStorage(
 void SkipUnhandledConstructInResultBuilderFailure::diagnosePrimary(
     bool asNote) {
 
-  if (auto *decl = unhandled.dyn_cast<Decl *>()) {
+  if (auto *decl = dyn_cast<Decl *>(unhandled)) {
     auto *PB = dyn_cast<PatternBindingDecl>(decl);
     if (PB && diagnosePatternBinding(PB))
       return;
   }
 
-  if (auto stmt = unhandled.dyn_cast<Stmt *>()) {
+  if (auto stmt = dyn_cast<Stmt *>(unhandled)) {
     emitDiagnostic(asNote ? diag::note_result_builder_control_flow
                           : diag::result_builder_control_flow,
                    builder->getName());
@@ -7231,7 +7655,7 @@ bool SkipUnhandledConstructInResultBuilderFailure::diagnoseAsError() {
   // Following errors are already diagnosed:
   //  - brace statement - error related to absence of appropriate buildBlock
   //  - switch/case statements - empty body
-  if (auto *stmt = unhandled.dyn_cast<Stmt *>()) {
+  if (auto *stmt = dyn_cast<Stmt *>(unhandled)) {
     if (isa<BraceStmt>(stmt))
       return true;
 
@@ -7353,7 +7777,7 @@ bool InvalidTupleSplatWithSingleParameterFailure::diagnoseAsError() {
                                                    args->getLabelLoc(0));
   }
 
-  diagnostic.highlight(args->getSourceRange())
+  diagnostic.highlight(getRawAnchor().getSourceRange())
       .fixItInsertAfter(newLeftParenLoc, "(")
       .fixItInsert(args->getEndLoc(), ")");
 
@@ -7396,6 +7820,31 @@ bool AsyncFunctionConversionFailure::diagnoseAsError() {
 
   emitDiagnostic(diag::async_functiontype_mismatch, getFromType(),
                  getToType());
+  return true;
+}
+
+bool ConversionBetweenFunctionsWithDifferentExecutionSemantics::
+    diagnoseAsError() {
+  auto getSemantics = [](Type type) -> std::optional<ExecutionSemantics> {
+    if (auto *fnType = type->getAs<FunctionType>())
+      return fnType->getExecutionSemantics();
+    return std::nullopt;
+  };
+
+  // Usually the source has the execution semantics. When the constraint
+  // requires the two types to be equal, only the destination might.
+  if (auto semantics = getSemantics(getFromType())) {
+    emitDiagnostic(diag::execution_semantics_function_type_mismatch,
+                   getExecutionSemanticsAttrSpelling(*semantics), getFromType(),
+                   getToType());
+    return true;
+  }
+
+  emitDiagnostic(
+      diag::execution_semantics_function_type_mismatch_to, getFromType(),
+      getExecutionSemanticsAttrSpelling(
+          getSemantics(getToType()).value_or(ExecutionSemantics::AtMostOnce)),
+      getToType());
   return true;
 }
 
@@ -7498,6 +7947,35 @@ void InOutConversionFailure::fixItChangeArgumentType() const {
       .fixItReplaceChars(startLoc, endLoc, scratch);
 }
 
+std::optional<FunctionArgApplyInfo>
+ArgumentMismatchFailure::buildInfo(const Solution &solution,
+                                   ConstraintLocator *locator) {
+  auto info = solution.getFunctionArgApplyInfo(locator);
+  if (!info) {
+    auto path = locator->getPath();
+    auto iter = path.rbegin();
+    if (locator->findLast<LocatorPathElt::ApplyArgument>(iter)) {
+      auto *newLoc = solution.getConstraintLocator(
+          locator->getAnchor(), path.drop_back(iter - path.rbegin()));
+      if (hasFixFor(solution, newLoc, FixKind::AddMissingArguments))
+        return std::nullopt;
+    }
+    ABORT("expected function arg apply info for apply argument locator");
+  }
+  return info;
+}
+
+std::optional<ArgumentMismatchFailure>
+ArgumentMismatchFailure::create(const Solution &solution, Type argType,
+                                Type paramType, ConstraintLocator *locator,
+                                FixBehavior fixBehavior) {
+  auto info = buildInfo(solution, locator);
+  if (!info)
+    return std::nullopt;
+  return ArgumentMismatchFailure(solution, argType, paramType, locator,
+                                 info.value(), fixBehavior);
+}
+
 bool ArgumentMismatchFailure::diagnoseAsError() {
   const auto paramType = getToType();
 
@@ -7539,12 +8017,15 @@ bool ArgumentMismatchFailure::diagnoseAsError() {
   if (diagnoseKeyPathAsFunctionResultMismatch())
     return true;
 
+  if (diagnoseInOutToPointerInSubscript())
+    return true;
+
   auto argType = getFromType();
 
   // Unresolved key path argument requires a tailored diagnostic
   // that doesn't mention a fallback type - `KeyPath<_, _>`.
   if (argType->isKeyPath() && !paramType->isKnownKeyPathType()) {
-    auto keyPathTy = argType->castTo<BoundGenericType>();
+    auto keyPathTy = argType->castTo<NominalType>();
     auto rootTy = keyPathTy->getGenericArgs()[0];
     if (rootTy->isBareErrorType()) {
       emitDiagnostic(diag::cannot_convert_unresolved_key_path_argument_value,
@@ -7879,6 +8360,29 @@ bool ArgumentMismatchFailure::diagnoseAttemptedRegexBuilder() const {
   return true;
 }
 
+bool ArgumentMismatchFailure::diagnoseInOutToPointerInSubscript() const {
+  // Only for `&x` passed where a pointer is expected.
+  auto *argExpr = getAsExpr(getAnchor());
+  if (!argExpr || !argExpr->isSemanticallyInOutExpr())
+    return false;
+
+  PointerTypeKind pointerKind;
+  if (!getToType()->lookThroughAllOptionalTypes()->getAnyPointerElementType(
+          pointerKind))
+    return false;
+
+  // The implicit inout-to-pointer conversion deliberately does not apply to
+  // subscript arguments; `inout` there means the index takes the exclusive
+  // access itself. See `matchTypes` in CSSimplify.cpp.
+  auto overload = getCalleeOverloadChoiceIfAvailable(getLocator());
+  if (!overload || !overload->choice.isDecl() ||
+      !isa<SubscriptDecl>(overload->choice.getDecl()))
+    return false;
+
+  emitDiagnostic(diag::cannot_pass_inout_arg_to_subscript);
+  return true;
+}
+
 bool ArgumentMismatchFailure::diagnoseClosureMismatch() const {
   if (!isExpr<ClosureExpr>(getAnchor()))
     return false;
@@ -7887,8 +8391,7 @@ bool ArgumentMismatchFailure::diagnoseClosureMismatch() const {
   if (paramType->lookThroughAllOptionalTypes()->is<AnyFunctionType>())
     return false;
 
-  emitDiagnostic(diag::closure_bad_param, paramType,
-                 Info.isTrailingClosure())
+  emitDiagnostic(diag::closure_bad_param, paramType, Info.isTrailingClosure())
       .highlight(getSourceRange());
 
   if (auto overload = getCalleeOverloadChoiceIfAvailable(getLocator())) {
@@ -7911,7 +8414,7 @@ bool ArgumentMismatchFailure::diagnoseKeyPathAsFunctionResultMismatch() const {
   if (!argType->isKnownKeyPathType())
     return false;
 
-  auto kpType = argType->castTo<BoundGenericType>();
+  auto kpType = argType->castTo<NominalType>();
   auto kpRootType = kpType->getGenericArgs()[0];
   auto kpValueType = kpType->getGenericArgs()[1];
 
@@ -7996,6 +8499,20 @@ bool ExtraneousCallFailure::diagnoseAsError() {
       emitDiagnostic(diag::cannot_call_non_function_value, getType(anchor));
   removeParensFixIt(diagnostic);
   return true;
+}
+
+std::optional<NonEphemeralConversionFailure>
+NonEphemeralConversionFailure::create(const Solution &solution,
+                                      ConstraintLocator *locator, Type fromType,
+                                      Type toType,
+                                      ConversionRestrictionKind conversionKind,
+                                      FixBehavior fixBehavior) {
+  auto info = ArgumentMismatchFailure::buildInfo(solution, locator);
+  if (!info)
+    return std::nullopt;
+  return NonEphemeralConversionFailure(solution, locator, info.value(),
+                                       fromType, toType, conversionKind,
+                                       fixBehavior);
 }
 
 void NonEphemeralConversionFailure::emitSuggestionNotes() const {
@@ -8198,7 +8715,7 @@ bool SendingMismatchFailure::diagnoseAsError() {
 bool SendingMismatchFailure::diagnoseArgFailure() {
   emitDiagnostic(diag::sending_function_wrong_sending, getFromType(),
                  getToType())
-      .warnUntilLanguageMode(6);
+      .warnUntilLanguageMode(LanguageMode::v6);
   emitDiagnostic(diag::sending_function_param_with_sending_param_note);
   return true;
 }
@@ -8206,7 +8723,7 @@ bool SendingMismatchFailure::diagnoseArgFailure() {
 bool SendingMismatchFailure::diagnoseResultFailure() {
   emitDiagnostic(diag::sending_function_wrong_sending, getFromType(),
                  getToType())
-      .warnUntilLanguageMode(6);
+      .warnUntilLanguageMode(LanguageMode::v6);
   emitDiagnostic(diag::sending_function_result_with_sending_param_note);
   return true;
 }
@@ -8594,8 +9111,8 @@ bool KeyPathRootTypeMismatchFailure::diagnoseAsError() {
 
 bool MultiArgFuncKeyPathFailure::diagnoseAsError() {
   // Diagnose use a keypath where a function with multiple arguments is expected
-  emitDiagnostic(diag::expr_keypath_multiparam_func_conversion,
-                 resolveType(functionType));
+  emitDiagnostic(diag::expr_keypath_wrong_param_func_conversion,
+                 resolveType(functionType), resolveType(expectedType));
   return true;
 }
 
@@ -8787,15 +9304,15 @@ SourceLoc MissingOptionalUnwrapKeyPathFailure::getLoc() const {
 }
 
 bool TrailingClosureRequiresExplicitLabel::diagnoseAsError() {
-  auto argInfo = *getFunctionArgApplyInfo(getLocator());
+  auto argInfo = getFunctionArgApplyInfo(getLocator());
 
   {
     auto diagnostic = emitDiagnostic(
-        diag::unlabeled_trailing_closure_deprecated, argInfo.getParamLabel());
-    fixIt(diagnostic, argInfo);
+        diag::unlabeled_trailing_closure_deprecated, argInfo->getParamLabel());
+    fixIt(diagnostic, *argInfo);
   }
 
-  if (auto *callee = argInfo.getCallee()) {
+  if (auto *callee = argInfo->getCallee()) {
     emitDiagnosticAt(callee, diag::decl_declared_here, callee);
   }
 
@@ -9435,8 +9952,8 @@ bool CheckedCastToUnrelatedFailure::diagnoseAsError() {
 }
 
 bool InvalidWeakAttributeUse::diagnoseAsError() {
-  auto *pattern =
-      dyn_cast_or_null<NamedPattern>(getAnchor().dyn_cast<Pattern *>());
+  auto *pattern = dyn_cast_or_null<NamedPattern>(
+      dyn_cast_if_present<Pattern *>(getAnchor()));
   if (!pattern)
     return false;
 
@@ -9461,7 +9978,7 @@ bool InvalidWeakAttributeUse::diagnoseAsError() {
 bool TupleLabelMismatchWarning::diagnoseAsError() {
   emitDiagnostic(diag::tuple_label_mismatch, getFromType(), getToType())
       .highlight(getSourceRange())
-      .warnUntilFutureLanguageMode();
+      .warnUntilLanguageMode(LanguageMode::future);
   return true;
 }
 
@@ -9696,6 +10213,12 @@ bool OutOfPlaceThenStmtFailure::diagnoseAsError() {
   return true;
 }
 
+bool NonExactlyOnceDeinitArgumentFailure::diagnoseAsError() {
+  emitDiagnostic(diag::without_actually_deiniting_requires_exactly_once,
+                 ArgType);
+  return true;
+}
+
 bool InvalidTypeSpecializationArity::diagnoseAsError() {
   diagnoseInvalidGenericArguments(getLoc(), D,
                                   NumArgs, NumParams,
@@ -9710,7 +10233,10 @@ bool InvalidTypeAsKeyPathSubscriptIndex::diagnoseAsError() {
 }
 
 bool IncorrectInlineArrayLiteralCount::diagnoseAsError() {
-  emitDiagnostic(diag::inlinearray_literal_incorrect_count, lhsCount, rhsCount);
+  SmallString<20> expectedCount;
+  lhsCount->getValue().toStringSigned(expectedCount);
+  emitDiagnostic(diag::inlinearray_literal_incorrect_count, expectedCount,
+                 rhsCount);
   return true;
 }
 
@@ -9732,6 +10258,22 @@ bool DisallowedIsolatedConformance::diagnoseAsError() {
 
   if (auto *decl = selectedOverload->choice.getDeclOrNull()) {
     emitDiagnosticAt(decl, diag::decl_declared_here, decl);
+  }
+
+  return true;
+}
+
+bool NonClassBaseInDynamicMemberLookup::diagnoseAsError() {
+  emitDiagnostic(diag::keypath_dynamic_member_lookup_expects_class_base,
+                 BaseType, Member);
+
+  auto *loc = getLocator();
+  auto *memberLoc =
+      getConstraintLocator(loc->getAnchor(), loc->getPath().drop_back());
+
+  if (auto overload = getCalleeOverloadChoiceIfAvailable(memberLoc)) {
+    emitDiagnostic(diag::keypath_dynamic_member_lookup_expects_class_base_note,
+                   overload->choice.getBaseType());
   }
 
   return true;

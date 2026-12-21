@@ -1,8 +1,9 @@
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import sys
-from typing import List, Any, Optional, Dict, Set, Tuple
+from typing import List, Any, Iterator, Optional, Dict, Set, Tuple
 
 from .runner_arguments import RunnerArguments
 
@@ -57,11 +58,12 @@ class Git:
     ) -> Tuple[str, int, List[str]]:
         command = Git._build_command(args)
         output = ""
+        stderr_output = ""
         try:
             result = subprocess.run(
                 command,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
+                stderr=subprocess.PIPE,
                 universal_newlines=True,
                 encoding="utf-8",
                 env=env,
@@ -69,8 +71,9 @@ class Git:
                 **kwargs,
             )
             output = result.stdout
+            stderr_output = result.stderr
             if echo:
-                Git._echo_command(command, output, env, prefix)
+                Git._echo_command(command, output + stderr_output, env, prefix)
             if not allow_non_zero_exit:
                 result.check_returncode()
         except subprocess.CalledProcessError as e:
@@ -79,7 +82,7 @@ class Git:
                     f"command `{command}` terminated with a non-zero exit "
                     f"status {str(e.returncode)}, aborting"
                 )
-            raise GitException(e.returncode, command, repo_path.name, output)
+            raise GitException(e.returncode, command, repo_path.name, output + stderr_output)
         except OSError as e:
             if fatal:
                 sys.exit(
@@ -121,6 +124,23 @@ class Git:
     def _quote_command(command: List[Any]) -> str:
         return " ".join(Git._quote(arg) for arg in command)
 
+    @staticmethod
+    def is_shallow(*, repo_path: Path) -> bool:
+        """
+        Returns whether a repository is shallow.
+
+        Args:
+            repo_path (Path): The path to the repository.
+
+        Returns:
+            bool: A Boolean value indicating whether the repository is shallow.
+        """
+
+        is_shallow_output, _, _ = Git.run(
+            repo_path, ["rev-parse", "--is-shallow-repository"],
+        )
+        return is_shallow_output.strip() == "true"
+
 
 def is_git_repository(path: Path) -> bool:
     """Returns whether a Path object is a Git repository.
@@ -136,6 +156,21 @@ def is_git_repository(path: Path) -> bool:
         return False
     git_dir_path = path.joinpath(".git")
     return git_dir_path.exists() and git_dir_path.is_dir()
+
+
+def iter_git_repositories(source_root: Path) -> Iterator[Path]:
+    """Yields the path of each Git repository in a source root directory.
+
+    Args:
+        source_root (Path): The directory to scan for Git repositories.
+
+    Yields:
+        Path: The path to each immediate subdirectory that is a Git repository.
+    """
+
+    for path in source_root.iterdir():
+        if is_git_repository(path):
+            yield path
 
 
 def is_any_repository_locked(pool_args: List[RunnerArguments]) -> Set[str]:
@@ -162,3 +197,7 @@ def is_any_repository_locked(pool_args: List[RunnerArguments]) -> Set[str]:
             if file.suffix == ".lock":
                 locked_repositories.add(repo_name)
     return locked_repositories
+
+def is_commit_hash(ref: str):
+    """Check if ref looks like a commit hash"""
+    return bool(re.match(r'^[0-9a-f]{7,40}$', ref, re.IGNORECASE))

@@ -18,21 +18,24 @@
 #endif
 
 #include "swift/AST/Attr.h"
-#include "swift/AST/SemanticAttrs.h"
+#include "swift/AST/Decl.h"
+#include "swift/AST/Expr.h"
+#include "swift/AST/Stmt.h"
 #include "swift/Basic/Assertions.h"
-#include "swift/SIL/SILContext.h"
-#include "swift/SIL/SILCloner.h"
-#include "swift/SIL/TypeSubstCloner.h"
 #include "swift/SIL/MemAccessUtils.h"
 #include "swift/SIL/OwnershipUtils.h"
 #include "swift/SIL/ParseTestSpecification.h"
 #include "swift/SIL/SILBuilder.h"
+#include "swift/SIL/SILCloner.h"
+#include "swift/SIL/SILContext.h"
 #include "swift/SIL/SILGlobalVariable.h"
+#include "swift/SIL/SILMoveOnlyDeinit.h"
 #include "swift/SIL/SILNode.h"
 #include "swift/SIL/Test.h"
-#include <string>
+#include "swift/SIL/TypeSubstCloner.h"
 #include <cstring>
 #include <stdio.h>
+#include <string>
 
 using namespace swift;
 
@@ -47,6 +50,11 @@ SwiftMetatype nodeMetatypes[(unsigned)SILNodeKind::Last_SILNode + 1];
 
 bool swiftModulesInitialized() {
   return nodeMetatypesInitialized;
+}
+
+bool SubstitutionMap_isGrowing(BridgedSubstitutionMap subs,
+                               BridgedSubstitutionMap comparedTo) {
+  return growingSubstitutions(comparedTo.unbridged(), subs.unbridged());
 }
 
 // Does return null if initializeSwiftModules() is never called.
@@ -209,12 +217,43 @@ BridgedOwnedString BridgedFunction::getDebugDescription() const {
   return BridgedOwnedString(str);
 }
 
+/// Returns the source range of the body of \p fn, if it has one.
+static SourceRange getBodySourceRange(const SILFunction *fn) {
+  auto loc = fn->getLocation();
+  if (auto *afd = loc.getAsASTNode<AbstractFunctionDecl>())
+    return afd->getBodySourceRange();
+  if (auto *closure = loc.getAsASTNode<AbstractClosureExpr>())
+    if (auto *body = closure->getBody())
+      return body->getSourceRange();
+  return loc.getSourceRange();
+}
+
+static bool isInRange(const SILFunction *fn, SourceRange range, SourceLoc loc) {
+  return loc.isValid() &&
+         (range.isInvalid() ||
+          fn->getASTContext().SourceMgr.containsLoc(range, loc));
+}
+
+bool BridgedFunction::isInSourceRange(swift::SourceLoc loc) const {
+  auto *fn = getFunction();
+  return isInRange(fn, fn->getLocation().getSourceRange(), loc);
+}
+
+bool BridgedFunction::isInBodySourceRange(swift::SourceLoc loc) const {
+  auto *fn = getFunction();
+  return isInRange(fn, getBodySourceRange(fn), loc);
+}
+
+swift::SourceLoc BridgedFunction::getBodyEndLoc() const {
+  return getBodySourceRange(getFunction()).End;
+}
+
 BridgedSubstitutionMap BridgedFunction::getMethodSubstitutions(BridgedSubstitutionMap contextSubstitutions,
                                                                BridgedCanType selfType) const {
   swift::SILFunction *f = getFunction();
   swift::GenericSignature genericSig = f->getLoweredFunctionType()->getInvocationGenericSignature();
 
-  if (!genericSig || genericSig->areAllParamsConcrete())
+  if (!genericSig.isEffectivelyGeneric())
     return swift::SubstitutionMap();
 
   SubstitutionMap contextSubs = contextSubstitutions.unbridged();
@@ -248,6 +287,149 @@ BridgedSubstitutionMap BridgedFunction::getMethodSubstitutions(BridgedSubstituti
   return swift::SubstitutionMap::get(genericSig,
                                      swift::QuerySubstitutionMap{contextSubs},
                                      swift::LookUpConformanceInModule());
+}
+
+static SwiftInt getSpecializationLevelRecursive(StringRef funcName,
+                                                Demangler &parent) {
+  using namespace Demangle;
+
+  const SwiftInt maxLevel = 1000;
+
+  Demangler demangler;
+  demangler.providePreallocatedMemory(parent);
+
+  // Check for this kind of node tree:
+  //
+  // kind=Global
+  //   kind=FunctionSignatureSpecialization
+  //     kind=SpecializationPassID, index=1
+  //     kind=FunctionSignatureSpecializationParam
+  //       kind=FunctionSignatureSpecializationParamKind, index=5
+  //       kind=FunctionSignatureSpecializationParamPayload, text="..."
+  //
+  Node *root = demangler.demangleSymbol(funcName);
+  if (!root)
+    return 0;
+  if (root->getKind() != Node::Kind::Global)
+    return 0;
+  Node *funcSpec = root->getFirstChild();
+  if (!funcSpec || funcSpec->getNumChildren() < 2)
+    return 0;
+  if (funcSpec->getKind() != Node::Kind::FunctionSignatureSpecialization)
+    return 0;
+
+  // Match any function specialization. We check for constant propagation at the
+  // parameter level.
+  Node *param = funcSpec->getChild(0);
+  if (param->getKind() != Node::Kind::SpecializationPassID)
+    return maxLevel; // unrecognized format
+
+  unsigned maxParamLevel = 0;
+  for (unsigned paramIdx = 1; paramIdx < funcSpec->getNumChildren();
+       ++paramIdx) {
+    Node *param = funcSpec->getChild(paramIdx);
+    if (param->getKind() != Node::Kind::FunctionSignatureSpecializationParam)
+      return maxLevel; // unrecognized format
+
+    // A parameter is recursive if it has a kind with index and type payload
+    if (param->getNumChildren() < 2)
+      continue;
+
+    Node *kindNd = param->getChild(0);
+    if (kindNd->getKind() !=
+        Node::Kind::FunctionSignatureSpecializationParamKind) {
+      return maxLevel; // unrecognized format
+    }
+    auto kind = FunctionSigSpecializationParamKind(kindNd->getIndex());
+    if (kind != FunctionSigSpecializationParamKind::ConstantPropFunction)
+      continue;
+    Node *payload = param->getChild(1);
+    if (payload->getKind() !=
+        Node::Kind::Identifier) {
+      return maxLevel; // unrecognized format
+    }
+    // Check if the specialized function is a specialization itself.
+    unsigned paramLevel =
+        1 + getSpecializationLevelRecursive(payload->getText(), demangler);
+    if (paramLevel > maxParamLevel)
+      maxParamLevel = paramLevel;
+  }
+  return maxParamLevel;
+}
+
+SwiftInt BridgedFunction::specializationLevel() const {
+  Demangle::StackAllocatedDemangler<1024> demangler;
+  return getSpecializationLevelRecursive(getFunction()->getName(), demangler);
+}
+
+SwiftInt BridgedFunction::closureSpecializationLevel() const {
+  using namespace Demangle;
+  Demangle::StackAllocatedDemangler<1024> demangler;
+
+  // Count the function signature specializations which propagate closures:
+  //
+  // kind=Global
+  //   kind=FunctionSignatureSpecialization     // a closure specialization ...
+  //     kind=SpecializationPassID
+  //     kind=FunctionSignatureSpecializationParam
+  //       kind=FunctionSignatureSpecializationParamKind, index=5   // ClosureProp
+  //       ...
+  //   kind=FunctionSignatureSpecialization     // ... of a closure specialization
+  //     ...
+  //   kind=Function                            // ... of the original function
+  //
+  Node *root = demangler.demangleSymbol(getFunction()->getName());
+  if (!root || root->getKind() != Node::Kind::Global)
+    return 0;
+
+  SwiftInt level = 0;
+  for (Node *spec : *root) {
+    if (spec->getKind() != Node::Kind::FunctionSignatureSpecialization)
+      continue;
+    for (Node *param : *spec) {
+      if (param->getKind() != Node::Kind::FunctionSignatureSpecializationParam ||
+          param->getNumChildren() == 0)
+        continue;
+      Node *kindNd = param->getFirstChild();
+      if (kindNd->getKind() !=
+          Node::Kind::FunctionSignatureSpecializationParamKind)
+        continue;
+      auto kind = FunctionSigSpecializationParamKind(kindNd->getIndex());
+      if (kind == FunctionSigSpecializationParamKind::ClosureProp ||
+          kind == FunctionSigSpecializationParamKind::EscapingClosureProp) {
+        ++level;
+        break;
+      }
+    }
+  }
+  return level;
+}
+
+bool BridgedFunction::isAutodiffVJP() const {
+  enum class AutoDiffFunctionComponent : char { JVP = 'f', VJP = 'r' };
+
+  Demangle::Context Ctx;
+  if (auto *root = Ctx.demangleSymbolAsNode(getFunction()->getName())) {
+    if (auto *node =
+            root->findByKind(Demangle::Node::Kind::AutoDiffFunctionKind, 3)) {
+      if (node->hasIndex()) {
+        auto component = (char)node->getIndex();
+        if (component == (char)AutoDiffFunctionComponent::VJP) {
+          return true;
+        }
+      }
+    }
+  }
+
+  // Best-effort attempt to detect an explicit VJP
+  if (auto *afd = getFunction()->getDeclRef().getAbstractFunctionDecl()) {
+    if (auto *derivativeAttr = afd->getAttrs().getAttribute<DerivativeAttr>()) {
+      return derivativeAttr->getDerivativeKind() ==
+             AutoDiffDerivativeFunctionKind::VJP;
+    }
+  }
+
+  return false;
 }
 
 //===----------------------------------------------------------------------===//
@@ -459,6 +641,11 @@ BridgedOwnedString BridgedDefaultWitnessTable::getDebugDescription() const {
 static_assert(sizeof(BridgedLocation) >= sizeof(swift::SILDebugLocation),
               "BridgedLocation has wrong size");
 
+bool BridgedLocation::isReturnOrThrowStatement() const {
+  auto *stmt = getLoc().getLocation().getAsASTNode<Stmt>();
+  return stmt && isa<ReturnStmt, ThrowStmt>(stmt);
+}
+
 BridgedOwnedString BridgedLocation::getDebugDescription() const {
   std::string str;
   llvm::raw_string_ostream os(str);
@@ -495,20 +682,9 @@ BridgedOwnedString BridgedInstruction::getDebugDescription() const {
   return BridgedOwnedString(str);
 }
 
-bool BridgedInstruction::mayAccessPointer() const {
-  return ::mayAccessPointer(unbridged());
-}
-
-bool BridgedInstruction::mayLoadWeakOrUnowned() const {
-  return ::mayLoadWeakOrUnowned(unbridged());
-}
-
-bool BridgedInstruction::maySynchronize() const {
-  return ::maySynchronize(unbridged());
-}
-
-bool BridgedInstruction::mayBeDeinitBarrierNotConsideringSideEffects() const {
-  return ::mayBeDeinitBarrierNotConsideringSideEffects(unbridged());
+BridgedType
+BridgedInstruction::KeyPathInst_getStaticInstanceClassType() const {
+  return getAs<swift::KeyPathInst>()->getStaticInstanceClassType();
 }
 
 //===----------------------------------------------------------------------===//
@@ -521,7 +697,7 @@ convertCases(SILType enumTy, const void * _Nullable enumCases, SwiftInt numEnumC
   llvm::ArrayRef<BridgedCase> cases(static_cast<BridgedCase *>(enumCases),
                                     (unsigned)numEnumCases);
   llvm::SmallDenseMap<SwiftInt, swift::EnumElementDecl *> mappedElements;
-  swift::EnumDecl *enumDecl = enumTy.getEnumOrBoundGenericEnum();
+  swift::EnumDecl *enumDecl = enumTy.getEnumDecl();
   for (auto elemWithIndex : llvm::enumerate(enumDecl->getAllElements())) {
     mappedElements[elemWithIndex.index()] = elemWithIndex.value();
   }
@@ -539,6 +715,10 @@ BridgedInstruction BridgedBuilder::createSwitchEnumInst(BridgedValue enumVal, Op
                                        enumVal.getSILValue(),
                                        defaultBlock.unbridged(),
                                        convertCases(enumVal.getSILValue()->getType(), enumCases, numEnumCases))};
+}
+
+BridgedInstruction BridgedBuilder::createKilledDebugValue(BridgedSILDebugVariable var) const {
+  return {unbridged().createKilledDebugValue(regularLoc(), var.unbridge())};
 }
 
 BridgedInstruction BridgedBuilder::createSwitchEnumAddrInst(BridgedValue enumAddr,
@@ -563,6 +743,19 @@ class BridgedClonerImpl : public SILCloner<BridgedClonerImpl> {
   friend class SILCloner<BridgedClonerImpl>;
 
   bool hasFixedLocation;
+
+  /// When true, operands, successor blocks, and locations/scopes are reused
+  /// unchanged (only local archetypes registered via
+  /// `registerLocalArchetypeRemapping` are remapped). Used for cloning
+  /// instructions one at a time within the same function, as opposed to
+  /// cloning a whole region.
+  bool identityMapping = false;
+
+  /// When true, remapped types, conformances, and substitution maps have their
+  /// opaque result types replaced by their underlying types in the target
+  /// function's type expansion context.
+  bool substOpaqueArchetypes = false;
+
   union {
     SILDebugLocation fixedLocation;
     ScopeCloner scopeCloner;
@@ -576,10 +769,10 @@ public:
       hasFixedLocation(true),
       fixedLocation(ArtificialUnreachableLocation(), nullptr) {}
 
-  BridgedClonerImpl(SILInstruction *insertionPoint)
+  BridgedClonerImpl(SILInstruction *insertionPoint, SILDebugLocation loc)
     : SILCloner<BridgedClonerImpl>(*insertionPoint->getFunction()),
       hasFixedLocation(true),
-      fixedLocation(insertionPoint->getDebugLocation()) {
+      fixedLocation(loc) {
     Builder.setInsertionPoint(insertionPoint);
   }
 
@@ -588,12 +781,33 @@ public:
       hasFixedLocation(false),
       scopeCloner(ScopeCloner(emptyFunction)) {}
 
+  BridgedClonerImpl(SILFunction &function, bool identityMapping,
+                    bool substOpaqueArchetypes)
+      : SILCloner<BridgedClonerImpl>(function), hasFixedLocation(true),
+        identityMapping(identityMapping),
+        substOpaqueArchetypes(substOpaqueArchetypes),
+        fixedLocation(ArtificialUnreachableLocation(), nullptr) {}
+
+  bool shouldSubstOpaqueArchetypes() const { return substOpaqueArchetypes; }
+
   ~BridgedClonerImpl() {
     if (hasFixedLocation) {
       fixedLocation.~SILDebugLocation();
     } else {
       scopeCloner.~ScopeCloner();
     }
+  }
+
+  SILValue getMappedValue(SILValue value) {
+    if (identityMapping)
+      return value;
+    return SILCloner<BridgedClonerImpl>::getMappedValue(value);
+  }
+
+  SILBasicBlock *remapBasicBlock(SILBasicBlock *block) {
+    if (identityMapping)
+      return block;
+    return SILCloner<BridgedClonerImpl>::remapBasicBlock(block);
   }
 
   SILValue getClonedValue(SILValue v) {
@@ -608,15 +822,24 @@ public:
   }
 
   SILLocation remapLocation(SILLocation loc) {
-    if (hasFixedLocation)
-      return fixedLocation.getLocation();
-    return loc;
+    if (identityMapping || !hasFixedLocation)
+      return loc;
+    return fixedLocation.getLocation();
   }
 
   const SILDebugScope *remapScope(const SILDebugScope *DS) {
+    if (identityMapping)
+      return DS;
     if (hasFixedLocation)
       return fixedLocation.getScope();
     return scopeCloner.getOrCreateClonedScope(DS);
+  }
+
+  const SILDebugScope *remapVariableScope(const SILDebugScope *DS) {
+    // Never remap a variable to a fixed location.
+    if (hasFixedLocation)
+      return DS;
+    return remapScope(DS);
   }
 
   void postProcess(SILInstruction *Orig, SILInstruction *Cloned) {
@@ -658,14 +881,23 @@ BridgedCloner::BridgedCloner(BridgedGlobalVar var, BridgedContext context)
   context.context->notifyNewCloner();
 }
 
-BridgedCloner::BridgedCloner(BridgedInstruction inst,
+BridgedCloner::BridgedCloner(BridgedInstruction inst, BridgedLocation loc,
                              BridgedContext context)
-    : cloner(new BridgedClonerImpl(inst.unbridged())) {
+    : cloner(new BridgedClonerImpl(inst.unbridged(), loc.getLoc())) {
   context.context->notifyNewCloner();
 }
 
 BridgedCloner::BridgedCloner(BridgedFunction emptyFunction, BridgedContext context)
   : cloner(new BridgedClonerImpl(*emptyFunction.getFunction())) {
+  context.context->notifyNewCloner();
+}
+
+BridgedCloner::BridgedCloner(BridgedFunction function, BridgedContext context,
+                             bool forLocalArchetypeRemapping,
+                             bool substOpaqueArchetypes)
+    : cloner(new BridgedClonerImpl(*function.getFunction(),
+                                   forLocalArchetypeRemapping,
+                                   substOpaqueArchetypes)) {
   context.context->notifyNewCloner();
 }
 
@@ -702,6 +934,25 @@ BridgedInstruction BridgedCloner::clone(BridgedInstruction inst) const {
 void BridgedCloner::setInsertionBlockIfNotSet(BridgedBasicBlock block) const {
   if (!cloner->getBuilder().hasValidInsertionPoint())
     cloner->getBuilder().setInsertionPoint(block.unbridged());
+}
+
+void BridgedCloner::setInsertionPoint(BridgedInstruction beforeInst) const {
+  cloner->getBuilder().setInsertionPoint(beforeInst.unbridged());
+}
+
+void BridgedCloner::registerLocalArchetypeRemapping(
+    BridgedGenericEnvironment from, BridgedGenericEnvironment to) const {
+  cloner->registerLocalArchetypeRemapping(from.unbridged(), to.unbridged());
+}
+
+void BridgedCloner::registerConcreteLocalArchetypeMapping(
+    BridgedGenericEnvironment from, BridgedSubstitutionMap to) const {
+  cloner->registerConcreteLocalArchetypeMapping(from.unbridged(),
+                                                to.unbridged());
+}
+
+BridgedType BridgedCloner::getOpType(BridgedType type) const {
+  return cloner->getOpType(type.unbridged());
 }
 
 BridgedBasicBlock BridgedCloner::getClonedBasicBlock(BridgedBasicBlock originalBasicBlock) const {
@@ -760,6 +1011,22 @@ BridgedOwnedString BridgedContext::getModuleDescription() const {
 
 OptionalBridgedFunction BridgedContext::lookUpNominalDeinitFunction(BridgedDeclObj nominal)  const {
   return {context->getModule()->lookUpMoveOnlyDeinitFunction(nominal.getAs<swift::NominalTypeDecl>())};
+}
+
+OptionalBridgedFunction BridgedContext::
+lookUpSpecializedDeinitFunction(BridgedType nominalType) const {
+  auto *deinit =
+      context->getModule()->lookUpSpecializedMoveOnlyDeinit(nominalType.unbridged());
+  return {deinit ? deinit->getImplementation() : nullptr};
+}
+
+void BridgedContext::addSpecializedDeinit(BridgedType nominalType,
+                                          BridgedFunction deinitFunc) const {
+  swift::SILType nominalTy = nominalType.unbridged();
+  swift::SILMoveOnlyDeinit::create(*context->getModule(),
+                                   nominalTy.getNominalDecl(),
+                                   nominalTy, swift::IsNotSerialized,
+                                   deinitFunc.getFunction());
 }
 
 BridgedFunction BridgedContext::
@@ -933,4 +1200,8 @@ void BridgedVerifier::verifierError(BridgedStringRef message,
                                     BridgedValue atValue) {
   verificationFailure(message.unbridged(), SILValue(atValue.getSILValue()),
                       /*extraContext=*/nullptr);
+}
+
+void BridgedVerifier::verifyOwnership(BridgedValue value) {
+  SILValue(value.getSILValue()).verifyOwnership();
 }

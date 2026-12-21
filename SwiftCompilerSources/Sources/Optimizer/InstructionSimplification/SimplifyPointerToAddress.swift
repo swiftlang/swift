@@ -25,6 +25,19 @@ extension PointerToAddressInst : OnoneSimplifiable, SILCombineSimplifiable {
   }
 }
 
+extension PointerToAddressInst : DebugReconstructionBlockSimplifiable {
+  /// Folds undef, and removes redundant pairs.
+  func simplifyForDebugReconstructionBlock(_ context: SimplifyContext) {
+    if foldUndefOperands(context) {
+      return
+    }
+    // Cannot use `simplify` here, as it checks the lifetime before simplifying.
+    if let addr2Ptr = pointer as? AddressToPointerInst, addr2Ptr.address.type == type {
+      replace(with: addr2Ptr.address, context)
+    }
+  }
+}
+
 /// Remove a redundant pair of pointer-address conversions:
 /// ```
 ///   %2 = address_to_pointer %1
@@ -37,7 +50,6 @@ private func removeAddressToPointerToAddressPair(
   _ context: SimplifyContext
 ) -> Bool {
   guard let addr2Ptr = ptr2Addr.pointer as? AddressToPointerInst,
-        ptr2Addr.isStrict,
         !ptr2Addr.hasIllegalUsesAfterLifetime(of: addr2Ptr, context)
   else {
     return false
@@ -45,11 +57,14 @@ private func removeAddressToPointerToAddressPair(
 
   if ptr2Addr.type == addr2Ptr.address.type {
     ptr2Addr.replace(with: addr2Ptr.address, context)
-  } else {
+    return true
+  }
+  if ptr2Addr.isStrict {
     let cast = Builder(before: ptr2Addr, context).createUncheckedAddrCast(from: addr2Ptr.address, to: ptr2Addr.type)
     ptr2Addr.replace(with: cast, context)
+    return true
   }
-  return true
+  return false
 }
 
 /// Replace an `index_raw_pointer` with a manually computed stride with `index_addr`:
@@ -81,7 +96,8 @@ private func simplifyIndexRawPointer(of ptr2Addr: PointerToAddressInst, _ contex
   let newPtr2Addr = builder.createPointerToAddress(pointer: indexRawPtr.base, addressType: ptr2Addr.type,
                                                    isStrict: ptr2Addr.isStrict, isInvariant: ptr2Addr.isInvariant)
   let newIndex = builder.createCastIfNeeded(of: index, toIndexTypeOf: indexRawPtr)
-  let indexAddr = builder.createIndexAddr(base: newPtr2Addr, index: newIndex, needStackProtection: false)
+  let indexAddr = builder.createIndexAddr(base: newPtr2Addr, index: newIndex,
+                                          needStackProtection: false, isProjection: false)
   ptr2Addr.replace(with: indexAddr, context)
   return true
 }
@@ -208,8 +224,12 @@ private extension PointerToAddressInst {
     case .unlimitedLifetime:
       return false
     case .limitedLifetime:
-      var addressUses = AddressUses(of: self, context)
+      var addressUses = AddressUses(context)
       defer { addressUses.deinitialize() }
+      if addressUses.walkDownUses(ofAddress: self, path: UnusedWalkingPath()) == .abortWalk {
+        // We cannot reason about all uses (e.g. a reborrowed `load_borrow`), so bail conservatively.
+        return true
+      }
       return addressUses.hasUsesOutside(of: lifetimeFrontier, beginInstruction: baseAddress)
     }
   }
@@ -256,9 +276,8 @@ private extension AccessBase {
 private struct AddressUses : AddressDefUseWalker {
   var users: InstructionWorklist
 
-  init(of address: Value, _ context: SimplifyContext) {
+  init(_ context: SimplifyContext) {
     users = InstructionWorklist(context)
-    _ = walkDownUses(ofAddress: address, path: UnusedWalkingPath())
   }
 
   mutating func deinitialize() {
@@ -266,7 +285,31 @@ private struct AddressUses : AddressDefUseWalker {
   }
 
   mutating func leafUse(address: Operand, path: UnusedWalkingPath) -> WalkResult {
+    if let ia = address.instruction as? IndexAddrInst {
+      // The AddressDefUseWalker treats `index_addr` without the `[projection]` flag as leaf use.
+      return walkDownUses(ofAddress: ia, path: path)
+    }
     users.pushIfNotVisited(address.instruction)
+
+    if let apply = address.instruction as? ApplyInst, apply.functionConvention.hasAddressResult {
+      return .abortWalk
+    }
+
+    if let loadBorrow = address.instruction as? LoadBorrowInst {
+      // A `load_borrow` opens a borrow scope which borrows the memory of the address. If the address
+      // is an interior pointer into a borrowed object, that scope must be nested within the object's
+      // borrow scope. The scope can extend beyond the `load_borrow` itself, so its scope-ending
+      // `end_borrow`s are the relevant latest uses of the interior pointer and must be checked against
+      // the object's lifetime.
+      for endOperand in loadBorrow.scopeEndingOperands {
+        // A `load_borrow` can be reborrowed, in which case its scope is ended by a `br` instead of an
+        // `end_borrow`. We cannot track the reborrowed value's uses here, so bail conservatively.
+        guard let endBorrow = endOperand.instruction as? EndBorrowInst else {
+          return .abortWalk
+        }
+        users.pushIfNotVisited(endBorrow)
+      }
+    }
     return .continueWalk
   }
 

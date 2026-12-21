@@ -16,7 +16,6 @@
 //===----------------------------------------------------------------------===//
 
 #include "swift/AST/ASTContext.h"
-#include "swift/AST/ASTVisitor.h"
 #include "swift/AST/DebuggerClient.h"
 #include "swift/AST/ImportCache.h"
 #include "swift/AST/Initializer.h"
@@ -27,13 +26,10 @@
 #include "swift/AST/SourceFile.h"
 #include "swift/Basic/Assertions.h"
 #include "swift/Basic/Debug.h"
-#include "swift/Basic/STLExtras.h"
 #include "swift/Basic/SourceManager.h"
 #include "swift/Basic/Statistic.h"
 #include "swift/ClangImporter/ClangModule.h"
 #include "swift/Parse/Lexer.h"
-#include "llvm/ADT/DenseMap.h"
-#include "llvm/ADT/TinyPtrVector.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -379,7 +375,7 @@ ValueDecl *UnqualifiedLookupFactory::lookupBaseDecl(const DeclContext *baseDC) c
 
   // Previously we didn't perform the lookup of 'self' for anything outside
   // of a '[weak self]' closure, maintain that behavior until Swift 6 mode.
-  if (!Ctx.isLanguageModeAtLeast(6) && !capturesSelfWeakly)
+  if (!Ctx.isLanguageModeAtLeast(LanguageMode::v6) && !capturesSelfWeakly)
     return nullptr;
 
   auto selfDecl = ASTScope::lookupSingleLocalDecl(DC->getParentSourceFile(),
@@ -413,7 +409,7 @@ ValueDecl *UnqualifiedLookupFactory::lookupBaseDecl(const DeclContext *baseDC) c
   // In these cases, using the Swift 6 lookup behavior doesn't affect
   // how the body is type-checked, so it can be used in Swift 5 mode
   // without breaking source compatibility for non-escaping closures.
-  if (!Ctx.isLanguageModeAtLeast(6) &&
+  if (!Ctx.isLanguageModeAtLeast(LanguageMode::v6) &&
       !implicitSelfReferenceIsUnwrapped(selfDecl)) {
     return nullptr;
   }
@@ -482,31 +478,51 @@ void UnqualifiedLookupFactory::addImportedResults(const DeclContext *const dc) {
                       : ResolutionKind::Overloadable;
   auto moduleToLookIn = dc;
   if (Name.hasModuleSelector()) {
-    // FIXME: Should we look this up relative to dc?
-    // We'd need a new ResolutionKind.
-    auto moduleName = Name.getModuleSelector();
-    moduleToLookIn = dc->getASTContext().getLoadedModule(moduleName);
-    if (!moduleToLookIn && moduleName == Ctx.TheBuiltinModule->getName())
-      moduleToLookIn = Ctx.TheBuiltinModule;
+    // Perform a second lookup for the module in the module selector.
+    auto moduleOpts = options | Options(Flags::ModuleLookup) -
+      Options({ Flags::TypeLookup, Flags::MacroLookup, Flags::ABIProviding,
+                Flags::IncludeOuterResults });
+    UnqualifiedLookupDescriptor moduleDesc(
+       DeclNameRef(Name.getModuleSelector()), const_cast<DeclContext *>(dc),
+       Loc, moduleOpts);
+
+    auto modules = evaluateOrFatal(dc->getASTContext().evaluator,
+                                   UnqualifiedLookupRequest(moduleDesc));
+    moduleToLookIn = cast_or_null<ModuleDecl>(modules.getSingleTypeResult());
   }
 
   // If we didn't find the module, it obviously can't have any results.
   if (!moduleToLookIn)
     return;
 
-  auto nlOptions = NL_UnqualifiedDefault;
+  NLOptions nlOptions = NLFlags::UnqualifiedDefault;
   if (options.contains(Flags::IncludeUsableFromInline))
-    nlOptions |= NL_IncludeUsableFromInline;
+    nlOptions |= NLFlags::IncludeUsableFromInline;
   if (options.contains(Flags::ExcludeMacroExpansions))
-    nlOptions |= NL_ExcludeMacroExpansions;
+    nlOptions |= NLFlags::ExcludeMacroExpansions;
   if (options.contains(Flags::ABIProviding))
-    nlOptions |= NL_ABIProviding;
+    nlOptions |= NLFlags::ABIProviding;
   if (options.contains(Flags::IgnoreAccessControl))
-    nlOptions |= NL_IgnoreAccessControl;
+    nlOptions |= NLFlags::IgnoreAccessControl;
 
   lookupInModule(moduleToLookIn, Name.getFullName(), Name.hasModuleSelector(),
                  CurModuleResults, NLKind::UnqualifiedLookup, resolutionKind,
                  dc, Loc, nlOptions);
+
+  // Unique macro names are only visible inside the macro expansion that
+  // introduced them, so only look into the macro expansions enclosing the
+  // lookup location.
+  if (MacroDecl::isUniqueMacroName(Name.getBaseName()) &&
+      !Name.hasModuleSelector() &&
+      !options.contains(Flags::ExcludeMacroExpansions)) {
+    SmallVector<ValueDecl *, 1> expansionResults;
+    dc->getParentModule()->lookupUniqueMacroNameInEnclosingExpansions(
+        Name.getFullName(), Loc, expansionResults);
+    for (auto *VD : expansionResults) {
+      if (isAcceptableLookupResult(VD, resolutionKind, nlOptions))
+        CurModuleResults.push_back(VD);
+    }
+  }
 
   if (dc->isInSwiftinterface() &&
       !dc->getASTContext().LangOpts.FormalCxxInteropMode) {
@@ -619,19 +635,19 @@ NLOptions UnqualifiedLookupFactory::computeBaseNLOptions(
     const UnqualifiedLookupOptions options,
     const bool isOriginallyTypeLookup,
     const bool isOriginallyMacroLookup) {
-  NLOptions baseNLOptions = NL_UnqualifiedDefault;
+  NLOptions baseNLOptions = NLFlags::UnqualifiedDefault;
   if (options.contains(Flags::AllowProtocolMembers))
-    baseNLOptions |= NL_ProtocolMembers;
+    baseNLOptions |= NLFlags::ProtocolMembers;
   if (isOriginallyTypeLookup)
-    baseNLOptions |= NL_OnlyTypes;
+    baseNLOptions |= NLFlags::OnlyTypes;
   if (isOriginallyMacroLookup)
-    baseNLOptions |= NL_OnlyMacros;
+    baseNLOptions |= NLFlags::OnlyMacros;
   if (options.contains(Flags::IgnoreAccessControl))
-    baseNLOptions |= NL_IgnoreAccessControl;
+    baseNLOptions |= NLFlags::IgnoreAccessControl;
   if (options.contains(Flags::IgnoreMissingImports))
-    baseNLOptions |= NL_IgnoreMissingImports;
+    baseNLOptions |= NLFlags::IgnoreMissingImports;
   if (options.contains(Flags::ABIProviding))
-    baseNLOptions |= NL_ABIProviding;
+    baseNLOptions |= NLFlags::ABIProviding;
   return baseNLOptions;
 }
 

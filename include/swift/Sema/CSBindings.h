@@ -21,15 +21,12 @@
 #include "swift/AST/ASTNode.h"
 #include "swift/AST/Type.h"
 #include "swift/AST/Types.h"
-#include "swift/Basic/Debug.h"
 #include "swift/Basic/LLVM.h"
-#include "swift/Basic/LLVMExtras.h"
+#include "swift/Sema/CSTrail.h"
 #include "swift/Sema/Constraint.h"
 #include "swift/Sema/ConstraintLocator.h"
+#include "swift/Sema/Subtyping.h"
 #include "llvm/ADT/APInt.h"
-#include "llvm/ADT/DenseMap.h"
-#include "llvm/ADT/MapVector.h"
-#include "llvm/ADT/PointerUnion.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
@@ -56,7 +53,10 @@ enum class AllowedBindingKind : uint8_t {
   /// Supertypes of the specified type.
   Supertypes,
   /// Subtypes of the specified type.
-  Subtypes
+  Subtypes,
+  /// Special hack for `extension P where Self == S { ... }` members
+  /// and keypaths.
+  Fallback,
 };
 
 /// The kind of literal binding found.
@@ -92,7 +92,8 @@ struct PotentialBinding {
                    PointerUnion<Constraint *, ConstraintLocator *> source,
                    TypeVariableType *originator)
       : BindingType(type), Kind(kind), BindingSource(source),
-        Originator(originator) {}
+        Originator(originator) {
+  }
 
   PotentialBinding(Type type, AllowedBindingKind kind, Constraint *source)
       : PotentialBinding(
@@ -100,7 +101,7 @@ struct PotentialBinding {
             /*originator=*/nullptr) {}
 
   bool isDefaultableBinding() const {
-    if (auto *constraint = BindingSource.dyn_cast<Constraint *>())
+    if (auto *constraint = dyn_cast<Constraint *>(BindingSource))
       return constraint->getKind() == ConstraintKind::Defaultable;
     // If binding source is not constraint - it's a hole, which is
     // a last resort default binding for a type variable.
@@ -112,7 +113,7 @@ struct PotentialBinding {
   }
 
   ProtocolDecl *getDefaultedLiteralProtocol() const {
-    auto *constraint = BindingSource.dyn_cast<Constraint *>();
+    auto *constraint = dyn_cast<Constraint *>(BindingSource);
     if (!constraint)
       return nullptr;
 
@@ -122,7 +123,7 @@ struct PotentialBinding {
   }
 
   ConstraintLocator *getLocator() const {
-    if (auto *constraint = BindingSource.dyn_cast<Constraint *>())
+    if (auto *constraint = dyn_cast<Constraint *>(BindingSource))
       return constraint->getLocator();
     return cast<ConstraintLocator *>(BindingSource);
   }
@@ -147,22 +148,20 @@ struct PotentialBinding {
   /// Determine whether this binding could be a viable candidate
   /// to be "joined" with some other binding. It has to be at least
   /// a non-default r-value supertype binding with no type variables.
-  bool isViableForJoin() const;
+  bool isViableForJoinOrMeet(bool allowTypeVariableJoins) const;
 
   static PotentialBinding forHole(TypeVariableType *typeVar,
                                   ConstraintLocator *locator) {
-    return {PlaceholderType::get(typeVar->getASTContext(), typeVar),
-            AllowedBindingKind::Exact,
+    return {HoleType::get(typeVar), AllowedBindingKind::Exact,
             /*source=*/locator, /*originator=*/nullptr};
   }
 
-  static PotentialBinding forPlaceholder(Type placeholderTy) {
-    return {placeholderTy, AllowedBindingKind::Exact,
-            PointerUnion<Constraint *, ConstraintLocator *>(),
-            /*originator=*/nullptr};
-  }
-
   void print(llvm::raw_ostream &out, const PrintOptions &PO) const;
+
+  bool operator==(const PotentialBinding &other) const {
+    return (Kind == other.Kind &&
+            BindingType->isEqual(other.BindingType));
+  }
 };
 
 struct LiteralRequirement {
@@ -234,12 +233,23 @@ struct LiteralRequirement {
   bool viableAsBinding() const { return !isCovered() && hasDefaultType(); }
 
 private:
-  bool isCoveredBy(Type type, ConstraintSystem &CS) const;
+  bool isCoveredBy(AllowedBindingKind kind, Type type, ConstraintSystem &CS) const;
 };
 
 struct PotentialBindings {
+  /// The constraint system this type variable and its bindings belong to.
+  ConstraintSystem &CS;
+
+  /// This must be incremented whenever any of the below state changes.
+  uint64_t GenerationNumber = 0;
+
+  /// The type variable this bindings are associated with. Note that his
+  /// property could change when associated with a constraint graph node
+  /// that is being re-used. Calling \c reset sets it to `nullptr`.
+  TypeVariableType *TypeVar;
+
   /// The set of all constraints that have been added via infer().
-  llvm::SmallSetVector<Constraint *, 2> Constraints;
+  llvm::SmallSetVector<Constraint *, 4> Constraints;
 
   /// The set of potential bindings.
   llvm::SmallVector<PotentialBinding, 4> Bindings;
@@ -247,37 +257,73 @@ struct PotentialBindings {
   /// The set of constraints which delay attempting this type variable.
   llvm::TinyPtrVector<Constraint *> DelayedBy;
 
-  /// The set of type variables adjacent to the current one.
+  /// The set of LValueObject constraints having this type variable on the
+  /// left-hand side. If this is non-empty, we know that the type variable
+  /// must be bound to an lvalue.
+  llvm::TinyPtrVector<Constraint *> LValueOf;
+
+  /// Both $T0 and $T1 appear in each other's EquivalentTo:
   ///
-  /// Type variables contained here are either related through the
-  /// bindings (contained in the binding type e.g. `Foo<$T0>`), or
-  /// reachable through subtype/conversion  relationship e.g.
-  /// `$T0 subtype of $T1` or `$T0 arg conversion $T1`.
+  /// $T0 equiv $T1
+  llvm::SmallVector<std::pair<TypeVariableType *, Constraint *>, 1> EquivalentTo;
+
+  /// $T0's AdjacentVars contains $T1:
+  ///
+  /// G<$T1> conv $T0
   llvm::SmallVector<std::pair<TypeVariableType *, Constraint *>, 2> AdjacentVars;
 
-  /// A set of all not-yet-resolved type variables this type variable
-  /// is a subtype of, supertype of or is equivalent to. This is used
-  /// to determine ordering inside of a chain of subtypes to help infer
-  /// transitive bindings  and protocol requirements.
-  llvm::SmallVector<std::pair<TypeVariableType *, Constraint *>, 4> SubtypeOf;
-  llvm::SmallVector<std::pair<TypeVariableType *, Constraint *>, 4> SupertypeOf;
-  llvm::SmallVector<std::pair<TypeVariableType *, Constraint *>, 4> EquivalentTo;
+  /// $T0's SubtypeOf contains $T1:
+  ///
+  /// $T0 conv $T1
+  llvm::SmallVector<std::pair<TypeVariableType *, Constraint *>, 1> SubtypeOf;
+
+  /// $T0's SubtypeDelay contains $T1:
+  ///
+  /// [$T0] conv $T1
+  llvm::SmallVector<std::pair<TypeVariableType *, Constraint *>, 1> SubtypeDelay;
+
+  /// $T1's SupertypeOf contains $T0:
+  ///
+  /// $T0 conv $T1
+  llvm::SmallVector<std::pair<TypeVariableType *, Constraint *>, 1> SupertypeOf;
+
+  /// $T1's SupertypeDelay contains $T0:
+  ///
+  /// $T0 conv [$T1]
+  llvm::SmallVector<std::pair<TypeVariableType *, Constraint *>, 1> SupertypeDelay;
+
+  /// $T0's ElementTypes contains either of these bind constraints:
+  ///
+  /// $T0.Element bind X
+  /// X bind $T0.Element
+  llvm::SmallVector<std::pair<Type, Constraint *>, 1> ElementTypes;
 
   /// The set of protocol conformance requirements imposed on this type variable.
   llvm::SmallVector<Constraint *, 4> Protocols;
 
   /// The set of unique literal protocol requirements placed on this
   /// type variable.
-  llvm::SmallVector<LiteralRequirement, 2> Literals;
+  llvm::SmallVector<LiteralRequirement, 1> Literals;
 
   /// The set of fallback constraints imposed on this type variable.
-  llvm::SmallVector<Constraint *, 2> Defaults;
+  llvm::SmallVector<Constraint *, 1> Defaults;
 
   ASTNode AssociatedCodeCompletionToken = ASTNode();
 
+#define BINDING_CONSTRAINT_ADDITION(PropertyName, Storage)                      \
+  void record##PropertyName(Constraint *constraint);
+#define BINDING_VAR_RELATION_ADDITION(RelationName, Storage)                    \
+  void record##RelationName(TypeVariableType *typeVar, Constraint *originator);
+#define BINDING_TYPE_RELATION_ADDITION(RelationName, Storage)                   \
+  void record##RelationName(Type type, Constraint *originator);
+#include "swift/Sema/CSTrail.def"
+
+  PotentialBindings(ConstraintSystem &cs, TypeVariableType *typeVar)
+      : CS(cs), TypeVar(typeVar) {}
+
   /// Add a potential binding to the list of bindings,
   /// coalescing supertype bounds when we are able to compute the meet.
-  void addPotentialBinding(TypeVariableType *typeVar, PotentialBinding binding);
+  void addPotentialBinding(PotentialBinding binding);
 
   bool isSubtypeOf(TypeVariableType *typeVar) const {
     return llvm::any_of(
@@ -292,37 +338,33 @@ struct PotentialBindings {
     return Protocols;
   }
 
-  void inferFromLiteral(ConstraintSystem &CS,
-                        TypeVariableType *TypeVar,
-                        Constraint *literal);
+  void inferFromLiteral(Constraint *literal, bool recordChange=true);
 
   /// Attempt to infer a new binding and other useful information
   /// (i.e. whether bindings should be delayed) from the given
   /// relational constraint.
-  std::optional<PotentialBinding> inferFromRelational(
-      ConstraintSystem &CS,
-      TypeVariableType *TypeVar,
-      Constraint *constraint);
+  std::optional<PotentialBinding> inferFromRelational(Constraint *constraint);
 
-  void infer(ConstraintSystem &CS,
-             TypeVariableType *TypeVar,
-             Constraint *constraint);
+  void infer(Constraint *constraint);
+
+  /// Determine if the given typeVar, or any of the type variables in its
+  /// equivalence class, have a locator indicating they are from a single
+  /// expression closure and thus will convert to Void and need a fallback
+  /// binding kind
+  static bool isToVoidTypeVar(TypeVariableType *typeVar, ConstraintSystem *CS);
 
   /// Retract all bindings and other information related to a given
   /// constraint from this binding set.
   ///
   /// This would happen when constraint is simplified or solver backtracks
   /// (either from overload choice or (some) type variable binding).
-  void retract(ConstraintSystem &CS,
-               TypeVariableType *TypeVar,
-               Constraint *constraint);
+  void retract(Constraint *constraint);
 
   void reset();
 
-  void dump(ConstraintSystem &CS,
-            TypeVariableType *TypeVar,
-            llvm::raw_ostream &out,
-            unsigned indent) const;
+  void dump(llvm::raw_ostream &out, unsigned indent) const;
+
+  void printVars(llvm::raw_ostream &out, unsigned indent, bool showVia) const;
 };
 
 
@@ -338,48 +380,13 @@ template <>
 struct DenseMapInfo<swift::constraints::inference::PotentialBinding> {
   using Binding = swift::constraints::inference::PotentialBinding;
 
-  static Binding getEmptyKey() {
-    return placeholderKey(llvm::DenseMapInfo<swift::TypeBase *>::getEmptyKey());
-  }
-
-  static Binding getTombstoneKey() {
-    return placeholderKey(
-        llvm::DenseMapInfo<swift::TypeBase *>::getTombstoneKey());
-  }
-
   static unsigned getHashValue(const Binding &Val) {
     return DenseMapInfo<swift::Type>::getHashValue(
         Val.BindingType->getCanonicalType());
   }
 
   static bool isEqual(const Binding &LHS, const Binding &RHS) {
-    auto lhsTy = LHS.BindingType.getPointer();
-    auto rhsTy = RHS.BindingType.getPointer();
-
-    // Fast path: pointer equality.
-    if (DenseMapInfo<swift::TypeBase *>::isEqual(lhsTy, rhsTy))
-      return true;
-
-    // If either side is empty or tombstone, let's use pointer equality.
-    {
-      auto emptyTy = llvm::DenseMapInfo<swift::TypeBase *>::getEmptyKey();
-      auto tombstoneTy =
-          llvm::DenseMapInfo<swift::TypeBase *>::getTombstoneKey();
-
-      if (lhsTy == emptyTy || lhsTy == tombstoneTy)
-        return lhsTy == rhsTy;
-
-      if (rhsTy == emptyTy || rhsTy == tombstoneTy)
-        return lhsTy == rhsTy;
-    }
-
-    // Otherwise let's drop the sugar and check.
-    return LHS.BindingType->isEqual(RHS.BindingType);
-  }
-
-private:
-  static Binding placeholderKey(swift::Type type) {
-    return Binding::forPlaceholder(type);
+    return LHS == RHS;
   }
 };
 
@@ -388,6 +395,55 @@ private:
 namespace swift {
 namespace constraints {
 namespace inference {
+
+enum class KnownLValueKind: uint8_t {
+  /// Insufficient information to determine yet.
+  Unknown,
+  /// Definitely not an lvalue.
+  RValue,
+  /// Definitely an lvalue.
+  LValue
+};
+
+/// Encodes the result of evaluating a new binding against an existing binding
+/// with BindingSet::subsumeBinding().
+class SubsumeBindingResult {
+public:
+  enum class BindingResultKind : uint8_t {
+    /// The new binding conflicts with some existing binding.
+    Conflict,
+
+    /// The new binding should not be added because it is strictly less precise
+    /// than the existing binding; recording it would give us no new
+    /// information.
+    ExistingIsBetter,
+
+    /// The new binding is strictly more precise than the existing binding, so
+    /// the new binding should replace the existing binding.
+    NewIsBetter,
+
+    /// The new binding is independent of the existing binding. Keep the
+    /// existing
+    /// binding and record the new one.
+    KeepBoth
+  };
+  SubsumeBindingResult(BindingResultKind kind) : kind(kind) {}
+  SubsumeBindingResult(BindingResultKind kind, ConflictReason reason)
+      : kind(kind), reason(reason) {}
+  BindingResultKind kind;
+  ConflictReason reason;
+
+  static SubsumeBindingResult ExistingIsBetter() {
+    return SubsumeBindingResult(BindingResultKind::ExistingIsBetter);
+  }
+  static SubsumeBindingResult NewIsBetter() {
+    return SubsumeBindingResult(BindingResultKind::NewIsBetter);
+  }
+  static SubsumeBindingResult KeepBoth() {
+    return SubsumeBindingResult(BindingResultKind::KeepBoth);
+  }
+};
+
 class BindingSet {
   using BindingScore =
       std::tuple<bool, bool, bool, bool, bool, unsigned char, int>;
@@ -398,10 +454,34 @@ class BindingSet {
 
   const PotentialBindings &Info;
 
-  llvm::SmallPtrSet<TypeVariableType *, 4> AdjacentVars;
+  llvm::SmallPtrSet<TypeVariableType *, 4> ReferencedVars;
+
+  /// Generation number of PotentialBindings at the time this BindingSet
+  /// was constructed.
+  uint64_t GenerationNumber = 0;
+
+  /// Flag indicating if we were in salvage when we constructed this
+  /// BindingSet.
+  bool Salvage : 1;
+
+  /// Set to true if the transitive inference process modified the binding set
+  /// after it was constructed.
+  bool IsDirty : 1;
+
+  /// Computed early by computeLValueState().
+  unsigned LValueState : 2;
+
+  /// Set when adding a binding that contradicts an existing binding
+  /// or a conformance constraint on the type variable. See addBinding()
+  /// and reduceBinding().
+  bool IsConflicting : 1;
+
+  void setLValueState(KnownLValueKind kind) {
+    LValueState = unsigned(kind);
+  }
 
 public:
-  swift::SmallSetVector<PotentialBinding, 4> Bindings;
+  swift::SmallVector<PotentialBinding, 4> Bindings;
 
   /// The set of unique literal protocol requirements placed on this
   /// type variable or inferred transitively through subtype chains.
@@ -412,6 +492,8 @@ public:
   llvm::SmallVector<LiteralRequirement, 2> Literals;
 
   llvm::SmallVector<Constraint *, 2> Defaults;
+
+  llvm::SmallDenseSet<ProtocolDecl *, 4> Protocols;
 
   /// The set of transitive protocol requirements inferred through
   /// subtype/conversion/equivalence relations with other type variables.
@@ -434,12 +516,42 @@ public:
   /// that represents a generic parameter.
   bool forGenericParameter() const;
 
+  /// Whether the binding set is for a named or `_` pattern decl.
+  bool isForPatternDecl() const;
+
+  /// Whether the binding set has changed after construction, in which
+  /// case we must recompute it on the next call to determineBestBindings().
+  bool isDirty() const {
+    return IsDirty;
+  }
+
+  /// Return the generation number of the corresponding potential bindings
+  /// at the time this binding set was constructed.
+  uint64_t getGenerationNumber() const {
+    return GenerationNumber;
+  }
+
+  /// Check if this binding set is known to be up to date.
+  bool isUpToDate() const;
+
+  KnownLValueKind getLValueState() const {
+    return KnownLValueKind(LValueState);
+  }
+
+  /// Whether we deduced that the adjacent constraints on this type
+  /// variable are contradictory.
+  bool isConflicting() const {
+    return IsConflicting;
+  }
+
+  /// Whether this type variable is subject to a ExpressibleByNilLiteral
+  /// requirement. These require special handling.
   bool canBeNil() const;
 
   /// If this type variable doesn't have any viable bindings, or
-  /// if there is only one binding and it's a placeholder type, consider
+  /// if there is only one binding and it's a hole type, consider
   /// this type variable to be a hole in a constraint system
-  /// regardless of where the placeholder type originated.
+  /// regardless of where the hole type originated.
   bool isHole() const {
     if (isDirectHole())
       return true;
@@ -448,14 +560,14 @@ public:
       return false;
 
     const auto &binding = Bindings.front();
-    return binding.BindingType->is<PlaceholderType>();
+    return binding.BindingType->is<HoleType>();
   }
 
   /// Determines whether the only possible binding for this type variable
-  /// would be a placeholder type. This is different from `isHole` method
-  /// because type variable could also acquire a placeholder type transitively
+  /// would be a hole type. This is different from `isHole` method
+  /// because type variable could also acquire a hole type transitively
   /// if one of the type variables in its subtype/equivalence chain has been
-  /// bound to a placeholder type.
+  /// bound to a hole type.
   bool isDirectHole() const;
 
   /// Determine whether attempting this type variable should be
@@ -499,14 +611,6 @@ public:
              binding.Kind == AllowedBindingKind::Subtypes;
     });
   }
-
-  /// Check if this binding is viable for inclusion in the set.
-  ///
-  /// \param binding The binding to validate.
-  /// \param isTransitive Indicates whether this binding has been
-  /// acquired through transitive inference and requires extra
-  /// checking.
-  bool isViable(PotentialBinding &binding);
 
   /// Determine whether this set has any "viable" (or non-hole) bindings.
   ///
@@ -559,18 +663,18 @@ public:
     return numDefaultable - unviable;
   }
 
+  unsigned getNumExactBindings() const {
+    return llvm::count_if(Bindings, [&](const PotentialBinding &binding) {
+      return binding.Kind == AllowedBindingKind::Exact;
+    });
+  }
+
   ASTNode getAssociatedCodeCompletionToken() const {
     return Info.AssociatedCodeCompletionToken;
   }
 
   void forEachLiteralRequirement(
       llvm::function_ref<void(KnownProtocolKind)> callback) const;
-
-  void forEachAdjacentVariable(
-      llvm::function_ref<void(TypeVariableType *)> callback) const {
-    for (auto *typeVar : AdjacentVars)
-      callback(typeVar);
-  }
 
   /// Return a literal requirement that has the most impact on the binding
   /// score.
@@ -608,6 +712,9 @@ public:
   /// could satisfy both requirements is `Double`.
   void coalesceIntegerAndFloatLiteralRequirements();
 
+  /// Drop default requirements if we had supertype bindings and no literals.
+  void possiblyDropDefaults();
+
   /// Check whether the given binding set covers any of the literal protocols
   /// associated with this type variable. The idea is that if a type variable
   /// has a binding like Int and also it has a conformance requirement to
@@ -626,7 +733,11 @@ public:
 
   static BindingScore formBindingScore(const BindingSet &b);
 
-  bool operator==(const BindingSet &other);
+  bool operator==(const BindingSet &other) const;
+
+  bool operator!=(const BindingSet &other) const {
+    return !(*this == other);
+  }
 
   /// Compare two sets of bindings, where \c this < other indicates that
   /// \c this is a better set of bindings that \c other.
@@ -634,11 +745,37 @@ public:
 
   void dump(llvm::raw_ostream &out, unsigned indent) const;
 
+  void resetTransitiveProtocols() {
+    TransitiveProtocols.reset();
+  }
+
 private:
+  void computeLValueState();
+
+  void computeJoinsAndMeets();
+
+  void markDirty() {
+    IsDirty = true;
+  }
+
+  void markConflicting(ConflictReason reason);
+
   /// Add a new binding to the set.
   ///
   /// \param binding The binding to add.
   void addBinding(PotentialBinding binding);
+
+  /// Rewrite certain bindings into a simpler form based on this type variable's
+  /// adjacent conformance constraints.
+  void reduceBinding(PotentialBinding &binding);
+
+  SubsumeBindingResult subsumeBinding(const PotentialBinding &binding,
+                                      const PotentialBinding &existing);
+
+  void promoteBindings();
+
+  void inferTransitiveKeyPathBindingFrom(const PotentialBinding &binding,
+                                         TypeVariableType *keyPathTy);
 
   void addDefault(Constraint *constraint);
 
@@ -652,9 +789,17 @@ private:
       ENTRY(Float, "float");
       ENTRY(Atom, "atom");
     }
+    llvm_unreachable("covered switch");
 #undef ENTRY
   }
 };
+
+/// Check whether the given type can be used as a binding for the given
+/// type variable.
+///
+/// \returns true if the binding is okay.
+bool checkTypeOfBinding(TypeVariableType *typeVar, Type type);
+
 } // namespace inference
 } // namespace constraints
 } // namespace swift

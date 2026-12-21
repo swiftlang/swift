@@ -10,7 +10,6 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "ArgumentSource.h"
 #include "ExecutorBreadcrumb.h"
 #include "FunctionInputGenerator.h"
 #include "Initialization.h"
@@ -19,12 +18,10 @@
 #include "Scope.h"
 #include "TupleGenerators.h"
 
-#include "swift/AST/CanTypeVisitor.h"
 #include "swift/AST/DiagnosticsSIL.h"
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/ParameterList.h"
 #include "swift/AST/PropertyWrappers.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/Defer.h"
 #include "swift/Basic/Generators.h"
 #include "swift/SIL/SILArgument.h"
@@ -40,7 +37,7 @@ static void diagnose(ASTContext &Context, SourceLoc loc, Diag<T...> diag,
   Context.Diags.diagnose(loc, diag, std::forward<U>(args)...);
 }
 
-SILValue SILGenFunction::emitSelfDeclForDestructor(VarDecl *selfDecl) {
+SILValue SILGenFunction::emitSelfDeclForClassDeinit(VarDecl *selfDecl) {
   SILFunctionConventions conventions = F.getConventionsInContext();
 
   // Emit the implicit 'self' argument.
@@ -52,35 +49,68 @@ SILValue SILGenFunction::emitSelfDeclForDestructor(VarDecl *selfDecl) {
   uint16_t ArgNo = 1; // Hardcoded for destructors.
   auto dv = SILDebugVariable(selfDecl->isLet(), ArgNo);
 
-  // If we have a move only type, then mark it with
-  // mark_unresolved_non_copyable_value so we can't escape it.
-  //
-  // For now, we do not handle move only class deinits. This is because we need
-  // to do a bit more refactoring to handle the weird way that it deals with
-  // ownership. But for simple move only deinits (like struct/enum), that are
-  // owned, lets mark them as needing to be no implicit copy checked so they
-  // cannot escape.
-  if (selfType.isMoveOnly() && !selfType.isAnyClassReferenceType()) {
-    SILValue addr = B.createAllocStack(selfDecl, selfValue->getType(), dv);
+  VarLocs[selfDecl] = VarLoc(selfValue, SILAccessEnforcement::Unknown);
+  SILLocation PrologueLoc(selfDecl);
+  PrologueLoc.markAsPrologue();
+  enterFormalScopeCleanup(PrologueLoc, selfValue);
+  B.emitDebugDescription(PrologueLoc, selfValue, dv);
+  return selfValue;
+}
+
+SILValue SILGenFunction::emitSelfDeclForMoveOnlyDeinit(VarDecl *selfDecl) {
+  SILFunctionConventions conventions = F.getConventionsInContext();
+
+  // Emit the implicit 'self' argument.
+  SILType selfType = conventions.getSILArgumentType(
+      conventions.getNumSILArguments() - 1, F.getTypeExpansionContext());
+  selfType = F.mapTypeIntoEnvironment(selfType);
+  SILValue selfValue = F.begin()->createFunctionArgument(selfType, selfDecl);
+
+  uint16_t ArgNo = 1; // Hardcoded for destructors.
+  auto dv = SILDebugVariable(selfDecl->isLet(), ArgNo);
+
+  // Mark the value with mark_unresolved_non_copyable_value so we can't escape
+  // it.
+  SILValue addr;
+  if (selfValue->getType().isObject() &&
+      !selfValue->getType().isAddressOnly(F)) {
+    addr = B.createAllocStack(selfDecl, selfValue->getType(), dv);
     addr = B.createMarkUnresolvedNonCopyableValueInst(
         selfDecl, addr,
         MarkUnresolvedNonCopyableValueInst::CheckKind::ConsumableAndAssignable);
-    if (selfValue->getType().isObject()) {
-      B.createStore(selfDecl, selfValue, addr, StoreOwnershipQualifier::Init);
-    } else {
-      B.createCopyAddr(selfDecl, selfValue, addr, IsTake, IsInitialization);
-    }
-    // drop_deinit invalidates any user-defined struct/enum deinit
-    // before the individual members are destroyed.
-    addr = B.createDropDeinit(selfDecl, addr);
-    selfValue = addr;
+    B.createStore(selfDecl, selfValue, addr, StoreOwnershipQualifier::Init);
+  } else {
+    // An address-only self is passed @in, so the deinit owns its memory and
+    // can use it in place, like any other consumed @in parameter.
+    addr = selfValue;
+    if (addr->getType().isObject())
+      addr = B.createValueToAddress(selfDecl, addr);
+    addr = B.createMarkUnresolvedNonCopyableValueInst(
+        selfDecl, addr,
+        MarkUnresolvedNonCopyableValueInst::CheckKind::ConsumableAndAssignable);
   }
+  // drop_deinit invalidates any user-defined struct/enum deinit
+  // before the individual members are destroyed.
+  addr = B.createDropDeinit(selfDecl, addr);
+  selfValue = addr;
 
   VarLocs[selfDecl] = VarLoc(selfValue, SILAccessEnforcement::Unknown);
   SILLocation PrologueLoc(selfDecl);
   PrologueLoc.markAsPrologue();
+  enterFormalScopeCleanup(PrologueLoc, selfValue);
   B.emitDebugDescription(PrologueLoc, selfValue, dv);
   return selfValue;
+}
+
+/// Binds an owned noncopyable value as a value, which the move checker checks
+/// like an owned noncopyable `let`.
+static ManagedValue bindOwnedNoncopyableValue(SILGenFunction &SGF,
+                                              SILLocation loc,
+                                              ManagedValue value) {
+  value = SGF.B.createMoveValue(loc, value, IsLexical);
+  return SGF.B.createMarkUnresolvedNonCopyableValueInst(
+      loc, value,
+      MarkUnresolvedNonCopyableValueInst::CheckKind::ConsumableAndAssignable);
 }
 
 namespace {
@@ -351,6 +381,20 @@ public:
           assert(argSelfTy.getSelfType()
                    == mv.getType().castTo<MetatypeType>().getInstanceType());
           mv = SGF.B.createUncheckedBitCast(loc, mv, argType);
+        }
+      }
+
+      // Inverse of the @c/@_extern(c) epilog bridging: the C entry point
+      // receives an ObjC metatype ('Class') but the native body expects a thick
+      // metatype (e.g. AnyClass). No-op for every other parameter.
+      if (auto argMetaTy = argType.getAs<AnyMetatypeType>()) {
+        if (auto mvMetaTy = mv.getType().getAs<AnyMetatypeType>()) {
+          if (argMetaTy->hasRepresentation() && mvMetaTy->hasRepresentation() &&
+              argMetaTy->getRepresentation() == MetatypeRepresentation::Thick &&
+              mvMetaTy->getRepresentation() == MetatypeRepresentation::ObjC) {
+            mv = ManagedValue::forObjectRValueWithoutOwnership(
+                SGF.B.createObjCToThickMetatype(loc, mv.getValue(), argType));
+          }
         }
       }
     }
@@ -738,7 +782,26 @@ public:
 
     // The self parameter follows the formal parameters.
     if (selfParam) {
-      emitParam(selfParam);
+      // A `@cxx @implementation` function in an extension of a C++ namespace
+      // is emitted directly under its C++ entry point, and its lowered type
+      // drops the formal metatype self parameter. There is no SIL argument to
+      // claim, so materialize the metatype and bind it.
+      auto *afd = dyn_cast_or_null<AbstractFunctionDecl>(SGF.FunctionDC);
+      if (afd && afd->getAttrs().hasAttribute<CxxDeclAttr>() &&
+          loweredParams.isFinished() &&
+          selfParam->getTypeInContext()->is<AnyMetatypeType>()) {
+        SILLocation loc(selfParam);
+        loc.markAsPrologue();
+        ++ArgNo;
+        auto ty = SGF.getLoweredType(selfParam->getTypeInContext());
+        SILValue metatype = SGF.B.createMetatype(loc, ty);
+        SILDebugVariable DebugVar(selfParam->isLet(), ArgNo);
+        SGF.B.emitDebugDescription(loc, metatype, DebugVar);
+        SGF.VarLocs[selfParam] =
+            SILGenFunction::VarLoc(metatype, SILAccessEnforcement::Unknown);
+      } else {
+        emitParam(selfParam);
+      }
     }
 
     if (FormalParamTypes) FormalParamTypes->finish();
@@ -838,9 +901,9 @@ private:
         }
       }
     }
-    // If we're relying on ManualOwnership for explicit-copies enforcement,
-    // we don't need @noImplicitCopy / MoveOnlyWrapper.
-    if (SGF.B.hasManualOwnershipAttr())
+
+    // Do we actually need the wrapper type?
+    if (!SGF.usingWrapperTypeImplicitCopyEnforcement())
       isNoImplicitCopy = false;
 
     // If we have a no implicit copy argument and the argument is trivial,
@@ -851,6 +914,13 @@ private:
         // Follow the normal path.  The value's lifetime will be enforced based
         // on its ownership.
         return completeUpdate(argrv);
+      }
+
+      // Some owned noncopyable parameters are bound as a value instead of in a
+      // box.
+      if (argrv.getOwnershipKind() == OwnershipKind::Owned &&
+          isNoncopyableBoundAsValue(pd)) {
+        return completeUpdate(bindOwnedNoncopyableValue(SGF, loc, argrv));
       }
 
       // At this point, we have a noncopyable type. If it is owned, create an
@@ -873,10 +943,11 @@ private:
         // We manually set calledCompletedUpdate to true since we want to use
         // the debug info from the box rather than insert a custom debug_value.
         calledCompletedUpdate = true;
-        SGF.VarLocs[pd] = SILGenFunction::VarLoc(destAddr,
-           pd->isImmutableInFunctionBody() ? SILAccessEnforcement::Unknown
-                                           : SILAccessEnforcement::Dynamic,
-           box);
+        SGF.VarLocs[pd] = SILGenFunction::VarLoc(
+            destAddr,
+            pd->isImmutable() ? SILAccessEnforcement::Unknown
+                              : SILAccessEnforcement::Dynamic,
+            box);
         return;
       }
 
@@ -953,24 +1024,34 @@ private:
       assert(argrv.getType().isAddress() && "expected inout to be address");
     } else if (argrv.getType().is<SILPackType>()) {
       assert(argrv.getType().isAddress() && "expected pack to be address");
-    } else if (!pd->isImmutableInFunctionBody()) {
+    } else if (!pd->isImmutable()) {
       // If it's a locally mutable parameter, then we need to move the argument
       // value into a local box to hold the mutated value.
       // We don't need to mark_uninitialized since we immediately initialize.
       auto mutableBox =
           SGF.emitLocalVariableWithCleanup(pd,
-                                           /*uninitialized kind*/ std::nullopt);
+                                           /*uninitialized kind*/ std::nullopt,
+                                           ArgNo);
       argrv.ensurePlusOne(SGF, loc).forwardInto(SGF, loc, mutableBox.get());
       return;
     }
-    
+
     // If the variable is immutable, we can bind the value as is.
     // Leave the cleanup on the argument, if any, in place to consume the
     // argument if we're responsible for it.
-    SILDebugVariable varinfo(pd->isImmutableInFunctionBody(), ArgNo);
+    SILDebugVariable varinfo(pd->isImmutable(), ArgNo);
     if (!argrv.getType().isAddress()) {
+      // Under opaque values, an argument that the caller passes by address is a
+      // guaranteed object. The binding below can be a copy of it, so remember
+      // the argument itself: its address is the one the caller passed.
+      if (auto *arg = dyn_cast<SILFunctionArgument>(argrv.getValue());
+          arg && arg->getArgumentConvention() ==
+                     SILArgumentConvention::Indirect_In_Guaranteed) {
+        SGF.GuaranteedIndirectArguments[pd] = arg;
+      }
       // NOTE: We setup SGF.VarLocs[pd] in updateArgumentValueForBinding.
       updateArgumentValueForBinding(argrv, loc, pd, varinfo);
+      SGF.enterFormalScopeCleanup(loc, argrv.getValue());
       SGF.enterLocalVariableAddressableBufferScope(pd);
       return;
     }
@@ -985,6 +1066,7 @@ private:
       }
       SGF.VarLocs[pd] = SILGenFunction::VarLoc(allocStack,
         SILAccessEnforcement::Unknown);
+      SGF.enterFormalScopeCleanup(pd, allocStack);
       SGF.enterLocalVariableAddressableBufferScope(pd);
       return;
     }
@@ -1105,6 +1187,7 @@ private:
     }
     
     SGF.VarLocs[pd] = SILGenFunction::VarLoc(argrv.getValue(), access);
+    SGF.enterFormalScopeCleanup(pd, argrv.getValue());
     SGF.enterLocalVariableAddressableBufferScope(pd);
   }
 
@@ -1144,10 +1227,7 @@ private:
 
     // Emit debug information for the argument.
     SILDebugVariable DebugVar(PD->isLet(), ArgNo);
-    if (argrv.getType().isAddress())
-      SGF.B.emitDebugDescription(loc, argrv.getValue(), DebugVar);
-    else
-      SGF.B.emitDebugDescription(loc, argrv.getValue(), DebugVar);
+    SGF.B.emitDebugDescription(loc, argrv.getValue(), DebugVar);
   }
 };
 } // end anonymous namespace
@@ -1171,7 +1251,8 @@ static void makeArgument(Type ty, ParamDecl *decl,
   }
 
   auto loweredTy = SGF.getLoweredTypeForFunctionArgument(ty);
-  if (decl->isInOut())
+  // FIXME: Drop the pack case once packs are opaque values.
+  if (decl->isInOut() || loweredTy.is<SILPackType>())
     loweredTy = SILType::getPrimitiveAddressType(loweredTy.getASTType());
   auto arg = SGF.F.begin()->createFunctionArgument(loweredTy, decl);
   args.push_back(arg);
@@ -1227,6 +1308,7 @@ static void emitCaptureArguments(SILGenFunction &SGF,
       break;
     }
 
+    case CaptureKind::Consuming:
     case CaptureKind::ImmutableBox:
     case CaptureKind::Box:
       llvm_unreachable("should be impossible");
@@ -1266,8 +1348,7 @@ static void emitCaptureArguments(SILGenFunction &SGF,
 
   bool isNoImplicitCopy;
 
-  if (ty.isTrivial(SGF.F) || ty.isMoveOnly() ||
-      SGF.B.hasManualOwnershipAttr()) {
+  if (ty.isTrivial(SGF.F) || ty.isMoveOnly()) {
     isNoImplicitCopy = false;
   } else if (VD->isNoImplicitCopy()) {
     isNoImplicitCopy = true;
@@ -1288,7 +1369,9 @@ static void emitCaptureArguments(SILGenFunction &SGF,
   } else {
     isNoImplicitCopy = false;
   }
-    
+  bool useWrapper =
+      isNoImplicitCopy && SGF.usingWrapperTypeImplicitCopyEnforcement();
+
   SILValue arg;
   SILFunctionArgument *box = nullptr;
 
@@ -1302,6 +1385,7 @@ static void emitCaptureArguments(SILGenFunction &SGF,
     // Constant decls are captured by value.
     auto *fArg = SGF.F.begin()->createFunctionArgument(ty, VD);
     fArg->setClosureCapture(true);
+    fArg->setNoImplicitCopy(isNoImplicitCopy && !useWrapper);
 
     ManagedValue val = ManagedValue::forBorrowedRValue(fArg);
 
@@ -1310,7 +1394,7 @@ static void emitCaptureArguments(SILGenFunction &SGF,
     // allow formation of the address for this captured value.  Create a
     // temporary within the closure to provide this address.
     if (VD->isSettable(VD->getDeclContext())) {
-      auto addr = SGF.emitTemporary(VD, lowering);
+      auto addr = SGF.emitTemporary(Loc, lowering);
       // We have created a copy that needs to be destroyed.
       val = SGF.B.emitCopyValueOperation(Loc, val);
       // We use the SILValue version of this because the SILGenBuilder version
@@ -1319,14 +1403,14 @@ static void emitCaptureArguments(SILGenFunction &SGF,
       //
       // MG: Is this the right semantics for createStore? Seems like that
       // should be potentially a different API.
-      SGF.B.emitStoreValueOperation(VD, val.forward(SGF), addr->getAddress(),
+      SGF.B.emitStoreValueOperation(Loc, val.forward(SGF), addr->getAddress(),
                                     StoreOwnershipQualifier::Init);
       addr->finishInitialization(SGF);
       val = addr->getManagedAddress();
     }
     
-    if (isNoImplicitCopy && !val.getType().isMoveOnly()) {
-      val = SGF.B.createGuaranteedCopyableToMoveOnlyWrapperValue(VD, val);
+    if (useWrapper && !val.getType().isMoveOnly()) {
+      val = SGF.B.createGuaranteedCopyableToMoveOnlyWrapperValue(Loc, val);
     }
 
     // If this constant is a move only type, we need to add no_consume_or_assign checking to
@@ -1338,6 +1422,52 @@ static void emitCaptureArguments(SILGenFunction &SGF,
       val = SGF.B.createMarkUnresolvedNonCopyableValueInst(
           Loc, val,
           MarkUnresolvedNonCopyableValueInst::CheckKind::NoConsumeOrAssign);
+    }
+
+    arg = val.getValue();
+    enforcement = SILAccessEnforcement::Unknown;
+    break;
+  }
+
+  case CaptureKind::Consuming: {
+    assert(!isPack);
+
+    auto argIndex = SGF.F.begin()->getNumArguments();
+    auto fnConv = SGF.F.getConventions();
+    bool isIndirect =
+        fnConv.isSILIndirect(fnConv.getParamInfoForSILArg(argIndex));
+    if (isIndirect)
+      ty = ty.getAddressType();
+
+    auto *fArg = SGF.F.begin()->createFunctionArgument(ty, VD);
+    fArg->setClosureCapture(true);
+    ManagedValue val = SGF.emitManagedRValueWithCleanup(fArg);
+
+    if (isIndirect) {
+      // The incoming address is already an owned, use it directly instead of
+      // materializing and storing into a separate temporary.
+      val = SGF.B.createMarkUnresolvedNonCopyableValueInst(
+          Loc, val,
+          MarkUnresolvedNonCopyableValueInst::CheckKind::
+              ConsumableAndAssignable);
+    } else if (isNoncopyableBoundAsValue(VD)) {
+      // Some consumed captures are bound as a value instead of in storage.
+      val = bindOwnedNoncopyableValue(SGF, Loc, val);
+    } else {
+      // Sema treats the captured decl as an lvalue since it's `Var`-introduced;
+      // materialize an address for it, moving (not copying) the incoming
+      // owned value in, since it can't be copied.
+      auto addr = SGF.emitTemporary(Loc, lowering);
+      SGF.B.emitStoreValueOperation(Loc, val.forward(SGF), addr->getAddress(),
+                                    StoreOwnershipQualifier::Init);
+      addr->finishInitialization(SGF);
+      val = addr->getManagedAddress();
+
+      val = val.ensurePlusOne(SGF, Loc);
+      val = SGF.B.createMarkUnresolvedNonCopyableValueInst(
+          Loc, val,
+          MarkUnresolvedNonCopyableValueInst::CheckKind::
+              ConsumableAndAssignable);
     }
 
     arg = val.getValue();
@@ -1361,9 +1491,10 @@ static void emitCaptureArguments(SILGenFunction &SGF,
     box = SGF.F.begin()->createFunctionArgument(
         SILType::getPrimitiveObjectType(boxTy), VD);
     box->setClosureCapture(true);
-    arg = SGF.B.createProjectBox(VD, box, 0);
-    if (isNoImplicitCopy && !arg->getType().isMoveOnly()) {
-      arg = SGF.B.createCopyableToMoveOnlyWrapperAddr(VD, arg);
+    box->setNoImplicitCopy(isNoImplicitCopy && !useWrapper);
+    arg = SGF.B.createProjectBox(Loc, box, 0);
+    if (useWrapper && !arg->getType().isMoveOnly()) {
+      arg = SGF.B.createCopyableToMoveOnlyWrapperAddr(Loc, arg);
     }
     enforcement = isMutable
       ? SILAccessEnforcement::Dynamic
@@ -1385,17 +1516,30 @@ static void emitCaptureArguments(SILGenFunction &SGF,
     }
     auto *fArg = SGF.F.begin()->createFunctionArgument(ty, VD);
     fArg->setClosureCapture(true);
+    fArg->setNoImplicitCopy(isNoImplicitCopy && !useWrapper);
     arg = SILValue(fArg);
     
-    if (isNoImplicitCopy && !arg->getType().isMoveOnly()) {
+    // With opaque values the capture is an object. A noncopyable one must not
+    // be consumed, since the closure can be invoked more than once.
+    if (!arg->getType().isAddress() && arg->getType().isMoveOnly()) {
+      auto val = ManagedValue::forBorrowedRValue(arg).ensurePlusOne(SGF, Loc);
+      arg = SGF.B
+                .createMarkUnresolvedNonCopyableValueInst(
+                    Loc, val,
+                    MarkUnresolvedNonCopyableValueInst::CheckKind::
+                        NoConsumeOrAssign)
+                .getValue();
+    }
+
+    if (useWrapper && !arg->getType().isMoveOnly()) {
       if (fnConv.isSILIndirect(paramInfo)) {
-        arg = SGF.B.createCopyableToMoveOnlyWrapperAddr(VD, arg);
+        arg = SGF.B.createCopyableToMoveOnlyWrapperAddr(Loc, arg);
 
       } else if (paramInfo.isGuaranteedInCallee()) {
-        arg = SGF.B.createGuaranteedCopyableToMoveOnlyWrapperValue(VD, arg);
+        arg = SGF.B.createGuaranteedCopyableToMoveOnlyWrapperValue(Loc, arg);
 
       } else {
-        arg = SGF.B.createOwnedCopyableToMoveOnlyWrapperValue(VD, arg);
+        arg = SGF.B.createOwnedCopyableToMoveOnlyWrapperValue(Loc, arg);
       }
     }
 
@@ -1441,12 +1585,11 @@ static void emitCaptureArguments(SILGenFunction &SGF,
   }
 
   SGF.VarLocs[VD] = SILGenFunction::VarLoc(arg, enforcement, box);
+  SGF.enterFormalScopeCleanup(VD, arg);
   SGF.enterLocalVariableAddressableBufferScope(VD);
   SILDebugVariable DbgVar(VD->isLet(), ArgNo);
   if (auto *AllocStack = dyn_cast<AllocStackInst>(arg)) {
     AllocStack->setArgNo(ArgNo);
-  } else if (box || ty.isAddress()) {
-    SGF.B.emitDebugDescription(Loc, arg, DbgVar);
   } else {
     SGF.B.emitDebugDescription(Loc, arg, DbgVar);
   }
@@ -1497,11 +1640,11 @@ void SILGenFunction::emitProlog(
       // Opaque values are always passed 'owned', so add a clean up if needed.
       //
       // TODO: Should this be tied to the mv?
-      if (!lowering.isTrivial())
+      if (!lowering.isTrivial(&F))
         enterDestroyCleanup(val);
 
       ManagedValue mv;
-      if (lowering.isTrivial())
+      if (lowering.isTrivial(&F))
         mv = ManagedValue::forObjectRValueWithoutOwnership(val);
       else
         mv = ManagedValue::forUnmanagedOwnedValue(val);
@@ -1523,7 +1666,7 @@ void SILGenFunction::emitProlog(
   // uninhabited
   if (paramList) {
     for (auto *param : *paramList) {
-      if (param->getTypeInContext()->isStructurallyUninhabited()) {
+      if (isStructurallyUninhabited(param->getTypeInContext())) {
         SILLocation unreachableLoc(param);
         unreachableLoc.markAsPrologue();
         B.createUnreachable(unreachableLoc);
@@ -1616,9 +1759,9 @@ static void emitIndirectResultParameters(SILGenFunction &SGF,
 
   // And the abstraction pattern may force an indirect return even if the
   // concrete type wouldn't normally be returned indirectly.
-  if (!SILModuleConventions::isReturnedIndirectlyInSIL(resultConvType,
-                                                       SGF.SGM.M)) {
-    if (!SILModuleConventions(SGF.SGM.M).useLoweredAddresses()
+  if (!SILAddressConventions::isReturnedIndirectlyInSIL(resultConvType,
+                                                       SGF.F)) {
+    if (SGF.SGM.M.usesOpaqueValues()
         || origResultType.getResultConvention(SGF.SGM.Types) != AbstractionPattern::Indirect)
       return;
   }
@@ -1653,19 +1796,19 @@ static void emitIndirectErrorParameter(SILGenFunction &SGF,
 
   // And the abstraction pattern may force an indirect return even if the
   // concrete type wouldn't normally be returned indirectly.
-  if (!SILModuleConventions::isThrownIndirectlyInSIL(errorConvType,
-                                                     SGF.SGM.M)) {
-    if (!SILModuleConventions(SGF.SGM.M).useLoweredAddresses()
+  if (!SILAddressConventions::isThrownIndirectlyInSIL(errorConvType,
+                                                     SGF.F)) {
+    if (SGF.SGM.M.usesOpaqueValues()
         || origErrorType.getErrorConvention(SGF.SGM.Types)
             != AbstractionPattern::Indirect)
       return;
   }
 
   auto &ctx = SGF.getASTContext();
-  auto var = new (ctx) ParamDecl(SourceLoc(), SourceLoc(),
-                                 ctx.getIdentifier("$error"), SourceLoc(),
-                                 ctx.getIdentifier("$error"),
-                                 DC);
+  auto var = new (ctx) ParamDecl(
+      SourceLoc(), SourceLoc(),
+      ctx.getIdentifier(SILDebugVariable::ErrorVariableName), SourceLoc(),
+      ctx.getIdentifier(SILDebugVariable::ErrorVariableName), DC);
   var->setSpecifier(ParamSpecifier::InOut);
   var->setInterfaceType(errorType);
 
@@ -1743,13 +1886,25 @@ uint16_t SILGenFunction::emitBasicProlog(
                        std::move(scopedDependencyParams))
       .emitParams(origClosureType, paramList, selfParam);
 
-  // Record the ArgNo of the artificial $error inout argument. 
-  if (errorType && IndirectErrorResult == nullptr) {
+  // Record the ArgNo of the artificial $error inout argument.
+  //
+  // The abstraction pattern's `errorType` can describe a throwing closure
+  // while the emitted SIL function is non-throwing — this happens when a
+  // non-throwing literal is stored into a `throws(E)` position and the
+  // outer conversion adds the error result externally. The indirect error
+  // parameter emission above already guards on the lowered SIL function's
+  // conventions; do the same for the `$error` debug placeholder, which
+  // must only appear in a function whose SIL type has an error result
+  // (SIL verifier enforces this invariant).
+  if (errorType && !(*errorType)->isNever() &&
+      F.getLoweredFunctionType()->hasErrorResult() &&
+      !F.getLoweredFunctionType()->hasIndirectErrorResult()) {
     CanType errorTypeInContext =
       DC->mapTypeIntoEnvironment(*errorType)->getCanonicalType();
     auto loweredErrorTy = getLoweredType(*origErrorType, errorTypeInContext);
     ManagedValue undef = emitUndef(loweredErrorTy);
-    SILDebugVariable dbgVar("$error", /*Constant*/ false, ++ArgNo);
+    SILDebugVariable dbgVar(SILDebugVariable::ErrorVariableName,
+                            /*Constant*/ false, ++ArgNo);
     RegularLocation loc = RegularLocation::getAutoGeneratedLocation();
     if (throwsLoc.isValid())
       loc = throwsLoc;

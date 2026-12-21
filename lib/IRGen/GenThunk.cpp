@@ -38,7 +38,6 @@
 #include "Signature.h"
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/PrettyStackTrace.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/IRGen/Linking.h"
 #include "swift/SIL/SILDeclRef.h"
 #include "llvm/IR/Function.h"
@@ -140,7 +139,18 @@ void IRGenThunk::prepareArguments() {
     witnessMetadata.SelfMetadata = original.takeLast();
   }
 
-  SILFunctionConventions conv(origTy, IGF.getSILModule());
+  SILFunctionConventions conv(origTy, IGF.IGM.silConv);
+
+  // swiftself is the last parameter here (any witness metadata was popped
+  // above), so claim it now so the typed-error claim below lands on the
+  // indirect error slot.
+  bool claimedAsyncContext = false;
+  if (isAsync &&
+      (origTy->getRepresentation() == SILFunctionTypeRepresentation::Thick ||
+       irgen::hasSelfContextParameter(origTy))) {
+    selfValue = original.takeLast();
+    claimedAsyncContext = true;
+  }
 
   if (origTy->hasErrorResult()) {
     typedErrorIndirectErrorSlot = nullptr;
@@ -188,14 +198,17 @@ void IRGenThunk::prepareArguments() {
     original.transferInto(params, 1);
   }
 
-  selfValue = original.takeLast();
+  if (!claimedAsyncContext)
+    selfValue = original.takeLast();
 
   // Prepare indirect results, if any.
   SILType directResultType = conv.getSILResultType(expansionContext);
-  auto &directResultTL = IGF.IGM.getTypeInfo(directResultType);
-  auto &schema = directResultTL.nativeReturnValueSchema(IGF.IGM);
-  if (schema.requiresIndirect()) {
-    indirectReturnSlot = original.claimNext();
+  if (!conv.hasAddressResult()) {
+    auto &directResultTL = IGF.IGM.getTypeInfo(directResultType);
+    auto &schema = directResultTL.nativeReturnValueSchema(IGF.IGM);
+    if (schema.requiresIndirect()) {
+      indirectReturnSlot = original.claimNext();
+    }
   }
 
   original.transferInto(params, conv.getNumIndirectSILResults());
@@ -340,11 +353,11 @@ void IRGenThunk::emit() {
   Explosion result;
 
   // Determine if the result is returned indirectly.
-  SILFunctionConventions conv(origTy, IGF.getSILModule());
+  SILFunctionConventions conv(origTy, IGF.IGM.silConv);
   SILType directResultType = conv.getSILResultType(expansionContext);
   auto &directResultTL = IGF.IGM.getTypeInfo(directResultType);
   auto &schema = directResultTL.nativeReturnValueSchema(IGF.IGM);
-  if (schema.requiresIndirect()) {
+  if (!conv.hasAddressResult() && schema.requiresIndirect()) {
     Address indirectReturnAddr(indirectReturnSlot,
                                IGF.IGM.getStorageType(directResultType),
                                directResultTL.getBestKnownAlignment());
@@ -381,9 +394,8 @@ void IRGenThunk::emit() {
     // WE ARE HERE:
     // call ptr (...) @llvm.coro.suspend.retcon(...callee's yields...)
     // call swiftcc void %continuation(ptr noalias %callee_frame, ptr %allocator)
-    // call void @llvm.lifetime.end.p0(i64 -1, ptr %allocation_handle)
     // call void @llvm.coro.alloca.free(token %allocation)
-    // call i1 @llvm.coro.end(ptr %3, i1 false, token none)
+    // call void @llvm.coro.end(ptr %3, i1 false, token none)
     // unreachable
     auto *continuation = result.claimNext();
     auto sig = Signature::forCoroutineContinuation(IGF.IGM, origTy);
@@ -493,8 +505,10 @@ void IRGenThunk::emit() {
         if (auto *structTy = dyn_cast<llvm::StructType>(combined.combinedTy)) {
           llvm::Value *expandedResult =
               llvm::UndefValue::get(combined.combinedTy);
-          for (size_t i = 0, count = result.size(); i < count; i++) {
-            llvm::Value *elt = result.claimNext();
+          auto nativeResult =
+              schema.mapIntoNative(IGM, IGF, result, directResultType, false);
+          for (size_t i = 0, count = nativeResult.size(); i < count; i++) {
+            llvm::Value *elt = nativeResult.claimNext();
             auto *nativeTy = structTy->getElementType(i);
             elt = convertForDirectError(IGF, elt, nativeTy,
                                         /*forExtraction*/ false);
@@ -503,7 +517,9 @@ void IRGenThunk::emit() {
           }
           IGF.emitAllExtractValues(expandedResult, structTy, resultArgValues);
         } else {
-          resultArgValues = convertForDirectError(IGF, result.claimNext(),
+          auto nativeResult =
+              schema.mapIntoNative(IGM, IGF, result, directResultType, false);
+          resultArgValues = convertForDirectError(IGF, nativeResult.claimNext(),
                                                   combined.combinedTy,
                                                   /*forExtraction*/ false);
         }
@@ -551,6 +567,13 @@ void IRGenThunk::emit() {
   }
 
   // Return the result.
+  if (conv.hasAddressResult()) {
+    // Address results return a pointer directly.
+    assert(!result.empty() && "address result should produce a value");
+    IGF.Builder.CreateRet(result.claimNext());
+    return;
+  }
+
   if (result.empty()) {
     if (emission->getTypedErrorExplosion() &&
         !IGF.CurFn->getReturnType()->isVoidTy()) {
@@ -563,11 +586,14 @@ void IRGenThunk::emit() {
 
   auto resultTy = conv.getSILResultType(expansionContext);
   resultTy = resultTy.subst(IGF.getSILModule(), subMap);
+  SILType directErrorType;
+  if (errorValue) {
+    directErrorType = conv.getSILErrorType(expansionContext);
+  }
   IGF.emitScalarReturn(resultTy, resultTy, result,
-                       /*swiftCCReturn=*/false,
+                       /*swiftCCReturn=*/true,
                        /*isOutlined=*/false,
-                       /*mayPeepholeLoad=*/false,
-                       /*errorType=*/SILType());
+                       /*mayPeepholeLoad=*/false, directErrorType);
 }
 
 void IRGenModule::emitDispatchThunk(SILDeclRef declRef) {

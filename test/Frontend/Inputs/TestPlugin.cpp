@@ -14,7 +14,7 @@
 
 #include "llvm/Pass.h"
 #include "llvm/Passes/PassBuilder.h"
-#include "llvm/Passes/PassPlugin.h"
+#include "llvm/Plugins/PassPlugin.h"
 
 using namespace llvm;
 
@@ -25,7 +25,7 @@ void runTestPlugin(Function &F) {
   errs().write_escaped(F.getName()) << '\n';
 }
 
-struct TestPluginPass : PassInfoMixin<TestPluginPass> {
+struct TestPluginPass : OptionalPassInfoMixin<TestPluginPass> {
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &) {
     runTestPlugin(F);
     return PreservedAnalyses::all();

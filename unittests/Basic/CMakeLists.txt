@@ -23,11 +23,13 @@ add_swift_unittest(SwiftBasicTests
   FrozenMultiMapTest.cpp
   ImmutablePointerSetTest.cpp
   JSONSerialization.cpp
+  LanguageModeTest.cpp
   OptionSetTest.cpp
   Options.cpp
   OwnedStringTest.cpp
   MultiMapCacheTest.cpp
   PointerIntEnumTest.cpp
+  PointerIntPairTest.cpp
   PrefixMapTest.cpp
   RangeTest.cpp
   SmallMapTest.cpp
@@ -42,6 +44,7 @@ add_swift_unittest(SwiftBasicTests
   TransformRangeTest.cpp
   TypeLookupError.cpp
   UnicodeTest.cpp
+  SwiftVersionTest.cpp
   ${generated_tests}
   )
 
@@ -53,9 +56,20 @@ target_link_libraries(SwiftBasicTests
   swiftOption
   swiftThreading
   clangBasic
-  LLVMOption
   LLVMTestingSupport
   )
+
+if(LLVM_LINK_LLVM_DYLIB)
+  target_link_libraries(SwiftBasicTests
+    PRIVATE
+    LLVM
+    )
+else()
+  target_link_libraries(SwiftBasicTests
+    PRIVATE
+    LLVMOption
+    )
+endif()
 
 if(SWIFT_HOST_VARIANT STREQUAL "windows")
   target_link_libraries(SwiftBasicTests PRIVATE Synchronization)

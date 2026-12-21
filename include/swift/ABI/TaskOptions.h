@@ -122,6 +122,10 @@ public:
     WitnessTable = reinterpret_cast<const TaskExecutorWitnessTable*>(witnessTable);
   }
 
+  /// Whether the record holds an executor. A `nil` executor preference is
+  /// passed as a record without one.
+  bool hasExecutor() const { return Identity != nullptr; }
+
   /// Invokes Swift implemented `asUnownedTaskExecutor` in order to obtain an
   /// `TaskExecutorRef` which is properly populated with any flags it might need.
   TaskExecutorRef getExecutorRefFromUnownedTaskExecutor() const;

@@ -6,7 +6,6 @@
 // REQUIRES: swift_feature_LifetimeDependence
 // REQUIRES: swift_feature_AddressableTypes
 
-// REQUIRES: swift_in_compiler
 
 sil_stage canonical
 
@@ -96,6 +95,10 @@ sil @addressable_dependent_arg : $@convention(thin) (@in_guaranteed Addressable)
 sil @addressable_noescape_arg : $@convention(thin) (@in_guaranteed Addressable) -> @lifetime(borrow address_for_deps 0) @owned NE {
 [%0: noescape]
 }
+
+sil @scoped_dependent_inout_arg : $@convention(thin) (@inout Int) -> @lifetime(borrow 0) @owned NE
+
+sil @inherited_dependent_arg : $@convention(thin) (@in_guaranteed NE) -> @lifetime(copy 0) @owned NE
 
 // CHECK-LABEL: Address escape information for test_simple:
 // CHECK:       value:  %1 = struct_element_addr %0 : $*Str, #Str.a
@@ -730,36 +733,36 @@ bb0:
 // CHECK-LABEL: Address escape information for test_index_addr:
 // CHECK:      pair 0 - 1
 // CHECK-NEXT:   %2 = ref_tail_addr %1 : $X, $Int
-// CHECK-NEXT:   %5 = index_addr %2 : $*Int, %0 : $Builtin.Word
+// CHECK-NEXT:   %5 = index_addr [projection] %2 : $*Int, %0 : $Builtin.Word
 // CHECK-NEXT: may alias
 // CHECK:      pair 0 - 2
 // CHECK-NEXT:   %2 = ref_tail_addr %1 : $X, $Int
-// CHECK-NEXT:   %6 = index_addr %2 : $*Int, %3 : $Builtin.Word
+// CHECK-NEXT:   %6 = index_addr [projection] %2 : $*Int, %3 : $Builtin.Word
 // CHECK-NEXT: may alias
 // CHECK:      pair 0 - 3
 // CHECK-NEXT:   %2 = ref_tail_addr %1 : $X, $Int
-// CHECK-NEXT:   %7 = index_addr %2 : $*Int, %4 : $Builtin.Word
+// CHECK-NEXT:   %7 = index_addr [projection] %2 : $*Int, %4 : $Builtin.Word
 // CHECK-NEXT: may alias
 // CHECK:      pair 0 - 4
 // CHECK-NEXT:   %2 = ref_tail_addr %1 : $X, $Int
-// CHECK-NEXT:   %8 = index_addr %7 : $*Int, %4 : $Builtin.Word
+// CHECK-NEXT:   %8 = index_addr [projection] %7 : $*Int, %4 : $Builtin.Word
 // CHECK-NEXT: may alias
 // CHECK:      pair 1 - 2
-// CHECK-NEXT:   %5 = index_addr %2 : $*Int, %0 : $Builtin.Word
-// CHECK-NEXT:   %6 = index_addr %2 : $*Int, %3 : $Builtin.Word
+// CHECK-NEXT:   %5 = index_addr [projection] %2 : $*Int, %0 : $Builtin.Word
+// CHECK-NEXT:   %6 = index_addr [projection] %2 : $*Int, %3 : $Builtin.Word
 // CHECK-NEXT: may alias
 // CHECK:      pair 1 - 3
-// CHECK-NEXT:   %5 = index_addr %2 : $*Int, %0 : $Builtin.Word
-// CHECK-NEXT:   %7 = index_addr %2 : $*Int, %4 : $Builtin.Word
+// CHECK-NEXT:   %5 = index_addr [projection] %2 : $*Int, %0 : $Builtin.Word
+// CHECK-NEXT:   %7 = index_addr [projection] %2 : $*Int, %4 : $Builtin.Word
 // CHECK-NEXT: may alias
 // CHECK:      pair 1 - 4
-// CHECK-NEXT:   %5 = index_addr %2 : $*Int, %0 : $Builtin.Word
-// CHECK-NEXT:   %8 = index_addr %7 : $*Int, %4 : $Builtin.Word
+// CHECK-NEXT:   %5 = index_addr [projection] %2 : $*Int, %0 : $Builtin.Word
+// CHECK-NEXT:   %8 = index_addr [projection] %7 : $*Int, %4 : $Builtin.Word
 // CHECK-NEXT: may alias
 // CHECK:      pair 2 - 4
-// CHECK-NEXT:   %6 = index_addr %2 : $*Int, %3 : $Builtin.Word
-// CHECK-NEXT:   %8 = index_addr %7 : $*Int, %4 : $Builtin.Word
-// CHECK-NEXT: may alias
+// CHECK-NEXT:   %6 = index_addr [projection] %2 : $*Int, %3 : $Builtin.Word
+// CHECK-NEXT:   %8 = index_addr [projection] %7 : $*Int, %4 : $Builtin.Word
+// CHECK-NEXT: no alias
 // CHECK:      End function test_index_addr
 sil @test_index_addr : $@convention(thin) (Builtin.Word) -> () {
 bb0(%0 : $Builtin.Word):
@@ -768,10 +771,10 @@ bb0(%0 : $Builtin.Word):
   %2 = ref_tail_addr %1 : $X, $Int
   %3 = integer_literal $Builtin.Word, 2
   %4 = integer_literal $Builtin.Word, 1
-  %5 = index_addr %2 : $*Int, %0 : $Builtin.Word
-  %6 = index_addr %2 : $*Int, %3 : $Builtin.Word
-  %7 = index_addr %2 : $*Int, %4 : $Builtin.Word
-  %8 = index_addr %7 : $*Int, %4 : $Builtin.Word
+  %5 = index_addr [projection] %2 : $*Int, %0 : $Builtin.Word
+  %6 = index_addr [projection] %2 : $*Int, %3 : $Builtin.Word
+  %7 = index_addr [projection] %2 : $*Int, %4 : $Builtin.Word
+  %8 = index_addr [projection] %7 : $*Int, %4 : $Builtin.Word
   fix_lifetime %2 : $*Int
   fix_lifetime %5 : $*Int
   fix_lifetime %6 : $*Int
@@ -784,7 +787,7 @@ bb0(%0 : $Builtin.Word):
 // CHECK-LABEL: Address escape information for test_existentials:
 // CHECK:      pair 0 - 1
 // CHECK-NEXT:   %2 = init_existential_addr %1 : $*any P, $Int
-// CHECK-NEXT:   %4 = open_existential_addr immutable_access %1 : $*any P to $*@opened("D2149896-0C4D-11EE-92B7-0EA13E3AABB3", any P) Self
+// CHECK-NEXT:   %4 = open_existential_addr immutable_access %1 : $*any P to $*@opened(1, any P) Self
 // CHECK-NEXT: may alias
 // CHECK:      End function test_existentials
 sil @test_existentials : $@convention(thin) (Int) -> () {
@@ -793,9 +796,9 @@ bb0(%0 : $Int):
   %1 = alloc_stack $P
   %2 = init_existential_addr %1 : $*P, $Int
   store %0 to %2 : $*Int
-  %4 = open_existential_addr immutable_access %1 : $*any P to $*@opened("D2149896-0C4D-11EE-92B7-0EA13E3AABB3", any P) Self
+  %4 = open_existential_addr immutable_access %1 : $*any P to $*@opened(1, any P) Self
   fix_lifetime %2 : $*Int
-  fix_lifetime %4 : $*@opened("D2149896-0C4D-11EE-92B7-0EA13E3AABB3", any P) Self
+  fix_lifetime %4 : $*@opened(1, any P) Self
   dealloc_stack %1 : $*P
   %r = tuple ()
   return %r : $()
@@ -907,6 +910,7 @@ bb1(%13 : $()):
   return %8 : $XandIntClass
 
 bb2(%17 : $Error):
+  destroy_value [dead_end] %8
   unreachable
 }
 
@@ -1023,6 +1027,55 @@ bb0(%0 : $Int):
   return %9 : $()
 }
 
+// CHECK-LABEL: Address escape information for escape_via_scoped_dependent_inout:
+// CHECK: pair 0 - 1
+// CHECK-NEXT:   %{{.*}} = apply %{{.*}}(%{{.*}}) : $@convention(thin) (@inout Int) -> @lifetime(borrow 0) @owned NE
+// CHECK-NEXT:   %{{.*}} = alloc_stack $Int
+// CHECK-NEXT: may alias
+// CHECK-LABEL: End function escape_via_scoped_dependent_inout
+sil [ossa] @escape_via_scoped_dependent_inout : $@convention(thin) (Int) -> () {
+bb0(%0 : $Int):
+  specify_test "address_escape_info"
+  %1 = alloc_stack $Int
+  store %0 to [trivial] %1
+
+  %f = function_ref @scoped_dependent_inout_arg : $@convention(thin) (@inout Int) -> @lifetime(borrow 0) @owned NE
+  %a = apply %f(%1) : $@convention(thin) (@inout Int) -> @lifetime(borrow 0) @owned NE
+
+  fix_lifetime %a
+  fix_lifetime %1
+  destroy_value %a
+  dealloc_stack %1
+
+  %9 = tuple ()
+  return %9 : $()
+}
+
+// CHECK-LABEL: Address escape information for noescape_via_inherited_dependence:
+// CHECK: pair 0 - 1
+// CHECK-NEXT:   %{{.*}} = apply %{{.*}}(%{{.*}}) : $@convention(thin) (@in_guaranteed NE) -> @lifetime(copy 0) @owned NE
+// CHECK-NEXT:   %{{.*}} = alloc_stack $NE
+// CHECK-NEXT: no alias
+// CHECK-LABEL: End function noescape_via_inherited_dependence
+sil [ossa] @noescape_via_inherited_dependence : $@convention(thin) (@owned NE) -> () {
+bb0(%0 : @owned $NE):
+  specify_test "address_escape_info"
+  %1 = alloc_stack $NE
+  store %0 to [init] %1
+
+  %f = function_ref @inherited_dependent_arg : $@convention(thin) (@in_guaranteed NE) -> @lifetime(copy 0) @owned NE
+  %a = apply %f(%1) : $@convention(thin) (@in_guaranteed NE) -> @lifetime(copy 0) @owned NE
+
+  fix_lifetime %a
+  fix_lifetime %1
+  destroy_value %a
+  destroy_addr %1
+  dealloc_stack %1
+
+  %9 = tuple ()
+  return %9 : $()
+}
+
 // CHECK-LABEL: Address escape information for escaping_pointer_through_function:
 // CHECK:       value:  %1 = alloc_stack $Int
 // CHECK-NEXT:    ==>   %4 = apply undef(%3) : $@convention(thin) (Builtin.RawPointer) -> UnsafeMutableRawBufferPointer
@@ -1041,4 +1094,119 @@ bb0(%0 : $Int):
   return %7
 }
 
+struct Inner {
+  @_hasStorage var value: Builtin.NativeObject
+}
 
+struct Outer {
+  @_hasStorage var inner: Inner
+}
+
+// CHECK-LABEL: Address escape information for test_struct_element_addr_aliases_with_store_borrow:
+// CHECK:       pair 0 - 1
+// CHECK-NEXT:    %{{.*}} = struct_element_addr %{{.*}} : $*Outer, #Outer.inner
+// CHECK-NEXT:    %{{.*}} = store_borrow %{{.*}} to %{{.*}} : $*Outer
+// CHECK-NEXT:  may alias
+// CHECK:       End function test_struct_element_addr_aliases_with_store_borrow
+sil [ossa] @test_struct_element_addr_aliases_with_store_borrow : $@convention(thin) (@guaranteed Outer) -> () {
+bb0(%0 : @guaranteed $Outer):
+  specify_test "address_escape_info"
+  %1 = alloc_stack $Outer
+  %sb = store_borrow %0 to %1 : $*Outer
+  %addr = struct_element_addr %sb : $*Outer, #Outer.inner
+  fix_lifetime %addr : $*Inner
+  fix_lifetime %sb : $*Outer
+  end_borrow %sb : $*Outer
+  dealloc_stack %1 : $*Outer
+  %ret = tuple ()
+  return %ret : $()
+}
+
+sil @get_inner_addr : $@convention(thin) (@in_guaranteed Outer) -> @guaranteed_address Inner
+
+sil @use_inner : $@convention(thin) (@guaranteed Inner) -> ()
+
+// CHECK-LABEL: Address escape information for test_guaranteed_address_aliases_with_in_guaranteed:
+// CHECK:       pair 0 - 1
+// CHECK-NEXT:    %{{.*}} = apply %{{.*}}(%{{.*}}) : $@convention(thin) (@in_guaranteed Outer) -> @guaranteed_address Inner
+// CHECK-NEXT:    %{{.*}} = store_borrow %{{.*}} to %{{.*}} : $*Outer
+// CHECK-NEXT:  may alias
+// CHECK:       End function test_guaranteed_address_aliases_with_in_guaranteed
+sil [ossa] @test_guaranteed_address_aliases_with_in_guaranteed : $@convention(thin) (@guaranteed Outer) -> () {
+bb0(%0 : @guaranteed $Outer):
+  specify_test "address_escape_info"
+  %1 = alloc_stack $Outer
+  %sb = store_borrow %0 to %1 : $*Outer
+  %get_fn = function_ref @get_inner_addr : $@convention(thin) (@in_guaranteed Outer) -> @guaranteed_address Inner
+  %addr = apply %get_fn(%sb) : $@convention(thin) (@in_guaranteed Outer) -> @guaranteed_address Inner
+  fix_lifetime %addr : $*Inner
+  fix_lifetime %sb : $*Outer
+  end_borrow %sb : $*Outer
+  dealloc_stack %1 : $*Outer
+  %ret = tuple ()
+  return %ret : $()
+}
+
+sil @mutate_xandint_i : $@convention(method) (@inout XandInt) -> @inout Int {
+[%0: read s1.v**]
+[global: ]
+bb0(%0 : $*XandInt):
+  %1 = struct_element_addr %0 : $*XandInt, #XandInt.i
+  return %1 : $*Int
+}
+
+sil @write_through_pointer : $@convention(thin) (Builtin.RawPointer) -> ()
+
+// The address result of the mutate accessor escapes.
+//
+// CHECK-LABEL: Address escape information for test_mutate_accessor_result_escape:
+// CHECK:       value:  %1 = alloc_stack $XandInt
+// CHECK-NEXT:    ==>   %5 = apply %4(%1) : $@convention(method) (@inout XandInt) -> @inout Int
+// CHECK-NEXT:    ==>   %8 = apply %7(%6) : $@convention(thin) (Builtin.RawPointer) -> ()
+// CHECK:       End function test_mutate_accessor_result_escape
+sil @test_mutate_accessor_result_escape : $@convention(thin) (@owned XandInt) -> () {
+bb0(%0 : $XandInt):
+  specify_test "address_escape_info"
+  %1 = alloc_stack $XandInt
+  store %0 to %1 : $*XandInt
+  fix_lifetime %1 : $*XandInt
+  %4 = function_ref @mutate_xandint_i : $@convention(method) (@inout XandInt) -> @inout Int
+  %5 = apply %4(%1) : $@convention(method) (@inout XandInt) -> @inout Int
+  %6 = address_to_pointer %5 : $*Int to $Builtin.RawPointer
+  %7 = function_ref @write_through_pointer : $@convention(thin) (Builtin.RawPointer) -> ()
+  %8 = apply %7(%6) : $@convention(thin) (Builtin.RawPointer) -> ()
+  destroy_addr %1 : $*XandInt
+  dealloc_stack %1 : $*XandInt
+  %11 = tuple ()
+  return %11 : $()
+}
+
+sil @throwing_inout_yield_coroutine : $@yield_once_2 @convention(thin) (@inout X) -> (@yields @inout X, @error any Error)
+
+// CHECK-LABEL: Address escape information for indirect_argument_escape_to_try_begin_apply_yield:
+// CHECK:       value:  %1 = alloc_stack $X
+// CHECK-NEXT:    ==>   try_begin_apply %{{[0-9]+}}(%1) : $@yield_once_2 @convention(thin) (@inout X) -> (@yields @inout X, @error any Error), normal bb1, error bb2
+// CHECK-NEXT:    ==>   %{{[0-9]+}} = apply %{{[0-9]+}}(%{{[0-9]+}}) : $@convention(thin) (@inout X) -> ()
+// CHECK:       End function indirect_argument_escape_to_try_begin_apply_yield
+sil @indirect_argument_escape_to_try_begin_apply_yield : $@convention(thin) (@guaranteed X) -> @error any Error {
+bb0(%0 : $X):
+  specify_test "address_escape_info"
+  %1 = alloc_stack $X
+  store %0 to %1 : $*X
+  fix_lifetime %1 : $*X
+  %3 = function_ref @throwing_inout_yield_coroutine : $@yield_once_2 @convention(thin) (@inout X) -> (@yields @inout X, @error any Error)
+  try_begin_apply %3(%1) : $@yield_once_2 @convention(thin) (@inout X) -> (@yields @inout X, @error any Error), normal bb1, error bb2
+
+bb1(%4 : $*X, %5 : $Builtin.SILToken, %6 : $*Builtin.SILToken):
+  %7 = function_ref @inout_class_argument : $@convention(thin) (@inout X) -> ()
+  %8 = apply %7(%4) : $@convention(thin) (@inout X) -> ()
+  end_apply %5 as $()
+  dealloc_stack %6 : $*Builtin.SILToken
+  dealloc_stack %1 : $*X
+  %r = tuple ()
+  return %r : $()
+
+bb2(%9 : $any Error):
+  dealloc_stack %1 : $*X
+  throw %9 : $any Error
+}

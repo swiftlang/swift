@@ -58,6 +58,10 @@ import AST
 let constantCapturePropagation = FunctionPass(name: "constant-capture-propagation") {
   (function: Function, context: FunctionPassContext) in
 
+  guard function.hasOwnership else {
+    return
+  }
+
   for inst in function.instructions {
     guard let partialApply = inst as? PartialApplyInst,
           // Only support closures which - after generic specialization - are not generic anymore.
@@ -81,15 +85,17 @@ let constantCapturePropagation = FunctionPass(name: "constant-capture-propagatio
 }
 
 private func optimizeClosureWithDeadCaptures(of partialApply: PartialApplyInst, _ context: FunctionPassContext) {
-  if let callee = getSpecializedCalleeWithDeadParams(of: partialApply, context) {
-    rewritePartialApply(partialApply, withSpecialized: callee, arguments: [], context)
+  if let (callee, substitutions) = getSpecializedCalleeWithDeadParams(of: partialApply, context) {
+    rewritePartialApply(partialApply, withSpecialized: callee, substitutions: substitutions,
+                        arguments: [], context)
   }
 }
 
 private func constantPropagateCaptures(of partialApply: PartialApplyInst, _ context: FunctionPassContext) {
   guard let callee = partialApply.referencedFunction,
         callee.isDefinition,
-        let (constArgs, nonConstArgs) = partialApply.classifyArgumentsForConstness()
+        let (constArgs, nonConstArgs) = partialApply.classifyArgumentsForConstness(),
+        !hasConcreteClosureArgForGenericParam(constArgs, callee: callee, partialApply: partialApply)
   else {
     return
   }
@@ -108,37 +114,102 @@ private func constantPropagateCaptures(of partialApply: PartialApplyInst, _ cont
                                           constantArguments: constArgs, nonConstantArguments: nonConstArgs,
                                           context)
   }
+  // A noncopyable constant is moved into the closure (see `classifyArgumentsForConstness`).
+  // Destroying the caller's original would destroy the value a second time, so delete it instead.
+  var noncopyableConstants = [Value]()
+  var copyableConstArgs = [Operand]()
+  for argOp in constArgs {
+    if argOp.value.type.isMoveOnly {
+      noncopyableConstants.append(argOp.value)
+    } else {
+      copyableConstArgs.append(argOp)
+    }
+  }
   if !partialApply.isOnStack {
     // Escaping closures consume their arguments. Therefore we need to destroy the removed argument values.
-    addCompensatingDestroys(for: constArgs, context)
+    addCompensatingDestroys(for: copyableConstArgs, context)
   }
   let newArguments = Array(nonConstArgs.values)
-  rewritePartialApply(partialApply, withSpecialized: specializedCallee, arguments: newArguments, context)
+  rewritePartialApply(partialApply, withSpecialized: specializedCallee,
+                      substitutions: partialApply.substitutionMap, arguments: newArguments, context)
+  for constant in noncopyableConstants {
+    eraseDeadConstant(constant, context)
+  }
+}
+
+/// Deletes `value` and the values it's computed from that have no uses other than debug uses.
+private func eraseDeadConstant(_ value: Value, _ context: FunctionPassContext) {
+  guard let inst = value.definingInstruction, inst.isTriviallyDeadIgnoringDebugUses else {
+    return
+  }
+  var operandValues = [Value]()
+  for operand in inst.operands where !operandValues.contains(where: { $0 == operand.value }) {
+    operandValues.append(operand.value)
+  }
+  context.erase(instruction: inst)
+  for operandValue in operandValues {
+    eraseDeadConstant(operandValue, context)
+  }
+}
+
+/// True if `use` consumes its value, and its value and each noncopyable value that it's computed
+/// from has no other use than its consumer, apart from debug uses. A value without ownership, such
+/// as a `thin_to_thick_function`, isn't consumed, but it must not have other uses either.
+private func isOnlyConsumed(by use: Operand) -> Bool {
+  let value = use.value
+  guard use.endsLifetime || value.ownership == .none,
+        value.uses.ignoreDebugUses.allSatisfy({ $0 == use }),
+        let inst = value.definingInstruction
+  else {
+    return false
+  }
+  return inst.operands.allSatisfy { !$0.value.type.isMoveOnly || isOnlyConsumed(by: $0) }
+}
+
+// Propagating a concrete-typed closure into an argument slot whose declared type still has
+// a type parameter would cause a type mismatch and SIL verification failure.
+private func hasConcreteClosureArgForGenericParam(_ constArgs: [Operand], callee: Function,
+                                                  partialApply: PartialApplyInst) -> Bool {
+  constArgs.contains(where: {
+    let calleeArgIdx = partialApply.calleeArgumentIndex(of: $0)!
+    let paramType = callee.argumentConventions[parameter: calleeArgIdx]!.type
+    return paramType.isLoweredFunction && paramType.hasTypeParameter
+  })
 }
 
 private func getSpecializedCalleeWithDeadParams(of partialApply: PartialApplyInst,
                                                 _ context: FunctionPassContext
-) -> Function? {
-  guard let specialized = partialApply.getCalleeOfForwardingThunkWithDeadCaptures(),
-        specialized.abi == .Swift
+) -> (callee: Function, substitutions: SubstitutionMap)? {
+  guard let (callee, calleeSubs) = partialApply.getCalleeOfForwardingThunkWithDeadCaptures(),
+        callee.abi == .Swift
   else {
     return nil
   }
 
-  // Specialize the callee if it is generic
-  if partialApply.substitutionMap.hasAnySubstitutableParams {
-    guard specialized.isDefinition,
-          partialApply.referencedFunction!.shouldOptimize, specialized.shouldOptimize
+  // `calleeSubs` are the substitutions with which the thunk calls the callee. They are written in
+  // terms of the thunk's generic environment. Map them into the context of the `partial_apply` to
+  // get the substitutions which the new `partial_apply` of the callee needs to use.
+  let substitutions = calleeSubs.substitute(with: partialApply.substitutionMap)
+
+  // Any remaining archetype - e.g. a local archetype of an opened existential in the thunk - does
+  // not exist in the context of the `partial_apply`.
+  guard !substitutions.replacementTypes.contains(where: { $0.hasArchetype }) else {
+    return nil
+  }
+
+  // Specialize the callee if it is still generic
+  if substitutions.isEffectivelyGeneric {
+    guard callee.isDefinition,
+          partialApply.referencedFunction!.shouldOptimize, callee.shouldOptimize,
+          let genericSpecialized = context.specialize(function: callee, for: substitutions,
+                                                      convertIndirectToDirect: false, isMandatory: false)
     else {
       return nil
     }
-
-    let genericSpecialized = context.specialize(function: specialized, for: partialApply.substitutionMap,
-                                                convertIndirectToDirect: false, isMandatory: false)
-    return genericSpecialized
+    return (genericSpecialized, SubstitutionMap())
   }
 
-  return specialized
+  return (callee, substitutions)
 }
 
 private func specializeClosure(specializedName: String,
@@ -152,18 +223,33 @@ private func specializeClosure(specializedName: String,
   newParams.append(contentsOf: nonConstantArguments.map { partialApply.parameter(for: $0)! })
 
   let isGeneric = newParams.contains { $0.type.hasTypeParameter } ||
-                  callee.convention.results.contains { $0.type.hasTypeParameter } ||
+                  callee.convention.resultsWithError.contains { $0.type.hasTypeParameter } ||
                   callee.convention.errorResult?.type.hasTypeParameter ?? false
+
+  let representation = partialApply.callee.type.functionTypeRepresentation
+  // We are removing arguments from the original function. If the removed argument is the
+  // "self" argument, the specialized function cannot be a "method" anymore. It's in general
+  // safe to make it a "thin" function (even if "self" was not removed).
+  let newRepr = representation == .method ? .thin : representation
 
   let specializedClosure = context.createSpecializedFunctionDeclaration(from: callee,
                                                                         withName: specializedName,
                                                                         withParams: newParams,
+                                                                        withRepresentation: newRepr,
                                                                         preserveGenericSignature: isGeneric)
 
   context.buildSpecializedFunction(specializedFunction: specializedClosure) { (specializedClosure, specContext) in
-    cloneAndSpecializeFunction(from: callee, toEmpty: specializedClosure,
-                               substitutions: partialApply.substitutionMap,
-                               specContext)
+    if isGeneric {
+      // When the specialized closure is still generic, clone without type substitutions.
+      // The mangled name only encodes constant values, not type substitutions, so the body
+      // must stay generic to avoid ODR violations when different concrete types produce the
+      // same symbol but with different type-substituted bodies.
+      cloneFunction(from: callee, toEmpty: specializedClosure, specContext)
+    } else {
+      cloneAndSpecializeFunction(from: callee, toEmpty: specializedClosure,
+                                 substitutions: partialApply.substitutionMap,
+                                 specContext)
+    }
 
     let entryBlock = specializedClosure.entryBlock
     for constArgOp in constantArguments {
@@ -184,22 +270,35 @@ private func cloneArgument(_ argumentOp: Operand,
                            to targetFunction: Function,
                            _ context: FunctionPassContext
 ) {
-  var argCloner = Cloner(cloneBefore: targetFunction.entryBlock.instructions.first!, context)
+  let firstInst = targetFunction.entryBlock.instructions.first!
+  // The constants come from another function, so attribute them to the specialized
+  // closure. They materialize an argument, so they belong to the prologue.
+  let location = targetFunction.location.asPrologue
+  var argCloner = Cloner(cloneBefore: firstInst, location: location, context)
   defer { argCloner.deinitialize() }
 
   let clonedArg = argCloner.cloneRecursively(value: argumentOp.value)
   let calleeArgIdx = partialApply.calleeArgumentIndex(of: argumentOp)!
   let calleeArg = targetFunction.arguments[calleeArgIdx]
-  calleeArg.uses.replaceAll(with: clonedArg, context)
 
-  if partialApply.calleeArgumentConventions[calleeArgIdx].isGuaranteed {
+  if partialApply.calleeArgumentConventions[calleeArgIdx].isGuaranteed,
+     clonedArg.ownership == .owned
+  {
+    let builder = Builder(before: firstInst, location: location, context)
+    let borrowedClonedArg = builder.createBeginBorrow(of: clonedArg)
+    calleeArg.uses.replaceAll(with: borrowedClonedArg, context)
+
     // If the original argument was passed as guaranteed, i.e. is _not_ destroyed in the closure, we have
     // to destroy the cloned argument at function exits.
     Builder.insertCleanupAtFunctionExits(of: targetFunction, context) { builder in
+      builder.createEndBorrow(of: borrowedClonedArg)
       builder.emitDestroy(of: clonedArg)
     }
+    completeLifetime(of: borrowedClonedArg, context)
+    completeLifetime(of: clonedArg, context)
+  } else {
+    calleeArg.uses.replaceAll(with: clonedArg, context)
   }
-
 }
 
 private func addCompensatingDestroys(for constantArguments: [Operand], _ context: FunctionPassContext) {
@@ -210,19 +309,23 @@ private func addCompensatingDestroys(for constantArguments: [Operand], _ context
 }
 
 private func rewritePartialApply(_ partialApply: PartialApplyInst, withSpecialized specialized: Function,
-                                 arguments: [Value], _ context: FunctionPassContext) {
+                                 substitutions: SubstitutionMap, arguments: [Value],
+                                 _ context: FunctionPassContext) {
   let builder = Builder(before: partialApply, context)
   let fri = builder.createFunctionRef(specialized)
+  let calleeSubs = specialized.genericSignature.isEmpty ? SubstitutionMap() : substitutions
   let newClosure: Value
-  if arguments.isEmpty {
+  if arguments.isEmpty, calleeSubs.isEmpty, fri.type.functionTypeRepresentation == .thin {
     newClosure = builder.createThinToThickFunction(thinFunction: fri, resultType: partialApply.type)
     context.erase(instructions: partialApply.uses.users(ofType: DeallocStackInst.self))
   } else {
-    newClosure = builder.createPartialApply(
+    let newPartialApply = builder.createPartialApply(
       function: fri,
-      substitutionMap: specialized.genericSignature.isEmpty ? SubstitutionMap() : partialApply.substitutionMap,
+      substitutionMap: calleeSubs,
       capturedArguments: arguments, calleeConvention: partialApply.calleeConvention,
-      hasUnknownResultIsolation: partialApply.hasUnknownResultIsolation, isOnStack: partialApply.isOnStack)
+      hasUnknownResultIsolation: partialApply.hasUnknownResultIsolation, isOnStack: partialApply.isOnStack,
+      isNested: partialApply.isNested, executionSemantics: partialApply.executionSemantics)
+    newClosure = newPartialApply
   }
   partialApply.uses.replaceAll(with: newClosure, context)
 
@@ -242,9 +345,10 @@ private func rewritePartialApply(_ partialApply: PartialApplyInst, withSpecializ
 
 private extension PartialApplyInst {
 
-  /// Returns the callee if this is a `partial_apply` of a thunk which directly forwards all arguments
-  /// to the callee and has no other side-effects.
-  func getCalleeOfForwardingThunkWithDeadCaptures() -> Function? {
+  /// Returns the callee - and the substitutions with which it is called - if this is a
+  /// `partial_apply` of a thunk which directly forwards all arguments to the callee and has no
+  /// other side-effects.
+  func getCalleeOfForwardingThunkWithDeadCaptures() -> (callee: Function, substitutions: SubstitutionMap)? {
     guard let thunk = referencedFunction,
           let thunkEntryBlock = thunk.blocks.first
     else {
@@ -259,7 +363,7 @@ private extension PartialApplyInst {
       return nil
     }
 
-    var callee: Function? = nil
+    var callee: (callee: Function, substitutions: SubstitutionMap)? = nil
     var returnValue: Value? = nil
     var errorValue: Value? = nil
 
@@ -304,9 +408,20 @@ private extension PartialApplyInst {
     var nonConstArgs = [Operand]()
     var hasKeypath = false
     for argOp in argumentOperands {
+      // A noncopyable constant, such as an exactly-once function or a noncopyable struct, can't be
+      // copied, only moved into the closure. That only keeps its lifetime if the closure is
+      // exactly-once, so that it consumes the constant when it's called, and nothing else uses
+      // the constant. Otherwise, a dropped closure wouldn't destroy the constant, and a borrowed
+      // constant would be destroyed in each call.
+      if argOp.value.type.isMoveOnly,
+         executionSemantics != .once || !isOnlyConsumed(by: argOp)
+      {
+        nonConstArgs.append(argOp)
+        continue
+      }
       // In non-OSSA we don't know where to insert the compensating release for a propagated keypath.
       // Therefore bail if a keypath has multiple uses.
-      switch argOp.value.isConstant(requireSingleUse: !parentFunction.hasOwnership && !isOnStack) {
+      switch argOp.value.isConstant() {
       case .constant:
         constArgs.append(argOp)
       case .constantWithKeypath:
@@ -331,12 +446,12 @@ private extension PartialApplyInst {
 }
 
 private extension FullApplySite {
-  func getCalleeWithForwardedArguments(numArguments: Int) -> Function? {
+  func getCalleeWithForwardedArguments(numArguments: Int) -> (callee: Function, substitutions: SubstitutionMap)? {
     if let callee = referencedFunction,
        callee.numArguments == numArguments,
        zip(parentFunction.entryBlock.arguments, arguments).allSatisfy({ $0.0 == $0.1 })
     {
-      return callee
+      return (callee, substitutionMap)
     }
     return nil
   }
@@ -358,31 +473,28 @@ private enum ConstantKind {
 }
 
 private extension Value {
-  func isConstant(requireSingleUse: Bool) -> ConstantKind {
+  func isConstant() -> ConstantKind {
     // All instructions handled here must also be handled in
     // `FunctionSignatureSpecializationMangler::mangleConstantProp`.
     let result: ConstantKind
     switch self {
     case let si as StructInst:
       result = si.operands.reduce(.constant, {
-        $0.merge(with: $1.value.isConstant(requireSingleUse: requireSingleUse))
+        $0.merge(with: $1.value.isConstant())
       })
     case is ThinToThickFunctionInst, is ConvertFunctionInst, is UpcastInst, is OpenExistentialRefInst:
-      result = (self as! UnaryInstruction).operand.value.isConstant(requireSingleUse: requireSingleUse)
+      result = (self as! UnaryInstruction).operand.value.isConstant()
     case is StringLiteralInst, is IntegerLiteralInst, is FloatLiteralInst, is FunctionRefInst, is GlobalAddrInst:
       result = .constant
     case let keyPath as KeyPathInst:
       guard keyPath.operands.isEmpty,
             keyPath.hasPattern,
-            !keyPath.substitutionMap.hasAnySubstitutableParams
+            !keyPath.substitutionMap.isEffectivelyGeneric
       else {
         return .notConstant
       }
       result = .constantWithKeypath
     default:
-      return .notConstant
-    }
-    if requireSingleUse, result == .constantWithKeypath, !uses.ignoreDebugUses.isSingleUse {
       return .notConstant
     }
     return result

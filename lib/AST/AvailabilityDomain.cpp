@@ -12,6 +12,7 @@
 
 #include "swift/AST/AvailabilityDomain.h"
 #include "swift/AST/ASTContext.h"
+#include "swift/AST/AvailabilityContext.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/DiagnosticsSema.h"
 #include "swift/AST/Module.h"
@@ -146,9 +147,9 @@ bool AvailabilityDomain::isVersioned() const {
   case Kind::Platform:
     return true;
   case Kind::Custom:
-    // FIXME: [availability] Support versioned custom availability domains
-    return false;
+    return getCustomDomain()->isVersioned();
   }
+  llvm_unreachable("covered switch");
 }
 
 bool AvailabilityDomain::isVersionValid(
@@ -171,7 +172,7 @@ bool AvailabilityDomain::isVersionValid(
   case Kind::Platform:
     // If the platform kind corresponds to a specific OS, LLVM is the source of
     // truth for version validity.
-    if (auto osType = tripleOSTypeForPlatform(getPlatformKind()))
+    if (auto osType = tripleOSTypeForPlatform(*getPlatformKind()))
       return llvm::Triple::isValidVersionForOS(*osType, version);
 
     // Unified versioning for Apple's operating systems starts at 26.0.
@@ -183,6 +184,7 @@ bool AvailabilityDomain::isVersionValid(
   case Kind::Custom:
     return true;
   }
+  llvm_unreachable("covered switch");
 }
 
 bool AvailabilityDomain::supportsContextRefinement() const {
@@ -197,6 +199,7 @@ bool AvailabilityDomain::supportsContextRefinement() const {
   case Kind::Custom:
     return true;
   }
+  llvm_unreachable("covered switch");
 }
 
 bool AvailabilityDomain::supportsQueries() const {
@@ -211,6 +214,7 @@ bool AvailabilityDomain::supportsQueries() const {
   case Kind::Custom:
     return true;
   }
+  llvm_unreachable("covered switch");
 }
 
 bool AvailabilityDomain::isActive(const ASTContext &ctx,
@@ -227,12 +231,13 @@ bool AvailabilityDomain::isActive(const ASTContext &ctx,
     // standalone Swift runtime.
     return ctx.LangOpts.hasFeature(Feature::SwiftRuntimeAvailability);
   case Kind::Platform:
-    return isPlatformActive(getPlatformKind(), ctx.LangOpts, forTargetVariant);
+    return isPlatformActive(*getPlatformKind(), ctx.LangOpts, forTargetVariant);
   case Kind::Custom:
     // For now, custom domains are always active but it's conceivable that in
     // the future someone might want to define a domain but leave it inactive.
     return true;
   }
+  llvm_unreachable("covered switch");
 }
 
 bool AvailabilityDomain::isActivePlatform(const ASTContext &ctx,
@@ -259,6 +264,7 @@ bool AvailabilityDomain::mustBeSpecifiedAlone() const {
     // specified together in the future, this will need to be re-designed.
     return false;
   }
+  llvm_unreachable("covered switch");
 }
 
 static std::optional<llvm::VersionTuple>
@@ -281,6 +287,7 @@ getDeploymentVersion(const AvailabilityDomain &domain, const ASTContext &ctx) {
       return ctx.LangOpts.getMinPlatformVersion();
     return std::nullopt;
   }
+  llvm_unreachable("covered switch");
 }
 
 std::optional<AvailabilityRange>
@@ -319,10 +326,11 @@ llvm::StringRef AvailabilityDomain::getNameForDiagnostics() const {
   case Kind::Embedded:
     return "Embedded Swift";
   case Kind::Platform:
-    return swift::prettyPlatformString(getPlatformKind());
+    return swift::prettyPlatformString(*getPlatformKind());
   case Kind::Custom:
     return getCustomDomain()->getName().str();
   }
+  llvm_unreachable("covered switch");
 }
 
 llvm::StringRef AvailabilityDomain::getNameForAttributePrinting() const {
@@ -338,10 +346,11 @@ llvm::StringRef AvailabilityDomain::getNameForAttributePrinting() const {
   case Kind::Embedded:
     return "Embedded";
   case Kind::Platform:
-    return swift::platformString(getPlatformKind());
+    return swift::platformString(*getPlatformKind());
   case Kind::Custom:
     return getCustomDomain()->getName().str();
   }
+  llvm_unreachable("covered switch");
 }
 
 ValueDecl *AvailabilityDomain::getDecl() const {
@@ -358,22 +367,50 @@ ModuleDecl *AvailabilityDomain::getModule() const {
   return nullptr;
 }
 
-bool AvailabilityDomain::contains(const AvailabilityDomain &other) const {
-  switch (getKind()) {
-  case Kind::Universal:
-    return true;
-  case Kind::SwiftLanguageMode:
-  case Kind::StandaloneSwiftRuntime:
-  case Kind::PackageDescription:
-  case Kind::Embedded:
-  case Kind::Custom:
-    return other == *this;
-  case Kind::Platform:
-    if (getPlatformKind() == other.getPlatformKind())
-      return true;
-    return inheritsAvailabilityFromPlatform(other.getPlatformKind(),
-                                            getPlatformKind());
+/// Returns true if `child` is a strict subset of `parent`.
+static bool domainIsStrictSubsetOf(const AvailabilityDomain &child,
+                                   const AvailabilityDomain &parent) {
+  switch (parent.getKind()) {
+  case AvailabilityDomain::Kind::Universal:
+  case AvailabilityDomain::Kind::SwiftLanguageMode:
+  case AvailabilityDomain::Kind::StandaloneSwiftRuntime:
+  case AvailabilityDomain::Kind::PackageDescription:
+  case AvailabilityDomain::Kind::Embedded:
+    // These domains do not have any children in the lattice.
+    return false;
+  case AvailabilityDomain::Kind::Platform: {
+    // A non-platform domain is never a subset of a platform domain.
+    auto childPlatform = child.getPlatformKind();
+    if (!childPlatform)
+      return false;
+
+    return inheritsAvailabilityFromPlatform(*childPlatform,
+                                            *parent.getPlatformKind());
   }
+  case AvailabilityDomain::Kind::Custom:
+    // Custom domains do not yet support inheritance relationships.
+    return false;
+  }
+  llvm_unreachable("covered switch");
+}
+
+bool AvailabilityDomain::contains(const AvailabilityDomain &other) const {
+  if (other == *this)
+    return true;
+  return domainIsStrictSubsetOf(other, *this);
+}
+
+bool AvailabilityDomain::isSupersetOf(const AvailabilityDomain &other) const {
+  if (other == *this)
+    return false;
+  return domainIsStrictSubsetOf(other, *this);
+}
+
+bool AvailabilityDomain::isRelated(const AvailabilityDomain &other) const {
+  if (other == *this)
+    return true;
+  return domainIsStrictSubsetOf(other, *this) ||
+         domainIsStrictSubsetOf(*this, other);
 }
 
 bool AvailabilityDomain::isRoot() const {
@@ -390,9 +427,11 @@ bool AvailabilityDomain::isRoot() const {
     // For now, all custom domains are their own root.
     return true;
   }
+  llvm_unreachable("covered switch");
 }
 
 AvailabilityDomain AvailabilityDomain::getRootDomain() const {
+  // Currently, all non-platform domains are root domains.
   if (!isPlatform())
     return *this;
 
@@ -402,7 +441,7 @@ AvailabilityDomain AvailabilityDomain::getRootDomain() const {
     return iOSDomain;
 
   // App Extension domains are contained by their base platform domain.
-  if (auto basePlatform = basePlatformForExtensionPlatform(getPlatformKind()))
+  if (auto basePlatform = basePlatformForExtensionPlatform(*getPlatformKind()))
     return AvailabilityDomain::forPlatform(*basePlatform);
 
   return *this;
@@ -474,17 +513,23 @@ getRemappedDeprecatedObsoletedVersionForFallbackPlatform(
   return Mapping->mapDeprecatedObsoletedAvailabilityVersion(Version);
 }
 
-AvailabilityDomainAndRange AvailabilityDomain::getRemappedDomainAndRange(
-    const llvm::VersionTuple &version, AvailabilityVersionKind versionKind,
-    const ASTContext &ctx) const {
-  auto remappedDomain = getRemappedDomainOrNull(ctx);
-  if (!remappedDomain)
-    return {*this, AvailabilityRange{version}};
+bool AvailabilityDomain::requiresVersionRemapping(
+    AvailabilityDomain toDomain, const llvm::VersionTuple &version) const {
+  // Precondition: The target domain inherits from this domain.
+  DEBUG_ASSERT(contains(toDomain));
 
-  if (getPlatformKind() == PlatformKind::anyAppleOS)
-    return {*remappedDomain, AvailabilityRange{version}};
+  // Currently, the only visionOS requires remapping versions from iOS. Since
+  // version 26, the versions of visionOS and iOS are the same.
+  return getPlatformKind() == PlatformKind::iOS &&
+         AvailabilityDomain::forPlatform(PlatformKind::visionOS)
+             .contains(toDomain) &&
+         version < llvm::VersionTuple(26);
+}
 
-  if (getPlatformKind() == PlatformKind::iOS) {
+AvailabilityRange AvailabilityDomain::getRemappedRange(
+    AvailabilityDomain toDomain, const llvm::VersionTuple &version,
+    AvailabilityVersionKind versionKind, const ASTContext &ctx) const {
+  if (requiresVersionRemapping(toDomain, version)) {
     std::optional<clang::VersionTuple> remappedVersion;
     switch (versionKind) {
     case AvailabilityVersionKind::Introduced:
@@ -500,10 +545,24 @@ AvailabilityDomainAndRange AvailabilityDomain::getRemappedDomainAndRange(
     }
 
     if (remappedVersion)
-      return {*remappedDomain, AvailabilityRange{*remappedVersion}};
+      return AvailabilityRange(*remappedVersion);
   }
 
-  return {*this, AvailabilityRange{version}};
+  // If there isn't a special remapping rule, the default remapping is to keep
+  // the version as-is and we know this is valid because the target domain
+  // inherits from this domain.
+  return AvailabilityRange{version};
+}
+
+AvailabilityDomainAndRange AvailabilityDomain::getRemappedDomainAndRange(
+    const llvm::VersionTuple &version, AvailabilityVersionKind versionKind,
+    const ASTContext &ctx) const {
+  auto remappedDomain = getRemappedDomainOrNull(ctx);
+  if (!remappedDomain)
+    return {*this, AvailabilityRange{version}};
+
+  return {*remappedDomain,
+          getRemappedRange(*remappedDomain, version, versionKind, ctx)};
 }
 
 bool IsCustomAvailabilityDomainPermanentlyEnabled::evaluate(
@@ -522,15 +581,12 @@ bool IsCustomAvailabilityDomainPermanentlyEnabled::evaluate(
   if (!domainDecl)
     return false;
 
-  if (auto deprecatedAttr = domainDecl->getDeprecatedAttr()) {
-    if (deprecatedAttr->getDomain().isUniversal())
-      return true;
-  }
-
-  if (auto unavailableAttr = domainDecl->getUnavailableAttr()) {
-    if (unavailableAttr->getDomain().isUniversal())
-      return true;
-  }
+  auto deploymentAvailability =
+      AvailabilityContext::forDeploymentTarget(domainDecl->getASTContext());
+  auto restriction = deploymentAvailability.restrictionForDecl(domainDecl);
+  if (restriction)
+    if (restriction->isUnavailable() || restriction->isDeprecated())
+      return restriction->getDomain().isUniversal();
 
   return false;
 }
@@ -564,6 +620,7 @@ AvailabilityDomain AvailabilityDomain::copy(ASTContext &ctx) const {
     // be copied to the other context, allocating new storage if necessary.
     llvm::report_fatal_error("unsupported");
   }
+  llvm_unreachable("covered switch");
 }
 
 bool StableAvailabilityDomainComparator::operator()(
@@ -581,7 +638,7 @@ bool StableAvailabilityDomainComparator::operator()(
   case AvailabilityDomain::Kind::Embedded:
     return false;
   case AvailabilityDomain::Kind::Platform:
-    return lhs.getPlatformKind() < rhs.getPlatformKind();
+    return *lhs.getPlatformKind() < *rhs.getPlatformKind();
   case AvailabilityDomain::Kind::Custom: {
     auto lhsMod = lhs.getModule();
     auto rhsMod = rhs.getModule();
@@ -592,18 +649,20 @@ bool StableAvailabilityDomainComparator::operator()(
            rhs.getNameForAttributePrinting();
   }
   }
+  llvm_unreachable("covered switch");
 }
 
-CustomAvailabilityDomain::CustomAvailabilityDomain(Identifier name, Kind kind,
-                                                   ModuleDecl *mod,
-                                                   ValueDecl *decl,
-                                                   FuncDecl *predicateFunc)
+CustomAvailabilityDomain::CustomAvailabilityDomain(
+    Identifier name, Kind kind, ModuleDecl *mod, ValueDecl *decl,
+    FuncDecl *predicateFunc, bool versioned, Identifier predicateSymbol)
     : name(name), mod(mod), decl(decl), predicateFunc(predicateFunc),
-      kind(kind) {
+      predicateSymbol(predicateSymbol), kind(kind), versioned(versioned) {
   ASSERT(!name.empty());
   ASSERT(mod);
-  if (predicateFunc)
+  // Only dynamic domains have predicates or versions, for now.
+  if (predicateFunc || !predicateSymbol.empty() || versioned)
     ASSERT(kind == Kind::Dynamic);
+  ASSERT(!(predicateFunc && !predicateSymbol.empty()));
 }
 
 void CustomAvailabilityDomain::Profile(llvm::FoldingSetNodeID &ID,
@@ -640,14 +699,12 @@ AvailabilityDomainOrIdentifier::lookUpInDeclContext(
         !hasCustomAvailability || declContext->isInSwiftinterface();
     if (auto suggestion = closestCorrectedPlatformString(domainString)) {
       diags
-          .diagnose(loc, diag::availability_suggest_platform_name, identifier,
+          .diagnose(loc, diag::availability_suggest_domain, identifier,
                     *suggestion)
           .limitBehaviorIf(downgradeErrors, DiagnosticBehavior::Warning)
           .fixItReplace(SourceRange(loc), *suggestion);
     } else {
-      diags
-          .diagnose(loc, diag::availability_unrecognized_platform_name,
-                    identifier)
+      diags.diagnose(loc, diag::availability_domain_not_found, identifier)
           .limitBehaviorIf(downgradeErrors, DiagnosticBehavior::Warning);
     }
     return std::nullopt;
@@ -661,13 +718,6 @@ AvailabilityDomainOrIdentifier::lookUpInDeclContext(
   if (domain->isCustom() && !hasCustomAvailability) {
     diags.diagnose(loc, diag::availability_domain_requires_feature, *domain,
                    "CustomAvailability");
-    return std::nullopt;
-  }
-
-  if (domain->getPlatformKind() == PlatformKind::anyAppleOS &&
-      !ctx.LangOpts.hasFeature(Feature::AnyAppleOSAvailability)) {
-    diags.diagnose(loc, diag::availability_domain_requires_feature, *domain,
-                   "AnyAppleOSAvailability");
     return std::nullopt;
   }
 

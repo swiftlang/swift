@@ -73,7 +73,10 @@ static void configureARM64(IRGenModule &IGM, const llvm::Triple &triple,
 
   // ARM64 Darwin has swiftSwiftDirectRuntime, but not in Embedded mode. JIT
   // mode can't load the static library, so disable it there as well.
-  if (triple.isOSDarwin() &&
+  bool targetOSHasDirectRuntime = triple.isMacOSX() || triple.isiOS() ||
+                                  triple.isWatchOS() || triple.isXROS();
+
+  if (targetOSHasDirectRuntime &&
       !IGM.getSwiftModule()->getASTContext().LangOpts.hasFeature(
           Feature::Embedded) &&
       !IGM.getOptions().UseJIT)
@@ -194,6 +197,8 @@ static void configureWasm32(IRGenModule &IGM, const llvm::Triple &triple,
                             SwiftTargetInfo &target) {
   target.LeastValidPointerValue =
     SWIFT_ABI_WASM32_LEAST_VALID_POINTER;
+
+  target.UsableSwiftAsyncContextAddrIntrinsic = true;
 }
 
 /// Configure a default target.
@@ -210,13 +215,6 @@ SwiftTargetInfo::SwiftTargetInfo(
             SWIFT_ABI_DEFAULT_OBJC_RESERVED_BITS_MASK);
   setToMask(FunctionPointerSpareBits, numPointerBits,
             SWIFT_ABI_DEFAULT_FUNCTION_SPARE_BITS_MASK);
-  if (numPointerBits == 64) {
-    ReferencePoisonDebugValue =
-      SWIFT_ABI_DEFAULT_REFERENCE_POISON_DEBUG_VALUE_64;
-  } else {
-    ReferencePoisonDebugValue =
-      SWIFT_ABI_DEFAULT_REFERENCE_POISON_DEBUG_VALUE_32;
-  }
 }
 
 SwiftTargetInfo SwiftTargetInfo::get(IRGenModule &IGM) {

@@ -197,6 +197,20 @@ enum ENUM_EXTENSIBILITY_ATTR(open) BridgedFeature {
 };
 
 //===----------------------------------------------------------------------===//
+// MARK: LanguageMode
+//===----------------------------------------------------------------------===//
+
+/// A \c swift::LanguageMode, including the abstract future language mode, or
+/// none.
+enum ENUM_EXTENSIBILITY_ATTR(open) BridgedLanguageMode : size_t {
+#define LANGUAGE_MODE(NAME, MAJOR_VERSION, MINOR_VERSION)                      \
+  BridgedLanguageMode_##NAME,
+#include "swift/Basic/LanguageModes.def"
+  BridgedLanguageMode_future,
+  BridgedLanguageMode_none,
+};
+
+//===----------------------------------------------------------------------===//
 // MARK: StringRef
 //===----------------------------------------------------------------------===//
 
@@ -281,7 +295,7 @@ BRIDGED_OPTIONAL(SwiftInt, Int)
 #ifdef NOT_COMPILED_WITH_SWIFT_PURE_BRIDGING_MODE
 inline BridgedOptionalInt getFromAPInt(llvm::APInt i) {
   if (i.getSignificantBits() <=
-      std::min(std::numeric_limits<SwiftInt>::digits, 64)) {
+      std::min<unsigned>(std::numeric_limits<SwiftInt>::digits, 64)) {
     return {(SwiftInt)i.getSExtValue()};
   }
   return {};
@@ -317,6 +331,12 @@ public:
 };
 
 BridgedOStream Bridged_dbgs();
+
+/// Returns true if LLVM debug output is currently enabled
+bool Bridged_isDebugFlagEnabled();
+
+/// Returns true if the given debug type is currently active.
+bool Bridged_isCurrentDebugType(BridgedStringRef type);
 
 //===----------------------------------------------------------------------===//
 // MARK: std::vector<BridgedCharSourceRange>
@@ -386,6 +406,7 @@ enum ENUM_EXTENSIBILITY_ATTR(closed) BridgedGeneratedSourceFileKind {
   BridgedGeneratedSourceFileKindPrettyPrinted,
   BridgedGeneratedSourceFileKindDefaultArgument,
   BridgedGeneratedSourceFileKindAttributeFromClang,
+  BridgedGeneratedSourceFileKindSyntheticMacro,
 
   BridgedGeneratedSourceFileKindNone,
 };

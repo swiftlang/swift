@@ -46,12 +46,7 @@ extension BridgedNullableDefaultArgumentInitializer: /*@retroactive*/ swiftASTGe
 extension BridgedNullableCustomAttributeInitializer: /*@retroactive*/ swiftASTGen.BridgedNullable, Swift.ExpressibleByNilLiteral {}
 extension BridgedNullableArgumentList: /*@retroactive*/ swiftASTGen.BridgedNullable, Swift.ExpressibleByNilLiteral {}
 extension BridgedNullableVarDecl: /*@retroactive*/ swiftASTGen.BridgedNullable, Swift.ExpressibleByNilLiteral {}
-
-extension Identifier: /*@retroactive*/ Swift.Equatable {
-  public static func == (lhs: Self, rhs: Self) -> Bool {
-    lhs.raw == rhs.raw
-  }
-}
+extension BridgedNullableYieldList: /*@retroactive*/ swiftASTGen.BridgedNullable, Swift.ExpressibleByNilLiteral {}
 
 /// Protocol that declares that there's a "Nullable" variation of the type.
 ///
@@ -105,6 +100,9 @@ extension BridgedArgumentList: BridgedHasNullable {
 }
 extension BridgedVarDecl: BridgedHasNullable {
   typealias Nullable = BridgedNullableVarDecl
+}
+extension BridgedYieldList: BridgedHasNullable {
+  typealias Nullable = BridgedNullableYieldList
 }
 
 public extension SourceLoc {

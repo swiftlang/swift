@@ -1,7 +1,7 @@
-// RUN: %target-typecheck-verify-swift -swift-version 5
-// RUN: %target-typecheck-verify-swift -swift-version 5 -enable-testing
-// RUN: %target-typecheck-verify-swift -swift-version 5 -enable-library-evolution
-// RUN: %target-typecheck-verify-swift -swift-version 5 -enable-library-evolution -enable-testing
+// RUN: %target-typecheck-verify-swift
+// RUN: %target-typecheck-verify-swift -enable-testing
+// RUN: %target-typecheck-verify-swift -enable-library-evolution
+// RUN: %target-typecheck-verify-swift -enable-library-evolution -enable-testing
 @inlinable struct TestInlinableStruct {}
 // expected-error@-1 {{'@inlinable' attribute cannot be applied to this declaration}}
 
@@ -159,6 +159,22 @@ enum InternalEnum {
   let _: InternalEnum = .orange
   // expected-error@-1 {{enum 'InternalEnum' is internal and cannot be referenced from an '@inlinable' function}}
   // expected-error@-2 {{enum case 'orange' is internal and cannot be referenced from an '@inlinable' function}}
+}
+
+enum InternalError: Error { case failed }
+// expected-note@-1 {{enum 'InternalError' is not '@usableFromInline' or public}}
+
+@usableFromInline enum VersionedError: Error { case failed }
+
+@inlinable public func usesInternalErrorAsCaughtType() {
+  // The 'do' body doesn't throw, since referencing a case of 'InternalError'
+  // would be diagnosed too.
+  do throws(InternalError) {}
+  // expected-error@-1 {{enum 'InternalError' is internal and cannot be referenced from an '@inlinable' function}}
+  catch {}
+  // expected-warning@-1 {{'catch' block is unreachable because no errors are thrown in 'do' block}}
+
+  do throws(VersionedError) { throw .failed } catch {}
 }
 
 @usableFromInline enum VersionedEnum {

@@ -23,7 +23,6 @@
 #include "swift/AST/ParameterList.h"
 #include "swift/AST/SILOptions.h"
 #include "swift/AST/USRGeneration.h"
-#include "swift/Config.h"
 #include "swift/Frontend/PrintingDiagnosticConsumer.h"
 #include "swift/IDE/CodeCompletionCache.h"
 #include "swift/IDE/SyntaxModel.h"
@@ -31,10 +30,8 @@
 #include "swift/IDETool/IDEInspectionInstance.h"
 #include "swift/IDETool/SyntacticMacroExpansion.h"
 
-#include "clang/Lex/HeaderSearch.h"
 #include "clang/Lex/Preprocessor.h"
 #include "llvm/ADT/APInt.h"
-#include "llvm/ADT/Hashing.h"
 #include "llvm/Support/ConvertUTF.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/Path.h"
@@ -259,7 +256,8 @@ class InMemoryFileSystemProvider: public SourceKit::FileSystemProvider {
       return nullptr;
 
     auto OverlayFS = llvm::IntrusiveRefCntPtr<llvm::vfs::OverlayFileSystem>(
-        new llvm::vfs::OverlayFileSystem(llvm::vfs::getRealFileSystem()));
+        new llvm::vfs::OverlayFileSystem(
+            llvm::vfs::createPhysicalFileSystem()));
     OverlayFS->pushOverlay(std::move(InMemoryFS));
     return OverlayFS;
   }
@@ -1049,12 +1047,12 @@ SwiftLangSupport::getFileSystem(const std::optional<VFSOptions> &vfsOptions,
   }
 
   // Fallback to the real filesystem.
-  return llvm::vfs::getRealFileSystem();
+  return llvm::vfs::createPhysicalFileSystem();
 }
 
 void SwiftLangSupport::performWithParamsToCompletionLikeOperation(
     llvm::MemoryBuffer *UnresolvedInputFile, unsigned Offset,
-    bool InsertCodeCompletionToken, ArrayRef<const char *> Args,
+    ArrayRef<const char *> Args,
     llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> FileSystem,
     SourceKitCancellationToken CancellationToken,
     llvm::function_ref<void(CancellableResult<CompletionLikeOperationParams>)>
@@ -1069,21 +1067,12 @@ void SwiftLangSupport::performWithParamsToCompletionLikeOperation(
           UnresolvedInputFile->getBufferIdentifier(), bufferIdentifier))
     bufferIdentifier = UnresolvedInputFile->getBufferIdentifier();
 
-  // Create a buffer for code completion. This contains '\0' at 'Offset'
-  // position of 'UnresolvedInputFile' buffer.
-  auto origOffset = Offset;
-
-  // If we inserted a code completion token into the buffer, this keeps the
-  // buffer alive. Should never be accessed, `buffer` should be used instead.
-  std::unique_ptr<llvm::MemoryBuffer> codeCompletionBuffer;
-  llvm::MemoryBuffer *buffer;
-  if (InsertCodeCompletionToken) {
-    codeCompletionBuffer = ide::makeCodeCompletionMemoryBuffer(
-        UnresolvedInputFile, Offset, bufferIdentifier);
-    buffer = codeCompletionBuffer.get();
-  } else {
-    buffer = UnresolvedInputFile;
-  }
+  // Refer to the contents of 'UnresolvedInputFile' with the resolved path as
+  // the buffer identifier. 'IDEInspectionInstance' copies the contents, so
+  // this doesn't need to be null-terminated.
+  std::unique_ptr<llvm::MemoryBuffer> buffer = llvm::MemoryBuffer::getMemBuffer(
+      UnresolvedInputFile->getBuffer(), bufferIdentifier,
+      /*RequiresNullTerminator=*/false);
 
   SourceManager SM;
   DiagnosticEngine Diags(SM);
@@ -1100,10 +1089,8 @@ void SwiftLangSupport::performWithParamsToCompletionLikeOperation(
         [&](SmallVectorImpl<DiagnosticEntryInfo> &diags) {
           TraceDiags.getAllDiagnostics(diags);
         });
-    TracedOp.start(
-        SwiftArgs,
-        {std::make_pair("OriginalOffset", std::to_string(origOffset)),
-         std::make_pair("Offset", std::to_string(Offset))});
+    TracedOp.start(SwiftArgs,
+                   {std::make_pair("Offset", std::to_string(Offset))});
   }
   ForwardingDiagnosticConsumer CIDiags(Diags);
 
@@ -1131,20 +1118,56 @@ void SwiftLangSupport::performWithParamsToCompletionLikeOperation(
     CancellationFlag->store(true, std::memory_order_relaxed);
   });
 
-  CompletionLikeOperationParams Params = {Invocation, buffer, &CIDiags,
+  CompletionLikeOperationParams Params = {Invocation, buffer.get(), &CIDiags,
                                           CancellationFlag};
   PerformOperation(
       CancellableResult<CompletionLikeOperationParams>::success(Params));
 }
 
-CloseClangModuleFiles::~CloseClangModuleFiles() {
-  clang::Preprocessor &PP = loader.getClangPreprocessor();
-  clang::ModuleMap &ModMap = PP.getHeaderSearchInfo().getModuleMap();
-  for (auto I = ModMap.module_begin(), E = ModMap.module_end(); I != E; ++I) {
-    clang::Module *M = I->second;
-    if (!M->isSubModule() && M->getASTFile())
-      M->getASTFile()->closeFile();
+void SwiftLangSupport::getPolyglotAST(
+    StringRef PrimaryFilePath, ArrayRef<const char *> Args,
+    std::optional<VFSOptions> VfsOptions,
+    SourceKitCancellationToken CancellationToken,
+    std::function<void(const RequestResult<std::string> &)> Receiver) {
+  std::string FileSystemError;
+  auto FileSystem = getFileSystem(VfsOptions, PrimaryFilePath, FileSystemError);
+  if (!FileSystem) {
+    Receiver(RequestResult<std::string>::fromError(FileSystemError));
+    return;
   }
+
+  // Display diagnostics to stderr.
+  CompilerInstance CI;
+  PrintingDiagnosticConsumer PrintDiags;
+  CI.addDiagnosticConsumer(&PrintDiags);
+
+  std::string Error;
+  CompilerInvocation Invocation;
+  if (getASTManager()->initCompilerInvocation(
+        Invocation, Args,
+        FrontendOptions::ActionType::Typecheck, CI.getDiags(),
+        {}, Error)) {
+    Receiver(RequestResult<std::string>::fromError(Error));
+    return;
+  }
+
+  std::string InstanceSetupError;
+  if (CI.setup(Invocation, InstanceSetupError)) {
+    Receiver(RequestResult<std::string>::fromError(InstanceSetupError));
+    return;
+  }
+
+  auto &Ctx = CI.getASTContext();
+  auto &Importer = static_cast<ClangImporter &>(*Ctx.getClangModuleLoader());
+  Importer.importBridgingHeader(PrimaryFilePath,
+                                CI.getMainModule(),
+                                /*diagLoc=*/{},
+                                /*trackParsedSymbols=*/true);
+
+  std::string buffer;
+  llvm::raw_string_ostream OS(buffer);
+  Importer.printPolyglotAST(PrimaryFilePath, OS);
+  Receiver(RequestResult<std::string>::fromResult(buffer));
 }
 
 void SourceKit::disableExpensiveSILOptions(SILOptions &Opts) {

@@ -20,7 +20,9 @@
 #include "swift/ABI/MetadataValues.h"
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/AttrKind.h"
+#include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/Decl.h"
+#include "swift/AST/DiagnosticsIRGen.h"
 #include "swift/AST/IRGenOptions.h"
 #include "swift/AST/Module.h"
 #include "swift/AST/Pattern.h"
@@ -28,23 +30,27 @@
 #include "swift/AST/SemanticAttrs.h"
 #include "swift/AST/TypeMemberVisitor.h"
 #include "swift/AST/Types.h"
-#include "swift/Basic/Assertions.h"
-#include "swift/Basic/Defer.h"
+#include "swift/Basic/CodeGenerationModel.h"
+#include "swift/ClangImporter/ClangImporter.h"
 #include "swift/ClangImporter/ClangModule.h"
 #include "swift/IRGen/Linking.h"
 #include "swift/SIL/SILDefaultOverrideTable.h"
 #include "swift/SIL/SILModule.h"
 #include "swift/SIL/SILType.h"
-#include "swift/SIL/SILVTableVisitor.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/DeclObjC.h"
+#include "clang/AST/GlobalDecl.h"
 #include "clang/AST/RecordLayout.h"
+#include "clang/CodeGen/CodeGenABITypes.h"
+#include "clang/CodeGen/ModuleBuilder.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/Support/raw_ostream.h"
+
+#include <limits>
 
 #include "Callee.h"
 #include "ClassLayout.h"
@@ -58,7 +64,6 @@
 #include "GenPointerAuth.h"
 #include "GenProto.h"
 #include "GenType.h"
-#include "HeapTypeInfo.h"
 #include "IRGenDebugInfo.h"
 #include "IRGenFunction.h"
 #include "IRGenModule.h"
@@ -132,6 +137,10 @@ namespace {
 
     Size HeaderSize;
 
+    /// Whether a stored property was laid out as empty because the instance
+    /// would otherwise not fit in 32 bits.
+    bool IsTooLarge = false;
+
   public:
     ClassLayoutBuilder(
         IRGenModule &IGM, SILType classType, ReferenceCounting refcounting,
@@ -163,7 +172,7 @@ namespace {
       }
 
       // Next, add the fields for the given class.
-      auto theClass = classType.getClassOrBoundGenericClass();
+      auto theClass = classType.getClassDecl();
       assert(theClass);
 
       if (theClass->getObjCImplementationDecl())
@@ -188,6 +197,8 @@ namespace {
       return Elements;
     }
 
+    bool isTooLarge() const { return IsTooLarge; }
+
     ClassLayout getClassLayout(llvm::Type *classTy) const {
       assert(!TailTypes);
 
@@ -203,12 +214,21 @@ namespace {
     /// Adds a layout of a tail-allocated element.
     void addTailElement(const ElementLayout &Elt) {
       Elements.push_back(Elt);
+      auto &eltTI = cast<FixedTypeInfo>(Elt.getType());
       if (!addField(Elements.back(), LayoutStrategy::Universal)) {
         // For empty tail allocated elements we still add 1 padding byte.
-        assert(cast<FixedTypeInfo>(Elt.getType()).getFixedStride() == Size(1) &&
+        assert(eltTI.getFixedStride() == Size(1) &&
                "empty elements should have stride 1");
         StructFields.push_back(llvm::ArrayType::get(IGM.Int8Ty, 1));
         CurSize += Size(1);
+        return;
+      }
+      // Add trailing padding for the last element.
+      Size padding = eltTI.getFixedStride() - eltTI.getFixedSize();
+      if (!padding.isZero()) {
+        StructFields.push_back(
+            llvm::ArrayType::get(IGM.Int8Ty, padding.getValue()));
+        CurSize += padding;
       }
     }
 
@@ -234,9 +254,10 @@ namespace {
 
       if (theClass->isNativeNSObjectSubclass()) {
         // For layout purposes, we don't have ObjC ancestry.
-      } else if (theClass->hasSuperclass()) {
+      } else if (theClass->hasSuperclass() &&
+                 !theClass->isForeignReferenceType()) {
         SILType superclassType = classType.getSuperclass();
-        auto superclassDecl = superclassType.getClassOrBoundGenericClass();
+        auto superclassDecl = superclassType.getClassDecl();
         assert(superclassType && superclassDecl);
 
         if (IGM.hasResilientMetadata(superclassDecl,
@@ -290,39 +311,50 @@ namespace {
                                superclass);
     }
 
+    void addOpaqueStorage(Size size) {
+      auto &opaqueTI = IGM.getOpaqueStorageTypeInfo(size, Alignment(1));
+      auto element = ElementLayout::getIncomplete(opaqueTI);
+      addField(element, LayoutStrategy::Universal);
+    }
+
+    void addPaddingUpTo(Size offset) {
+      if (offset > CurSize)
+        addOpaqueStorage(offset - CurSize);
+    }
+
     void maybeAddCxxRecordBases(ClassDecl *cd) {
       auto cxxRecord = dyn_cast_or_null<clang::CXXRecordDecl>(cd->getClangDecl());
       if (!cxxRecord)
         return;
 
+      // A foreign reference type is imported even when it is only declared, and
+      // an incomplete type has neither bases nor a layout to ask for.
+      if (!cxxRecord->isCompleteDefinition())
+        return;
+
       auto bases = getBasesAndOffsets(cxxRecord);
       for (auto base : bases) {
-        if (base.offset != CurSize) {
-          assert(base.offset > CurSize);
-          auto paddingSize = base.offset - CurSize;
-          auto &opaqueTI =
-              IGM.getOpaqueStorageTypeInfo(paddingSize, Alignment(1));
-          auto element = ElementLayout::getIncomplete(opaqueTI);
-          addField(element, LayoutStrategy::Universal);
-        }
-
-        auto &opaqueTI = IGM.getOpaqueStorageTypeInfo(base.size, Alignment(1));
-        auto element = ElementLayout::getIncomplete(opaqueTI);
-        addField(element, LayoutStrategy::Universal);
+        assert(base.offset >= CurSize);
+        addPaddingUpTo(base.offset);
+        addOpaqueStorage(base.size);
       }
     }
 
     void addPaddingBeforeClangField(const clang::FieldDecl *fd) {
       auto offset = Size(fd->getASTContext().toCharUnitsFromBits(
           fd->getASTContext().getFieldOffset(fd)).getQuantity());
+      assert(offset >= CurSize);
+      addPaddingUpTo(offset);
+    }
 
-      if (offset != CurSize) {
-        assert(offset > CurSize);
-        auto paddingSize = offset - CurSize;
-        auto &opaqueTI = IGM.getOpaqueStorageTypeInfo(paddingSize, Alignment(1));
-        auto element = ElementLayout::getIncomplete(opaqueTI);
-        addField(element, LayoutStrategy::Universal);
-      }
+    /// Pad the layout up to the data size of the Clang record.
+    void maybeAddClangRecordTrailingPadding(ClassDecl *cd) {
+      auto record = dyn_cast_or_null<clang::RecordDecl>(cd->getClangDecl());
+      if (!record || !record->isCompleteDefinition())
+        return;
+
+      auto &layout = record->getASTContext().getASTRecordLayout(record);
+      addPaddingUpTo(Size(layout.getDataSize().getQuantity()));
     }
 
     void addDirectFieldsFromClass(ClassDecl *rootClass, SILType rootClassType,
@@ -357,6 +389,19 @@ namespace {
             Options |= ClassMetadataFlags::ClassHasGenericLayout;
           else
             Options |= ClassMetadataFlags::ClassHasResilientMembers;
+        }
+
+        // Instance sizes and field offsets must fit in 32 bits. Lay out a
+        // field that would extend past that limit as empty, so that no
+        // offset or size in the layout is truncated; the caller diagnoses
+        // the class and no object file is emitted.
+        if (auto *fixedTI = dyn_cast<FixedTypeInfo>(eltType)) {
+          Size end = CurSize.roundUpToAlignment(fixedTI->getFixedAlignment()) +
+                     fixedTI->getFixedSize();
+          if (end.getValue() > std::numeric_limits<uint32_t>::max()) {
+            IsTooLarge = true;
+            eltType = &IGM.getTypeInfo(SILType::getEmptyTupleType(IGM.Context));
+          }
         }
 
         auto element = ElementLayout::getIncomplete(*eltType);
@@ -394,6 +439,8 @@ namespace {
           fn(cast<MissingMemberDecl>(decl));
         }
       }
+
+      maybeAddClangRecordTrailingPadding(theClass);
 
       if (!superclass) {
         // If we're calculating the layout of a specialized generic class type,
@@ -479,6 +526,21 @@ namespace {
   };
 } // end anonymous namespace
 
+std::pair<const clang::FunctionDecl *, const clang::FunctionDecl *>
+ClassTypeInfo::getCustomRefCountingOperations() const {
+  // A Swift class that subclasses a foreign reference type has no Clang decl
+  // of its own, but is reference counted as the foreign reference type it
+  // inherits from.
+  auto frtBase = getClass()->getForeignReferenceSuperclassOrSelf();
+  if (!frtBase)
+    return {nullptr, nullptr};
+  auto clangRecordDecl = cast<clang::RecordDecl>(frtBase->getClangDecl());
+  return getClass()
+      ->getASTContext()
+      .getClangModuleLoader()
+      ->getForeignReferenceTypeOperations(clangRecordDecl);
+}
+
 ClassLayout ClassTypeInfo::generateLayout(IRGenModule &IGM, SILType classType,
                                           bool completelyFragileLayout) const {
   ClassLayoutBuilder builder(IGM, classType, Refcount, completelyFragileLayout);
@@ -495,6 +557,14 @@ ClassLayout ClassTypeInfo::generateLayout(IRGenModule &IGM, SILType classType,
   }
 
   builder.setAsBodyOfStruct(classTy);
+
+  // The class instance size is recorded in a 32-bit metadata field, so a class
+  // whose instance size does not fit in 32 bits cannot be represented. The
+  // builder lays out the overflowing fields as empty; reject the class here.
+  if (builder.isTooLarge()) {
+    IGM.Context.Diags.diagnose(SourceLoc(), diag::fixed_type_too_large,
+                               classType.getASTType());
+  }
 
   return builder.getClassLayout(classTy);
 }
@@ -520,7 +590,7 @@ ClassTypeInfo::createLayoutWithTailElems(IRGenModule &IGM,
 
   // Create the StructLayout, which is transferred to the caller (the caller is
   // responsible for deleting it).
-  return new StructLayout(builder, classType.getClassOrBoundGenericClass(),
+  return new StructLayout(builder, classType.getClassDecl(),
                           ResultTy, builder.getElements());
 }
 
@@ -683,7 +753,7 @@ MemberAccessStrategy
 irgen::getPhysicalClassMemberAccessStrategy(IRGenModule &IGM,
                                             SILType baseType, VarDecl *field) {
   auto &baseClassTI = IGM.getTypeInfo(baseType).as<ClassTypeInfo>();
-  ClassDecl *baseClass = baseType.getClassOrBoundGenericClass();
+  ClassDecl *baseClass = baseType.getClassDecl();
 
   auto &classLayout = baseClassTI.getClassLayout(IGM, baseType,
                                                /*forBackwardDeployment=*/false);
@@ -731,7 +801,7 @@ Address irgen::emitTailProjection(IRGenFunction &IGF, llvm::Value *Base,
     llvm::Value *metadata = emitHeapMetadataRefForHeapObject(IGF, Base,
                                                              ClassType);
     Offset = emitClassResilientInstanceSizeAndAlignMask(IGF,
-                                        ClassType.getClassOrBoundGenericClass(),
+                                        ClassType.getClassDecl(),
                                         metadata).first;
   }
   // Align up to the TailType.
@@ -839,8 +909,131 @@ irgen::appendSizeForTailAllocatedArrays(IRGenFunction &IGF,
   return {size, alignMask};
 }
 
+/// The `@_tailAllocated` element types of \p selfType's class, substituted
+/// for \p selfType and lowered like stored properties, with the class's
+/// generic abstraction (the SIL verifier checks that `alloc_ref`'s tail types
+/// agree). Empty if the class has no attribute.
+static SmallVector<SILType, 4> getTailAllocatedElementTypes(IRGenModule &IGM,
+                                                            SILType selfType) {
+  SmallVector<SILType, 4> result;
+  auto *classDecl = selfType.getClassDecl();
+  if (!classDecl)
+    return result;
+  auto [attr, owner] = classDecl->getTailAllocatedAttr();
+  if (!attr || attr->isInvalid())
+    return result;
+  auto subs = selfType.getASTType()
+                  ->getSuperclassForDecl(owner)
+                  ->getContextSubstitutionMap();
+  // Lowered with the class's generic abstraction, as the SIL verifier
+  // requires of the alloc_ref.
+  auto sig = owner->getGenericSignature().getCanonicalSignature();
+  for (Type type : attr->getResolvedTypes(owner)) {
+    if (type->hasError())
+      return {};
+    result.push_back(
+        IGM.getLoweredType(AbstractionPattern(sig, type->getCanonicalType()),
+                           type.subst(subs))
+            .getObjectType());
+  }
+  return result;
+}
 
-/// Emit an allocation of a class.
+static const clang::CXXRecordDecl *
+getForeignReferenceSubclassShim(IRGenFunction &IGF, SILType selfType,
+                                const ClassLayout &classLayout) {
+  auto &IGM = IGF.IGM;
+  if (!classLayout.isFixedLayout())
+    // This has been diagnosed already.
+    return nullptr;
+
+  auto classDecl = selfType.getASTType()->getClassDecl();
+  auto baseFRT = classDecl->getForeignReferenceSuperclassOrSelf();
+  auto baseRecord =
+      dyn_cast_or_null<clang::CXXRecordDecl>(baseFRT->getClangDecl());
+  assert(baseRecord && "foreign reference base without a C++ record");
+
+  auto importer =
+      static_cast<ClangImporter *>(IGM.Context.getClangModuleLoader());
+  auto &clangCtx = importer->getClangASTContext();
+
+  // Size/alignment of the Swift stored-property region appended after the base
+  // subobject. Swift lays out the stored properties after the data of the C++
+  // base, which excludes its tail padding, and C++ lays out the region at or
+  // after the same offset. So the region spans from the end of the data of the
+  // base to the end of the instance.
+  uint64_t baseDataSize =
+      clangCtx.getASTRecordLayout(baseRecord).getDataSize().getQuantity();
+  uint64_t instanceSize = classLayout.getSize().getValue();
+  ASSERT(instanceSize >= baseDataSize &&
+         "instance is smaller than the data of its C++ base");
+  uint64_t addedSize = instanceSize - baseDataSize;
+  uint64_t addedAlign = classLayout.getAlignment().getValue();
+
+  auto shim = importer->instantiateForeignReferenceSubclassShim(
+      baseRecord, addedSize, addedAlign);
+  assert(shim && "could not instantiate foreign reference subclass shim");
+
+  // The shim is allocated, and deallocated, at its own size, so it must hold
+  // the whole instance.
+  ASSERT(
+      (uint64_t)clangCtx.getTypeSizeInChars(clangCtx.getCanonicalTagType(shim))
+              .getQuantity() >= instanceSize &&
+      "subclass shim must be >= the instance");
+  return shim;
+}
+
+/// Look up a named (non-template) static method on the subclass shim and return
+/// its emitted llvm function.
+static llvm::Function *getShimMethod(IRGenModule &IGM,
+                                     const clang::CXXRecordDecl *shimRecord,
+                                     StringRef name) {
+  for (auto method : shimRecord->methods()) {
+    if (method->getDeclName().isIdentifier() && method->getName() == name)
+      return cast<llvm::Function>(IGM.getAddrOfClangGlobalDecl(
+          clang::GlobalDecl(method), NotForDefinition));
+  }
+  return nullptr;
+}
+
+/// Emit an allocation of a Swift subclass of a C++ foreign reference type.
+///
+/// Such class is not allocated on the Swift heap. Its storage is allocated by
+/// the shim's `__swift_allocate` function with the C++ allocation function that
+/// a new-expression of the shim would use, e.g. a class-specific
+/// `operator new` of the base, and is deallocated by the deleting destructor of
+/// the shim. Emit a call to `__swift_allocate`.
+static llvm::Value *
+emitCXXForeignReferenceSubclassAllocation(IRGenFunction &IGF, SILType selfType,
+                                          const ClassLayout &classLayout) {
+  auto shim = getForeignReferenceSubclassShim(IGF, selfType, classLayout);
+  if (!shim)
+    return llvm::PoisonValue::get(IGF.IGM.PtrTy);
+
+  auto allocFn = getShimMethod(IGF.IGM, shim, "__swift_allocate");
+  ASSERT(allocFn && "subclass shim is missing __swift_allocate");
+  auto call = IGF.Builder.CreateCall(allocFn->getFunctionType(), allocFn, {});
+  return IGF.Builder.CreateBitCast(call, IGF.IGM.PtrTy);
+}
+
+void irgen::emitCXXForeignReferenceSubclassVTablesInitialization(
+    IRGenFunction &IGF, SILType selfType, llvm::Value *self) {
+  auto &IGM = IGF.IGM;
+  auto &classTI = IGF.getTypeInfo(selfType).as<ClassTypeInfo>();
+  auto &classLayout = classTI.getClassLayout(IGM, selfType,
+                                             /*forBackwardDeployment=*/false);
+  auto shim = getForeignReferenceSubclassShim(IGF, selfType, classLayout);
+  if (!shim)
+    return;
+
+  // The v-tables of the subclass are those of its shim. Ask Clang to initialize
+  // the v-table pointers the same way as a constructor of the shim class would.
+  auto initFn = clang::CodeGen::getOrCreateVTablePointerInitializer(
+      IGM.ClangCodeGen->CGM(), shim);
+  auto call = IGF.Builder.CreateCall(initFn->getFunctionType(), initFn, {self});
+  call->setCallingConv(initFn->getCallingConv());
+}
+
 llvm::Value *irgen::emitClassAllocation(IRGenFunction &IGF, SILType selfType,
                                         bool objc, bool isBare,
                                         int &StackAllocSize,
@@ -862,6 +1055,17 @@ llvm::Value *irgen::emitClassAllocation(IRGenFunction &IGF, SILType selfType,
 
   auto &classLayout = classTI.getClassLayout(IGF.IGM, selfType,
                                              /*forBackwardDeployment=*/false);
+
+  // A Swift class that subclasses a C++ foreign reference type is allocated
+  // through the subclass shim, not as a Swift heap object.
+  if (auto classDecl = classType->getClassDecl()) {
+    if (!classDecl->isForeignReferenceType() &&
+        classDecl->getForeignReferenceSuperclassOrSelf()) {
+      StackAllocSize = -1;
+      return emitCXXForeignReferenceSubclassAllocation(IGF, selfType,
+                                                       classLayout);
+    }
+  }
 
   llvm::Value *val = nullptr;
   if (llvm::Value *Promoted = stackPromote(IGF, classLayout, StackAllocSize,
@@ -888,14 +1092,25 @@ llvm::Value *irgen::emitClassAllocation(IRGenFunction &IGF, SILType selfType,
     } else {
       std::tie(size, alignMask)
         = emitClassResilientInstanceSizeAndAlignMask(IGF,
-                                       selfType.getClassOrBoundGenericClass(),
+                                       selfType.getClassDecl(),
                                        metadata);
     }
 
     // Allocate the object on the heap.
     std::tie(size, alignMask)
       = appendSizeForTailAllocatedArrays(IGF, size, alignMask, TailArrays);
-    val = IGF.emitAllocObjectCall(metadata, size, alignMask, "reference.new");
+
+    auto tailElementTypes = getTailAllocatedElementTypes(IGF.IGM, selfType);
+    ASSERT(
+        (tailElementTypes.empty() || TailArrays.empty() ||
+         llvm::equal(tailElementTypes, llvm::make_first_range(TailArrays))) &&
+        "alloc_ref of a class with @_tailAllocated must use its element "
+        "types");
+    auto maybeDescriptor = classLayout.computeTypedMallocTypeDescriptor(
+        IGF.IGM, selfType, /*isAllocation=*/true, tailElementTypes);
+
+    val = IGF.emitAllocObjectCall(metadata, size, alignMask, maybeDescriptor,
+                                  "reference.new");
     StackAllocSize = -1;
   }
   return IGF.Builder.CreateBitCast(val, IGF.IGM.PtrTy);
@@ -935,13 +1150,13 @@ llvm::Value *irgen::emitClassAllocationDynamic(IRGenFunction &IGF,
   llvm::Value *size, *alignMask;
   std::tie(size, alignMask)
     = emitClassResilientInstanceSizeAndAlignMask(IGF,
-                                   selfType.getClassOrBoundGenericClass(),
+                                   selfType.getClassDecl(),
                                    metadata);
   std::tie(size, alignMask)
     = appendSizeForTailAllocatedArrays(IGF, size, alignMask, TailArrays);
 
   llvm::Value *val = IGF.emitAllocObjectCall(metadata, size, alignMask,
-                                             "reference.new");
+                                             std::nullopt, "reference.new");
   StackAllocSize = -1;
   return IGF.Builder.CreateBitCast(val, destType);
 }
@@ -978,10 +1193,10 @@ static llvm::Value *emitCastToHeapObject(IRGenFunction &IGF,
   return IGF.Builder.CreateBitCast(value, IGF.IGM.RefCountedPtrTy);
 }
 
-void irgen::emitClassDeallocation(IRGenFunction &IGF,
-                                  SILType selfType,
-                                  llvm::Value *selfValue) {
-  auto *theClass = selfType.getClassOrBoundGenericClass();
+void irgen::emitClassDeallocation(IRGenFunction &IGF, SILType selfType,
+                                  llvm::Value *selfValue,
+                                  TailArraysRef TailArrays) {
+  auto *theClass = selfType.getClassDecl();
 
   // We want to deallocate default actors or potential default
   // actors differently.  We assume that being a default actor
@@ -1015,15 +1230,28 @@ void irgen::emitClassDeallocation(IRGenFunction &IGF,
   getInstanceSizeAndAlignMask(IGF, selfType, theClass, selfValue,
                               size, alignMask);
 
+  std::tie(size, alignMask) =
+      appendSizeForTailAllocatedArrays(IGF, size, alignMask, TailArrays);
+
+  auto tailElementTypes = getTailAllocatedElementTypes(IGF.IGM, selfType);
+  ASSERT((tailElementTypes.empty() || !TailArrays.empty()) &&
+         "dealloc_ref of a class with @_tailAllocated must name its tail "
+         "elements");
+
   selfValue = emitCastToHeapObject(IGF, selfValue);
-  emitDeallocateClassInstance(IGF, selfValue, size, alignMask);
+  auto &classTI = IGF.getTypeInfo(selfType).as<ClassTypeInfo>();
+  auto &classLayout = classTI.getClassLayout(IGF.IGM, selfType,
+                                             /*forBackwardDeployment=*/false);
+  auto maybeDescriptor = classLayout.computeTypedMallocTypeDescriptor(
+      IGF.IGM, selfType, /*isAllocation=*/false, tailElementTypes);
+  emitDeallocateClassInstance(IGF, selfValue, size, alignMask, maybeDescriptor);
 }
 
 void irgen::emitPartialClassDeallocation(IRGenFunction &IGF,
                                          SILType selfType,
                                          llvm::Value *selfValue,
                                          llvm::Value *metadataValue) {
-  auto *theClass = selfType.getClassOrBoundGenericClass();
+  auto *theClass = selfType.getClassDecl();
   assert(theClass->getForeignClassKind() == ClassDecl::ForeignKind::Normal);
 
   llvm::Value *size, *alignMask;
@@ -1031,13 +1259,54 @@ void irgen::emitPartialClassDeallocation(IRGenFunction &IGF,
                               size, alignMask);
 
   selfValue = IGF.Builder.CreateBitCast(selfValue, IGF.IGM.RefCountedPtrTy);
+  auto &classTI = IGF.getTypeInfo(selfType).as<ClassTypeInfo>();
+  auto &classLayout = classTI.getClassLayout(IGF.IGM, selfType,
+                                             /*forBackwardDeployment=*/false);
+  auto maybeDescriptor = classLayout.computeTypedMallocTypeDescriptor(
+      IGF.IGM, selfType, /*isAllocation=*/false);
   emitDeallocatePartialClassInstance(IGF, selfValue, metadataValue,
-                                     size, alignMask);
+                                     size, alignMask, maybeDescriptor);
+}
+
+/// The storage of a Swift subclass of a C++ foreign reference type is allocated
+/// with a size that is fixed at compile time, so the size of each of its stored
+/// properties must be known at compile time.
+static void
+diagnoseNonFixedSizeForeignReferenceSubclassFields(IRGenModule &IGM,
+                                                   ClassDecl *classDecl) {
+  SILType selfType = getSelfType(classDecl);
+  auto &classTI = IGM.getTypeInfo(selfType).as<ClassTypeInfo>();
+  auto &layout = classTI.getClassLayout(IGM, selfType,
+                                        /*forBackwardDeployment=*/false);
+  if (layout.isFixedSize())
+    return;
+
+  forEachField(IGM, classDecl, [&](Field field) {
+    if (field.getKind() != Field::Kind::Var)
+      return;
+    auto elemLayout = layout.getFieldAccessAndElement(field).second;
+    if (elemLayout.getType().isFixedSize())
+      return;
+
+    auto var = field.getVarDecl();
+    IGM.Context.Diags.diagnose(
+        var, diag::foreign_reference_subclass_field_not_fixed_size, var,
+        var->getInterfaceType());
+  });
 }
 
 /// emitClassDecl - Emit all the declarations associated with this class type.
 void IRGenModule::emitClassDecl(ClassDecl *D) {
   PrettyStackTraceDecl prettyStackTrace("emitting class metadata for", D);
+
+  // A Swift class that subclasses a C++ foreign reference type does not get
+  // Swift class metadata.
+  if (!D->isForeignReferenceType() && D->getForeignReferenceSuperclassOrSelf()) {
+    diagnoseNonFixedSizeForeignReferenceSubclassFields(*this, D);
+    emitForeignReferenceSubclassMetadata(*this, D);
+    emitNestedTypeDecls(D->getMembers());
+    return;
+  }
 
   SILType selfType = getSelfType(D);
   auto &classTI = getTypeInfo(selfType).as<ClassTypeInfo>();
@@ -1061,7 +1330,9 @@ void IRGenModule::emitClassDecl(ClassDecl *D) {
     emitClassMetadata(*this, D, fragileLayout, resilientLayout);
     emitFieldDescriptor(D);
   } else {
-    if (!hasEmbeddedWithExistentials && !D->isGenericContext()) {
+    bool isExportInterface =
+      D->getEffectiveCodeGenerationModel() == CodeGenerationModel::Interface;
+    if (isExportInterface) {
       emitEmbeddedClassMetadata(*this, D);
     } else {
       // We create all metadata lazily in embedded with existentials mode.
@@ -1217,6 +1488,16 @@ namespace {
       }
     }
 
+    /// Adds \p method to the appropriate method list for \p decl, unless the
+    /// method is skipped during lowering.
+    void addMethod(SmallVectorImpl<MethodDescriptor> &methodList,
+                   AbstractFunctionDecl *method) {
+      if (!method->isAvailableDuringLowering())
+        return;
+
+      methodList.push_back(method);
+    }
+
   public:
     ClassDataBuilder(IRGenModule &IGM, ClassDecl *theClass,
                      const ClassLayout &fieldLayout)
@@ -1354,9 +1635,7 @@ namespace {
       auto rootClass = getRootClassForMetaclass(IGM, getClass());
       Type rootType;
       if (specializedGenericType && rootClass->isGenericContext()) {
-        rootType =
-            (*specializedGenericType)->getRootClass(
-               /*useArchetypes=*/false);
+        rootType = (*specializedGenericType)->getRootClass();
       } else {
         rootType = Type();
       }
@@ -1372,8 +1651,7 @@ namespace {
       if (auto base = getSuperclassDeclForMetadata(IGM, getClass())) {
         if (specializedGenericType && base->isGenericContext()) {
           superPtr = getMetaclassRefOrNull(
-              getSuperclassForMetadata(IGM, *specializedGenericType,
-                                       /*useArchetypes=*/false),
+              getSuperclassForMetadata(IGM, *specializedGenericType),
               base);
         } else {
           superPtr = getMetaclassRefOrNull(Type(), base);
@@ -1755,14 +2033,14 @@ namespace {
       // Don't emit getters/setters for @NSManaged methods.
       if (method->getAttrs().hasAttribute<NSManagedAttr>()) return;
 
-      getMethodList(method).push_back(method);
+      addMethod(getMethodList(method), method);
     }
 
     /// Constructors need to be collected into the appropriate methods list.
     void visitConstructorDecl(ConstructorDecl *constructor) {
       if (!isBuildingProtocol() &&
           !requiresObjCMethodDescriptor(constructor)) return;
-      getMethodList(constructor).push_back(constructor);
+      addMethod(getMethodList(constructor), constructor);
     }
 
     /// Determine whether the given destructor has an Objective-C
@@ -1790,7 +2068,7 @@ namespace {
       auto classDecl = cast<ClassDecl>(destructor->getDeclContext()->getImplementedObjCContext());
       if (Lowering::usesObjCAllocator(classDecl) &&
           hasObjCDeallocDefinition(destructor)) {
-        InstanceMethods.push_back(destructor);
+        addMethod(getMethodList(destructor), destructor);
       }
     }
 
@@ -1841,8 +2119,7 @@ namespace {
 
     void buildMethod(ConstantArrayBuilder &descriptors,
                      AbstractFunctionDecl *method) {
-      if (!method->isAvailableDuringLowering())
-        return;
+      ASSERT(method->isAvailableDuringLowering());
 
       auto accessor = dyn_cast<AccessorDecl>(method);
       if (!accessor)
@@ -2146,6 +2423,9 @@ namespace {
 
     /// Properties need to be collected in the properties list.
     void visitProperty(VarDecl *var) {
+      if (!var->isAvailableDuringLowering())
+        return;
+
       if (requiresObjCPropertyDescriptor(IGM, var)) {
         if (var->isStatic()) {
           ClassProperties.push_back(var);
@@ -2162,11 +2442,10 @@ namespace {
         if (var->getAttrs().hasAttribute<NSManagedAttr>())
           return;
 
-        auto &methods = getMethodList(var);
-        methods.push_back(getter);
+        addMethod(getMethodList(var), getter);
 
         if (auto setter = var->getOpaqueAccessor(AccessorKind::Set))
-          methods.push_back(setter);
+          addMethod(getMethodList(var), setter);
       }
     }
     
@@ -2198,8 +2477,11 @@ namespace {
       auto hasObjectEncoding = typeEnc[0] == '@';
       
       // Determine the assignment semantics.
-      // Get-only properties are (readonly).
-      if (!prop->isSettable(propDC))
+      // Get-only properties are (readonly). So are properties with a setter
+      // that is unavailable during lowering.
+      auto *setter = prop->getOpaqueAccessor(AccessorKind::Set);
+      if (!prop->isSettable(propDC) ||
+          (setter && !setter->isAvailableDuringLowering()))
         outs << ",R";
       // Weak and Unowned properties are (weak).
       else if (prop->getAttrs().hasAttribute<ReferenceOwnershipAttr>())
@@ -2421,11 +2703,10 @@ namespace {
       auto getter = subscript->getOpaqueAccessor(AccessorKind::Get);
       if (!getter) return;
 
-      auto &methods = getMethodList(subscript);
-      methods.push_back(getter);
+      addMethod(getMethodList(subscript), getter);
 
       if (auto setter = subscript->getOpaqueAccessor(AccessorKind::Set))
-        methods.push_back(setter);
+        addMethod(getMethodList(subscript), setter);
     }
     
     SWIFT_DEBUG_DUMP {
@@ -2704,7 +2985,7 @@ static llvm::Constant *doEmitClassPrivateData(
 
 llvm::Constant *irgen::emitSpecializedGenericClassPrivateData(
     IRGenModule &IGM, ClassDecl *theClass, CanType theType) {
-  assert(theType->getClassOrBoundGenericClass() == theClass);
+  assert(theType->getClassDecl() == theClass);
   assert(theClass->getGenericEnvironment());
   Type ty = theType;
   PrettyStackTraceType stackTraceRAII(theClass->getASTContext(),
@@ -2922,14 +3203,13 @@ CanType irgen::getSuperclassForMetadata(IRGenModule &IGM, ClassDecl *C) {
   return CanType();
 }
 
-CanType irgen::getSuperclassForMetadata(IRGenModule &IGM, CanType type,
-                                        bool useArchetypes) {
-  auto cls = type->getClassOrBoundGenericClass();
+CanType irgen::getSuperclassForMetadata(IRGenModule &IGM, CanType type) {
+  auto cls = type->getClassDecl();
   if (cls->isNativeNSObjectSubclass()) {
     return getSuperclassDeclForMetadata(IGM, cls)->getDeclaredInterfaceType()
                                                  ->getCanonicalType();
   }
-  if (auto superclass = type->getSuperclass(useArchetypes))
+  if (auto superclass = type->getSuperclass())
     return superclass->getCanonicalType();
   return CanType();
 }
@@ -2937,6 +3217,13 @@ CanType irgen::getSuperclassForMetadata(IRGenModule &IGM, CanType type,
 ClassMetadataStrategy
 IRGenModule::getClassMetadataStrategy(const ClassDecl *theClass) {
   if (Context.LangOpts.hasFeature(Feature::Embedded))
+    return ClassMetadataStrategy::Fixed;
+
+  // A Swift subclass of a C++ foreign reference type has foreign reference type
+  // metadata rather than Swift class metadata, and it is never initialized at
+  // runtime.
+  if (!theClass->isForeignReferenceType() &&
+      theClass->getForeignReferenceSuperclassOrSelf())
     return ClassMetadataStrategy::Fixed;
 
   SILType selfType = getSelfType(theClass);
@@ -3000,7 +3287,7 @@ IRGenModule::getClassMetadataStrategy(const ClassDecl *theClass) {
 bool irgen::hasKnownSwiftMetadata(IRGenModule &IGM, CanType type) {
   // This needs to be kept up-to-date with getIsaEncodingForType.
 
-  if (ClassDecl *theClass = type.getClassOrBoundGenericClass()) {
+  if (ClassDecl *theClass = type.getClassDecl()) {
     return hasKnownSwiftMetadata(IGM, theClass);
   }
 
@@ -3059,7 +3346,13 @@ irgen::emitClassResilientInstanceSizeAndAlignMask(IRGenFunction &IGF,
 }
 
 llvm::MDString *irgen::typeIdForMethod(IRGenModule &IGM, SILDeclRef method) {
-  assert(!method.getOverridden() && "must always be base method");
+  // The type ID is that of the method that introduces the vtable slot. Usually
+  // that is a method that doesn't override anything, but an override can also
+  // introduce a slot of its own. For example, a public override of an internal
+  // method needs a new slot because clients outside the module can't see the
+  // overridden method's slot (an ABI-incompatible override is another case).
+  assert((!method.getOverridden() || method.requiresNewVTableEntry()) &&
+         "must always be base method");
 
   auto entity = LinkEntity::forMethodDescriptor(method);
   auto mangled = entity.mangleAsString(IGM.Context);

@@ -17,6 +17,7 @@
 #include "TypeCheckAccess.h"
 #include "TypeAccessScopeChecker.h"
 #include "TypeCheckAvailability.h"
+#include "TypeCheckDeclInterface.h"
 #include "TypeCheckUnsafe.h"
 #include "TypeChecker.h"
 #include "swift/AST/ASTVisitor.h"
@@ -26,11 +27,9 @@
 #include "swift/AST/DiagnosticsSema.h"
 #include "swift/AST/ExistentialLayout.h"
 #include "swift/AST/Import.h"
-#include "swift/AST/ParameterList.h"
 #include "swift/AST/Pattern.h"
 #include "swift/AST/PrettyStackTrace.h"
 #include "swift/AST/TypeCheckRequests.h"
-#include "swift/Basic/Assertions.h"
 #include "clang/AST/DeclCXX.h"
 #include "clang/AST/DeclObjC.h"
 #include "clang/AST/Type.h"
@@ -41,33 +40,6 @@ using namespace swift;
 
 namespace {
 
-/// Calls \p callback for each type in each requirement provided by
-/// \p source.
-static void forAllRequirementTypes(
-    WhereClauseOwner &&source,
-    llvm::function_ref<void(Type, TypeRepr *)> callback) {
-  std::move(source).visitRequirements(TypeResolutionStage::Interface,
-      [&](const Requirement &req, RequirementRepr *reqRepr) {
-    switch (req.getKind()) {
-    case RequirementKind::SameShape:
-    case RequirementKind::Conformance:
-    case RequirementKind::SameType:
-    case RequirementKind::Superclass:
-      callback(req.getFirstType(),
-               RequirementRepr::getFirstTypeRepr(reqRepr));
-      callback(req.getSecondType(),
-               RequirementRepr::getSecondTypeRepr(reqRepr));
-      break;
-
-    case RequirementKind::Layout:
-      callback(req.getFirstType(),
-               RequirementRepr::getFirstTypeRepr(reqRepr));
-      break;
-    }
-    return false;
-  });
-}
-
 /// \see checkTypeAccess
 using CheckTypeAccessCallback =
     void(AccessScope, const TypeRepr *, DowngradeToWarning, ImportAccessLevel);
@@ -77,6 +49,7 @@ using CheckDeclAccessCallback = void(AccessScope, SourceLoc, ImportAccessLevel);
 class AccessControlCheckerBase {
 protected:
   bool checkUsableFromInline;
+  bool ignoreImportAccessLevel;
 
   bool shouldSkipChecking(const ValueDecl *decl);
 
@@ -110,10 +83,11 @@ protected:
       AccessScope accessScope,
       const DeclContext *useDC,
       llvm::function_ref<CheckTypeAccessCallback> diagnose) {
-    forAllRequirementTypes(std::move(source), [&](Type type, TypeRepr *typeRepr) {
-      checkTypeAccessImpl(type, typeRepr, accessScope, useDC,
-                          /*mayBeInferred*/false, diagnose);
-    });
+    std::move(source).forAllRequirementTypes(
+        [&](Type type, TypeRepr *typeRepr) {
+          checkTypeAccessImpl(type, typeRepr, accessScope, useDC,
+                              /*mayBeInferred*/ false, diagnose);
+        });
   }
 
   void checkAvailabilityDomains(const Decl *D);
@@ -122,8 +96,10 @@ protected:
                        AccessScope contextAccessScope, const DeclContext *useDC,
                        llvm::function_ref<CheckDeclAccessCallback> diagnose);
 
-  AccessControlCheckerBase(bool checkUsableFromInline)
-      : checkUsableFromInline(checkUsableFromInline) {}
+  AccessControlCheckerBase(bool checkUsableFromInline,
+                           bool ignoreImportAccessLevel)
+      : checkUsableFromInline(checkUsableFromInline),
+        ignoreImportAccessLevel(ignoreImportAccessLevel) {}
 
 public:
   void checkGenericParamAccess(
@@ -291,7 +267,8 @@ void AccessControlCheckerBase::checkTypeAccessImpl(
   if (type) {
     std::optional<AccessScope> typeAccessScope =
         TypeAccessScopeChecker::getAccessScope(type, useDC,
-                                               checkUsableFromInline);
+                                               checkUsableFromInline,
+                                               ignoreImportAccessLevel);
 
     // Note: This means that the type itself is invalid for this particular
     // context, because it references declarations from two incompatible scopes.
@@ -318,7 +295,8 @@ void AccessControlCheckerBase::checkTypeAccessImpl(
 
     auto typeReprAccessScope =
         TypeAccessScopeChecker::getAccessScope(typeRepr, useDC,
-                                               checkUsableFromInline);
+                                               checkUsableFromInline,
+                                               ignoreImportAccessLevel);
     if (!typeReprAccessScope.has_value())
       return;
 
@@ -334,7 +312,7 @@ void AccessControlCheckerBase::checkTypeAccessImpl(
     // TypeRepr into account).
 
     if (typeRepr && mayBeInferred &&
-        !Context.isLanguageModeAtLeast(5) &&
+        !Context.isLanguageModeAtLeast(LanguageMode::v5) &&
         !useDC->getParentModule()->isResilient()) {
       // Swift 4.2 and earlier didn't check the Type when a TypeRepr was
       // present. However, this is a major hole when generic parameters are
@@ -358,7 +336,7 @@ void AccessControlCheckerBase::checkTypeAccessImpl(
       typeRepr, problematicAccessScope, useDC, checkUsableFromInline);
 
   ImportAccessLevel complainImport = std::nullopt;
-  if (complainRepr) {
+  if (complainRepr && !ignoreImportAccessLevel) {
     const ValueDecl *VD = complainRepr->getBoundDecl();
     assert(VD &&
            "findTypeDeclWithAccessScope should return bound TypeReprs only");
@@ -456,14 +434,14 @@ static void noteLimitingImport(const Decl *userDecl, ASTContext &ctx,
                          limitImport->accessLevel,
                          limitImport->module.importedModule,
                          limitImport->module.importedModule
-                           ->isClangHeaderImportModule());
+                           ->isClangBridgingHeaderImportModule());
 
     if (limitImport->importLoc.isValid())
       ctx.Diags.diagnose(limitImport->importLoc, diag::decl_import_via_here,
                          complainDecl, limitImport->accessLevel,
                          limitImport->module.importedModule,
                          limitImport->module.importedModule
-                           ->isClangHeaderImportModule());
+                           ->isClangBridgingHeaderImportModule());
   } else if (limitImport->importLoc.isValid()) {
     ctx.Diags.diagnose(limitImport->importLoc, diag::module_imported_here,
                        limitImport->module.importedModule,
@@ -557,7 +535,7 @@ void AccessControlCheckerBase::checkGenericParamAccess(
     downgradeToWarning = DowngradeToWarning::Yes;
 
   if (checkUsableFromInline) {
-    if (!Context.isLanguageModeAtLeast(5))
+    if (!Context.isLanguageModeAtLeast(LanguageMode::v5))
       downgradeToWarning = DowngradeToWarning::Yes;
 
     auto diagID = diag::generic_param_usable_from_inline;
@@ -680,11 +658,14 @@ class AccessControlChecker : public AccessControlCheckerBase,
                              public DeclVisitor<AccessControlChecker> {
 public:
 
-  AccessControlChecker(bool allowUsableFromInline)
-    : AccessControlCheckerBase(allowUsableFromInline) {}
+  AccessControlChecker(bool allowUsableFromInline,
+                       bool ignoreImportAccessLevel)
+    : AccessControlCheckerBase(allowUsableFromInline,
+                               ignoreImportAccessLevel) {}
 
   AccessControlChecker()
-      : AccessControlCheckerBase(/*checkUsableFromInline=*/false) {}
+      : AccessControlCheckerBase(/*checkUsableFromInline=*/false,
+                                 /*ignoreImportAccessLevel=*/false) {}
 
   void visit(Decl *D) {
     if (D->isInvalid() || D->isImplicit())
@@ -709,7 +690,7 @@ public:
   UNREACHABLE(Operator, "cannot appear in a type context")
   UNREACHABLE(PrecedenceGroup, "cannot appear in a type context")
   UNREACHABLE(Module, "cannot appear in a type context")
-  UNREACHABLE(Using, "cannot appear in a type context")
+  UNREACHABLE(FileDefault, "cannot appear in a type context")
 
   UNREACHABLE(Param, "does not have access control")
   UNREACHABLE(GenericTypeParam, "does not have access control")
@@ -728,6 +709,7 @@ public:
   UNINTERESTING(Var) // Handled at the PatternBinding level.
   UNINTERESTING(Destructor) // Always correct.
   UNINTERESTING(Accessor) // Handled by the Var or Subscript.
+  UNINTERESTING(HiddenTypeLayoutInfo)
 
   /// \see visitPatternBindingDecl
   void checkNamedPattern(const NamedPattern *NP, bool isTypeContext,
@@ -956,7 +938,7 @@ public:
 
         // Swift versions before 5.0 did not check requirements on the
         // protocol's where clause, so emit a warning.
-        if (!assocType->getASTContext().isLanguageModeAtLeast(5))
+        if (!assocType->getASTContext().isLanguageModeAtLeast(LanguageMode::v5))
           downgradeToWarning = DowngradeToWarning::Yes;
       }
     });
@@ -1040,7 +1022,7 @@ public:
 
       auto outerDowngradeToWarning = DowngradeToWarning::No;
       if (superclassDecl->isGenericContext() &&
-          !CD->getASTContext().isLanguageModeAtLeast(5)) {
+          !CD->getASTContext().isLanguageModeAtLeast(LanguageMode::v5)) {
         // Swift 4 failed to properly check this if the superclass was generic,
         // because the above loop was too strict.
         outerDowngradeToWarning = DowngradeToWarning::Yes;
@@ -1124,7 +1106,8 @@ public:
       });
     }
 
-    forAllRequirementTypes(proto, [&](Type type, TypeRepr *typeRepr) {
+    WhereClauseOwner(proto).forAllRequirementTypes([&](Type type,
+                                                       TypeRepr *typeRepr) {
       checkTypeAccess(
           type, typeRepr, proto,
           /*mayBeInferred*/ false,
@@ -1141,7 +1124,8 @@ public:
               declKind = declKindForType(type);
               // Swift versions before 5.0 did not check requirements on the
               // protocol's where clause, so emit a warning.
-              if (!proto->getASTContext().isLanguageModeAtLeast(5))
+              if (!proto->getASTContext().isLanguageModeAtLeast(
+                      LanguageMode::v5))
                 downgradeToWarning = DowngradeToWarning::Yes;
             }
           });
@@ -1439,10 +1423,11 @@ class UsableFromInlineChecker : public AccessControlCheckerBase,
                                 public DeclVisitor<UsableFromInlineChecker> {
 public:
   UsableFromInlineChecker()
-      : AccessControlCheckerBase(/*checkUsableFromInline=*/true) {}
+      : AccessControlCheckerBase(/*checkUsableFromInline=*/true,
+                                 /*ignoreImportAccessLevel=*/false) {}
 
   void visit(Decl *D) {
-    if (!D->getASTContext().isLanguageModeAtLeast(4, 2))
+    if (!D->getASTContext().isLanguageModeAtLeast(LanguageMode::v4_2))
       return;
 
     if (D->isInvalid() || D->isImplicit())
@@ -1471,7 +1456,7 @@ public:
   UNREACHABLE(Operator, "cannot appear in a type context")
   UNREACHABLE(PrecedenceGroup, "cannot appear in a type context")
   UNREACHABLE(Module, "cannot appear in a type context")
-  UNREACHABLE(Using, "cannot appear in a type context")
+  UNREACHABLE(FileDefault, "cannot appear in a type context")
 
   UNREACHABLE(Param, "does not have access control")
   UNREACHABLE(GenericTypeParam, "does not have access control")
@@ -1490,6 +1475,7 @@ public:
   UNINTERESTING(Destructor) // Always correct.
   UNINTERESTING(Accessor) // Handled by the Var or Subscript.
   UNINTERESTING(OpaqueType) // Handled by the Var or Subscript.
+  UNINTERESTING(HiddenTypeLayoutInfo)
 
   /// If \p VD's layout is exposed by a @frozen struct or class, return said
   /// struct or class.
@@ -1529,7 +1515,7 @@ public:
           auto diagID = diag::pattern_type_not_usable_from_inline_inferred;
           if (fixedLayoutStructContext) {
             diagID = diag::pattern_type_not_usable_from_inline_inferred_frozen;
-          } else if (!Ctx.isLanguageModeAtLeast(5)) {
+          } else if (!Ctx.isLanguageModeAtLeast(LanguageMode::v5)) {
             diagID = diag::pattern_type_not_usable_from_inline_inferred_warn;
           }
           Ctx.Diags.diagnose(NP->getLoc(), diagID, theVar->isLet(),
@@ -1568,7 +1554,7 @@ public:
           auto diagID = diag::pattern_type_not_usable_from_inline;
           if (fixedLayoutStructContext)
             diagID = diag::pattern_type_not_usable_from_inline_frozen;
-          else if (!Ctx.isLanguageModeAtLeast(5))
+          else if (!Ctx.isLanguageModeAtLeast(LanguageMode::v5))
             diagID = diag::pattern_type_not_usable_from_inline_warn;
           auto diag = Ctx.Diags.diagnose(TP->getLoc(), diagID, anyVar->isLet(),
                                          isTypeContext);
@@ -1624,7 +1610,7 @@ public:
                         DowngradeToWarning downgradeToWarning,
                         ImportAccessLevel importLimit) {
       auto diagID = diag::type_alias_underlying_type_not_usable_from_inline;
-      if (!TAD->getASTContext().isLanguageModeAtLeast(5))
+      if (!TAD->getASTContext().isLanguageModeAtLeast(LanguageMode::v5))
         diagID = diag::type_alias_underlying_type_not_usable_from_inline_warn;
       auto diag = TAD->diagnose(diagID);
       highlightOffendingType(diag, complainRepr);
@@ -1646,7 +1632,7 @@ public:
             DowngradeToWarning downgradeDiag,
                           ImportAccessLevel importLimit) {
         auto diagID = diag::associated_type_not_usable_from_inline;
-        if (!assocType->getASTContext().isLanguageModeAtLeast(5))
+        if (!assocType->getASTContext().isLanguageModeAtLeast(LanguageMode::v5))
           diagID = diag::associated_type_not_usable_from_inline_warn;
         auto diag = assocType->diagnose(diagID, ACEK_Requirement);
         highlightOffendingType(diag, complainRepr);
@@ -1661,7 +1647,7 @@ public:
                         DowngradeToWarning downgradeDiag,
                         ImportAccessLevel importLimit) {
       auto diagID = diag::associated_type_not_usable_from_inline;
-      if (!assocType->getASTContext().isLanguageModeAtLeast(5))
+      if (!assocType->getASTContext().isLanguageModeAtLeast(LanguageMode::v5))
         diagID = diag::associated_type_not_usable_from_inline_warn;
       auto diag = assocType->diagnose(diagID, ACEK_DefaultDefinition);
       highlightOffendingType(diag, complainRepr);
@@ -1679,7 +1665,7 @@ public:
                                  DowngradeToWarning downgradeDiag,
                                  ImportAccessLevel importLimit) {
         auto diagID = diag::associated_type_not_usable_from_inline;
-        if (!assocType->getASTContext().isLanguageModeAtLeast(5))
+        if (!assocType->getASTContext().isLanguageModeAtLeast(LanguageMode::v5))
           diagID = diag::associated_type_not_usable_from_inline_warn;
         auto diag = assocType->diagnose(diagID, ACEK_Requirement);
         highlightOffendingType(diag, complainRepr);
@@ -1710,7 +1696,7 @@ public:
                           DowngradeToWarning downgradeToWarning,
                           ImportAccessLevel importLimit) {
         auto diagID = diag::enum_raw_type_not_usable_from_inline;
-        if (!ED->getASTContext().isLanguageModeAtLeast(5))
+        if (!ED->getASTContext().isLanguageModeAtLeast(LanguageMode::v5))
           diagID = diag::enum_raw_type_not_usable_from_inline_warn;
         auto diag = ED->diagnose(diagID);
         highlightOffendingType(diag, complainRepr);
@@ -1755,7 +1741,7 @@ public:
                           DowngradeToWarning downgradeToWarning,
                           ImportAccessLevel importLimit) {
         auto diagID = diag::class_super_not_usable_from_inline;
-        if (!CD->getASTContext().isLanguageModeAtLeast(5))
+        if (!CD->getASTContext().isLanguageModeAtLeast(LanguageMode::v5))
           diagID = diag::class_super_not_usable_from_inline_warn;
         auto diag = CD->diagnose(diagID, superclassLocIter->getTypeRepr() !=
                                              complainRepr);
@@ -1779,7 +1765,7 @@ public:
                           DowngradeToWarning downgradeDiag,
                           ImportAccessLevel importLimit) {
         auto diagID = diag::protocol_usable_from_inline;
-        if (!proto->getASTContext().isLanguageModeAtLeast(5))
+        if (!proto->getASTContext().isLanguageModeAtLeast(LanguageMode::v5))
           diagID = diag::protocol_usable_from_inline_warn;
         auto diag = proto->diagnose(diagID, PCEK_Refine);
         highlightOffendingType(diag, complainRepr);
@@ -1798,7 +1784,7 @@ public:
                                  DowngradeToWarning downgradeDiag,
                                  ImportAccessLevel importLimit) {
         auto diagID = diag::protocol_usable_from_inline;
-        if (!proto->getASTContext().isLanguageModeAtLeast(5))
+        if (!proto->getASTContext().isLanguageModeAtLeast(LanguageMode::v5))
           diagID = diag::protocol_usable_from_inline_warn;
         auto diag = proto->diagnose(diagID, PCEK_Requirement);
         highlightOffendingType(diag, complainRepr);
@@ -1817,7 +1803,7 @@ public:
               DowngradeToWarning downgradeDiag,
               ImportAccessLevel importLimit) {
             auto diagID = diag::subscript_type_usable_from_inline;
-            if (!SD->getASTContext().isLanguageModeAtLeast(5))
+            if (!SD->getASTContext().isLanguageModeAtLeast(LanguageMode::v5))
               diagID = diag::subscript_type_usable_from_inline_warn;
             auto diag = SD->diagnose(diagID, /*problemIsElement=*/false);
             highlightOffendingType(diag, complainRepr);
@@ -1832,7 +1818,7 @@ public:
                         DowngradeToWarning downgradeDiag,
                         ImportAccessLevel importLimit) {
       auto diagID = diag::subscript_type_usable_from_inline;
-      if (!SD->getASTContext().isLanguageModeAtLeast(5))
+      if (!SD->getASTContext().isLanguageModeAtLeast(LanguageMode::v5))
         diagID = diag::subscript_type_usable_from_inline_warn;
       auto diag = SD->diagnose(diagID, /*problemIsElement=*/true);
       highlightOffendingType(diag, complainRepr);
@@ -1868,7 +1854,8 @@ public:
                   DowngradeToWarning downgradeDiag,
                   ImportAccessLevel importLimit) {
                 auto diagID = diag::function_type_usable_from_inline;
-                if (!fn->getASTContext().isLanguageModeAtLeast(5))
+                if (!fn->getASTContext().isLanguageModeAtLeast(
+                        LanguageMode::v5))
                   diagID = diag::function_type_usable_from_inline_warn;
                 auto diag = fn->diagnose(diagID, functionKind,
                                          /*problemIsResult=*/false,
@@ -1885,7 +1872,7 @@ public:
               DowngradeToWarning downgradeDiag,
               ImportAccessLevel importLimit) {
             auto diagID = diag::function_type_usable_from_inline;
-            if (!fn->getASTContext().isLanguageModeAtLeast(5))
+            if (!fn->getASTContext().isLanguageModeAtLeast(LanguageMode::v5))
               diagID = diag::function_type_usable_from_inline_warn;
             auto diag = fn->diagnose(diagID, functionKind,
                                      /*problemIsResult=*/false,
@@ -1903,7 +1890,7 @@ public:
                           DowngradeToWarning downgradeDiag,
                           ImportAccessLevel importLimit) {
         auto diagID = diag::function_type_usable_from_inline;
-        if (!fn->getASTContext().isLanguageModeAtLeast(5))
+        if (!fn->getASTContext().isLanguageModeAtLeast(LanguageMode::v5))
           diagID = diag::function_type_usable_from_inline_warn;
         auto diag = fn->diagnose(diagID, functionKind,
                                  /*problemIsResult=*/true,
@@ -1928,7 +1915,7 @@ public:
               DowngradeToWarning downgradeToWarning,
               ImportAccessLevel importLimit) {
             auto diagID = diag::enum_case_usable_from_inline;
-            if (!EED->getASTContext().isLanguageModeAtLeast(5))
+            if (!EED->getASTContext().isLanguageModeAtLeast(LanguageMode::v5))
               diagID = diag::enum_case_usable_from_inline_warn;
             auto diag = EED->diagnose(diagID);
             highlightOffendingType(diag, complainRepr);
@@ -2032,6 +2019,38 @@ bool isFragileClangNode(const ClangNode &node) {
 
 } // end anonymous namespace
 
+/// Whether an import of \p SF, other than an implementation-only one, reaches
+/// \p M without going through a bridging header. Such an import makes \p M a
+/// dependency of the module even when it is less permissive than the internal
+/// bridging header's import, which then takes precedence in
+/// \c SourceFile::getImportAccessLevel.
+///
+/// All bridging headers share one header module, so its re-exports may come
+/// from the internal bridging header, which isn't recorded for clients.
+static bool isImportedOutsideBridgingHeader(const ModuleDecl *M,
+                                            const SourceFile *SF) {
+  SmallVector<const ModuleDecl *, 8> worklist;
+  for (auto &import : SF->getImports())
+    if (!import.options.contains(ImportFlags::ImplementationOnly))
+      worklist.push_back(import.module.importedModule);
+
+  llvm::SmallPtrSet<const ModuleDecl *, 16> visited;
+  while (!worklist.empty()) {
+    auto *next = worklist.pop_back_val();
+    if (next->isClangBridgingHeaderImportModule() ||
+        !visited.insert(next).second)
+      continue;
+    if (next == M)
+      return true;
+
+    SmallVector<ImportedModule, 4> exports;
+    next->getImportedModulesForLookup(exports);
+    for (auto &exported : exports)
+      worklist.push_back(exported.importedModule);
+  }
+  return false;
+}
+
 /// Returns the kind of origin, implementation-only import or SPI declaration,
 /// that restricts exporting \p decl from the given file and context.
 ///
@@ -2041,7 +2060,7 @@ swift::getDisallowedOriginKind(const Decl *decl,
                                const ExportContext &where,
                                DowngradeToWarning &downgradeToWarning) {
   downgradeToWarning = DowngradeToWarning::No;
-  ModuleDecl *M = decl->getModuleContext();
+  ModuleDecl *M = decl->getModuleContextForImportAccess();
   auto *SF = where.getDeclContext()->getParentSourceFile();
   auto &Context = M->getASTContext();
 
@@ -2063,7 +2082,7 @@ swift::getDisallowedOriginKind(const Decl *decl,
     // just in this case.
     if (!Context.LangOpts.hasFeature(Feature::StrictAccessControl) &&
         howImported == RestrictedImportKind::MissingImport &&
-        !Context.isLanguageModeAtLeast(6) &&
+        !Context.isLanguageModeAtLeast(LanguageMode::v6) &&
         !SF->hasImportsWithFlag(ImportFlags::ImplementationOnly)) {
       downgradeToWarning = DowngradeToWarning::Yes;
     }
@@ -2167,11 +2186,12 @@ swift::getDisallowedOriginKind(const Decl *decl,
           Feature::AssumeResilientCxxTypes))
     return DisallowedOriginKind::FragileCxxAPI;
 
-  // Implementation-only memory layouts for non-library-evolution mode.
-  if (isa<NominalTypeDecl>(decl) &&
-      Context.LangOpts.hasFeature(
-          Feature::CheckImplementationOnly) &&
-      decl->getAttrs().hasAttribute<ImplementationOnlyAttr>())
+  // Implementation-only declarations for non-library-evolution mode.
+  auto varDecl = dyn_cast<VarDecl>(decl);
+  if (decl->getAttrs().hasAttribute<ImplementationOnlyAttr>() &&
+      (isa<NominalTypeDecl>(decl) ||
+       (varDecl && varDecl->hasStorage() &&
+        isa<ClassDecl>(varDecl->getDeclContext()))))
     return DisallowedOriginKind::ImplementationOnlyMemoryLayout;
 
   // Report non-public import last as it can be ignored by the caller.
@@ -2179,9 +2199,18 @@ swift::getDisallowedOriginKind(const Decl *decl,
   auto importSource = decl->getImportAccessFrom(where.getDeclContext());
   if (importSource.has_value() &&
       importSource->accessLevel < AccessLevel::Public) {
-    return importSource->module.importedModule->isClangHeaderImportModule()
-      ? DisallowedOriginKind::InternalBridgingHeaderImport
-      : DisallowedOriginKind::NonPublicImport;
+    if (!importSource->module.importedModule
+             ->isClangBridgingHeaderImportModule())
+      return DisallowedOriginKind::NonPublicImport;
+
+    // A layout exposed to clients only requires the defining module to be a
+    // dependency. Check for an import of it in this file, where one at any
+    // access level records that dependency.
+    if (where.getExportedLevel() == ExportedLevel::ImplicitlyExported &&
+        isImportedOutsideBridgingHeader(M, SF))
+      return DisallowedOriginKind::NonPublicImport;
+
+    return DisallowedOriginKind::InternalBridgingHeaderImport;
   }
 
   return DisallowedOriginKind::None;
@@ -2190,19 +2219,9 @@ swift::getDisallowedOriginKind(const Decl *decl,
 namespace {
 
 /// Diagnose declarations whose signatures refer to unavailable types.
-class DeclAvailabilityChecker : public DeclVisitor<DeclAvailabilityChecker> {
+class DeclAvailabilityChecker
+    : public DeclInterfaceTypeChecker<DeclAvailabilityChecker> {
   ExportContext Where;
-
-  void checkType(Type type, const TypeRepr *typeRepr, const Decl *context,
-                 ExportabilityReason reason = ExportabilityReason::General,
-                 DeclAvailabilityFlags flags = std::nullopt) {
-    // Don't bother checking errors.
-    if (type && type->hasError())
-      return;
-
-    diagnoseTypeAvailability(typeRepr, type, context->getLoc(),
-                             Where.withReason(reason), flags);
-  }
 
   /// Identify the AsyncSequence.flatMap set of functions from the
   /// _Concurrency module.
@@ -2223,58 +2242,51 @@ class DeclAvailabilityChecker : public DeclVisitor<DeclAvailabilityChecker> {
     return !func->getName().isSimpleName("flatMap");
   }
 
-  void checkGenericParams(const GenericContext *ownerCtx,
-                          const ValueDecl *ownerDecl) {
-    if (!ownerCtx->isGenericContext())
-      return;
+  bool checkType(Type type, const TypeRepr *typeRepr, const Decl *context,
+                 ExportabilityReason reason,
+                 DeclAvailabilityFlags flags = std::nullopt) {
+    // Don't bother checking errors.
+    if (type && type->hasError())
+      return false;
 
-    if (auto params = ownerCtx->getGenericParams()) {
-      for (auto param : *params) {
-        auto inheritedEntries = param->getInherited().getEntries();
-        if (inheritedEntries.empty())
-          continue;
-        assert(inheritedEntries.size() == 1);
-        auto inherited = inheritedEntries.front();
-        checkType(inherited.getType(), inherited.getTypeRepr(), ownerDecl,
-                  ExportabilityReason::General,
-                  DeclAvailabilityFlag::DisableUnsafeChecking);
-      }
-    }
-
-    if (ownerCtx->getTrailingWhereClause()) {
-      // Ignore the where clause for AsyncSequence.flatMap from the
-      // _Concurrency module. This is an egregious hack to allow us to
-      // use overloading tricks to retain the behavior previously
-      // afforded by rethrowing conformances.
-      if (isAsyncSequenceFlatMap(ownerCtx))
-        return;
-
-      forAllRequirementTypes(WhereClauseOwner(
-                               const_cast<GenericContext *>(ownerCtx)),
-                             [&](Type type, TypeRepr *typeRepr) {
-        checkType(type, typeRepr, ownerDecl,
-                  ExportabilityReason::General,
-                  DeclAvailabilityFlag::DisableUnsafeChecking);
-      });
-    }
+    return diagnoseTypeAvailability(typeRepr, type, context->getLoc(),
+                                    Where.withReason(reason), flags);
   }
 
 public:
   explicit DeclAvailabilityChecker(ExportContext where)
     : Where(where) {}
 
-  void checkGlobalActor(Decl *D) {
-    auto globalActor = D->getGlobalActorAttr();
-    if (!globalActor)
+  bool checkType(Type type, const TypeRepr *typeRepr, const Decl *context) {
+    return checkType(type, typeRepr, context, ExportabilityReason::General);
+  }
+
+  /// Ignore the where clause for AsyncSequence.flatMap from the
+  /// _Concurrency module. This is an egregious hack to allow us to
+  /// use overloading tricks to retain the behavior previously
+  /// afforded by rethrowing conformances.
+  bool shouldSkipGenericWhereClause(const GenericContext *ownerCtx) {
+    return isAsyncSequenceFlatMap(ownerCtx);
+  }
+
+  void checkGenericRequirementType(Type type, const TypeRepr *typeRepr,
+                                   const Decl *context) {
+    checkType(type, typeRepr, context, ExportabilityReason::General,
+              DeclAvailabilityFlag::DisableUnsafeChecking);
+  }
+
+  void checkThrownErrorType(Type type, const TypeRepr *typeRepr,
+                            const Decl *context) {
+    // If the thrown error type is itself unavailable then diagnosing the
+    // availability of its conformance to 'Error' would be redundant.
+    if (checkType(type, typeRepr, context))
       return;
 
-    // Avoid checking the availability for a @MainActor constraint since it does
-    // not carry an inherent ABI impact.
-    if (globalActor->second->isMainActor())
-      return;
-
-    auto customAttr = globalActor->first;
-    checkType(customAttr->getType(), customAttr->getTypeRepr(), D);
+    // A typed throws clause requires the thrown error type to conform to
+    // 'Error', so that conformance must be available too.
+    auto loc = typeRepr ? typeRepr->getLoc() : context->getLoc();
+    (void)diagnoseConformanceAvailability(
+        loc, type, context->getASTContext().getErrorDecl(), Where);
   }
 
   void checkAttachedMacros(const Decl *D) {
@@ -2287,6 +2299,60 @@ public:
                                customAttr->getTypeRepr()->getSourceRange(),
                                nullptr, Where, std::nullopt);
     }
+  }
+
+  /// Pick the appropriate \c ExportabilityReason for stored properties.
+  static ExportabilityReason
+  getVarDeclExportabilityReason(const ExportContext &where,
+                                const VarDecl *varDecl) {
+    // If explicit use library-evolution style reason.
+    if (where.getExportedLevel() != ExportedLevel::ImplicitlyExported)
+      return ExportabilityReason::PublicVarDecl;
+
+    // Reasons specific to classes in non-library-evolution mode or embedded.
+    auto *CD = dyn_cast_or_null<ClassDecl>(where.getDeclContext()->getAsDecl());
+    if (CD) {
+      if (CD->getFormalAccess() == AccessLevel::Open)
+        return ExportabilityReason::ImplicitlyPublicVarDeclOpenClass;
+
+      if (CD->getASTContext().LangOpts.hasFeature(Feature::Embedded)) {
+        // Check whether an embedded requirement is missing.
+        bool hasAttr = varDecl &&
+            varDecl->getAttrs().hasAttribute<ImplementationOnlyAttr>();
+        bool hasDeinit = false;
+        if (auto *destructor = CD->getDestructor())
+          if (destructor->isNeverEmittedIntoClient())
+            hasDeinit = true;
+
+        if (!hasDeinit && !hasAttr)
+          return ExportabilityReason::
+              ImplicitlyPublicVarDeclMissingAttributeAndDeinit;
+        else if (!hasDeinit)
+          return ExportabilityReason::
+              ImplicitlyPublicVarDeclMissingDeinit;
+        else if (!hasAttr)
+          return ExportabilityReason::
+              ImplicitlyPublicVarDeclMissingAttribute;
+      }
+    }
+
+    return ExportabilityReason::ImplicitlyPublicVarDecl;
+  }
+
+  void checkPatternVarType(Type type, const TypeRepr *typeRepr,
+                           const Decl *context, const VarDecl *reasonSource) {
+    checkType(type, typeRepr, context,
+              getVarDeclExportabilityReason(Where, reasonSource));
+  }
+
+  void checkStoredPropertyWrapperType(Type type, const TypeRepr *typeRepr,
+                                      const Decl *context) {
+    checkType(type, typeRepr, context, ExportabilityReason::PropertyWrapper);
+  }
+
+  void checkResultBuilderType(Type type, const TypeRepr *typeRepr,
+                              const Decl *context) {
+    checkType(type, typeRepr, context, ExportabilityReason::ResultBuilder);
   }
 
   void checkAvailabilityDomains(const Decl *D) {
@@ -2335,152 +2401,13 @@ public:
     }
   }
 
-  void visit(Decl *D) {
-    DeclVisitor<DeclAvailabilityChecker>::visit(D);
-    checkGlobalActor(D);
+  void checkAdditional(const Decl *D) {
     checkAttachedMacros(D);
     checkAvailabilityDomains(D);
   }
-  
-  // Force all kinds to be handled at a lower level.
-  void visitDecl(Decl *D) = delete;
-  void visitValueDecl(ValueDecl *D) = delete;
 
-#define UNREACHABLE(KIND, REASON) \
-  void visit##KIND##Decl(KIND##Decl *D) { \
-    llvm_unreachable(REASON); \
-  }
-  UNREACHABLE(Import, "not applicable")
-  UNREACHABLE(TopLevelCode, "not applicable")
-  UNREACHABLE(Module, "not applicable")
-  UNREACHABLE(Missing, "not applicable")
-  UNREACHABLE(Using, "not applicable")
-
-  UNREACHABLE(Param, "handled by the enclosing declaration")
-  UNREACHABLE(GenericTypeParam, "handled by the enclosing declaration")
-  UNREACHABLE(MissingMember, "handled by the enclosing declaration")
-  UNREACHABLE(MacroExpansion, "handled by the enclosing declaration")
-#undef UNREACHABLE
-
-#define UNINTERESTING(KIND) \
-  void visit##KIND##Decl(KIND##Decl *D) {}
-
-  UNINTERESTING(PrefixOperator) // Does not reference other decls.
-  UNINTERESTING(PostfixOperator) // Does not reference other decls.
-  UNINTERESTING(EnumCase) // Handled at the EnumElement level.
-  UNINTERESTING(Destructor) // Always correct.
-  UNINTERESTING(Accessor) // Handled by the Var or Subscript.
-  UNINTERESTING(OpaqueType) // TODO
-
-  // Handled at the PatternBinding level; if the pattern has a simple
-  // "name: TheType" form, we can get better results by diagnosing the TypeRepr.
-  UNINTERESTING(Var)
-
-
-  /// \see visitPatternBindingDecl
-  void checkNamedPattern(const NamedPattern *NP,
-                         const llvm::DenseSet<const VarDecl *> &seenVars) {
-    const VarDecl *theVar = NP->getDecl();
-
-    // Only check the type of individual variables if we didn't check an
-    // enclosing TypedPattern.
-    if (seenVars.count(theVar))
-      return;
-
-    ExportabilityReason reason =
-      Where.getExportedLevel() == ExportedLevel::ImplicitlyExported ?
-        ExportabilityReason::ImplicitlyPublicVarDecl :
-        ExportabilityReason::PublicVarDecl;
-    checkType(theVar->getValueInterfaceType(), /*typeRepr*/nullptr, theVar,
-              reason);
-
-    for (auto attr : theVar->getAttachedPropertyWrappers()) {
-      checkType(attr->getType(), attr->getTypeRepr(), theVar,
-                ExportabilityReason::PropertyWrapper);
-    }
-  }
-
-  /// \see visitPatternBindingDecl
-  void checkTypedPattern(PatternBindingDecl *PBD,
-                         const TypedPattern *TP,
-                         llvm::DenseSet<const VarDecl *> &seenVars) {
-    // FIXME: We need to figure out if this is a stored or computed property,
-    // so we pull out some random VarDecl in the pattern. They're all going to
-    // be the same, but still, ick.
-    const VarDecl *anyVar = nullptr;
-    TP->forEachVariable([&](VarDecl *V) {
-      seenVars.insert(V);
-      anyVar = V;
-    });
-
-    ExportabilityReason reason =
-      Where.getExportedLevel() == ExportedLevel::ImplicitlyExported ?
-        ExportabilityReason::ImplicitlyPublicVarDecl :
-        ExportabilityReason::PublicVarDecl;
-    checkType(TP->hasType() ? TP->getType() : Type(),
-              TP->getTypeRepr(), anyVar ? (Decl *)anyVar : (Decl *)PBD,
-              reason);
-
-    // Check the property wrapper types.
-    if (anyVar) {
-      for (auto attr : anyVar->getAttachedPropertyWrappers()) {
-        checkType(attr->getType(), attr->getTypeRepr(), anyVar,
-                  ExportabilityReason::PropertyWrapper);
-      }
-
-      if (auto attr = anyVar->getAttachedResultBuilder()) {
-        checkType(anyVar->getResultBuilderType(),
-                  attr->getTypeRepr(), anyVar,
-                  ExportabilityReason::ResultBuilder);
-      }
-    }
-  }
-
-  void visitPatternBindingDecl(PatternBindingDecl *PBD) {
-    llvm::DenseSet<const VarDecl *> seenVars;
-    for (auto idx : range(PBD->getNumPatternEntries())) {
-      PBD->getPattern(idx)->forEachNode([&](const Pattern *P) {
-        if (auto *NP = dyn_cast<NamedPattern>(P)) {
-          checkNamedPattern(NP, seenVars);
-          return;
-        }
-
-        auto *TP = dyn_cast<TypedPattern>(P);
-        if (!TP)
-          return;
-        checkTypedPattern(PBD, TP, seenVars);
-      });
-      seenVars.clear();
-    }
-  }
-
-  void visitTypeAliasDecl(TypeAliasDecl *TAD) {
-    checkGenericParams(TAD, TAD);
-    checkType(TAD->getUnderlyingType(),
-              TAD->getUnderlyingTypeRepr(), TAD);
-  }
-
-  void visitAssociatedTypeDecl(AssociatedTypeDecl *assocType) {
-    for (TypeLoc requirement : assocType->getInherited().getEntries()) {
-      checkType(requirement.getType(), requirement.getTypeRepr(),
-                assocType);
-    }
-    checkType(assocType->getDefaultDefinitionType(),
-              assocType->getDefaultDefinitionTypeRepr(), assocType);
-
-    if (assocType->getTrailingWhereClause()) {
-      forAllRequirementTypes(assocType,
-                             [&](Type type, TypeRepr *typeRepr) {
-        checkType(type, typeRepr, assocType,
-                  ExportabilityReason::General,
-                  DeclAvailabilityFlag::DisableUnsafeChecking);
-      });
-    }
-  }
-
-  void visitNominalTypeDecl(const NominalTypeDecl *nominal) {
-    checkGenericParams(nominal, nominal);
-
+  void checkNominalInheritedType(const NominalTypeDecl *nominal,
+                                 TypeLoc inherited) {
     DeclAvailabilityFlags flags =
         DeclAvailabilityFlag::AllowPotentiallyUnavailableProtocol;
 
@@ -2501,89 +2428,39 @@ public:
       Where.getExportedLevel() == ExportedLevel::ImplicitlyExported ?
         ExportabilityReason::ImplicitlyPublicInheritance :
         ExportabilityReason::Inheritance;
-    for (TypeLoc inherited : nominal->getInherited().getEntries()) {
-      checkType(inherited.getType(), inherited.getTypeRepr(), nominal,
-                reason,
-                flags | DeclAvailabilityFlag::DisableUnsafeChecking);
-    }
+    checkType(inherited.getType(), inherited.getTypeRepr(), nominal, reason,
+              flags | DeclAvailabilityFlag::DisableUnsafeChecking);
   }
 
-  void visitProtocolDecl(ProtocolDecl *proto) {
-    for (TypeLoc requirement : proto->getInherited().getEntries()) {
-      checkType(requirement.getType(), requirement.getTypeRepr(), proto,
-                ExportabilityReason::General,
-                DeclAvailabilityFlag::DisableUnsafeChecking);
-    }
-
-    if (proto->getTrailingWhereClause()) {
-      forAllRequirementTypes(proto, [&](Type type, TypeRepr *typeRepr) {
-        checkType(type, typeRepr, proto, ExportabilityReason::General,
-                  DeclAvailabilityFlag::DisableUnsafeChecking);
-      });
-    }
-  }
-
-  void visitSubscriptDecl(SubscriptDecl *SD) {
-    checkGenericParams(SD, SD);
-
-    for (auto &P : *SD->getIndices()) {
-      checkType(P->getInterfaceType(), P->getTypeRepr(), SD);
-    }
-    checkType(SD->getElementInterfaceType(), SD->getElementTypeRepr(), SD);
-  }
-
-  void visitAbstractFunctionDecl(AbstractFunctionDecl *fn) {
-    checkGenericParams(fn, fn);
-
-    for (auto *P : *fn->getParameters()) {
-      auto wrapperAttrs = P->getAttachedPropertyWrappers();
-      for (auto index : indices(wrapperAttrs)) {
-        auto wrapperType = P->getAttachedPropertyWrapperType(index);
-        checkType(wrapperType, wrapperAttrs[index]->getTypeRepr(), fn);
+  void checkProtocolInheritedType(ProtocolDecl *proto, TypeLoc requirement) {
+    // Inherited protocols can be less available than this protocol, only if
+    // this protocol has defined a @reparented extension and thus default
+    // conformance. Otherwise, clients compiled for an older version of the
+    // library could send types into a newer library that fails to provide
+    // the default witness table for the inherited protocol's requirements.
+    if (auto inheritedTy = requirement.getType()->getAs<ProtocolType>()) {
+      ProtocolDecl const *inherited = inheritedTy->getDecl();
+      bool isForReparenting =
+          llvm::any_of(proto->getReparentingProtocols(), [=](auto const &tup) {
+            return std::get<ProtocolDecl *>(tup) == inherited;
+          });
+      if (isForReparenting) {
+        return;
       }
-
-      if (auto attr = P->getAttachedResultBuilder())
-        checkType(P->getResultBuilderType(), attr->getTypeRepr(), fn);
-
-      checkType(P->getInterfaceType(), P->getTypeRepr(), fn);
     }
 
-    if (auto thrownTypeRepr = fn->getThrownTypeRepr()) {
-      checkType(fn->getThrownInterfaceType(), thrownTypeRepr, fn);
-    }
+    checkType(requirement.getType(), requirement.getTypeRepr(), proto,
+              ExportabilityReason::General,
+              DeclAvailabilityFlag::DisableUnsafeChecking);
   }
 
-  void visitFuncDecl(FuncDecl *FD) {
-    visitAbstractFunctionDecl(FD);
-    checkType(FD->getResultInterfaceType(), FD->getResultTypeRepr(), FD);
-
-    if (auto attr = FD->getAttachedResultBuilder()) {
-      checkType(FD->getResultBuilderType(),
-                attr->getTypeRepr(), FD,
-                ExportabilityReason::ResultBuilder);
-    }
-  }
-
-  void visitEnumElementDecl(EnumElementDecl *EED) {
-    if (!EED->hasAssociatedValues())
-      return;
+  void checkEnumElementAssociatedValueType(Type type, const TypeRepr *typeRepr,
+                                           const Decl *context) {
     ExportabilityReason reason =
-      Where.getExportedLevel() == ExportedLevel::ImplicitlyExported ?
-        ExportabilityReason::ImplicitlyPublicAssociatedValue :
-        ExportabilityReason::AssociatedValue;
-    for (auto &P : *EED->getParameterList())
-      checkType(P->getInterfaceType(), P->getTypeRepr(), EED, reason);
-  }
-
-  void visitMacroDecl(MacroDecl *MD) {
-    checkGenericParams(MD, MD);
-
-    if (MD->parameterList) {
-      for (auto P : *MD->parameterList) {
-        checkType(P->getInterfaceType(), P->getTypeRepr(), MD);
-      }
-    }
-    checkType(MD->getResultInterfaceType(), MD->resultType.getTypeRepr(), MD);
+        Where.getExportedLevel() == ExportedLevel::ImplicitlyExported
+            ? ExportabilityReason::ImplicitlyPublicAssociatedValue
+            : ExportabilityReason::AssociatedValue;
+    checkType(type, typeRepr, context, reason);
   }
 
   void checkConstrainedExtensionRequirements(ExtensionDecl *ED,
@@ -2591,10 +2468,11 @@ public:
     if (!ED->getTrailingWhereClause())
       return;
 
-    forAllRequirementTypes(ED, [&](Type type, TypeRepr *typeRepr) {
-      checkType(type, typeRepr, ED, reason,
-                DeclAvailabilityFlag::DisableUnsafeChecking);
-    });
+    WhereClauseOwner(ED).forAllRequirementTypes(
+        [&](Type type, TypeRepr *typeRepr) {
+          checkType(type, typeRepr, ED, reason,
+                    DeclAvailabilityFlag::DisableUnsafeChecking);
+        });
   }
 
   void visitExtensionDecl(ExtensionDecl *ED) {
@@ -2607,7 +2485,14 @@ public:
     //
     // 1) If the extension defines conformances, the conformed-to protocols
     // must be exported.
-    DeclAvailabilityFlags flags = DeclAvailabilityFlag::AllowPotentiallyUnavailableProtocol;
+    DeclAvailabilityFlags flags;
+
+    // Extensions of protocols can only have inherited entries for reparenting.
+    // For understandability, the `extension P: @reparented Q` defines a
+    // relationship that should have availability compatible with protocol Q.
+    if (!isa<ProtocolDecl>(extendedType))
+      flags |= DeclAvailabilityFlag::AllowPotentiallyUnavailableProtocol;
+
     flags |= DeclAvailabilityFlag::DisableUnsafeChecking;
     ExportabilityReason inheritanceReason =
       Where.getExportedLevel() == ExportedLevel::ImplicitlyExported ?
@@ -2757,11 +2642,24 @@ DisallowedOriginKind swift::getDisallowedOriginKind(const Decl *decl,
 void swift::recordRequiredImportAccessLevelForDecl(
     const Decl *decl, const DeclContext *dc, AccessLevel accessLevel,
     RequiredImportAccessLevelCallback remark) {
+  // Macros are consumed at compile time and are not surfaced in the importing
+  // module's API at any access level, so a reference to a macro should not
+  // count toward the import-access tracking of its defining module.
+  if (isa<MacroDecl>(decl))
+    return;
+
   auto sf = dc->getParentSourceFile();
   if (!sf)
     return;
 
-  auto definingModule = decl->getModuleContext();
+  // When `dc` is inside a macro expansion, its parent source file is the
+  // synthesized macro buffer rather than the user-written file that contains
+  // the import. Walk up to the enclosing user source file so import usage is
+  // attributed to the file that actually carries the import declaration.
+  while (auto *enclosing = sf->getEnclosingSourceFile())
+    sf = enclosing;
+
+  auto definingModule = decl->getModuleContextForImportAccess();
   if (definingModule == dc->getParentModule())
     return;
 
@@ -2798,7 +2696,7 @@ void swift::recordRequiredImportAccessLevelForDecl(const ValueDecl *decl,
         SourceLoc diagLoc =
             loc.isValid() ? loc : extractNearestSourceLoc(dc);
         ModuleDecl *importedVia = attributedImport.module.importedModule,
-                   *sourceModule = decl->getModuleContext();
+                   *sourceModule = decl->getModuleContextForImportAccess();
         dc->getASTContext().Diags.diagnose(
             diagLoc, diag::module_api_import, decl, importedVia, sourceModule,
             importedVia == sourceModule, loc.isInvalid());
@@ -2877,13 +2775,43 @@ void registerPackageAccessForPackageExtendedType(ExtensionDecl *ED) {
   // package visibility.
   recordRequiredImportAccessLevelForDecl(extendedType, DC, AccessLevel::Package,
                                          ED->getLoc());
+
+  // Also record types that appear only in the extension's where clause, so
+  // their modules count as used at package level.
+  if (ED->getTrailingWhereClause()) {
+    auto record = [&](const ValueDecl *VD, const TypeRepr *typeRepr) {
+      if (!VD)
+        return;
+      recordRequiredImportAccessLevelForDecl(
+          VD, DC, AccessLevel::Package,
+          typeRepr ? typeRepr->getLoc() : ED->getLoc());
+    };
+
+    WhereClauseOwner(ED).forAllRequirementTypes([&](Type type,
+                                                    TypeRepr *typeRepr) {
+      if (typeRepr) {
+        typeRepr->walk(DeclRefTypeReprFinder([&](const DeclRefTypeRepr *TR) {
+          record(TR->getBoundDecl(), TR);
+          return true;
+        }));
+      } else if (type) {
+        type.walk(SimpleTypeDeclFinder([&](const ValueDecl *VD) {
+          record(VD, /*typeRepr=*/nullptr);
+          return TypeWalker::Action::Continue;
+        }));
+      }
+    });
+  }
 }
 
 void swift::checkAccessControl(Decl *D) {
   if (isa<ValueDecl>(D) || isa<PatternBindingDecl>(D)) {
     bool allowInlineable =
         D->getDeclContext()->isInSpecializeExtensionContext();
-    AccessControlChecker(allowInlineable).visit(D);
+    bool ignoreImportAccessLevel =
+        D->getInnermostDeclContext()->isInObjCImplementationContext();
+
+    AccessControlChecker(allowInlineable, ignoreImportAccessLevel).visit(D);
     UsableFromInlineChecker().visit(D);
   } else if (auto *ED = dyn_cast<ExtensionDecl>(D)) {
     checkExtensionAccess(ED);

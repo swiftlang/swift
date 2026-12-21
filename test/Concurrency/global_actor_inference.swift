@@ -1,9 +1,10 @@
 // RUN: %empty-directory(%t)
 
-// RUN: %target-swift-frontend -emit-module -emit-module-path %t/other_global_actor_inference.swiftmodule -module-name other_global_actor_inference -strict-concurrency=complete %S/Inputs/other_global_actor_inference.swift -enable-upcoming-feature GlobalActorIsolatedTypesUsability
-// RUN: %target-swift-frontend -I %t -disable-availability-checking %s -emit-sil -o /dev/null -verify -verify-additional-prefix minimal-targeted- -enable-upcoming-feature GlobalActorIsolatedTypesUsability
-// RUN: %target-swift-frontend -I %t -disable-availability-checking %s -emit-sil -o /dev/null -verify -strict-concurrency=targeted -verify-additional-prefix minimal-targeted- -enable-upcoming-feature GlobalActorIsolatedTypesUsability
-// RUN: %target-swift-frontend -I %t -disable-availability-checking %s -emit-sil -o /dev/null -verify -strict-concurrency=complete -verify-additional-prefix complete- -enable-upcoming-feature GlobalActorIsolatedTypesUsability
+// RUN: %target-swift-frontend -target %target-swift-5.1-abi-triple -emit-module -emit-module-path %t/other_global_actor_inference.swiftmodule -module-name other_global_actor_inference -strict-concurrency=complete %S/Inputs/other_global_actor_inference.swift -enable-upcoming-feature GlobalActorIsolatedTypesUsability
+// RUN: %target-swift-frontend -target %target-swift-5.1-abi-triple -I %t %s -emit-sil -o /dev/null -verify -verify-additional-prefix minimal-targeted- -enable-upcoming-feature GlobalActorIsolatedTypesUsability
+// RUN: %target-swift-frontend -target %target-swift-5.1-abi-triple -I %t %s -emit-sil -o /dev/null -verify -strict-concurrency=targeted -verify-additional-prefix minimal-targeted- -enable-upcoming-feature GlobalActorIsolatedTypesUsability
+// RUN: %target-swift-frontend -target %target-swift-5.1-abi-triple -I %t %s -emit-sil -o /dev/null -verify -strict-concurrency=complete -verify-additional-prefix complete- -enable-upcoming-feature GlobalActorIsolatedTypesUsability
+
 
 // REQUIRES: concurrency
 // REQUIRES: swift_feature_GlobalActorIsolatedTypesUsability
@@ -25,6 +26,9 @@ struct OtherGlobalActor {
 @globalActor
 struct GenericGlobalActor<T> {
   static var shared: SomeActor { SomeActor() }
+  // expected-warning@-1{{GlobalActor witness static property 'shared' may return different actor instances, which would lead to global actor isolation violations}}
+  // expected-note@-2{{declare it as 'static let' to guarantee a stable instance}}
+  // expected-note@-3{{if this property always returns the same instance, silence the warning with '@diagnose(UnstableGlobalActorShared, as: ignored)'}}
 }
 
 // ----------------------------------------------------------------------
@@ -36,6 +40,7 @@ struct GenericGlobalActor<T> {
 }
 @MainActor class Copper {}
 @MainActor func iron() {}
+// expected-note@-1 {{calls to global function 'iron()' from outside of its actor context are implicitly asynchronous}}
 
 struct Carbon {
   @IntWrapper var atomicWeight: Int
@@ -128,6 +133,7 @@ class Object: Interface {
   // expected-note@-2{{isolate this conformance to the main actor with '@MainActor'}}
 
   var baz: Int = 42 // expected-note{{main actor-isolated property 'baz' cannot satisfy nonisolated requirement}}
+  // expected-note@-1{{change property 'baz' to a 'nonisolated let' constant}}{{3-6=nonisolated let}}
 }
 
 
@@ -334,14 +340,12 @@ struct WrapperOnActor<Wrapped: Sendable> {
 public struct WrapperOnMainActor<Wrapped> {
   // Make sure inference of @MainActor on wrappedValue doesn't crash.
   
-  // expected-note@+1 {{mutation of this property is only permitted within the actor}}
-  public var wrappedValue: Wrapped
+  public var wrappedValue: Wrapped // expected-minimal-targeted-note {{mutation of this property is only permitted within the actor}}
 
   public var accessCount: Int
 
   nonisolated public init(wrappedValue: Wrapped) {
-    // expected-warning@+1 {{main actor-isolated property 'wrappedValue' can not be mutated from a nonisolated context; this is an error in the Swift 6 language mode}}
-    self.wrappedValue = wrappedValue
+    self.wrappedValue = wrappedValue // expected-minimal-targeted-warning {{main actor-isolated property 'wrappedValue' can not be mutated from a nonisolated context; this is an error in the Swift 6 language mode}}
   }
 }
 
@@ -461,6 +465,21 @@ actor ActorWithWrapper {
     _ = _synced // expected-error{{global actor 'OtherGlobalActor'-isolated property '_synced' can not be referenced on a different actor instance}}
 
     @WrapperWithMainActorDefaultInit var value: Int // expected-error {{call to main actor-isolated initializer 'init()' in a synchronous actor-isolated context}}
+  }
+}
+
+actor ActorWithMainActorWrapper {
+  @WrapperOnMainActorSendable var mainActorSynced: Int = 0
+
+  // Should not become @MainActor
+  static func staticMember() {
+    // expected-note@-1 {{add '@MainActor' to make static method 'staticMember()' part of global actor 'MainActor'}}
+    iron() // expected-error{{call to main actor-isolated global function 'iron()' in a synchronous nonisolated context}}
+  }
+
+  struct Nested { // Must infer @MainActor
+    @WrapperOnMainActorSendable var value: Int = 0
+    func onMain() { iron() }
   }
 }
 
@@ -661,7 +680,7 @@ func acceptAsyncSendableClosureInheriting<T>(@_inheritActorContext _: @Sendable 
 // defer bodies inherit global actor-ness
 @MainActor
 var statefulThingy: Bool = false // expected-minimal-targeted-note {{var declared here}}
-// expected-complete-error @-1 {{top-level code variables cannot have a global actor}}
+// expected-complete-error @-2:1 {{top-level code variables cannot have a global actor}} {{1-+1:1=}}
 
 @MainActor
 func useFooInADefer() -> String { // expected-minimal-targeted-note {{calls to global function 'useFooInADefer()' from outside of its actor context are implicitly asynchronous}}

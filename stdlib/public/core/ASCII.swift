@@ -24,7 +24,7 @@ extension Unicode.ASCII: Unicode.Encoding {
   }
 
   /// Returns whether the given code unit represents an ASCII scalar
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public static func isASCII(_ x: CodeUnit) -> Bool { return UTF8.isASCII(x) }
 
   @inline(__always)
@@ -36,7 +36,7 @@ extension Unicode.ASCII: Unicode.Encoding {
   @inline(__always)
   @inlinable
   public static func decode(_ source: EncodedScalar) -> Unicode.Scalar {
-    return Unicode.Scalar(_unchecked: UInt32(
+    return unsafe Unicode.Scalar(_unchecked: UInt32(
         source.first._unsafelyUnwrappedUnchecked))
   }
   

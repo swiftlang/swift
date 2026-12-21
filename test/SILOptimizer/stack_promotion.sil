@@ -1,6 +1,5 @@
 // RUN: %target-sil-opt -sil-print-types -compute-escape-effects -stack-promotion -enable-sil-verify-all %s | %FileCheck %s
 
-// REQUIRES: swift_in_compiler
 
 sil_stage canonical
 
@@ -18,6 +17,16 @@ class YY {
 	@_hasStorage var xx: XX
 
 	init(newx: XX)
+}
+
+class C {}
+
+class WeakHolder {
+  @_hasStorage weak var w: C?
+}
+
+struct S {
+  let c: C
 }
 
 class DummyArrayStorage<Element> {
@@ -123,10 +132,13 @@ bb1:
   %f2 = function_ref @consume_int : $@convention(thin) (Int32) -> ()
   %a = apply %f2(%l2) : $@convention(thin) (Int32) -> ()
   strong_release %o1 : $XX
-  cond_br undef, bb1, bb2
+  cond_br undef, bb3, bb2
 
 bb2:
   unreachable
+
+bb3:
+  br bb1
 }
 
 // CHECK-LABEL: sil @promote_nested
@@ -224,15 +236,23 @@ bb3:
   br bb4(%i2 : $Int32)
 
 bb4(%a1 : $Int32):
-  cond_br undef, bb1, bb5
+  cond_br undef, bb6, bb5
 
 bb5:
   return %a1 : $Int32
+
+bb6:
+  br bb1
 }
 
 // CHECK-LABEL: sil @dont_promote_with_crictical_exit_edge
-// CHECK: alloc_ref $XX
-// CHECK-NOT: dealloc_ref
+// CHECK: bb1:
+// CHECK:   alloc_ref [stack] $XX
+// CHECK: bb2:
+// CHECK:   dealloc_stack_ref
+// CHECK: bb3:
+// CHECK:   strong_release
+// CHECK:   dealloc_stack_ref
 // CHECK: } // end sil function 'dont_promote_with_crictical_exit_edge'
 sil @dont_promote_with_crictical_exit_edge : $@convention(thin) () -> () {
 bb0:
@@ -240,9 +260,12 @@ bb0:
 
 bb1:
   %o1 = alloc_ref $XX
-  cond_br undef, bb1, bb2
+  cond_br undef, bb2, bb3
 
 bb2:
+  br bb1
+
+bb3:
   strong_release %o1 : $XX
   %r = tuple ()
   return %r : $()
@@ -293,13 +316,16 @@ bb1:
   %x = alloc_ref $XX
   %rea = ref_element_addr %y : $YY, #YY.xx
   store %x to %rea : $*XX
-  cond_br undef, bb1, bb2
+  cond_br undef, bb3, bb2
 
 bb2:
   %f1 = function_ref @take_y : $@convention(thin) (@owned YY) -> ()
   %a = apply %f1(%y) : $@convention(thin) (@owned YY) -> ()
   %t = tuple ()
   return %t : $()
+
+bb3:
+  br bb1
 }
 
 // CHECK-LABEL: sil @dont_promote_use_of_container_outside_loop2
@@ -315,11 +341,14 @@ bb1:
   %x = alloc_ref $XX
   %rea = ref_element_addr %y : $YY, #YY.xx
   store %x to %rea : $*XX
-  cond_br undef, bb1, bb2
+  cond_br undef, bb3, bb2
 
 bb2:
   %t = tuple ()
   return %t : $()
+
+bb3:
+  br bb1
 }
 
 // CHECK-LABEL: sil @dont_promote_use_of_container_outside_loop3
@@ -384,10 +413,13 @@ bb1(%a1 : $XX):
   %l2 = load %l1 : $*Int32
   strong_release %a1 : $XX
   %o1 = alloc_ref $XX
-  cond_br undef, bb1(%o1 : $XX), bb2
+  cond_br undef, bb3, bb2
 
 bb2:
   return %l2 : $Int32
+
+bb3:
+  br bb1(%o1 : $XX)
 }
 
 // CHECK-LABEL: sil {{.*}}@dont_promote_use_before_alloc2
@@ -400,10 +432,10 @@ bb0(%0 : $XX):
 bb1(%a1 : $XX):
   strong_release %a1 : $XX
   %o1 = alloc_ref $XX
-  cond_br undef, bb2(%o1 : $XX), bb3
+  cond_br undef, bb2, bb3
 
-bb2(%a2 : $XX):
-  br bb1(%a2 : $XX)
+bb2:
+  br bb1(%o1 : $XX)
 
 bb3:
   %t = tuple ()
@@ -424,10 +456,10 @@ bb1(%a0 : $XX):
 bb2(%a1 : $XX):
   strong_release %a1 : $XX
   %o1 = alloc_ref $XX
-  cond_br undef, bb3(%o1 : $XX), bb4
+  cond_br undef, bb3, bb4
 
-bb3(%a2 : $XX):
-  br bb1(%a2 : $XX)
+bb3:
+  br bb1(%o1 : $XX)
 
 bb4:
   %t = tuple ()
@@ -480,11 +512,14 @@ bb2:
   %x = alloc_ref $XX
   %rea = ref_element_addr %y : $YY, #YY.xx
   store %x to %rea : $*XX
-  cond_br undef, bb1, bb3
+  cond_br undef, bb4, bb3
 
 bb3:
   %t = tuple ()
   return %t : $()
+
+bb4:
+  br bb1
 }
 
 
@@ -593,11 +628,14 @@ bb1:
   %l1 = ref_element_addr %n1 : $XX, #XX.x
   %l2 = load %l1 : $*Int32
   strong_release %n1 : $XX
-  cond_br undef, bb1, bb2
+  cond_br undef, bb3, bb2
 
 bb2:
   strong_release %n1 : $XX
   return %l2 : $Int32
+
+bb3:
+  br bb1
 }
 
 // CHECK-LABEL: sil @promote_with_use_in_multi_block_backedge_loop
@@ -660,11 +698,14 @@ bb3:
   br bb4(%i2 : $Int32)
 
 bb4(%a1 : $Int32):
-  cond_br undef, bb1, bb5
+  cond_br undef, bb6, bb5
 
 bb5:
   dealloc_stack %s1 : $*Int32
   return %a1 : $Int32
+
+bb6:
+  br bb1
 }
 
 // CHECK-LABEL: sil @promote_and_fix_stack_nesting1
@@ -678,7 +719,7 @@ bb5:
 sil @promote_and_fix_stack_nesting1 : $@convention(thin) () -> Int32 {
 bb0:
   %s1 = alloc_stack $Int32
-  cond_br undef, bb1, bb2
+  cond_br undef, bb1, bb3
 
 bb1:
   br bb2
@@ -692,6 +733,9 @@ bb2:
   %l2 = load %l1 : $*Int32
   strong_release %n1 : $XX
   return %l2 : $Int32
+
+bb3:
+  br bb2
 }
 
 // CHECK-LABEL: sil @promote_and_fix_stack_nesting2
@@ -737,7 +781,7 @@ sil @promote_and_fix_stack_nesting3 : $@convention(thin) () -> Int32 {
 bb0:
   %s1 = alloc_stack $Int32
   %i = integer_literal $Builtin.Word, 1
-  cond_br undef, bb1, bb2
+  cond_br undef, bb1, bb3
 
 bb1:
   br bb2
@@ -751,6 +795,9 @@ bb2:
   %l2 = load %l1 : $*Int32
   strong_release %n1 : $XX
   return %l2 : $Int32
+
+bb3:
+  br bb2
 }
 
 // CHECK-LABEL: sil @promote_and_fix_stack_nesting4
@@ -764,7 +811,7 @@ bb2:
 sil @promote_and_fix_stack_nesting4 : $@convention(thin) () -> Int32 {
 bb0:
   %s1 = alloc_stack $Int32
-  cond_br undef, bb1, bb2
+  cond_br undef, bb1, bb3
 
 bb1:
   br bb2
@@ -779,6 +826,9 @@ bb2:
   %l2 = load %l1 : $*Int32
   strong_release %n1 : $XX
   return %l2 : $Int32
+
+bb3:
+  br bb2
 }
 
 // CHECK-LABEL: sil @promote_and_fix_stack_nesting5
@@ -792,7 +842,7 @@ bb2:
 sil @promote_and_fix_stack_nesting5 : $@convention(thin) (Builtin.Word) -> Int32 {
 bb0(%0 : $Builtin.Word):
   %s1 = alloc_stack $Int32
-  cond_br undef, bb1, bb2(%0 : $Builtin.Word)
+  cond_br undef, bb1, bb3
 
 bb1:
   br bb2(%0 : $Builtin.Word)
@@ -806,6 +856,9 @@ bb2(%i : $Builtin.Word):
   %l2 = load %l1 : $*Int32
   strong_release %n1 : $XX
   return %l2 : $Int32
+
+bb3:
+  br bb2(%0 : $Builtin.Word)
 }
 
 // CHECK-LABEL: sil @promote_array
@@ -1246,3 +1299,144 @@ bb3:
   return %r : $()
 }
 
+// CHECK-LABEL: sil [ossa] @escaping_array_element
+// CHECK:         alloc_ref $C
+// CHECK-LABEL: } // end sil function 'escaping_array_element'
+sil [ossa] @escaping_array_element : $@convention(thin) (Builtin.Word) -> @owned C {
+bb0(%0 : $Builtin.Word):
+  %1 = integer_literal $Builtin.Word, 2
+  %2 = alloc_ref [stack] [tail_elems $S * %1] $DummyArrayStorage<S>
+  %3 = begin_borrow %2
+  %4 = ref_tail_addr %3, $S
+  %5 = integer_literal $Builtin.Word, 1
+  %6 = index_addr %4, %5
+  %7 = alloc_ref $C
+  %10 = struct $S (%7)
+  store %10 to [init] %6
+  %30 = index_addr [stack_protection] %4, %0
+  %31 = load [copy] %30
+  %32 = destructure_struct %31
+  end_borrow %3
+  dealloc_ref %2
+  dealloc_stack_ref %2
+  return %32
+}
+
+struct AccessorS {
+  @_hasStorage var c: C
+  @_hasStorage var i: Int
+}
+
+sil_global @accessor_escape_global : $C
+
+// A borrow accessor of AccessorS.i which also stores self.c to a global.
+sil [ossa] @borrow_accessor_s_i_escaping_c : $@convention(method) (@in_guaranteed AccessorS) -> @guaranteed_address Int {
+bb0(%0 : $*AccessorS):
+  %1 = struct_element_addr %0, #AccessorS.c
+  %2 = load [copy] %1
+  %3 = global_addr @accessor_escape_global : $*C
+  store %2 to [assign] %3
+  %5 = struct_element_addr %0, #AccessorS.i
+  return %5
+}
+
+// The object escapes to a global in the body of the borrow accessor.
+// CHECK-LABEL: sil [ossa] @object_escapes_in_borrow_accessor_body :
+// CHECK:         alloc_ref $C
+// CHECK-LABEL: } // end sil function 'object_escapes_in_borrow_accessor_body'
+sil [ossa] @object_escapes_in_borrow_accessor_body : $@convention(thin) (Int) -> Int {
+bb0(%0 : $Int):
+  %1 = alloc_ref $C
+  %2 = struct $AccessorS (%1, %0)
+  %3 = alloc_stack $AccessorS
+  store %2 to [init] %3
+  %5 = function_ref @borrow_accessor_s_i_escaping_c : $@convention(method) (@in_guaranteed AccessorS) -> @guaranteed_address Int
+  %6 = apply %5(%3) : $@convention(method) (@in_guaranteed AccessorS) -> @guaranteed_address Int
+  %7 = load [trivial] %6
+  destroy_addr %3
+  dealloc_stack %3
+  return %7
+}
+
+
+// The type of alloc_ref_dynamic can be an archetype. Don't crash and don't promote,
+// because the actual class is not known.
+// CHECK-LABEL: sil [ossa] @alloc_ref_dynamic_of_archetype :
+// CHECK:         alloc_ref_dynamic %0 : $@thick T.Type, $T
+// CHECK-NOT:     dealloc_stack_ref
+// CHECK-LABEL: } // end sil function 'alloc_ref_dynamic_of_archetype'
+sil [ossa] @alloc_ref_dynamic_of_archetype : $@convention(thin) <T where T : C> (@thick T.Type) -> () {
+bb0(%0 : $@thick T.Type):
+  %1 = alloc_ref_dynamic %0, $T
+  destroy_value %1
+  %3 = tuple ()
+  return %3
+}
+
+// Forming a weak reference to an object gives it a side table, which a stack
+// object would leak. Don't promote.
+// CHECK-LABEL: sil [ossa] @weak_reference_to_object :
+// CHECK:         alloc_ref $XX
+// CHECK-NOT:     dealloc_stack_ref
+// CHECK-LABEL: } // end sil function 'weak_reference_to_object'
+sil [ossa] @weak_reference_to_object : $@convention(thin) () -> Int32 {
+bb0:
+  %0 = alloc_ref $XX
+  %1 = alloc_stack $@sil_weak Optional<XX>
+  %2 = begin_borrow %0
+  %3 = enum $Optional<XX>, #Optional.some!enumelt, %2
+  store_weak %3 to [init] %1
+  %5 = ref_element_addr %2, #XX.x
+  %6 = load [trivial] %5
+  end_borrow %2
+  destroy_addr %1
+  dealloc_stack %1
+  destroy_value %0
+  return %6
+}
+
+sil [ossa] @form_weak_reference : $@convention(thin) (@guaranteed XX) -> () {
+bb0(%0 : @guaranteed $XX):
+  %1 = alloc_stack $@sil_weak Optional<XX>
+  %2 = enum $Optional<XX>, #Optional.some!enumelt, %0
+  store_weak %2 to [init] %1
+  destroy_addr %1
+  dealloc_stack %1
+  %r = tuple ()
+  return %r
+}
+
+// The weak reference is formed in a callee, which doesn't let the object
+// escape otherwise.
+// CHECK-LABEL: sil [ossa] @weak_reference_in_callee :
+// CHECK:         alloc_ref $XX
+// CHECK-NOT:     dealloc_stack_ref
+// CHECK-LABEL: } // end sil function 'weak_reference_in_callee'
+sil [ossa] @weak_reference_in_callee : $@convention(thin) () -> () {
+bb0:
+  %0 = alloc_ref $XX
+  %1 = function_ref @form_weak_reference : $@convention(thin) (@guaranteed XX) -> ()
+  %2 = apply %1(%0) : $@convention(thin) (@guaranteed XX) -> ()
+  destroy_value %0
+  %r = tuple ()
+  return %r
+}
+
+// Storing to a weak field of the object doesn't form a weak reference to the
+// object itself.
+// CHECK-LABEL: sil [ossa] @weak_field_of_object :
+// CHECK:         alloc_ref [stack] $WeakHolder
+// CHECK:         dealloc_stack_ref
+// CHECK-LABEL: } // end sil function 'weak_field_of_object'
+sil [ossa] @weak_field_of_object : $@convention(thin) (@guaranteed C) -> () {
+bb0(%0 : @guaranteed $C):
+  %1 = alloc_ref $WeakHolder
+  %2 = begin_borrow %1
+  %3 = ref_element_addr %2, #WeakHolder.w
+  %4 = enum $Optional<C>, #Optional.some!enumelt, %0
+  store_weak %4 to [init] %3
+  end_borrow %2
+  destroy_value %1
+  %r = tuple ()
+  return %r
+}

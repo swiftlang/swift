@@ -31,7 +31,21 @@ extension ASTGenVisitor {
     case .classRestrictionType(let node):
       return self.generate(classRestrictionType: node).asTypeRepr
     case .compositionType(let node):
-      return self.generate(compositionType: node).asTypeRepr
+      let composition = self.generate(compositionType: node).asTypeRepr
+      // `P & some Q` is diagnosed by the parser, which then makes the whole
+      // composition opaque (or existential), as if the keyword were in front.
+      if node.parent?.is(SomeOrAnyTypeSyntax.self) != true,
+        let misplaced = node.elements.lazy.compactMap({
+          $0.unexpectedBeforeType?.compactMap { $0.as(TokenSyntax.self) }.first
+        }).first
+      {
+        let loc = self.generateSourceLoc(misplaced)
+        if misplaced.text == "some" {
+          return BridgedOpaqueReturnTypeRepr.createParsed(self.ctx, someKeywordLoc: loc, base: composition).asTypeRepr
+        }
+        return BridgedExistentialTypeRepr.createParsed(self.ctx, anyKeywordLoc: loc, base: composition).asTypeRepr
+      }
+      return composition
     case .dictionaryType(let node):
       return self.generate(dictionaryType: node).asTypeRepr
     case .functionType(let node):
@@ -43,13 +57,16 @@ extension ASTGenVisitor {
     case .implicitlyUnwrappedOptionalType(let node):
       return self.generate(implicitlyUnwrappedOptionalType: node).asTypeRepr
     case .memberType(let node):
+      // `Int.` without a member name has been diagnosed by the parser; there is
+      // nothing to look up.
+      if node.name.presence == .missing {
+        return BridgedErrorTypeRepr.create(self.ctx, range: self.generateSourceRange(node)).asTypeRepr
+      }
       return self.generate(memberType: node).asTypeRepr
     case .metatypeType(let node):
       return self.generate(metatypeType: node)
     case .missingType(let node):
       return self.generate(missingType: node)
-    case .namedOpaqueReturnType(let node):
-      return self.generate(namedOpaqueReturnType: node).asTypeRepr
     case .optionalType(let node):
       return self.generate(optionalType: node).asTypeRepr
     case .packElementType(let node):
@@ -62,7 +79,38 @@ extension ASTGenVisitor {
       return self.generate(suppressedType: node).asTypeRepr
     case .tupleType(let node):
       return self.generate(tupleType: node).asTypeRepr
+    case .yieldType(let node):
+      // With no yielded type, as in `-> yield`, the C++ parser builds no yield
+      // type at all, so Sema has nothing to diagnose beyond the parse error.
+      if node.type.is(MissingTypeSyntax.self) {
+        return self.generate(type: node.type)
+      }
+      return self.generate(yieldType: node).asTypeRepr
     }
+  }
+
+  /// `protocol<A, B>`, which was removed in favor of `A & B`. The parser reads
+  /// it as a generic type with an unexpected `protocol` keyword and diagnoses
+  /// it; build the composition it stands for.
+  func generate(legacyProtocolComposition node: IdentifierTypeSyntax, generics: GenericArgumentClauseSyntax) -> BridgedTypeRepr {
+    let protocolLoc = self.generateSourceLoc(node.unexpectedBetweenModuleSelectorAndName)
+    let components = generics.arguments.compactMap { argument -> TypeSyntax? in
+      if case .type(let type) = argument.argument, !type.is(MissingTypeSyntax.self) { return type }
+      return nil
+    }
+
+    if components.isEmpty {
+      return BridgedCompositionTypeRepr.createEmpty(self.ctx, anyKeywordLoc: protocolLoc).asTypeRepr
+    }
+    if components.count == 1 {
+      return self.generate(type: components[0])
+    }
+    return BridgedCompositionTypeRepr.createParsed(
+      self.ctx,
+      types: components.lazy.map { self.generate(type: $0) }.bridgedArray(in: self),
+      // The composition starts at `protocol`.
+      ampersandLoc: protocolLoc
+    ).asTypeRepr
   }
 
   func generate(identifierType node: IdentifierTypeSyntax) -> BridgedTypeRepr {
@@ -71,6 +119,13 @@ extension ASTGenVisitor {
     // If this is the bare 'Any' keyword, produce an empty composition type.
     if node.name.keywordKind == .Any && node.genericArgumentClause == nil {
       return BridgedCompositionTypeRepr.createEmpty(self.ctx, anyKeywordLoc: loc).asTypeRepr
+    }
+    if let unexpected = node.unexpectedBetweenModuleSelectorAndName,
+      unexpected.count == 1, unexpected.first?.as(TokenSyntax.self)?.keywordKind == .protocol,
+      node.name.presence == .missing,
+      let generics = node.genericArgumentClause
+    {
+      return self.generate(legacyProtocolComposition: node, generics: generics)
     }
     if node.name.rawText == "_" {
       guard node.genericArgumentClause == nil else {
@@ -239,10 +294,28 @@ extension ASTGenVisitor {
     )
   }
 
+  func generate(yieldType node: YieldTypeSyntax) -> BridgedYieldTypeRepr {
+    let specifier: BridgedParamSpecifier
+    switch node.specifier?.keywordKind {
+    case .borrow:
+      specifier = .borrowing
+    case .inout:
+      specifier = .inOut
+    default:
+      specifier = .consuming
+    }
+    return .createParsed(
+      self.ctx,
+      base: self.generate(type: node.type),
+      yieldLoc: self.generateSourceLoc(node.yieldKeyword),
+      specifier: specifier
+    )
+  }
+
   func generate(tupleType node: TupleTypeSyntax) -> BridgedTupleTypeRepr {
     .createParsed(
       self.ctx,
-      elements: self.generate(tupleTypeElementList: node.elements),
+      elements: self.generate(tupleTypeElementList: node.elements, isFunctionType: false),
       leftParenLoc: self.generateSourceLoc(node.leftParen),
       rightParenLoc: self.generateSourceLoc(node.rightParen)
     )
@@ -263,27 +336,43 @@ extension ASTGenVisitor {
   }
 
   func generate(functionType node: FunctionTypeSyntax) -> BridgedFunctionTypeRepr {
-    .createParsed(
+    var yieldsType : BridgedTypeRepr? = nil
+    if let yields = node.yieldClause?.yields {
+      yieldsType = BridgedTupleTypeRepr.createParsed(
+        self.ctx,
+        elements: yields.lazy.map { element in
+          let type = generate(type: element.type)
+          return BridgedTupleTypeElement(
+            Name: nil,
+            NameLoc: nil,
+            SecondName: nil,
+            SecondNameLoc: nil,
+            UnderscoreLoc: nil,
+            ColonLoc: nil,
+            Type: type,
+            TrailingCommaLoc: self.generateSourceLoc(element.trailingComma)
+          )
+        }.bridgedArray(in: self),
+        leftParenLoc: self.generateSourceLoc(node.yieldClause?.leftParen),
+        rightParenLoc: self.generateSourceLoc(node.yieldClause?.rightParen)
+      ).asTypeRepr
+    }  
+    return BridgedFunctionTypeRepr.createParsed(
       self.ctx,
       // FIXME: Why does `FunctionTypeSyntax` not have a `TupleTypeSyntax` child?
       argsType: BridgedTupleTypeRepr.createParsed(
         self.ctx,
-        elements: self.generate(tupleTypeElementList: node.parameters),
+        elements: self.generate(tupleTypeElementList: node.parameters, isFunctionType: true),
         leftParenLoc: self.generateSourceLoc(node.leftParen),
         rightParenLoc: self.generateSourceLoc(node.rightParen)
       ).asTypeRepr,
       asyncLoc: self.generateSourceLoc(node.effectSpecifiers?.asyncSpecifier),
       throwsLoc: self.generateSourceLoc(node.effectSpecifiers?.throwsClause?.throwsSpecifier),
       thrownType: self.generate(type: node.effectSpecifiers?.thrownError),
+      yieldsType: yieldsType.asNullable,
       arrowLoc: self.generateSourceLoc(node.returnClause.arrow),
       resultType: generate(type: node.returnClause.type)
     )
-  }
-
-  func generate(namedOpaqueReturnType node: NamedOpaqueReturnTypeSyntax) -> BridgedNamedOpaqueReturnTypeRepr {
-    let genericParams = self.generate(genericParameterClause: node.genericParameterClause)
-    let baseTy = generate(type: node.type)
-    return .createParsed(self.ctx, base: baseTy, genericParamList: genericParams)
   }
 
   func generate(someOrAnyType node: SomeOrAnyTypeSyntax) -> BridgedTypeRepr {
@@ -352,7 +441,7 @@ extension ASTGenVisitor {
       )
     default:
       // TODO: Diagnose.
-      fatalError("expected identifier, 'self', or integer in @lifetime")
+      fatalError("expected identifier, 'self', or integer in @_lifetime")
     }
   }
 
@@ -362,37 +451,77 @@ extension ASTGenVisitor {
     // Specifiers
     var ownership: BridgedParamSpecifier = .default
     var ownershipLoc: SourceLoc = nil
+    var ownershipSpecifier: TokenSyntax? = nil
     var isolatedLoc: SourceLoc = nil
     var constLoc: SourceLoc = nil
     var sendingLoc: SourceLoc = nil
     var lifetimeEntry: BridgedLifetimeEntry? = nil
     var nonisolatedLoc: SourceLoc = nil
+    var specifierAttributes: [BridgedTypeOrCustomAttr] = []
 
-    // TODO: Diagnostics for duplicated specifiers, and ordering.
     for node in node.specifiers {
       let loc = self.generateSourceLoc(node)
       switch node {
       case .simpleTypeSpecifier(let node):
-        switch node.specifier.keywordKind {
-        case .inout:
-          (ownership, ownershipLoc) = (.inOut, loc)
-        case .__shared:
-          (ownership, ownershipLoc) = (.legacyShared, loc)
-        case .__owned:
-          (ownership, ownershipLoc) = (.legacyOwned, loc)
-        case .borrowing:
-          (ownership, ownershipLoc) = (.borrowing, loc)
-        case .consuming:
-          (ownership, ownershipLoc) = (.consuming, loc)
+        let token = node.specifier
+        let newOwnership: BridgedParamSpecifier
+        switch token.keywordKind {
+        case .inout: newOwnership = .inOut
+        case .__shared: newOwnership = .legacyShared
+        case .__owned: newOwnership = .legacyOwned
+        case .borrowing: newOwnership = .borrowing
+        case .consuming: newOwnership = .consuming
         case .isolated:
+          if isolatedLoc.isValid {
+            self.diagnose(
+              .parameterSpecifierRepeated,
+              at: token,
+              fixIts: [self.tidyRemovalFixIt(token)]
+            )
+          }
           isolatedLoc = loc
+          continue
         case ._const:
           constLoc = loc
+          continue
         case .sending:
+          // Only allow 'sending' to be written once.
+          if sendingLoc.isValid {
+            self.diagnose(
+              .sendingRepeated,
+              at: token,
+              fixIts: [.init(remove: self.generateCharSourceRange(token))]
+            )
+          }
+          // 'sending' cannot be combined with 'borrowing'.
+          if ownershipLoc.isValid && ownership == .borrowing {
+            self.diagnose(.sendingCannotBeUsedWithBorrowing("sending"), at: token)
+          }
           sendingLoc = loc
+          continue
         default:
           // TODO: Diagnostics.
           fatalError("(compiler bug) unrecognized type specifier")
+        }
+
+        if ownershipLoc.isValid {
+          // Only one of 'inout', 'borrowing' and 'consuming' is allowed. The
+          // first one wins, as in the C++ parser.
+          self.diagnose(
+            .parameterSpecifierRepeated,
+            at: token,
+            // A specifier synthesized by recovery has no text to remove.
+            fixIts: ownershipSpecifier!.presence == .present ? [self.tidyRemovalFixIt(ownershipSpecifier!)] : []
+          )
+        } else {
+          (ownership, ownershipLoc, ownershipSpecifier) = (newOwnership, loc, token)
+          // A specifier must come before 'sending'.
+          if sendingLoc.isValid {
+            self.diagnose(
+              .sendingBeforeParameterSpecifier(String(syntaxText: token.rawText)),
+              at: token
+            )
+          }
         }
       case .lifetimeTypeSpecifier(let node):
         lifetimeEntry = .createParsed(
@@ -401,15 +530,30 @@ extension ASTGenVisitor {
             start: node.dependsOnKeyword,
             end: node.rightParen
           ),
-          sources: node.arguments.lazy.compactMap(self.generateLifetimeDescriptor(lifetimeSpecifierArgument:)).bridgedArray(in: self)
+          // `compactMap(in:)`, not `lazy.compactMap { }.bridgedArray`, which
+          // would run the transform -- and any diagnostic it emits -- twice.
+          sources: node.arguments.compactMap(in: self) {
+            self.generateLifetimeDescriptor(lifetimeSpecifierArgument: $0)
+          }
         )
-      case .nonisolatedTypeSpecifier(_):
-        nonisolatedLoc = loc
+      case .nonisolatedTypeSpecifier(let specifier):
+        if specifier.argument != nil {
+          // `nonisolated(nonsending)`.
+          nonisolatedLoc = loc
+        } else {
+          // A bare `nonisolated`, as in `extension C: nonisolated P`, is a
+          // simple type attribute.
+          specifierAttributes.append(
+            .typeAttr(
+              BridgedTypeAttribute.createSimple(
+                self.ctx, kind: .Nonisolated, atLoc: nil,
+                nameLoc: self.generateSourceLoc(specifier.nonisolatedKeyword))))
+        }
       }
     }
 
     // Attributes.
-    let typeAttributes = self.generateTypeAttributes(node)
+    let typeAttributes = specifierAttributes + self.generateTypeAttributes(node)
 
     if !typeAttributes.isEmpty {
       type =
@@ -462,7 +606,7 @@ extension ASTGenVisitor {
     }
 
     if nonisolatedLoc.isValid {
-      type = BridgedCallerIsolatedTypeRepr.createParsed(
+      type = BridgedNonisolatedNonsendingTypeRepr.createParsed(
         self.ctx,
         base: type,
         specifierLoc: nonisolatedLoc
@@ -474,8 +618,65 @@ extension ASTGenVisitor {
 }
 
 extension ASTGenVisitor {
-  func generate(tupleTypeElementList node: TupleTypeElementListSyntax) -> BridgedArrayRef {
-    node.lazy.map { element in
+  /// Diagnose the labels of a tuple type element, as `Parser::parseTupleTypeBody`
+  /// does: a function type's parameters have no argument labels, and a tuple
+  /// element may have only one label.
+  private func diagnoseTupleTypeElementLabels(_ element: TupleTypeElementSyntax, isFunctionType: Bool) {
+    guard let firstName = element.firstName else { return }
+    let hasFirstLabel = firstName.rawTokenKind != .wildcard
+    if !isFunctionType {
+      if element.secondName != nil {
+        // `(a b: Int)`: remove the second label.
+        self.diagnose(
+          .tupleTypeMultipleLabels,
+          at: firstName,
+          fixIts: [.init(remove: self.labelRemovalRange(element, firstName: firstName, hasFirstLabel: hasFirstLabel))]
+        )
+      }
+      return
+    }
+
+    // Arguments in function types are always unlabeled.
+    if hasFirstLabel {
+      let fixIt: CompilerDiagnosticFixIt
+      if element.secondName == nil {
+        fixIt = .init(
+          replace: CharSourceRange(start: self.generateSourceLoc(firstName), byteLength: 0), with: "_ ")
+      } else if element.secondName?.rawTokenKind == .wildcard {
+        fixIt = .init(remove: self.labelRemovalRange(element, firstName: firstName, hasFirstLabel: false))
+      } else {
+        fixIt = .init(replace: self.generateCharSourceRange(firstName), with: "_")
+      }
+      self.diagnose(
+        .functionTypeArgumentLabel(self.generateIdentifier(firstName)),
+        at: firstName,
+        fixIts: [fixIt]
+      )
+    }
+  }
+
+  /// The range to delete to drop a tuple element's extra label.
+  private func labelRemovalRange(
+    _ element: TupleTypeElementSyntax, firstName: TokenSyntax, hasFirstLabel: Bool
+  ) -> CharSourceRange {
+    if !hasFirstLabel {
+      // `_ b: Int`: remove from the first name up to the type.
+      return self.generateCharSourceRange(
+        start: firstName.positionAfterSkippingLeadingTrivia,
+        length: SourceLength(
+          utf8Length: element.type.positionAfterSkippingLeadingTrivia.utf8Offset
+            - firstName.positionAfterSkippingLeadingTrivia.utf8Offset))
+    }
+    // `a b: Int`: remove the text between the first name and the second.
+    let start = firstName.endPositionBeforeTrailingTrivia
+    let end = element.secondName!.endPositionBeforeTrailingTrivia
+    return self.generateCharSourceRange(
+      start: start, length: SourceLength(utf8Length: end.utf8Offset - start.utf8Offset))
+  }
+
+  func generate(tupleTypeElementList node: TupleTypeElementListSyntax, isFunctionType: Bool) -> BridgedArrayRef {
+    node.compactMap(in: self) { element -> BridgedTupleTypeElement? in
+      self.diagnoseTupleTypeElementLabels(element, isFunctionType: isFunctionType)
       let (firstName, firstNameLoc) =
         self.generateIdentifierAndSourceLoc(element.firstName)
       let (secondName, secondNameLoc) = self.generateIdentifierAndSourceLoc(element.secondName)
@@ -499,7 +700,7 @@ extension ASTGenVisitor {
         Type: type,
         TrailingCommaLoc: self.generateSourceLoc(element.trailingComma)
       )
-    }.bridgedArray(in: self)
+    }
   }
 }
 
@@ -577,10 +778,52 @@ extension ASTGenVisitor {
         )
       )
 
+    case .prefixOperatorExpr(let node) where node.operator.rawText == "~":
+      // '~Copyable' in a position where the parser was expecting an expression,
+      // e.g. the 'except:' argument of '@_preInverseGenerics'.
+      guard let constraint = self.generateTypeRepr(expr: node.expression) else {
+        break
+      }
+      return BridgedInverseTypeRepr.createParsed(
+        self.ctx,
+        tildeLoc: self.generateSourceLoc(node.operator),
+        constraint: constraint
+      ).asTypeRepr
+
     case .sequenceExpr(let node):
-      // TODO: Support composition type?
-      _ = node
-      break
+      // A composition written where the parser was expecting an expression, e.g.
+      // '~Copyable & ~Escapable' as the 'except:' argument of
+      // '@_preInverseGenerics'. The elements alternate between operands and '&'.
+      var types: [BridgedTypeRepr] = []
+      var firstAmpersandLoc: SourceLoc = nil
+      for (index, element) in node.elements.enumerated() {
+        if index % 2 == 1 {
+          guard let binaryOperator = element.as(BinaryOperatorExprSyntax.self),
+            binaryOperator.operator.rawText == "&"
+          else {
+            // Some other operator, so this is not a composition.
+            return nil
+          }
+          if firstAmpersandLoc == nil {
+            firstAmpersandLoc = self.generateSourceLoc(binaryOperator.operator)
+          }
+          continue
+        }
+        guard let type = self.generateTypeRepr(expr: element) else {
+          return nil
+        }
+        types.append(type)
+      }
+      // An even number of elements means a trailing '&' with nothing after it;
+      // the parser has already diagnosed that.
+      guard types.count > 1, node.elements.count == types.count * 2 - 1 else {
+        return nil
+      }
+      return BridgedCompositionTypeRepr.createParsed(
+        self.ctx,
+        types: types.lazy.bridgedArray(in: self),
+        ampersandLoc: firstAmpersandLoc
+      ).asTypeRepr
 
     case .tupleExpr(let node):
       // TODO: Support tuple type?
@@ -596,7 +839,8 @@ extension ASTGenVisitor {
       break
     }
 
-    // TODO: Diagnose
-    fatalError("invalid/unimplemented expression for type")
+    // Not a type. Every caller checks for nil and reports something appropriate
+    // for the position, so there is nothing to diagnose here.
+    return nil
   }
 }

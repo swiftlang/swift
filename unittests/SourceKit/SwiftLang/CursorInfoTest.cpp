@@ -19,7 +19,6 @@
 #include "swift/Basic/LLVMInitialize.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
-#include "llvm/Support/TargetSelect.h"
 #include "gtest/gtest.h"
 
 using namespace SourceKit;
@@ -362,8 +361,12 @@ TEST_F(CursorInfoTest, CursorInfoMustWaitDueTokenRace) {
   EXPECT_EQ(strlen("fog"), Info.Length);
 }
 
-TEST_F(CursorInfoTest, CursorInfoCancelsPreviousRequest) {
-  // TODO: This test case relies on the following snippet being slow to type 
+TEST_F(CursorInfoTest, DISABLED_CursorInfoCancelsPreviousRequest) {
+  // Disabled due to flakiness (rdar://172914312), likely the same reason as
+  // `SourceKit/CodeComplete/cancellation.swift`. We ought to instead have a way
+  // to simulate slow type-checking.
+
+  // TODO: This test case relies on the following snippet being slow to type
   // check so that the first cursor info request takes longer to execute than it 
   // takes time to schedule the second request. If that is fixed, we need to 
   // find a new way to cause slow type checking. rdar://80582770

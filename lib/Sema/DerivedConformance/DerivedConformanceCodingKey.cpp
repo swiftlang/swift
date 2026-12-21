@@ -75,12 +75,9 @@ deriveRawValueInit(AbstractFunctionDecl *initDecl, void *) {
                                              DeclNameLoc(), /*Implicit=*/true);
 
   // rawValue param to init(rawValue:)
-  auto *rawValueDecl = new (C) ParamDecl(
-      SourceLoc(), SourceLoc(), C.Id_rawValue,
-      SourceLoc(), C.Id_rawValue, parentDC);
-  rawValueDecl->setInterfaceType(C.getIntType());
-  rawValueDecl->setSpecifier(ParamSpecifier::Default);
-  rawValueDecl->setImplicit();
+  ParamDecl *rawValueDecl =
+      ParamDecl::createImplicit(C, C.Id_rawValue, C.Id_rawValue, C.getIntType(),
+                                parentDC, ParamSpecifier::Default);
   auto *paramList = ParameterList::createWithoutLoc(rawValueDecl);
 
   // self.init(rawValue:) expr
@@ -114,12 +111,9 @@ static ValueDecl *deriveInitDecl(DerivedConformance &derived, Type paramType,
   auto *parentDC = derived.getConformanceContext();
 
   // rawValue
-  auto *rawDecl =
-      new (C) ParamDecl(SourceLoc(), SourceLoc(),
-                        paramName, SourceLoc(), paramName, parentDC);
-  rawDecl->setSpecifier(ParamSpecifier::Default);
-  rawDecl->setInterfaceType(paramType);
-  rawDecl->setImplicit();
+  ParamDecl *rawDecl =
+      ParamDecl::createImplicit(C, paramName, paramName, paramType, parentDC,
+                                ParamSpecifier::Default);
 
   // init(rawValue:) name
   auto *paramList = ParameterList::createWithoutLoc(rawDecl);
@@ -242,7 +236,8 @@ deriveBodyCodingKey_enum_stringValue(AbstractFunctionDecl *strValDecl, void *) {
 static std::pair<BraceStmt *, bool>
 deriveBodyCodingKey_init_stringValue(AbstractFunctionDecl *initDecl, void *) {
   // enum SomeEnum {
-  //   case A, B, C
+  //   case A, B
+  //   @available(iOS 10, *) case C
   //   @derived init?(stringValue: String) {
   //     switch stringValue {
   //     case "A":
@@ -250,6 +245,7 @@ deriveBodyCodingKey_init_stringValue(AbstractFunctionDecl *initDecl, void *) {
   //     case "B":
   //       self = .B
   //     case "C":
+  //       guard #available(iOS 10, *) else { return nil }
   //       self = .C
   //     default:
   //       return nil
@@ -261,18 +257,21 @@ deriveBodyCodingKey_init_stringValue(AbstractFunctionDecl *initDecl, void *) {
 
   auto *enumDecl = parentDC->getSelfEnumDecl();
   Type enumType = parentDC->getDeclaredTypeInContext();
+  auto availabilityContext = availabilityContextForDerivedMembers(parentDC);
 
   auto elements = enumDecl->getAllElements();
   if (elements.empty() /* empty enum */) {
     return deriveNilReturn(initDecl, nullptr);
   }
 
-  auto *selfRef = DerivedConformance::createSelfDeclRef(initDecl);
   SmallVector<CaseStmt *, 4> cases;
   for (auto *elt : elements) {
-    // Skip the cases that would return unavailable elements since those can't
-    // be instantiated at runtime.
-    if (elt->isUnavailable())
+    // Skip the cases that would return elements that can't be instantiated at
+    // runtime. For an element that may be unavailable at runtime, collect the
+    // queries that must guard it.
+    SmallVector<AvailabilityQuery, 1> availabilityQueries;
+    if (!checkAvailabilityForElement(elt, availabilityContext,
+                                     availabilityQueries))
       continue;
 
     auto *litExpr = new (C) StringLiteralExpr(elt->getNameStr(), SourceRange(),
@@ -281,15 +280,21 @@ deriveBodyCodingKey_init_stringValue(AbstractFunctionDecl *initDecl, void *) {
 
     auto labelItem = CaseLabelItem(litPat);
 
+    SmallVector<ASTNode, 2> stmts;
+    for (auto const &query : availabilityQueries)
+      stmts.push_back(
+          DerivedConformance::returnNilIfAvailabilityQueryFailsGuard(C, query));
+
     auto *metaTyRef = TypeExpr::createImplicit(enumType, C);
     auto *valueExpr = new (C) MemberRefExpr(metaTyRef, SourceLoc(), elt,
                                             DeclNameLoc(), /*Implicit=*/true);
 
+    auto *selfRef = DerivedConformance::createSelfDeclRef(initDecl);
     auto *assignment = new (C) AssignExpr(selfRef, SourceLoc(), valueExpr,
                                           /*Implicit=*/true);
+    stmts.push_back(assignment);
 
-    auto *body = BraceStmt::create(C, SourceLoc(), ASTNode(assignment),
-                                   SourceLoc());
+    auto *body = BraceStmt::create(C, SourceLoc(), stmts, SourceLoc());
     cases.push_back(
         CaseStmt::createImplicit(C, CaseParentKind::Switch, labelItem, body));
   }
@@ -426,7 +431,8 @@ ValueDecl *DerivedConformance::deriveCodingKey(ValueDecl *requirement) {
             initDecl->setBodySynthesizer(&deriveRawValueInit);
           } else {
             // enum SomeEnum {
-            //   case A, B, C
+            //   case A, B
+            //   @available(iOS 10, *) case C
             //   @derived init?(stringValue: String) {
             //     switch stringValue {
             //     case "A":
@@ -434,6 +440,7 @@ ValueDecl *DerivedConformance::deriveCodingKey(ValueDecl *requirement) {
             //     case "B":
             //       self = .B
             //     case "C":
+            //       guard #available(iOS 10, *) else { return nil }
             //       self = .C
             //     default:
             //       return nil

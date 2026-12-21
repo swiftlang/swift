@@ -1,6 +1,5 @@
-// RUN: %target-run-simple-swift(-I %S/Inputs/ -cxx-interoperability-mode=upcoming-swift)
-// RUN: %target-run-simple-swift(-I %S/Inputs/ -cxx-interoperability-mode=swift-5.9 -O)
-// RUN: %target-run-simple-swift(-I %S/Inputs/ -cxx-interoperability-mode=swift-6 -O)
+// RUN: %target-run-simple-swift(-I %S/Inputs/ -cxx-interoperability-mode=default)
+// RUN: %target-run-simple-swift(-I %S/Inputs/ -cxx-interoperability-mode=default -O)
 
 // REQUIRES: executable_test
 
@@ -74,4 +73,47 @@ MoveOnlyCxxValueType.test("Test move only field in anonymous struct") {
   let a = FieldInAnonStructNC()
   let b = a
 }
+
+MoveOnlyCxxValueType.test("Test move only type with an empty base") {
+  let a = DerivesEmptyBase(3, 5, 7)
+  expectEqual(a.first.x, 3)
+  expectEqual(a.second.x, 5)
+  expectEqual(a.third.x, 7)
+
+  let b = DerivesEmptyBaseNoAttr(9, 11, 13)
+  expectEqual(b.first.x, 9)
+  expectEqual(b.second.x, 11)
+  expectEqual(b.third.x, 13)
+}
+
+MoveOnlyCxxValueType.test("Test inherited method taking move only type by value") {
+  var d = NonCopyableParamDerived()
+  expectEqual(d.takesNonCopyable(NonCopyable(5)), 5)
+
+  let nc = NonCopyable(3)
+  expectEqual(d.mutTakesNonCopyable(nc, 4), 12)
+  expectEqual(d.x, 12)
+
+  let dd = NonCopyableParamDerivedDerived()
+  expectEqual(dd.takesNonCopyable(NonCopyable(7)), 7)
+}
+
+MoveOnlyCxxValueType.test("Test inherited method borrowing move only type") {
+  let d = NonCopyableParamDerived()
+  let nc = NonCopyable(3)
+  expectEqual(d.takesNonCopyableConstRef(nc), 3)
+  expectEqual(d.takesNonCopyableConstRef(nc), 3)
+  expectEqual(nc.x, 3)
+}
+
+if #available(SwiftStdlib 5.8, *) {
+  MoveOnlyCxxValueType.test("Test virtual method of reference type taking move only type by value") {
+    let base = NonCopyableVirtualParamRefBase()
+    expectEqual(base.takesNonCopyable(NonCopyable(1)), 1)
+
+    let derived = NonCopyableVirtualParamRefDerived()
+    expectEqual(derived.takesNonCopyable(NonCopyable(2)), 2)
+  }
+}
+
 runAllTests()

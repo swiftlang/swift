@@ -2,10 +2,11 @@
 // RUN: %target-sil-opt -sil-print-types -enable-sil-verify-all -release-hoisting %s | %FileCheck --check-prefix=CHECK-RELEASE-HOISTING %s
 // RUN: %target-sil-opt -sil-print-types -enable-sil-verify-all -retain-sinking -retain-sinking -late-release-hoisting %s | %FileCheck --check-prefix=CHECK-MULTIPLE-RS-ROUNDS %s
 
-// REQUIRES: swift_in_compiler
+// REQUIRES: concurrency
 
 import Builtin
 import Swift
+import _Concurrency
 
 struct Int {
   var value : Builtin.Int64
@@ -474,7 +475,7 @@ bb0(%0 : $Builtin.NativeObject):
   br bb1
 
 bb1:
-  cond_br undef, bb1, bb2
+  cond_br undef, bb3, bb2
 
 bb2:
   %2 = function_ref @blocker : $@convention(thin) () -> ()
@@ -482,6 +483,9 @@ bb2:
   strong_release %0 : $Builtin.NativeObject
   %1 = tuple()
   return %1 : $()
+
+bb3:
+  br bb1
 }
 
 // CHECK-LABEL: sil @move_release_over_loop
@@ -505,9 +509,12 @@ bb0(%0 : $Builtin.NativeObject):
   br bb1
 
 bb1:
-  cond_br undef, bb1, bb2
+  cond_br undef, bb2, bb3
 
 bb2:
+  br bb1
+
+bb3:
   strong_release %0 : $Builtin.NativeObject
   %1 = tuple()
   return %1 : $()
@@ -770,7 +777,7 @@ bb4:
 sil @unconditional_metatype_cast : $@convention(thin) () -> AnyObject {
 bb0:
   %0 = metatype $@thick Int.Type
-  %6 = unconditional_checked_cast %0 : $@thick Int.Type to AnyObject
+  %6 = unconditional_checked_cast @thick Int.Type in %0 : $@thick Int.Type to AnyObject
   strong_retain %6 : $AnyObject
   %9 = alloc_stack $AnyObject
   store %6 to %9 : $*AnyObject
@@ -1132,7 +1139,7 @@ sil @dont_hoist_release_accross_cast : $@convention(thin) (B, B) -> () {
 bb0(%0 : $B, %1: $B):
   strong_retain %0: $B
   apply undef() : $@convention(thin) () -> ()
-  %3 = unconditional_checked_cast %0 : $B to Builtin.NativeObject
+  %3 = unconditional_checked_cast B in %0 : $B to Builtin.NativeObject
   strong_release %0: $B
   %5 = tuple()
   return %5 : $()

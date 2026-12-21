@@ -118,13 +118,25 @@ class TBDGenVisitor : public IRSymbolVisitor {
 
   bool addClassMetadata(ClassDecl *CD);
 
+  /// In Embedded Swift, the SIL module after cross-module optimization, which
+  /// provides the symbols of functions, global variables, and witness tables.
+  SILModule *SILMod = nullptr;
+
+  /// Adds the symbols of the functions, global variables, and witness tables
+  /// that \c SILMod gives strong definitions.
+  void visitSILModule(SILModule &M);
+
+  /// Adds the symbol of \p entity with the given flags if IRGen gives it a
+  /// strong, externally visible definition, returning whether it did.
+  bool addLinkEntityIfExported(LinkEntity entity, SymbolFlags flags);
+
 public:
   TBDGenVisitor(const llvm::Triple &target, const StringRef dataLayoutString,
                 ModuleDecl *swiftModule, const TBDGenOptions &opts,
                 APIRecorder &recorder)
       : DataLayoutDescription(dataLayoutString),
         UniversalLinkInfo(target, opts.HasMultipleIGMs, /*forcePublic*/ false,
-                          /*static=*/false),
+                          /*static=*/false, /*isWholeModule=*/std::nullopt),
         SwiftModule(swiftModule), Opts(opts), recorder(recorder),
         previousInstallNameMap(parsePreviousModuleInstallNameMap()) {}
 
@@ -136,6 +148,10 @@ public:
 
   /// Adds the global symbols associated with the first file.
   void addFirstFileSymbols();
+
+  /// Take the symbols of functions, global variables, and witness tables from
+  /// the given SIL module rather than from the declarations.
+  void setSILModule(SILModule *M) { SILMod = M; }
 
   /// Visit the files specified by a given TBDGenDescriptor.
   void visit(const TBDGenDescriptor &desc);

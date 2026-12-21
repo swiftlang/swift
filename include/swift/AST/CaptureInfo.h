@@ -13,6 +13,7 @@
 #ifndef SWIFT_AST_CAPTURE_INFO_H
 #define SWIFT_AST_CAPTURE_INFO_H
 
+#include "swift/Basic/Assertions.h"
 #include "swift/Basic/Debug.h"
 #include "swift/Basic/LLVM.h"
 #include "swift/Basic/OptionSet.h"
@@ -54,16 +55,17 @@ class Type;
 class CapturedValue {
   friend class Lowering::TypeConverter;
 
-public:
-  using Storage =
-      llvm::PointerIntPair<llvm::PointerUnion<ValueDecl *, Expr *>, 2,
-                           unsigned>;
-
 private:
-  Storage Value;
+  llvm::PointerUnion<ValueDecl *, Expr *> Value;
+  // This is really unfortunate but we cannot use PointerIntPair here
+  // since flags need 4 bits and only two are available because union
+  // needs an extra bit for its discriminator.
+  unsigned Flags;
   SourceLoc Loc;
 
-  explicit CapturedValue(Storage V, SourceLoc Loc) : Value(V), Loc(Loc) {}
+  explicit CapturedValue(llvm::PointerUnion<ValueDecl *, Expr *> V,
+                         unsigned Flags, SourceLoc Loc)
+      : Value(V), Flags(Flags), Loc(Loc) {}
 
 public:
   friend struct llvm::DenseMapInfo<CapturedValue>;
@@ -76,11 +78,22 @@ public:
     /// IsNoEscape is set when a vardecl is captured by a noescape closure, and
     /// thus has its lifetime guaranteed.  It can be closed over by a fixed
     /// address if it has storage.
-    IsNoEscape = 1 << 1
+    IsNoEscape = 1 << 1,
+
+    /// IsConsumed is set when a VarDecl is consumed by the closure. One example
+    /// of this would be an explicit capture like `_ = { [v] in ... }` since
+    /// explicit captures are emitted as fresh variables and initialized with an
+    /// owned r-value.
+    IsConsumed = 1 << 2,
+
+    /// IsSending is set when the vardecl is declared as a `sending` capture
+    /// i.e. `[sending x]`. Such captures are only valid in an
+    /// at-most-once closure.
+    IsSending = 1 << 3,
   };
 
   CapturedValue(ValueDecl *Val, unsigned Flags, SourceLoc Loc)
-      : Value(Val, Flags), Loc(Loc) {}
+      : Value(Val), Flags(Flags), Loc(Loc) {}
 
   CapturedValue(Expr *Val, unsigned Flags);
 
@@ -89,14 +102,14 @@ public:
     return CapturedValue((ValueDecl *)nullptr, 0, SourceLoc());
   }
 
-  bool isDirect() const { return Value.getInt() & IsDirect; }
-  bool isNoEscape() const { return Value.getInt() & IsNoEscape; }
+  bool isDirect() const { return Flags & IsDirect; }
+  bool isNoEscape() const { return Flags & IsNoEscape; }
+  bool isConsumed() const { return Flags & IsConsumed; }
+  bool isSending() const { return Flags & IsSending; }
 
-  bool isDynamicSelfMetadata() const { return !Value.getPointer(); }
+  bool isDynamicSelfMetadata() const { return !Value; }
 
-  bool isExpr() const {
-    return Value.getPointer().dyn_cast<Expr *>();
-  }
+  bool isExpr() const { return dyn_cast_if_present<Expr *>(Value); }
 
   bool isPackElement() const;
   bool isOpaqueValue() const;
@@ -108,16 +121,12 @@ public:
   bool isLocalCapture() const;
 
   CapturedValue mergeFlags(unsigned flags) const {
-    return CapturedValue(Storage(Value.getPointer(), getFlags() & flags), Loc);
+    return CapturedValue(Value, getFlags() & flags, Loc);
   }
 
-  ValueDecl *getDecl() const {
-    return Value.getPointer().dyn_cast<ValueDecl *>();
-  }
+  ValueDecl *getDecl() const { return dyn_cast_if_present<ValueDecl *>(Value); }
 
-  Expr *getExpr() const {
-    return Value.getPointer().dyn_cast<Expr *>();
-  }
+  Expr *getExpr() const { return dyn_cast_if_present<Expr *>(Value); }
 
   OpaqueValueExpr *getOpaqueValue() const;
 
@@ -127,7 +136,7 @@ public:
 
   SourceLoc getLoc() const { return Loc; }
 
-  unsigned getFlags() const { return Value.getInt(); }
+  unsigned getFlags() const { return Flags; }
 };
 
 /// Describes a type that has been captured by a closure or local function.
@@ -200,10 +209,13 @@ class CaptureInfo {
     }
   };
 
+public:
   enum class Flags : unsigned {
-    HasGenericParamCaptures = 1 << 0
+    HasGenericParamCaptures = 1 << 0,
+    NeedsImplicitIsolationCapture = 1 << 1
   };
 
+private:
   llvm::PointerIntPair<const CaptureInfoStorage *, 2, OptionSet<Flags>>
       StorageAndFlags;
 
@@ -213,9 +225,24 @@ public:
   CaptureInfo(ASTContext &ctx,
               ArrayRef<CapturedValue> captures,
               DynamicSelfType *dynamicSelf, OpaqueValueExpr *opaqueValue,
-              bool genericParamCaptures,
+              OptionSet<Flags> flags,
               ArrayRef<GenericEnvironment *> genericEnv=ArrayRef<GenericEnvironment*>(),
               ArrayRef<CapturedType> capturedTypes = ArrayRef<CapturedType>());
+
+  /// Source compatibility for clients that still pass whether the function has
+  /// generic parameter captures as a 'bool' (e.g. LLDB)
+  // TODO: Remove once LLDB passes the 'OptionSet<Flags>' instead
+  CaptureInfo(ASTContext &ctx,
+              ArrayRef<CapturedValue> captures,
+              DynamicSelfType *dynamicSelf, OpaqueValueExpr *opaqueValue,
+              bool genericParamCaptures,
+              ArrayRef<GenericEnvironment *> genericEnv=ArrayRef<GenericEnvironment*>(),
+              ArrayRef<CapturedType> capturedTypes = ArrayRef<CapturedType>())
+      : CaptureInfo(ctx, captures, dynamicSelf, opaqueValue,
+                    genericParamCaptures
+                        ? OptionSet<Flags>(Flags::HasGenericParamCaptures)
+                        : OptionSet<Flags>(),
+                    genericEnv, capturedTypes) {}
 
   /// A CaptureInfo representing no captures at all.
   static CaptureInfo empty();
@@ -249,6 +276,20 @@ public:
   bool hasGenericParamCaptures() const {
     assert(hasBeenComputed());
     return StorageAndFlags.getInt().contains(Flags::HasGenericParamCaptures);
+  }
+
+  /// \returns true if the function needs to capture the actor it is isolated
+  /// to. This is then added after closure isolation is computed during
+  /// TypeConverter::getLoweredLocalCaptures.
+  bool needsImplicitIsolationCapture() const {
+    ASSERT(hasBeenComputed());
+    return StorageAndFlags.getInt().contains(
+        Flags::NeedsImplicitIsolationCapture);
+  }
+
+  OptionSet<Flags> getFlags() const {
+    ASSERT(hasBeenComputed());
+    return StorageAndFlags.getInt();
   }
 
   /// \returns true if the function captures the dynamic Self type.

@@ -16,11 +16,12 @@
 
 #include "swift/AST/NameLookup.h"
 #include "swift/AST/ASTContext.h"
-#include "swift/AST/ASTVisitor.h"
 #include "swift/AST/ASTWalker.h"
+#include "swift/AST/CArrayProjection.h"
 #include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/ConformanceAttributes.h"
 #include "swift/AST/DebuggerClient.h"
+#include "swift/AST/DiagnosticsSema.h"
 #include "swift/AST/ExistentialLayout.h"
 #include "swift/AST/GenericParamList.h"
 #include "swift/AST/GenericSignature.h"
@@ -30,14 +31,12 @@
 #include "swift/AST/MacroDeclaration.h"
 #include "swift/AST/ModuleNameLookup.h"
 #include "swift/AST/NameLookupRequests.h"
-#include "swift/AST/ParameterList.h"
 #include "swift/AST/PotentialMacroExpansions.h"
 #include "swift/AST/PropertyWrappers.h"
 #include "swift/AST/SourceFile.h"
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/Basic/Assertions.h"
 #include "swift/Basic/Debug.h"
-#include "swift/Basic/STLExtras.h"
 #include "swift/Basic/SourceManager.h"
 #include "swift/Basic/Statistic.h"
 #include "swift/ClangImporter/ClangImporterRequests.h"
@@ -316,10 +315,25 @@ bool swift::removeOverriddenDecls(SmallVectorImpl<ValueDecl*> &decls) {
     // Don't look at the overrides of operators in protocols. The global
     // lookup of operators means that we can find overriding operators that
     // aren't relevant to the types in hand, and will fail to type check.
-    if (isa<ProtocolDecl>(decl->getDeclContext())) {
-      if (auto func = dyn_cast<FuncDecl>(decl))
+    if (auto *proto = dyn_cast<ProtocolDecl>(decl->getDeclContext())) {
+      if (auto func = dyn_cast<FuncDecl>(decl)) {
         if (func->isOperator())
           continue;
+      } else if (isa<AssociatedTypeDecl>(decl)) {
+        // Associated type members of a @reparentable protocol are "overridden"
+        // in the sense of name-lookup, preferring one in a downstream protocol.
+        //
+        // See a corresponding bit of code in `computeOverriddenAssociatedTypes`
+        // that backs `ValueDecl::getOverriddenDecls`. There, we say that
+        // a @reparentable associated type is never overridden, so that the
+        // associated type root (or anchor) remains with the downstream
+        // protocols as well, because type parameter ordering happens based on
+        // the root.
+        if (proto->getAttrs().hasAttribute<ReparentableAttr>()) {
+          overridden.insert(decl);
+          continue;
+        }
+      }
     }
 
     while (auto overrides = decl->getOverriddenDecl()) {
@@ -391,8 +405,7 @@ bool swift::removeOutOfModuleDecls(SmallVectorImpl<ValueDecl*> &decls,
   decls.erase(
     std::remove_if(decls.begin(), decls.end(), [&](ValueDecl *decl) -> bool {
       bool inScope = llvm::any_of(visibleFrom, [&](ModuleDecl *visibleFromMod) {
-        return ctx.getImportCache().isImportedBy(decl->getModuleContext(),
-                                                 visibleFromMod);
+        return visibleFromMod->isDeclImported(decl);
       });
 
       LLVM_DEBUG(decl->dumpRef(llvm::dbgs()));
@@ -626,7 +639,8 @@ static void recordShadowedDeclsAfterTypeMatch(
       // This is due to the fact that in Swift 4, we only gave custom overload
       // types to properties in extensions of generic types, otherwise we
       // used the null type.
-      if (!ctx.isLanguageModeAtLeast(5) && isa<ValueDecl>(firstDecl)) {
+      if (!ctx.isLanguageModeAtLeast(LanguageMode::v5) &&
+          isa<ValueDecl>(firstDecl)) {
         auto secondSig = cast<ValueDecl>(secondDecl)->getOverloadSignature();
         auto firstSig = cast<ValueDecl>(firstDecl)->getOverloadSignature();
         if (firstSig.IsVariable && secondSig.IsVariable)
@@ -831,9 +845,9 @@ static CanType removeThrownError(Type type) {
   return type.transformRec([](TypeBase *type) -> std::optional<Type> {
     if (auto funcTy = dyn_cast<FunctionType>(type)) {
       if (auto newExtInfo = extInfoRemovingThrownError(funcTy)) {
-        return FunctionType::get(
-                  funcTy->getParams(), funcTy->getResult(), *newExtInfo)
-          ->getCanonicalType();
+        return FunctionType::get(funcTy->getParams(), funcTy->getYields(),
+                                 funcTy->getResult(), *newExtInfo)
+            ->getCanonicalType();
       }
 
       return std::nullopt;
@@ -841,11 +855,11 @@ static CanType removeThrownError(Type type) {
 
     if (auto genericFuncTy = dyn_cast<GenericFunctionType>(type)) {
       if (auto newExtInfo = extInfoRemovingThrownError(genericFuncTy)) {
-        return GenericFunctionType::get(
-                  genericFuncTy->getGenericSignature(),
-                  genericFuncTy->getParams(), genericFuncTy->getResult(),
-                  *newExtInfo)
-          ->getCanonicalType();
+        return GenericFunctionType::get(genericFuncTy->getGenericSignature(),
+                                        genericFuncTy->getParams(),
+                                        genericFuncTy->getYields(),
+                                        genericFuncTy->getResult(), *newExtInfo)
+            ->getCanonicalType();
       }
 
       return std::nullopt;
@@ -853,6 +867,50 @@ static CanType removeThrownError(Type type) {
 
     return std::nullopt;
   })->getCanonicalType();
+}
+
+/// Remove the execution semantics of every function type.
+///
+/// A parameter with execution semantics is implicitly `consuming`, and that
+/// flag is kept. So, like redeclarations, declarations that only differ in the
+/// execution semantics of a closure parameter don't shadow each other, but
+/// ones that only differ in the execution semantics of a result do.
+static CanType removeExecutionSemantics(CanType type) {
+  return type
+      .transformRec([](TypeBase *type) -> std::optional<Type> {
+        if (auto *fnType = dyn_cast<AnyFunctionType>(type)) {
+          if (fnType->hasCalledAtMostOnceSemantics())
+            return removeExecutionSemantics(
+                fnType->withExecutionSemantics(std::nullopt)
+                    ->getCanonicalType());
+        }
+        return std::nullopt;
+      })
+      ->getCanonicalType();
+}
+
+static CanType removeAddressableParams(CanType type) {
+  auto fnType = dyn_cast<AnyFunctionType>(type);
+  if (!fnType)
+    return type;
+
+  auto newResult = removeAddressableParams(fnType.getResult());
+  if (newResult == fnType.getResult() &&
+      llvm::none_of(fnType->getParams(),
+                    [](const auto &param) { return param.isAddressable(); }))
+    return type;
+
+  SmallVector<AnyFunctionType::Param, 4> newParams;
+  for (const auto &param : fnType->getParams())
+    newParams.push_back(
+        param.withFlags(param.getParameterFlags().withAddressable(false)));
+
+  std::optional<AnyFunctionType::ExtInfo> extInfo;
+  if (fnType->hasExtInfo())
+    extInfo = fnType->getExtInfo();
+  return CanAnyFunctionType::get(fnType.getOptGenericSignature(),
+                                 AnyFunctionType::CanParamArrayRef(newParams),
+                                 fnType.getYields(), newResult, extInfo);
 }
 
 /// Given a set of declarations whose names and generic signatures have matched,
@@ -879,7 +937,13 @@ static void recordShadowedDeclsAfterSignatureMatch(
     if (auto asd = dyn_cast<AbstractStorageDecl>(decl))
       type = asd->getOverloadSignatureType();
     else
-      type = removeThrownError(decl->getInterfaceType()->getCanonicalType());
+      type = removeExecutionSemantics(
+          removeThrownError(decl->getInterfaceType()->getCanonicalType()));
+
+    // Addressability doesn't distinguish overloads. Ignore it so that, e.g., a
+    // Swift declaration shadows an imported C++ one whose `const T &`
+    // parameters (or `self`) the importer marks `@_addressable`.
+    type = removeAddressableParams(type);
 
     // Strip `@Sendable` annotations for declarations that come from
     // or are exposed to Objective-C to make it possible to introduce
@@ -945,6 +1009,20 @@ static void recordShadowedDecls(ArrayRef<ValueDecl *> decls,
                                 llvm::SmallPtrSetImpl<ValueDecl *> &shadowed) {
   if (decls.size() < 2)
     return;
+
+  // A C array projection that isn't visible in this compilation is shadowed by
+  // its counterpart if that one is visible, even if access control would let
+  // it through. Hidden storage always loses to the modern projection it backs.
+  for (auto decl : decls) {
+    if (!isHiddenCArrayProjection(decl))
+      continue;
+    auto *counterpart = getDeclForCounterpartCArrayProjection(decl);
+    if (!counterpart || !llvm::is_contained(decls, counterpart))
+      continue;
+    if (getEffectiveCArrayProjection(decl) == CArrayProjection::HiddenStorage ||
+        !isHiddenCArrayProjection(counterpart))
+      shadowed.insert(decl);
+  }
 
   llvm::TinyPtrVector<ValueDecl *> typeDecls;
 
@@ -1233,9 +1311,9 @@ resolveTypeDeclsToNominal(Evaluator &evaluator,
 SelfBounds SelfBoundsFromWhereClauseRequest::evaluate(
     Evaluator &evaluator,
     llvm::PointerUnion<const TypeDecl *, const ExtensionDecl *> decl) const {
-  auto *typeDecl = decl.dyn_cast<const TypeDecl *>();
+  auto *typeDecl = dyn_cast<const TypeDecl *>(decl);
   auto *protoDecl = dyn_cast_or_null<const ProtocolDecl>(typeDecl);
-  auto *extDecl = decl.dyn_cast<const ExtensionDecl *>();
+  auto *extDecl = dyn_cast<const ExtensionDecl *>(decl);
 
   const DeclContext *dc =
       protoDecl ? (const DeclContext *)protoDecl : (const DeclContext *)extDecl;
@@ -1279,9 +1357,14 @@ SelfBounds SelfBoundsFromWhereClauseRequest::evaluate(
                                                  ResolveToNominalOptions(),
                                                  modulesFound,
                                                  result.anyObject);
-    result.decls.insert(result.decls.end(),
-                        rhsNominals.begin(),
-                        rhsNominals.end());
+
+    for (auto *nominalDecl : rhsNominals) {
+      // Invalid code, eg Self: Foo where Foo is a struct
+      if (!isa<ClassDecl>(nominalDecl) && !isa<ProtocolDecl>(nominalDecl))
+        continue;
+
+      result.decls.push_back(nominalDecl);
+    }
 
     // Collect inverse markings on 'Self'.
     result.inverses.insertAll(rhsDecls.second);
@@ -1292,8 +1375,8 @@ SelfBounds SelfBoundsFromWhereClauseRequest::evaluate(
 
 SelfBounds swift::getSelfBoundsFromWhereClause(
     llvm::PointerUnion<const TypeDecl *, const ExtensionDecl *> decl) {
-  auto *typeDecl = decl.dyn_cast<const TypeDecl *>();
-  auto *extDecl = decl.dyn_cast<const ExtensionDecl *>();
+  auto *typeDecl = dyn_cast<const TypeDecl *>(decl);
+  auto *extDecl = dyn_cast<const ExtensionDecl *>(decl);
   auto &ctx = typeDecl ? typeDecl->getASTContext()
                        : extDecl->getASTContext();
   return evaluateOrDefault(ctx.evaluator,
@@ -1587,6 +1670,12 @@ void MemberLookupTable::addMember(Decl *member) {
   if (!A && !vd->hasName())
     return;
 
+  // Skip a '@specialized' declaration without a body so that member accesses
+  // still find the imported member: it names that member instead of declaring
+  // one.
+  if (SpecializedAttr::isSpecializationDeclaration(vd))
+    return;
+
   // If this declaration is already in the lookup table, don't add it
   // again.
   if (vd->isAlreadyInLookupTable()) {
@@ -1829,7 +1918,7 @@ SmallVector<MacroDecl *, 1> namelookup::lookupMacros(DeclContext *dc,
 
     ModuleQualifiedLookupRequest req{moduleScopeDC, moduleDecl, macroName,
                                      SourceLoc(),
-                                     NL_ExcludeMacroExpansions | NL_OnlyMacros};
+                                     {NLFlags::ExcludeMacroExpansions, NLFlags::OnlyMacros}};
     auto lookup = evaluateOrDefault(ctx.evaluator, req, {});
     for (auto *found : lookup)
       addChoiceIfApplicable(found);
@@ -2202,6 +2291,54 @@ NominalTypeDecl::lookupDirect(DeclName name, SourceLoc loc,
                            DirectLookupRequest({this, name, flags}, loc), {});
 }
 
+static void populateMembersForLazyName(DeclName name, NominalTypeDecl *decl,
+                                       MemberLookupTable &Table,
+                                       ASTContext &ctx) {
+  DeclBaseName baseName(name.getBaseName());
+
+  if (isa_and_nonnull<clang::RecordDecl>(decl->getClangDecl())) {
+    // FIXME: This should go through populateLookupTableEntryFromLazyIDCLoader.
+    auto allFound = evaluateOrDefault(
+        ctx.evaluator,
+        ClangRecordMemberLookup({cast<NominalTypeDecl>(decl), name}), {});
+    // Add all the members we found, later we'll combine these with the
+    // existing members.
+    for (auto found : allFound)
+      Table.addMember(found);
+  } else if (!isa_and_nonnull<clang::NamespaceDecl>(decl->getClangDecl())) {
+    populateLookupTableEntryFromLazyIDCLoader(ctx, Table, baseName, decl);
+  }
+  populateLookupTableEntryFromExtensions(ctx, Table, baseName, decl);
+
+  // A `@com` type synthesizes its identity member (a class's `CLSID`, or a
+  // protocol's `IID`, in a metatype extension) the first time the table is
+  // built for that name; covers a name lookup racing member synthesis.
+  // Only for a source-file type: an imported one already carries the
+  // deserialized member, and triggering synthesis (which name-looks-up the
+  // member) would re-enter this very lookup.
+  if (ctx.LangOpts.EnableCOMInterop) {
+    if (auto *PD = dyn_cast<ProtocolDecl>(decl)) {
+      if (name.isSimpleName(ctx.Id_IID) &&
+          PD->isCOMInterface() && PD->isInSwiftSourceFile()) {
+        evaluateOrDefault(ctx.evaluator, SynthesizeCOMInterfaceIDRequest{PD},
+                          nullptr);
+      }
+    } else if (auto *CD = dyn_cast<ClassDecl>(decl)) {
+      if (name.isSimpleName(ctx.Id_CLSID) &&
+          CD->isCOMImplementation() && CD->isInSwiftSourceFile()) {
+        evaluateOrDefault(ctx.evaluator, SynthesizeCOMCLSIDRequest{CD}, nullptr);
+      }
+    }
+  }
+
+  // Ensure `id` and `actorSystem` are populated for a distributed actor.
+  // These have lazily-computed types, so should not create a cycle.
+  if (name.isSimpleName(ctx.Id_id) && decl->isInSwiftSourceFile())
+    (void)decl->getDistributedActorIDProperty();
+  if (name.isSimpleName(ctx.Id_actorSystem) && decl->isInSwiftSourceFile())
+    (void)decl->getDistributedActorSystemProperty();
+}
+
 TinyPtrVector<ValueDecl *>
 DirectLookupRequest::evaluate(Evaluator &evaluator,
                               DirectLookupDescriptor desc) const {
@@ -2228,20 +2365,23 @@ DirectLookupRequest::evaluate(Evaluator &evaluator,
 
   auto &Table = *decl->getLookupTable();
   if (!Table.isLazilyComplete(name.getBaseName())) {
-    DeclBaseName baseName(name.getBaseName());
+    // The lookup table believes it doesn't have a complete accounting of this
+    // name - either because we're never seen it before, or another extension
+    // was registered since the last time we searched. Ask the loaders to give
+    // us a hand.
+    populateMembersForLazyName(name, decl, Table, ctx);
 
+    // Bypass the regular member lookup table if we find something in
+    // the original C++ namespace. We don't want to store the C++ decl in the
+    // lookup table as the decl can be referenced  from multiple namespace
+    // declarations due to inline namespaces. We still merge in the other
+    // entries found in the lookup table, to support finding members in
+    // namespace extensions.
+    // FIXME: Can this go through the lazy member loader machinary instead?
     if (isa_and_nonnull<clang::NamespaceDecl>(decl->getClangDecl())) {
       auto allFound = evaluateOrDefault(
           ctx.evaluator, CXXNamespaceMemberLookup({cast<EnumDecl>(decl), name}),
           {});
-      populateLookupTableEntryFromExtensions(ctx, Table, baseName, decl);
-
-      // Bypass the regular member lookup table if we find something in
-      // the original C++ namespace. We don't want to store the C++ decl in the
-      // lookup table as the decl can be referenced  from multiple namespace
-      // declarations due to inline namespaces. We still merge in the other
-      // entries found in the lookup table, to support finding members in
-      // namespace extensions.
       if (!allFound.empty()) {
         auto known = Table.find(name);
         if (known != Table.end()) {
@@ -2253,26 +2393,8 @@ DirectLookupRequest::evaluate(Evaluator &evaluator,
         }
         return allFound;
       }
-    } else if (isa_and_nonnull<clang::RecordDecl>(decl->getClangDecl())) {
-      auto allFound = evaluateOrDefault(
-          ctx.evaluator,
-          ClangRecordMemberLookup({cast<NominalTypeDecl>(decl), name}), {});
-      // Add all the members we found, later we'll combine these with the
-      // existing members.
-      for (auto found : allFound)
-        Table.addMember(found);
-
-      populateLookupTableEntryFromExtensions(ctx, Table, baseName, decl);
-    } else {
-      // The lookup table believes it doesn't have a complete accounting of this
-      // name - either because we're never seen it before, or another extension
-      // was registered since the last time we searched. Ask the loaders to give
-      // us a hand.
-      populateLookupTableEntryFromLazyIDCLoader(ctx, Table, baseName, decl);
-      populateLookupTableEntryFromExtensions(ctx, Table, baseName, decl);
     }
-
-    Table.markLazilyComplete(baseName);
+    Table.markLazilyComplete(name.getBaseName());
   }
 
   DeclName macroExpansionKey = adjustLazyMacroExpansionNameKey(ctx, name);
@@ -2354,15 +2476,15 @@ shouldDiagnoseConflict(NominalTypeDecl *ty, AbstractFunctionDecl *newDecl,
   auto newDeclModuleName = newDecl->getModuleContext()->getName();
   auto newDeclPrivateModuleName = newDecl->getASTContext().getIdentifier(
                      (llvm::Twine(newDeclModuleName.str()) + "_Private").str());
-  auto bridgingHeaderModuleName = newDecl->getASTContext().getIdentifier(
-                                                     CLANG_HEADER_MODULE_NAME);
   if (llvm::all_of(vec, [&](AbstractFunctionDecl *oldDecl) {
     if (!oldDecl->hasClangNode())
       return false;
-    auto oldDeclModuleName = oldDecl->getModuleContext()->getName();
+    auto oldDeclModule = oldDecl->getModuleContext();
+    if (oldDeclModule->isClangBridgingHeaderImportModule())
+      return true;
+    auto oldDeclModuleName = oldDeclModule->getName();
     return oldDeclModuleName == newDeclModuleName
-               || oldDeclModuleName == newDeclPrivateModuleName
-               || oldDeclModuleName == bridgingHeaderModuleName;
+               || oldDeclModuleName == newDeclPrivateModuleName;
   }))
     return false;
 
@@ -2473,42 +2595,27 @@ static bool isAcceptableLookupResult(const DeclContext *dc, NLOptions options,
   }
 
   // Check access.
-  if (!(options & NL_IgnoreAccessControl) && !ctx.isAccessControlDisabled()) {
-    bool allowUsableFromInline = options & NL_IncludeUsableFromInline;
+  if (!options.contains(NLFlags::IgnoreAccessControl) && !ctx.isAccessControlDisabled()) {
+    bool allowUsableFromInline = options.contains(NLFlags::IncludeUsableFromInline);
     if (!decl->isAccessibleFrom(dc, /*forConformance*/ false,
                                 allowUsableFromInline))
       return false;
   }
 
+  // Apply MemberImportVisibility restrictions.
   if (requireImport) {
-    // Check that there is some import in the originating context that makes
-    // this decl visible.
-    if (!(options & NL_IgnoreMissingImports)) {
-      if (!dc->isDeclImported(decl))
-        return false;
-    }
+    // If the options indicate that visibility should be enforced in this
+    // lookup, check if the decl is imported.
+    bool checkDeclImport = !options.contains(NLFlags::IgnoreMissingImports);
 
-    // Unlike in Swift, Obj-C allows method overrides to be declared in
-    // extensions (categories), even outside of the module that defines the
-    // type that is being extended. When MemberImportVisibility is enabled,
-    // if these overrides are not filtered out they can hijack name
-    // lookup and cause the compiler to insist that the module that defines
-    // the extension be imported, contrary to developer expectations.
-    //
-    // Filter results belonging to these extensions out, even when ignoring
-    // missing imports, if we're in a context that requires imports to access
-    // member declarations.
-    if (decl->getOverriddenDecl()) {
-      if (auto *extension = dyn_cast<ExtensionDecl>(decl->getDeclContext())) {
-        if (auto *nominal = extension->getExtendedNominal()) {
-          auto extensionMod = extension->getModuleContext();
-          auto nominalMod = nominal->getModuleContext();
-          if (!extensionMod->isSameModuleLookingThroughOverlays(nominalMod) &&
-              !dc->isDeclImported(extension))
-            return false;
-        }
-      }
-    }
+    // Even when missing imports are being ignored, we still need to filter out
+    // overrides that haven't been imported. Otherwise, removeOverriddenDecls()
+    // could select a canonical declaration that hasn't been imported.
+    if (!checkDeclImport)
+      checkDeclImport |= (decl->getOverriddenDecl() != nullptr);
+
+    if (checkDeclImport && !dc->isDeclImported(decl))
+      return false;
   }
 
   // Check that it has the appropriate ABI role.
@@ -2535,7 +2642,7 @@ void namelookup::pruneLookupResultSet(const DeclContext *dc, NLOptions options,
                                       Identifier moduleSelector,
                                       SmallVectorImpl<ValueDecl *> &decls) {
   // If we're supposed to remove associated type declarations, do so now.
-  if (options & NL_RemoveAssociatedTypes) {
+  if (options.contains(NLFlags::RemoveAssociatedTypes)) {
     decls.erase(
       std::remove_if(decls.begin(), decls.end(),
                      [&](ValueDecl *decl) {
@@ -2545,11 +2652,11 @@ void namelookup::pruneLookupResultSet(const DeclContext *dc, NLOptions options,
   }
 
   // If we're supposed to remove overridden declarations, do so now.
-  if (options & NL_RemoveOverridden)
+  if (options.contains(NLFlags::RemoveOverridden))
     removeOverriddenDecls(decls);
 
   // If we're supposed to remove shadowed/hidden declarations, do so now.
-  if (options & NL_RemoveNonVisible) {
+  if (options.contains(NLFlags::RemoveNonVisible)) {
     removeOutOfModuleDecls(decls, moduleSelector, dc);
     removeShadowedDecls(decls, dc);
   }
@@ -2606,7 +2713,7 @@ void namelookup::extractDirectlyReferencedNominalTypes(
 
     // Look into the superclasses of this archetype.
     if (auto superclass = archetypeTy->getSuperclass()) {
-      if (auto superclassDecl = superclass->getClassOrBoundGenericClass())
+      if (auto superclassDecl = superclass->getClassDecl())
         decls.push_back(superclassDecl);
     }
 
@@ -2621,7 +2728,7 @@ void namelookup::extractDirectlyReferencedNominalTypes(
     }
 
     if (auto superclass = layout.explicitSuperclass) {
-      auto *superclassDecl = superclass->getClassOrBoundGenericClass();
+      auto *superclassDecl = superclass->getClassDecl();
       if (superclassDecl)
         decls.push_back(superclassDecl);
     }
@@ -2679,8 +2786,12 @@ bool DeclContext::lookupQualified(Type type,
 }
 
 bool DeclContext::isDeclImported(const Decl *decl) const {
-  auto declModule = decl->getModuleContextForNameLookup();
-  return getASTContext().getImportCache().isImportedBy(declModule, this);
+  auto &importCache = getASTContext().getImportCache();
+  SmallVector<ModuleDecl *, 1> declModules;
+  decl->getModuleContextsForNameLookup(declModules);
+  return llvm::any_of(declModules, [&](ModuleDecl *declModule) {
+    return importCache.isImportedBy(declModule, this);
+  });
 }
 
 static void installPropertyWrapperMembersIfNeeded(NominalTypeDecl *target,
@@ -2761,7 +2872,7 @@ QualifiedLookupRequest::evaluate(Evaluator &eval, const DeclContext *DC,
 
   // Visit all of the nominal types we know about, discovering any others
   // we need along the way.
-  bool wantProtocolMembers = (options & NL_ProtocolMembers);
+  bool wantProtocolMembers = options.contains(NLFlags::ProtocolMembers);
   while (!stack.empty()) {
     auto current = stack.back();
     stack.pop_back();
@@ -2772,11 +2883,11 @@ QualifiedLookupRequest::evaluate(Evaluator &eval, const DeclContext *DC,
     // Look for results within the current nominal type and its extensions.
     bool currentIsProtocol = isa<ProtocolDecl>(current);
     auto flags = OptionSet<NominalTypeDecl::LookupDirectFlags>();
-    if (options & NL_IncludeAttributeImplements)
+    if (options.contains(NLFlags::IncludeAttributeImplements))
       flags |= NominalTypeDecl::LookupDirectFlags::IncludeAttrImplements;
-    if (options & NL_ExcludeMacroExpansions)
+    if (options.contains(NLFlags::ExcludeMacroExpansions))
       flags |= NominalTypeDecl::LookupDirectFlags::ExcludeMacroExpansions;
-    if (options & NL_ABIProviding)
+    if (options.contains(NLFlags::ABIProviding))
       flags |= NominalTypeDecl::LookupDirectFlags::ABIProviding;
 
     // Note that the source loc argument doesn't matter, because excluding
@@ -2785,12 +2896,18 @@ QualifiedLookupRequest::evaluate(Evaluator &eval, const DeclContext *DC,
                                            SourceLoc(), flags)) {
       // If we're performing a type lookup, don't even attempt to validate
       // the decl if its not a type.
-      if ((options & NL_OnlyTypes) && !isa<TypeDecl>(decl))
+      if (options.contains(NLFlags::OnlyTypes) && !isa<TypeDecl>(decl))
         continue;
 
       // If we're performing a macro lookup, don't even attempt to validate
       // the decl if its not a macro.
-      if ((options & NL_OnlyMacros) && !isa<MacroDecl>(decl))
+      if (options.contains(NLFlags::OnlyMacros) && !isa<MacroDecl>(decl))
+        continue;
+
+      // Metatype extension members are only visible when looking up directly
+      // on the protocol, not when reached via a conforming type.
+      if (decl->getDeclContext()->isMetatypeExtension() &&
+          !llvm::is_contained(typeDecls, current))
         continue;
 
       if (isAcceptableLookupResult(DC, options, decl, onlyCompleteObjectInits,
@@ -2822,7 +2939,7 @@ QualifiedLookupRequest::evaluate(Evaluator &eval, const DeclContext *DC,
     auto gpList = current->getGenericParams();
 
     // .. But not in type contexts (yet)
-    if (!(options & NL_OnlyTypes) && gpList && !member.isSpecial()) {
+    if (!options.contains(NLFlags::OnlyTypes) && gpList && !member.isSpecial()) {
       auto gp = gpList->lookUpGenericParam(member.getBaseIdentifier());
 
       if (gp && gp->isValue()) {
@@ -2889,8 +3006,8 @@ ModuleQualifiedLookupRequest::evaluate(Evaluator &eval, const DeclContext *DC,
   using namespace namelookup;
   QualifiedLookupResult decls;
 
-  auto kind = (options & NL_OnlyTypes ? ResolutionKind::TypesOnly
-               : options & NL_OnlyMacros ? ResolutionKind::MacrosOnly
+  auto kind = (options.contains(NLFlags::OnlyTypes)    ? ResolutionKind::TypesOnly
+               : options.contains(NLFlags::OnlyMacros) ? ResolutionKind::MacrosOnly
                : ResolutionKind::Overloadable);
   auto topLevelScope = DC->getModuleScopeContext();
   if (module == topLevelScope->getParentModule()) {
@@ -2935,7 +3052,8 @@ AnyObjectLookupRequest::evaluate(Evaluator &evaluator, const DeclContext *dc,
 
   // Type-only and macro lookup won't find anything on AnyObject.
   // AnyObject doesn't provide ABI.
-  if (options & (NL_OnlyTypes | NL_OnlyMacros | NL_ABIProviding))
+  if (options.contains(NLFlags::OnlyTypes) || options.contains(NLFlags::OnlyMacros)
+      || options.contains(NLFlags::ABIProviding))
     return decls;
 
   // Collect all of the visible declarations.
@@ -3219,19 +3337,19 @@ static llvm::TinyPtrVector<TypeDecl *> directReferencesForQualifiedTypeLookup(
   {
     // Look into the base types.
     SmallVector<ValueDecl *, 4> members;
-    auto options = NL_RemoveNonVisible | NL_OnlyTypes;
+    NLOptions options = {NLFlags::RemoveNonVisible, NLFlags::OnlyTypes};
 
     if (typeLookupOptions.contains(
             DirectlyReferencedTypeLookupFlags::AllowUsableFromInline))
-      options |= NL_IncludeUsableFromInline;
+      options |= NLFlags::IncludeUsableFromInline;
 
     if (typeLookupOptions.contains(
             DirectlyReferencedTypeLookupFlags::IgnoreMissingImports))
-      options |= NL_IgnoreMissingImports;
+      options |= NLFlags::IgnoreMissingImports;
 
     if (typeLookupOptions.contains(
             DirectlyReferencedTypeLookupFlags::ExcludeMacroExpansions))
-      options |= NL_ExcludeMacroExpansions;
+      options |= NLFlags::ExcludeMacroExpansions;
 
     // Look through the type declarations we were given, resolving them down
     // to nominal type declarations, module declarations, and
@@ -3247,8 +3365,8 @@ static llvm::TinyPtrVector<TypeDecl *> directReferencesForQualifiedTypeLookup(
     // Search all of the modules.
     for (auto module : moduleDecls) {
       auto innerOptions = options;
-      innerOptions &= ~NL_RemoveOverridden;
-      innerOptions &= ~NL_RemoveNonVisible;
+      innerOptions -= NLFlags::RemoveOverridden;
+      innerOptions -= NLFlags::RemoveNonVisible;
       SmallVector<ValueDecl *, 4> moduleMembers;
       dc->lookupQualified(module, name, loc, innerOptions, moduleMembers);
       members.append(moduleMembers.begin(), moduleMembers.end());
@@ -3314,8 +3432,8 @@ directReferencesForTypeRepr(Evaluator &evaluator, ASTContext &ctx,
                                        isolated->getBase(), dc, options);
   }
 
-  case TypeReprKind::CallerIsolated: {
-    auto callerIsolated = cast<CallerIsolatedTypeRepr>(typeRepr);
+  case TypeReprKind::NonisolatedNonsending: {
+    auto callerIsolated = cast<NonisolatedNonsendingTypeRepr>(typeRepr);
     return directReferencesForTypeRepr(evaluator, ctx,
                                        callerIsolated->getBase(), dc, options);
   }
@@ -3390,22 +3508,27 @@ directReferencesForTypeRepr(Evaluator &evaluator, ASTContext &ctx,
     return result;
   }
 
+  case TypeReprKind::Protocol:
+    // `P.Protocol` refers, for the purpose of extension binding, to the
+    // protocol `P` itself (a protocol metatype extension binds to `P`).
+    return directReferencesForTypeRepr(
+        evaluator, ctx, cast<ProtocolTypeRepr>(typeRepr)->getBase(), dc, options);
+
   case TypeReprKind::Error:
   case TypeReprKind::Function:
   case TypeReprKind::Ownership:
   case TypeReprKind::CompileTimeLiteral:
   case TypeReprKind::ConstValue:
   case TypeReprKind::Metatype:
-  case TypeReprKind::Protocol:
   case TypeReprKind::SILBox:
   case TypeReprKind::Placeholder:
   case TypeReprKind::Pack:
   case TypeReprKind::OpaqueReturn:
-  case TypeReprKind::NamedOpaqueReturn:
   case TypeReprKind::Existential:
   case TypeReprKind::LifetimeDependent:
   case TypeReprKind::Sending:
-  case TypeReprKind::Integer:
+  case TypeReprKind::Yield:
+  case TypeReprKind::GenericArgumentExpr:
     return result;
 
   case TypeReprKind::Fixed:
@@ -3483,7 +3606,7 @@ DirectlyReferencedTypeDecls InheritedDeclsReferencedRequest::evaluate(
   if (auto typeRepr = typeLoc.getTypeRepr()) {
     // Figure out the context in which name lookup will occur.
     DeclContext *dc;
-    if (auto typeDecl = decl.dyn_cast<const TypeDecl *>())
+    if (auto typeDecl = dyn_cast<const TypeDecl *>(decl))
       dc = typeDecl->getInnermostDeclContext();
     else
       dc = (DeclContext *)cast<const ExtensionDecl *>(decl);
@@ -3615,6 +3738,7 @@ InheritedProtocolsRequest::evaluate(Evaluator &evaluator,
     case KnownProtocolKind::Sendable:
     case KnownProtocolKind::Copyable:
     case KnownProtocolKind::Escapable:
+    case KnownProtocolKind::Deinitable:
       skipInverses = true;
       break;
 
@@ -3647,6 +3771,100 @@ AllInheritedProtocolsRequest::evaluate(Evaluator &evaluator,
   });
 
   return PD->getASTContext().AllocateCopy(result.getArrayRef());
+}
+
+static void diagnoseDuplicateReparenting(
+    ProtocolDecl const *PD,
+    ArrayRef<ReparentingProtocolsRequest::Result> previous,
+    ReparentingProtocolsRequest::Result const &duplicate) {
+
+  auto bestLoc = [](ReparentingProtocolsRequest::Result const &result) {
+    auto *ext = std::get<ExtensionDecl *>(result);
+    auto index = std::get<unsigned>(result);
+    SourceLoc loc = ext->getLoc();
+    if (auto betterLoc = ext->getInherited().getEntry(index).getLoc())
+      loc = betterLoc;
+    return loc;
+  };
+
+  auto &ctx = PD->getASTContext();
+  ProtocolDecl *newParent = std::get<0>(duplicate);
+
+  // Emit the error.
+  ctx.Diags.diagnose(bestLoc(duplicate),
+                     diag::extension_protocol_reparented_duplicate, PD,
+                     newParent);
+
+  // Hunt for the location of the previous extension.
+  SourceLoc previousLoc;
+  for (auto const &prev : previous) {
+    if (std::get<ProtocolDecl *>(prev) == newParent) {
+      previousLoc = bestLoc(prev);
+      break;
+    }
+  }
+  assert(previousLoc);
+
+  // Emit a note about the previous '@reparented' declaration.
+  ctx.Diags.diagnose(previousLoc, diag::invalid_reparented_prev, PD, newParent);
+}
+
+ArrayRef<ReparentingProtocolsRequest::Result>
+ReparentingProtocolsRequest::evaluate(Evaluator &evaluator,
+                                      ProtocolDecl *PD) const {
+  // ObjC protocols cannot be reparented.
+  if (PD->isObjC())
+    return {};
+
+  auto const *expectedModule = PD->getModuleContext();
+
+  SmallPtrSet<ProtocolDecl *, 4> reparented;
+  SmallVector<Result, 4> result;
+  for (auto *ext : PD->getExtensions()) {
+
+    // Extensions in other modules can't validly declare a reparenting.
+    if (ext->getModuleContext() != expectedModule)
+      continue;
+
+    // Search for @reparented entries in the extension's inheritance clause.
+    auto inheritedTypes = ext->getInherited();
+    for (auto index : inheritedTypes.getIndices()) {
+      auto const &inherited = inheritedTypes.getEntry(index);
+
+      if (!inherited.isReparented())
+        continue;
+
+      // Resolve the type.
+      Type ty = inheritedTypes.getResolvedType(index,
+                                               TypeResolutionStage::Structural);
+
+      if (!ty || ty->hasError())
+        continue;
+
+      auto protoTy = ty->castTo<ProtocolType>();
+      ProtocolDecl *newBase = protoTy->getDecl();
+      ASSERT(newBase != PD && "reparenting itself?");
+
+      // Duplicate extension. Should only be one.
+      if (!reparented.insert(newBase).second) {
+        diagnoseDuplicateReparenting(PD, result, {newBase, ext, index});
+        continue;
+      }
+
+      result.emplace_back(newBase, ext, index);
+    }
+  }
+
+  if (result.empty())
+    return {};
+
+  // Give a stable ordering by protocols to avoid later non-determinism.
+  llvm::array_pod_sort(result.begin(), result.end(),
+                       [](Result const *a, Result const *b) {
+                         return TypeDecl::compare(std::get<ProtocolDecl *>(*a),
+                                                  std::get<ProtocolDecl *>(*b));
+                       });
+  return PD->getASTContext().AllocateCopy(result);
 }
 
 ArrayRef<ValueDecl *>
@@ -3750,7 +3968,7 @@ static bool declsAreProtocols(ArrayRef<TypeDecl *> decls) {
   return llvm::any_of(decls, [&](const TypeDecl *decl) {
     if (auto *alias = dyn_cast<TypeAliasDecl>(decl)) {
       auto ty = alias->getUnderlyingType();
-      decl = ty->getNominalOrBoundGenericNominal();
+      decl = ty->getNominalDecl();
       if (decl == nullptr || ty->is<ExistentialType>())
         return false;
     }
@@ -3818,6 +4036,12 @@ CollectedOpaqueReprs swift::collectOpaqueTypeReprs(TypeRepr *r, ASTContext &ctx,
     /// Walk everything that's available.
     MacroWalking getMacroWalkingBehavior() const override {
       return MacroWalking::ArgumentsAndExpansion;
+    }
+
+    /// An opaque type can sit inside a generic argument that was parsed as a
+    /// value expression, such as 'G<(Int, some P)>'.
+    bool shouldWalkIntoGenericArgumentExprTypeRepr() const override {
+      return true;
     }
 
     PreWalkAction walkToTypeReprPre(TypeRepr *repr) override {
@@ -4152,8 +4376,8 @@ void swift::getDirectlyInheritedNominalTypeDecls(
     llvm::PointerUnion<const TypeDecl *, const ExtensionDecl *> decl,
     unsigned i, llvm::SmallVectorImpl<InheritedNominalEntry> &result,
     InvertibleProtocolSet &inverses, bool &anyObject) {
-  auto typeDecl = decl.dyn_cast<const TypeDecl *>();
-  auto extDecl = decl.dyn_cast<const ExtensionDecl *>();
+  auto typeDecl = dyn_cast<const TypeDecl *>(decl);
+  auto extDecl = dyn_cast<const ExtensionDecl *>(decl);
 
   ASTContext &ctx = typeDecl ? typeDecl->getASTContext()
                              : extDecl->getASTContext();
@@ -4185,6 +4409,7 @@ void swift::getDirectlyInheritedNominalTypeDecls(
     attributes.preconcurrencyLoc = typeRepr->findAttrLoc(TypeAttrKind::Preconcurrency);
     attributes.unsafeLoc = typeRepr->findAttrLoc(TypeAttrKind::Unsafe);
     attributes.nonisolatedLoc = typeRepr->findAttrLoc(TypeAttrKind::Nonisolated);
+    attributes.reparentedLoc = typeRepr->findAttrLoc(TypeAttrKind::Reparented);
 
     // Dig out the custom attribute that should be the global actor isolation.
     if (auto customAttr = typeRepr->findCustomAttr()) {
@@ -4217,7 +4442,7 @@ swift::getDirectlyInheritedNominalTypeDecls(
     getDirectlyInheritedNominalTypeDecls(decl, i, result, inverses, anyObject);
   }
 
-  auto *typeDecl = decl.dyn_cast<const TypeDecl *>();
+  auto *typeDecl = dyn_cast<const TypeDecl *>(decl);
   auto *protoDecl = dyn_cast_or_null<ProtocolDecl>(typeDecl);
   if (!protoDecl)
     return result;
@@ -4261,8 +4486,8 @@ bool IsCallAsFunctionNominalRequest::evaluate(Evaluator &evaluator,
   // that will be checked when we actually try to solve with a `callAsFunction`
   // member access.
   SmallVector<ValueDecl *, 4> results;
-  auto opts = NL_QualifiedDefault | NL_ProtocolMembers |
-              NL_IgnoreAccessControl | NL_IgnoreMissingImports;
+  NLOptions opts = {NLFlags::QualifiedDefault, NLFlags::ProtocolMembers,
+              NLFlags::IgnoreAccessControl, NLFlags::IgnoreMissingImports};
   dc->lookupQualified(decl, DeclNameRef(ctx.Id_callAsFunction),
                       decl->getLoc(), opts, results);
 
@@ -4385,7 +4610,7 @@ FuncDecl *LookupIntrinsicRequest::evaluate(Evaluator &evaluator,
                                            Identifier funcName) const {
   llvm::SmallVector<ValueDecl *, 1> decls;
   module->lookupQualified(module, DeclNameRef(funcName), SourceLoc(),
-                          NL_QualifiedDefault | NL_IncludeUsableFromInline,
+                          {NLFlags::QualifiedDefault, NLFlags::IncludeUsableFromInline},
                           decls);
   if (decls.size() != 1)
     return nullptr;
@@ -4409,22 +4634,23 @@ void swift::simple_display(llvm::raw_ostream &out, NLOptions options) {
   using Flag = std::pair<NLOptions, StringRef>;
   Flag possibleFlags[] = {
 #define FLAG(Name) {Name, #Name},
-    FLAG(NL_ProtocolMembers)
-    FLAG(NL_RemoveNonVisible)
-    FLAG(NL_RemoveOverridden)
-    FLAG(NL_IgnoreAccessControl)
-    FLAG(NL_OnlyTypes)
-    FLAG(NL_IncludeAttributeImplements)
-    FLAG(NL_IncludeUsableFromInline)
-    FLAG(NL_ExcludeMacroExpansions)
-    FLAG(NL_OnlyMacros)
-    FLAG(NL_IgnoreMissingImports)
-    FLAG(NL_ABIProviding)
+    FLAG(NLFlags::ProtocolMembers)
+    FLAG(NLFlags::RemoveNonVisible)
+    FLAG(NLFlags::RemoveOverridden)
+    FLAG(NLFlags::IgnoreAccessControl)
+    FLAG(NLFlags::OnlyTypes)
+    FLAG(NLFlags::IncludeAttributeImplements)
+    FLAG(NLFlags::IncludeUsableFromInline)
+    FLAG(NLFlags::ExcludeMacroExpansions)
+    FLAG(NLFlags::OnlyMacros)
+    FLAG(NLFlags::IgnoreMissingImports)
+    FLAG(NLFlags::ABIProviding)
+    FLAG(NLFlags::IncludeOuterResults)
 #undef FLAG
   };
 
   auto flagsToPrint = llvm::make_filter_range(
-      possibleFlags, [&](Flag flag) { return options & flag.first; });
+      possibleFlags, [&](Flag flag) { return options.contains(flag.first); });
 
   out << "{ ";
   interleave(

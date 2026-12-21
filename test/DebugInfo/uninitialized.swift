@@ -25,3 +25,21 @@ public func g() {
   // OPT-NOT: @llvm.memset
   // OPT: ret
 }
+
+// In Swift 5 mode, 'self' in a convenience initializer of a non-final class
+// has dynamic Self type.
+public class Base {
+  public init() {}
+
+  // CHECK-LABEL: define {{.*}} @"$s13uninitialized4BaseC1xACSi_tcfC"
+  // OPT-LABEL: define {{.*}} @"$s13uninitialized4BaseC1xACSi_tcfC"
+  public convenience init(x: Int) {
+    // CHECK: %[[SELF:.*]] = alloca ptr, align
+    // CHECK: #dbg_declare(ptr %[[SELF]],
+    // CHECK: void @llvm.memset.{{.*}}(ptr align {{(4|8)}} %[[SELF]], i8 0,
+    // CHECK-SAME:                    ), !Swift.isSwiftLLDBpreinit
+    // OPT-NOT: @llvm.memset
+    // OPT: ret
+    self.init()
+  }
+}

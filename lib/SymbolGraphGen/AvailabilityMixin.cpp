@@ -12,24 +12,32 @@
 
 #include "AvailabilityMixin.h"
 #include "JSON.h"
-#include "swift/Basic/Assertions.h"
 
 using namespace swift;
 using namespace symbolgraphgen;
 
-namespace {
-StringRef getDomain(const SemanticAvailableAttr &AvAttr) {
-  // FIXME: [avalailability] Move the definition of these strings into
-  // AvailabilityDomain so that new domains are handled automatically.
-
-  if (AvAttr.getDomain().isPackageDescription())
-    return { "SwiftPM" };
-
-  if (AvAttr.getDomain().isSwiftLanguageMode())
+StringRef Availability::getDomainDescription(AvailabilityDomain Domain) {
+  // The strings returned below are part of the symbol graph format and need to
+  // match the domains that SymbolKit knows about.
+  switch (Domain.getKind()) {
+  case AvailabilityDomain::Kind::Universal:
+    return { "*" };
+  case AvailabilityDomain::Kind::SwiftLanguageMode:
     return { "Swift" };
+  case AvailabilityDomain::Kind::StandaloneSwiftRuntime:
+    return { "SwiftToolchain" };
+  case AvailabilityDomain::Kind::PackageDescription:
+    return { "SwiftPM" };
+  case AvailabilityDomain::Kind::Embedded:
+    return { "Embedded" };
+  case AvailabilityDomain::Kind::Custom:
+    return Domain.getCustomDomain()->getName().str();
+  case AvailabilityDomain::Kind::Platform:
+    break;
+  }
 
   // Platform-specific availability.
-  switch (AvAttr.getPlatform()) {
+  switch (*Domain.getPlatformKind()) {
     case swift::PlatformKind::iOS:
       return { "iOS" };
     case swift::PlatformKind::macCatalyst:
@@ -57,7 +65,7 @@ StringRef getDomain(const SemanticAvailableAttr &AvAttr) {
     case PlatformKind::DriverKit:
       return { "DriverKit" };
     case swift::PlatformKind::Swift:
-      return { "Swift" };
+      return { "SwiftToolchain" };
     case PlatformKind::anyAppleOS:
       return { "Any Apple OS" };
     case swift::PlatformKind::FreeBSD:
@@ -68,17 +76,15 @@ StringRef getDomain(const SemanticAvailableAttr &AvAttr) {
       return { "Windows" };
     case swift::PlatformKind::Android:
       return { "Android" };
-    case swift::PlatformKind::none:
-      return { "*" };
   }
   llvm_unreachable("invalid platform kind");
 }
-} // end anonymous namespace
 
 Availability::Availability(const SemanticAvailableAttr &AvAttr)
-    : Domain(getDomain(AvAttr)), Introduced(AvAttr.getIntroduced()),
-      Deprecated(AvAttr.getDeprecated()), Obsoleted(AvAttr.getObsoleted()),
-      Message(AvAttr.getMessage()), Renamed(AvAttr.getRename()),
+    : Domain(getDomainDescription(AvAttr.getDomain())),
+      Introduced(AvAttr.getIntroduced()), Deprecated(AvAttr.getDeprecated()),
+      Obsoleted(AvAttr.getObsoleted()), Message(AvAttr.getMessage()),
+      Renamed(AvAttr.getRename()),
       IsUnconditionallyDeprecated(AvAttr.isUnconditionallyDeprecated()),
       IsUnconditionallyUnavailable(AvAttr.isUnconditionallyUnavailable()) {
   assert(!Domain.empty());

@@ -23,15 +23,14 @@
 
 #include "swift/AST/AnyFunctionRef.h"
 #include "swift/AST/Decl.h"
-#include "swift/AST/DiagnosticsSIL.h"
 #include "swift/AST/ForeignInfo.h"
 #include "swift/AST/GenericEnvironment.h"
+#include "swift/AST/Identifier.h"
 #include "swift/AST/LocalArchetypeRequirementCollector.h"
 #include "swift/AST/ASTMangler.h"
 #include "swift/AST/Module.h"
 #include "swift/AST/ModuleLoader.h"
 #include "swift/AST/TypeCheckRequests.h"
-#include "swift/AST/TypeTransform.h"
 #include "swift/Basic/Assertions.h"
 #include "swift/ClangImporter/ClangImporter.h"
 #include "swift/SIL/SILModule.h"
@@ -43,10 +42,8 @@
 #include "clang/AST/DeclObjC.h"
 #include "clang/Analysis/DomainSpecific/CocoaConventions.h"
 #include "llvm/Support/CommandLine.h"
-#include "llvm/Support/Compiler.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/ErrorHandling.h"
-#include "llvm/Support/SaveAndRestore.h"
 #include "llvm/Support/SipHash.h"
 
 using namespace swift;
@@ -182,15 +179,9 @@ CanType SILResultInfo::getReturnValueType(SILModule &M,
 
 SILType
 SILFunctionType::getDirectFormalResultsType(SILModule &M,
-                                            TypeExpansionContext context) {
+                                            TypeExpansionContext context,
+                                            bool loweredAddresses) {
   CanType type;
-
-  if (hasAddressResult(SILModuleConventions(M).useLoweredAddresses())) {
-    assert(getNumDirectFormalResults() == 1);
-    return SILType::getPrimitiveAddressType(
-        getSingleDirectFormalResult().getReturnValueType(M, this, context));
-  }
-
   if (getNumDirectFormalResults() == 0) {
     type = getASTContext().TheEmptyTupleType;
   } else if (getNumDirectFormalResults() == 1) {
@@ -208,6 +199,12 @@ SILFunctionType::getDirectFormalResultsType(SILModule &M,
       cache = type;
     }
   }
+
+  if (hasAddressResult()) {
+    assert(getNumDirectFormalResults() == 1);
+    return SILType::getPrimitiveAddressType(type);
+  }
+
   return SILType::getPrimitiveObjectType(type);
 }
 
@@ -240,7 +237,11 @@ SILType SILFunctionType::getAllResultsSubstType(SILModule &M,
 SILType SILFunctionType::getFormalCSemanticResult(SILModule &M) {
   assert(getLanguage() == SILFunctionLanguage::C);
   assert(getNumResults() <= 1);
-  return getDirectFormalResultsType(M, TypeExpansionContext::minimal());
+  // C-semantic results are concrete (never GuaranteedAddress/Inout), so the
+  // lowered-addresses mode does not affect the result; no function is in scope,
+  // so use the immutable build-mode default.
+  return getDirectFormalResultsType(M, TypeExpansionContext::minimal(),
+                                    !M.usesOpaqueValues());
 }
 
 CanType
@@ -266,7 +267,7 @@ SILFunctionType::getWitnessMethodClass(SILModule &M,
     assert(paramTy->getDepth() == 0 && paramTy->getIndex() == 0);
     auto superclass = genericSig->getSuperclassBound(paramTy);
     if (superclass)
-      return superclass->getClassOrBoundGenericClass();
+      return superclass->getClassDecl();
   }
 
   return nullptr;
@@ -350,6 +351,7 @@ CanSILFunctionType SILFunctionType::getLinearComponentType(
         getDifferentiabilityParameterIndices(), module.Types,
         LookUpConformanceInModule());
   }
+  llvm_unreachable("covered switch");
 }
 
 CanSILFunctionType
@@ -501,7 +503,8 @@ static CanGenericSignature buildDifferentiableGenericSignature(CanGenericSignatu
     });
   }
 
-  return buildGenericSignature(ctx, sig, {}, reqs, /*allowInverses=*/false)
+  return buildGenericSignature(ctx, sig, {}, reqs,
+                               DefaultRequirementOptions())
       .getCanonicalSignature();
 }
 
@@ -881,10 +884,9 @@ static SILFunctionType *getConstrainedAutoDiffOriginalFunctionType(
     CanGenericSignature constrainedInvocationGenSig) {
   auto originalInvocationGenSig = original->getInvocationGenericSignature();
   if (!originalInvocationGenSig) {
-    assert(!constrainedInvocationGenSig ||
-           constrainedInvocationGenSig->areAllParamsConcrete() &&
-               "derivative function cannot have invocation generic signature "
-               "when original function doesn't");
+    assert(!constrainedInvocationGenSig.isEffectivelyGeneric() &&
+           "derivative function cannot have invocation generic signature "
+           "when original function doesn't");
     if (auto patternSig = original->getPatternGenericSignature()) {
       auto constrainedPatternSig =
         autodiff::getConstrainedDerivativeGenericSignature(
@@ -935,9 +937,9 @@ static SILFunctionType *getConstrainedAutoDiffOriginalFunctionType(
             constrainedInvocationGenSig)));
   }
   return SILFunctionType::get(
-      constrainedInvocationGenSig->areAllParamsConcrete()
-          ? GenericSignature()
-          : constrainedInvocationGenSig,
+      constrainedInvocationGenSig->isEffectivelyGeneric()
+          ? constrainedInvocationGenSig
+          : GenericSignature(),
       original->getExtInfo(), original->getCoroutineKind(),
       original->getCalleeConvention(), newParameters, original->getYields(),
       newResults, original->getOptionalErrorResult(),
@@ -950,9 +952,8 @@ CanSILFunctionType SILFunctionType::getAutoDiffDerivativeFunctionType(
     IndexSubset *parameterIndices, IndexSubset *resultIndices,
     AutoDiffDerivativeFunctionKind kind, TypeConverter &TC,
     LookupConformanceFn lookupConformance,
-    CanGenericSignature derivativeFnInvocationGenSig,
-    bool isReabstractionThunk,
-    CanType origTypeOfAbstraction) {
+    CanGenericSignature derivativeFnInvocationGenSig, bool isReabstractionThunk,
+    CanType origTypeOfAbstraction, bool isDefaultDerivative) {
   assert(parameterIndices);
   assert(!parameterIndices->isEmpty() && "Parameter indices must not be empty");
   assert(resultIndices);
@@ -965,7 +966,8 @@ CanSILFunctionType SILFunctionType::getAutoDiffDerivativeFunctionType(
                                        resultIndices,
                                        kind,
                                        derivativeFnInvocationGenSig,
-                                       isReabstractionThunk};
+                                       isReabstractionThunk,
+                                       isDefaultDerivative};
   auto insertion =
       ctx.SILAutoDiffDerivativeFunctions.try_emplace(key, CanSILFunctionType());
   auto &cachedResult = insertion.first->getSecond();
@@ -1025,9 +1027,16 @@ CanSILFunctionType SILFunctionType::getAutoDiffDerivativeFunctionType(
   // If original function is `@convention(c)`, the derivative function should
   // have `@convention(thin)`. IRGen does not support `@convention(c)` functions
   // with multiple results.
+  // Likewise, the default derivatives for non-differentiable protocol
+  // requirements must use `@convention(method)` as there is no witness table
+  // to lookup such a derivative.
   auto extInfo = constrainedOriginalFnTy->getExtInfo();
   if (getRepresentation() == SILFunctionTypeRepresentation::CFunctionPointer)
     extInfo = extInfo.withRepresentation(SILFunctionTypeRepresentation::Thin);
+  else if (getRepresentation() ==
+               SILFunctionTypeRepresentation::WitnessMethod &&
+           isDefaultDerivative)
+    extInfo = extInfo.withRepresentation(SILFunctionTypeRepresentation::Method);
 
   // Put everything together to get the derivative function type. Then, store in
   // cache and return.
@@ -1040,7 +1049,9 @@ CanSILFunctionType SILFunctionType::getAutoDiffDerivativeFunctionType(
       constrainedOriginalFnTy->getPatternSubstitutions(),
       /*invocationSubstitutions*/ SubstitutionMap(),
       constrainedOriginalFnTy->getASTContext(),
-      constrainedOriginalFnTy->getWitnessMethodConformanceOrInvalid());
+      isDefaultDerivative
+          ? ProtocolConformanceRef()
+          : constrainedOriginalFnTy->getWitnessMethodConformanceOrInvalid());
   return cachedResult;
 }
 
@@ -1309,7 +1320,7 @@ static CanType getKnownType(std::optional<CanType> &cacheSlot, ASTContext &C,
       // themselves.
       SmallVector<ValueDecl *, 2> decls;
       mod->lookupQualified(mod, DeclNameRef(C.getIdentifier(typeName)),
-                           SourceLoc(), NL_QualifiedDefault, decls);
+                           SourceLoc(), NLFlags::QualifiedDefault, decls);
       if (decls.size() != 1)
         return CanType();
 
@@ -1437,7 +1448,7 @@ public:
 
   ConventionsKind getKind() const { return kind; }
 
-  bool hasCallerIsolationParameter() const {
+  bool hasNonisolatedNonsendingActorParameter() const {
     return kind == ConventionsKind::Default ||
            kind == ConventionsKind::Deallocator;
   }
@@ -1474,7 +1485,9 @@ public:
       return ParameterConvention::Indirect_In_Guaranteed;
     case ValueOwnership::Owned:
       if (kind == ConventionsKind::CFunction ||
-          kind == ConventionsKind::CFunctionType)
+          kind == ConventionsKind::CFunctionType ||
+          kind == ConventionsKind::CXXMethod ||
+          kind == ConventionsKind::ObjCMethod)
         return getIndirectParameter(index, type, substTL);
       return ParameterConvention::Indirect_In;
     }
@@ -1519,23 +1532,15 @@ public:
     case ValueOwnership::Shared:
       return ParameterConvention::Direct_Guaranteed;
     case ValueOwnership::Owned:
+      if (kind == ConventionsKind::ObjCSelectorFamily ||
+          kind == ConventionsKind::ObjCMethod) {
+        if (forSelf)
+          return getDirectSelfParameter(type);
+        return getDirectParameter(index, type, substTL);
+      }
       return ParameterConvention::Direct_Owned;
     }
     llvm_unreachable("unhandled ownership");
-  }
-
-  // Determines the ownership ResultConvention (owned/unowned) of the return
-  // value using the SWIFT_RETURNS_(UN)RETAINED annotation on the C++ API; if
-  // not explicitly annotated, falls back to the
-  // SWIFT_RETURNED_AS_(UN)RETAINED_BY_DEFAULT annotation on the C++
-  // SWIFT_SHARED_REFERENCE type.
-  std::optional<ResultConvention>
-  getCxxRefConventionWithAttrs(const TypeLowering &tl,
-                               const clang::Decl *decl) const {
-    if (!tl.getLoweredType().isForeignReferenceType())
-      return std::nullopt;
-
-    return importer::getCxxRefConventionWithAttrs(decl);
   }
 };
 
@@ -1629,8 +1634,6 @@ public:
       if (substResultTL.getRecursiveProperties()
                        .isAddressableForDependencies()) {
         convention = ResultConvention::GuaranteedAddress;
-      } else if (substResultTL.isTrivial()) {
-        convention = ResultConvention::Unowned;
       } else if (isFormallyReturnedIndirectly(origType, substType,
                                               substResultTLForConvention)) {
         convention = ResultConvention::GuaranteedAddress;
@@ -1710,9 +1713,42 @@ public:
   }
 };
 
+/// Query whether the original type is thrown indirectly for the purpose
+/// of reabstraction given complete lowering information about its
+/// substitution.
+bool isFormallyThrownIndirectly(TypeConverter &TC,
+                                AbstractionPattern origType,
+                                CanType substType,
+                                const TypeLowering &substTL) {
+  // If the substituted type is returned indirectly, so must the
+  // unsubstituted type.
+  if ((origType.isTypeParameter()
+       && !origType.isConcreteType()
+       && !origType.requiresClass())
+      || substTL.isAddressOnly()) {
+    return true;
+
+  // If the substitution didn't change the type, then a negative
+  // response to the above is determinative as well.
+  } else if (origType.getType() == substType &&
+             !origType.getType()->hasTypeParameter()) {
+    return false;
+
+  // Otherwise, query specifically for the original type.
+  } else {
+    return SILType::isFormallyThrownIndirectly(
+        origType.getType(), TC, origType.getGenericSignature());
+  }
+}
+
 static bool isClangTypeMoreIndirectThanSubstType(TypeConverter &TC,
                                                  const clang::Type *clangTy,
                                                  CanType substTy) {
+  // A `Ref` of a cell is the reference or pointer itself.
+  bool isConstCell;
+  if (importer::getCellReferent(substTy, isConstCell))
+    return false;
+
   // A const pointer argument might have been imported as
   // UnsafePointer, COpaquePointer, or a CF foreign class.
   // (An ObjC class type wouldn't be const-qualified.)
@@ -1739,7 +1775,7 @@ static bool isClangTypeMoreIndirectThanSubstType(TypeConverter &TC,
 
     if (clangTy->getPointeeType()->getAs<clang::RecordType>()) {
       // Foreign reference types
-      if (substTy->getClassOrBoundGenericClass()) {
+      if (substTy->getClassDecl()) {
         return false;
       }
     }
@@ -1753,19 +1789,19 @@ static bool isClangTypeMoreIndirectThanSubstType(TypeConverter &TC,
     return true;
   }
 
-  // Pass C++ const reference types indirectly. Right now there's no way to
-  // express immutable borrowed params, so we have to have this hack.
+  // Every C++ reference kind but a mutable lvalue reference is imported as the
+  // pointee and passed indirectly. Right now there's no way to express
+  // immutable borrowed params, so we have to have this hack.
   // Eventually, we should just express these correctly: rdar://89647503
-  // If this is a const reference to a foreign reference type (const FRT&), this
-  // is equivalent to a pointer to the foreign reference type, which are passed
-  // directly.
-  if (importer::isCxxConstReferenceType(clangTy) &&
-      !(clangTy->getPointeeType()->getAs<clang::RecordType>() &&
-        substTy->isForeignReferenceType()))
-    return true;
-
-  if (clangTy->isRValueReferenceType())
-    return true;
+  // A reference to a foreign reference type is equivalent to a pointer to it,
+  // which is passed directly.
+  if (auto ref = importer::classifyCxxReferenceParameter(
+          clang::QualType(clangTy, 0))) {
+    if (ref->kind == importer::CxxReferenceParameterKind::Mutating)
+      return false;
+    return !(clangTy->getPointeeType()->getAs<clang::RecordType>() &&
+             substTy->isForeignReferenceType());
+  }
 
   return false;
 }
@@ -1778,7 +1814,7 @@ static bool isFormallyPassedIndirectly(TypeConverter &TC,
   // as indirect.
   if (origType.isClangType()) {
     if (auto *classDecl = substType->lookThroughAllOptionalTypes()
-                              ->getClassOrBoundGenericClass()) {
+                              ->getClassDecl()) {
       if (!classDecl->isForeignReferenceType()) {
         if (origType.getClangType()
                 ->getUnqualifiedDesugaredType()
@@ -1830,7 +1866,7 @@ class DestructureInputs {
   TypeConverter &TC;
   const Conventions &Convs;
   const ForeignInfo &Foreign;
-  std::optional<ActorIsolation> IsolationInfo;
+  ActorIsolation IsolationInfo;
   struct ForeignSelfInfo {
     AbstractionPattern OrigSelfParam;
     AnyFunctionType::CanParam SubstSelfParam;
@@ -1843,6 +1879,11 @@ class DestructureInputs {
   SmallBitVector &AddressableLoweredParameters;
   SmallBitVector &ConditionallyAddressableLoweredParameters;
   unsigned NextOrigParamIndex = 0;
+  /// Whether the result has a scoped (borrow) lifetime dependency on a foreign
+  /// 'self' (e.g. a C++ method's 'this'). Set before
+  /// maybeAddForeignParameters() so that the foreign self is lowered as
+  /// addressable-for-dependencies.
+  bool ForeignSelfHasScopedDependency = false;
 
   void addLoweredParameter(SILParameterInfo parameter,
                            unsigned formalParameterIndex) {
@@ -1854,7 +1895,7 @@ class DestructureInputs {
 public:
   DestructureInputs(TypeExpansionContext expansion, TypeConverter &TC,
                     const Conventions &conventions, const ForeignInfo &foreign,
-                    std::optional<ActorIsolation> isolationInfo,
+                    ActorIsolation isolationInfo,
                     SmallVectorImpl<SILParameterInfo> &inputs,
                     SmallVectorImpl<int> &parameterMap,
                     SmallBitVector &addressableParams,
@@ -1930,19 +1971,30 @@ private:
 
     // If the function has nonisolated(nonsending) isolation, insert the
     // implicit isolation parameter.
-    if (IsolationInfo && IsolationInfo->isCallerIsolationInheriting() &&
-        Convs.hasCallerIsolationParameter()) {
+    if (IsolationInfo.isNonisolatedNonsending() &&
+        Convs.hasNonisolatedNonsendingActorParameter()) {
       addParameter(-1, CanType(TC.Context.TheImplicitActorType),
                    ParameterConvention::Direct_Guaranteed,
                    ParameterTypeFlags().withIsolated(true),
                    true /*implicit leading parameter*/);
     }
 
-    // Add any foreign parameters that are positioned at the start
-    // of the sequence.  visit() will add foreign parameters that are
-    // positioned after any parameters it adds.
-    maybeAddForeignParameters();
-    
+    // If the function is a closure that behaves as if it has
+    // `nonisolated(nonsending)` isolation, add the implicit isolation
+    // parameter but don't mark it as "isolated" because the closure
+    // should maintain it's statically known isolation after prolog.
+    if (Constant) {
+      if (auto *closure = dyn_cast_or_null<ClosureExpr>(
+              Constant->getAbstractClosureExpr())) {
+        if (closure->behavesLikeNonisolatedNonsending()) {
+          addParameter(-1, CanType(TC.Context.TheImplicitActorType),
+                       ParameterConvention::Direct_Guaranteed,
+                       ParameterTypeFlags(),
+                       true /*implicit leading parameter*/);
+        }
+      }
+    }
+
     // Parameters may lower differently when they have scoped dependencies.
     SmallBitVector paramsWithScopedDependencies(params.size(), false);
     for (auto &depInfo : extInfoBuilder.getLifetimeDependencies()) {
@@ -1950,7 +2002,18 @@ private:
         paramsWithScopedDependencies |= scopeIndices->getBitVector();
       }
     }
-    
+
+    if (Foreign.self.isInstance() && !params.empty()) {
+      // The foreign self is the last formal parameter.
+      ForeignSelfHasScopedDependency =
+          paramsWithScopedDependencies[params.size() - 1];
+    }
+
+    // Add any foreign parameters that are positioned at the start
+    // of the sequence.  visit() will add foreign parameters that are
+    // positioned after any parameters it adds.
+    maybeAddForeignParameters();
+
     // Process all the non-self parameters.
     origType.forEachFunctionParam(params.drop_back(hasSelf ? 1 : 0),
                                   /*ignore final orig param*/ hasSelf,
@@ -2107,9 +2170,16 @@ private:
     }
 
     // Tuples get expanded unless they're inout.
-    if (origType.isTuple() && ownership != ValueOwnership::InOut) {
-      expandTuple(ownership, formalParamIndex,
-                  forSelf, origType, substType, origFlags);
+    //
+    // However, a C++ reference to an aggregate imported as a tuple is
+    // passed as a single indirect value rather than exploded into its
+    // elements, so fall through to the indirect handling below.
+    bool isClangReference =
+        origType.isClangType() && origType.getClangType()->isReferenceType();
+    if (origType.isTuple() && ownership != ValueOwnership::InOut &&
+        !isClangReference) {
+      expandTuple(ownership, formalParamIndex, forSelf, origType, substType,
+                  origFlags);
       return;
     }
 
@@ -2121,16 +2191,34 @@ private:
 
     CanType loweredType = substTL.getLoweredType().getASTType();
 
+    // A C++ method takes 'this' as a pointer, so self must be passed
+    // indirectly even when the Swift value type is loadable. An lvalue 'this'
+    // already lands there via isClangTypeMoreIndirectThanSubstType.
+    // A type imported as a class is itself the reference, so it stays direct.
+    bool isCxxMethodSelf =
+        Convs.getKind() == ConventionsKind::CXXMethod &&
+        Foreign.self.isInstance() &&
+        formalParamIndex == (int)Foreign.self.getSelfIndex() &&
+        !substType->hasReferenceSemantics();
+
+    // A `Ref` of a cell that spells a reference or pointer is borrowed from
+    // the caller, which keeps it from escaping.
+    bool isConstCell;
+    if (ownership == ValueOwnership::Default && origType.isClangType() &&
+        importer::getCellReferent(substType, isConstCell))
+      ownership = ValueOwnership::Shared;
+
     ParameterConvention convention;
     if (ownership == ValueOwnership::InOut) {
       convention = ParameterConvention::Indirect_Inout;
-    } else if (isFormallyPassedIndirectly(origType, substType, substTLConv)) {
+    } else if (isCxxMethodSelf ||
+               isFormallyPassedIndirectly(origType, substType, substTLConv)) {
       convention = Convs.getIndirect(ownership, forSelf, origParamIndex,
                                      origType, substTLConv);
       assert(isIndirectFormalParameter(convention));
     } else if (substTL.isTrivial() ||
                // Foreign reference types are passed trivially.
-               (substType->getClassOrBoundGenericClass() &&
+               (substType->getClassDecl() &&
                 substType->isForeignReferenceType())) {
       convention = ParameterConvention::Direct_Unowned;
     } else {
@@ -2265,7 +2353,7 @@ private:
       // This is a "self", but it's not a Swift self, we handle it differently.
       visit(ForeignSelf->SubstSelfParam.getValueOwnership(),
             Foreign.self.getSelfIndex(),
-            /*forSelf=*/false, /*scoped dependency=*/false,
+            /*forSelf=*/false, ForeignSelfHasScopedDependency,
             ForeignSelf->OrigSelfParam,
             ForeignSelf->SubstSelfParam.getParameterType(), {});
     }
@@ -2362,13 +2450,12 @@ lowerCaptureContextParameters(TypeConverter &TC, SILDeclRef function,
 
   // If the function is a closure being converted to an @isolated(any) type,
   // add the implicit isolation parameter.
-  if (auto closureInfo = TC.getClosureTypeInfo(function)) {
-    if (closureInfo->ExpectedLoweredType->hasErasedIsolation()) {
-      auto isolationTy = SILType::getOpaqueIsolationType(TC.Context);
-      inputs.push_back({isolationTy.getASTType(),
-                        ParameterConvention::Direct_Guaranteed});
-      extInfo = extInfo.withErasedIsolation(false);
-    }
+  auto closureInfo = TC.getClosureTypeInfo(function);
+  if (closureInfo && closureInfo->ExpectedLoweredType->hasErasedIsolation()) {
+    auto isolationTy = SILType::getOpaqueIsolationType(TC.Context);
+    inputs.push_back(
+        {isolationTy.getASTType(), ParameterConvention::Direct_Guaranteed});
+    extInfo = extInfo.withErasedIsolation(false);
   }
 
   // NB: The generic signature may be elided from the lowered function type
@@ -2447,7 +2534,13 @@ lowerCaptureContextParameters(TypeConverter &TC, SILDeclRef function,
       }
 
       if (isolatedParam == varDecl) {
-        options |= SILParameterInfo::Isolated;
+        auto isolation = function.getActorIsolation();
+        // The function has to be isolated to this capture for it to be marked
+        // as `isolated`. It's possible to i.e. have a `nonisolated(nonsending)`
+        // closure that captures and isolated parameter.
+        if (isolation.isActorInstanceIsolated() &&
+            isolation.getActorInstance() == isolatedParam)
+          options |= SILParameterInfo::Isolated;
         isolatedParam = nullptr;
       }
     }
@@ -2473,7 +2566,7 @@ lowerCaptureContextParameters(TypeConverter &TC, SILDeclRef function,
         convention = ParameterConvention::Direct_Guaranteed;
       }
       SILParameterInfo param(loweredTy.getASTType(), convention, options);
-      if (function.isAsyncLetClosure)
+      if (function.isAsyncLetClosure || capture.isSending())
         param = param.addingOption(SILParameterInfo::Sending);
       inputs.push_back(param);
       break;
@@ -2493,7 +2586,7 @@ lowerCaptureContextParameters(TypeConverter &TC, SILDeclRef function,
           /*mutable*/ true);
       auto convention = ParameterConvention::Direct_Guaranteed;
       auto param = SILParameterInfo(boxTy, convention, options);
-      if (function.isAsyncLetClosure)
+      if (function.isAsyncLetClosure || capture.isSending())
         param = param.addingOption(SILParameterInfo::Sending);
       inputs.push_back(param);
       break;
@@ -2513,7 +2606,7 @@ lowerCaptureContextParameters(TypeConverter &TC, SILDeclRef function,
           /*mutable*/ false);
       auto convention = ParameterConvention::Direct_Guaranteed;
       auto param = SILParameterInfo(boxTy, convention, options);
-      if (function.isAsyncLetClosure)
+      if (function.isAsyncLetClosure || capture.isSending())
         param = param.addingOption(SILParameterInfo::Sending);
       inputs.push_back(param);
       break;
@@ -2524,7 +2617,7 @@ lowerCaptureContextParameters(TypeConverter &TC, SILDeclRef function,
       auto param = SILParameterInfo(
           ty.getASTType(), ParameterConvention::Indirect_InoutAliasable,
           options);
-      if (function.isAsyncLetClosure)
+      if (function.isAsyncLetClosure || capture.isSending())
         param = param.addingOption(SILParameterInfo::Sending);
       inputs.push_back(param);
       break;
@@ -2536,7 +2629,21 @@ lowerCaptureContextParameters(TypeConverter &TC, SILDeclRef function,
       auto param = SILParameterInfo(ty.getASTType(),
                                     ParameterConvention::Indirect_In_Guaranteed,
                                     options);
-      if (function.isAsyncLetClosure)
+      if (function.isAsyncLetClosure || capture.isSending())
+        param = param.addingOption(SILParameterInfo::Sending);
+      inputs.push_back(param);
+      break;
+    }
+    case CaptureKind::Consuming: {
+      // Address-only consumed captures (e.g. a non-Copyable generic parameter)
+      // are passed indirectly, like any other owned address-only value.
+      auto convention = loweredTL.isAddressOnly()
+                            ? ParameterConvention::Indirect_In
+                            : ParameterConvention::Direct_Owned;
+      SILType ty =
+          loweredTL.isAddressOnly() ? loweredTy.getAddressType() : loweredTy;
+      auto param = SILParameterInfo(ty.getASTType(), convention, options);
+      if (capture.isSending())
         param = param.addingOption(SILParameterInfo::Sending);
       inputs.push_back(param);
       break;
@@ -2548,31 +2655,31 @@ lowerCaptureContextParameters(TypeConverter &TC, SILDeclRef function,
          "iterating over loweredCaptures.getCaptures().");
 }
 
-static AccessorDecl *
-getAsCoroutineAccessor(std::optional<SILDeclRef> constant) {
+static FuncDecl *getAsCoroutine(std::optional<SILDeclRef> constant) {
   if (!constant || !constant->hasDecl())
     return nullptr;;
 
-  auto accessor = dyn_cast<AccessorDecl>(constant->getDecl());
-  if (!accessor || !accessor->isCoroutine())
+  auto fd = dyn_cast<FuncDecl>(constant->getDecl());
+  if (!fd || !fd->isCoroutine())
     return nullptr;
 
-  return accessor;
+  return fd;
 }
 
-static void destructureYieldsForReadAccessor(TypeConverter &TC,
-                                         TypeExpansionContext expansion,
-                                         AbstractionPattern origType,
-                                         CanType valueType,
-                                         SmallVectorImpl<SILYieldInfo> &yields){
+static void destructureNonInOutYields(TypeConverter &TC,
+                                      TypeExpansionContext expansion,
+                                      AbstractionPattern origType,
+                                      CanType valueType,
+                                      YieldTypeFlags yieldFlags,
+                                      SmallVectorImpl<SILYieldInfo> &yields) {
   // Recursively destructure tuples.
   if (origType.isTuple()) {
     auto valueTupleType = cast<TupleType>(valueType);
     for (auto i : indices(valueTupleType.getElementTypes())) {
       auto origEltType = origType.getTupleElementType(i);
       auto valueEltType = valueTupleType.getElementType(i);
-      destructureYieldsForReadAccessor(TC, expansion, origEltType, valueEltType,
-                                       yields);
+      destructureNonInOutYields(TC, expansion, origEltType, valueEltType,
+                                yieldFlags, yields);
     }
     return;
   }
@@ -2583,44 +2690,40 @@ static void destructureYieldsForReadAccessor(TypeConverter &TC,
   auto &tl =
       TC.getTypeLowering(origType, valueType, expansion);
   auto convention = [&] {
-    if (isFormallyPassedIndirectly(TC, origType, valueType, tlConv))
-      return ParameterConvention::Indirect_In_Guaranteed;
+    if (isFormallyPassedIndirectly(TC, origType, valueType, tlConv)) {
+      return yieldFlags.isOwned() ? ParameterConvention::Indirect_In
+                                  : ParameterConvention::Indirect_In_Guaranteed;
+    }
     if (tlConv.isTrivial())
       return ParameterConvention::Direct_Unowned;
-    return ParameterConvention::Direct_Guaranteed;
+    return yieldFlags.isOwned() ? ParameterConvention::Direct_Owned
+                                : ParameterConvention::Direct_Guaranteed;
   }();
   
   yields.push_back(SILYieldInfo(tl.getLoweredType().getASTType(),
                                 convention));
 }
 
-static void destructureYieldsForCoroutine(TypeConverter &TC,
-                                          TypeExpansionContext expansion,
-                                          std::optional<SILDeclRef> constant,
-                                          AbstractionPattern origType,
-                                          CanType canValueType,
-                                          SmallVectorImpl<SILYieldInfo> &yields,
-                                          SILCoroutineKind &coroutineKind) {
-  auto accessor = getAsCoroutineAccessor(constant);
-  if (!accessor)
-    return;
-
+static void
+destructureYieldsForCoroutine(TypeConverter &TC, TypeExpansionContext expansion,
+                              AbstractionPattern origType, CanType canValueType,
+                              YieldTypeFlags yieldFlags,
+                              SmallVectorImpl<SILYieldInfo> &yields) {
   // 'modify' yields an inout of the target type.
-  if (isYieldingMutableAccessor(accessor->getAccessorKind())) {
+  if (yieldFlags.isInOut()) {
     auto loweredValueTy =
         TC.getLoweredType(origType, canValueType, expansion);
     yields.push_back(SILYieldInfo(loweredValueTy.getASTType(),
                                   ParameterConvention::Indirect_Inout));
   } else {
-    // 'read' yields a borrowed value of the target type, destructuring
-    // tuples as necessary.
-    assert(isYieldingImmutableAccessor(accessor->getAccessorKind()));
-    destructureYieldsForReadAccessor(TC, expansion, origType, canValueType,
-                                     yields);
+    // Otherwise yield a borrowed or owned value of the target type,
+    // destructuring tuples as necessary.
+    destructureNonInOutYields(TC, expansion, origType, canValueType, yieldFlags,
+                              yields);
   }
 }
 
-std::optional<ActorIsolation>
+ActorIsolation
 swift::getSILFunctionTypeActorIsolation(CanAnyFunctionType substFnInterfaceType,
                                         std::optional<SILDeclRef> origConstant,
                                         std::optional<SILDeclRef> constant) {
@@ -2632,11 +2735,11 @@ swift::getSILFunctionTypeActorIsolation(CanAnyFunctionType substFnInterfaceType,
       if (auto *nonisolatedAttr =
               decl->getAttrs().getAttribute<NonisolatedAttr>()) {
         if (nonisolatedAttr->isNonSending())
-          return ActorIsolation::forCallerIsolationInheriting();
+          return ActorIsolation::forNonisolatedNonsending();
       }
 
       if (decl->getAttrs().hasAttribute<ConcurrentAttr>()) {
-        return ActorIsolation::forNonisolated(false /*unsafe*/);
+        return ActorIsolation::forNonisolatedConcurrent();
       }
     }
 
@@ -2648,13 +2751,13 @@ swift::getSILFunctionTypeActorIsolation(CanAnyFunctionType substFnInterfaceType,
   }
 
   if (substFnInterfaceType->hasExtInfo() &&
-      substFnInterfaceType->getExtInfo().getIsolation().isNonIsolatedCaller()) {
+      substFnInterfaceType->getExtInfo().getIsolation().isNonisolatedNonsending()) {
     // If our function type is a nonisolated caller and we can not infer from
     // our constant, we must be caller isolation inheriting.
-    return ActorIsolation::forCallerIsolationInheriting();
+    return ActorIsolation::forNonisolatedNonsending();
   }
 
-  return {};
+  return ActorIsolation::forUnspecified();
 }
 
 /// Create the appropriate SIL function type for the given formal type
@@ -2742,38 +2845,64 @@ static CanSILFunctionType getSILFunctionType(
 
   bool hasSendingResult = substFnInterfaceType->getExtInfo().hasSendingResult();
 
-  // Get the yield type for an accessor coroutine.
+  // Get the yield type for coroutine.
   SILCoroutineKind coroutineKind = SILCoroutineKind::None;
   AbstractionPattern coroutineOrigYieldType = AbstractionPattern::getInvalid();
   CanType coroutineSubstYieldType;
-  
-  if (auto accessor = getAsCoroutineAccessor(constant)) {
-    auto origAccessor = cast<AccessorDecl>(origConstant->getDecl());
-    auto &ctx = origAccessor->getASTContext();
-    coroutineKind =
-        (requiresFeatureCoroutineAccessors(accessor->getAccessorKind()) &&
-         ctx.SILOpts.CoroutineAccessorsUseYieldOnce2)
-            ? SILCoroutineKind::YieldOnce2
-            : SILCoroutineKind::YieldOnce;
 
-    // Coroutine accessors are always native, so fetch the native
-    // abstraction pattern.
-    auto origStorage = origAccessor->getStorage();
-    coroutineOrigYieldType = TC.getAbstractionPattern(origStorage,
-                                                      /*nonobjc*/ true)
-                               .getReferenceStorageReferentType();
+  YieldTypeFlags yieldFlags;
+  if (auto fd = getAsCoroutine(constant)) { // Derive yield type for declaration
+    auto origFd = cast<FuncDecl>(origConstant->getDecl());
+    auto &ctx = origFd->getASTContext();
+    if (auto accessor = dyn_cast<AccessorDecl>(origFd)) {
+      coroutineKind =
+          (requiresFeatureCoroutineAccessors(accessor->getAccessorKind()) &&
+           ctx.SILOpts.CoroutineAccessorsUseYieldOnce2)
+              ? SILCoroutineKind::YieldOnce2
+              : SILCoroutineKind::YieldOnce;
+    } else {
+      coroutineKind = SILCoroutineKind::YieldOnce2;
+    }
 
-    auto storage = accessor->getStorage();
-    auto valueType = storage->getValueInterfaceType();
+    // Coroutines are always native, so fetch the native abstraction pattern.
+    auto sig = origFd->getGenericSignatureOfContext().getCanonicalSignature();
+    auto origYield = origFd->getSingleYieldType();
+    yieldFlags = origYield.getFlags();
+    auto reducedYieldType = sig.getReducedType(origYield.getType());
+    coroutineOrigYieldType = AbstractionPattern(sig, reducedYieldType);
+
+    Type valueType = fd->getSingleYieldType().getType();
 
     if (reqtSubs) {
       valueType = valueType.subst(*reqtSubs);
       coroutineSubstYieldType = valueType->getReducedType(
           genericSig);
     } else {
-      coroutineSubstYieldType = valueType->getReducedType(
-          accessor->getGenericSignature());
+      coroutineSubstYieldType =
+          valueType->getReducedType(fd->getGenericSignature());
     }
+  } else if (substFnInterfaceType
+                 ->isCoroutine()) { // Derive yield type for function type
+    coroutineKind = SILCoroutineKind::YieldOnce2;
+    assert(substFnInterfaceType->getYields().size() == 1 &&
+           "only support a single yield type");
+
+    auto sig = origType.hasGenericSignature() ? origType.getGenericSignature()
+                                              : genericSig;
+    auto origYieldType = origType.getFunctionYieldType(0);
+    auto reducedYieldType = sig.getReducedType(origYieldType.getType());
+    coroutineOrigYieldType = AbstractionPattern(sig, reducedYieldType);
+
+    auto yieldType = substFnInterfaceType->getYields().front();
+    auto valueType = yieldType.getType();
+    yieldFlags = yieldType.getFlags();
+    assert(yieldFlags.isInOut() == origType.getFunctionYieldFlags(0).isInOut());
+    assert(yieldFlags.isOwned() == origType.getFunctionYieldFlags(0).isOwned());
+
+    if (reqtSubs)
+      valueType = valueType.subst(*reqtSubs);
+
+    coroutineSubstYieldType = valueType->getReducedType(genericSig);
   }
 
   bool shouldBuildSubstFunctionType = [&]{
@@ -2797,7 +2926,7 @@ static CanSILFunctionType getSILFunctionType(
     // for class override thunks.  This is required to make the yields
     // match in abstraction to the base method's yields, which is necessary
     // to make the extracted continuation-function signatures match.
-    if (constant != origConstant && getAsCoroutineAccessor(constant))
+    if (constant != origConstant && getAsCoroutine(constant))
       return true;
 
     // We don't currently use substituted function types for generic function
@@ -2861,11 +2990,12 @@ static CanSILFunctionType getSILFunctionType(
 
     auto origErrorType = optPair->first;
     auto errorType = optPair->second;
+
     auto &errorTLConv = TC.getTypeLowering(origErrorType, errorType,
                                            TypeExpansionContext::minimal());
 
-    bool isFormallyIndirectError =
-        origErrorType.isTypeParameter() || errorTLConv.isAddressOnly();
+    bool isFormallyIndirectError = isFormallyThrownIndirectly(
+        TC, origErrorType, errorType, errorTLConv);
 
     errorResult = SILResultInfo(errorTLConv.getLoweredType().getASTType(),
                                 isFormallyIndirectError
@@ -2882,14 +3012,15 @@ static CanSILFunctionType getSILFunctionType(
   updateResultTypeForForeignInfo(foreignInfo, genericSig, origResultType,
                                  substFormalResultType);
 
+  auto actorIsolation = getSILFunctionTypeActorIsolation(
+      substFnInterfaceType, origConstant, constant);
+
   // Destructure the input tuple type.
   SmallVector<SILParameterInfo, 8> inputs;
   SmallVector<int, 8> parameterMap;
   SmallBitVector addressableParams;
   SmallBitVector conditionallyAddressableParams;
   {
-    auto actorIsolation = getSILFunctionTypeActorIsolation(
-        substFnInterfaceType, origConstant, constant);
     DestructureInputs destructurer(expansionContext, TC, conventions,
                                    foreignInfo, actorIsolation, inputs,
                                    parameterMap,
@@ -2902,9 +3033,10 @@ static CanSILFunctionType getSILFunctionType(
 
   // Destructure the coroutine yields.
   SmallVector<SILYieldInfo, 8> yields;
-  destructureYieldsForCoroutine(TC, expansionContext, constant,
-                                coroutineOrigYieldType, coroutineSubstYieldType,
-                                yields, coroutineKind);
+  if (coroutineKind != SILCoroutineKind::None) {
+    destructureYieldsForCoroutine(TC, expansionContext, coroutineOrigYieldType,
+                                  coroutineSubstYieldType, yieldFlags, yields);
+  }
 
   // Destructure the result tuple type.
   SmallVector<SILResultInfo, 8> results;
@@ -2914,14 +3046,21 @@ static CanSILFunctionType getSILFunctionType(
     destructurer.destructure(origResultType, substFormalResultType);
   }
 
+  // range [begin, end) of inputs corresponding to lowered closure captures.
+  std::pair<unsigned, unsigned> captureInputIndices;
+
   // Lower the capture context parameters, if any.
   if (constant && constant->getAnyFunctionRef()) {
+    const unsigned numInputsBefore = inputs.size();
     // Lower in the context of the closure. Since the set of captures is a
     // private contract between the closure and its enclosing context, we
     // don't need to keep its capture types opaque.
     lowerCaptureContextParameters(TC, *constant, genericSig,
                                   TC.getCaptureTypeExpansionContext(*constant),
                                   inputs, extInfoBuilder);
+    // Determine the range of inputs that correspond to lowered captures so we
+    // can lower a 'captures' lifetime dependence.
+    captureInputIndices = {numInputsBefore, inputs.size()};
   }
   
   // Form the lowered lifetime dependency records using the parameter mapping
@@ -2930,18 +3069,37 @@ static CanSILFunctionType getSILFunctionType(
   auto lowerLifetimeDependence
     = [&](const LifetimeDependenceInfo &formalDeps,
           unsigned target) -> LifetimeDependenceInfo {
-      if (formalDeps.isImmortal()) {
-        return LifetimeDependenceInfo(nullptr, nullptr,
-                                      target, /*immortal*/ true);
+    auto flags = formalDeps.getFlags();
+
+    if (target == parameterMap.size()) {
+      // The target is the result, represented by the number of parameters.
+      // Parameters may have been added if there were closure captures, so
+      // update the result index accordingly.
+      target = inputs.size();
+    }
+
+    auto lowerIndexSet =
+        [&](IndexSubset *formal,
+            bool withClosureContextDependence) -> IndexSubset * {
+      if (!formal && !withClosureContextDependence) {
+        return nullptr;
       }
-      
-      auto lowerIndexSet = [&](IndexSubset *formal) -> IndexSubset * {
-        if (!formal) {
-          return nullptr;
-        }
-        
-        SmallBitVector loweredIndices;
-        loweredIndices.resize(parameterMap.size());      
+
+      SmallBitVector loweredIndices;
+      loweredIndices.resize(inputs.size());
+
+      if (withClosureContextDependence &&
+          captureInputIndices.first < captureInputIndices.second) {
+        // There are lowered captures, with which we can replace the closure
+        // context dependence.
+        flags.setCaptures(false);
+        // With a formal dependence on the closure context, add a lowered
+        // dependence on each capture.
+        loweredIndices.set(captureInputIndices.first,
+                           captureInputIndices.second);
+      }
+
+      if (formal) {
         for (unsigned j = 0; j < parameterMap.size(); ++j) {
           int formalIndex = parameterMap[j];
           if (formalIndex < 0) {
@@ -2949,47 +3107,51 @@ static CanSILFunctionType getSILFunctionType(
           }
           loweredIndices[j] = formal->contains(formalIndex);
         }
-        
-        if (!loweredIndices.any()) {
-          return nullptr;
-        }
-        
-        return IndexSubset::get(TC.Context, loweredIndices);
-      };
-      
-      IndexSubset *inheritIndicesSet
-        = lowerIndexSet(formalDeps.getInheritIndices());
-      IndexSubset *scopeIndicesSet
-        = lowerIndexSet(formalDeps.getScopeIndices());
-      
-      // If the original formal parameter dependencies were lowered away
-      // entirely (such as if they were of `()` type), then there is effectively
-      // no dependency, leaving behind an immortal value.
-      if (!inheritIndicesSet && !scopeIndicesSet) {
-        return LifetimeDependenceInfo(nullptr, nullptr, target,
-                                      /*immortal*/ true);
       }
-      
-      SmallBitVector addressableDeps = scopeIndicesSet
-        ? scopeIndicesSet->getBitVector() & addressableParams
-        : SmallBitVector(1, false);
-      IndexSubset *addressableSet = addressableDeps.any()
-        ? IndexSubset::get(TC.Context, addressableDeps)
-        : nullptr;
-        
-      SmallBitVector condAddressableDeps = scopeIndicesSet
-        ? scopeIndicesSet->getBitVector() & conditionallyAddressableParams
-        : SmallBitVector(1, false);
-      IndexSubset *condAddressableSet = condAddressableDeps.any()
-        ? IndexSubset::get(TC.Context, condAddressableDeps)
-        : nullptr;
-      
-      return LifetimeDependenceInfo(inheritIndicesSet,
-                                    scopeIndicesSet,
-                                    target, /*immortal*/ false,
-                                    addressableSet,
-                                    condAddressableSet);
+
+      if (!loweredIndices.any()) {
+        return nullptr;
+      }
+
+      return IndexSubset::get(TC.Context, loweredIndices);
     };
+
+    // A formal dependence on the closure context corresponds to a scoped/borrow
+    // dependence on every capture.
+    IndexSubset *inheritIndicesSet =
+        lowerIndexSet(formalDeps.getInheritIndices(), false);
+    IndexSubset *scopeIndicesSet =
+        lowerIndexSet(formalDeps.getScopeIndices(), formalDeps.hasCaptures());
+
+    // If the original formal parameter dependencies were lowered away
+    // entirely (such as if they were of `()` type), then there is effectively
+    // no dependency, leaving behind a value that is either immortal, or
+    // depends on the function's closure context.
+    if (!inheritIndicesSet && !scopeIndicesSet) {
+      if (!flags.hasCaptures())
+        flags.setImmortalSpecifier(true);
+      return LifetimeDependenceInfo(nullptr, nullptr, target, flags);
+    }
+
+    SmallBitVector addressableDeps =
+        scopeIndicesSet ? scopeIndicesSet->getBitVector() & addressableParams
+                        : SmallBitVector(1, false);
+    IndexSubset *addressableSet =
+        addressableDeps.any() ? IndexSubset::get(TC.Context, addressableDeps)
+                              : nullptr;
+
+    SmallBitVector condAddressableDeps =
+        scopeIndicesSet
+            ? scopeIndicesSet->getBitVector() & conditionallyAddressableParams
+            : SmallBitVector(1, false);
+    IndexSubset *condAddressableSet =
+        condAddressableDeps.any()
+            ? IndexSubset::get(TC.Context, condAddressableDeps)
+            : nullptr;
+
+    return LifetimeDependenceInfo(inheritIndicesSet, scopeIndicesSet, target,
+                                  addressableSet, condAddressableSet, flags);
+  };
   // Lower parameter dependencies.
   for (unsigned i = 0; i < parameterMap.size(); ++i) {
     if (parameterMap[i] < 0) {
@@ -3059,12 +3221,18 @@ static CanSILFunctionType getSILFunctionType(
         params, substFnInterfaceType.getResult(),
         convertRepresentation(silRep).value());
   }
+
+  bool isNonisolatedNonsending =
+      actorIsolation.isNonisolatedNonsending() &&
+      conventions.hasNonisolatedNonsendingActorParameter();
+
   auto silExtInfo =
       extInfoBuilder.withClangFunctionType(clangType)
           .withIsPseudogeneric(pseudogeneric)
           .withSendable(isSendable)
           .withAsync(isAsync)
           .withUnimplementable(unimplementable)
+          .withNonisolatedNonsending(isNonisolatedNonsending)
           .withLifetimeDependencies(TC.Context.AllocateCopy(loweredLifetimes))
           .build();
 
@@ -3093,7 +3261,7 @@ static CanSILFunctionType getSILFunctionTypeForInitAccessor(
   {
     bool unimplementable = false;
     ForeignInfo foreignInfo;
-    std::optional<ActorIsolation> actorIsolation; // For now always null.
+    ActorIsolation actorIsolation = ActorIsolation::forUnspecified(); // For now always unspecified.
     SmallVector<int, 8> unusedParameterMap;
     SmallBitVector unusedAddressableParams;
     SmallBitVector unusedConditionalAddressableParams;
@@ -3403,6 +3571,19 @@ struct DefaultBlockConventions : Conventions {
   }
 };
 
+/// The default conventions for at-most-once closures.
+///
+/// Calling such a value is itself the consuming use that enforces
+/// call-at-most-once, so its context must be owned rather than guaranteed.
+struct DefaultCalledAtMostOnceSemanticsConventions : DefaultConventions {
+  DefaultCalledAtMostOnceSemanticsConventions()
+      : DefaultConventions(NormalParameterConvention::Guaranteed) {}
+
+  ParameterConvention getCallee() const override {
+    return ParameterConvention::Direct_Owned;
+  }
+};
+
 } // end anonymous namespace
 
 static CanSILFunctionType getSILFunctionTypeForAbstractCFunction(
@@ -3432,6 +3613,7 @@ static CanSILFunctionType getNativeSILFunctionType(
         TC, origType, substInterfaceType, extInfoBuilder, constant);
 
   case SILFunctionType::Representation::Thin:
+  case SILFunctionType::Representation::COMMethod:
   case SILFunctionType::Representation::ObjCMethod:
   case SILFunctionType::Representation::Thick:
   case SILFunctionType::Representation::Method:
@@ -3447,19 +3629,27 @@ static CanSILFunctionType getNativeSILFunctionType(
       return getSILFunctionTypeForConventions(DefaultInitializerConventions());
     case SILDeclRef::Kind::Allocator:
       return getSILFunctionTypeForConventions(DefaultAllocatorConventions());
-    case SILDeclRef::Kind::Func: {
-      // If we have a setter, use the special setter convention. This ensures
-      // that we take normal parameters at +1.
-      if (constant) {
-        if (constant->isSetter()) {
-          return getSILFunctionTypeForConventions(DefaultSetterConventions());
-        }
+    case SILDeclRef::Kind::Func:
+    case SILDeclRef::Kind::DistributedThunk: {
+      // A setter or an init accessor takes its normal parameters at +1, which
+      // must agree with the ownership that the AST assigns to them.
+      auto *accessor = constant ? constant->getAccessorDecl() : nullptr;
+      if (accessor &&
+          getLoweredOwnership(ValueOwnership::Default, accessor,
+                              /*isSelf=*/false) == LoweredOwnership::Owned) {
         if (constant->isInitAccessor()) {
           return getSILFunctionTypeForInitAccessor(
               TC, context, origType, substInterfaceType, extInfoBuilder,
               DefaultSetterConventions(), *constant);
         }
+        ASSERT(constant->isSetter());
+        return getSILFunctionTypeForConventions(DefaultSetterConventions());
       }
+
+      if (substInterfaceType->isCallConsuming())
+        return getSILFunctionTypeForConventions(
+            DefaultCalledAtMostOnceSemanticsConventions());
+
       return getSILFunctionTypeForConventions(
           DefaultConventions(NormalParameterConvention::Guaranteed));
     }
@@ -3581,6 +3771,12 @@ CanSILFunctionType swift::buildSILFunctionThunkType(
   if (withoutActuallyEscaping)
     extInfoBuilder = extInfoBuilder.withNoEscape(false);
 
+  // The thunk itself cannot be at-most-once just like a closure cannot
+  // be since the constraint is about the value and is expressed on
+  // `partial_apply` instruction that forms the value of the thunk.
+  if (extInfoBuilder.hasCalledAtMostOnceSemantics())
+    extInfoBuilder = extInfoBuilder.withExecutionSemantics(std::nullopt);
+
   // Does the thunk type involve a local archetype type?
   SmallVector<GenericEnvironment *, 2> capturedEnvs;
   auto archetypeVisitor = [&](CanType t) {
@@ -3660,10 +3856,15 @@ CanSILFunctionType swift::buildSILFunctionThunkType(
       extInfoBuilder = extInfoBuilder.withIsPseudogeneric();
 
   // Add the formal parameters of the expected type to the thunk.
-  auto contextConvention =
-      fn->getTypeProperties(sourceType).isTrivial()
-          ? ParameterConvention::Direct_Unowned
-          : ParameterConvention::Direct_Guaranteed;
+  //
+  // A source function whose call consumes it is applied inside the thunk
+  // body, which is itself the consuming use, so it must be captured as
+  // `Direct_Owned`.
+  auto contextConvention = fn->getTypeProperties(sourceType).isTrivial()
+                               ? ParameterConvention::Direct_Unowned
+                           : sourceType->isCallConsuming()
+                               ? ParameterConvention::Direct_Owned
+                               : ParameterConvention::Direct_Guaranteed;
   SmallVector<SILParameterInfo, 4> params;
   params.append(expectedType->getParameters().begin(),
                 expectedType->getParameters().end());
@@ -3742,10 +3943,101 @@ CanSILFunctionType swift::buildSILFunctionThunkType(
 //                          Foreign SILFunctionTypes
 //===----------------------------------------------------------------------===//
 
-static bool isCFTypedef(const TypeLowering &tl, clang::QualType type) {
-  // If we imported a C pointer type as a non-trivial type, it was
-  // a foreign class type.
+/// Whether a C pointer type was imported as a Swift class reference: either a
+/// CF type or a pointer to a C++ foreign reference type.
+static bool isPointerImportedAsClass(const TypeLowering &tl,
+                                     clang::QualType type) {
   return !tl.isTrivial() && type->isPointerType();
+}
+
+/// Which record results are +1 (owned).
+enum class OwnedRecordPolicy {
+  AnyNonTrivialRecord,
+  AnyRecord,
+};
+
+static bool isOwnedRecordResult(clang::QualType resultType,
+                                OwnedRecordPolicy policy) {
+  const clang::Type *desugared = resultType->getUnqualifiedDesugaredType();
+  switch (policy) {
+  case OwnedRecordPolicy::AnyNonTrivialRecord:
+    if (desugared->getAsCXXRecordDecl())
+      return true;
+    if (const clang::RecordDecl *record = desugared->getAsRecordDecl()) {
+      assert(!isa<clang::CXXRecordDecl>(record) &&
+             "CXX records handled above");
+      return record->isNonTrivialToPrimitiveCopy() ||
+             record->isNonTrivialToPrimitiveDestroy();
+    }
+    return false;
+  case OwnedRecordPolicy::AnyRecord:
+    return isa<clang::RecordType>(desugared);
+  }
+  llvm_unreachable("unhandled owned-record policy");
+}
+
+/// Shared trivial-result prologue. ObjC methods refine plain Unowned with
+/// inner-pointer cases; other C-like conventions pass no method.
+static ResultConvention
+getTrivialResultConvention(const TypeLowering &tl,
+                           const clang::ObjCMethodDecl *method = nullptr) {
+  if (method) {
+    if (method->hasAttr<clang::ObjCReturnsInnerPointerAttr>())
+      return ResultConvention::UnownedInnerPointer;
+    auto type = tl.getLoweredType();
+    if (type.unwrapOptionalType().getASTType()->isUnmanaged())
+      return ResultConvention::UnownedInnerPointer;
+  }
+  return ResultConvention::Unowned;
+}
+
+/// Shared foreign-reference-type query. Returns nullopt for non-FRT values
+/// and for FRT values with no explicit ownership, in which case the caller
+/// falls through to its next rule.
+static std::optional<ResultConvention>
+getFRTResultConvention(const TypeLowering &tl, const clang::NamedDecl *decl,
+                       ASTContext &ctx) {
+  if (!tl.getLoweredType().isForeignReferenceType())
+    return std::nullopt;
+  return importer::getOwnershipOfReturnedFRT(decl, ctx);
+}
+
+/// Shared constructor-result prologue. C++ constructors return `this`
+/// indirectly. Returns nullopt for non-constructor declarations, in which
+/// case the caller falls through to its next rule.
+static std::optional<ResultConvention>
+getCXXConstructorResultConvention(const clang::NamedDecl *decl) {
+  if (isa<clang::CXXConstructorDecl>(decl))
+    return ResultConvention::Indirect;
+  return std::nullopt;
+}
+
+/// Shared result logic for CF-typedef returns. `isConventionallyPlusOne` is the
+/// caller-specific +1 inference: ObjC method family or C create rule.
+static ResultConvention
+getCFPointeeResultConvention(const TypeLowering &tl, ASTContext &ctx,
+                             const clang::NamedDecl *decl,
+                             bool isConventionallyPlusOne) {
+  // Trust the explicit attributes.
+  if (decl->hasAttr<clang::CFReturnsRetainedAttr>())
+    return ResultConvention::Owned;
+  if (decl->hasAttr<clang::CFReturnsNotRetainedAttr>())
+    // Foreign reference types are never autoreleased.
+    return tl.getLoweredType().isForeignReferenceType()
+               ? ResultConvention::Unowned
+               : ResultConvention::Autoreleased;
+
+  // Otherwise, infer +1 from the method family (ObjC) or the create rule (C).
+  if (isConventionallyPlusOne)
+    return ResultConvention::Owned;
+
+  if (tl.getLoweredType().isForeignReferenceType()) {
+    if (auto convention = importer::getOwnershipOfReturnedFRT(decl, ctx))
+      return convention.value();
+    return ResultConvention::Unowned;
+  }
+
+  return ResultConvention::Autoreleased;
 }
 
 /// Given nothing but a formal C parameter type that's passed
@@ -3755,10 +4047,17 @@ static bool isCFTypedef(const TypeLowering &tl, clang::QualType type) {
 static ParameterConvention getIndirectCParameterConvention(clang::QualType type) {
   // Non-trivial C++ types would be Indirect_Inout (at least in Itanium).
   // A trivial const * parameter in C should be considered @in.
-  if (importer::isCxxConstReferenceType(type.getTypePtr()))
-    return ParameterConvention::Indirect_In_Guaranteed;
-  if (type->isRValueReferenceType())
-    return ParameterConvention::Indirect_In_CXX;
+  if (auto ref = importer::classifyCxxReferenceParameter(type)) {
+    switch (ref->kind) {
+    case importer::CxxReferenceParameterKind::Borrowed:
+      return ParameterConvention::Indirect_In_Guaranteed;
+    case importer::CxxReferenceParameterKind::Consuming:
+      return ParameterConvention::Indirect_In_CXX;
+    case importer::CxxReferenceParameterKind::Mutating:
+      // Imported as a pointer or as `inout`; fall through to the record cases.
+      break;
+    }
+  }
   if (auto *decl = type->getAsRecordDecl()) {
     if (!decl->isParamDestroyedInCallee())
       return ParameterConvention::Indirect_In_CXX;
@@ -3780,12 +4079,35 @@ getIndirectCParameterConvention(const clang::ParmVarDecl *param) {
 /// directly, deduce the convention for it.
 ///
 /// Generally, whether the parameter is +1 is handled before this.
-static ParameterConvention getDirectCParameterConvention(clang::QualType type) {
+static ParameterConvention
+getDirectCParameterConvention(clang::QualType type,
+                              ClangModuleLoader *clangModuleLoader) {
   if (auto *cxxRecord = type->getAsCXXRecordDecl()) {
     // Directly passed non-trivially destroyed C++ record is consumed by the
     // callee.
     if (!cxxRecord->hasTrivialDestructor())
       return ParameterConvention::Direct_Owned;
+    // A move-only C++ record passed by value is semantically consumed: C++
+    // would require move-construction at the call site, and Swift's
+    // no-implicit-copy rules should apply. Mirror pure-Swift noncopyable
+    // by-value parameters, which are always @owned regardless of triviality.
+    //
+    // FIXME: C/C++ types annotated with a Swift `destroy:` attribute are
+    // classified as move-only but rely on a non-consuming by-value
+    // convention here so that their synthesized `deinit` (which forwards
+    // `self` to the destroy function) does not trip the "self cannot be
+    // consumed during 'deinit'" diagnostic. Skip the flip for those; ideally
+    // the deinit synthesizer would mark that call site specially so we can
+    // drop this exception.
+    if (clangModuleLoader && clangModuleLoader->isCxxMoveOnlyType(cxxRecord)) {
+      bool hasDestroyAttr = llvm::any_of(
+          cxxRecord->specific_attrs<clang::SwiftAttrAttr>(),
+          [](const clang::SwiftAttrAttr *swiftAttr) {
+            return swiftAttr->getAttribute().starts_with("destroy:");
+          });
+      if (!hasDestroyAttr)
+        return ParameterConvention::Direct_Owned;
+    }
   }
   return ParameterConvention::Direct_Unowned;
 }
@@ -3793,11 +4115,12 @@ static ParameterConvention getDirectCParameterConvention(clang::QualType type) {
 /// Given a C parameter declaration whose type is passed directly,
 /// deduce the convention for it.
 static ParameterConvention
-getDirectCParameterConvention(const clang::ParmVarDecl *param) {
+getDirectCParameterConvention(const clang::ParmVarDecl *param,
+                              ClangModuleLoader *clangModuleLoader) {
   if (param->hasAttr<clang::NSConsumedAttr>() ||
       param->hasAttr<clang::CFConsumedAttr>())
     return ParameterConvention::Direct_Owned;
-  return getDirectCParameterConvention(param->getType());
+  return getDirectCParameterConvention(param->getType(), clangModuleLoader);
 }
 
 // FIXME: that should be Direct_Guaranteed
@@ -3807,12 +4130,13 @@ namespace {
 
 class ObjCMethodConventions : public Conventions {
   const clang::ObjCMethodDecl *Method;
+  ASTContext &Ctx;
 
 public:
   const clang::ObjCMethodDecl *getMethod() const { return Method; }
 
-  ObjCMethodConventions(const clang::ObjCMethodDecl *method)
-    : Conventions(ConventionsKind::ObjCMethod), Method(method) {}
+  ObjCMethodConventions(const clang::ObjCMethodDecl *method, ASTContext &ctx)
+      : Conventions(ConventionsKind::ObjCMethod), Method(method), Ctx(ctx) {}
 
   ParameterConvention getIndirectParameter(unsigned index,
                            const AbstractionPattern &type,
@@ -3823,7 +4147,11 @@ public:
   ParameterConvention getDirectParameter(unsigned index,
                            const AbstractionPattern &type,
                            const TypeLowering &substTL) const override {
-    return getDirectCParameterConvention(Method->param_begin()[index]);
+    auto *cml = substTL.getLoweredType()
+                    .getASTType()
+                    ->getASTContext()
+                    .getClangModuleLoader();
+    return getDirectCParameterConvention(Method->param_begin()[index], cml);
   }
 
   ParameterConvention getPackParameter(unsigned index) const override {
@@ -3891,19 +4219,21 @@ public:
   ResultConvention getResult(const TypeLowering &tl) const override {
     // If we imported the result as something trivial, we need to
     // use one of the unowned conventions.
-    if (tl.isTrivial()) {
-      if (Method->hasAttr<clang::ObjCReturnsInnerPointerAttr>())
-        return ResultConvention::UnownedInnerPointer;
+    if (tl.isTrivial())
+      return getTrivialResultConvention(tl, Method);
 
-      auto type = tl.getLoweredType();
-      if (type.unwrapOptionalType().getASTType()->isUnmanaged())
-        return ResultConvention::UnownedInnerPointer;
-      return ResultConvention::Unowned;
-    }
+    auto resultType = Method->getReturnType();
+
+    // A non-retainable, non-CF record imports as a directly-returned
+    // loadable value; take ownership of it.
+    if (!resultType->isObjCRetainableType() &&
+        !isPointerImportedAsClass(tl, resultType) &&
+        isOwnedRecordResult(resultType, OwnedRecordPolicy::AnyRecord))
+      return ResultConvention::Owned;
 
     // Otherwise, the return type had better be a retainable object pointer.
-    auto resultType = Method->getReturnType();
-    assert(resultType->isObjCRetainableType() || isCFTypedef(tl, resultType));
+    assert(resultType->isObjCRetainableType() ||
+           isPointerImportedAsClass(tl, resultType));
 
     // If it's retainable for the purposes of ObjC ARC, we can trust
     // the presence of ns_returns_retained, because Clang will add
@@ -3918,23 +4248,9 @@ public:
     // we can't just trust getMethodFamily().  We should really just
     // change that, but that's an annoying change to make to Clang
     // right now.
-    assert(isCFTypedef(tl, resultType));
-
-    // Trust the explicit attributes.
-    if (Method->hasAttr<clang::CFReturnsRetainedAttr>())
-      return ResultConvention::Owned;
-    if (Method->hasAttr<clang::CFReturnsNotRetainedAttr>())
-      return ResultConvention::Autoreleased;
-
-    // Otherwise, infer based on the method family.
-    if (isImplicitPlusOneCFResult())
-      return ResultConvention::Owned;
-
-    if (tl.getLoweredType().isForeignReferenceType())
-      return getCxxRefConventionWithAttrs(tl, Method)
-          .value_or(ResultConvention::Unowned);
-
-    return ResultConvention::Autoreleased;
+    assert(isPointerImportedAsClass(tl, resultType));
+    return getCFPointeeResultConvention(tl, Ctx, Method,
+                                        isImplicitPlusOneCFResult());
   }
 
   ParameterConvention
@@ -3986,7 +4302,7 @@ public:
         auto t = substTL.getLoweredType().getASTType();
         if (auto *classDecl = t.getPointer()
                                   ->lookThroughAllOptionalTypes()
-                                  ->getClassOrBoundGenericClass()) {
+                                  ->getClassDecl()) {
           if (!classDecl->isForeignReferenceType()) {
             assert(!classDecl->hasClangNode() &&
                    "unexpected imported class type in C function");
@@ -4007,7 +4323,11 @@ public:
                            const TypeLowering &substTL) const override {
     if (cast<clang::FunctionProtoType>(FnType)->isParamConsumed(index))
       return ParameterConvention::Direct_Owned;
-    return getDirectCParameterConvention(getParamType(index));
+    auto *cml = substTL.getLoweredType()
+                    .getASTType()
+                    ->getASTContext()
+                    .getClangModuleLoader();
+    return getDirectCParameterConvention(getParamType(index), cml);
   }
 
   ParameterConvention getPackParameter(unsigned index) const override {
@@ -4021,14 +4341,14 @@ public:
 
   ResultConvention getResult(const TypeLowering &tl) const override {
     if (tl.isTrivial())
-      return ResultConvention::Unowned;
+      return getTrivialResultConvention(tl);
     if (FnType->getExtInfo().getProducesResult())
       return ResultConvention::Owned;
     if (tl.getLoweredType().isForeignReferenceType())
       return ResultConvention::Unowned;
-    if (FnType->getReturnType()
-            ->getUnqualifiedDesugaredType()
-            ->getAsCXXRecordDecl()) {
+    // A non-trivial C or C++ record returned by value is owned by the caller.
+    if (isOwnedRecordResult(FnType->getReturnType(),
+                            OwnedRecordPolicy::AnyRecord)) {
       return ResultConvention::Owned;
     }
 
@@ -4054,11 +4374,14 @@ public:
 class CFunctionConventions : public CFunctionTypeConventions {
   using super = CFunctionTypeConventions;
   const clang::FunctionDecl *TheDecl;
+  ASTContext &Ctx;
+
 public:
-  CFunctionConventions(const clang::FunctionDecl *decl)
-    : CFunctionTypeConventions(ConventionsKind::CFunction,
-                               decl->getType()->castAs<clang::FunctionType>()),
-      TheDecl(decl) {}
+  CFunctionConventions(const clang::FunctionDecl *decl, ASTContext &ctx)
+      : CFunctionTypeConventions(
+            ConventionsKind::CFunction,
+            decl->getType()->castAs<clang::FunctionType>()),
+        TheDecl(decl), Ctx(ctx) {}
 
   ParameterConvention getDirectParameter(unsigned index,
                             const AbstractionPattern &type,
@@ -4077,32 +4400,22 @@ public:
     // C++ constructors return indirectly.
     // TODO: this may be different depending on the ABI, so we may have to
     // check with clang here.
-    if (isa<clang::CXXConstructorDecl>(TheDecl)) {
-      return ResultConvention::Indirect;
-    }
+    if (auto convention = getCXXConstructorResultConvention(TheDecl))
+      return convention.value();
 
-    if (auto resultConventionOpt = getCxxRefConventionWithAttrs(tl, TheDecl))
-      return *resultConventionOpt;
+    if (auto convention = getFRTResultConvention(tl, TheDecl, Ctx))
+      return convention.value();
 
-    if (isCFTypedef(tl, TheDecl->getReturnType())) {
+    if (isPointerImportedAsClass(tl, TheDecl->getReturnType())) {
       // The CF attributes aren't represented in the type, so we need
-      // to check them here.
-      if (TheDecl->hasAttr<clang::CFReturnsRetainedAttr>()) {
-        return ResultConvention::Owned;
-      } else if (TheDecl->hasAttr<clang::CFReturnsNotRetainedAttr>()) {
-        // Probably not actually autoreleased.
-        return ResultConvention::Autoreleased;
-
-      // The CF Create/Copy rule only applies to functions that return
-      // a CF-runtime type; it does not apply to methods, and it does
-      // not apply to functions returning ObjC types.
-      } else if (clang::ento::coreFoundation::followsCreateRule(TheDecl)) {
-        return ResultConvention::Owned;
-      } else if (tl.getLoweredType().isForeignReferenceType()) {
-        return ResultConvention::Unowned;
-      } else {
-        return ResultConvention::Autoreleased;
-      }
+      // to check them here. The CF Create/Copy rule only applies to
+      // functions that return a CF-runtime type; it does not apply to
+      // methods, and it does not apply to functions returning ObjC types.
+      // (The FRT query above already returned when present, so the
+      // helper's query falls through to Unowned here, as before.)
+      return getCFPointeeResultConvention(
+          tl, Ctx, TheDecl,
+          clang::ento::coreFoundation::followsCreateRule(TheDecl));
     }
 
     // Otherwise, fall back on the ARC annotations, which are part
@@ -4120,15 +4433,22 @@ class CXXMethodConventions : public CFunctionTypeConventions {
   using super = CFunctionTypeConventions;
   const clang::CXXMethodDecl *TheDecl;
   bool isMutating;
+  ASTContext &Ctx;
 
 public:
-  CXXMethodConventions(const clang::CXXMethodDecl *decl, bool isMutating)
+  CXXMethodConventions(const clang::CXXMethodDecl *decl, bool isMutating,
+                       ASTContext &ctx)
       : CFunctionTypeConventions(
             ConventionsKind::CXXMethod,
             decl->getType()->castAs<clang::FunctionType>()),
-        TheDecl(decl), isMutating(isMutating) {}
+        TheDecl(decl), isMutating(isMutating), Ctx(ctx) {}
   ParameterConvention
   getIndirectSelfParameter(const AbstractionPattern &type) const override {
+    // The callee may move from '*this', but the caller still owns and destroys
+    // it: the same convention an rvalue-reference parameter gets from
+    // getIndirectCParameterConvention.
+    if (TheDecl->getRefQualifier() == clang::RefQualifierKind::RQ_RValue)
+      return ParameterConvention::Indirect_In_CXX;
     if (isMutating)
       return ParameterConvention::Indirect_Inout;
     return ParameterConvention::Indirect_In_Guaranteed;
@@ -4144,33 +4464,40 @@ public:
     return super::getIndirectParameter(index, type, substTL);
   }
   ResultConvention getResult(const TypeLowering &resultTL) const override {
-    if (isa<clang::CXXConstructorDecl>(TheDecl)) {
-      // Represent the `this` pointer as an indirectly returned result.
-      // This gets us most of the way towards representing the ABI of a
-      // constructor correctly, but it's not guaranteed to be entirely correct.
-      // C++ constructor ABIs are complicated and can require passing additional
-      // "implicit" arguments that depend not only on the signature of the
-      // constructor but on the class on which it's defined (e.g. whether that
-      // class has a virtual base class).
-      // Effectively, we're making an assumption here that there are no implicit
-      // arguments and that the return type of the constructor ABI is void (and
-      // indeed we have no way to represent anything else here). If this assumed
-      // ABI doesn't match the actual ABI, we insert a thunk in IRGen. On some
-      // ABIs (e.g. Itanium x64), we get lucky and the ABI for a complete
-      // constructor call always matches the ABI we assume here. Even if the
-      // actual ABI doesn't match the assumed ABI, we try to get as close as
-      // possible to make it easy for LLVM to optimize away the thunk.
-      return ResultConvention::Indirect;
+    // Represent the `this` pointer as an indirectly returned result.
+    // This gets us most of the way towards representing the ABI of a
+    // constructor correctly, but it's not guaranteed to be entirely correct.
+    // C++ constructor ABIs are complicated and can require passing additional
+    // "implicit" arguments that depend not only on the signature of the
+    // constructor but on the class on which it's defined (e.g. whether that
+    // class has a virtual base class).
+    // Effectively, we're making an assumption here that there are no implicit
+    // arguments and that the return type of the constructor ABI is void (and
+    // indeed we have no way to represent anything else here). If this assumed
+    // ABI doesn't match the actual ABI, we insert a thunk in IRGen. On some
+    // ABIs (e.g. Itanium x64), we get lucky and the ABI for a complete
+    // constructor call always matches the ABI we assume here. Even if the
+    // actual ABI doesn't match the assumed ABI, we try to get as close as
+    // possible to make it easy for LLVM to optimize away the thunk.
+    if (auto convention = getCXXConstructorResultConvention(TheDecl))
+      return convention.value();
+
+    if (auto convention = getFRTResultConvention(resultTL, TheDecl, Ctx))
+      return convention.value();
+
+    if (isPointerImportedAsClass(resultTL, TheDecl->getReturnType())) {
+      // Route through the shared CF helper with a CFRR-only +1 flag (C++
+      // methods have no create rule). CFRR yields Owned, matching the
+      // historical check; FRT yields Unowned, matching super's FRT arm
+      // (the FRT query above already returned when ownership is explicit);
+      // anything else falls through to super, preserving the C tail.
+      auto convention = getCFPointeeResultConvention(
+          resultTL, Ctx, TheDecl,
+          TheDecl->hasAttr<clang::CFReturnsRetainedAttr>());
+      if (convention != ResultConvention::Autoreleased)
+        return convention;
     }
 
-    if (auto resultConventionOpt =
-            getCxxRefConventionWithAttrs(resultTL, TheDecl))
-      return *resultConventionOpt;
-
-    if (TheDecl->hasAttr<clang::CFReturnsRetainedAttr>() &&
-        resultTL.getLoweredType().isForeignReferenceType()) {
-      return ResultConvention::Owned;
-    }
     return CFunctionTypeConventions::getResult(resultTL);
   }
   static bool classof(const Conventions *C) {
@@ -4192,8 +4519,8 @@ static CanSILFunctionType getSILFunctionTypeForClangDecl(
         origType, method, foreignInfo.error, foreignInfo.async);
     return getSILFunctionType(
         TC, TypeExpansionContext::minimal(), origPattern, substInterfaceType,
-        extInfoBuilder, ObjCMethodConventions(method), foreignInfo, constant,
-        constant, std::nullopt, ProtocolConformanceRef());
+        extInfoBuilder, ObjCMethodConventions(method, TC.Context), foreignInfo,
+        constant, constant, std::nullopt, ProtocolConformanceRef());
   }
 
   if (auto method = dyn_cast<clang::CXXMethodDecl>(clangDecl)) {
@@ -4204,7 +4531,7 @@ static CanSILFunctionType getSILFunctionTypeForClangDecl(
                                                                         foreignInfo.self);
       bool isMutating =
           TC.Context.getClangModuleLoader()->isCXXMethodMutating(method);
-      auto conventions = CXXMethodConventions(method, isMutating);
+      auto conventions = CXXMethodConventions(method, isMutating, TC.Context);
       return getSILFunctionType(TC, TypeExpansionContext::minimal(),
                                 origPattern, substInterfaceType, extInfoBuilder,
                                 conventions, foreignInfo, constant, constant,
@@ -4213,16 +4540,22 @@ static CanSILFunctionType getSILFunctionTypeForClangDecl(
   }
 
   if (auto func = dyn_cast<clang::FunctionDecl>(clangDecl)) {
-    auto clangType = func->getType().getTypePtr();
+    auto clangType = func->getType();
     AbstractionPattern origPattern =
         foreignInfo.self.isImportAsMember()
-            ? AbstractionPattern::getCFunctionAsMethod(origType, clangType,
+            ? AbstractionPattern::getCFunctionAsMethod(origType,
+                                                       clangType.getTypePtr(),
                                                        foreignInfo.self)
-            : AbstractionPattern(origType, clangType);
-    return getSILFunctionType(TC, TypeExpansionContext::minimal(), origPattern,
-                              substInterfaceType, extInfoBuilder,
-                              CFunctionConventions(func), foreignInfo, constant,
-                              constant, std::nullopt, ProtocolConformanceRef());
+            : AbstractionPattern(origType, clangType.getTypePtr());
+    if (shouldStoreClangType(extInfoBuilder.getRepresentation())) {
+      auto clangPointerType =
+          func->getASTContext().getPointerType(clangType).getTypePtr();
+      extInfoBuilder = extInfoBuilder.withClangFunctionType(clangPointerType);
+    }
+    return getSILFunctionType(
+        TC, TypeExpansionContext::minimal(), origPattern, substInterfaceType,
+        extInfoBuilder, CFunctionConventions(func, TC.Context), foreignInfo,
+        constant, constant, std::nullopt, ProtocolConformanceRef());
   }
 
   llvm_unreachable("call to unknown kind of C function");
@@ -4267,6 +4600,60 @@ static CanSILFunctionType getSILFunctionTypeForAbstractCFunction(
                             constant, std::nullopt, ProtocolConformanceRef());
 }
 
+/// If \p decl is a `@c` or `@cxx` `@implementation` function, return the C or
+/// C++ function or method it implements.
+static const clang::FunctionDecl *
+getImplementedClangFunction(const ValueDecl *decl) {
+  const auto *cdeclAttr = decl->getAttrs().getAttribute<CDeclAttr>();
+  if (!decl->getAttrs().hasAttribute<CxxDeclAttr>() &&
+      !(cdeclAttr && !cdeclAttr->Underscored))
+    return nullptr;
+  const Decl *interface = decl->getImplementedObjCDecl();
+  if (!interface)
+    return nullptr;
+  if (const auto *thunk = dyn_cast<FuncDecl>(interface))
+    if (const auto *original = decl->getASTContext()
+                                   .getClangModuleLoader()
+                                   ->getOriginalForVirtualThunk(thunk))
+      interface = original;
+  return dyn_cast_or_null<clang::FunctionDecl>(interface->getClangDecl());
+}
+
+/// If \p decl is a `@cxx @implementation` function that implements a C++
+/// method, return that method.
+static const clang::CXXMethodDecl *
+getImplementedCXXMethod(const ValueDecl *decl) {
+  return dyn_cast_or_null<clang::CXXMethodDecl>(
+      getImplementedClangFunction(decl));
+}
+
+/// Find the imported Objective-C method that Objective-C callers of \p fn
+/// call: Objective-C dispatches by selector, so this is a method of the same
+/// selector declared by its class or a superclass (implemented with
+/// `@objc @implementation` or overridden), or by an imported protocol.
+static const clang::ObjCMethodDecl *
+findObjCMethodBySelector(AbstractFunctionDecl *fn) {
+  auto *classDecl = fn->getDeclContext()->getSelfClassDecl();
+  if (!classDecl || !fn->isObjC())
+    return nullptr;
+  auto find = [&](NominalTypeDecl *nominal) -> const clang::ObjCMethodDecl * {
+    for (auto *decl : nominal->lookupDirect(fn->getObjCSelector(),
+                                            fn->isObjCInstanceMethod()))
+      if (auto *method =
+              dyn_cast_or_null<clang::ObjCMethodDecl>(decl->getClangDecl()))
+        return method;
+    return nullptr;
+  };
+  for (auto *cls = classDecl; cls; cls = cls->getSuperclassDecl())
+    if (auto *method = find(cls))
+      return method;
+  for (auto *proto : classDecl->getAllProtocols())
+    if (proto->hasClangNode())
+      if (auto *method = find(proto))
+        return method;
+  return nullptr;
+}
+
 /// Try to find a clang method declaration for the given function.
 static const clang::Decl *findClangMethod(ValueDecl *method) {
   if (auto *methodFn = dyn_cast<FuncDecl>(method)) {
@@ -4274,13 +4661,21 @@ static const clang::Decl *findClangMethod(ValueDecl *method) {
       return decl;
 
     if (auto overridden = methodFn->getOverriddenDecl())
-      return findClangMethod(overridden);
+      if (auto *decl = findClangMethod(overridden))
+        return decl;
+
+    if (auto *implementedDecl = method->getImplementedObjCDecl())
+      if (auto *implementedFunction = implementedDecl->getClangDecl())
+        return implementedFunction;
   }
 
   if (auto *constructor = dyn_cast<ConstructorDecl>(method)) {
     if (auto *decl = constructor->getClangDecl())
       return decl;
   }
+
+  if (auto *fn = dyn_cast<AbstractFunctionDecl>(method))
+    return findObjCMethodBySelector(fn);
 
   return nullptr;
 }
@@ -4350,6 +4745,7 @@ static ObjCSelectorFamily getObjCSelectorFamily(SILDeclRef c) {
   case SILDeclRef::Kind::PropertyWrapperInitFromProjectedValue:
   case SILDeclRef::Kind::EntryPoint:
   case SILDeclRef::Kind::AsyncEntryPoint:
+  case SILDeclRef::Kind::DistributedThunk:
     llvm_unreachable("Unexpected Kind of foreign SILDeclRef");
   }
 
@@ -4389,18 +4785,8 @@ public:
   }
 
   ResultConvention getResult(const TypeLowering &tl) const override {
-    switch (Family) {
-    case ObjCSelectorFamily::Alloc:
-    case ObjCSelectorFamily::Copy:
-    case ObjCSelectorFamily::Init:
-    case ObjCSelectorFamily::MutableCopy:
-    case ObjCSelectorFamily::New:
+    if (isPlusOneSelectorFamily(Family))
       return ResultConvention::Owned;
-
-    case ObjCSelectorFamily::None:
-      // Defaults below.
-      break;
-    }
 
     // Get the underlying AST type, potentially stripping off one level of
     // optionality while we do it.
@@ -4466,9 +4852,54 @@ static bool isImporterGeneratedAccessor(const clang::Decl *clangDecl,
   return true;
 }
 
+/// Compute the type of the initializing entry point of a constructor of a C++
+/// foreign reference type, which constructs the C++ base subobject of a Swift
+/// subclass in place.
+///
+/// It takes the constructor's arguments exactly as its allocating entry point,
+/// the static factory that ClangImporter synthesized for the constructor, does.
+/// It then takes `self`, which the C++ constructor only borrows as `this`.
+/// Since `self` is not consumed, the arguments may borrow from it across the
+/// call, e.g. a stored property of the subclass passed to a `const &`
+/// parameter.
+///
+/// The C++ constructor initializes the reference count of `self`, so it returns
+/// `self` with the same ownership as the factory returns a new object: +1 for a
+/// constructor that returns retained, +0 for one that returns unretained.
+static CanSILFunctionType
+getSILFunctionTypeForForeignReferenceInitializer(TypeConverter &TC,
+                                                 TypeExpansionContext context,
+                                                 SILDeclRef constant) {
+  auto allocatorType = TC.getConstantFunctionType(
+      context, SILDeclRef(constant.getDecl(), SILDeclRef::Kind::Allocator)
+                   .asForeign());
+  auto selfType = allocatorType->getSingleResult().getInterfaceType();
+
+  SmallVector<SILParameterInfo, 4> params(allocatorType->getParameters());
+  params.push_back(
+      SILParameterInfo(selfType, ParameterConvention::Direct_Guaranteed));
+  SILResultInfo result(selfType,
+                       allocatorType->getSingleResult().getConvention());
+
+  auto extInfo = allocatorType->getExtInfo()
+                     .intoBuilder()
+                     .withRepresentation(SILFunctionTypeRepresentation::CXXMethod)
+                     .build();
+  return SILFunctionType::get(
+      allocatorType->getInvocationGenericSignature(), extInfo,
+      allocatorType->getCoroutineKind(), allocatorType->getCalleeConvention(),
+      params, /*yields=*/{}, result, allocatorType->getOptionalErrorResult(),
+      allocatorType->getPatternSubstitutions(),
+      allocatorType->getInvocationSubstitutions(), TC.Context);
+}
+
 static CanSILFunctionType getUncachedSILFunctionTypeForConstant(
     TypeConverter &TC, TypeExpansionContext context, SILDeclRef constant,
     TypeConverter::LoweredFormalTypes bridgedTypes) {
+  if (constant.isCXXForeignReferenceInitializer())
+    return getSILFunctionTypeForForeignReferenceInitializer(TC, context,
+                                                            constant);
+
   auto silRep = TC.getDeclRefRepresentation(constant);
   assert(silRep != SILFunctionTypeRepresentation::Thick &&
          silRep != SILFunctionTypeRepresentation::Block);
@@ -4483,6 +4914,8 @@ static CanSILFunctionType getUncachedSILFunctionTypeForConstant(
     const clang::Type *clangType = nullptr;
     if (bridgedTypes.Pattern.isClangType()) {
       clangType = bridgedTypes.Pattern.getClangType();
+    } else if (bridgedTypes.Pattern.isCXXMethod()) {
+      clangType = bridgedTypes.Pattern.getCXXMethod()->getType().getTypePtr();
     }
     if (clangType) {
       // According to [NOTE: ClangTypeInfo-contents], we need to wrap a function
@@ -4565,6 +4998,16 @@ static CanSILFunctionType getUncachedSILFunctionTypeForConstant(
         foreignInfo.self.setSelfIndex(selfIndex);
       }
 
+      // A `@cxx @implementation` function is lowered to the entry point of the
+      // C++ declaration it implements, so its `self` (if any) must be lowered
+      // the way the importer lowers that declaration's `self`.
+      if (!foreignInfo.self.isImportAsMember() &&
+          decl->getAttrs().hasAttribute<CxxDeclAttr>()) {
+        if (auto *interface = dyn_cast_or_null<AbstractFunctionDecl>(
+                decl->getImplementedObjCDecl()))
+          foreignInfo.self = interface->getImportAsMemberStatus();
+      }
+
       return getSILFunctionTypeForClangDecl(
           TC, clangDecl, origLoweredInterfaceType, origLoweredInterfaceType,
           extInfoBuilder, foreignInfo, constant);
@@ -4612,7 +5055,7 @@ static bool isObjCMethod(ValueDecl *vd) {
   if (!contextType)
     return false;
 
-  bool isRefCountedClass = contextType->getClassOrBoundGenericClass() &&
+  bool isRefCountedClass = contextType->getClassDecl() &&
                            !contextType->isForeignReferenceType();
   return isRefCountedClass || contextType->isClassExistentialType();
 }
@@ -4623,6 +5066,16 @@ TypeConverter::getDeclRefRepresentation(SILDeclRef c) {
   if (c.isForeign) {
     if (!c.hasDecl())
       return SILFunctionTypeRepresentation::CFunctionPointer;
+
+    // A C++ constructor applied to a subclass's storage takes it as `this`.
+    if (c.isCXXForeignReferenceInitializer())
+      return SILFunctionTypeRepresentation::CXXMethod;
+
+    if (const auto *method = getImplementedCXXMethod(c.getDecl())) {
+      return method->isStatic()
+                 ? SILFunctionTypeRepresentation::CFunctionPointer
+                 : SILFunctionTypeRepresentation::CXXMethod;
+    }
 
     if (auto clangDecl = c.getDecl()->getClangDecl()) {
       if (auto method = dyn_cast<clang::CXXMethodDecl>(clangDecl)) {
@@ -4689,6 +5142,7 @@ TypeConverter::getDeclRefRepresentation(SILDeclRef c) {
       return SILFunctionTypeRepresentation::Thin;
 
     case SILDeclRef::Kind::Func:
+    case SILDeclRef::Kind::DistributedThunk:
       if (c.getDecl()->getDeclContext()->isTypeContext())
         return SILFunctionTypeRepresentation::Method;
       return SILFunctionTypeRepresentation::Thin;
@@ -4766,10 +5220,7 @@ TypeConverter::getConstantInfo(TypeExpansionContext expansion,
   auto bridgedTypes = getLoweredFormalTypes(constant, formalInterfaceType);
 
   CanAnyFunctionType loweredInterfaceType = bridgedTypes.Uncurried;
-
-  // The SIL type encodes conventions according to the original type.
-  CanSILFunctionType silFnType = ::getUncachedSILFunctionTypeForConstant(
-      *this, expansion, constant, bridgedTypes);
+  CanSILFunctionType silFnType;
 
   // If the constant refers to a derivative function, get the SIL type of the
   // original function and use it to compute the derivative SIL type.
@@ -4812,6 +5263,10 @@ TypeConverter::getConstantInfo(TypeExpansionContext expansion,
     silFnType = origFnConstantInfo.SILFnType->getAutoDiffDerivativeFunctionType(
         loweredParamIndices, loweredResultIndices, derivativeId->getKind(),
         *this, LookUpConformanceInModule());
+  } else {
+    // The SIL type encodes conventions according to the original type.
+    silFnType = ::getUncachedSILFunctionTypeForConstant(*this, expansion,
+                                                        constant, bridgedTypes);
   }
 
   LLVM_DEBUG(llvm::dbgs() << "lowering type for constant ";
@@ -4878,6 +5333,7 @@ static bool checkASTTypeForABIDifferences(CanType type1,
 
 // FIXME: This makes me very upset. Can we do without this?
 static CanType copyOptionalityFromDerivedToBase(TypeConverter &tc,
+                                                ValueDecl *baseDecl,
                                                 CanType derived,
                                                 CanType base) {
   // Unwrap optionals, but remember that we did.
@@ -4893,10 +5349,10 @@ static CanType copyOptionalityFromDerivedToBase(TypeConverter &tc,
   // T? +> S = (T +> S)?
   // T? +> S? = (T +> S)?
   if (derivedWasOptional) {
-    base = copyOptionalityFromDerivedToBase(tc, derived, base);
+    base = copyOptionalityFromDerivedToBase(tc, nullptr, derived, base);
 
     auto optDecl = tc.Context.getOptionalDecl();
-    return CanType(BoundGenericEnumType::get(optDecl, Type(), base));
+    return CanType(EnumType::get(optDecl, Type(), base, tc.Context));
   }
 
   // (T1, T2, ...) +> (S1, S2, ...) = (T1 +> S1, T2 +> S2, ...)
@@ -4909,6 +5365,7 @@ static CanType copyOptionalityFromDerivedToBase(TypeConverter &tc,
           baseTuple->getElement(i).getWithType(
             copyOptionalityFromDerivedToBase(
               tc,
+              nullptr,
               derivedTuple.getElementType(i),
               baseTuple.getElementType(i))));
       }
@@ -4920,29 +5377,38 @@ static CanType copyOptionalityFromDerivedToBase(TypeConverter &tc,
   if (auto derivedFunc = dyn_cast<AnyFunctionType>(derived)) {
     if (auto baseFunc = dyn_cast<AnyFunctionType>(base)) {
       SmallVector<FunctionType::Param, 8> params;
+      for (auto [baseParam, derivedParam] :
+           llvm::zip_equal(baseFunc.getParams(), derivedFunc.getParams())) {
+        ASSERT(paramSpecifiersMatch(
+            baseDecl,
+            baseParam.getParameterFlags().getOwnershipSpecifier(),
+            derivedParam.getParameterFlags().getOwnershipSpecifier()));
+        params.push_back(baseParam.getWithoutLabels().withType(
+            copyOptionalityFromDerivedToBase(tc,
+                                             nullptr,
+                                             derivedParam.getPlainType(),
+                                             baseParam.getPlainType())));
+      }
 
-      auto derivedParams = derivedFunc.getParams();
-      auto baseParams = baseFunc.getParams();
-      assert(derivedParams.size() == baseParams.size());
-      for (unsigned i = 0, e = derivedParams.size(); i < e; ++i) {
-        assert(derivedParams[i].getParameterFlags() ==
-               baseParams[i].getParameterFlags());
-
-        params.emplace_back(
-          copyOptionalityFromDerivedToBase(
-            tc,
-            derivedParams[i].getPlainType(),
-            baseParams[i].getPlainType()),
-          Identifier(),
-          baseParams[i].getParameterFlags());
+      SmallVector<FunctionType::Yield, 1> yields;
+      for (auto [baseYield, derivedYield] :
+           llvm::zip_equal(baseFunc.getYields(), derivedFunc.getYields())) {
+        assert(derivedYield.getFlags() == baseYield.getFlags());
+        yields.emplace_back(
+            copyOptionalityFromDerivedToBase(tc,
+                                             nullptr,
+                                             derivedYield.getType(),
+                                             baseYield.getType()),
+            baseYield.getFlags());
       }
 
       auto result = copyOptionalityFromDerivedToBase(tc,
+                                                     nullptr,
                                                      derivedFunc.getResult(),
                                                      baseFunc.getResult());
-      return CanAnyFunctionType::get(baseFunc.getOptGenericSignature(),
-                                     llvm::ArrayRef(params), result,
-                                     baseFunc->getExtInfo());
+      return CanAnyFunctionType::get(
+          baseFunc.getOptGenericSignature(), llvm::ArrayRef(params),
+          llvm::ArrayRef(yields), result, baseFunc->getExtInfo());
     }
   }
 
@@ -5002,19 +5468,19 @@ TypeConverter::getConstantOverrideInfo(TypeExpansionContext context,
     basePattern = AbstractionPattern(
       copyOptionalityFromDerivedToBase(
         *this,
+        base.getDecl(),
         derivedInfo.LoweredType,
         baseInfo.LoweredType));
     overrideInterfaceTy = derivedInfo.FormalType;
   }
 
-  if (genericSig && !genericSig->areAllParamsConcrete()) {
-    overrideInterfaceTy =
-      cast<AnyFunctionType>(
-        GenericFunctionType::get(genericSig,
-                                 overrideInterfaceTy->getParams(),
+  if (genericSig.isEffectivelyGeneric()) {
+    overrideInterfaceTy = cast<AnyFunctionType>(
+        GenericFunctionType::get(genericSig, overrideInterfaceTy->getParams(),
+                                 overrideInterfaceTy->getYields(),
                                  overrideInterfaceTy->getResult(),
                                  overrideInterfaceTy->getExtInfo())
-          ->getCanonicalType());
+            ->getCanonicalType());
   }
 
   // Build the lowered AST function type for the class method call.
@@ -5064,8 +5530,8 @@ CanAnyFunctionType TypeConverter::getBridgedFunctionType(
                                        bridging,
                                        suppressOptional);
 
-    return CanAnyFunctionType::get(genericSig, llvm::ArrayRef(params), result,
-                                   t->getExtInfo());
+    return CanAnyFunctionType::get(genericSig, llvm::ArrayRef(params), {},
+                                   result, t->getExtInfo());
   }
   }
   llvm_unreachable("bad calling convention");
@@ -5074,6 +5540,7 @@ CanAnyFunctionType TypeConverter::getBridgedFunctionType(
 static AbstractFunctionDecl *getBridgedFunction(SILDeclRef declRef) {
   switch (declRef.kind) {
   case SILDeclRef::Kind::Func:
+  case SILDeclRef::Kind::DistributedThunk:
   case SILDeclRef::Kind::Allocator:
   case SILDeclRef::Kind::Initializer:
     return (declRef.hasDecl()
@@ -5115,8 +5582,41 @@ getAbstractionPatternForConstant(TypeConverter &converter, ASTContext &ctx,
   if (!bridgedFn)
     return AbstractionPattern(fnType);
 
+  // The initializing entry point of a C++ foreign reference type's constructor
+  // is bridged like that constructor applied to `this`, rather than like the
+  // static factory that the initializer was imported from.
+  if (constant.isCXXForeignReferenceInitializer()) {
+    auto cxxCtor =
+        ctx.getClangModuleLoader()->getOriginalForeignReferenceConstructor(
+            cast<ConstructorDecl>(bridgedFn));
+    ASSERT(cxxCtor && "initializer was not synthesized for a C++ constructor");
+    ASSERT(numParameterLists == 2 && "C++ constructor not curried?");
+    return AbstractionPattern::getCurriedCXXMethod(fnType, cxxCtor,
+                                                   ImportAsMemberStatus());
+  }
+
   const clang::Decl *clangDecl = bridgedFn->getClangDecl();
   if (!clangDecl) {
+    // A `@cxx @implementation` of a C++ method is bridged like the method it
+    // implements.
+    if (const auto *cxxMethod = getImplementedCXXMethod(bridgedFn)) {
+      assert(numParameterLists == 2 &&
+             "C++ method implementation not curried?");
+      return AbstractionPattern::getCurriedCXXMethod(
+          fnType, cxxMethod, bridgedFn->getImportAsMemberStatus());
+    }
+
+    // So is a `@c` or `@cxx` implementation of a function or namespace
+    // member.
+    if (const auto *function = getImplementedClangFunction(bridgedFn)) {
+      if (numParameterLists == 1)
+        return AbstractionPattern(fnType, function->getType().getTypePtr());
+      if (const auto *interface = dyn_cast_or_null<AbstractFunctionDecl>(
+              bridgedFn->getImplementedObjCDecl()))
+        return AbstractionPattern::getCurriedCFunctionAsMethod(fnType,
+                                                               interface);
+    }
+
     // If this function only has a C entrypoint, create a Clang type to
     // use when referencing it.
     if (bridgedFn->hasOnlyCEntryPoint()) {
@@ -5197,6 +5697,7 @@ TypeConverter::getLoweredFormalTypes(SILDeclRef constant,
   auto innerExtInfo =
     fnType->getExtInfo().withRepresentation(FunctionTypeRepresentation::Swift);
   auto methodParams = fnType->getParams();
+  auto methodYields = fnType->getYields();
 
   auto resultType = fnType.getResult();
   bool suppressOptionalResult =
@@ -5204,6 +5705,7 @@ TypeConverter::getLoweredFormalTypes(SILDeclRef constant,
 
   // Bridge input and result types.
   SmallVector<AnyFunctionType::Param, 8> bridgedParams;
+  SmallVector<AnyFunctionType::Yield, 1> bridgedYields;
   CanType bridgedResultType;
 
   switch (rep) {
@@ -5218,12 +5720,15 @@ TypeConverter::getLoweredFormalTypes(SILDeclRef constant,
   case SILFunctionTypeRepresentation::KeyPathAccessorHash:
     // Native functions don't need bridging.
     bridgedParams.append(methodParams.begin(), methodParams.end());
+    bridgedYields.append(methodYields.begin(), methodYields.end());
     bridgedResultType = resultType;
     break;
 
+  case SILFunctionTypeRepresentation::COMMethod:
   case SILFunctionTypeRepresentation::CXXMethod:
   case SILFunctionTypeRepresentation::ObjCMethod:
   case SILFunctionTypeRepresentation::CFunctionPointer: {
+    assert(methodYields.empty() && !innerExtInfo.isCoroutine());
     if (rep == SILFunctionTypeRepresentation::ObjCMethod) {
       // The "self" parameter should not get bridged unless it's a metatype.
       if (selfParam.getPlainType()->is<AnyMetatypeType>()) {
@@ -5253,19 +5758,42 @@ TypeConverter::getLoweredFormalTypes(SILDeclRef constant,
 
   // Build the curried function type.
   auto inner = CanFunctionType::get(llvm::ArrayRef(bridgedParams),
+                                    llvm::ArrayRef(bridgedYields),
                                     bridgedResultType, innerExtInfo);
-
-  auto curried =
-    CanAnyFunctionType::get(genericSig, {selfParam}, inner, extInfo);
+  auto curried = CanAnyFunctionType::get(genericSig, {selfParam},
+                                         /* yields */ {}, inner, extInfo);
 
   // Replace the type in the abstraction pattern with the curried type.
   bridgingFnPattern.rewriteType(genericSig, curried);
+
+  // If this is a C++ constructor, the metatype "self" parameter is dropped
+  // below.
+  bool isCxxConstructor = isa_and_nonnull<clang::CXXConstructorDecl>(
+      constant.getDecl()->getClangDecl());
 
   // Build the uncurried function type.
   if (innerExtInfo.isThrowing())
     extInfo = extInfo.withThrows(true, innerExtInfo.getThrownError());
   if (innerExtInfo.isAsync())
     extInfo = extInfo.withAsync(true);
+  // TODO: Merge outer and inner lifetime dependencies
+  if (innerExtInfo.getLifetimeDependencies().size() > 0) {
+    ASSERT(extInfo.getLifetimeDependencies().size() == 0 &&
+           "We only support uncurrying function types where at most one of the "
+           "inner and outer type has lifetime dependencies.");
+
+    // A C++ constructor's dependencies don't index its dropped metatype 'self'.
+    auto uncurriedLifetimes =
+        isCxxConstructor
+            ? innerExtInfo.getLifetimeDependencies()
+            : LifetimeDependenceInfo::uncurry(
+                  Context, innerExtInfo.getLifetimeDependencies(),
+                  /* numInnerParams */ inner.getParams().size(),
+                  /* numOuterParams */ curried.getParams().size());
+    extInfo = extInfo.withLifetimeDependencies(uncurriedLifetimes);
+  }
+  if (innerExtInfo.isCoroutine())
+    extInfo = extInfo.withCoroutine(true);
 
   // Distributed thunks are always `async throws`
   if (constant.isDistributedThunk()) {
@@ -5278,8 +5806,7 @@ TypeConverter::getLoweredFormalTypes(SILDeclRef constant,
 
   // If this is a C++ constructor, don't add the metatype "self" parameter
   // because we'll never use it and it will cause problems in IRGen.
-  if (isa_and_nonnull<clang::CXXConstructorDecl>(
-          constant.getDecl()->getClangDecl())) {
+  if (isCxxConstructor) {
     // But, make sure it is actually a metatype that we're not adding. If
     // changes to the self parameter are made in the future, this logic may
     // need to be updated.
@@ -5291,8 +5818,11 @@ TypeConverter::getLoweredFormalTypes(SILDeclRef constant,
   if (innerExtInfo.hasSendingResult())
     extInfo = extInfo.withSendingResult();
 
+  // FIXME: Bring the scopes bound by the curried function types, like
+  // `self`'s access, into the uncurried one.
   auto uncurried = CanAnyFunctionType::get(
-      genericSig, llvm::ArrayRef(bridgedParams), bridgedResultType, extInfo);
+      genericSig, llvm::ArrayRef(bridgedParams), llvm::ArrayRef(bridgedYields),
+      bridgedResultType, extInfo);
 
   return { bridgingFnPattern, uncurried };
 }
@@ -5462,6 +5992,9 @@ SILFunctionType::isABICompatibleWith(CanSILFunctionType other,
     return ABICompatibilityCheckResult::DifferentErrorResultConventions;
   }
 
+  // `nonisolated(nonsending)` can be safely added and removed
+  // because isolation parameter is implicit and doesn't affect ABI.
+  
   // @isolated(any) imposes an additional requirement on the context
   // storage and cannot be added.  It can safely be removed, however.
   if (other->hasErasedIsolation() && !hasErasedIsolation())

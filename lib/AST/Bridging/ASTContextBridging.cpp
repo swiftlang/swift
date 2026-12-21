@@ -15,6 +15,7 @@
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/ASTContextGlobalCache.h"
 #include "swift/AST/AvailabilitySpec.h"
+#include "swift/AST/SourceFile.h"
 #include "swift/Bridging/BasicSwift.h"
 
 using namespace swift;
@@ -33,6 +34,30 @@ Identifier BridgedASTContext__getIdentifier(BridgedASTContext cContext,
   return cContext.unbridged().getIdentifier(cStr.unbridged());
 }
 
+BridgedStringRef BridgedASTContext_aliasForAliasedRealModuleName(
+    BridgedASTContext cContext, Identifier name) {
+  auto &ctx = cContext.unbridged();
+  using Option = ASTContext::ModuleAliasLookupOption;
+  if (!ctx.getRealModuleName(name, Option::realNameFromAlias).empty())
+    return BridgedStringRef();
+  return ctx.getRealModuleName(name, Option::aliasFromRealName).str();
+}
+
+bool BridgedASTContext_allowsDollarIdentifierDecls(BridgedASTContext cContext,
+                                                   SourceLoc loc,
+                                                   BridgedDeclContext cDC) {
+  auto &ctx = cContext.unbridged();
+  if (ctx.LangOpts.EnableDollarIdentifiers)
+    return true;
+  if (auto *sf = cDC.unbridged()->getParentSourceFile())
+    if (sf->Kind == SourceFileKind::Interface)
+      return true;
+  if (loc.isInvalid())
+    return false;
+  auto bufferID = ctx.SourceMgr.findBufferContainingLoc(loc);
+  return ctx.SourceMgr.getGeneratedSourceInfo(bufferID) != nullptr;
+}
+
 Identifier BridgedASTContext_getDollarIdentifier(BridgedASTContext cContext,
                                                  size_t idx) {
   return cContext.unbridged().getDollarIdentifier(idx);
@@ -40,6 +65,15 @@ Identifier BridgedASTContext_getDollarIdentifier(BridgedASTContext cContext,
 
 BridgedLangOptions BridgedASTContext_langOpts(BridgedASTContext cContext) {
   return cContext.unbridged().LangOpts;
+}
+
+bool BridgedLangOptions_isLanguageModeAtLeast(BridgedLangOptions cLangOpts,
+                                              SwiftInt major, SwiftInt minor) {
+  for (auto mode : LanguageMode::allSupportedModes()) {
+    if (mode.version() == std::make_pair((unsigned)major, (unsigned)minor))
+      return cLangOpts.unbridged().isLanguageModeAtLeast(mode);
+  }
+  llvm_unreachable("not a supported language mode");
 }
 
 unsigned BridgedASTContext::getMajorLanguageVersion() const {
@@ -71,9 +105,14 @@ bool BridgedASTContext_canImport(BridgedASTContext cContext,
     version = llvm::VersionTuple(versionComponents[0], versionComponents[1],
                                  versionComponents[2]);
     break;
-  default:
+  case 4:
     version = llvm::VersionTuple(versionComponents[0], versionComponents[1],
                                  versionComponents[2], versionComponents[3]);
+    break;
+  default:
+    version = llvm::VersionTuple(versionComponents[0], versionComponents[1],
+                                 versionComponents[2], versionComponents[3],
+                                 versionComponents[4]);
     break;
   }
 
@@ -85,20 +124,67 @@ bool BridgedASTContext_canImport(BridgedASTContext cContext,
       versionKind == CanImportUnderlyingVersion);
 }
 
+bool BridgedASTContext_testCanImport(BridgedASTContext cContext,
+                                     BridgedStringRef importPath,
+                                     BridgedCanImportVersion versionKind,
+                                     const SwiftInt *_Nullable versionComponents,
+                                     SwiftInt numVersionComponents) {
+  llvm::VersionTuple version;
+  switch (numVersionComponents) {
+  case 0:
+    break;
+  case 1:
+    version = llvm::VersionTuple(versionComponents[0]);
+    break;
+  case 2:
+    version = llvm::VersionTuple(versionComponents[0], versionComponents[1]);
+    break;
+  case 3:
+    version = llvm::VersionTuple(versionComponents[0], versionComponents[1],
+                                 versionComponents[2]);
+    break;
+  case 4:
+    version = llvm::VersionTuple(versionComponents[0], versionComponents[1],
+                                 versionComponents[2], versionComponents[3]);
+    break;
+  default:
+    version = llvm::VersionTuple(versionComponents[0], versionComponents[1],
+                                 versionComponents[2], versionComponents[3],
+                                 versionComponents[4]);
+    break;
+  }
+
+  ImportPath::Module::Builder builder(cContext.unbridged(),
+                                      importPath.unbridged(), /*separator=*/'.',
+                                      SourceLoc());
+  return cContext.unbridged().testImportModule(
+      builder.get(), version, versionKind == CanImportUnderlyingVersion);
+}
+
 BridgedAvailabilityMacroMap BridgedASTContext::getAvailabilityMacroMap() const {
   return &unbridged().getAvailabilityMacroMap();
 }
 
 void *BridgedASTContext_staticBuildConfiguration(BridgedASTContext cContext) {
   ASTContext &ctx = cContext.unbridged();
-  void *staticBuildConfiguration = ctx.getGlobalCache().StaticBuildConfiguration;
-  if (!staticBuildConfiguration) {
-    staticBuildConfiguration =
+  auto &cache = ctx.getGlobalCache();
+  if (!cache.StaticBuildConfiguration) {
+    if (!cache.StaticBuildConfigurationCleanupRegistered) {
+      ctx.addCleanup([&cache] {
+        swift_Basic_freeStaticBuildConfiguration(
+            cache.StaticBuildConfiguration);
+      });
+      cache.StaticBuildConfigurationCleanupRegistered = true;
+    }
+    cache.StaticBuildConfiguration =
         swift_Basic_createStaticBuildConfiguration(ctx.LangOpts);
-    ctx.addCleanup([staticBuildConfiguration] {
-      swift_Basic_freeStaticBuildConfiguration(staticBuildConfiguration);
-    });
   }
 
-  return staticBuildConfiguration;
+  return cache.StaticBuildConfiguration;
+}
+
+void ASTContext::invalidateStaticBuildConfiguration() {
+  auto &cache = getGlobalCache();
+  swift_Basic_freeStaticBuildConfiguration(cache.StaticBuildConfiguration);
+  cache.StaticBuildConfiguration = nullptr;
 }

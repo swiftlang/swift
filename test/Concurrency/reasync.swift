@@ -13,11 +13,11 @@ func reasyncRethrowsFunction(_: () async throws -> ()) reasync rethrows {}
 func rethrowsReasyncFunction(_: () async throws -> ()) rethrows reasync {}
 // expected-error@-1 {{'reasync' must precede 'rethrows'}}{{65-73=}}{{56-56=reasync }}
 
-func asyncReasyncFunction(_: () async throws -> ()) async reasync {}
-// expected-error@-1 {{'reasync' has already been specified}}{{59-67=}}
+func asyncReasyncFunction(_: () async throws -> ()) async reasync {} // expected-astgen-note {{'async' declared here}}
+// expected-cparser-error@-1 {{'reasync' has already been specified}}{{59-67=}} expected-astgen-error@-1 {{'reasync' conflicts with 'async'}}
 
 func reasyncParam(_: () reasync -> ()) {}
-// expected-error@-1 {{only function declarations may be marked 'reasync'; did you mean 'async'?}}{{25-32=async}}
+// expected-cparser-error@-1 {{only function declarations may be marked 'reasync'; did you mean 'async'?}}{{25-32=async}} expected-astgen-error@-1 {{expected async specifier; did you mean 'async'?}}
 
 //// Invalid cases
 
@@ -160,4 +160,22 @@ func callReasyncWithAutoclosure4(_: () async -> ()) reasync {
 
     _ = await x
   }
+}
+
+//// consuming parameters
+
+func reasyncConsuming(_ body: consuming @escaping () async -> ()) reasync {
+  await body()
+}
+
+func reasyncConsumingReassigned(
+  _ body: consuming @escaping () async -> ()
+) reasync {
+// expected-note@-3 {{add 'async' to function 'reasyncConsumingReassigned' to make it asynchronous}}
+  body = { await Task.yield() }
+  await body() // expected-error {{'async' call in a function that does not support concurrency}}
+}
+
+func callReasyncConsuming() {
+  reasyncConsuming {}
 }

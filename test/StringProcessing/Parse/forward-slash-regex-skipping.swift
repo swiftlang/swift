@@ -1,6 +1,6 @@
-// RUN: %target-typecheck-verify-swift -enable-bare-slash-regex -disable-availability-checking -experimental-skip-all-function-bodies
-// RUN: %target-typecheck-verify-swift -enable-bare-slash-regex -disable-availability-checking -experimental-skip-non-inlinable-function-bodies-without-types
-// RUN: %target-typecheck-verify-swift -enable-bare-slash-regex -disable-availability-checking -experimental-skip-non-inlinable-function-bodies
+// RUN: %target-typecheck-verify-swift -enable-bare-slash-regex -target %target-swift-5.7-abi-triple -experimental-skip-all-function-bodies
+// RUN: %target-typecheck-verify-swift -enable-bare-slash-regex -target %target-swift-5.7-abi-triple -experimental-skip-non-inlinable-function-bodies-without-types
+// RUN: %target-typecheck-verify-swift -enable-bare-slash-regex -target %target-swift-5.7-abi-triple -experimental-skip-non-inlinable-function-bodies
 
 // REQUIRES: swift_swift_parser
 
@@ -94,7 +94,7 @@ func z() { _ = /]/ }
 func a1() { _ = /:/ }
 func a2() { _ = /;/ }
 func a3() { _ = /)/ }
-func a4() { _ = / / } // expected-error {{regex literal may not start with space; add backslash to escape}}
+func a4() { _ = / / } // expected-cparser-error {{regex literal may not start with space; add backslash to escape}}
 func a5() { _ = /\ / }
 
 prefix operator /

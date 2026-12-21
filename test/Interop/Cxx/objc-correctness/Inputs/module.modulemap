@@ -49,3 +49,19 @@ module CxxForeignRef {
   header "cxx-frt.h"
   requires cplusplus
 }
+
+module ObjCAsyncNonTrivialCxx {
+  header "objc-async-completion-handler-non-trivial.h"
+  requires objc
+  requires cplusplus
+}
+
+module CFReturnsRetained {
+  header "cf-returns-retained.h"
+  requires cplusplus
+}
+
+module CFInheritedMembers {
+  header "cf-inherited-members.h"
+  requires cplusplus
+}

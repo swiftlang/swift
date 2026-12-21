@@ -12,12 +12,12 @@
 
 #include "swift/IDE/ArgumentCompletion.h"
 #include "swift/AST/Types.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/IDE/CodeCompletion.h"
 #include "swift/IDE/CompletionLookup.h"
 #include "swift/IDE/SelectedOverloadInfo.h"
 #include "swift/IDE/SignatureHelp.h"
 #include "swift/Sema/ConstraintSystem.h"
+#include "swift/Sema/TypeVariableType.h"
 #include "swift/Sema/IDETypeChecking.h"
 
 using namespace swift;

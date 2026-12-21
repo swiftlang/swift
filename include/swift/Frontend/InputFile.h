@@ -18,7 +18,6 @@
 #include "swift/Basic/SupplementaryOutputPaths.h"
 #include "llvm/ADT/PointerIntPair.h"
 #include "llvm/Support/MemoryBuffer.h"
-#include "llvm/Support/Path.h"
 #include <string>
 
 namespace swift {
@@ -57,8 +56,7 @@ public:
   InputFile(StringRef name, bool isPrimary,
             llvm::MemoryBuffer *buffer = nullptr)
       : InputFile(name, isPrimary, buffer,
-                  file_types::lookupTypeForExtension(
-                      llvm::sys::path::extension(name))) {}
+                  file_types::lookupTypeFromFilename(name)) {}
 
   /// Constructs an input file from the provided data.
   InputFile(StringRef name, bool isPrimary, llvm::MemoryBuffer *buffer,
@@ -136,9 +134,12 @@ public:
   StringRef getFineModuleTracePath() const {
     return getPrimarySpecificPaths().SupplementaryOutputs.FineModuleTracePath;
   }
-  StringRef getSerializedDiagnosticsPath() const {
+  StringRef getLLVMBitcodeDiagnosticsPath() const {
     return getPrimarySpecificPaths().SupplementaryOutputs
-        .SerializedDiagnosticsPath;
+        .LLVMBitcodeDiagnosticsPath;
+  }
+  StringRef getSARIFDiagnosticsPath() const {
+    return getPrimarySpecificPaths().SupplementaryOutputs.SARIFDiagnosticsPath;
   }
   StringRef getFixItsOutputPath() const {
     return getPrimarySpecificPaths().SupplementaryOutputs.FixItsOutputPath;

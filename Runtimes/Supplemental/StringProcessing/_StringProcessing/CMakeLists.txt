@@ -42,6 +42,7 @@ add_library(swift_StringProcessing
   Regex/Core.swift
   Regex/ASTConversion.swift
   Regex/DSLTree.swift
+  Regex/DSLList.swift
   Regex/AnyRegexOutput.swift
   LiteralPrinter.swift
   MatchingOptions.swift
@@ -62,7 +63,10 @@ add_library(swift_StringProcessing
   Engine/Metrics.swift
   Engine/MECapture.swift
   ByteCodeGen.swift
+  ByteCodeGen+DSLList.swift
+  Optimizations/AutoPossessification.swift
   Utility/AsciiBitset.swift
+  Utility/AtomicCounter.swift
   Utility/Traced.swift
   Utility/TypedIndex.swift
   Utility/Misc.swift
@@ -70,6 +74,7 @@ add_library(swift_StringProcessing
   Utility/Protocols.swift
   Utility/TypeVerification.swift
   Utility/RegexFactory.swift
+  Utility/UndoableArray.swift
   Utility/ASTBuilder.swift)
 
 set_target_properties(swift_StringProcessing PROPERTIES

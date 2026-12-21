@@ -1,6 +1,6 @@
 // RUN: %empty-directory(%t)
 
-// RUN: %target-build-swift %s -parse-as-library -o %t/async_task_priority
+// RUN: %target-build-swift %s -import-objc-header %S/Inputs/has-dispatch-private.h -parse-as-library -o %t/async_task_priority
 // RUN: %target-codesign %t/async_task_priority
 // RUN: %target-run %t/async_task_priority
 
@@ -26,13 +26,20 @@ import Darwin
 @preconcurrency import Dispatch
 import StdlibUnittest
 
-@available(SwiftStdlib 5.9, *)
+@available(SwiftStdlib 6.2, *)
 func loopUntil(priority: TaskPriority) async {
   var currentPriority = Task.currentPriority
+  let loopCountBase = 60
+  var loopCountRemaining = loopCountBase
   while (currentPriority != priority) {
     print("Current priority = \(currentPriority) != \(priority)")
-    await Task.sleep(1_000_000)
+    try? await Task.sleep(for: .seconds(1)) // if changing this, change the fatalError message
+    loopCountRemaining -= 1
     currentPriority = Task.currentPriority
+
+    if loopCountRemaining < 1 {
+      fatalError("Did not reach expected priority \(priority) within: \(loopCountBase) seconds")
+    }
   }
 }
 
@@ -40,7 +47,7 @@ func print(_ s: String = "") {
   fputs("\(s)\n", stderr)
 }
 
-@available(SwiftStdlib 5.9, *)
+@available(SwiftStdlib 6.2, *)
 func expectedBasePri(priority: TaskPriority) -> TaskPriority {
   let basePri = Task.basePriority!
   print("Testing basePri matching expected pri - \(basePri) == \(priority)")
@@ -56,7 +63,7 @@ func expectedBasePri(priority: TaskPriority) -> TaskPriority {
   return basePri
 }
 
-@available(SwiftStdlib 5.9, *)
+@available(SwiftStdlib 6.2, *)
 func expectedEscalatedPri(priority: TaskPriority) -> TaskPriority {
   let curPri = Task.currentPriority
   print("Testing escalated matching expected pri - \(curPri) == \(priority)")
@@ -65,19 +72,19 @@ func expectedEscalatedPri(priority: TaskPriority) -> TaskPriority {
   return curPri
 }
 
-@available(SwiftStdlib 5.9, *)
+@available(SwiftStdlib 6.2, *)
 func testNestedTaskPriority(basePri: TaskPriority, curPri: TaskPriority) async {
     let _ = expectedBasePri(priority: basePri)
     let _ = expectedEscalatedPri(priority: curPri)
 }
 
-@available(SwiftStdlib 5.9, *)
+@available(SwiftStdlib 6.2, *)
 func childTaskWaitingForEscalation(sem: DispatchSemaphore, basePri: TaskPriority, curPri : TaskPriority) async {
     sem.wait() /* Wait to be escalated */
     let _ = await testNestedTaskPriority(basePri: basePri, curPri: curPri)
 }
 
-@available(SwiftStdlib 5.9, *)
+@available(SwiftStdlib 6.2, *)
 actor Test {
   private var value = 0
   init() { }
@@ -106,7 +113,7 @@ actor Test {
     let top_level = Task.detached { /* To detach from main actor when running work */
 
       let tests = TestSuite("Task Priority manipulations")
-      if #available(SwiftStdlib 5.9, *) {
+      if #available(SwiftStdlib 6.2, *) {
 
         tests.test("Basic escalation test when task is running") {
             let parentPri = Task.currentPriority
@@ -117,8 +124,8 @@ actor Test {
 
                 // Wait until task is running before asking to be escalated
                 sem.signal()
-                sleep(1)
 
+                await loopUntil(priority: parentPri) /* Suspend task until it is escalated */
                 let _ = expectedEscalatedPri(priority: parentPri)
             }
 
@@ -249,23 +256,34 @@ actor Test {
           // After task2 has suspended waiting for task1,
           // escalating task2 should cause task1 to escalate
 
+          // Semaphore to signal when task1 has observed the escalation
+          let task1ObservedEscalation = DispatchSemaphore(value: 0)
+
+          let semaphoreTimeout = Task {
+            try? await Task.sleep(for: .seconds(10))
+            task1ObservedEscalation.signal() // this signals and "unhangs" the test waiting on the semaphore (would fail then though)
+          }
+          _ = semaphoreTimeout
+
           let task1 = Task.detached(priority: task1Pri) {
-            // Wait until task2 has blocked on task1 and escalated it
-            sleep(1)
+            await loopUntil(priority: task2Pri)
             _ = expectedEscalatedPri(priority: task2Pri)
 
             // Wait until task2 itself has been escalated
-            sleep(5)
+            await loopUntil(priority: parentPri)
             _ = expectedEscalatedPri(priority: parentPri)
+
+            // Signal that we've observed the first escalation
+            task1ObservedEscalation.signal()
           }
 
+          // This will escalate task1
           let task2 = Task.detached(priority: task2Pri) {
             await task1.value
           }
 
-          // Wait for task2 and task1 to run and for task2 to now block on
-          // task1
-          sleep(3)
+          // Wait for task2 and task1 to run and for task2 to now block on task1
+          task1ObservedEscalation.wait()
 
           await task2.value
         }
@@ -322,8 +340,10 @@ actor Test {
           await task2.value // Escalate task2 which should be queued behind task1 on the actor
         }
 
-        // This test will only work properly if Dispatch supports lowering the base priority of a thread
-        if #available(macOS 9998, iOS 9998, tvOS 9998, watchOS 9998, *) {
+        // This test will only work properly if Dispatch supports lowering the base priority of a thread rdar://88155873
+        // If we don't have swift_concurrency_private.h then the runtime doesn't have
+        // full priority escalation, so don't try to test it.
+        if #available(macOS 9998, iOS 9998, tvOS 9998, watchOS 9998, *), HasSwiftConcurrencyPrivateHeader() != 0 {
           tests.test("Task escalation doesn't impact qos_class_self") {
             let task = Task(priority: .utility) {
               let initialQos = DispatchQoS(
@@ -357,6 +377,46 @@ actor Test {
             }
 
             await task.value
+          }
+        }
+
+        // Requires escalatePriority
+        // If we don't have swift_concurrency_private.h then the runtime doesn't have
+        // full priority escalation, so don't try to test it.
+        if #available(SwiftStdlib 6.2, *), HasSwiftConcurrencyPrivateHeader() != 0 {
+          // Test that Task stealers are able to escalate a Task which is enqueued but not yet running rdar://160967177
+          tests.test("Tasks can be escalated even if they are enqueued but not yet running") {
+            // If there are ncpu tasks of a given priority,
+            // new tasks of that priority that are enqueued
+            // will not run but tasks of a higher priority will
+            var cpuMib: [Int32] = [CTL_HW, HW_NCPU]
+            var cpuCount: Int32 = 0
+            var cpuCountSize = MemoryLayout<Int32>.size
+            sysctl(&cpuMib, 2, &cpuCount, &cpuCountSize, nil, 0)
+
+            let semaphore = DispatchSemaphore(value: 0)
+            for _ in 1 ... cpuCount {
+              Task.detached(priority: .utility) {
+                // DispatchSemaphore.wait() is correctly attributed as
+                // not available in async functions so we have to wrap
+                // the call in a synchronous closure to bypass the error
+                {semaphore.wait()}()
+              }
+            }
+
+            var finished = DispatchSemaphore(value: 0)
+            let nextTask = Task.detached(priority: .utility) {
+              finished.signal()
+            }
+            // This additional Task shouldn't be able to run
+            assert({ finished.wait(timeout: DispatchTime.now() + DispatchTimeInterval.milliseconds(100))}() == .timedOut)
+            nextTask.escalatePriority(to: .userInitiated)
+            // Now that the Task has been escalated, it should be successfully run
+            assert({ finished.wait(timeout: DispatchTime.now() + DispatchTimeInterval.milliseconds(100))}() == .success)
+            // Signal the remaining Tasks so that they can complete and unblock the queue
+            for _ in 1 ... cpuCount {
+              semaphore.signal()
+            }
           }
         }
       }

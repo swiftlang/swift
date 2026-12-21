@@ -11,7 +11,6 @@
 //===----------------------------------------------------------------------===//
 
 #include "swift/IDE/CodeCompletionCache.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/Cache.h"
 #include "swift/Basic/StringExtras.h"
 #include "llvm/ADT/APInt.h"
@@ -499,9 +498,11 @@ static std::string getName(StringRef cacheDirectory,
     OSS << "-" << component;
 
   // name-<hash of module filename>
-  auto hash = llvm::hash_value(K.ModuleFilename);
+  auto hasher = StableHasher::defaultHasher();
+  hasher.combine(K.ModuleFilename);
+  auto words = std::move(hasher).finalize();
   SmallString<16> hashStr;
-  llvm::APInt(64, uint64_t(hash)).toStringUnsigned(hashStr, /*Radix*/ 36);
+  llvm::APInt(64, words.first).toStringUnsigned(hashStr, /*Radix*/ 36);
   OSS << "-" << hashStr << ".completions";
 
   return std::string(name.str());
@@ -533,9 +534,10 @@ std::error_code OnDiskCodeCompletionCache::set(const Key &K, ValueRefCntPtr V) {
   std::string name = getName(cacheDirectory, K);
 
   // Create a temporary file to write the results into.
-  SmallString<128> tmpName(name + "-%%%%%%");
+  SmallString<128> tmpName;
   int tmpFD;
-  if (auto err = llvm::sys::fs::createUniqueFile(tmpName.str(), tmpFD, tmpName))
+  if (auto err = llvm::sys::fs::createUniqueFile(Twine(name) + "-%%%%%%",
+                                                 tmpFD, tmpName))
     return err;
 
   // Write the contents of the buffer.

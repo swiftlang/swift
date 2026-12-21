@@ -158,7 +158,7 @@ func testOverloading(name: String) {
 
   _ = overloadedTuplify(true) { cond in
     if cond {
-      print(\"hello") // expected-error {{invalid component of Swift key path}}
+      print(\"hello") // expected-cparser-error {{invalid component of Swift key path}} expected-astgen-error {{expected root in key path}} expected-astgen-error {{unexpected code '"hello"' in function call}}
     }
   }
 
@@ -669,15 +669,15 @@ struct MyView {
 
   @TupleBuilder var invalidSwitchOne: some P {
     switch Optional.some(1) {
-    case . // expected-error {{expected ':' after 'case'}}
-    } // expected-error {{expected identifier after '.' expression}}
+    case . // expected-cparser-error {{expected ':' after 'case'}} expected-astgen-error {{expected name in member access}} expected-astgen-error {{expected ':' in switch case}}
+    } // expected-cparser-error {{expected identifier after '.' expression}}
   }
 
   @TupleBuilder var invalidSwitchMultiple: some P {
     switch Optional.some(1) {
     case .none: // expected-error {{'case' label in a 'switch' must have at least one executable statement}}
-    case . // expected-error {{expected ':' after 'case'}}
-    } // expected-error {{expected identifier after '.' expression}}
+    case . // expected-cparser-error {{expected ':' after 'case'}} expected-astgen-error {{expected name in member access}} expected-astgen-error {{expected ':' in switch case}}
+    } // expected-cparser-error {{expected identifier after '.' expression}}
   }
 
   @TupleBuilder var invalidCaseWithoutDot: some P {
@@ -745,7 +745,7 @@ struct TuplifiedStructWithInvalidClosure {
   @TupleBuilder var errorsDiagnosedByParser: some Any {
     if let _ = condition {
       tuplify { _ in // expected-error {{missing argument for parameter #1 in call}}
-        self. // expected-error {{expected member name following '.'}}
+        self. // expected-cparser-error {{expected member name following '.'}} expected-astgen-error {{expected name in member access}}
       }
       42
     }
@@ -754,7 +754,7 @@ struct TuplifiedStructWithInvalidClosure {
   @TupleBuilder var nestedErrorsDiagnosedByParser: some Any {
     tuplify(true) { _ in
       tuplify { _ in // expected-error {{missing argument for parameter #1 in call}}
-        self. // expected-error {{expected member name following '.'}}
+        self. // expected-cparser-error {{expected member name following '.'}} expected-astgen-error {{expected name in member access}}
       }
       42
     }
@@ -1076,6 +1076,52 @@ func testNoDuplicateStmtDiags() {
       x
     } else {
       1
+    }
+  }
+}
+
+func testInvalidTransforDoesntHideConversionFailure() {
+  @resultBuilder
+  struct BuilderA {
+    static func buildBlock<T>(_ v1: T) -> T { v1 }
+    static func buildBlock<T, U>(_ v1: T, _ v2: U) -> (T, U) { (v1, v2) }
+  }
+
+  func fn(@BuilderA a: () -> Void) {}
+  func fn(@BuilderA b: () -> Void) {}
+  func fn(_: () -> Void) {}
+
+  func test(_: Int) {}
+
+  fn {
+    if true {
+      return
+    }
+
+    test("") // expected-error {{cannot convert value of type 'String' to expected argument type 'Int'}}
+  }
+
+  fn {
+    if true {
+      0
+    }
+
+    test("") // expected-error {{cannot convert value of type 'String' to expected argument type 'Int'}}
+  }
+}
+
+func testInvalidPatternInResultBuilderBody() {
+  @resultBuilder struct Builder {
+    static func buildBlock() -> Int { 0 }
+  }
+
+  struct Test {
+    @Builder func invalidA() -> Int {
+      let a // expected-error {{type annotation missing in pattern}}
+    }
+
+    @Builder var invalidB: Int {
+      @Invalid var b // expected-error {{type annotation missing in pattern}}
     }
   }
 }

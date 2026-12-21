@@ -128,8 +128,8 @@ protocol NoKeywordProtocol {
 }
 
 func testInvalidKeywordCall(x: NoKeyword, y: NoKeywordProtocol & AnyObject) {
-  x(a: 1, b: 2) // expected-error {{'@dynamicCallable' type 'NoKeyword' cannot be applied with keyword arguments; missing 'dynamicCall(withKeywordArguments:)' method}} {{documentation-file=dynamic-callable-requirements}}
-  y(a: 1, b: 2) // expected-error {{'@dynamicCallable' type 'any NoKeywordProtocol & AnyObject' cannot be applied with keyword arguments; missing 'dynamicCall(withKeywordArguments:)' method}} {{documentation-file=dynamic-callable-requirements}}
+  x(a: 1, b: 2) // expected-error {{'@dynamicCallable' type 'NoKeyword' cannot be applied with keyword arguments; missing 'dynamicallyCall(withKeywordArguments:)' method}} {{documentation-file=dynamic-callable-requirements}}
+  y(a: 1, b: 2) // expected-error {{'@dynamicCallable' type 'any NoKeywordProtocol & AnyObject' cannot be applied with keyword arguments; missing 'dynamicallyCall(withKeywordArguments:)' method}} {{documentation-file=dynamic-callable-requirements}}
 }
 
 // expected-error @+1 {{'@dynamicCallable' attribute cannot be applied to this declaration}}
@@ -551,3 +551,17 @@ func testProtocolComposition(_ x: P & Q, _ y: Q & R) {
   y(0, 1)
   y("a", "b")
 }
+
+//===----------------------------------------------------------------------===//
+// Overloading
+//===----------------------------------------------------------------------===//
+
+func overloadedFnDynamicCallable(_: Int) -> () -> Callable {
+  return { Callable() }
+}
+
+func overloadedFnDynamicCallable(_: String) -> () -> Callable {
+  return { Callable() }
+}
+
+_ = overloadedFnDynamicCallable(0)()()

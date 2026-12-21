@@ -1,3 +1,4 @@
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values %s
 // RUN: %target-swift-emit-silgen %s | %FileCheck --check-prefix=CHECK --check-prefix=NONRESILIENT %s
 // RUN: %target-swift-emit-silgen -enable-library-evolution %s | %FileCheck --check-prefix=CHECK --check-prefix=RESILIENT %s
 // RUN: %target-swift-emit-silgen -enable-private-imports %s | %FileCheck --check-prefix=PRIVATEIMPORTS %s
@@ -167,4 +168,43 @@ extension Array where Element == Foo {
       }
     }
   }
+}
+
+
+public struct StaticInExtensionStruct {}
+
+public extension StaticInExtensionStruct {
+  // CHECK-LABEL: sil_property #StaticInExtensionStruct.staticLet ()
+  static let staticLet = "hello"
+
+  // NONRESILIENT-LABEL: sil_property #StaticInExtensionStruct.staticVar ()
+  // PRIVATEIMPORTS-LABEL: sil_property #StaticInExtensionStruct.staticVar ()
+  // RESILIENT-LABEL: sil_property #StaticInExtensionStruct.staticVar (settable_property
+  static var staticVar = "hello"
+}
+
+public enum StaticInExtensionEnum {}
+
+public extension StaticInExtensionEnum {
+  // CHECK-LABEL: sil_property #StaticInExtensionEnum.staticLet ()
+  static let staticLet = "hello"
+
+  // NONRESILIENT-LABEL: sil_property #StaticInExtensionEnum.staticVar ()
+  // PRIVATEIMPORTS-LABEL: sil_property #StaticInExtensionEnum.staticVar ()
+  // RESILIENT-LABEL: sil_property #StaticInExtensionEnum.staticVar (settable_property
+  static var staticVar = "hello"
+}
+
+public struct StaticInConcreteExtension<Base> {}
+
+public struct ConcreteBase {}
+
+public extension StaticInConcreteExtension where Base == ConcreteBase {
+  // CHECK-LABEL: sil_property #StaticInConcreteExtension.staticLet<τ_0_0 where τ_0_0 == ConcreteBase> ()
+  static let staticLet = "hello"
+
+  // NONRESILIENT-LABEL: sil_property #StaticInConcreteExtension.staticVar<τ_0_0 where τ_0_0 == ConcreteBase> ()
+  // PRIVATEIMPORTS-LABEL: sil_property #StaticInConcreteExtension.staticVar<τ_0_0 where τ_0_0 == ConcreteBase> ()
+  // RESILIENT-LABEL: sil_property #StaticInConcreteExtension.staticVar<τ_0_0 where τ_0_0 == ConcreteBase> (settable_property
+  static var staticVar = "hello"
 }

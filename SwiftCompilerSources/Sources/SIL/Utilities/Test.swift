@@ -56,7 +56,6 @@
 // 1) A test test/SILOptimizer/interesting_functionality_unit.sil runs the
 //    TestRunner pass:
 //     // RUN: %target-sil-opt -test-runner %s -o /dev/null 2>&1 | %FileCheck %s
-//     // REQUIRES: swift_in_compiler
 // 2) A function in interesting_functionality_unit.sil contains the
 //    specify_test instruction.
 //      sil @f : $() -> () {
@@ -143,17 +142,28 @@ public func registerTests() {
   registerTests(
     parseTestSpecificationTest,
     basicBlockTest,
+    postOrderBlocksTest,
+    instructionIndexTest,
     instructionIterationTest,
+    instructionWorklistTest,
     smallProjectionPathTest,
+    fieldIndexTrieTest,
     getAccessBaseTest,
     accessPathTest,
     updateBorrowedFromTest,
+    replacePhisWithIncomingValuesTest,
     borrowIntroducersTest,
     enclosingValuesTest,
+    ssaUpdaterTest,
+    instructionBasedSSAUpdaterTest,
     forwardingDefUseTest,
     forwardingUseDefTest,
     rangeTest,
-    addressableTest
+    addressableTest,
+    addressDefUseWalkerTest,
+    addressUseDefWalkerTest,
+    valueDefUseWalkerTest,
+    valueUseDefWalkerTest
   )
 
   registerTestThunk(testThunk)
@@ -254,4 +264,16 @@ let parseTestSpecificationTest = Test("test_specification_parsing") { function, 
       fatalError("unknown field type was expected?!");
     }
   }
+}
+
+/// Returns the value of the `-mutation-test` option (zero if not specified).
+///
+/// This is used by the mutation-tester utility in `utils/swift-dev-utils`, which instruments
+/// SwiftCompilerSources with conditional mutations like
+/// ```
+///   if (mutationTest() == 17 ? (!(x)) : (x)) {
+/// ```
+/// Don't use it for any other purpose.
+public func mutationTest() -> Int {
+  return getMutationTestValue()
 }

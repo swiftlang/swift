@@ -30,12 +30,12 @@ using namespace constraints;
 
 Constraint::Constraint(ConstraintKind kind, ArrayRef<Constraint *> constraints,
                        bool isIsolated, ConstraintLocator *locator,
-                       SmallPtrSetImpl<TypeVariableType *> &typeVars)
-    : Kind(kind), NumTypeVariables(typeVars.size()),
-      HasFix(false), HasDeclContext(false), HasRestriction(false),
-      IsActive(false), IsDisabled(false), IsDisabledForPerformance(false),
-      RememberChoice(false), IsFavored(false), IsIsolated(isIsolated),
-      Nested(constraints), Locator(locator) {
+                       ArrayRef<TypeVariableType *> typeVars)
+    : Kind(kind), NumTypeVariables(typeVars.size()), HasFix(false),
+      HasDeclContext(false), HasRestriction(false), IsActive(false),
+      IsDisabled(false), IsDisabledForPerformance(false), RememberChoice(false),
+      IsFavored(false), IsIsolated(isIsolated), Nested(constraints),
+      Locator(locator) {
   assert(kind == ConstraintKind::Disjunction ||
          kind == ConstraintKind::Conjunction);
 
@@ -50,17 +50,18 @@ Constraint::Constraint(ConstraintKind kind, ArrayRef<Constraint *> constraints,
 }
 
 static bool isAdmissibleType(Type type) {
+  // FIXME: We should also reject placeholders here but they can currently leak
+  // into constraint system.
   return !type->hasUnboundGenericType() && !type->hasTypeParameter();
 }
 
 Constraint::Constraint(ConstraintKind Kind, Type First, Type Second,
                        ConstraintLocator *locator,
-                       SmallPtrSetImpl<TypeVariableType *> &typeVars)
-    : Kind(Kind), NumTypeVariables(typeVars.size()),
-      HasFix(false), HasDeclContext(false), HasRestriction(false),
-      IsActive(false), IsDisabled(false), IsDisabledForPerformance(false),
-      RememberChoice(false), IsFavored(false), IsIsolated(false),
-      Types{First, Second, Type()},
+                       ArrayRef<TypeVariableType *> typeVars)
+    : Kind(Kind), NumTypeVariables(typeVars.size()), HasFix(false),
+      HasDeclContext(false), HasRestriction(false), IsActive(false),
+      IsDisabled(false), IsDisabledForPerformance(false), RememberChoice(false),
+      IsFavored(false), IsIsolated(false), Types{First, Second, Type()},
       Locator(locator) {
   ASSERT(isAdmissibleType(First));
   ASSERT(isAdmissibleType(Second));
@@ -83,7 +84,9 @@ Constraint::Constraint(ConstraintKind Kind, Type First, Type Second,
   case ConstraintKind::CheckedCast:
   case ConstraintKind::DynamicTypeOf:
   case ConstraintKind::EscapableFunctionOf:
+  case ConstraintKind::DeinitableFunctionOf:
   case ConstraintKind::OpenedExistentialOf:
+  case ConstraintKind::ForEachElement:
   case ConstraintKind::OptionalObject:
   case ConstraintKind::OneWayEqual:
   case ConstraintKind::UnresolvedMemberChainBase:
@@ -103,7 +106,6 @@ Constraint::Constraint(ConstraintKind Kind, Type First, Type Second,
 
   case ConstraintKind::ValueMember:
   case ConstraintKind::UnresolvedValueMember:
-  case ConstraintKind::ValueWitness:
     llvm_unreachable("Wrong constructor for member constraint");
 
   case ConstraintKind::Defaultable:
@@ -137,12 +139,11 @@ Constraint::Constraint(ConstraintKind Kind, Type First, Type Second,
 
 Constraint::Constraint(ConstraintKind Kind, Type First, Type Second, Type Third,
                        ConstraintLocator *locator,
-                       SmallPtrSetImpl<TypeVariableType *> &typeVars)
-    : Kind(Kind), NumTypeVariables(typeVars.size()),
-      HasFix(false), HasDeclContext(false), HasRestriction(false),
-      IsActive(false), IsDisabled(false), IsDisabledForPerformance(false),
-      RememberChoice(false), IsFavored(false), IsIsolated(false),
-      Types{First, Second, Third},
+                       ArrayRef<TypeVariableType *> typeVars)
+    : Kind(Kind), NumTypeVariables(typeVars.size()), HasFix(false),
+      HasDeclContext(false), HasRestriction(false), IsActive(false),
+      IsDisabled(false), IsDisabledForPerformance(false), RememberChoice(false),
+      IsFavored(false), IsIsolated(false), Types{First, Second, Third},
       Locator(locator) {
   ASSERT(isAdmissibleType(First));
   ASSERT(isAdmissibleType(Second));
@@ -166,12 +167,13 @@ Constraint::Constraint(ConstraintKind Kind, Type First, Type Second, Type Third,
   case ConstraintKind::CheckedCast:
   case ConstraintKind::DynamicTypeOf:
   case ConstraintKind::EscapableFunctionOf:
+  case ConstraintKind::DeinitableFunctionOf:
   case ConstraintKind::OpenedExistentialOf:
+  case ConstraintKind::ForEachElement:
   case ConstraintKind::OptionalObject:
   case ConstraintKind::ApplicableFunction:
   case ConstraintKind::DynamicCallableApplicableFunction:
   case ConstraintKind::ValueMember:
-  case ConstraintKind::ValueWitness:
   case ConstraintKind::UnresolvedValueMember:
   case ConstraintKind::Defaultable:
   case ConstraintKind::BindOverload:
@@ -204,12 +206,11 @@ Constraint::Constraint(ConstraintKind kind, Type first, Type second,
                        DeclNameRef member, DeclContext *useDC,
                        FunctionRefInfo functionRefInfo,
                        ConstraintLocator *locator,
-                       SmallPtrSetImpl<TypeVariableType *> &typeVars)
-    : Kind(kind), NumTypeVariables(typeVars.size()),
-      HasFix(false), HasDeclContext(true), HasRestriction(false),
-      IsActive(false), IsDisabled(false), IsDisabledForPerformance(false),
-      RememberChoice(false), IsFavored(false), IsIsolated(false),
-      Member{first, second, {member}},
+                       ArrayRef<TypeVariableType *> typeVars)
+    : Kind(kind), NumTypeVariables(typeVars.size()), HasFix(false),
+      HasDeclContext(true), HasRestriction(false), IsActive(false),
+      IsDisabled(false), IsDisabledForPerformance(false), RememberChoice(false),
+      IsFavored(false), IsIsolated(false), Member{first, second, {member}},
       Locator(locator) {
   assert(kind == ConstraintKind::ValueMember ||
          kind == ConstraintKind::UnresolvedValueMember);
@@ -222,39 +223,16 @@ Constraint::Constraint(ConstraintKind kind, Type first, Type second,
   *getTrailingObjects<DeclContext *>() = useDC;
 }
 
-Constraint::Constraint(ConstraintKind kind, Type first, Type second,
-                       ValueDecl *requirement, DeclContext *useDC,
-                       FunctionRefInfo functionRefInfo,
-                       ConstraintLocator *locator,
-                       SmallPtrSetImpl<TypeVariableType *> &typeVars)
-    : Kind(kind), NumTypeVariables(typeVars.size()),
-      HasFix(false), HasDeclContext(true), HasRestriction(false),
-      IsActive(false), IsDisabled(false), IsDisabledForPerformance(false),
-      RememberChoice(false), IsFavored(false), IsIsolated(false),
-      Locator(locator) {
-  Member.First = first;
-  Member.Second = second;
-  Member.Member.Ref = requirement;
-  TheFunctionRefInfo = functionRefInfo.getOpaqueValue();
-
-  assert(kind == ConstraintKind::ValueWitness);
-  assert(getFunctionRefInfo() == functionRefInfo);
-  assert(requirement && "Value witness constraint has no requirement");
-  assert(useDC && "Member constraint has no use DC");
-
-  std::copy(typeVars.begin(), typeVars.end(), getTypeVariablesBuffer().begin());
-  *getTrailingObjects<DeclContext *>() = useDC;
-}
-
 Constraint::Constraint(Type type, OverloadChoice choice,
-                       DeclContext *useDC,
+                       Type effectiveOverloadType, DeclContext *useDC,
                        ConstraintFix *fix, ConstraintLocator *locator,
-                       SmallPtrSetImpl<TypeVariableType *> &typeVars)
+                       ArrayRef<TypeVariableType *> typeVars)
     : Kind(ConstraintKind::BindOverload), NumTypeVariables(typeVars.size()),
       HasFix(fix != nullptr), HasDeclContext(true), HasRestriction(false),
       IsActive(false), IsDisabled(bool(fix)), IsDisabledForPerformance(false),
       RememberChoice(false), IsFavored(false), IsIsolated(false),
-      Overload{type, /*preparedOverload=*/nullptr}, Locator(locator) {
+      Overload{type, effectiveOverloadType, /*preparedOverload=*/nullptr},
+      Locator(locator) {
   std::copy(typeVars.begin(), typeVars.end(), getTypeVariablesBuffer().begin());
   if (fix)
     *getTrailingObjects<ConstraintFix *>() = fix;
@@ -265,12 +243,12 @@ Constraint::Constraint(Type type, OverloadChoice choice,
 Constraint::Constraint(ConstraintKind kind,
                        ConversionRestrictionKind restriction, Type first,
                        Type second, ConstraintLocator *locator,
-                       SmallPtrSetImpl<TypeVariableType *> &typeVars)
+                       ArrayRef<TypeVariableType *> typeVars)
     : Kind(kind), Restriction(restriction), NumTypeVariables(typeVars.size()),
-      HasFix(false), HasDeclContext(false), HasRestriction(true), IsActive(false),
-      IsDisabled(false), IsDisabledForPerformance(false), RememberChoice(false),
-      IsFavored(false), IsIsolated(false), Types{first, second, Type()},
-      Locator(locator) {
+      HasFix(false), HasDeclContext(false), HasRestriction(true),
+      IsActive(false), IsDisabled(false), IsDisabledForPerformance(false),
+      RememberChoice(false), IsFavored(false), IsIsolated(false),
+      Types{first, second, Type()}, Locator(locator) {
   ASSERT(isAdmissibleType(first));
   ASSERT(isAdmissibleType(second));
   std::copy(typeVars.begin(), typeVars.end(), getTypeVariablesBuffer().begin());
@@ -278,12 +256,11 @@ Constraint::Constraint(ConstraintKind kind,
 
 Constraint::Constraint(ConstraintKind kind, ConstraintFix *fix, Type first,
                        Type second, ConstraintLocator *locator,
-                       SmallPtrSetImpl<TypeVariableType *> &typeVars)
-    : Kind(kind), NumTypeVariables(typeVars.size()),
-      HasFix(fix != nullptr), HasDeclContext(false), HasRestriction(false),
-      IsActive(false), IsDisabled(false), IsDisabledForPerformance(false),
-      RememberChoice(false), IsFavored(false), IsIsolated(false),
-      Types{first, second, Type()},
+                       ArrayRef<TypeVariableType *> typeVars)
+    : Kind(kind), NumTypeVariables(typeVars.size()), HasFix(fix != nullptr),
+      HasDeclContext(false), HasRestriction(false), IsActive(false),
+      IsDisabled(false), IsDisabledForPerformance(false), RememberChoice(false),
+      IsFavored(false), IsIsolated(false), Types{first, second, Type()},
       Locator(locator) {
   ASSERT(isAdmissibleType(first));
   ASSERT(isAdmissibleType(second));
@@ -293,14 +270,13 @@ Constraint::Constraint(ConstraintKind kind, ConstraintFix *fix, Type first,
 }
 
 Constraint::Constraint(ASTNode node, ContextualTypeInfo context,
-                       bool isDiscarded, ConstraintLocator *locator,
-                       SmallPtrSetImpl<TypeVariableType *> &typeVars)
+                       ConstraintLocator *locator,
+                       ArrayRef<TypeVariableType *> typeVars)
     : Kind(ConstraintKind::SyntacticElement), NumTypeVariables(typeVars.size()),
-      HasFix(false), HasDeclContext(false), HasRestriction(false), IsActive(false),
-      IsDisabled(false), IsDisabledForPerformance(false), RememberChoice(false),
-      IsFavored(false), IsIsolated(false), isDiscarded(isDiscarded),
-      SyntacticElement{node},
-      Locator(locator) {
+      HasFix(false), HasDeclContext(false), HasRestriction(false),
+      IsActive(false), IsDisabled(false), IsDisabledForPerformance(false),
+      RememberChoice(false), IsFavored(false), IsIsolated(false),
+      SyntacticElement{node}, Locator(locator) {
   std::copy(typeVars.begin(), typeVars.end(), getTypeVariablesBuffer().begin());
   *getTrailingObjects<ContextualTypeInfo>() = context;
 }
@@ -308,12 +284,12 @@ Constraint::Constraint(ASTNode node, ContextualTypeInfo context,
 Constraint::Constraint(FunctionType *appliedFn, Type calleeType,
                        unsigned trailingClosureMatching, DeclContext *useDC,
                        ConstraintLocator *locator,
-                       SmallPtrSetImpl<TypeVariableType *> &typeVars)
-    : Kind(ConstraintKind::ApplicableFunction), NumTypeVariables(typeVars.size()),
-      HasFix(false), HasDeclContext(true), HasRestriction(false), IsActive(false),
-      IsDisabled(false), IsDisabledForPerformance(false), RememberChoice(false),
-      IsFavored(false), IsIsolated(false),
-      trailingClosureMatching(trailingClosureMatching),
+                       ArrayRef<TypeVariableType *> typeVars)
+    : Kind(ConstraintKind::ApplicableFunction),
+      NumTypeVariables(typeVars.size()), HasFix(false), HasDeclContext(true),
+      HasRestriction(false), IsActive(false), IsDisabled(false),
+      IsDisabledForPerformance(false), RememberChoice(false), IsFavored(false),
+      IsIsolated(false), trailingClosureMatching(trailingClosureMatching),
       Locator(locator) {
   ASSERT(isAdmissibleType(appliedFn));
   ASSERT(isAdmissibleType(calleeType));
@@ -437,6 +413,9 @@ void Constraint::print(llvm::raw_ostream &Out, SourceManager *sm,
       Out << " dynamic callable applicable fn "; break;
   case ConstraintKind::DynamicTypeOf: Out << " dynamicType type of "; break;
   case ConstraintKind::EscapableFunctionOf: Out << " @escaping type of "; break;
+  case ConstraintKind::DeinitableFunctionOf:
+    Out << " @callable(once) type of ";
+    break;
   case ConstraintKind::OpenedExistentialOf: Out << " opened archetype of "; break;
   case ConstraintKind::OneWayEqual: Out << " one-way bind to "; break;
   case ConstraintKind::FallbackType:
@@ -463,51 +442,15 @@ void Constraint::print(llvm::raw_ostream &Out, SourceManager *sm,
       Out << getThirdType()->getString(PO);
       skipSecond = true;
       break;
+  case ConstraintKind::ForEachElement:
+    Out << " for each element ";
+    break;
   case ConstraintKind::OptionalObject:
       Out << " optional with object type "; break;
   case ConstraintKind::BindOverload: {
     Out << " bound to ";
     auto overload = getOverloadChoice();
-    auto printDecl = [&] {
-      auto decl = overload.getDecl();
-      decl->dumpRef(Out);
-      Out << " : " << decl->getInterfaceType();
-    };
-
-    switch (overload.getKind()) {
-    case OverloadChoiceKind::Decl:
-      Out << "decl ";
-      printDecl();
-      break;
-    case OverloadChoiceKind::DeclViaDynamic:
-      Out << "decl-via-dynamic ";
-      printDecl();
-      break;
-    case OverloadChoiceKind::DeclViaBridge:
-      Out << "decl-via-bridge ";
-      printDecl();
-      break;
-    case OverloadChoiceKind::DeclViaUnwrappedOptional:
-      Out << "decl-via-unwrapped-optional ";
-      printDecl();
-      break;
-    case OverloadChoiceKind::DynamicMemberLookup:
-    case OverloadChoiceKind::KeyPathDynamicMemberLookup:
-      Out << "dynamic member lookup '" << overload.getName() << "'";
-      break;
-    case OverloadChoiceKind::TupleIndex:
-      Out << "tuple index " << overload.getTupleIndex();
-      break;
-    case OverloadChoiceKind::MaterializePack:
-      Out << "materialize pack";
-      break;
-    case OverloadChoiceKind::ExtractFunctionIsolation:
-      Out << "extract function islation";
-      break;
-    case OverloadChoiceKind::KeyPathApplication:
-      Out << "key path application";
-      break;
-    }
+    overload.dump(Type(), sm, Out);
 
     skipSecond = true;
     break;
@@ -519,14 +462,6 @@ void Constraint::print(llvm::raw_ostream &Out, SourceManager *sm,
   case ConstraintKind::UnresolvedValueMember:
     Out << "[(implicit) ." << getMember() << ": value] == ";
     break;
-
-  case ConstraintKind::ValueWitness: {
-    auto requirement = getRequirement();
-    auto selfNominal = requirement->getDeclContext()->getSelfNominalTypeDecl();
-    Out << "[." << selfNominal->getName() << "::" << requirement->getName()
-        << ": witness] == ";
-    break;
-  }
 
   case ConstraintKind::Defaultable:
     Out << " can default to ";
@@ -673,7 +608,7 @@ StringRef swift::constraints::getName(ConversionRestrictionKind kind) {
 /// Recursively gather the set of type variables referenced by this constraint.
 static void
 gatherReferencedTypeVars(Constraint *constraint,
-                         SmallPtrSetImpl<TypeVariableType *> &typeVars) {
+                         SmallPtrSetVector<TypeVariableType *, 4> &typeVars) {
   switch (constraint->getKind()) {
   case ConstraintKind::Disjunction:
     for (auto nested : constraint->getNestedConstraints())
@@ -704,10 +639,11 @@ gatherReferencedTypeVars(Constraint *constraint,
   case ConstraintKind::Subtype:
   case ConstraintKind::UnresolvedValueMember:
   case ConstraintKind::ValueMember:
-  case ConstraintKind::ValueWitness:
   case ConstraintKind::DynamicTypeOf:
   case ConstraintKind::EscapableFunctionOf:
+  case ConstraintKind::DeinitableFunctionOf:
   case ConstraintKind::OpenedExistentialOf:
+  case ConstraintKind::ForEachElement:
   case ConstraintKind::OptionalObject:
   case ConstraintKind::Defaultable:
   case ConstraintKind::SubclassOf:
@@ -747,32 +683,12 @@ gatherReferencedTypeVars(Constraint *constraint,
   }
 }
 
-unsigned Constraint::countResolvedArgumentTypes(ConstraintSystem &cs) const {
-  auto *argumentFuncType = cs.getAppliedDisjunctionArgumentFunction(this);
-  if (!argumentFuncType)
-    return 0;
-
-  return llvm::count_if(argumentFuncType->getParams(), [&](const AnyFunctionType::Param arg) {
-    auto argType = cs.getFixedTypeRecursive(arg.getPlainType(), /*wantRValue=*/true);
-    return !argType->isTypeVariableOrMember();
-  });
-}
-
-bool Constraint::isExplicitConversion() const {
-  assert(Kind == ConstraintKind::Disjunction);
-
-  if (auto *locator = getLocator())
-    return isExpr<CoerceExpr>(locator->getAnchor());
-
-  return false;
-}
-
 Constraint *Constraint::create(ConstraintSystem &cs, ConstraintKind kind, 
                                Type first, Type second,
                                ConstraintLocator *locator,
                                ArrayRef<TypeVariableType *> extraTypeVars) {
   // Collect type variables.
-  SmallPtrSet<TypeVariableType *, 4> typeVars;
+  SmallPtrSetVector<TypeVariableType *, 4> typeVars;
   if (first->hasTypeVariable())
     first->getTypeVariables(typeVars);
   if (second && second->hasTypeVariable())
@@ -797,7 +713,8 @@ Constraint *Constraint::create(ConstraintSystem &cs, ConstraintKind kind,
       typeVars.size(), /*hasFix=*/0, /*hasDeclContext=*/0,
       /*hasContextualTypeInfo=*/0, /*hasOverloadChoice=*/0);
   void *mem = cs.getAllocator().Allocate(size, alignof(Constraint));
-  return ::new (mem) Constraint(kind, first, second, locator, typeVars);
+  return ::new (mem)
+      Constraint(kind, first, second, locator, typeVars.getArrayRef());
 }
 
 Constraint *Constraint::create(ConstraintSystem &cs, ConstraintKind kind,
@@ -805,8 +722,8 @@ Constraint *Constraint::create(ConstraintSystem &cs, ConstraintKind kind,
                                ConstraintLocator *locator,
                                ArrayRef<TypeVariableType *> extraTypeVars) {
   // Collect type variables.
-  SmallPtrSet<TypeVariableType *, 4> typeVars(extraTypeVars.begin(),
-                                              extraTypeVars.end());
+  SmallPtrSetVector<TypeVariableType *, 4> typeVars(extraTypeVars.begin(),
+                                                    extraTypeVars.end());
   if (first->hasTypeVariable())
     first->getTypeVariables(typeVars);
   if (second->hasTypeVariable())
@@ -820,9 +737,8 @@ Constraint *Constraint::create(ConstraintSystem &cs, ConstraintKind kind,
       typeVars.size(), /*hasFix=*/0, /*hasDeclContext=*/0,
       /*hasContextualTypeInfo=*/0, /*hasOverloadChoice=*/0);
   void *mem = cs.getAllocator().Allocate(size, alignof(Constraint));
-  return ::new (mem) Constraint(kind,
-                                first, second, third,
-                                locator, typeVars);
+  return ::new (mem)
+      Constraint(kind, first, second, third, locator, typeVars.getArrayRef());
 }
 
 Constraint *Constraint::createMemberOrOuterDisjunction(
@@ -852,7 +768,7 @@ Constraint *Constraint::createMember(ConstraintSystem &cs, ConstraintKind kind,
                                      FunctionRefInfo functionRefInfo,
                                      ConstraintLocator *locator) {
   // Collect type variables.
-  SmallPtrSet<TypeVariableType *, 4> typeVars;
+  SmallPtrSetVector<TypeVariableType *, 4> typeVars;
   if (first->hasTypeVariable())
     first->getTypeVariables(typeVars);
   if (second->hasTypeVariable())
@@ -866,31 +782,7 @@ Constraint *Constraint::createMember(ConstraintSystem &cs, ConstraintKind kind,
       /*hasContextualTypeInfo=*/0, /*hasOverloadChoice=*/0);
   void *mem = cs.getAllocator().Allocate(size, alignof(Constraint));
   return new (mem) Constraint(kind, first, second, member, useDC,
-                              functionRefInfo, locator, typeVars);
-}
-
-Constraint *Constraint::createValueWitness(
-    ConstraintSystem &cs, ConstraintKind kind, Type first, Type second,
-    ValueDecl *requirement, DeclContext *useDC,
-    FunctionRefInfo functionRefInfo, ConstraintLocator *locator) {
-  assert(kind == ConstraintKind::ValueWitness);
-
-  // Collect type variables.
-  SmallPtrSet<TypeVariableType *, 4> typeVars;
-  if (first->hasTypeVariable())
-    first->getTypeVariables(typeVars);
-  if (second->hasTypeVariable())
-    second->getTypeVariables(typeVars);
-
-  // Create the constraint.
-  auto size =
-    totalSizeToAlloc<TypeVariableType *, ConstraintFix *, DeclContext *,
-                     ContextualTypeInfo, OverloadChoice>(
-      typeVars.size(), /*hasFix=*/0, /*hasDeclContext=*/1,
-      /*hasContextualTypeInfo=*/0, /*hasOverloadChoice=*/0);
-  void *mem = cs.getAllocator().Allocate(size, alignof(Constraint));
-  return new (mem) Constraint(kind, first, second, requirement, useDC,
-                              functionRefInfo, locator, typeVars);
+                              functionRefInfo, locator, typeVars.getArrayRef());
 }
 
 Constraint *Constraint::createBindOverload(ConstraintSystem &cs, Type type, 
@@ -899,12 +791,15 @@ Constraint *Constraint::createBindOverload(ConstraintSystem &cs, Type type,
                                            ConstraintFix *fix,
                                            ConstraintLocator *locator) {
   // Collect type variables.
-  SmallPtrSet<TypeVariableType *, 4> typeVars;
+  SmallPtrSetVector<TypeVariableType *, 4> typeVars;
   if (type->hasTypeVariable())
     type->getTypeVariables(typeVars);
   if (auto baseType = choice.getBaseType()) {
     baseType->getTypeVariables(typeVars);
   }
+
+  // Compute effective overload type, for disjunction selection and pruning.
+  auto effectiveOverloadType = cs.getEffectiveOverloadType(locator, choice, useDC);
 
   // Create the constraint.
   auto size =
@@ -913,8 +808,8 @@ Constraint *Constraint::createBindOverload(ConstraintSystem &cs, Type type,
       typeVars.size(), fix ? 1 : 0, /*hasDeclContext=*/1,
       /*hasContextualTypeInfo=*/0, /*hasOverloadChoice=*/1);
   void *mem = cs.getAllocator().Allocate(size, alignof(Constraint));
-  return new (mem) Constraint(type, choice, useDC,
-                              fix, locator, typeVars);
+  return new (mem) Constraint(type, choice, effectiveOverloadType, useDC, fix,
+                              locator, typeVars.getArrayRef());
 }
 
 Constraint *Constraint::createRestricted(ConstraintSystem &cs, 
@@ -923,7 +818,7 @@ Constraint *Constraint::createRestricted(ConstraintSystem &cs,
                                          Type first, Type second, 
                                          ConstraintLocator *locator) {
   // Collect type variables.
-  SmallPtrSet<TypeVariableType *, 4> typeVars;
+  SmallPtrSetVector<TypeVariableType *, 4> typeVars;
   if (first->hasTypeVariable())
     first->getTypeVariables(typeVars);
   if (second->hasTypeVariable())
@@ -937,14 +832,14 @@ Constraint *Constraint::createRestricted(ConstraintSystem &cs,
       /*hasContextualTypeInfo=*/0, /*hasOverloadChoice=*/0);
   void *mem = cs.getAllocator().Allocate(size, alignof(Constraint));
   return new (mem) Constraint(kind, restriction, first, second, locator,
-                              typeVars);
+                              typeVars.getArrayRef());
 }
 
 Constraint *Constraint::createFixed(ConstraintSystem &cs, ConstraintKind kind,
                                     ConstraintFix *fix, Type first, Type second,
                                     ConstraintLocator *locator) {
   // Collect type variables.
-  SmallPtrSet<TypeVariableType *, 4> typeVars;
+  SmallPtrSetVector<TypeVariableType *, 4> typeVars;
   if (first->hasTypeVariable())
     first->getTypeVariables(typeVars);
   if (second->hasTypeVariable())
@@ -957,7 +852,8 @@ Constraint *Constraint::createFixed(ConstraintSystem &cs, ConstraintKind kind,
       typeVars.size(), fix ? 1 : 0, /*hasDeclContext=*/0,
       /*hasContextualTypeInfo=*/0, /*hasOverloadChoice=*/0);
   void *mem = cs.getAllocator().Allocate(size, alignof(Constraint));
-  return new (mem) Constraint(kind, fix, first, second, locator, typeVars);
+  return new (mem)
+      Constraint(kind, fix, first, second, locator, typeVars.getArrayRef());
 }
 
 Constraint *Constraint::createDisjunction(ConstraintSystem &cs,
@@ -966,7 +862,7 @@ Constraint *Constraint::createDisjunction(ConstraintSystem &cs,
                                           RememberChoice_t rememberChoice) {
   // Unwrap any disjunctions inside the disjunction constraint; we only allow
   // disjunctions at the top level.
-  SmallPtrSet<TypeVariableType *, 4> typeVars;
+  SmallPtrSetVector<TypeVariableType *, 4> typeVars;
   bool unwrappedAny = false;
   SmallVector<Constraint *, 1> unwrapped;
   unsigned index = 0;
@@ -1033,7 +929,7 @@ Constraint *Constraint::createDisjunction(ConstraintSystem &cs,
   void *mem = cs.getAllocator().Allocate(size, alignof(Constraint));
   auto disjunction = new (mem)
       Constraint(ConstraintKind::Disjunction, cs.allocateCopy(constraints),
-                 /*isIsolated=*/false, locator, typeVars);
+                 /*isIsolated=*/false, locator, typeVars.getArrayRef());
   disjunction->RememberChoice = (bool) rememberChoice;
   return disjunction;
 }
@@ -1041,7 +937,7 @@ Constraint *Constraint::createDisjunction(ConstraintSystem &cs,
 Constraint *Constraint::createConjunction(
     ConstraintSystem &cs, ArrayRef<Constraint *> constraints, bool isIsolated,
     ConstraintLocator *locator, ArrayRef<TypeVariableType *> referencedVars) {
-  SmallPtrSet<TypeVariableType *, 4> typeVars;
+  SmallPtrSetVector<TypeVariableType *, 4> typeVars;
   typeVars.insert(referencedVars.begin(), referencedVars.end());
 
   // Conjunctions don't gather constraints from either elements
@@ -1056,7 +952,7 @@ Constraint *Constraint::createConjunction(
   void *mem = cs.getAllocator().Allocate(size, alignof(Constraint));
   auto conjunction = new (mem)
       Constraint(ConstraintKind::Conjunction, cs.allocateCopy(constraints),
-                 isIsolated, locator, typeVars);
+                 isIsolated, locator, typeVars.getArrayRef());
   return conjunction;
 }
 
@@ -1065,7 +961,7 @@ Constraint *Constraint::createApplicableFunction(
     std::optional<TrailingClosureMatching> trailingClosureMatching,
     DeclContext *useDC, ConstraintLocator *locator) {
   // Collect type variables.
-  SmallPtrSet<TypeVariableType *, 4> typeVars;
+  SmallPtrSetVector<TypeVariableType *, 4> typeVars;
   if (argumentFnType->hasTypeVariable())
     argumentFnType->getTypeVariables(typeVars);
   if (calleeType->hasTypeVariable())
@@ -1094,26 +990,23 @@ Constraint *Constraint::createApplicableFunction(
   void *mem = cs.getAllocator().Allocate(size, alignof(Constraint));
   auto constraint = new (mem)
       Constraint(argumentFnType, calleeType, rawTrailingClosureMatching, useDC,
-                 locator, typeVars);
+                 locator, typeVars.getArrayRef());
 
   return constraint;
 }
 
 Constraint *Constraint::createSyntacticElement(ConstraintSystem &cs,
                                                ASTNode node,
-                                               ConstraintLocator *locator,
-                                               bool isDiscarded) {
-  return createSyntacticElement(cs, node, ContextualTypeInfo(), locator,
-                                isDiscarded);
+                                               ConstraintLocator *locator) {
+  return createSyntacticElement(cs, node, ContextualTypeInfo(), locator);
 }
 
 Constraint *Constraint::createSyntacticElement(ConstraintSystem &cs,
                                                ASTNode node,
                                                ContextualTypeInfo context,
-                                               ConstraintLocator *locator,
-                                               bool isDiscarded) {
+                                               ConstraintLocator *locator) {
   // Collect type variables.
-  SmallPtrSet<TypeVariableType *, 4> typeVars;
+  SmallPtrSetVector<TypeVariableType *, 4> typeVars;
   if (auto contextTy = context.getType())
     contextTy->getTypeVariables(typeVars);
 
@@ -1123,7 +1016,7 @@ Constraint *Constraint::createSyntacticElement(ConstraintSystem &cs,
       typeVars.size(), /*hasFix=*/0, /*hasDeclContext=*/0,
       /*hasContextualTypeInfo=*/1, /*hasOverloadChoice=*/0);
   void *mem = cs.getAllocator().Allocate(size, alignof(Constraint));
-  return new (mem) Constraint(node, context, isDiscarded, locator, typeVars);
+  return new (mem) Constraint(node, context, locator, typeVars.getArrayRef());
 }
 
 std::optional<TrailingClosureMatching>

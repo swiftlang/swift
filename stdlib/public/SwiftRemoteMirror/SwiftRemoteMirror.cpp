@@ -278,7 +278,6 @@ swift_reflection_addReflectionInfo(SwiftReflectionContextRef ContextRef,
         sectionFromInfo<const void *>(Info, Info.type_references),
         sectionFromInfo<const void *>(Info, Info.reflection_strings),
         ReflectionSection<const void *>(nullptr, 0),
-        ReflectionSection<MultiPayloadEnumDescriptorIterator>(0, 0),
         {}};
 
     Context->addReflectionInfo(ContextInfo);
@@ -302,7 +301,6 @@ void swift_reflection_addReflectionMappingInfo(
         reflectionSectionFromLocalAndRemote<const void *>(
             Info.reflection_strings),
         ReflectionSection<const void *>(nullptr, 0),
-        MultiPayloadEnumSection(0, 0),
         {}};
 
     Context->addReflectionInfo(ContextInfo);
@@ -394,6 +392,15 @@ int swift_reflection_metadataIsActor(SwiftReflectionContextRef ContextRef,
                                      swift_reflection_ptr_t Metadata) {
   return ContextRef->withContext([&](auto *Context) {
     return Context->metadataIsActor(
+        RemoteAddress(Metadata, RemoteAddress::DefaultAddressSpace));
+  });
+}
+
+size_t
+swift_reflection_metadataSize(SwiftReflectionContextRef ContextRef,
+                              swift_reflection_ptr_t Metadata) {
+  return ContextRef->withContext([&](auto *Context) -> size_t {
+    return Context->metadataSize(
         RemoteAddress(Metadata, RemoteAddress::DefaultAddressSpace));
   });
 }
@@ -561,6 +568,13 @@ swift_layout_kind_t getTypeInfoKind(const TypeInfo &TI) {
   case TypeInfoKind::Array: {
     return SWIFT_ARRAY;
   }
+
+  case TypeInfoKind::Borrow: {
+    // Either a bitwise copy of the referent or a pointer to it. Not
+    // SWIFT_RAW_POINTER even in the latter case: that promises the address of a
+    // heap allocation, and a borrow can point into the interior of one.
+    return SWIFT_BUILTIN;
+  }
   }
 
   swift_unreachable("Unhandled TypeInfoKind in switch");
@@ -582,6 +596,8 @@ static swift_typeinfo_t convertTypeInfo(const TypeInfo *TI) {
     NumFields = RecordTI->getNumCases();
   } else if (auto *RecordTI = dyn_cast<RecordTypeInfo>(TI)) {
     NumFields = RecordTI->getNumFields();
+  } else if (auto *ArrayTI = dyn_cast<ArrayTypeInfo>(TI)) {
+    NumFields = ArrayTI->getElementCount();
   }
 
   return {
@@ -597,13 +613,23 @@ static swift_childinfo_t convertChild(const TypeInfo *TI, unsigned Index) {
   if (!TI)
     return {};
 
+  if (auto *ArrayTI = dyn_cast<ArrayTypeInfo>(TI)) {
+    auto *ElementTI = ArrayTI->getElementTypeInfo();
+    return {
+      "element",
+      Index * ElementTI->getStride(),
+      getTypeInfoKind(*ElementTI),
+      reinterpret_cast<swift_typeref_t>(ArrayTI->getElementTypeRef()),
+    };
+  }
+
   const FieldInfo *FieldInfo = nullptr;
   if (auto *EnumTI = dyn_cast<EnumTypeInfo>(TI)) {
     FieldInfo = &(EnumTI->getCases()[Index]);
   } else if (auto *RecordTI = dyn_cast<RecordTypeInfo>(TI)) {
     FieldInfo = &(RecordTI->getFields()[Index]);
   } else {
-    assert(false && "convertChild(TI): TI must be record or enum typeinfo");
+    assert(false && "convertChild(TI): TI must be record, enum, or array typeinfo");
     return {
       "unknown TypeInfo kind",
       0,
@@ -862,6 +888,9 @@ size_t swift_reflection_demangle(const char *MangledName, size_t Length,
   static_cast<void>(err);
 #else
   strncpy(OutDemangledName, Demangled.c_str(), MaxLength);
+  // Always terminate the output string, as long as it has room for a NUL.
+  if (MaxLength > 0)
+    OutDemangledName[MaxLength - 1] = '\0';
 #endif
   return Demangled.size();
 }
@@ -963,9 +992,11 @@ const char *swift_reflection_iterateMetadataAllocationBacktraces(
           // systems, while StoredPointer is always the pointer size of the
           // target system.) Convert the array to an array of
           // swift_reflection_ptr_t.
-          std::vector<swift_reflection_ptr_t> ConvertedPtrs{&Ptrs[0],
-                                                            &Ptrs[Count]};
-          Call(AllocationPtr, Count, ConvertedPtrs.data(), ContextPtr);
+          std::vector<swift_reflection_ptr_t> ConvertedPtrs;
+          if (Ptrs)
+            ConvertedPtrs.assign(Ptrs, Ptrs + Count);
+          Call(AllocationPtr, ConvertedPtrs.size(), ConvertedPtrs.data(),
+               ContextPtr);
         });
     return returnableCString(ContextRef, Error);
   });
@@ -1000,7 +1031,7 @@ swift_reflection_asyncTaskSlabAllocations(SwiftReflectionContextRef ContextRef,
     auto [Error, Info] = Context->asyncTaskSlabAllocations(SlabPtr);
 
     swift_async_task_slab_allocations_return_t Result = {};
-    if (Result.Error) {
+    if (Error) {
       Result.Error = returnableCString(ContextRef, Error);
       return Result;
     }
@@ -1057,6 +1088,7 @@ swift_reflection_asyncTaskInfo(SwiftReflectionContextRef ContextRef,
     Result.IsGroupChildTask = TaskInfo.IsGroupChildTask;
     Result.IsAsyncLetTask = TaskInfo.IsAsyncLetTask;
     Result.IsSynchronousStartTask = TaskInfo.IsSynchronousStartTask;
+    Result.HasSynchronousOperation = TaskInfo.HasSynchronousOperation;
 
     Result.MaxPriority = TaskInfo.MaxPriority;
     Result.IsCancelled = TaskInfo.IsCancelled;
@@ -1072,6 +1104,7 @@ swift_reflection_asyncTaskInfo(SwiftReflectionContextRef ContextRef,
 
     Result.RunJob = TaskInfo.RunJob;
     Result.AllocatorSlabPtr = TaskInfo.AllocatorSlabPtr;
+    Result.RegistryNext = TaskInfo.RegistryNext;
 
     auto *ChildTasks =
         ContextRef
@@ -1088,6 +1121,15 @@ swift_reflection_asyncTaskInfo(SwiftReflectionContextRef ContextRef,
               std::back_inserter(*AsyncBacktraceFrames));
     Result.AsyncBacktraceFramesCount = AsyncBacktraceFrames->size();
     Result.AsyncBacktraceFrames = AsyncBacktraceFrames->data();
+
+    if (!TaskInfo.Name.empty()) {
+      auto *TmpName =
+          ContextRef->allocateSubsequentTemporaryObject<std::string>();
+      *TmpName = std::move(TaskInfo.Name);
+      Result.Name = TmpName->c_str();
+    } else {
+      Result.Name = nullptr;
+    }
 
     return Result;
   });
@@ -1121,5 +1163,16 @@ swift_reflection_nextJob(SwiftReflectionContextRef ContextRef,
   return ContextRef->withContext([&](auto *Context) {
     return Context->nextJob(
         RemoteAddress(JobPtr, RemoteAddress::DefaultAddressSpace));
+  });
+}
+
+const char *swift_reflection_iterateTaskRegistry(
+    SwiftReflectionContextRef ContextRef,
+    swift_taskRegistryIterator Call, void *ContextPtr) {
+  return ContextRef->withContext([&](auto *Context) {
+    auto Error = Context->iterateTaskRegistry([&](auto TaskAddr) {
+      Call(TaskAddr, ContextPtr);
+    });
+    return returnableCString(ContextRef, Error);
   });
 }

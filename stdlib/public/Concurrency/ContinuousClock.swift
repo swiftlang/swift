@@ -21,7 +21,6 @@ import Swift
 ///
 /// This clock is suitable for high resolution measurements of execution.
 @available(StdlibDeploymentTarget 5.7, *)
-@_unavailableInEmbedded
 public struct ContinuousClock: Sendable {
   /// A continuous point in time used for `ContinuousClock`.
   public struct Instant: Sendable {
@@ -69,8 +68,7 @@ extension Clock where Self == ContinuousClock {
 }
 
 @available(StdlibDeploymentTarget 5.7, *)
-@_unavailableInEmbedded
-extension ContinuousClock: Clock {
+extension ContinuousClock {
   /// The current continuous instant.
   public var now: ContinuousClock.Instant {
     ContinuousClock.now
@@ -80,26 +78,38 @@ extension ContinuousClock: Clock {
   public var minimumResolution: Swift.Duration {
     var seconds = Int64(0)
     var nanoseconds = Int64(0)
+#if $Embedded
+    unsafe _platformContinuousResolution(&seconds, &nanoseconds)
+#else
     unsafe _getClockRes(
       seconds: &seconds,
       nanoseconds: &nanoseconds,
       clock: _ClockID.continuous.rawValue)
-    return Duration(_seconds: seconds, nanoseconds: nanoseconds)
+#endif
+    return Swift.Duration(_seconds: seconds, nanoseconds: nanoseconds)
   }
 
   /// The current continuous instant.
   public static var now: ContinuousClock.Instant {
     var seconds = Int64(0)
     var nanoseconds = Int64(0)
+#if $Embedded
+    unsafe _platformContinuousTime(&seconds, &nanoseconds)
+#else
     unsafe _getTime(
       seconds: &seconds,
       nanoseconds: &nanoseconds,
       clock: _ClockID.continuous.rawValue)
+#endif
     return Instant(
-      _value: Duration(_seconds: seconds, nanoseconds: nanoseconds)
+      _value: Swift.Duration(_seconds: seconds, nanoseconds: nanoseconds)
     )
   }
+}
 
+@available(StdlibDeploymentTarget 5.7, *)
+@_unavailableInEmbedded
+extension ContinuousClock: Clock {
 #if !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
   /// Suspend task execution until a given deadline within a tolerance.
   /// If no tolerance is specified then the system may adjust the deadline
@@ -110,6 +120,7 @@ extension ContinuousClock: Clock {
   /// `CancellationError`.
   ///
   /// This function doesn't block the underlying thread.
+  @diagnose(UselessAvailabilityCheck, as: ignored)
   public func sleep(
     until deadline: Instant, tolerance: Swift.Duration? = nil
   ) async throws {
@@ -133,17 +144,15 @@ extension ContinuousClock: Clock {
 }
 
 @available(StdlibDeploymentTarget 5.7, *)
-@_unavailableInEmbedded
 extension ContinuousClock {
   @available(SwiftStdlib 5.7, *)
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public var systemEpoch: Instant {
-    unsafe unsafeBitCast(Duration.seconds(0), to: Instant.self)
+    unsafe unsafeBitCast(Swift.Duration.seconds(0), to: Instant.self)
   }
 }
 
 @available(SwiftStdlib 5.7, *)
-@_unavailableInEmbedded
 extension ContinuousClock.Instant: InstantProtocol {
   public static var now: ContinuousClock.Instant { ContinuousClock.now }
 
@@ -171,40 +180,35 @@ extension ContinuousClock.Instant: InstantProtocol {
     return lhs._value < rhs._value
   }
 
-  @_alwaysEmitIntoClient
-  @inlinable
+  @export(implementation)
   public static func + (
     _ lhs: ContinuousClock.Instant, _ rhs: Swift.Duration
   ) -> ContinuousClock.Instant {
     lhs.advanced(by: rhs)
   }
 
-  @_alwaysEmitIntoClient
-  @inlinable
+  @export(implementation)
   public static func += (
     _ lhs: inout ContinuousClock.Instant, _ rhs: Swift.Duration
   ) {
     lhs = lhs.advanced(by: rhs)
   }
 
-  @_alwaysEmitIntoClient
-  @inlinable
+  @export(implementation)
   public static func - (
     _ lhs: ContinuousClock.Instant, _ rhs: Swift.Duration
   ) -> ContinuousClock.Instant {
     lhs.advanced(by: .zero - rhs)
   }
 
-  @_alwaysEmitIntoClient
-  @inlinable
+  @export(implementation)
   public static func -= (
     _ lhs: inout ContinuousClock.Instant, _ rhs: Swift.Duration
   ) {
     lhs = lhs.advanced(by: .zero - rhs)
   }
 
-  @_alwaysEmitIntoClient
-  @inlinable
+  @export(implementation)
   public static func - (
     _ lhs: ContinuousClock.Instant, _ rhs: ContinuousClock.Instant
   ) -> Swift.Duration {
@@ -212,35 +216,12 @@ extension ContinuousClock.Instant: InstantProtocol {
   }
 }
 
-#if !$Embedded && !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
-@available(StdlibDeploymentTarget 6.3, *)
-extension ContinuousClock {
+// ==== -----------------------------------------------------------------------
+// MARK: Identifiable
 
-  public func run(_ job: consuming ExecutorJob,
-                  at instant: Instant,
-                  tolerance: Duration?) {
-    guard let executor = Task<Never,Never>.currentSchedulingExecutor else {
-      fatalError("no scheduling executor is available")
-    }
-
-    executor.enqueue(job, at: instant,
-                     tolerance: tolerance,
-                     clock: self)
-  }
-
-  public func enqueue(_ job: consuming ExecutorJob,
-                      on executor: some Executor,
-                      at instant: Instant,
-                      tolerance: Duration?) {
-    if let schedulingExecutor = executor.asSchedulingExecutor {
-      schedulingExecutor.enqueue(job, at: instant,
-                                 tolerance: tolerance,
-                                 clock: self)
-    } else {
-      let trampoline = job.createTrampoline(to: executor)
-      run(trampoline, at: instant, tolerance: tolerance)
-    }
-  }
-
+@_unavailableInEmbedded
+@available(StdlibDeploymentTarget 6.5, *)
+extension ContinuousClock: Identifiable {
+  /// The stable identity of the continuous system clock.
+  public var id: SystemClockID { .continuous }
 }
-#endif

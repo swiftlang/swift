@@ -14,9 +14,9 @@
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/ASTWalker.h"
 #include "swift/AST/AccessScope.h"
-#include "swift/AST/AvailabilityConstraint.h"
 #include "swift/AST/AvailabilityContext.h"
 #include "swift/AST/ClangModuleLoader.h"
+#include "swift/AST/DeclExportabilityVisitor.h"
 #include "swift/AST/DiagnosticsSema.h"
 #include "swift/AST/Expr.h"
 #include "swift/AST/FileUnit.h"
@@ -34,9 +34,7 @@
 #include "swift/Basic/Statistic.h"
 #include "swift/ClangImporter/ClangImporter.h"
 #include "clang/AST/ASTContext.h"
-#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/Statistic.h"
-#include "llvm/Support/SaveAndRestore.h"
 #include "llvm/Support/raw_ostream.h"
 using namespace swift;
 
@@ -89,6 +87,12 @@ ProtocolDecl *DeclContext::getExtendedProtocolDecl() const {
     if (auto ED = dyn_cast<ExtensionDecl>(decl))
       return dyn_cast_or_null<ProtocolDecl>(ED->getExtendedNominal());
   return nullptr;
+}
+
+bool DeclContext::isMetatypeExtension() const {
+  if (auto *ED = dyn_cast<ExtensionDecl>(this))
+    return ED->isMetatypeExtension();
+  return false;
 }
 
 VarDecl *DeclContext::getNonLocalVarDecl() const {
@@ -159,7 +163,7 @@ GenericSignature DeclContext::getGenericSignatureOfContext() const {
     if (auto decl = dc->getAsDecl())
       if (auto GC = decl->getAsGenericContext())
         return GC->getGenericSignature();
-  } while ((dc = dc->getParent()));
+  } while ((dc = dc->getParentForLookup()));
 
   return nullptr;
 }
@@ -170,7 +174,7 @@ GenericEnvironment *DeclContext::getGenericEnvironmentOfContext() const {
     if (auto decl = dc->getAsDecl())
       if (auto GC = decl->getAsGenericContext())
         return GC->getGenericEnvironment();
-  } while ((dc = dc->getParent()));
+  } while ((dc = dc->getParentForLookup()));
 
   return nullptr;
 }
@@ -319,12 +323,12 @@ DeclContext *DeclContext::getParentForLookup() const {
     // generic parameters not present in the protocol's generic signature.
     return getModuleScopeContext();
   }
-  if (isa<NominalTypeDecl>(this)) {
-    // If we are inside a nominal type that is inside a protocol,
-    // skip the protocol.
-    if (isa<ProtocolDecl>(getParent()))
-      return getModuleScopeContext();
+  if (isUnsupportedNestedNominal()) {
+    // If we are inside a nominal type that is inside a protocol or generic
+    // function, go to the top level.
+    return getModuleScopeContext();
   }
+
   return getParent();
 }
 
@@ -423,6 +427,11 @@ bool DeclContext::isInSwiftinterface() const {
   return sf && sf->Kind == SourceFileKind::Interface;
 }
 
+bool DeclContext::isInSwiftSourceFile() const {
+  auto *sf = getParentSourceFile();
+  return sf && sf->Kind != SourceFileKind::Interface;
+}
+
 DeclContext *DeclContext::getModuleScopeContext() const {
   // If the current context is PackageUnit, return the module
   // decl context pointing to the current context. This check
@@ -463,6 +472,15 @@ void DeclContext::getSeparatelyImportedOverlays(
     SF->getSeparatelyImportedOverlays(declaring, overlays);
 }
 
+void DeclContext::assignLocalDiscriminators() {
+  auto &eval = getASTContext().evaluator;
+  evaluateOrDefault(eval, LocalDiscriminatorsRequest{this}, {});
+
+  // Also handle function/top-level bodies specially since they can be replaced.
+  if (isa<TopLevelCodeDecl, AbstractFunctionDecl>(this))
+    evaluateOrDefault(eval, BodyDiscriminatorsRequest{this}, {});
+}
+
 /// Determine whether the given context is generic at any level.
 bool DeclContext::isGenericContext() const {
   auto dc = this;
@@ -476,6 +494,11 @@ bool DeclContext::isGenericContext() const {
   } while ((dc = dc->getParentForLookup()));
 
   return false;
+}
+
+bool DeclContext::isEffectivelyGenericContext() const {
+  return isGenericContext() &&
+         getGenericSignatureOfContext()->isEffectivelyGeneric();
 }
 
 ResilienceExpansion DeclContext::getResilienceExpansion() const {
@@ -534,17 +557,27 @@ swift::FragileFunctionKindRequest::evaluate(Evaluator &evaluator,
         return {FragileFunctionKind::DefaultArgument};
       }
 
+      if (VD->getASTContext().LangOpts.hasFeature(Feature::Embedded) &&
+          !VD->isNeverEmittedIntoClient())
+        return {FragileFunctionKind::EmbeddedAlwaysEmitIntoClient};
       return {FragileFunctionKind::None};
     }
 
     // Stored property initializer contexts use minimal resilience expansion
     // if the type is formally fixed layout.
     if (auto *init = dyn_cast <PatternBindingInitializer>(dc)) {
-      auto bindingIndex = init->getBindingIndex();
-      if (auto *varDecl = init->getBinding()->getAnchoringVarDecl(bindingIndex)) {
-        if (varDecl->isInitExposedToClients()) {
+      auto index = init->getBindingIndex();
+      if (auto *varDecl = init->getBinding()->getAnchoringVarDecl(index)) {
+        switch (varDecl->getInitExposedLevel()) {
+        case ExportedLevel::Exported:
           return {FragileFunctionKind::PropertyInitializer};
-        }
+        case ExportedLevel::ImplicitlyExported:
+          if (init->getASTContext().LangOpts.hasFeature(Feature::Embedded))
+            return {FragileFunctionKind::EmbeddedAlwaysEmitIntoClient};
+          break;
+        case ExportedLevel::None:
+          break;
+        };
       }
 
       return {FragileFunctionKind::None};
@@ -569,7 +602,7 @@ swift::FragileFunctionKindRequest::evaluate(Evaluator &evaluator,
         // Accessors are implicitly EmbeddedAlwaysEmitIntoClient if neither the
         // accessor or starage is marked @_neverEmitIntoClient.
         if (!funcIsNEIC && !storageIsNEIC)
-            return FragileFunctionKind::EmbeddedAlwaysEmitIntoClient;
+          return FragileFunctionKind::EmbeddedAlwaysEmitIntoClient;
         return FragileFunctionKind::None;
       };
 
@@ -623,6 +656,40 @@ swift::FragileFunctionKindRequest::evaluate(Evaluator &evaluator,
   }
 
   return {FragileFunctionKind::None};
+}
+
+CodeGenerationModel
+DeclContext::getCodeGenerationModelOfCode(const ValueDecl **decl) const {
+  // Find the outermost declaration whose body or initializer contains this
+  // context.
+  const DeclContext *dc = this;
+  while (dc->isLocalContext()) {
+    const ValueDecl *owner = nullptr;
+    if (auto *init = dyn_cast<DefaultArgumentInitializer>(dc)) {
+      // Default argument generators are always emitted into clients.
+      if (decl)
+        *decl = cast<ValueDecl>(init->getParent()->getAsDecl());
+      return CodeGenerationModel::Implementation;
+    } else if (auto *init = dyn_cast<PatternBindingInitializer>(dc)) {
+      owner = init->getBinding()->getAnchoringVarDecl(init->getBindingIndex());
+    } else if (auto *AFD = dyn_cast<AbstractFunctionDecl>(dc)) {
+      owner = AFD;
+    }
+
+    if (owner && !owner->getDeclContext()->isLocalContext()) {
+      if (decl)
+        *decl = owner;
+      return owner->getEffectiveCodeGenerationModel();
+    }
+
+    dc = dc->getParent();
+  }
+
+  if (decl)
+    *decl = nullptr;
+  if (auto *contextDecl = dc->getAsDecl())
+    return contextDecl->getEffectiveCodeGenerationModel();
+  return dc->getParentModule()->codeGenerationModel();
 }
 
 /// Determine whether the innermost context is generic.
@@ -989,6 +1056,7 @@ SourceRange IterableDeclContext::getBraces() const {
     return cast<ExtensionDecl>(this)->getBraces();
     break;
   }
+  llvm_unreachable("covered switch");
 }
 
 DeclRange IterableDeclContext::getCurrentMembersWithoutLoading() const {
@@ -1110,6 +1178,11 @@ void IterableDeclContext::addMemberSilently(Decl *member, Decl *hint,
       if (d->hasClangNode())
         return true;
 
+      // If \p member comes from expanding a synthetic macro, we should skip
+      // checking the source order as it will most certainly be wrong.
+      if (d->isFromSyntheticMacroExpansion())
+        return true;
+      
       return false;
     };
 
@@ -1180,7 +1253,7 @@ void IterableDeclContext::setMemberLoader(LazyMemberLoader *loader,
 
   ASTContext &ctx = getASTContext();
   auto contextInfo = ctx.getOrCreateLazyIterableContextData(this, loader);
-  FirstDeclAndLazyMembers.setInt(true);
+  forceSetHasLazyMembers();
   contextInfo->memberData = contextData;
 
   ++NumLazyIterableDeclContexts;
@@ -1205,13 +1278,7 @@ bool IterableDeclContext::hasUnparsedMembers() const {
   return true;
 }
 
-void IterableDeclContext::setHasLazyMembers(bool hasLazyMembers) const {
-  FirstDeclAndLazyMembers.setInt(hasLazyMembers);
-}
-
-void IterableDeclContext::loadAllMembers() const {
-  ASTContext &ctx = getASTContext();
-
+void IterableDeclContext::addParsedMembers() const {
   // For contexts within a source file, get the list of parsed members.
   if (getAsGenericContext()->getParentSourceFile()) {
     // Retrieve the parsed members. Even if we've already added the parsed
@@ -1228,18 +1295,35 @@ void IterableDeclContext::loadAllMembers() const {
       }
     }
   }
+}
 
-  if (!hasLazyMembers())
+void IterableDeclContext::loadStorageMembers() const {
+  addParsedMembers();
+
+  if (FirstDeclAndLazyMembers.getInt() == LazyMemberStatus::StorageLoaded ||
+      FirstDeclAndLazyMembers.getInt() == LazyMemberStatus::AllLoaded)
     return;
+  FirstDeclAndLazyMembers.setInt(LazyMemberStatus::StorageLoaded);
 
-  // Don't try to load all members re-entrant-ly.
-  setHasLazyMembers(false);
+  ASTContext &ctx = getASTContext();
+  auto ctxData = ctx.getOrCreateLazyIterableContextData(this,
+                                                        /*lazyLoader=*/nullptr);
+  ctxData->loader->loadStorageMembers(const_cast<Decl *>(getDecl()),
+                                      ctxData->memberData);
+}
 
-  const Decl *container = getDecl();
-  auto contextInfo = ctx.getOrCreateLazyIterableContextData(this,
-    /*lazyLoader=*/nullptr);
-  contextInfo->loader->loadAllMembers(const_cast<Decl *>(container),
-                                      contextInfo->memberData);
+void IterableDeclContext::loadAllMembers() const {
+  loadStorageMembers();
+
+  if (FirstDeclAndLazyMembers.getInt() == LazyMemberStatus::AllLoaded)
+    return;
+  FirstDeclAndLazyMembers.setInt(LazyMemberStatus::AllLoaded);
+
+  ASTContext &ctx = getASTContext();
+  auto ctxData = ctx.getOrCreateLazyIterableContextData(this,
+                                                        /*lazyLoader=*/nullptr);
+  ctxData->loader->loadNonStorageMembers(const_cast<Decl *>(getDecl()),
+                                  ctxData->memberData);
 
   --NumUnloadedLazyIterableDeclContexts;
   // FIXME: (transitional) decrement the redundant "always-on" counter.
@@ -1268,10 +1352,9 @@ void IterableDeclContext::checkDeserializeMemberErrorInPackage(ModuleDecl *acces
   // If members were not deserialized, force load here.
   if (!didDeserializeMembers()) {
     // This needs to be set to force load all members if not done already.
-    setHasLazyMembers(true);
-    // Calling getMembers actually loads the members.
-    (void)getMembers();
-    assert(!hasLazyMembers());
+    forceSetHasLazyMembers();
+    loadAllMembers();
+    ASSERT(!hasLazyMembers());
     assert(didDeserializeMembers());
   }
   // Members could have been deserialized from other flows. Check
@@ -1346,43 +1429,45 @@ void IterableDeclContext::checkDeserializeMemberErrorInPackage(ModuleDecl *acces
             if (VD->isStatic() ||
                !VD->hasStorageOrWrapsStorage())
               return;
+
+            // FIXME: this should definitely be using a type walker
+
             // Unwrap in case this var is optional.
             auto varType = VD->getInterfaceType()->getCanonicalType();
             if (auto unwrapped = varType->getCanonicalType()->getOptionalObjectType()) {
               varType = unwrapped->getCanonicalType();
             }
-            // Handle BoundGenericType, e.g. [Foo: Bar], Dictionary<Foo, Bar>.
-            // Check for its arguments types, i.e. Foo, Bar.
-            if (auto boundGeneric = varType->getAs<BoundGenericType>()) {
-                for (auto arg : boundGeneric->getGenericArgs()) {
-                  if (auto argNominal = arg->getNominalOrBoundGenericNominal()) {
-                    if (auto argIDC = dyn_cast<IterableDeclContext>(argNominal)) {
-                      argIDC->checkDeserializeMemberErrorInPackage(getDecl()->getModuleContext());
-                      if (argIDC->hasDeserializeMemberError()) {
-                         setHasDeserializeMemberError(true);
-                        break;
-                      }
-                    }
-                  }
-                }
-            } else if (auto tupleType = varType->getAs<TupleType>()) {
-              // Handle TupleType, e.g. (Foo, Var).
-              for (auto element : tupleType->getElements()) {
-                if (auto elementNominal = element.getType()->getNominalOrBoundGenericNominal()) {
-                    if (auto elementIDC = dyn_cast<IterableDeclContext>(elementNominal)) {
-                      elementIDC->checkDeserializeMemberErrorInPackage(getDecl()->getModuleContext());
-                      if (elementIDC->hasDeserializeMemberError()) {
-                         setHasDeserializeMemberError(true);
-                        break;
-                      }
-                    }
-                  }
-                }
-            } else if (auto varNominal = varType->getNominalOrBoundGenericNominal()) {
-              if (auto varIDC = dyn_cast<IterableDeclContext>(varNominal)) {
+            // Handle generic type arguments, e.g. [Foo: Bar],
+            // Dictionary<Foo, Bar>.
+            if (auto nominalType = varType->getAs<NominalType>()) {
+              if (auto varIDC = dyn_cast<IterableDeclContext>(nominalType->getDecl())) {
                 varIDC->checkDeserializeMemberErrorInPackage(getDecl()->getModuleContext());
                 if (varIDC->hasDeserializeMemberError()) {
                    setHasDeserializeMemberError(true);
+                }
+              }
+              for (auto arg : nominalType->getGenericArgs()) {
+                if (auto argNominal = arg->getNominalDecl()) {
+                  if (auto argIDC = dyn_cast<IterableDeclContext>(argNominal)) {
+                    argIDC->checkDeserializeMemberErrorInPackage(getDecl()->getModuleContext());
+                    if (argIDC->hasDeserializeMemberError()) {
+                       setHasDeserializeMemberError(true);
+                      break;
+                    }
+                  }
+                }
+              }
+            } else if (auto tupleType = varType->getAs<TupleType>()) {
+              // Handle TupleType, e.g. (Foo, Var).
+              for (auto element : tupleType->getElements()) {
+                if (auto elementNominal = element.getType()->getNominalDecl()) {
+                  if (auto elementIDC = dyn_cast<IterableDeclContext>(elementNominal)) {
+                    elementIDC->checkDeserializeMemberErrorInPackage(getDecl()->getModuleContext());
+                    if (elementIDC->hasDeserializeMemberError()) {
+                       setHasDeserializeMemberError(true);
+                      break;
+                    }
+                  }
                 }
               }
             }
@@ -1803,6 +1888,20 @@ bool DeclContext::isUnsupportedNestedProtocol() const {
   return isa<ProtocolDecl>(this) && getParent()->isGenericContext();
 }
 
+bool DeclContext::isUnsupportedNestedNominal() const {
+  if (!isa<NominalTypeDecl>(this))
+    return false;
+
+  auto *parent = getParent();
+  if (parent->isLocalContext() && parent->isGenericContext())
+    return true;
+
+  if (parent->getSelfProtocolDecl())
+    return true;
+
+  return false;
+}
+
 bool DeclContext::isAlwaysAvailableConformanceContext() const {
   auto *ext = dyn_cast<ExtensionDecl>(this);
   if (ext == nullptr)
@@ -1812,6 +1911,5 @@ bool DeclContext::isAlwaysAvailableConformanceContext() const {
   // target.
   auto &ctx = getASTContext();
   auto deploymentTarget = AvailabilityContext::forDeploymentTarget(ctx);
-  auto constraints = getAvailabilityConstraintsForDecl(ext, deploymentTarget);
-  return !constraints.getPrimaryConstraint();
+  return !deploymentTarget.unsatisfiedRestrictionForDecl(ext);
 }

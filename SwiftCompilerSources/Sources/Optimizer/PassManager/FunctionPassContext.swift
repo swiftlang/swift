@@ -25,6 +25,10 @@ struct FunctionPassContext : MutatingContext {
     return bridgedPassContext.continueWithNextSubpassRun(inst.bridged)
   }
 
+  func continueWithNextSubpassRun(forValue value: Value?) -> Bool {
+    return bridgedPassContext.continueWithNextSubpassRun(value.bridged)
+  }
+
   func createSimplifyContext(preserveDebugInfo: Bool,
                              notifyInstructionChanged: @escaping (Instruction) -> ()
   ) -> SimplifyContext {
@@ -52,8 +56,10 @@ struct FunctionPassContext : MutatingContext {
     return LoopTree(bridged: bridgedLT, context: self)
   }
 
-  func notifyNewFunction(function: Function, derivedFrom: Function) {
-    bridgedPassContext.addFunctionToPassManagerWorklist(function.bridged, derivedFrom.bridged)
+  /// Updates all analysis.
+  /// This is useful if a pass needs an updated analysis after invalidating the SIL of a function.
+  func updateAnalysis() {
+    bridgedPassContext.updateAnalysis()
   }
 
   func loadFunction(name: StaticString, loadCalleesRecursively: Bool) -> Function? {
@@ -61,14 +67,6 @@ struct FunctionPassContext : MutatingContext {
       let nameStr = BridgedStringRef(data: nameBuffer.baseAddress, count: nameBuffer.count)
       return _bridged.loadFunction(nameStr, loadCalleesRecursively).function
     }
-  }
-
-  func eliminateDeadAllocations(in function: Function) -> Bool {
-    if bridgedPassContext.eliminateDeadAllocations(function.bridged) {
-      notifyInstructionsChanged()
-      return true
-    }
-    return false
   }
 
   func specializeClassMethodInst(_ cm: ClassMethodInst) -> Bool {
@@ -89,9 +87,35 @@ struct FunctionPassContext : MutatingContext {
     return false
   }
 
+  /// Rewrite `kpi`'s pattern so it no longer depends on the instruction's
+  /// substitution map, specializing the accessor thunks of any computed
+  /// component. If `kpi` was replaced, returns the replacement; the original
+  /// instruction has been erased.
+  func specializeKeyPathInst(_ kpi: KeyPathInst) -> KeyPathInst? {
+    // The replacement is inserted in place of `kpi`.
+    let previous = kpi.previous
+    let block = kpi.parentBlock
+    if bridgedPassContext.specializeKeyPathInst(kpi.bridged) {
+      notifyInstructionsChanged()
+      notifyCallsChanged()
+      return (previous?.next ?? block.instructions.first) as? KeyPathInst
+    }
+    return nil
+  }
+
   func specializeApplies(in function: Function, isMandatory: Bool) -> Bool {
     if bridgedPassContext.specializeAppliesInFunction(function.bridged, isMandatory) {
       notifyInstructionsChanged()
+      notifyCallsChanged()
+      return true
+    }
+    return false
+  }
+
+  func unrollPackLoops(in function: Function) -> Bool {
+    if bridgedPassContext.unrollPackLoopsInFunction(function.bridged) {
+      notifyInstructionsChanged()
+      notifyBranchesChanged()
       notifyCallsChanged()
       return true
     }
@@ -143,6 +167,28 @@ struct FunctionPassContext : MutatingContext {
     }
   }
 
+  typealias DifferentiableFunctionArgumentMangling = (
+    argumentIndex: Int,
+    function: DifferentiableFunctionInst,
+    originalRoot: ThinToThickFunctionInst,
+    jvpRoot: ThinToThickFunctionInst,
+    vjpRoot: ThinToThickFunctionInst
+  )
+
+  func mangle(withDifferentiableFunctionArguments args: [DifferentiableFunctionArgumentMangling],
+              from applySiteCallee: Function) -> String {
+    let bridgedArgManglings = args.map {
+      BridgedPassContext.DifferentiableFunctionArgMangling(
+        argIdx: $0.argumentIndex, inst: $0.function.bridged,
+        originalRoot: $0.originalRoot.bridged, jvpRoot: $0.jvpRoot.bridged,
+        vjpRoot: $0.vjpRoot.bridged)
+    }
+    return bridgedArgManglings.withBridgedArrayRef { bridgedDifferentiableFunctionArgs in
+      String(taking: bridgedPassContext.mangleWithDifferentiableFunctionArgs(
+        bridgedDifferentiableFunctionArgs, applySiteCallee.bridged))
+    }
+  }
+
   func mangle(withConstantCaptureArguments constArgs: [(argumentIndex: Int, argument: Value)],
               from applySiteCallee: Function
   ) -> String {
@@ -168,50 +214,6 @@ struct FunctionPassContext : MutatingContext {
     String(taking: bridgedPassContext.mangleWithChangedRepresentation(original.bridged))
   }
 
-  func createSpecializedFunctionDeclaration(
-    from original: Function, withName specializedFunctionName: String,
-    withParams specializedParameters: [ParameterInfo],
-    withResults specializedResults: [ResultInfo]? = nil,
-    withRepresentation: FunctionTypeRepresentation? = nil,
-    makeBare: Bool = false,
-    preserveGenericSignature: Bool = true
-  ) -> Function {
-    return specializedFunctionName._withBridgedStringRef { nameRef in
-      let bridgedParamInfos = specializedParameters.map { $0._bridged }
-      let repr = withRepresentation ?? original.loweredFunctionType.functionTypeRepresentation
-
-      return bridgedParamInfos.withUnsafeBufferPointer { paramBuf in
-
-        if let bridgedResultInfos = specializedResults?.map({ $0._bridged }) {
-
-          return bridgedResultInfos.withUnsafeBufferPointer { resultBuf in
-            return bridgedPassContext.createSpecializedFunctionDeclaration(
-              nameRef, paramBuf.baseAddress, paramBuf.count,
-              resultBuf.baseAddress, resultBuf.count,
-              original.bridged, repr.bridged, makeBare,
-              preserveGenericSignature
-            ).function
-          }
-        } else {
-          return bridgedPassContext.createSpecializedFunctionDeclaration(
-            nameRef, paramBuf.baseAddress, paramBuf.count,
-            nil, 0,
-            original.bridged, repr.bridged, makeBare,
-            preserveGenericSignature
-          ).function
-        }
-      }
-    }
-  }
-
-  func buildSpecializedFunction<T>(specializedFunction: Function, buildFn: (Function, FunctionPassContext) -> T) -> T {
-    let nestedBridgedContext = bridgedPassContext.initializeNestedPassContext(specializedFunction.bridged)
-    let nestedContext = FunctionPassContext(_bridged: nestedBridgedContext)
-    defer { bridgedPassContext.deinitializedNestedPassContext() }
-
-    return buildFn(specializedFunction, nestedContext)
-  }
-
   /// Makes sure that the lifetime of `value` ends at all control flow paths, even in dead-end blocks.
   /// Inserts destroys in dead-end blocks if those are missing.
   func completeLifetime(of value: Value) {
@@ -220,7 +222,38 @@ struct FunctionPassContext : MutatingContext {
     }
   }
 
+  /// True if the pass has notified that stack nesting needs to be fixed.
+  /// In this case the pass needs to call `fixStackNesting`.
+  var needFixStackNesting: Bool { bridgedPassContext.getNeedFixStackNesting() }
+
+  /// True if the pass has deleted any basic blocks.
+  /// In case a deleted block was an exit blocks of a loop the remaining loop might have become an infinite
+  /// loop. Infinite loops must be eliminated by calling `breakInfiniteLoops`.
+  var needBreakInfiniteLoops: Bool { bridgedPassContext.getNeedBreakInfiniteLoops() }
+
+  /// If `value` is true, notifies that a pass has deleted a basic block which might end up in an infinite loop.
+  /// A pass can set the notification to `false` again if a basic block has been deleted but the pass knows
+  /// that this cannot cause any infinite loops.
+  func setNeedBreakInfiniteLoops(to value: Bool) { bridgedPassContext.setNeedBreakInfiniteLoops(value) }
+
+  /// True if the pass has inserted an `unreachable` instruction.
+  /// In such a case, lifetimes which have reached over this point are cut off and must be completed
+  /// by calling `completeLifetimes`.
+  var needCompleteLifetimes: Bool { bridgedPassContext.getNeedCompleteLifetimes() }
+
+  /// If `value` is true, notifies that a pass has inserted an `unreachable` instruction which might
+  /// have cut off any lifetimes.
+  /// A pass can set the notification to `false` again if an `unreachable` was inserted but the pass
+  /// knows that this didn't cut off any lifetimes.
+  func setNeedCompleteLifetimes(to value: Bool) { bridgedPassContext.setNeedCompleteLifetimes(value) }
+
   func fixStackNesting(in function: Function) {
     bridgedPassContext.fixStackNesting(function.bridged)
+  }
+}
+
+extension VerificationContext {
+  init(_ context: FunctionPassContext) {
+    self.init(_bridged: context._bridged)
   }
 }

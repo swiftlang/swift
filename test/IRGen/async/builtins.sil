@@ -25,15 +25,6 @@ bb0:
   return %1 : $Builtin.NativeObject
 }
 
-// CHECK-LABEL: define hidden swift{{(tail)?}}cc void @cancel_task(ptr %0)
-// CHECK:  call swift{{(tail)?}}cc void @swift_task_cancel(ptr %0)
-sil hidden [ossa] @cancel_task : $@convention(method) (@guaranteed Builtin.NativeObject) -> () {
-bb0(%0 : @guaranteed $Builtin.NativeObject):
-  %4 = builtin "cancelAsyncTask"(%0 : $Builtin.NativeObject) : $()
-  %5 = tuple ()
-  return %5 : $()
-}
-
 // CHECK-LABEL: define hidden swift{{(tail)?}}cc void @launch_future
 sil hidden [ossa] @launch_future : $@convention(method) <T> (Int, @owned @async @callee_guaranteed @substituted <τ_0_0> () -> (@out τ_0_0, @error Error) for <T>) -> () {
 bb0(%flags : $Int, %taskFunction: @owned $@async @callee_guaranteed @substituted <τ_0_0> () -> (@out τ_0_0, @error Error) for <T>):
@@ -106,17 +97,16 @@ bb0(%taskGroup : $Builtin.RawPointer, %taskFunction : $@async @callee_guaranteed
 sil hidden [ossa] @launch_future_opt_task_group : $@convention(method) <T> (Int, Optional<Builtin.RawPointer>, @owned @async @callee_guaranteed @substituted <τ_0_0> () -> (@out τ_0_0, @error Error) for <T>) -> () {
 bb0(%flags : $Int, %optTaskGroup : $Optional<Builtin.RawPointer>, %taskFunction: @owned $@async @callee_guaranteed @substituted <τ_0_0> () -> (@out τ_0_0, @error Error) for <T>):
   // CHECK: [[OPTIONS:%.*]] = alloca %swift.task_group_task_option
-  // CHECK: [[GROUP_IS_NULL:%.*]] = icmp eq [[INT]] %1, 0
+  // CHECK: [[GROUP_IS_NULL:%.*]] = icmp eq ptr %1, null
   // CHECK: br i1 [[GROUP_IS_NULL]], label %task_group.cont, label %task_group.some
   // CHECK: task_group.some:
-  // CHECK: [[GROUP:%.*]] = inttoptr [[INT]] %1 to ptr
   // CHECK: [[BASE_GEP:%.*]] = getelementptr inbounds{{.*}} %swift.task_group_task_option, ptr [[OPTIONS]], i32 0, i32 0
   // CHECK: [[FLAGS_GEP:%.*]] = getelementptr inbounds{{.*}} %swift.task_option, ptr [[BASE_GEP]], i32 0, i32 0
   // CHECK: store [[INT]] 1, ptr [[FLAGS_GEP]], align
   // CHECK: [[PARENT_GEP:%.*]] = getelementptr inbounds{{.*}} %swift.task_option, ptr [[BASE_GEP]], i32 0, i32 1
   // CHECK: store ptr null, ptr [[PARENT_GEP]], align
   // CHECK: [[GROUP_GEP:%.*]] = getelementptr inbounds{{.*}} %swift.task_group_task_option, ptr [[OPTIONS]], i32 0, i32 1
-  // CHECK: store ptr [[GROUP]], ptr [[GROUP_GEP]], align
+  // CHECK: store ptr %1, ptr [[GROUP_GEP]], align
   // CHECK: br label %task_group.cont
   // CHECK: task_group.cont:
   // CHECK: phi ptr [ null, %entry ], [ [[OPTIONS]], %task_group.some ]
@@ -263,7 +253,7 @@ bb0(%out : $*Pair<T>):
   // CHECK-NEXT:    call swiftcc void @swift_asyncLet_begin({{.*}}, ptr [[METADATA]], {{.*}})
   %asyncLet = builtin "startAsyncLetWithLocalBuffer"<Pair<T>>(%scratch, %fn, %outPtr) : $Builtin.RawPointer
 
-  // CHECK:         musttail call swifttailcc void @swift_asyncLet_finish
+  // CHECK:         musttail call swifttailcc void @swift_asyncLet_finish(ptr swiftasync {{%[^,]+}},
   %t0 = builtin "finishAsyncLet"(%asyncLet, %outPtr) : $()
   %t1 = builtin "endAsyncLetLifetime"(%asyncLet, %fn) : $()
   %result = tuple ()
@@ -275,17 +265,19 @@ bb0(%out : $*Pair<T>):
   unreachable
 }
 
+// CHECK: declare{{( dllimport)?}} swifttailcc void @swift_asyncLet_finish(ptr swiftasync, ptr, ptr, ptr, ptr)
+
 // CHECK-LABEL: define hidden swift{{(tail)?}}cc  void @task_group_create_destroy
 sil hidden [ossa] @task_group_create_destroy : $@async () -> () {
 bb0:
   // CHECK:      [[TASKGROUP:%.*]] = alloca [32 x ptr], align 16
-  // CHECK: call void @llvm.lifetime.start.p0(i64 -1, ptr [[TASKGROUP]])
+  // CHECK: call void @llvm.lifetime.start.p0(ptr [[TASKGROUP]])
   // CHECK-NEXT: call swiftcc void @swift_taskGroup_initialize(ptr [[TASKGROUP]], ptr {{.*}})
   %0 = metatype $@thin Builtin.Int32.Type
   %1 = builtin "createTaskGroup"<Builtin.Int32>(%0: $@thin Builtin.Int32.Type) : $Builtin.RawPointer
 
   // CHECK-NEXT: call swiftcc void @swift_taskGroup_destroy(ptr [[TASKGROUP]])
-  // CHECK-NEXT: call void @llvm.lifetime.end.p0(i64 -1, ptr [[TASKGROUP]])
+  // CHECK-NEXT: call void @llvm.lifetime.end.p0(ptr [[TASKGROUP]])
   builtin "destroyTaskGroup"(%1 : $Builtin.RawPointer) : $()
 
   %21 = tuple ()
@@ -296,7 +288,7 @@ bb0:
 sil hidden [ossa] @task_group_create_destroy_generic : $@async <T> () -> () {
 bb0:
   // CHECK:      [[TASKGROUP:%.*]] = alloca [32 x ptr], align 16
-  // CHECK: call void @llvm.lifetime.start.p0(i64 -1, ptr [[TASKGROUP]])
+  // CHECK: call void @llvm.lifetime.start.p0(ptr [[TASKGROUP]])
 
   // We've set up a function that has no reason to request type metadata
   // for Pair<T> except to pass it to swift_taskGroup_initialize. Make sure
@@ -311,7 +303,7 @@ bb0:
   %1 = builtin "createTaskGroup"<Pair<T>>(%0: $@thin Pair<T>.Type) : $Builtin.RawPointer
 
   // CHECK-NEXT: call swiftcc void @swift_taskGroup_destroy(ptr [[TASKGROUP]])
-  // CHECK-NEXT: call void @llvm.lifetime.end.p0(i64 -1, ptr [[TASKGROUP]])
+  // CHECK-NEXT: call void @llvm.lifetime.end.p0(ptr [[TASKGROUP]])
   builtin "destroyTaskGroup"(%1 : $Builtin.RawPointer) : $()
 
   %21 = tuple ()

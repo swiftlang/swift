@@ -11,6 +11,8 @@ import StdlibUnittest
 
 var ReferenceTestSuite = TestSuite("Reference")
 
+func makeTuple() -> (UInt8, UInt8, UInt8, UInt8) { (10, 20, 30, 40) }
+
 ReferenceTestSuite.test("read-lvalue-reference") {
   expectNotEqual(13, getStaticInt())
   setStaticInt(13)
@@ -72,6 +74,14 @@ ReferenceTestSuite.test("func-rvalue-reference") {
   expectEqual(61, cxxF())
 }
 
+ReferenceTestSuite.test("pass-func-reference") {
+  expectNotEqual(73, getStaticInt())
+  setStaticInt(73)
+  expectEqual(73, callFuncRef(getStaticInt))
+  expectEqual(73, callFuncRvalueRef(consuming: getStaticInt))
+  expectEqual(73, callFuncRef(getFuncRef()))
+}
+
 ReferenceTestSuite.test("pod-struct-const-lvalue-reference") {
   expectNotEqual(getStaticInt(), 78)
   takeConstRef(78)
@@ -106,6 +116,37 @@ ReferenceTestSuite.test("const reference to template") {
 ReferenceTestSuite.test("rvalue reference of trivial type") {
   setStaticIntRvalueRef(consuming: 2)
   expectEqual(2, getStaticInt())
+}
+
+ReferenceTestSuite.test("const reference to array") {
+  let tuple: (UInt8, UInt8, UInt8, UInt8) = (10, 20, 30, 40)
+  expectEqual(100, sumArrayRef4(tuple))
+}
+
+ReferenceTestSuite.test("const reference to array temporary") {
+  expectEqual(100, sumArrayRef4((10, 20, 30, 40)))
+  expectEqual(100, sumArrayRef4(makeTuple()))
+}
+
+ReferenceTestSuite.test("rvalue reference to array") {
+  let tuple: (UInt8, UInt8, UInt8, UInt8) = (10, 20, 30, 40)
+  expectEqual(100, sumArrayRValueRef4(consuming: tuple))
+  expectEqual(100, sumArrayRValueRef4(consuming: (10, 20, 30, 40)))
+}
+
+ReferenceTestSuite.test("const reference to array typealias") {
+  let bytes: ByteArray16Typealias = (7, 0, 0, 0, 0, 0, 0, 0,
+                                     0, 0, 0, 0, 0, 0, 0, 0)
+  expectEqual(7, firstByteOfArrayRefTypealias(bytes))
+}
+
+ReferenceTestSuite.test("reference parameter of a C function pointer") {
+  callWithIntRef { $0.pointee = 99 }
+  expectEqual(99, getStaticInt())
+
+  callWithConstIntRef { expectEqual(43, $0) }
+  callWithIntRvalueRef { expectEqual(44, $0) }
+  callWithConstIntRvalueRef { expectEqual(45, $0) }
 }
 
 runAllTests()

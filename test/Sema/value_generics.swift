@@ -1,4 +1,4 @@
-// RUN: %target-typecheck-verify-swift -disable-availability-checking
+// RUN: %target-typecheck-verify-swift -target %target-swift-6.2-abi-triple
 
 protocol P {}
 protocol Q {}
@@ -60,22 +60,22 @@ struct GenericWithIntParam<T: ~Copyable & ~Escapable, let N: Int> {}
 
 extension Generic where T == 123 {} // expected-error {{cannot constrain type parameter 'T' to be integer '123'}}
 extension Generic where T == 123.Type {} // expected-error {{cannot constrain type parameter 'T' to be integer '123'}}
-                                         // expected-error@-1 {{expected '{' in extension}}
+                                         // expected-cparser-error@-1 {{expected '{' in extension}} expected-astgen-error@-1 {{unexpected code '.Type' in extension}}
 extension Generic where T == 123? {} // expected-error {{cannot constrain type parameter 'T' to be integer '123'}}
-                                     // expected-error@-1 {{expected '{' in extension}}
+                                     // expected-cparser-error@-1 {{expected '{' in extension}} expected-astgen-error@-1 {{unexpected code '?' in extension}}
 
-func f(_: Generic<123>) {} // expected-error {{integer unexpectedly used in a type position}}
+func f(_: Generic<123>) {} // expected-error {{cannot use value type '123' for generic argument 'T'}}
 func g<let N: Int>(_: Generic<N>) {} // expected-error {{cannot use value type 'N' for generic argument 'T'}}
-func h(_: (Int, 123)) {} // expected-error {{expected type}}
-func i(_: () -> 123) {} // expected-error {{expected type}}
+func h(_: (Int, 123)) {} // expected-error {{expected type}} expected-astgen-error {{unexpected code '123' in tuple type}}
+func i(_: () -> 123) {} // expected-cparser-error {{expected type}} expected-astgen-error {{expected return type in function type}} expected-astgen-error {{unexpected code '123' in parameter clause}}
 func j(_: (A<123>) -> ()) {} // OK
-func k(_: some 123) {} // expected-error {{expected parameter type following ':'}}
+func k(_: some 123) {} // expected-cparser-error {{expected parameter type following ':'}} expected-astgen-error {{expected type in type}} expected-astgen-error {{unexpected code '123' in parameter clause}}
 func l(_: GenericWithIntParam<123, Int>) {}
 // expected-error@-1 {{cannot pass type 'Int' as a value for generic value 'N'}}
 // expected-error@-2 {{cannot use value type '123' for generic argument 'T'}}
 func m(_: GenericWithIntParam<Int, 123>) {} // OK
 
-typealias One = 1 // expected-error {{expected type in type alias declaration}}
+typealias One = 1 // expected-cparser-error {{expected type in type alias declaration}} expected-astgen-error {{expected type in typealias declaration}} expected-astgen-warning {{integer literal is unused}}
 
 // Unsupported type in value type parameter definition.
 do {
@@ -222,3 +222,36 @@ struct H<let I: Int> { // expected-note {{'I' previously declared here}}
 }
 
 typealias J = E<Int, 123>.b // expected-error {{static property 'b' is not a member type of 'E<Int, 123>'}}
+
+struct PackAndValue<each T, let N: Int> {} // expected-note {{generic struct 'PackAndValue' declared here}}
+
+func packAndValueConcrete(_: PackAndValue<Int, String, 2>) {}
+func packAndValueEmptyPack(_: PackAndValue<2>) {}
+func packAndValueExpansion<each U>(_: PackAndValue<repeat each U, 3>) {}
+func packAndValueExpansionWithValue<each U, let M: Int>(_: PackAndValue<repeat each U, M>) {}
+func packAndValueExpansionMixed<each U>(_: PackAndValue<Int, repeat each U, Bool, 4>) {}
+
+func packAndValueTypeForValue(_: PackAndValue<Int, Bool>) {} // expected-error {{cannot pass type 'Bool' as a value for generic value 'N'}}
+func packAndValueExpansionForValue<each U>(_: PackAndValue<Int, repeat each U>) {} // expected-error {{generic type 'PackAndValue' specialized with mismatched type parameter pack}}
+
+struct ValueAndPack<let N: Int, each T> {}
+
+func valueAndPackExpansion<each U>(_: ValueAndPack<3, repeat each U>) {}
+
+func packAndValueInExpression<each U>(_: repeat each U) {
+  _ = PackAndValue<repeat each U, 3>()
+}
+
+func packAndValueIntegersInPack(_: PackAndValue<1, 2, 3>) {}
+// expected-error@-1 {{cannot use value type '1' for generic argument 'each T'}}
+// expected-error@-2 {{cannot use value type '2' for generic argument 'each T'}}
+
+// A type with value parameters but no parameter packs still rejects pack
+// expansions.
+struct ValueOnly<let N: Int> {}
+
+func valueOnlyExpansion<each U>(_: ValueOnly<repeat each U>) {}
+// expected-error@-1 {{pack expansion 'repeat each U' can only appear in a function parameter list, tuple element, or generic argument of a variadic type}}
+
+func inlineArrayExpansion<each U>(_: InlineArray<repeat each U, Int>) {}
+// expected-error@-1 {{pack expansion 'repeat each U' can only appear in a function parameter list, tuple element, or generic argument of a variadic type}}

@@ -3,8 +3,12 @@
 // RUN:   -module-name test \
 // RUN:   -enable-experimental-feature Lifetimes \
 // RUN:   2>&1 | %FileCheck %s
+// RUN: %target-swift-frontend -enable-lifetime-resolution %s -Xllvm -sil-print-types -emit-sil \
+// RUN:   -sil-verify-all \
+// RUN:   -module-name test \
+// RUN:   -enable-experimental-feature Lifetimes \
+// RUN:   2>&1 | %FileCheck %s
 
-// REQUIRES: swift_in_compiler
 // REQUIRES: swift_feature_Lifetimes
 
 struct BV : ~Escapable {
@@ -59,6 +63,8 @@ extension NEOptional where Wrapped: ~Escapable {
   @_lifetime(copy some)
   public init(_ some: consuming Wrapped) { self = .some(some) }
 }
+
+extension NEOptional: Escapable where Wrapped: Escapable {}
 
 func takeClosure(_: () -> ()) {}
 

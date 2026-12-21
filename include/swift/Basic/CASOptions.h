@@ -20,6 +20,7 @@
 
 #include "clang/CAS/CASOptions.h"
 #include "llvm/ADT/Hashing.h"
+#include "llvm/CAS/CASConfiguration.h"
 
 namespace swift {
 
@@ -34,11 +35,15 @@ public:
   /// Skip replaying outputs from cache.
   bool CacheSkipReplay = false;
 
+  /// When using EnableCaching, write the output file's hash (as determined by
+  /// the CAS hashing schema) as a file extended attribute (xattr).
+  bool WriteOutputHashXAttr = false;
+
   /// Import modules from CAS.
   bool ImportModuleFromCAS = false;
 
-  /// CASOptions
-  clang::CASOptions CASOpts;
+  /// CAS Configuration.
+  llvm::cas::CASConfiguration Config;
 
   /// Clang Include Trees.
   std::string ClangIncludeTree;
@@ -52,8 +57,25 @@ public:
   /// Cache key for imported bridging header.
   std::string BridgingHeaderPCHCacheKey;
 
+  /// CAS FS root to be used for dep-scanning.
+  std::string DepscanCASFileSystemRootID;
+
+  /// Paths for using the underlying file system instead of CASFS.
+  std::vector<std::string> CASFSEscapePaths;
+
   /// Has immutable file system input.
   bool HasImmutableFileSystem = false;
+
+  /// Read the input files from disk and overlay them on top of the CAS file
+  /// system, instead of expecting the CAS to provide them. This makes the
+  /// input files editable, and is incompatible with caching since their
+  /// content no longer contributes to the cache key.
+  bool CASFSInputOverlay = false;
+
+  /// Path prefixes that the dependency scanner substituted into this
+  /// invocation, i.e. the `<prefix>` arguments of `-cache-replay-prefix-map`.
+  /// Paths under these prefixes are not the original paths on disk.
+  std::vector<std::string> ScannerMappedPrefixes;
 
   /// Get the CAS configuration flags.
   void enumerateCASConfigurationFlags(
@@ -61,7 +83,7 @@ public:
 
   /// Check to see if a CASFileSystem is required.
   bool requireCASFS() const {
-    return EnableCaching &&
+    return (EnableCaching || CASFSInputOverlay) &&
            (!ClangIncludeTree.empty() || !ClangIncludeTreeFileList.empty() ||
             !InputFileKey.empty() || !BridgingHeaderPCHCacheKey.empty());
   }

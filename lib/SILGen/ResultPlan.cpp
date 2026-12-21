@@ -20,7 +20,6 @@
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/LocalArchetypeRequirementCollector.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/SIL/AbstractionPatternGenerators.h"
 
 using namespace swift;
@@ -206,7 +205,7 @@ public:
 
     ManagedValue value;
     // If the value isn't address-only, go ahead and load.
-    if (!substTL.isAddressOnly()) {
+    if (substTL.isLoadableOrOpaque(SGF.F)) {
       auto load = substTL.emitLoad(SGF.B, loc, resultBuf,
                                    LoadOwnershipQualifier::Take);
       value = SGF.emitManagedRValueWithCleanup(load);
@@ -255,7 +254,7 @@ public:
       auto &substTL = SGF.getTypeLowering(value.getType());
 
       // If the value isn't address-only, go ahead and load.
-      if (!substTL.isAddressOnly()) {
+      if (substTL.isLoadableOrOpaque(SGF.F)) {
         auto load = substTL.emitLoad(SGF.B, loc, value.forward(SGF),
                                      LoadOwnershipQualifier::Take);
         value = SGF.emitManagedRValueWithCleanup(load);
@@ -275,9 +274,20 @@ public:
                        AbstractionPattern origType, CanType substType,
                        Initialization *init,
                        SILFunctionTypeRepresentation rep) {
+    SILType loweredResultTy = SGF.getLoweredType(substType);
+
+    // substType can lack concurrency annotations that the callee's result has.
+    if (value.getType().getObjectType().differsOnlyInConcurrency(
+            loweredResultTy.getObjectType())) {
+      value = value.getType().isAddress()
+                  ? SGF.B.createUncheckedAddrCast(
+                        loc, value, loweredResultTy.getAddressType())
+                  : SGF.B.createUncheckedForwardingCast(loc, value,
+                                                        loweredResultTy);
+    }
+
     // Reabstract the value if the types don't match.  This can happen
     // due to either substitution reabstractions or bridging.
-    SILType loweredResultTy = SGF.getLoweredType(substType);
     if (value.getType().hasAbstractionDifference(rep, loweredResultTy)) {
       Conversion conversion = [&] {
         // Assume that a C-language API doesn't have substitution
@@ -539,7 +549,7 @@ public:
         // Move the value into the destination.
         ManagedValue eltMV = [&] {
           auto &eltTL = SGF.getTypeLowering(eltAddrTy);
-          if (!eltTL.isAddressOnly()) {
+          if (eltTL.isLoadableOrOpaque(SGF.F)) {
             auto load = eltTL.emitLoad(SGF.B, loc, eltAddr,
                                        LoadOwnershipQualifier::Take);
             return SGF.emitManagedRValueWithCleanup(load, eltTL);
@@ -732,8 +742,8 @@ public:
     auto *unsafeContinuationDecl = ctx.getUnsafeContinuationDecl();
     auto errorTy = throws ? ctx.getErrorExistentialType() : ctx.getNeverType();
     auto continuationTy =
-        BoundGenericType::get(unsafeContinuationDecl, /*parent=*/Type(),
-                              {calleeTypeInfo.substResultType, errorTy})
+        NominalType::get(unsafeContinuationDecl, /*parent=*/Type(),
+                         {calleeTypeInfo.substResultType, errorTy}, ctx)
             ->getCanonicalType();
 
     auto wrappedContinuation = SGF.B.createStruct(
@@ -746,8 +756,8 @@ public:
     if (checkedBridging) {
       auto *checkedContinuationDecl = ctx.getCheckedContinuationDecl();
       continuationTy =
-          BoundGenericType::get(checkedContinuationDecl, /*parent=*/Type(),
-                                {calleeTypeInfo.substResultType, errorTy})
+          NominalType::get(checkedContinuationDecl, /*parent=*/Type(),
+                           {calleeTypeInfo.substResultType, errorTy}, ctx)
               ->getCanonicalType();
     }
 
@@ -927,6 +937,10 @@ public:
             SGF.B.createProjectBlockStorage(loc, blockStorage);
 
         ManagedValue continuation;
+        // Set when the continuation had to be loaded as an owned value; this
+        // block is emitted out of line, so it cannot rely on a scope cleanup
+        // and destroys the value explicitly after the resume call below.
+        SILValue continuationToDestroy;
         {
           FormalEvaluationScope scope(SGF);
 
@@ -942,15 +956,23 @@ public:
               SILType::getPrimitiveAddressType(continuationTy));
 
           // If we are calling the unsafe variant, we always pass the value in
-          // registers.
-          if (!checkedBridging)
+          // registers. A checked continuation is passed indirectly, but only
+          // in lowered-address mode; with opaque values the intrinsic takes it
+          // as a value too.
+          if (!checkedBridging) {
             continuation = SGF.B.createLoadTrivial(loc, continuation);
+          } else if (!SGF.silConv.useLoweredAddresses()) {
+            continuationToDestroy = SGF.B.emitLoadValueOperation(
+                loc, continuation.getValue(), LoadOwnershipQualifier::Copy);
+            continuation = ManagedValue::forOwnedRValue(
+                continuationToDestroy, CleanupHandle::invalid());
+          }
         }
 
         auto mappedOutContinuationTy =
             continuationTy->mapTypeOutOfEnvironment()->getCanonicalType();
         auto resumeType =
-            cast<BoundGenericType>(mappedOutContinuationTy).getGenericArgs()[0];
+            cast<NominalType>(mappedOutContinuationTy).getGenericArgs()[0];
 
         auto errorIntrinsic =
             checkedBridging
@@ -969,6 +991,9 @@ public:
              SGF.B.copyOwnedObjectRValue(loc, bridgedForeignError,
                                          ManagedValue::ScopeKind::Lexical)},
             SGFContext());
+
+        if (continuationToDestroy)
+          SGF.B.createDestroyValue(loc, continuationToDestroy);
 
         // Second, emit a branch from the end of the foreign error block to the
         // await block, to await the continuation which was just fulfilled.
@@ -1209,24 +1234,28 @@ ResultPlanPtr ResultPlanBuilder::build(Initialization *init,
   // Otherwise, grab the next result.
   auto result = allResults.pop_back_val();
 
-  return buildForScalar(init, origType, substType, result);
+  return buildForScalar(init, origType, substType, result,
+                        SGF.silConv.isSILIndirect(result));
 }
 
 ResultPlanPtr ResultPlanBuilder::buildForScalar(Initialization *init,
                                                 AbstractionPattern origType,
                                                 CanType substType,
-                                                SILResultInfo result) {
+                                                SILResultInfo result,
+                                                bool isIndirect) {
   auto calleeTy = calleeTypeInfo.substFnType;
   
   // If the result is indirect, and we have an address to emit into, and
-  // there are no abstraction differences, then just do it.
-  if (init && init->canPerformInPlaceInitialization() &&
-      SGF.silConv.isSILIndirect(result) &&
-      !SGF.getLoweredType(substType).getAddressType().hasAbstractionDifference(
-          calleeTypeInfo.getOverrideRep(),
-          result.getSILStorageType(SGF.SGM.M, calleeTy,
-                                   SGF.getTypeExpansionContext()))) {
-    return ResultPlanPtr(new InPlaceInitializationResultPlan(init));
+  // there are no abstraction differences, then just do it. emitRawApply casts
+  // away differences in concurrency annotations.
+  if (init && init->canPerformInPlaceInitialization() && isIndirect) {
+    auto destTy = SGF.getLoweredType(substType).getAddressType();
+    auto resultTy = result.getSILStorageType(SGF.SGM.M, calleeTy,
+                                             SGF.getTypeExpansionContext());
+    if (destTy.differsOnlyInConcurrency(resultTy) ||
+        !destTy.hasAbstractionDifference(calleeTypeInfo.getOverrideRep(),
+                                         resultTy))
+      return ResultPlanPtr(new InPlaceInitializationResultPlan(init));
   }
 
   // Otherwise, we need to:
@@ -1244,14 +1273,14 @@ ResultPlanPtr ResultPlanBuilder::buildForScalar(Initialization *init,
           .getReturnValueType(SGF.SGM.M, calleeTy,
                               SGF.getTypeExpansionContext())
           ->hasOpenedExistential() &&
-      SGF.silConv.isSILIndirect(result)) {
+      isIndirect) {
     return ResultPlanPtr(
       new IndirectOpenedSelfResultPlan(SGF, origType, substType));
   }
 
   // Create a temporary if the result is indirect.
   TemporaryInitializationPtr temporary;
-  if (SGF.silConv.isSILIndirect(result)) {
+  if (isIndirect) {
     auto &resultTL = SGF.getTypeLowering(result.getReturnValueType(
         SGF.SGM.M, calleeTy, SGF.getTypeExpansionContext()));
     SILLocation tmpLoc(loc);
@@ -1368,8 +1397,11 @@ ResultPlanBuilder::buildScalarIntoPack(SILValue packAddr,
   SILResultInfo resultInfo(loweredEltType, ResultConvention::Indirect);
 
   // Use the normal scalar emission path to gather an indirect result
-  // of that type.
-  auto plan = buildForScalar(init, origType, substType, resultInfo);
+  // of that type. Pack elements are always passed by address.
+  // FIXME: Pass the element directly, and drop isIndirect, once packs are
+  // opaque values.
+  auto plan = buildForScalar(init, origType, substType, resultInfo,
+                             /*isIndirect=*/true);
 
   // Immediately gather the indirect result.
   SmallVector<SILValue, 1> indirectResults;
@@ -1417,8 +1449,8 @@ ResultPlanPtr ResultPlanBuilder::buildForTuple(Initialization *init,
   // do that if we're not using lowered addresses because we prefer to
   // build tuples with scalar operations.
   auto &substTL = SGF.getTypeLowering(substType);
-  assert(substTL.isAddressOnly() || !substHasPackExpansion);
-  if (substTL.isAddressOnly() &&
+  assert(substTL.getRecursiveProperties().isAddressOnly() || !substHasPackExpansion);
+  if (substTL.getRecursiveProperties().isAddressOnly() &&
       (substHasPackExpansion ||
        (init != nullptr && SGF.F.getConventions().useLoweredAddresses()))) {
     // Create a temporary.

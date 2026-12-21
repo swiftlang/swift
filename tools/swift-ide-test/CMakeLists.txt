@@ -6,17 +6,23 @@ add_swift_host_tool(swift-ide-test
   THINLTO_LD64_ADD_FLTO_CODEGEN_ONLY
   HAS_SWIFT_MODULES
 )
-target_link_libraries(swift-ide-test
-                      PRIVATE
-                        swiftAST
-                        swiftDriver
-                        swiftFrontend
-                        swiftIDE
-                        swiftIDETool
-                        swiftCompilerModules)
+if(SWIFT_BUILD_COMPILER_DYLIB)
+  target_link_libraries(swift-ide-test
+                        PRIVATE
+                          SwiftCompilerShared)
+else()
+  target_link_libraries(swift-ide-test
+                        PRIVATE
+                          swiftAST
+                          swiftDriver
+                          swiftFrontend
+                          swiftIDE
+                          swiftIDETool
+                          swiftCompilerModules)
+endif()
 
 # If libxml2 is available, make it available for swift-ide-test.
-if(LLVM_ENABLE_LIBXML2)
+if(SWIFT_HAVE_LIBXML2)
   target_link_libraries(swift-ide-test PRIVATE LibXml2::LibXml2)
   target_compile_definitions(swift-ide-test PRIVATE SWIFT_HAVE_LIBXML=1)
 endif()

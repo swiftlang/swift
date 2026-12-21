@@ -19,9 +19,9 @@
 #include "SwitchEnumBuilder.h"
 #include "swift/AST/GenericSignature.h"
 #include "swift/AST/SubstitutionMap.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/SIL/DynamicCasts.h"
 #include "swift/SIL/SILInstruction.h"
+#include "swift/SIL/SILValue.h"
 
 using namespace swift;
 using namespace Lowering;
@@ -61,22 +61,129 @@ SILDebugLocation SILGenBuilder::getSILDebugLocation(SILLocation Loc,
 }
 
 //===----------------------------------------------------------------------===//
+//                             SILValue APIs
+//===----------------------------------------------------------------------===//
+
+/// When the frontend generates synthesized conformances it generates a
+/// fully-typechecked AST without source locations. This means that the
+/// ASTScope-based mechanism to generate SILDebugScopes doesn't work, which
+/// means we can't disambiguate local variables in different lexical
+/// scopes. To avoid a verification error later in the pipeline, drop all
+/// variables without a proper source location. \p Var.Loc must be set.
+static bool shouldDropVariable(const SILDebugVariable &Var) {
+  ASSERT(Var.Loc && "the variable location must be set");
+  return !Var.ArgNo && Var.Loc->isSynthesizedAST();
+}
+
+/// Substitute anonymous function arguments with "_$ArgNo", or return nullopt
+/// if the variable is dropped. \p Var.Loc must be set. \p Name provides the
+/// storage for the new name and must outlive the returned variable.
+static std::optional<SILDebugVariable>
+substituteAnonymousArgs(llvm::SmallString<4> &Name,
+                        std::optional<SILDebugVariable> Var) {
+  if (!Var)
+    return Var;
+  if (shouldDropVariable(*Var))
+    return {};
+  if (!Var->ArgNo || !Var->Name.empty())
+    return Var;
+
+  auto *VD = Var->getDecl();
+  if (VD && !VD->getName().empty())
+    return Var;
+
+  llvm::raw_svector_ostream(Name) << '_' << (Var->ArgNo - 1);
+  Var->Name = Name;
+  return Var;
+}
+
+DebugValueInst *SILGenBuilder::emitDebugDescription(SILLocation Loc,
+                                                    SILValue src,
+                                                    SILDebugVariable Var) {
+  // Don't apply location overrides on variables.
+  if (!Var.Loc)
+    Var.Loc = Loc.strippedForDebugVariable();
+  if (shouldDropVariable(Var))
+    return nullptr;
+
+  if (src->getType().isAddress()) {
+    Var.DIExpr.prependElements(
+        {SILDIExprElement::createOperator(SILDIExprOperator::Dereference)});
+  }
+  llvm::SmallString<4> Name;
+  return createDebugValue(Loc, src, *substituteAnonymousArgs(Name, Var));
+}
+
+AllocStackInst *SILGenBuilder::createAllocStack(
+    SILLocation Loc, SILType elementType, std::optional<SILDebugVariable> Var,
+    HasDynamicLifetime_t dynamic, IsLexical_t isLexical,
+    IsFromVarDecl_t isFromVarDecl, UsesMoveableValueDebugInfo_t wasMoved,
+    bool skipVarDeclAssert) {
+  // Don't apply location overrides on variables.
+  if (Var && !Var->Loc)
+    Var->Loc = Loc.strippedForDebugVariable();
+  llvm::SmallString<4> Name;
+  std::optional<SILDebugVariable> SubstitutedVar =
+      substituteAnonymousArgs(Name, Var);
+  return SILBuilder::createAllocStack(Loc, elementType, SubstitutedVar, dynamic,
+                                      isLexical, isFromVarDecl, wasMoved,
+                                      skipVarDeclAssert);
+}
+
+AllocBoxInst *SILGenBuilder::createAllocBox(
+    SILLocation Loc, CanSILBoxType BoxType, std::optional<SILDebugVariable> Var,
+    HasDynamicLifetime_t hasDynamicLifetime, bool reflection,
+    UsesMoveableValueDebugInfo_t usesMoveableValueDebugInfo,
+    bool skipVarDeclAssert, HasPointerEscape_t hasPointerEscape,
+    bool inferredImmutable) {
+  // Don't apply location overrides on variables.
+  if (Var && !Var->Loc)
+    Var->Loc = Loc.strippedForDebugVariable();
+  llvm::SmallString<4> Name;
+  std::optional<SILDebugVariable> SubstitutedVar =
+      substituteAnonymousArgs(Name, Var);
+  return SILBuilder::createAllocBox(
+      Loc, BoxType, SubstitutedVar, hasDynamicLifetime, reflection,
+      usesMoveableValueDebugInfo, skipVarDeclAssert, hasPointerEscape,
+      inferredImmutable);
+}
+
+PartialApplyInst *SILGenBuilder::createPartialApply(
+    SILLocation Loc, SILValue Fn, SubstitutionMap Subs, ArrayRef<SILValue> Args,
+    ParameterConvention CalleeConvention,
+    SILFunctionTypeIsolation ResultIsolation,
+    PartialApplyInst::OnStackKind OnStack, StackAllocationIsNested_t IsNested,
+    const GenericSpecializationInformation *SpecializationInfo,
+    std::optional<ExecutionSemantics> Semantics) {
+
+  // We completely drop the generic signature if all generic parameters were
+  // concrete. Similar to emitRawApply.
+  if (Subs && !Subs.isEffectivelyGeneric())
+    Subs = SubstitutionMap();
+
+  return SILBuilder::createPartialApply(
+      Loc, Fn, Subs, Args, CalleeConvention, ResultIsolation, Semantics,
+      OnStack, IsNested, SpecializationInfo, std::nullopt);
+}
+
+//===----------------------------------------------------------------------===//
 //                             Managed Value APIs
 //===----------------------------------------------------------------------===//
 
-ManagedValue SILGenBuilder::createPartialApply(SILLocation loc, SILValue fn,
-                                               SubstitutionMap subs,
-                                               ArrayRef<ManagedValue> args,
-                                               ParameterConvention calleeConvention,
-                                         SILFunctionTypeIsolation resultIsolation) {
+ManagedValue SILGenBuilder::createPartialApply(
+    SILLocation loc, SILValue fn, SubstitutionMap subs,
+    ArrayRef<ManagedValue> args, ParameterConvention calleeConvention,
+    SILFunctionTypeIsolation resultIsolation,
+    std::optional<ExecutionSemantics> executionSemantics) {
   llvm::SmallVector<SILValue, 8> values;
   llvm::transform(args, std::back_inserter(values),
                   [&](ManagedValue mv) -> SILValue {
     return mv.forward(getSILGenFunction());
   });
-  SILValue result =
-      createPartialApply(loc, fn, subs, values, calleeConvention,
-                         resultIsolation);
+  SILValue result = createPartialApply(
+      loc, fn, subs, values, calleeConvention, resultIsolation,
+      PartialApplyInst::OnStackKind::NotOnStack, StackAllocationIsNested,
+      nullptr, executionSemantics);
   // Partial apply instructions create a box, so we need to put on a cleanup.
   return getSILGenFunction().emitManagedRValueWithCleanup(result);
 }
@@ -84,10 +191,10 @@ ManagedValue SILGenBuilder::createPartialApply(SILLocation loc, SILValue fn,
 ManagedValue
 SILGenBuilder::createConvertFunction(SILLocation loc, ManagedValue fn,
                                      SILType resultTy,
-                                     bool withoutActuallyEscaping) {
+                                     ConvertFunctionInst::Kind kind) {
   CleanupCloner cloner(*this, fn);
   SILValue result = createConvertFunction(loc, fn.forward(getSILGenFunction()),
-                                          resultTy, withoutActuallyEscaping);
+                                          resultTy, kind);
   return cloner.clone(result);
 }
 
@@ -105,11 +212,32 @@ ManagedValue SILGenBuilder::createConvertEscapeToNoEscape(
          !fnType->isNoEscape() && resultFnType->isNoEscape() &&
          "Expect a escaping to noescape conversion");
   (void)fnType;
-  (void)resultFnType;
+
+  // For a noncopyable function value, the conversion is a
+  // ownership-consuming forwarding operation, so forward `fn`'s cleanup onto
+  // the result, exactly like the sibling `createConvertFunction` above does for
+  // other function conversions. Mark the conversion's lifetime as already
+  // guaranteed so that `ClosureLifetimeFixup` leaves it alone; the operand's
+  // lifetime is already exactly as long as it needs to be, by construction.
+  //
+  // `OperandOwnershipClassifier` treats `ConvertEscapeToNoEscapeInst` as
+  // `ForwardingConsume` as well when the result type is noncopyable.
+  if (resultFnType->isNoncopyable()) {
+    CleanupCloner cloner(*this, fn);
+    SILValue result =
+        createConvertEscapeToNoEscape(loc, fn.forward(getSILGenFunction()),
+                                      resultTy, /*lifetimeGuaranteed=*/true);
+    return cloner.clone(result);
+  }
+
+  // For an ordinary (copyable) escaping closure, the conversion doesn't
+  // consume its operand -- the original escaping value may still be used
+  // again afterwards -- so keep it alive with its own independent cleanup.
+
   SILValue fnValue = fn.getValue();
   SILValue result =
       createConvertEscapeToNoEscape(loc, fnValue, resultTy, false);
-  
+
   return SGF.emitManagedRValueWithCleanup(result);
 }
 
@@ -161,7 +289,7 @@ ManagedValue SILGenBuilder::createCopyValue(SILLocation loc,
 ManagedValue SILGenBuilder::createCopyValue(SILLocation loc,
                                             ManagedValue originalValue,
                                             const TypeLowering &lowering) {
-  if (lowering.isTrivial())
+  if (lowering.isTrivial(&SGF.F))
     return originalValue;
 
   SILType ty = originalValue.getType();
@@ -254,6 +382,7 @@ ManagedValue SILGenBuilder::createPhi(SILType type,
   case OwnershipKind::Unowned:
     return ManagedValue::forUnownedObjectValue(arg);
   }
+  llvm_unreachable("covered switch");
 }
 
 ManagedValue SILGenBuilder::createAllocRef(
@@ -268,6 +397,7 @@ ManagedValue SILGenBuilder::createAllocRef(
                   [](ManagedValue mv) -> SILValue { return mv.getValue(); });
 
   AllocRefInst *i = createAllocRef(loc, refType, objc, false, false,
+                                   StackAllocationIsNested,
                                    elementTypes, elementCountOperands);
   return SGF.emitManagedRValueWithCleanup(i);
 }
@@ -285,6 +415,7 @@ ManagedValue SILGenBuilder::createAllocRefDynamic(
 
   AllocRefDynamicInst *i =
       createAllocRefDynamic(loc, operand.getValue(), refType, objc, false,
+                            StackAllocationIsNested,
                             elementTypes, elementCountOperands);
   return SGF.emitManagedRValueWithCleanup(i);
 }
@@ -358,11 +489,12 @@ SILGenBuilder::createFormalAccessCopyValue(SILLocation loc,
                                            ManagedValue originalValue) {
   SILType ty = originalValue.getType();
   const auto &lowering = SGF.getTypeLowering(ty);
-  if (lowering.isTrivial())
+  if (lowering.isTrivial(&SGF.F))
     return originalValue;
 
-  assert(!lowering.isAddressOnly() && "cannot perform a copy value of an "
-                                      "address only type");
+  assert(lowering.isLoadableOrOpaque(SGF.F) &&
+         "cannot perform a copy value of an "
+         "address only type");
 
   if (ty.isObject() &&
       originalValue.getOwnershipKind() == OwnershipKind::None) {
@@ -404,7 +536,7 @@ SILGenBuilder::bufferForExpr(SILLocation loc, SILType ty,
   }
 
   // Add a cleanup for the temporary we allocated.
-  if (lowering.isTrivial())
+  if (lowering.isTrivial(&SGF.F))
     return ManagedValue::forTrivialAddressRValue(address);
 
   return SGF.emitManagedBufferWithCleanup(address);
@@ -432,7 +564,7 @@ ManagedValue SILGenBuilder::formalAccessBufferForExpr(
   }
 
   // Add a cleanup for the temporary we allocated.
-  if (lowering.isTrivial())
+  if (lowering.isTrivial(&SGF.F))
     return ManagedValue::forTrivialAddressRValue(address);
 
   return SGF.emitFormalAccessManagedBufferWithCleanup(loc, address);
@@ -455,10 +587,31 @@ ManagedValue SILGenBuilder::createUncheckedTakeEnumDataAddr(
   return cloner.clone(result);
 }
 
+ManagedValue SILGenBuilder::createUncheckedInPlaceEnumDataAddr(
+    SILLocation loc, ManagedValue operand, EnumElementDecl *element,
+    SILType ty) {
+  CleanupCloner cloner(*this, operand);
+  SILValue result =
+      createUncheckedInPlaceEnumDataAddr(loc, operand.forward(SGF), element);
+  return cloner.clone(result);
+}
+
+/// Project an in-memory enum in such a way that we can take the payload,
+/// using the least side-effecting instruction possible.
+ManagedValue SILGenBuilder::createUncheckedEnumDataAddrForTake(
+    SILLocation loc, ManagedValue operand, EnumElementDecl *element,
+    SILType ty) {
+  if (UncheckedEnumDataAddrInstBase::isDestructive(element->getParentEnum(),
+                                                   &getFunction())) {
+    return createUncheckedTakeEnumDataAddr(loc, operand, element, ty);
+  }
+  return createUncheckedInPlaceEnumDataAddr(loc, operand, element, ty);
+}
+
 ManagedValue
 SILGenBuilder::createLoadIfLoadable(SILLocation loc, ManagedValue addr) {
   assert(addr.getType().isAddress());
-  if (!addr.getType().isLoadable(SGF.F))
+  if (!addr.getType().isLoadableOrOpaque(SGF.F))
     return addr;
   return createLoadWithSameOwnership(loc, addr);
 }
@@ -482,9 +635,9 @@ ManagedValue SILGenBuilder::createLoadTake(SILLocation loc, ManagedValue v,
   assert(lowering.getLoweredType().getAddressType() == v.getType());
   SILValue result =
       lowering.emitLoadOfCopy(*this, loc, v.forward(SGF), IsTake);
-  if (lowering.isTrivial())
+  if (lowering.isTrivial(&SGF.F))
     return ManagedValue::forObjectRValueWithoutOwnership(result);
-  assert((!lowering.isAddressOnly() || !SGF.silConv.useLoweredAddresses()) &&
+  assert(lowering.isLoadableOrOpaque(SGF.F) &&
          "cannot retain an unloadable type");
   return SGF.emitManagedRValueWithCleanup(result, lowering);
 }
@@ -513,10 +666,9 @@ ManagedValue SILGenBuilder::createLoadCopy(SILLocation loc, ManagedValue v,
   assert(lowering.getLoweredType().getAddressType() == v.getType());
   SILValue result =
       lowering.emitLoadOfCopy(*this, loc, v.getValue(), IsNotTake);
-  if (lowering.isTrivial())
+  if (lowering.isTrivial(&SGF.F))
     return ManagedValue::forObjectRValueWithoutOwnership(result);
-  assert((!lowering.isAddressOnly()
-          || !SGF.silConv.useLoweredAddresses()) &&
+  assert(lowering.isLoadableOrOpaque(SGF.F) &&
          "cannot retain an unloadable type");
   return SGF.emitManagedRValueWithCleanup(result, lowering);
 }
@@ -532,13 +684,16 @@ static ManagedValue createInputFunctionArgument(
   assert((F.isBare() || isFormalParameterPack || decl || isImplicitParameter) &&
          "explicit function arguments of non-bare functions must have a decl");
   auto *arg = F.begin()->createFunctionArgument(type, decl);
-  if (auto *pd = dyn_cast_or_null<ParamDecl>(decl)) {
+  auto *pd = dyn_cast_or_null<ParamDecl>(decl);
+  if (pd) {
     if (!arg->getType().isMoveOnly()) {
       isNoImplicitCopy |= pd->getSpecifier() == ParamSpecifier::Borrowing;
       isNoImplicitCopy |= pd->getSpecifier() == ParamSpecifier::Consuming;
     }
 
     // ManualOwnership checks everything for implicit copies already.
+    // LifetimeResolution still looks for the @noImplicitCopies attribute,
+    // but does not rely on the wrapper for enforcement.
     if (B.hasManualOwnershipAttr())
       isNoImplicitCopy = false;
   }
@@ -554,11 +709,22 @@ static ManagedValue createInputFunctionArgument(
     // Guaranteed parameters are passed at +0.
     return ManagedValue::forBorrowedRValue(arg);
   case SILArgumentConvention::Direct_Unowned:
+    // For trivial types with ownership enabled, the argument is outwardly
+    // unowned, but we treat it locally as if it were nontrivial, following
+    // the ownership policy (if any) from the formal argument.
+    if (SGF.F.hasOwnershipForTrivialValues()
+        && SGF.getTypeProperties(arg->getType()).isTrivial()) {
+      if (pd && pd->getValueOwnership() == ValueOwnership::Owned) {
+        arg->setOwnershipKind(OwnershipKind::Owned);
+        return SGF.emitManagedRValueWithCleanup(arg);
+      } else {
+        // Default to guaranteed, like nontrivial parameters do.
+        arg->setOwnershipKind(OwnershipKind::Guaranteed);
+        return ManagedValue::forBorrowedRValue(arg);
+      }
+    }
     // Unowned parameters are only guaranteed at the instant of the call, so we
     // must retain them even if we're in a context that can accept a +0 value.
-    //
-    // NOTE: If we have a trivial value, the copy will do nothing, so this is
-    // just a convenient way to avoid writing conditional code.
     return SGF.B.copyOwnedObjectRValue(loc, arg,
                                        ManagedValue::ScopeKind::Lexical);
 
@@ -569,6 +735,11 @@ static ManagedValue createInputFunctionArgument(
     return SGF.emitManagedPackWithCleanup(arg);
 
   case SILArgumentConvention::Indirect_In_CXX:
+    // An @in_cxx parameter is destroyed by the caller (this is the
+    // parameter-passing convention of the Itanium C++ ABI), so don't enter a
+    // cleanup for it here.
+    return ManagedValue::forOwnedRValue(arg, CleanupHandle::invalid());
+
   case SILArgumentConvention::Indirect_In:
     if (SGF.silConv.useLoweredAddresses())
       return SGF.emitManagedBufferWithCleanup(arg);
@@ -629,12 +800,10 @@ ManagedValue SILGenBuilder::createEnum(SILLocation loc, ManagedValue payload,
 }
 
 ManagedValue SILGenBuilder::createUnconditionalCheckedCast(
-    SILLocation loc, CheckedCastInstOptions options,
-    ManagedValue op, SILType destLoweredTy, CanType destFormalTy) {
-  SILValue result =
-      createUnconditionalCheckedCast(loc, options,
-                                     op.forward(SGF),
-                                     destLoweredTy, destFormalTy);
+    SILLocation loc, CheckedCastInstOptions options, ManagedValue op,
+    CanType srcFormalTy, SILType destLoweredTy, CanType destFormalTy) {
+  SILValue result = createUnconditionalCheckedCast(
+      loc, options, op.forward(SGF), srcFormalTy, destLoweredTy, destFormalTy);
   return SGF.emitManagedRValueWithCleanup(result);
 }
 
@@ -796,6 +965,15 @@ ManagedValue SILGenBuilder::createOpenExistentialRef(SILLocation loc,
   SILValue openedExistential =
       createOpenExistentialRef(loc, original.forward(SGF), type);
   return cloner.clone(openedExistential);
+}
+
+ManagedValue SILGenBuilder::createOpenCOMExistential(SILLocation loc,
+                                                     ManagedValue original,
+                                                     SILType type) {
+  CleanupCloner cloner(*this, original);
+  SILValue openedCOMExistential =
+      createOpenCOMExistential(loc, original.forward(SGF), type);
+  return cloner.clone(openedCOMExistential);
 }
 
 ManagedValue SILGenBuilder::createOpenExistentialValue(SILLocation loc,
@@ -1260,4 +1438,14 @@ SILValue SILGenBuilder::convertToImplicitActor(SILLocation loc,
   if (value->getOwnershipKind() != OwnershipKind::Guaranteed)
     value = SGF.emitManagedBeginBorrow(loc, value).getValue();
   return createUncheckedValueCast(loc, value, type);
+}
+
+ManagedValue SILGenBuilder::createUncheckedOwnership(SILLocation loc,
+                                                     ManagedValue base) {
+  if (SGF.getTypeProperties(base.getType()).isTrivial()) {
+    return ManagedValue::forBorrowedRValue(base.getValue());
+  }
+
+  return ManagedValue::forBorrowedRValue(
+      createUncheckedOwnership(loc, base.getValue()));
 }

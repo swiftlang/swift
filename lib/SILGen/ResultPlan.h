@@ -18,7 +18,6 @@
 #include "Initialization.h"
 #include "ManagedValue.h"
 #include "swift/AST/Types.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/LLVM.h"
 #include "swift/SIL/SILLocation.h"
 #include <memory>
@@ -97,7 +96,8 @@ struct ResultPlanBuilder {
   ResultPlanPtr buildForScalar(Initialization *emitInto,
                                AbstractionPattern origType,
                                CanType substType,
-                               SILResultInfo result);
+                               SILResultInfo result,
+                               bool isIndirect);
   ResultPlanPtr buildForTuple(Initialization *emitInto,
                               AbstractionPattern origType,
                               CanType substType);

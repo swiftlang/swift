@@ -330,7 +330,7 @@ DECL_ATTR(__synthesized_protocol, SynthesizedProtocol,
 
 SIMPLE_DECL_ATTR(testable, Testable,
   OnImport,
-  UserInaccessible | NotSerialized | ABIStableToAdd | ABIStableToRemove | APIStableToAdd | APIStableToRemove | UnreachableInABIAttr,
+  NotSerialized | ABIStableToAdd | ABIStableToRemove | APIStableToAdd | APIStableToRemove | UnreachableInABIAttr,
   55)
 
 DECL_ATTR(_alignment, Alignment,
@@ -413,7 +413,7 @@ DECL_ATTR(_restatedObjCConformance, RestatedObjCConformance,
 
 DECL_ATTR(implementation, ObjCImplementation,
   OnExtension | OnAbstractFunction,
-  UserInaccessible | ABIBreakingToAdd | ABIBreakingToRemove | APIBreakingToAdd | APIBreakingToRemove | ForbiddenInABIAttr,
+  ABIBreakingToAdd | ABIBreakingToRemove | APIBreakingToAdd | APIBreakingToRemove | ForbiddenInABIAttr,
   72)
 DECL_ATTR_ALIAS(_objcImplementation, ObjCImplementation)
 
@@ -559,7 +559,7 @@ SIMPLE_DECL_ATTR(noDerivative, NoDerivative,
   100)
 
 DECL_ATTR(export, Export,
-    OnVar | OnSubscript | OnAbstractFunction,
+    OnVar | OnSubscript | OnAbstractFunction | OnStruct | OnEnum | OnClass | OnExtension,
     ABIBreakingToAdd | ABIBreakingToRemove | APIStableToAdd | APIStableToRemove | ForbiddenInABIAttr,
     101)
 
@@ -697,7 +697,7 @@ DECL_ATTR(exclusivity, Exclusivity,
   128)
 
 DECL_ATTR(backDeployed, BackDeployed,
-  OnAbstractFunction | OnAccessor | OnSubscript | OnVar,
+  OnAbstractFunction | OnAccessor | OnSubscript | OnVar | OnStruct | OnEnum,
   AllowMultipleAttributes | LongAttribute | ABIStableToAdd | ABIStableToRemove | APIStableToAdd | APIBreakingToRemove | ForbiddenInABIAttr,
   129)
 DECL_ATTR_ALIAS(_backDeploy, BackDeployed)
@@ -761,12 +761,12 @@ DECL_ATTR_ALIAS(freestanding, MacroRole)
 
 SIMPLE_DECL_ATTR(used, Used,
   OnAbstractFunction | OnVar,
-  UserInaccessible | ABIBreakingToAdd | ABIBreakingToRemove | APIBreakingToAdd | APIBreakingToRemove | ForbiddenInABIAttr,
+  ABIBreakingToAdd | ABIBreakingToRemove | APIBreakingToAdd | APIBreakingToRemove | ForbiddenInABIAttr,
   143)
 
 DECL_ATTR(section, Section,
   OnAbstractFunction | OnVar,
-  UserInaccessible | ABIBreakingToAdd | ABIBreakingToRemove | APIBreakingToAdd | APIBreakingToRemove | ForbiddenInABIAttr,
+  ABIBreakingToAdd | ABIBreakingToRemove | APIBreakingToAdd | APIBreakingToRemove | ForbiddenInABIAttr,
   144)
 
 DECL_ATTR(storageRestrictions, StorageRestrictions,
@@ -832,10 +832,11 @@ DECL_ATTR(_allowFeatureSuppression, AllowFeatureSuppression,
   157)
 DECL_ATTR_ALIAS(_disallowFeatureSuppression, AllowFeatureSuppression)
 
-SIMPLE_DECL_ATTR(_preInverseGenerics, PreInverseGenerics,
+DECL_ATTR(_preInverseGenerics, PreInverseGenerics,
   OnAbstractFunction | OnSubscript | OnVar | OnExtension,
   UserInaccessible | ABIBreakingToAdd | ABIBreakingToRemove | APIStableToAdd | APIStableToRemove | UnconstrainedInABIAttr,
   158)
+DECL_ATTR_ALIAS(_preInverseGenericsExceptCopyable, PreInverseGenerics)
 
 // Declares that a struct contains "sensitive" data. It enforces that the contents of such a struct value
 // is zeroed out at the end of its lifetime. In other words: the content of such a value is not observable
@@ -846,9 +847,9 @@ SIMPLE_DECL_ATTR(sensitive, Sensitive,
   UserInaccessible | ABIStableToAdd | ABIStableToRemove | APIBreakingToAdd | APIStableToRemove | UnreachableInABIAttr,
   159)
 
-SIMPLE_DECL_ATTR(unsafe, Unsafe,
+DECL_ATTR(unsafe, Unsafe,
   OnAbstractFunction | OnSubscript | OnVar | OnMacro | OnNominalType | OnExtension | OnTypeAlias | OnEnumElement | OnImport,
-  UserInaccessible | ABIStableToAdd | ABIStableToRemove | APIStableToAdd | APIStableToRemove | ForbiddenInABIAttr,
+  ABIStableToAdd | ABIStableToRemove | APIStableToAdd | APIStableToRemove | ForbiddenInABIAttr,
   160)
 
 DECL_ATTR(lifetime, Lifetime,
@@ -869,7 +870,7 @@ SIMPLE_DECL_ATTR(_addressableForDependencies, AddressableForDependencies,
 
 SIMPLE_DECL_ATTR(safe, Safe,
   OnAbstractFunction | OnSubscript | OnVar | OnMacro | OnNominalType | OnExtension | OnEnumElement,
-  UserInaccessible | ABIStableToAdd | ABIStableToRemove | APIStableToAdd | APIStableToRemove | ForbiddenInABIAttr,
+  ABIStableToAdd | ABIStableToRemove | APIStableToAdd | APIStableToRemove | ForbiddenInABIAttr,
   164)
 
 DECL_ATTR(abi, ABI,
@@ -877,7 +878,10 @@ DECL_ATTR(abi, ABI,
   LongAttribute | ABIStableToAdd | ABIStableToRemove | APIStableToAdd | APIStableToRemove | ForbiddenInABIAttr,
   165)
 
-// Unused '166': Used to be `@execution(caller | concurrent)` replaced with `@concurrent` and `nonisolated(nonsending)`
+SIMPLE_DECL_ATTR(reparentable, Reparentable,
+  OnProtocol,
+  ABIBreakingToAdd | ABIBreakingToRemove | APIStableToAdd | APIStableToRemove | UserInaccessible | ForbiddenInABIAttr,
+  166)
 
 SIMPLE_DECL_ATTR(const, ConstVal,
   OnParam | OnVar | OnFunc,
@@ -904,8 +908,8 @@ SIMPLE_DECL_ATTR(concurrent, Concurrent,
 // Unused '171': Used to be `@preEnumExtensibility`
 
 DECL_ATTR(specialized, Specialized,
-  OnConstructor | OnFunc | OnAccessor,
-  AllowMultipleAttributes | LongAttribute | UserInaccessible | ABIStableToAdd | ABIStableToRemove | APIStableToAdd | APIStableToRemove | ForbiddenInABIAttr,
+  OnConstructor | OnFunc | OnAccessor | OnStruct | OnEnum | OnClass | OnExtension,
+  AllowMultipleAttributes | LongAttribute | ABIStableToAdd | ABIStableToRemove | APIStableToAdd | APIStableToRemove | ForbiddenInABIAttr,
   172)
 
 
@@ -914,12 +918,65 @@ SIMPLE_DECL_ATTR(_unsafeSelfDependentResult, UnsafeSelfDependentResult,
   UserInaccessible | ABIStableToAdd | ABIStableToRemove | APIBreakingToAdd | APIBreakingToRemove | EquivalentInABIAttr,
   173)
 
-DECL_ATTR(warn, Warn,
-  OnFunc | OnConstructor | OnDestructor | OnSubscript | OnVar | OnNominalType | OnExtension | OnAccessor | OnImport,
-  AllowMultipleAttributes | ABIStableToAdd | ABIStableToRemove | APIStableToAdd | APIStableToRemove | ForbiddenInABIAttr,
+DECL_ATTR(diagnose, Diagnose,
+  OnFunc | OnConstructor | OnDestructor | OnSubscript | OnVar | OnNominalType | OnExtension | OnEnumElement | OnAccessor | OnImport | OnTypeAlias | OnAssociatedType | OnMacro,
+  AllowMultipleAttributes | NotSerialized | ABIStableToAdd | ABIStableToRemove | APIStableToAdd | APIStableToRemove | ForbiddenInABIAttr,
   174)
 
-LAST_DECL_ATTR(Warn)
+// Unused '175': Used to be `@_hasHiddenStoredProperties`
+
+DECL_ATTR(com, COM,
+  OnClass | OnProtocol,
+  ABIBreakingToAdd | ABIBreakingToRemove | APIBreakingToAdd | APIBreakingToRemove | ForbiddenInABIAttr,
+  176)
+
+SIMPLE_DECL_ATTR(once, Once,
+  /*Requirements=*/0,
+  ABIBreakingToAdd | ABIBreakingToRemove | APIBreakingToAdd | APIBreakingToRemove | NotSerialized | UnconstrainedInABIAttr,
+  177)
+DECL_ATTR_FEATURE_REQUIREMENT(Once, OnceFunctions)
+
+DECL_ATTR(cxx, CxxDecl,
+  OnFunc,
+  LongAttribute | ABIBreakingToAdd | ABIBreakingToRemove | APIStableToAdd | APIStableToRemove | ForbiddenInABIAttr,
+  178)
+DECL_ATTR_FEATURE_REQUIREMENT(CxxDecl, CxxImplementation)
+
+DECL_ATTR(_target, Target,
+  OnAbstractFunction,
+  UserInaccessible | ABIStableToAdd | ABIStableToRemove | APIStableToAdd | APIStableToRemove | UnconstrainedInABIAttr,
+  179)
+DECL_ATTR_FEATURE_REQUIREMENT(Target, TargetAttribute)
+
+SIMPLE_DECL_ATTR(yield_once, Coroutine,
+  OnFunc,
+  UserInaccessible | ABIBreakingToAdd | ABIBreakingToRemove | APIBreakingToAdd | APIBreakingToRemove | EquivalentInABIAttr,
+  180)
+
+DECL_ATTR(callable, Callable,
+  /*Requirements=*/0,
+  ABIBreakingToAdd | ABIBreakingToRemove | APIBreakingToAdd | APIBreakingToRemove | NotSerialized | UnconstrainedInABIAttr,
+  181)
+DECL_ATTR_FEATURE_REQUIREMENT(Callable, OnceFunctions)
+
+DECL_ATTR(_scopeParams, ScopeParams,
+  OnFunc | OnConstructor | OnStruct | OnEnum,
+  UserInaccessible | ABIStableToAdd | ABIStableToRemove | APIBreakingToAdd | APIBreakingToRemove | NotSerialized | ForbiddenInABIAttr,
+  182)
+DECL_ATTR_FEATURE_REQUIREMENT(ScopeParams, ScopeRestrictions)
+
+DECL_ATTR(_cArrayProjection, CArrayProjection,
+  OnAnyClangDecl,
+  UserInaccessible | RejectByParser | NotSerialized | ABIStableToAdd | ABIStableToRemove | APIStableToAdd | APIStableToRemove | ForbiddenInABIAttr,
+  183)
+
+DECL_ATTR(_tailAllocated, TailAllocated,
+  OnClass,
+  UserInaccessible | ABIBreakingToAdd | ABIBreakingToRemove | APIBreakingToAdd | APIStableToRemove | UnreachableInABIAttr,
+  184)
+DECL_ATTR_FEATURE_REQUIREMENT(TailAllocated, TailAllocatedAttribute)
+
+LAST_DECL_ATTR(TailAllocated)
 
 #undef DECL_ATTR_ALIAS
 #undef CONTEXTUAL_DECL_ATTR_ALIAS

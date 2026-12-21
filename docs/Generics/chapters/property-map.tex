@@ -2,674 +2,1119 @@
 
 \begin{document}
 
-\chapter[]{The Property Map}\label{propertymap}
+\setcounter{chapter}{18}
 
-\ifWIP
+\chapter{The Property Map}\label{chap:property map}
 
-%%%%
-% Remove these
-%%%%
-\newcommand{\proto}[1]{\texttt{#1}}
-\newcommand{\namesym}[1]{\mathrm{#1}}
-\newcommand{\genericparam}[1]{\mathsf{#1}}
-\newcommand{\gensig}[2]{\langle #1\;\textit{where}\;#2\rangle}
-\newcommand{\genericsym}[2]{\uptau_{#1,#2}}
-%%%%%
+\IndexDefinition{property map}
+\lettrine{T}{he property map} is the second of the two fundamental data structures that make up a requirement machine, along with the finite complete rewriting system that we construct with the Knuth-Bendix completion algorithm from the previous chapter. We begin this chapter by motivating this data structure and understanding how it is built. In \SecRef{sec:queries impl}, we will see how the property map is used in the implementation of the generic signature queries from \SecRef{sec:queries}. Finally, in \SecRef{sec:concrete types} and \SecRef{sec:rqm type witnesses}, we will study layout, superclass, and concrete same-type requirements in further detail, and understand how the property map makes certain deductions that were left unexplained by the derived requirements formalism of \SecRef{sec:derived requirements}.
 
-Until now, you've seen how to solve the \texttt{requiresProtocol()} generic signature
-query. If $T$ is a type term, then the type parameter represented by $T$ conforms to a protocol
-$\proto{P}$ if $T$ and $T.\pP$ both reduce to the same canonical form ${T}{\downarrow}$. The next
-step is to solve more general queries, such as \texttt{getRequiredProtocols()}. Here, you want to find
-\emph{all} protocol symbols $\pP$ such that $T.\pP$ and $T$ reduce to some
-${T}{\downarrow}$.
+\paragraph{Motivation.}
+At the end of \SecRef{sec:rqm correctness}, we saw that the $\Query{requiresProtocol}{}$ generic signature query can be implemented by reducing two terms to normal form and checking if they are identical. This doesn't give us an immediately obvious way to implement $\Query{getRequiredProtocols}{}$ though, other than by checking $\Query{requiresProtocol}{}$ for each protocol \tP\ that $G$ depends on. However, a simple example will reveal a better idea.
 
-\index{layout requirement}
-\index{conformance requirement}
-\index{concrete type requirement}
-\index{property-like symbol}
-One potential implementation would use exhaustive enumeration. A rewrite system's rules only mention a
-finite set of protocol symbols, so it would be enough to suffix a type term with every known
-protocol symbol and attempt to reduce the result. While this shows that the query is implementable,
-it is an unsatisfying solution. The approach I'm going to outline below is more efficient, and also more generally useful with generic signature queries involving layout, superclass and concrete type requirements as well.
-\begin{definition} If $T$ and $U$ are terms and there is some term $Z$ such that $T\rightarrow Z$
-and $U\rightarrow Z$, then $T$ and $U$ are said to be \emph{joinable}, and this is written as $T\downarrow U$.
-\end{definition}
-\begin{definition}
-If $\Pi$ is a property-like symbol and $T$ is a term, then $T$ \emph{satisfies} $\Pi$ if $T.\Pi\downarrow T$. The set of properties satisfied by $T$ is defined as the set of all symbols $\Pi$ such that $T.\Pi\downarrow T$.
-\end{definition}
+\begin{example}\label{ex:property map 1}
+Let $G$ be the generic signature of \texttt{algorithm()}:
+\VerbInput{property-map/conformance_requirements.swift}
+Notice how \texttt{\rT.A} is subject to the \index{associated conformance requirement!in property map}associated conformance requirement $\AssocConfReq{Self.A}{Q}{P}$ only, while \texttt{\rU.A} is subject to the same requirement, together with the explicit \index{conformance requirement!in property map}conformance requirement $\ConfReq{\rU.A}{R}$. In other words, the compiler must deduce that:
+\begin{enumerate}
+\item $\Query{getRequiredProtocols}{G,\,\texttt{\rT.A}}$ is $\{\tQ\}$.
+\item $\Query{getRequiredProtocols}{G,\,\texttt{\rU.A}}$ is $\{\tQ,\tR\}$.
+\end{enumerate}
+To determine this from the requirement machine for $G$, we need to inspect the rules of our rewriting system, instead of simply treating it as a block box for computing normal forms. So, let's take a look at a subset of its rules. The first two rules are imported from the protocol machine for \tP, while the rest are local rules, either coming from the explicit requirements of $G$, or added by completion. As in the previous chapter, rules added by completion are indicated with $\diamond$, but this distinction will not be too important here:
+\begin{gather*}
+\AssocIntro{P}{A} \tag{1} \\
+\ProtoConf{\aPA}{Q} \tag{2} \\
+\midrule
+\ProtoConf{\rT}{P} \tag{3} \\
+\ProtoConf{\rU}{P} \tag{4} \\
+\ProtoConf{\rU \cdot \aPA}{R} \tag{5} \\
+\rT \cdot \nA \Red \rT \cdot \aPA \tag{$\CRule{6}$} \\
+\rU \cdot \nA \Red \rU \cdot \aPA \tag{$\CRule{7}$} \\
+\ldots
+\end{gather*}
+Notice that $\Term(\texttt{\rT.A})=\rT \cdot \nA$ and $\Term(\texttt{\rU.A})=\rU \cdot \nA$. As before, let $\Lambda$ denote the \index{normal form algorithm!in property map}normal form algorithm in the requirement machine for $G$. The normal form algorithm reduces the first term with rule $\CRule{6}$ and the second with $\CRule{7}$:
+\begin{gather*}
+\Lambda(\Term(\texttt{\rT.A})) = \rT \cdot \aPA \\
+\Lambda(\Term(\texttt{\rU.A})) = \rU \cdot \aPA
+\end{gather*}
+Now, consider each term above:
+\begin{enumerate}
+\item 
+To solve $\Query{getRequiredProtocols}{G,\,\texttt{\rT.A}}$, we need to find the set of all protocol symbols $p$ such that $\rT \cdot \aPA \cdot p \Red \rT \cdot \aPA$. We see that a single application of rule~2 reduces $\rT \cdot \aPA \cdot \pQ$ to $\rT \cdot \aPA$. However, the only other rule of the form $(u \cdot p, u)$ is rule~5, which does not overlap with $\rT \cdot \aPA$.
 
-\begin{theorem}\label{propertymaptheorem} If $T$ is a type term with canonical form ${T}{\downarrow}$, $\Pi$ is a property-like
-symbol, and $T$ satisfies $\Pi$, then ${T}{\downarrow}.\Pi\rightarrow{T}{\downarrow}$. Furthermore, this
-reduction sequence consists of a single rule $V.\Pi\Rightarrow V$, for some non-empty suffix $V$ of ${T}{\downarrow}$.
-\end{theorem}
-\begin{proof}
-Since $T$ can be reduced to ${T}{\downarrow}$, the same reduction sequence when applied to $T.\Pi$ will
-produce ${T}{\downarrow}.\Pi$. This means that $T.\Pi$ can be reduced to both ${T}{\downarrow}$ (by
-assumption), and ${T}{\downarrow}.\Pi$. By confluence, ${T}{\downarrow}.\Pi$ must reduce to ${T}{\downarrow}$.
+\item With the second term on the other hand, there are two rules of the form $(u \cdot p, u)$, rule~2 and rule~3, such that $u$ is a suffix of $\rU \cdot \aPA$. Thus, for both $p \in \{\pQ,\pR\}$, we have $\rU \cdot \aPA \cdot p \Red \rU \cdot \aPA$.
+\end{enumerate}
+\end{example}
 
-Since ${T}{\downarrow}$ is canonical, ${T}{\downarrow}.\Pi$ cannot be reduced further except with a rewrite rule
-of the form $V.\Pi\Rightarrow V'$, where ${T}{\downarrow}=UV$, for terms $U$, $V$ and $V'$. It remains to show
-that $V=V'$. (TODO: This needs an additional assumption about conformance-valid rules.)
-\end{proof}
+While we do not prove this fact, our choice of \index{reduction order!in requirement machine}reduction order and introduction of \index{associated type symbol}associated type symbols implies that if $t \cdot p \Eq t$ for some term $t$ and \index{protocol symbol!in property map}protocol symbol $p$, then $\Lambda(t) \cdot p$ reduces to $\Lambda(t)$ via a single \index{positive rewrite step}positive rewrite step of the form $x \WL (u \cdot p \Red u)$, where $t=xu$, with $x$ possibly empty. (If $|x| > 0$, the rule $(u \cdot p, u)$ represents an \index{associated conformance requirement}associated conformance requirement.) Thus, we can answer $\Query{getRequiredProtocols}{G,\,\tT}$ by scanning our rewriting system for rules of the form $(u \cdot p, u)$. However, we can do even better than a linear scan over all rewrite rules, because as we will see shortly, we can perform this kind of lookup efficiently with the property map.
 
-By \ThmRef{propertymaptheorem}, the properties satisfied by a type term can be discovered by
-considering all non-empty suffixes of ${T}{\downarrow}$, and collecting rewrite rules of the form
-$V.\Pi\rightarrow V$ where $\Pi$ is some property-like symbol.
-
-\begin{listing}\captionabove{Motivating example for property map}\label{propmaplisting1}
+\begin{example}\label{ex:property map same-type}
+Here is a more complicated example. We add a third generic parameter \rV\ to \texttt{algorithm()}, together with a same-type requirement $\SameReq{\rV}{\rU.A}$:
 \begin{Verbatim}
-
-protocol P1 {}
-
-protocol P2 {}
-
-protocol P3 {
-  associatedtype T : P1
-  associatedtype U : P2
-}
-
-protocol P4 {
-  associatedtype A : P3 where A.T == A.U
-  associatedtype B : P3
-}
+func algorithmTwo<T: P, U: P, V>(_: T) where U.A: R, V == U.A {...}
 \end{Verbatim}
-\end{listing}
-
-\begin{example}\label{propmapexample1}
-Consider the protocol definitions in \ListingRef{propmaplisting1}. These definitions are used in a couple of examples below, so let's look at the constructed rewrite system first. Protocols $\proto{P1}$ and $\proto{P2}$ do not define any associated types or requirements, so they do not contribute any initial rewrite rules. Protocol $\proto{P3}$ has two associated types $\namesym{T}$ and $\namesym{U}$ conforming to $\proto{P1}$ and $\proto{P2}$ respectively, so a pair of rules introduce each associated type, and another pair impose conformance requirements:
-\begin{align}
-\protosym{P3}.\namesym{T}&\Rightarrow\assocsym{P3}{T}\tag{1}\\
-\protosym{P3}.\namesym{U}&\Rightarrow\assocsym{P3}{U}\tag{2}\\
-\assocsym{P3}{T}.\protosym{P1}&\Rightarrow\assocsym{P3}{T}\tag{3}\\
-\assocsym{P3}{U}.\protosym{P2}&\Rightarrow\assocsym{P3}{U}\tag{4}
-\end{align}
-Protocol $\proto{P4}$ adds five additional rules. A pair of rules introduce the associated types $\namesym{A}$ and $\namesym{B}$. Next, both associated types conform to $\proto{P3}$, and $\namesym{A}$ has a same-type requirement between it's nested types $\namesym{T}$ and $\namesym{U}$:
-\begin{align}
-\protosym{P4}.\namesym{A}&\Rightarrow\assocsym{P4}{A}\tag{5}\\
-\protosym{P4}.\namesym{B}&\Rightarrow\assocsym{P4}{B}\tag{6}\\
-\assocsym{P4}{A}.\protosym{P3}&\Rightarrow\assocsym{P4}{A}\tag{7}\\
-\assocsym{P4}{B}.\protosym{P3}&\Rightarrow\assocsym{P4}{B}\tag{8}\\
-\assocsym{P4}{A}.\assocsym{P3}{U}&\Rightarrow\assocsym{P4}{A}.\assocsym{P3}{T}\tag{9}
-\end{align}
-When applied to the above initial rewrite system, the Knuth-Bendix algorithm adds a handful of new rules to resolve critical pairs. First, there are four overlaps between the conformance requirements of $\proto{P4}$ and the associated type introduction rules of $\proto{P3}$:
-\begin{align}
-\assocsym{P4}{A}.\namesym{T}&\Rightarrow\assocsym{P4}{A}.\assocsym{P3}{T}\tag{10}\\
-\assocsym{P4}{A}.\namesym{U}&\Rightarrow\assocsym{P4}{A}.\assocsym{P3}{T}\tag{11}\\
-\assocsym{P4}{B}.\namesym{T}&\Rightarrow\assocsym{P4}{B}.\assocsym{P3}{T}\tag{12}\\
-\assocsym{P4}{B}.\namesym{U}&\Rightarrow\assocsym{P4}{B}.\assocsym{P3}{U}\tag{13}
-\end{align}
-Finally, there is an overlap between Rule~9 and Rule~4:
-\begin{align}
-\assocsym{P4}{A}.\assocsym{P3}{T}.\protosym{P2}&\Rightarrow\assocsym{P4}{A}.\assocsym{P3}{T}\tag{14}
-\end{align}
-Consider the type parameter $\genericparam{Self}.\namesym{A}.\namesym{U}$ in the generic signature of $\proto{P4}$. This type parameter is equivalent to $\genericparam{Self}.\namesym{A}.\namesym{T}$ via the same-type requirement in $\proto{P4}$. The associated type $\namesym{T}$ of $\proto{P3}$ conforms to $\proto{P1}$, and $\namesym{U}$ conforms to $\proto{P2}$. This means that $\genericparam{Self}.\namesym{A}.\namesym{U}$ conforms to \emph{both} $\proto{P1}$ and $\proto{P2}$.
-
-Let's see how this fact can be derived from the rewrite system. Applying $\Lambda_{\proto{P4}}$ to $\genericparam{Self}.\namesym{A}.\namesym{U}$ produces the type term $\assocsym{P4}{A}.\assocsym{P3}{U}$. This type term can be reduced to the canonical term $\assocsym{P4}{A}.\assocsym{P3}{T}$ with a single application of Rule~9. By the result in \ThmRef{propertymaptheorem}, it suffices to look at rules of the form $V.\Pi\Rightarrow V$, where $V$ is some suffix of $\assocsym{P4}{A}.\assocsym{P3}{T}$. There are two such rules:
-\begin{enumerate}
-\item Rule~3, which says that $\assocsym{P3}{T}$ conforms to $\proto{P1}$.
-\item Rule~14, which says that $\assocsym{P4}{A}.\assocsym{P4}{T}$ conforms to $\proto{P2}$.
-\end{enumerate}
-This shows that the set of properties satisfied by the type parameter $\genericparam{Self}.\namesym{A}.\namesym{U}$ is exactly $\{\protosym{P1},\protosym{P2}\}$.
-\end{example}
-The above example might suggest that looking up the set of properties satisfied by a type parameter requires iterating over the list of rewrite rules, but in reality, it is possible to construct a multi-map of pairs $(V, \Pi)$ once, after the completion procedure ends.
-
-As you saw in the example, a type term can satisfy multiple properties via different suffixes. For this reason, the construction algorithm explicitly
-``inherits'' the symbols associated with a term $V$ when adding an entry for a term $UV$ that has $V$ as a suffix. As a result, the lookup algorithm only has to look for the longest suffix that appears in the multi-map to find all properties satisfied by a term.
-
-The multi-map construction and lookup can be formalized in a pair of algorithms.
-\begin{algorithm}[Property map construction]\label{propmapconsalgo}
-This algorithm runs after the completion procedure has constructed a confluent rewrite system with
-simplified right hand sides. As output, it produces a multi-map mapping terms to sets of
-symbols.
-
-\begin{enumerate}
-\item Initialize $S$ to the list of all rewrite rules of the form $V.\Pi\Rightarrow V$.
-\item Initialize $P$ to a multi-map mapping terms to sets of symbols, initially empty.
-\item Sort $S$ in ascending order by the lengths of the rewrite rules' left-hand sides. The
-relative order of rules whose left hand sides have the same length is irrelevant.
-\item For each rule $V.\Pi\Rightarrow V\in S$,
-\begin{enumerate}
-\item If $V\notin P$, initialize $P[V]$ first as follows.
-
-If $P$ contains some $V''$ where $V=V'V''$, copy the symbols from $P[V'']$ to $P[V]$.
-When copying superclass or concrete type symbols, the substitution
-terms inside the symbol must be adjusted by prepending $V'$.
-
-This is the point where the algorithm relies on the sorting of rules done in Step~2. Since
-$|V''|<|V|$, all rules of the form $V''.\Pi\Rightarrow V''$ have already been visited by the time
-the algorithm can encounter a rule involving $V$.
-
-In fact, since the map is constructed in
-bottom-up order, it suffices to only check the \emph{longest} suffix $V''$ of $V$ such that $V''\in P$.
-
-\item Insert $\Pi$ in $P[V]$.
-\end{enumerate}
-\end{enumerate}
-\end{algorithm}
-Once the property map has been built, lookup is very simple.
-\begin{algorithm}[Property map lookup]\label{propmaplookupalgo} Given a type parameter $T$ and a property map $P$, this
-algorithm outputs the set of properties satisfied by $T$.
-
-\begin{enumerate}
-\item First, lower $T$ to a type term $\Lambda(T)$, and reduce this term to canonical form $\Lambda(T){\downarrow}$.
-\item If no suffix of $\Lambda(T){\downarrow}$ appears in $P$, return the empty set.
-\item Otherwise, let $\Lambda(T){\downarrow}:=UV$, where $V$ is the longest suffix of $\Lambda(T){\downarrow}$ appearing in $P$.
-\item Let $S:=V[P]$, the set of property symbols associated with $V$ in $P$.
-\item For each superclass or concrete type symbol $\Pi\in S$, prepend $U$ to every substitution
-term inside the symbol.
-\end{enumerate}
-\end{algorithm}
-Notice how in both algorithms, superclass and concrete type symbols are adjusted by prepending a
-prefix to each substitution.
-
-\begin{example}\label{propmapexample2}
-Recall \ExRef{propmapexample1}, where a rewrite system was constructed from \ListingRef{propmaplisting}. The complete rewrite system contains five rewrite rules of the form $V.\Pi\Rightarrow V$:
-\begin{enumerate}
-\item Rule~3 and Rule~4, which state that the associated types $\namesym{T}$ and $\namesym{U}$ of $\proto{P3}$ conform to $\proto{P1}$ and $\proto{P2}$, respectively.
-\item Rule~7 and Rule~8, which state that the associated types $\namesym{A}$ and $\namesym{B}$ of $\proto{P4}$ both conform to $\proto{P3}$.
-\item Rule~13, which states that the nested type $\genericparam{A}.\genericparam{T}$ of $\proto{P4}$ also conforms to $\proto{P2}$.
-\end{enumerate}
-The property map constructed by \AlgRef{propmapconsalgo} from the above rules is shown in Table~\ref{propmapexample2table}.
-\end{example}
-\begin{table}\captionabove{Property map constructed from \ExRef{propmapexample2}}\label{propmapexample2table}
-\begin{center}
-\begin{tabular}{|l|l|}
-\hline
-Key&Values\\
-\hline
-\hline
-$\assocsym{P3}{T}$&$\protosym{P1}$\\
-$\assocsym{P3}{U}$&$\protosym{P2}$\\
-$\assocsym{P4}{A}$&$\protosym{P3}$\\
-$\assocsym{P4}{B}$&$\protosym{P3}$\\
-$\assocsym{P4}{A}.\assocsym{P3}{T}$&$\protosym{P1}$, $\protosym{P2}$\\
-\hline
-\end{tabular}
-\end{center}
-\end{table}
-\begin{example}\label{propmapexample3}
-The second example explores layout, superclass and concrete type requirements. Consider the protocol definitions in \ListingRef{propmaplisting} together with the generic signature:
-\[\gensig{\genericsym{0}{0}}{\genericsym{0}{0}\colon\proto{P}, \genericsym{0}{0}.\namesym{B}\colon\proto{Q}}\]
-The three protocols $\proto{R}$, $\proto{Q}$ and $\proto{P}$ together with the generic signature generate the following initial rewrite rules:
-\begin{align*}
-\pQ.\pR&\Rightarrow\pQ\tag{1}\\
-\pP.\namesym{A}&\Rightarrow\assocsym{P}{A}\tag{2}\\
-\pP.\namesym{B}&\Rightarrow\assocsym{P}{B}\tag{3}\\
-\pP.\namesym{C}&\Rightarrow\assocsym{P}{C}\tag{4}\\
-\assocsym{P}{A}.\layoutsym{AnyObject}&\Rightarrow\assocsym{P}{A}\tag{5}\\
-\assocsym{P}{B}.\supersym{\namesym{Cache}\langle\sigma_0\rangle;\,\sigma_0:=\assocsym{P}{A}}&\Rightarrow\assocsym{P}{B}\tag{6}\\
-\assocsym{P}{B}.\layoutsym{\_NativeClass}&\Rightarrow\assocsym{P}{B}\tag{7}\\
-\assocsym{P}{C}.\concretesym{\namesym{Array}\langle\sigma_0\rangle;\,\sigma_0:=\assocsym{P}{A}}&\Rightarrow\assocsym{P}{C}\tag{8}\\
-\genericsym{0}{0}.\pP&\Rightarrow\genericsym{0}{0}\tag{9}\\
-\genericsym{0}{0}.\assocsym{P}{B}.\pQ&\Rightarrow\genericsym{0}{0}.\assocsym{P}{B}\tag{10}
-\end{align*}
-The Knuth-Bendix algorithm adds the following rules to make the rewrite system confluent:
-\begin{align*}
-\genericsym{0}{0}.\namesym{A}&\Rightarrow\genericsym{0}{0}.\assocsym{P}{A}\tag{11}\\
-\genericsym{0}{0}.\namesym{B}&\Rightarrow\genericsym{0}{0}.\assocsym{P}{B}\tag{12}\\
-\genericsym{0}{0}.\namesym{C}&\Rightarrow\genericsym{0}{0}.\assocsym{P}{C}\tag{13}\\
-\genericsym{0}{0}.\assocsym{P}{B}.\pR&\Rightarrow\genericsym{0}{0}.\assocsym{P}{B}\tag{14}
-\end{align*}
-\begin{listing}\captionabove{Protocol with concrete type requirements}\label{propmaplisting}
-\begin{Verbatim}
-class Cache<Key> {}
-
-protocol R {}
-protocol Q : R {}
-
-protocol P {
-  associatedtype A : AnyObject
-  associatedtype B : Cache<A>
-  associatedtype C where C == Array<A>
-}
-\end{Verbatim}
-\end{listing}
-The following rewrite rules take the form $V.\Pi\Rightarrow V$, where $\Pi$ is a property-like symbol:
-\begin{enumerate}
-\item Rule~1, which states that protocol $\proto{Q}$ inherits from $\proto{R}$.
-\item Rule~5, which states that the associated type $\namesym{A}$ in protocol $\proto{P}$ is represented as an $\namesym{AnyObject}$.
-\item Rule~6, which states that the associated type $\namesym{B}$ in protocol $\proto{P}$ must inherit from $\namesym{Cache}\langle\namesym{A}\rangle$.
-\item Rule~7, which states that the associated type $\namesym{B}$ in protocol $\proto{P}$ is also represented as a $\namesym{\_NativeClass}$.
-\item Rule~8, which states that the associated type $\namesym{C}$ in protocol $\proto{P}$ is fixed to the concrete type $\namesym{Array}\langle\namesym{A}\rangle$.
-\item Rule~9, which states that the generic parameter $\genericsym{0}{0}$ conforms to $\proto{P}$.
-\item Rule~10, which states that the type parameter $\genericsym{0}{0}.\namesym{B}$ conforms to $\proto{Q}$.
-\item Rule~14, which states that the type parameter $\genericsym{0}{0}.\namesym{B}$ conforms to $\proto{R}$.
-
-This final rule was added by the completion procedure to resolve the overlap of Rule~10 and Rule~1 on the term $\genericsym{0}{0}.\assocsym{P}{B}.\pQ.\pR$.
-\end{enumerate}
-When constructing the property map, sorting the rules by the length of their left hand sides guarantees that Rule~6 and Rule~7 are processed before Rule~10 and Rule~14. This is important because the subject type of Rule~6 and Rule~7 ($\assocsym{P}{B}$), is a suffix of the subject type of Rule~10 and Rule~14 ($\genericsym{0}{0}.\assocsym{P}{B}$), which means that the property map entries for both Rule~10 and Rule~14 inherit the superclass and layout requirements from Rule~6 and Rule~7. Furthermore, the substitution $\sigma_0:=\assocsym{P}{A}$ in the superclass requirement is adjusted by prepending the prefix $\genericsym{0}{0}$.
-
-The property map constructed by \AlgRef{propmapconsalgo} from the above rules is shown in Table~\ref{propmapexample3table}.
-In the next section, you will see how this example property map can solve generic signature queries.
-\begin{table}\captionabove{Property map constructed from \ExRef{propmapexample3}}\label{propmapexample3table}
-\begin{center}
-\begin{tabular}{|l|l|}
-\hline
-Key&Values\\
-\hline
-\hline
-$\pQ$&$\pR$\\
-$\assocsym{P}{A}$&$\layoutsym{AnyObject}$\\
-$\assocsym{P}{B}$&$\supersym{\namesym{Cache}\langle\sigma_0\rangle;\,\sigma_0:=\assocsym{P}{A}}$, $\layoutsym{\_NativeClass}$\\
-$\assocsym{P}{C}$&$\concretesym{\namesym{Array}\langle\sigma_0\rangle;\,\sigma_0:=\assocsym{P}{A}}$\\
-$\genericsym{0}{0}$&$\pP$\\
-$\genericsym{0}{0}.\assocsym{P}{B}$&$\pQ$, $\pR$, $\supersym{\namesym{Cache}\langle\sigma_0\rangle;\,\sigma_0:=\genericsym{0}{0}.\assocsym{P}{A}}$, $\layoutsym{\_NativeClass}$\\
-\hline
-\end{tabular}
-\end{center}
-\end{table}
-\end{example}
-
-\fi
-
-\section[]{Substitution Simplification}\label{subst simplification}
-
-\begin{algorithm}[Simplify substitution terms]\label{subst simplification algo}
-\end{algorithm}
-
-\section[]{Property Unification}
-
-\IndexTwoFlag{debug-requirement-machine}{property-map}
-\IndexTwoFlag{debug-requirement-machine}{conflicting-rules}
-
-\section[]{Concrete Type Unification}
-
-\IndexTwoFlag{debug-requirement-machine}{concrete-unification}
-
-\section[]{Concrete Conformances}\label{rqm concrete conformances}
-
-\ifWIP
-TODO:
-\begin{itemize}
-\item Concrete conformance rule, property-like
-\item Virtual rule that introduces it
-\item Idea: it should eliminate the conformance rule but not the concrete type rule
-\item Doesn't actually appear in signature so should not impact minimization
-\item Conditional requirement inference, only in generic signatures and not protocols, because we can't merge connected components during completion. for a generic signature this actually has to import new components in the general case
-\end{itemize}
-\fi
-
-\IndexTwoFlag{debug-requirement-machine}{concretize-nested-types}
-
-\ifWIP
-TODO:
-\begin{itemize}
-\item Concrete type witness
-\item Abstract type witness
-\item Virtual rules
-\item Algorithm for building a ``relative'' concrete type symbol from substituting another symbol's pattern type
-\end{itemize}
-
-TODO:
-\begin{itemize}
-\item Free conformances
-\item Can a protocol have a free conformance
-\item Can a conformance be made free by changing the protocol
-\item Conformance evaluation graph
-\item Heuristic to find same-type requirements from a conformance; just the parent type thing
-\item The problem with opaque archetypes
-\item Open question: can we encode a conformance more directly without evaluating it; \verb|G<G<G<T>>>| example
-\end{itemize}
-\fi
-
-\IndexFlag{enable-requirement-machine-opaque-archetypes}
-
-\section[]{Generic Signature Queries}\label{implqueries}
-
-\ifWIP
-
-(getReducedType() hack) Other consequences are explored in \SecRef{concrete contraction}.
-
-
-Recall the categorization of generic signature queries into predicates, properties and canonical type queries previously shown in \SecRef{genericsigqueries}. The predicates can be implemented in a straightforward manner using the property map. Each predicate takes a subject type parameter $T$.
-
-Generic signature queries are always posed relative to a generic signature, and not a protocol requirement signature, hence the type parameter $T$ is lowered with the generic signature type lowering map $\Lambda\colon\namesym{Type}\rightarrow\namesym{Term}$ (\AlgRef{build term generic}) and not a protocol type lowering map $\Lambda_{\proto{P}}\colon\namesym{Type}\rightarrow\namesym{Term}$ for some protocol $\proto{P}$ (\DefRef{build term protocol}).
-
-The first step is to look up the set of properties satisfied by $T$ using \AlgRef{propmaplookupalgo}. Then, each predicate can be tested as follows:
-\begin{description}
-\item[\texttt{requiresProtocol()}] A type parameter $T$ conforms to a protocol $\proto{P}$ if the property map entry for some suffix of $T$ stores $\pP$ for some suffix of $T$.
-\index{layout constraints}
-\index{join of layout constraints}
-\item[\texttt{requiresClass()}] A type parameter $T$ is represented as a retainable pointer if the property map entry for some suffix of $T$ stores a layout symbol $L$ such that $L\leq\layoutsym{AnyObject}$.
-
-The order relation comes into play because there exist layout symbols which further refine $\layoutsym{AnyObject}$, for example $\layoutsym{\_NativeClass}$, so it is not enough to check for a layout symbol exactly equal to $\layoutsym{AnyObject}$.
-
-Given two layout symbols $A$ and $B$, $A\wedge B$ is the most general symbol that satisfies both $A$ and $B$. The two elements are ordered $A\leq B$ if $A=A\wedge B$.
-\item[\texttt{isConcreteType()}] A type parameter $T$ is fixed to a concrete type if the property map entry for some suffix of $T$ stores a concrete type symbol.
-\end{description}
-
-Layout symbols store a layout constraint as an instance of the \texttt{LayoutConstraint} class. The join operation used in the implementation of the \texttt{requiresClass()} query is defined in the \texttt{merge()} method on \texttt{LayoutConstraint}.
-
-You've already seen the \texttt{requiresProtocol()} query in \ChapRef{chap:symbols terms rules}, where it was shown that it can be implemented by checking if $\Lambda(T).\pP\downarrow\Lambda(T)$. The property map implementation is perhaps slightly more efficient, since it only simplifies a single term and not two. The $\texttt{requiresClass()}$ and $\texttt{isConcreteType()}$ queries are new on the other hand, and demonstrate the power of the property map. With the rewrite system alone, they cannot be implemented except by exhaustive enumeration over all known layout and concrete type symbols.
-
-All of the subsequent examples reference the protocol definitions from \ExRef{propmapexample3}, and the resulting property map shown in Table~\ref{propmapexample2table}.
-\begin{example} Consider the canonical type term $\genericsym{0}{0}.\assocsym{P}{B}$. This type parameter conforms to $\proto{Q}$ via a requirement stated in the generic signature, and also to $\proto{R}$, because $\proto{Q}$ inherits from $\proto{R}$. The $\texttt{requiresProtocol()}$ query will confirm these facts, because the property map entry for $\genericsym{0}{0}.\assocsym{P}{B}$ contains the protocol symbols $\pQ$ and $\pR$:
-\begin{enumerate}
-\item The conformance to $\proto{Q}$ is witnessed by the rewrite rule $\genericsym{0}{0}.\assocsym{P}{B}.\pQ\Rightarrow \genericsym{0}{0}.\assocsym{P}{B}$, which is Rule~10 in \ExRef{propmapexample2}. This is the initial rule generated by the conformance requirement.
-\item The conformance to $\proto{R}$ is witnessed by the rewrite rule $\genericsym{0}{0}.\assocsym{P}{B}.\pR\Rightarrow \genericsym{0}{0}.\assocsym{P}{B}$, which is Rule~14 in \ExRef{propmapexample2}. This rule was added by the completion procedure to resolve the overlap between Rule~10 above, which states that $\genericsym{0}{0}.\assocsym{P}{B}$ conforms to $\proto{Q}$, and Rule~1, which states that anything conforming to $\proto{Q}$ also conforms to $\proto{R}$.
-\end{enumerate}
-\end{example}
-\begin{example} This example shows the \texttt{requiresClass()} query on two different type terms.
-
-First, consider the canonical type term $\genericsym{0}{0}.\assocsym{P}{A}$. The query returns true, because the longest suffix with an entry in the property map is $\assocsym{P}{A}$, which stores a single symbol, $\layoutsym{AnyObject}$. The corresponding rewrite rule is $\assocsym{P}{A}.\layoutsym{AnyObject}\Rightarrow\assocsym{P}{A}$, or Rule~5 in \ExRef{propmapexample2}. This is the initial rule generated by the $\namesym{A}\colon\namesym{AnyObject}$ layout requirement in protocol $\proto{P}$.
-
-Now, consider the canonical type term $\genericsym{0}{0}.\assocsym{P}{B}$. The query also returns true. Here, the longest suffix is the entire type term, because the property map stores an entry for $\genericsym{0}{0}.\assocsym{P}{B}$ with layout symbol $\layoutsym{\_NativeClass}$. This symbol satisfies
-\[\layoutsym{\_NativeClass}\leq\layoutsym{AnyObject},\]
-because
-\[\layoutsym{\_NativeClass}\wedge \layoutsym{AnyObject}=\layoutsym{\_NativeClass}.\]
-\end{example}
-\begin{example}
-The final predicate is the \texttt{isConcreteType()} query. Consider the canonical type term $\genericsym{0}{0}.\assocsym{P}{C}$. The longest suffix that appears in the property map is $\assocsym{P}{C}$. This entry stores the concrete type symbol $\concretesym{\namesym{Array}\langle\sigma_0\rangle;\,\sigma_0:=\assocsym{P}{A}}$, and so the query returns true.
-\end{example}
-
-Next, I will describe the generic signature queries that return properties of type parameters, but this requires building up a little more machinery first. The first step is to define the invariants satisfied by the list of protocols returned by the \texttt{getRequiredProtocols()} query.
-
-\begin{definition}\label{minimalproto} A list of protocols $\{\proto{P}_i\}$ is \emph{minimal} if
-no
-protocol inherits from any other protocol in the list; that is, there do not exist $i,
-j\in\NN$ such that $i\neq j$ and $\proto{P}_i$ inherits from $\proto{P}_j$. The list is
-\emph{canonical}
-if it is sorted in canonical protocol order.
-
-A minimal canonical list of protocols
-can be constructed from an arbitrary list of protocols
-$P=\{\proto{P}_1,\ldots,\proto{P}_n\}$ via the following algorithm:
-\begin{enumerate}
-\item Let $G=(V,\, E)$ be the directed acyclic graph\footnote{Invalid code seen by the
-type checker can have circular protocol inheritance. The ``request evaluator''
-framework in the compiler handles cycle breaking in a principled manner, so the
-requirement machine does not have to deal with this explicitly.} where $V$ is the set
-of all protocols, and an edge in $E$ connects $\proto{P}\in V$ to $\proto{Q}\in V$ if
-$\proto{P}$ inherits from $\proto{Q}$.
-\item Construct the subgraph $H\subseteq G$ generated by $P$.
-\item Compute the set of root nodes of $H$ (that is, the nodes with no incoming edges, or zero in-degree) to obtain the minimal set protocols of
-$P$.
-\item Sort the elements of this set using the canonical protocol order (\AlgRef{linear protocol order}) to obtain the
-final minimal canonical list of protocols from $P$.
-\end{enumerate}
-\end{definition}
-The second step is to define a mapping from type terms to Swift type parameters, for use by the \texttt{getSuperclassBound()} and \texttt{getConcreteType()} queries when mapping substitutions back to Swift types.
-\begin{algorithm} The type lifting map $\Lambda^{-1}:\namesym{Term}\rightarrow\namesym{Type}$ takes as input
-a type term $T$ and maps it back to a Swift type parameter. This is the inverse of the type lowering
-map $\Lambda\colon\namesym{Type}\rightarrow\namesym{Term}$ from \AlgRef{build term protocol}.
-\begin{enumerate}
-\item Initialize $S$ to an empty type parameter.
-\item The first symbol of $T$ must be a generic parameter symbol $\tau_{d,i}$, which is mapped to a
-\texttt{GenericTypeParamType} with depth $d$ and index $i$. Set $S$ to this type.
-\item Any subsequent symbol in $T$ must be some associated type symbol
-$[\proto{P}_1\cap\ldots\cap\proto{P}_n\colon\namesym{A}]$. This symbol is mapped to a
-\texttt{DependentMemberType} whose base type is the previous value of $S$, and the associated type
-declaration is found as follows:
-\begin{enumerate}
-\item For each $\proto{P}_i$, either $\proto{P}_i$ directly defines an associated type named
-$\namesym{A}$, or $\namesym{A}$ was declared in some protocol $\proto{Q}$ such that $\proto{P}_i$
-inherits from $\proto{Q}$. In both cases, collect all associated type declarations in a list.
-\item If any associated type found above is a non-root associated type declaration, replace it with
-its anchor (\DefRef{root associated type}).
-\item Pick the associated type declaration from the above set that is minimal with respect to the
-associated type order (\AlgRef{associated type order}).
-\end{enumerate}
-\end{enumerate}
-\end{algorithm}
-The third and final step before the queries themselves can be presented is the algorithm for mapping a superclass or concrete type symbol back to a Swift type. This algorithm uses the above type lifting map on type parameters appearing in substitutions.
-\begin{algorithm}[Constructing a concrete type from a symbol]\label{symboltotype} As input, this algorithm takes a
-superclass symbol $\supersym{\namesym{T}\colon\sigma_0,\ldots,\sigma_n}$ or
-concrete type symbol $\concretesym{\namesym{T}\colon\sigma_0,\ldots,\sigma_n}$. This is the inverse of \AlgRef{concretesymbolcons}.
-
-\begin{enumerate}
-\item Let $\pi_0,\ldots,\pi_n$ be the set of positions such that $\namesym{T}|_{\pi_i}$ is a
-\texttt{GenericTypeParamType} with index $i$.
-\item For each $i$, replace $\namesym{T}|_{\pi_i}$ with $\Lambda^{-1}(\sigma_i)$, the type
-parameter obtained by applying the lifting map to $\sigma_i$.
-\item Return the final value of type $\namesym{T}$ after performing all substitutions above.
-\end{enumerate}
-\end{algorithm}
-
-Now, the time has finally come to describe the implementation of the four property queries.
-\begin{description}
-\item[\texttt{getRequiredProtocols()}] The list of protocol requirements satisfied by a type parameter $T$ is recorded in the form of protocol symbols in the property map. This list is transformed into a minimal canonical list of protocols using \DefRef{minimalproto}.
-\index{layout constraints}
-\index{join of layout constraints}
-\item[\texttt{getLayoutConstraint()}] A type parameter $T$ might be subject to multiple layout constraints, in which case the property map entry will store a list of layout constraints $L_1,\ldots,L_n$. This query needs to compute their join, which is the largest layout constraint that simultaneously satisfies all of them:
-\[L_1\wedge\cdots\wedge L_n.\]
-Some layout constraints are disjoint on concrete types, meaning their join is the uninhabited ``bottom'' layout constraint, which precedes all other layout constraints in the partial order. In this case, the original generic signature is said to have conflicting requirements. While such a signature does not violate the requirement machine's invariants, it cannot be satisfied by any valid set of concrete substitutions. Detecting and diagnosing conflicting requirements is discussed later.
-
-\item[\texttt{getSuperclassBound()}] If the type parameter $T$ does not satisfy any superclass symbols, returns the empty type.
-Otherwise, $T$ can be written as $T=UV$, where $V$ is the longest suffix of $T$ present in the property map. Let $\supersym{\namesym{C};\,\sigma_0,\ldots,\sigma_n}$ be a superclass symbol in $T[V]$.
-
-The first step is to adjust the symbol by prepending $U$ to each substitution $\sigma_i$, to produce the superclass symbol
-\[\supersym{\namesym{C};\,\sigma_0,\ldots,U\sigma_n}.\]
-Then, \AlgRef{symboltotype} can be applied to convert the symbol to a Swift type.
-\item\texttt{getConcreteType()}: This query is almost identical to \texttt{getSuperclassBound()}; you can replace ``superclass symbol'' with ``concrete type symbol'' above.
-\end{description}
-Note how the \texttt{getLayoutConstraint()} query deals with a multiplicity of layout symbols by computing their join, whereas the \texttt{getSuperclassBound()} and \texttt{getConcreteType()} queries just arbitrarily pick one superclass or concrete type symbol. Indeed, we will see that picking one symbol is not always sufficient, and a complete implementation must perform joins on superclass and concrete type symbols as well, and furthermore, a situation analogous to the uninhabited layout constraint can arise, where a type parameter can be subject to conflicting superclass or concrete type requirements. For now though, the current formulation is sufficient.
-
-Now, let's look at some examples of the four property queries. Once again, these examples use the property map shown in Table~\ref{propmapexample2table}.
-\begin{example}
-Consider the computation of the \texttt{getRequiredProtocols()} query on the canonical type term $\genericsym{0}{0}.\assocsym{P}{B}$. The property map stores the protocol symbols $\{\pQ,\pR\}$, but $\proto{Q}$ inherits from $\proto{R}$, so the minimal canonical list of protocols is just $\{\pQ\}$.
-\end{example}
-\begin{example}
-Consider the computation of the \texttt{getSuperclassBound()} query on the canonical type term $\genericsym{0}{0}.\assocsym{P}{B}$.
-The superclass symbol $\supersym{\namesym{Cache}\langle\sigma_0\rangle;\,\sigma_0:=\assocsym{P}{A}}$ does not need to be adjusted by prepending a prefix to each substitution term, because the property map entry is associated with the entire term $\genericsym{0}{0}.\assocsym{P}{B}$.
-
-Applying \AlgRef{symboltotype} to the superclass symbol produces the Swift type:
-\[\namesym{Cache}\langle\genericsym{0}{0}.\namesym{A}\rangle\].
-\end{example}
-\begin{example}
-Consider the computation of the \texttt{getConcreteType()} query on the canonical type term $\genericsym{0}{0}.\assocsym{P}{C}$. Here, the property map entry is associated with the suffix $\assocsym{P}{C}$, which means an adjustment must be performed on the concrete type symbol 
-$\concretesym{\namesym{Array}\langle\sigma_0\rangle;\,\sigma_0:=\assocsym{P}{A}}$. The adjusted symbol is
-\[\concretesym{\namesym{Array}\langle\sigma_0\rangle;\,\sigma_0:=\genericsym{0}{0}\assocsym{P}{A}}.\]
-Applying \AlgRef{symboltotype} to the adjusted concrete type symbol produces the Swift type:
-\[\namesym{Array}\langle\genericsym{0}{0}.\namesym{A}\rangle.\]
-\end{example}
-
-\fi
-
-\section[]{Reduced Types}
-
-\ifWIP
-
-\index{canonical anchor}
-\index{concrete type requirement}
-The canonical type queries pull everything together.
-\begin{description}
-\item[\texttt{areSameTypeParametersInContext()}] Two type parameters $T$ and $U$ are equivalent if $\Lambda(T)\downarrow\Lambda(U)$, which is true if and only if $\Lambda(T){\downarrow}=\Lambda(U){\downarrow}$.
-
-Note that this query doesn't do anything useful if either $T$ or $U$ are fixed to a concrete type.
-
-This is also the one and only generic signature query
-that is solved with the rewrite system alone, and not the property map, but it is presented here for completeness.
-\item[\texttt{isCanonicalTypeInContext()}] This query performs a series of checks on a type $T$; if any of them fail, then $T$ is not canonical and false is returned.
-
-There are two cases to consider; $T$ is either a type parameter, or a concrete type (which might possibly contain type parameters in nested positions):
-\begin{enumerate}
-\item If $T$ is a type parameter, then $T$ is a canonical type if it is both a canonical anchor, and not fixed to a concrete type.
-\begin{enumerate}
-\item
-Peculiarities of inherited and merged associated types mean that a type $T$ can be a canonical anchor at the \emph{type} level, even if $\Lambda(T)$ is not a canonical \emph{term}. However there is a weaker condition that relates the two notions of canonical-ness: $T$ is a canonical anchor if and only if applying the type lowering map to $T$, reducing the result, and then finally applying the type lifting map produces $T$:
-\[\Lambda^{-1}(\Lambda(T){\downarrow})=T.\]
-\item
-Once a type parameter $T$ is known to be a canonical anchor, checking if the \texttt{isConcreteType()} query returns false is enough to determine that it is a canonical type parameter.
-\end{enumerate}
-\item Otherwise, $T$ is a concrete type. Let $\pi_0,\ldots,\pi_n$ be the set of positions of $T$ such
-that $T|_{\pi_i}$ is a type parameter. Then $T$ is canonical if and only if all
-projections $T|_{\pi_i}$ are canonical type parameters.
-\end{enumerate}
-
-\item[\texttt{getCanonicalTypeInContext()}] Once again, $T$ is either a type parameter, or a concrete type. The type parameter case is described first, and the concrete type case is implemented recursively by considering all nested positions that contain type parameters.
-\begin{enumerate}
-\item
-If $T$ is a type parameter, the \texttt{isConcreteType()} query will determine if $T$ is fixed to a concrete type or not.
-\begin{enumerate}
-\item If $T$ is fixed to some concrete type $T'$, the canonical type of $T$ is equal to the canonical type of $T'$. This can be computed by recursively calling \texttt{getCanonicalTypeInContext()} on the result of \texttt{getConcreteType()}.
-\item Otherwise, $T$ is not fixed to a concrete type, which means that the canonical type of $T$ is the canonical anchor of $T$. Let $\Lambda(T)$ be the type term corresponding to $T$, and let $\Lambda(T){\downarrow}$ be the canonical form of the term $\Lambda(T)$. The canonical anchor of $T$ is $\Lambda^{-1}(\Lambda(T){\downarrow})$.
-\end{enumerate}
-
-\item
-Otherwise, $T$ is a concrete type. Let $\pi_0,\ldots,\pi_n$ be the set of positions of $T$ such
-that $T|_{\pi_i}$ is a type parameter. The canonical type of $T$ is the type obtained by substituting the type parameter at each position $\pi_i$ with the result of a recursive call to \texttt{getCanonicalTypeInContext()} on $T|_{\pi_i}$.
-\end{enumerate}
-\end{description}
-
-\begin{example} This example shows how protocol inheritance leads to a situation where a canonical anchor $T$ lowers to a non-canonical term $\Lambda(T)$. Consider the generic signature $\gensig{\genericsym{0}{0}}{\genericsym{0}{0}\colon\proto{P}}$ with the protocol definitions below:
-\begin{Verbatim}
-protocol Q {
-  associatedtype A
-}
-
-protocol P : Q {}
-\end{Verbatim}
-The rewrite system has two associated type introduction rules, one for the declaration of $\namesym{A}$ in $\proto{Q}$, and another for the inherited type $\namesym{A}$ in $\proto{P}$:
-\begin{align}
-\pQ.\namesym{A}&\Rightarrow\assocsym{Q}{A}\tag{1}\\
-\pP.\assocsym{Q}{A}&\Rightarrow \assocsym{P}{A}\tag{2}
-\end{align}
-The protocol inheritance relationship also introduces a rewrite rule:
-\begin{align}
-\pP.\pQ&\Rightarrow\pP\tag{3}
-\end{align}
-Finally, the conformance requirement in the generic signature adds the rewrite rule:
-\begin{align}
-\genericsym{0}{0}.\pP&\Rightarrow\genericsym{0}{0}\tag{4}
-\end{align}
-Resolving critical pairs adds a few additional rules:
-\begin{align}
-\pP.\namesym{A}&\Rightarrow\assocsym{P}{A}\tag{5}\\
-\genericsym{0}{0}.\pQ&\Rightarrow\genericsym{0}{0}\tag{6}\\
-\genericsym{0}{0}.\assocsym{Q}{A}&\Rightarrow\genericsym{0}{0}.\assocsym{P}{A}\tag{7}\\
-\genericsym{0}{0}.\namesym{A}&\Rightarrow\genericsym{0}{0}.\assocsym{P}{A}\tag{8}
-\end{align}
-Now consider the type parameter $T:=\genericsym{0}{0}.\namesym{A}$. This type parameter is reduced. Since Swift type parameters always point to an actual associated type declaration, the type term $\Lambda(T)$ is $\genericsym{0}{0}.\assocsym{Q}{A}$, and not $\genericsym{0}{0}.\assocsym{P}{A}$. However, $\genericsym{0}{0}.\assocsym{Q}{A}$ is not canonical as a term, and reduces to $\genericsym{0}{0}.\assocsym{P}{A}$ via Rule~7, therefore $T$ is a canonical anchor and yet $\Lambda(T)$ is not a canonical term.
-
-Essentially, the term $\genericsym{0}{0}.\assocsym{P}{A}$ is ``more canonical'' than any type parameter that can be output by $\Lambda:\namesym{Type}\rightarrow\namesym{Term}$. Protocol $\proto{P}$ does not actually define an associated type named $\namesym{A}$, therefore $\Lambda$ can only construct terms containing the symbol $\assocsym{Q}{A}$, and yet $\assocsym{P}{A}<\assocsym{Q}{A}$.
-
-The key invariant here though is that $\Lambda^{-1}(\genericsym{0}{0}.\assocsym{Q}{A})=\Lambda^{-1}(\genericsym{0}{0}.\assocsym{P}{A})=T$, or in other words:
-\[\Lambda^{-1}(\Lambda(T){\downarrow})=T.\]
-
-A similar situation arises with merged associated type symbols, which are also smaller than any ``real'' associated type symbol output by $\Lambda$. Once again, you can have a canonical type parameter $T$ whose lowered type term $\Lambda(T)$ is not canonical, but just as before, $\Lambda^{-1}$ will map both $\Lambda(T)$ and it's canonical form $\Lambda(T){\downarrow}$ back to $T$, because the only possible reduction path from $\Lambda(T)$ to $\Lambda(T){\downarrow}$ introduces merged associated type symbols, which is invariant under the type lifting map.
-\end{example}
-\begin{example} \label{concretecanonicalpropertymapex}
-The next example demonstrates canonical type computation in the presence of concrete types. Table~\ref{concretecanonicalpropertymap} shows the property map built from the generic signature:
-\[\gensig{\genericsym{0}{0}}{\genericsym{0}{0}\colon\proto{P},\,\genericsym{0}{0}.\namesym{B}==\namesym{Int}},\]
-together with the below protocol definition:
-\begin{Verbatim}
-protocol P {
-  associatedtype A where A == Array<B>
-  associatedtype B
-}
-\end{Verbatim}
-\begin{table}\captionabove{Property map from \ExRef{concretecanonicalpropertymapex}}\label{concretecanonicalpropertymap}
-\begin{center}
-\begin{tabular}{|l|l|}
-\hline
-Keys&Values\\
-\hline
-\hline
-$\assocsym{P}{A}$&$\concretesym{\namesym{Array}\langle\sigma_0\rangle;\,\sigma_0:=\assocsym{P}{B}}$\\
-$\genericsym{0}{0}$&$\pP$\\
-$\genericsym{0}{0}.\assocsym{P}{B}$&$\concretesym{\namesym{Int}}$\\
-\hline
-\end{tabular}
-\end{center}
-\end{table}
-
-Consider the type parameter $T:=\genericsym{0}{0}.\namesym{A}$. This type parameter is a canonical anchor because $\Lambda(T)=\genericsym{0}{0}.\assocsym{P}{A}$ is a canonical term, however $T$ is still not a canonical type, because it is fixed to a concrete type. Therefore \texttt{isCanonicalTypeInContext()} returns false on $T$.
-
-The \texttt{getConcreteType()} query on $T$ finds that the longest suffix of $\Lambda(T)$ with a property map entry is $\assocsym{P}{A}$, and the corresponding prefix is $\genericsym{0}{0}$. This property map entry stores the concrete type symbol
-\[\concretesym{\namesym{Array}\langle\sigma_0\rangle;\,\sigma_0:=\assocsym{P}{B}}.\]
-Prepending $\genericsym{0}{0}$ to the substitution term $\sigma_0$ produces the adjusted concrete type symbol:
-\[\concretesym{\namesym{Array}\langle\sigma_0\rangle;\,\sigma_0:=\genericsym{0}{0}.\assocsym{P}{B}}.\]
-Converting this symbol to a Swift type yields $\namesym{Array}\langle\genericsym{0}{0}.\namesym{B}\rangle$. However, this is still not a canonical type, because the type parameter $\genericsym{0}{0}.\assocsym{P}{B}$ appearing in nested position is not canonical. A recursive application of \texttt{getCanonicalTypeInContext()} on the type parameter $\genericsym{0}{0}.\namesym{B}$ returns $\namesym{Int}$. Therefore, the original call to \texttt{getCanonicalTypeInContext()} on $T$ returns
-\[\namesym{Array}\langle\namesym{Int}\rangle.\]
-\end{example}
-
-
-\index{overlapping rules}
-\index{critical pair}
-The next issue is rather subtle. An adjustment needs to be made to the Knuth-Bendix completion procedure to correctly handle overlaps between rules involving concrete type and superclass symbols. In the below, I will only talk about concrete type symbols, but as usual, superclass symbols are identical, just replace $\concretesym{\cdots}$ with $\supersym{\cdots}$.
-
-Suppose the two overlapping rules are $x\Rightarrow y$ and $x'\Rightarrow y'$, where the overlap is of the second kind, that is, $x$ has a suffix equal to a prefix of $x'$. Furthermore, assume $x'$ ends with a concrete type symbol. Borrowing the notation from this definition, this means that
-\begin{align*}
-x&=uv\\
-x'&=vw.\concretesym{\namesym{T};\;\sigma_0,\ldots,\sigma_n}
-\end{align*}
-If you just go by this previous definition, the overlapped term $t$ is
-\[t=uvw.\concretesym{\namesym{T};\;\sigma_0,\ldots,\sigma_n}.\]
-Reducing $t$ with $x\Rightarrow y$ and $x'\Rightarrow y'$ gives the critical pair:
-\begin{align*}
-t_0&=yw.\concretesym{\namesym{T};\;\sigma_0,\ldots,\sigma_n}\\
-t_1&=uy'
-\end{align*}
-As the next example shows, this is not what you want. Instead, completion prepends $u$ to each substitution term $\sigma_i$. So the adjusted overlapped term $t$ is
-\[t=uvw.\concretesym{\namesym{T};\;u\sigma_0,\ldots,u\sigma_n}.\]
-Reducing the adjusted term $t$ with $x\Rightarrow y$ and $x'\Rightarrow y'$ gives the correct critical pair:
-\begin{align*}
-t_0&=yw.\concretesym{\namesym{T};\;u\sigma_0,\ldots,u\sigma_n}\\
-t_1&=uy'
-\end{align*}
-Note the substitutions in $t_0$ now have $u$ prepended to each term $\sigma_i$.
-
-(Incidentally, can we say anything more about $t_1$? Is it the case that $t_0>t_1$? Since $x'\Rightarrow y'$ is a property-like rule, $x'$ is equal to $y'$ with a concrete type symbol appended, or in other words, $y'=vw$, so $t_1=uvw$. But $x=uv$, so $t_1=uvw$ reduces to $yw$. So indeed, the above critical pair either becomes trivial if $t_0$ can be reduced by some other rule, or it introduces the rewrite rule $t_0\Rightarrow yw$.)
-
-\begin{example}
-Consider the generic signature of class $\namesym{C}$ from \ListingRef{overlapconcreteex}:
-\begin{listing}\captionabove{Example with overlap involving concrete type term}\label{overlapconcreteex}
-\begin{Verbatim}
-struct G<A> {}
-
-protocol S {
-  associatedtype E
-}
-
-protocol P {
-  associatedtype T
-  associatedtype U where U == G<V>
-  associatedtype V
-}
-
-class C<X>
-  where X : S,
-        X.E : P,
-        X.E.U == X.E.T {}
-\end{Verbatim}
-\end{listing}
-\begin{align*}
-\gensig{\genericsym{0}{0}}{&\genericsym{0}{0}\colon\proto{S},\\
-&\genericsym{0}{0}.\namesym{E}\colon\proto{P},\\
-&\genericsym{0}{0}.\namesym{E}.\namesym{U}==\genericsym{0}{0}.\namesym{E}.\namesym{T}}
-\end{align*}
-The relevant subset of this generic signature's rewrite rules:
-\begin{align}
-%&\pP.\namesym{T}&\Rightarrow\;&\assocsym{P}{T}\tag{Rule 1}\\
-%&\pP.\namesym{U}&\Rightarrow\;&\assocsym{P}{U}\tag{Rule 2}\\
-%&\pP.\namesym{V}&\Rightarrow\;&\assocsym{P}{V}\tag{Rule 3}\\
-&\assocsym{P}{U}.\concretesym{\namesym{G}\langle\sigma_0\rangle;\;\sigma_0:=\assocsym{P}{V}}&\Rightarrow\;&\assocsym{P}{U}\tag{Rule 1}\\
-&\genericsym{0}{0}.\protosym{S}&\Rightarrow\;&\genericsym{0}{0}\tag{Rule 2}\\
-&\genericsym{0}{0}.\assocsym{S}{E}.\pP&\Rightarrow\;&\genericsym{0}{0}.\assocsym{S}{E}\tag{Rule 3}\\
-&\genericsym{0}{0}.\assocsym{S}{E}.\assocsym{P}{U}&\Rightarrow\;&\genericsym{0}{0}.\assocsym{S}{E}.\assocsym{P}{T}\tag{Rule 4}
-\end{align}
-Observe that Rule 4 overlaps with Rule 1. The prefix $\genericsym{0}{0}.\assocsym{S}{E}$ must be prepended to the substitution $\sigma_0$ in the concrete type symbol when computing the critical pair:
-\begin{align*}
-t_0&=\genericsym{0}{0}.\assocsym{S}{E}.\assocsym{P}{T}.\concretesym{\namesym{G}\langle\sigma_0\rangle;\;\sigma_0:=\genericsym{0}{0}.\assocsym{S}{E}.\assocsym{P}{V}}\\
-t_1&=\genericsym{0}{0}.\assocsym{S}{E}.\assocsym{P}{U}
-\end{align*}
-Now, $t_0$ cannot be reduced further, whereas Rule 7 reduces $t_1$ to
-$\genericsym{0}{0}.\assocsym{S}{E}.\assocsym{P}{T}$.
-This means that resolving the critical pair introduces the new rewrite rule:
-\[\genericsym{0}{0}.\assocsym{S}{E}.\assocsym{P}{T}.\concretesym{\namesym{G}\langle\sigma_0\rangle;\;\sigma_0:=\genericsym{0}{0}.\assocsym{S}{E}.\assocsym{P}{V}}\Rightarrow\genericsym{0}{0}.\assocsym{S}{E}.\assocsym{P}{T}.
+The requirement machine for the generic signature of \texttt{algorithmTwo()} has a new rule, corresponding to the same-type requirement $\SameReq{\rV}{\rU.A}$:
+\[
+\rU \cdot \aPA \Red \rV
 \]
-The completion process began with the fact that
-\[\assocsym{P}{U}==\namesym{G}\langle\assocsym{P}{V}\rangle,\]
-and derived that\
-\[\genericsym{0}{0}.\assocsym{S}{E}.\assocsym{P}{T}==\namesym{G}\langle\genericsym{0}{0}.\assocsym{S}{E}.\assocsym{P}{T}\rangle.\]
-Adjusting the concrete type symbol by prepending the prefix $\genericsym{0}{0}.\assocsym{S}{E}$ to the substitution $\sigma_0$ appearing in the left-hand side of Rule 7 ``re-rooted'' the concrete type, giving the correct result shown above. Without the adjustment, we would instead have derived the fact
-\[\genericsym{0}{0}.\assocsym{S}{E}.\assocsym{P}{T}==\namesym{G}\langle\assocsym{P}{T}\rangle,\]
-which does not make sense.
+The left-hand side $\rU \cdot \aPA$ overlaps with the two conformance rules we saw previously:
+\begin{gather*}
+\ProtoConf{\aPA}{Q} \\
+\ProtoConf{\rU \cdot \aPA}{R}
+\end{gather*}
+Completion resolves each critical pair, and adds two new rules:
+\begin{gather*}
+\ProtoConf{\rV}{Q} \\
+\ProtoConf{\rV}{R}
+\end{gather*}
+Furthermore, the conformance rule $\ProtoConf{\rU \cdot \aPA}{R}$ is marked \index{left-simplified rule}\textbf{left-simplified} by \AlgRef{alg:simplify left}, because its left-hand side contains $\rU \cdot \aPA$. We do not need to consider that rule further.
+
+Now, if we start with either of the two equivalent type parameters \rV\ or \texttt{\rU.A}, we see that the reduced term corresponding to both is simply \rV. Our two new conformance rules then tell us that \rV\ conforms to both \tQ\ and \tR.
 \end{example}
-The concrete type adjustment actually comes up again in the next chapter, during property map construction (\AlgRef{propmapconsalgo}) and lookup (\AlgRef{propmaplookupalgo}).
 
-\fi
+The second example illustrates a specific instance of another useful fact. If we have a same-type rule $(xy, v)$ and a property rule $(yz \cdot p, yz)$, then they \index{overlapping rules}overlap on the term $xyz \cdot p$. Resolving this \index{critical pair}critical pair defines a new rule $(vz \cdot p, vz)$, effectively ``transporting'' the property rule from $xyz$ to the reduced term $vz$:
+\begin{ceqn}
+\[
+\begin{tikzcd}
+& xyz \cdot p
+\arrow[ld, Rightarrow, "(xy \Red v) \WR z \cdot p"']
+\arrow[rd, Rightarrow, "x \WL (yz \cdot p \Red yz)"] \\
+vz \cdot p
+\arrow[rd, Rightarrow, dashed, "(vz \cdot p \Red vz)"']
+&& xyz \arrow[ld, Rightarrow, "(xy \Red v) \WR z"] \\
+& vz
+\end{tikzcd}
+\]
+\end{ceqn}
 
-\section[]{Source Code Reference}\label{property map sourceref}
+Beyond $\Query{getRequiredProtocols}{}$, recall from \SecRef{sec:rqm rules} that we also translate \index{layout requirement!in property map}layout, \index{superclass requirement!in property map}superclass, and \index{same-type requirement!in property map}concrete same-type requirements into rules of the form $(u \cdot p, u)$, where $p$ is a \index{layout symbol!in property map}layout, \index{superclass symbol!in property map}superclass, or \index{concrete type symbol!in property map}concrete type symbol. We referred to such rules as \index{property rule!property map}\emph{property rules}. Now, here is the punchline. The property map collects each property rule $(u \cdot p, u)$ in a lookup table, keyed by the right-hand side~$u$. Then, given a type parameter \tT, we can look up each \index{suffix}suffix of $\Lambda(\Term(\tT))$ in the property map, and not only answer $\Query{getRequiredProtocols}{}$, but also $\Query{getLayoutConstraint}{}$, $\Query{getSuperclassBound}{}$, $\Query{getConcreteType}{}$, and all the rest.
+
+There is actually one more kind of property rule, where the left-hand side ends with a \index{concrete conformance symbol!in property map}concrete conformance symbol. These are a bit special because they don't represent a single requirement, but rather a conformance requirement in combination with a concrete same-type requirement. Such rules are also collected in the property map. We will see how they are generated in \SecRef{sec:concrete types}, and the purpose they serve in \SecRef{sec:rqm type witnesses}.
+
+\paragraph{Concrete type adjustment.}
+We're almost ready to discuss the property map in earnest, but there is one more detail to fill in about property rules that involve \index{superclass symbol!adjustment}superclass and \index{concrete type symbol!adjustment}concrete type symbols. When we introduced these symbol kinds in \SecRef{sec:rqm symbols}, we saw that they are uniquely identified by their kind, a \index{pattern type}pattern type, and a list of \index{substitution term}substitution terms. In Step~2b of \AlgRef{critical pair algo}, when we consider an overlap between a rule $(xy, v)$ and a rule $(yz \cdot p, yz)$ where $p$ is a concrete type or superclass symbol, we also need to \emph{adjust} the substitution terms appearing in $p$, by adding the prefix $x$ to each substitution term. We spell this out with an algorithm, since we will need this operation in a couple of other places as well.
+
+\begin{algorithm}[Adjust superclass, concrete type, or concrete conformance symbol]\label{alg:adjust concrete type}
+Takes a term $x$, a term $u$, and a superclass, concrete type, or concrete conformance symbol $p$. Outputs a new symbol of the same kind.
+\begin{enumerate}
+\item If $x$ is empty, or if $p$ does not contain any substitution terms, return $p$.
+\item Otherwise, let $t_0$, \ldots, $t_n$ be the list of substitution terms in~$p$.
+\item Construct the terms $x \cdot t_0$, \ldots, $x \cdot t_n$.
+\item Form a symbol with the same kind and pattern type as $p$, but the new list of substitution terms, and return the result.
+\end{enumerate}
+\end{algorithm}
+
+Recall that whenever we add a new rule during the completion process with \AlgRef{add rule derived algo}, we also record a \index{rewrite loop!in property map}rewrite loop to relate the new rule with a rewrite path defined over the existing rules. The above adjustment operation cannot be expressed with a ``monoid'' rewrite step of the form $x(u \Red v)y$, because it transforms the structure inside of a concrete type symbol. In the actual implementation, we represent this with rewrite paths that contain certain other \index{full model!rewrite steps}\index{exotic rewrite step}``exotic'' kinds of \index{rewrite step!in requirement machine}rewrite steps, but a description is beyond the scope of this book. In general, rewrite loops are only used for requirement minimization, so we do not need to discuss them any further in this chapter. In the next chapter, we will describe requirement minimization and rewrite loops, but only for the \index{core model!rewrite steps}core model of Swift generics with conformance requirements and same-type requirements between type parameters, which does not involve these exotic rewrite steps.
+
+\begin{example}\label{ex:property map adjust}
+We can observe this adjustment operation in action here:
+\VerbInput{property-map/adjust_superclass.swift}
+This protocol states the \index{associated superclass requirement!in property map}associated superclass requirement $\AssocConfReq{Self.A}{Box<Self.B>}{PP}$. As a consequence, the superclass bound of \texttt{\rT.A} is \texttt{Box<\rT.B>}, while \texttt{\rU.A} and \rV, which are equivalent to each other, have the superclass bound \texttt{Box<\rU.B>}. In the protocol machine for \texttt{PP}, \AlgRef{build rule protocol} translates the superclass requirement into the following rewrite rule:
+\[
+\PropertyRule{\assocsym{PP}{A}}{\supersubstsym{Box<\rT>}{\assocsym{PP}{B}}} \tag{1}
+\]
+The same-type requirement in the generic signature of \texttt{algorithmThree()} contributes a rewrite rule identical to the one in \ExRef{ex:property map same-type}:
+\[
+\rU \cdot \assocsym{PP}{A} \Red \rV \tag{2}
+\]
+The two rules above overlap on the term $\rU \cdot \assocsym{PP}{A} \cdot \supersubstsym{Box<\rT>}{\assocsym{PP}{B}}$. Resolving this critical pair with a literal reading of \AlgRef{critical pair algo} would give us this rule:
+\[
+\PropertyRule{\rV}{\supersubstsym{Box<\rT>}{\assocsym{PP}{B}}}
+\]
+However, that would be nonsense, because the substitution term $\assocsym{PP}{B}$ is now ambiguous. Which \texttt{B} are we referring to, \texttt{\rT.B} or \texttt{\rU.B}? The adjustment process prepends \rU\ to the substitution term first, which yields the following correct rule:
+\[
+\PropertyRule{\rV}{\supersubstsym{Box<\rT>}{\rU \cdot \assocsym{PP}{B}}}
+\]
+As we will see in a bit, translating the above superclass symbol into a type gives us \texttt{Box<\rU.B>}, which is the correct superclass bound of \rV.
+
+When we look at how the $\Query{getSuperclassBound}{}$ and $\Query{getConcreteType}{}$ queries are implemented in the next section, we will also see that this adjustment process is sometimes repeated on the lookup side as well, in the case that the property rule matches a proper suffix of our reduced term. For example, when we ask for the superclass bound of \texttt{\rT.A}, we find that rule~1 matches the proper suffix $\assocsym{PP}{A}$ of the reduced term $\rT \cdot \assocsym{PP}{A}$. We prepend the prefix \rT\ to each substitution term before translating the superclass symbol into a type, and we get \texttt{Box<\rT.B>}.
+\end{example}
+
+\paragraph{Property bags.}
+The property map is a table where each key is a reduced \index{term!in property map}term, and each value is a \IndexDefinition{property bag}\emph{property bag}. A property bag with key $t$ collects information about all property rules $(u \cdot p, u)$ where $u$ is a \index{suffix}suffix of $t$. We will sometimes think of a property bag as just holding a set of symbols, but in practice it contains the following:
+\begin{enumerate}
+\item The property bag's \emph{key}, which is this \index{term!in property map}term $t$.
+\item A list of protocol declarations, derived from rules of the form $(u \cdot \pP, u)$.
+\item A \index{layout constraint!in property map}layout constraint, if there is one, derived from rules of the form $(u \cdot \supersym{C}, u)$ and $(u \cdot \lAnyObject, u)$.
+\item A superclass, if there is one, derived from rules of the form $(u \cdot \supersym{C}, u)$.
+\item A concrete type, if there is one, derived from rules of the form $(u \cdot \concretesym{X}, u)$.
+\item For each of the above, we also record the index of the original property rule in the \index{rule array}rule array. This bookkeeping is used for diagnosing conflicting requirements during requirement minimization (\SecRef{sec:concrete types}).
+\end{enumerate}
+As we will see shortly, while building the property map, we also sometimes introduce new rewrite rules, which then eventually get recorded in the property map as well.
+
+\paragraph{The property trie.}
+The normal form algorithm from \SecRef{sec:rqm normal form} makes use of a trie, called the \index{rule trie}rule \index{trie}trie, in which we record the left-hand side of each rule appearing in the rewriting system. This enabled us to find the shortest left-hand side that is a prefix of a given term in linear time. The property map also uses a trie to speed up lookups, which we call the \IndexDefinition{property trie}\emph{property trie}, to distinguish it from the rule trie used by the normal form algorithm. The property trie operates in a slightly different way from the rule trie:
+\begin{enumerate}
+\item The keys in the property trie are the \emph{right-hand sides} of property rules $(u \cdot p, u)$, and the values are property bags. Other kinds of rewrite rules, such as those from same-type requirements, do not appear in the property trie.
+\item Lookups instead search for a \emph{suffix} of a given term. Thus, when inserting keys or looking up keys in the property trie, we start at the end of the term, and walk its symbols in reverse.
+\item We must find the entry with the \emph{longest} matching key, not the shortest. Thus, a lookup into the property trie doesn't immediately stop upon finding a matching property bag; instead, we make a note that we found the match, but we keep going in case we find a better match.
+\item Unlike the normal form algorithm, which must repeat the trie lookup starting at each consecutive offset of a term, a lookup in the property map always begins at the end of a term. We don't need to scan the term.
+\end{enumerate}
+Given the above, property trie lookup and insertion can be described with a pair of algorithms, which are very similar to \AlgRef{trie lookup algo} and \AlgRef{trie insert algo}:
+
+\begin{algorithm}[Lookup in property trie]\label{alg:look up term suffix}
+Takes a non-empty reduced term $t$ as input. Returns the property bag whose key is the longest suffix of $t$, or null if no suffix of $t$ appears in the property map.
+\begin{enumerate}
+\item (Initialize) Let $N$ be the root node of the property trie. Let $i := |t| - 1$. Set $K$ to null. (This node $K$ is the eventual return value.)
+\item (Child) Let $M := \TChild{N}{t[i]}$, where $t[i]$ is the $i$th symbol of $t$. If $M$ is null, there are no more keys left to check. Go to Step~6.
+\item (Value) If $\TValue{K}$ is not null, set $K \leftarrow M$.
+\item (End) If $i=0$, we've reached the beginning of our term. Go to Step~6.
+\item (Advance) Otherwise, set $N \leftarrow M$ and $i \leftarrow i-1$. Go back to Step~2.
+\item (Return) If $K$ is null, return null, otherwise return $\TValue{K}$.
+\end{enumerate}
+\end{algorithm}
+
+\begin{algorithm}[Insert into property trie]\label{alg:insert term suffix}
+Takes a non-empty term $t$ and a pointer to a freshly-allocated property bag as input. Has side effects.
+\begin{enumerate}
+\item (Initialize) Let $N$ be the root node of the property trie. Let $i:=|t|-1$.
+\item (Child) Let $M:=\TChild{N}{t[i]}$. If $M$ is null, allocate a new node $M$ and set $\TChild{N}{t[i]}\leftarrow M$.
+\item (End) If $i=0$, make $\TValue{M}$ point at the given property bag, and return.
+\item (Next) Set $N \leftarrow M$. Set $i \leftarrow i-1$. Go back to Step~2.
+\end{enumerate}
+\end{algorithm}
+
+Note that Step~3 of the insertion algorithm overwrites the previous value of $\TValue{M}$. However, we never lose a reference to an existing property bag, because when we build the property map, we only insert a new property bag in the property trie if we encounter a term which does not already have a bag associated with it.
+
+Finally, while we describe the rule trie and property trie with separate algorithms in this book, in the actual implementation, each one of insertion and lookup is a single method on the same data structure. The direction of the walk over the term is chosen by the caller, where we either pass in a forward or backward iterator, while the ``shortest match'' or ``longest match'' behavior is set with a compile-time template parameter when instantiating the trie data structure.
+
+\paragraph{Building the property map.}
+As we saw in \ExRef{ex:property map 1}, multiple property rules might apply to different \index{suffix}suffixes of a type parameter's term. Since our lookup operation finds the property bag corresponding to the longest suffix of a term, whenever we have two property rules $(u \cdot p_1, u)$ and $(v \cdot p_2, v)$ where $v$ is a suffix of $u$, the property bag for $u$ must record the presence of both rules.
+
+We maintain this invariant in the below algorithm as follows. If we encounter a property rule $(u \cdot p, u)$ for a term $u$ which does not appear in the property trie, we check and see if we have a property bag for a proper suffix of~$u$ before we create a new property bag for~$u$. If we find a property bag for some proper suffix~$v$ of $u$, we \emph{copy} its contents into the new property bag for $u$. To ensure that the property bag for~$v$ is not subsequently amended after we copy from it in Step~3 below, we must consider all property rules with right-hand side~$v$ before we consider any property rules with right-hand side~$u$. To accomplish this, we visit property rules in order of increasing \index{word length!in property map}length.
+
+\begin{algorithm}[Insert rule in property map]\label{alg:insert property rule}
+Takes a reduced term $u$ and a property rule $(u\cdot p, u)$ as input. Has side effects on the property map and rewriting system.
+\begin{enumerate}
+\item (Lookup) Look for an existing property bag with key $u$ using \AlgRef{alg:look up term suffix}. If this returns a property bag whose key is exactly~$u$, go directly to Step~4.
+\item (Allocate) The lookup either found a property bag whose key is a proper suffix of~$u$, or no bag at all. Create a new property bag for~$u$, and insert it into the trie with \AlgRef{alg:insert term suffix}.
+\item (Copy) If the lookup found a property bag for a proper suffix $u$, so $u=xv$ for some $x$ and $v$ with $|x|>0$, copy the contents of the existing bag for~$v$ into the new bag for~$u$, adjusting any superclass or concrete type symbols by prepending $x$ to their substitution terms using \AlgRef{alg:adjust concrete type}.
+\item (Insert) At this point, we have a property bag whose key is exactly $u$. Insert $(u \cdot p, u)$ into this bag.
+\item (Deduce) If $p$ is a layout, superclass, or concrete type symbol, perform additional deductions, which may add new rewrite rules:
+\begin{enumerate}
+\item If $p$ is a superclass symbol $\supersubstsym{C}{\ldots}$, add the rule $(u \cdot l, u)$, where $l$ is the \index{layout symbol!in property map}layout symbol $\lAnyObject$ if \tC\ inherits from an \index{Objective-C}Objective\nobreakdash-C class, or $\lNativeClass$ otherwise.
+\item If $p$ is a concrete type symbol $\concretesubstsym{X}{t_0,\ldots,t_n}$ for some \index{class type!in property map}class type \tX, add the rule $(u \cdot \supersubstsym{X}{t_0,\ldots,t_n}, u)$.
+\item Finally, take some further actions later described in \SecRef{sec:concrete types}, to unify layout, superclass, and concrete type symbols in case the bag contains more than one such symbol.
+\end{enumerate}
+\end{enumerate}
+\end{algorithm}
+
+The recording of new rules in Step~5 is somewhat similar to the situation with \index{protocol inheritance!in property map}protocol inheritance, which was handled by completion. As we recall from \ExRef{ex:protocol inheritance completion}, if a protocol \tP\ inherits from \tQ, any rule of the form $(u \cdot \pP, u)$ will always overlap with the rule $(\pP \cdot \pQ, \pP)$ that corresponds to the \index{associated conformance requirement!property map}associated conformance requirement $\AssocConfReq{Self}{Q}{P}$, and completion will generate a new rule $(u \cdot \pQ, u)$. Thus, completion together with property map construction computes the transitive closure of all property rules in a certain sense.
+
+\begin{algorithm}[Build property map]\label{alg:build property map}
+This algorithm runs once we have a finite complete rewriting system with reduced left-hand and right-hand sides. Has side effects.
+\begin{enumerate}
+\item Clear the property map by deallocating all property bags and removing all entries from the property trie.
+\item Collect all \index{property rule}property rules $(u \cdot p,u)$ that are not marked as \index{left-simplified rule}\textbf{left-simplified}, \index{right-simplified rule}\textbf{right-simplified}, or \index{substitution-simplified rule}\textbf{substitution-simplified} in a list. (Unlike some of the other algorithms we've seen, we consider both \index{imported rule!in property map}imported rules and \index{imported rule!in property map}local rules here.)
+\item Sort this list in order of increasing right-hand side length.
+\item Visit each property rule $(u \cdot p, u)$ in sorted order and insert it with \AlgRef{alg:insert property rule}.
+\item Visit each property bag and perform some additional deductions and conflict checks, described in \SecRef{sec:concrete types}.
+\item Substitution-simplify all rewrite rules containing superclass, concrete type, and concrete conformance symbols, also described in \SecRef{sec:concrete types}.
+\end{enumerate}
+\end{algorithm}
+
+Any new rewrite rules added while building the property map must themselves be recorded in the property map, and furthermore, they can also introduce new \index{confluence violation!in property map}confluence violations, so we repeat Knuth-Bendix completion followed by property map construction, until both converge. This is why we begin by clearing the property map in the above algorithm, in case we call it more than once. Eventually, we either get a finite complete rewriting system and a complete property map, or we hit a \index{termination check}limit (see the remark following \AlgRef{alg:knuthbendix}).
+
+The \IndexTwoFlag{debug-requirement-machine}{property-map}\verb|-debug-requirement-machine=property-bag| \index{frontend flag}frontend flag enables debugging output during property map construction (\SecRef{sec:rqm debugging flags}).
+
+\section{Generic Signature Queries}\label{sec:queries impl}
+
+To implement the generic signature queries from \SecRef{sec:queries}, we first need to define the ``$\Type$'' mapping, which is the inverse of the ``$\Term$'' mapping from \AlgRef{build term generic}. This will give us a way to convert the \index{term!to type parameter}terms in our requirement machine back into \index{type parameter!from term}type parameters. We use this mapping in queries such as $\Query{getConcreteType}{}$, and also to build requirements from rewrite rules in requirement minimization (\SecRef{sec:build requirements}).
+
+We will also define $\TypeP{P}$, the inverse of the $\TermP{P}$ mapping from \AlgRef{build term protocol}, to convert the terms in a protocol machine into type parameters; the reader may recall such terms have a slightly different structure. While we do not issue generic signature queries directly against a \index{protocol machine}protocol machine and instead work with the \index{query machine}query machine for the \index{protocol generic signature}protocol's generic signature, we use $\TypeP{P}$ to build \index{associated requirement}associated requirements for a protocol's \index{requirement signature}requirement signature as the last step in requirement minimization.
+
+To understand these mappings, we recall two facts from \SecRef{sec:rqm symbols}:
+\begin{enumerate}
+\item There are more associated type symbols than there are associated type declarations, because associated type symbols also represent inherited associated types.
+
+\item The associated type order for reduced type parameters (\AlgRef{associated type order}) differs from the associated type symbol order for reduced terms (\AlgRef{associated type reduction order}).
+\end{enumerate}
+We explored this in \ExRef{ex:associated type inheritance completion}, where we saw that reduced terms do not directly relate to \index{reduced type parameter!versus reduced term}reduced type parameters. For this reason, the $\Type$ mapping cannot perform a ``naive'' translation of associated type symbols to \index{bound dependent member types}bound dependent member types, even for those associated type symbols that directly correspond to declarations, because we want $\Type(t)$ to be a reduced type parameter when $t$ is a reduced term.
+
+To get the correct behavior, we play a trick. Suppose we have a term $t = u \cdot \aPA$, where~$u$ is reduced (however, $u \cdot \aPA$ itself need not be reduced), and furthermore, suppose that we've already translated $u$ into a reduced type parameter \tU. We look up $u$ in the property map, and consider all protocols that \tU\ conforms to. We look for an associated type named \nA\ inside all such protocols. We find the associated type \texttt{[Q]A} which precedes all others in the type parameter order. We can then say that $\Type(t)=\texttt{U.[Q]A}$. If we translate this back into a term, we get a different term, but one that is equivalent to $t$, because $u$ conforms to both \tP\ and \tQ:
+\[
+\Term(\texttt{U.[Q]A}) \Eq u \cdot \aQA \Eq u \cdot \pQ \cdot \nA \Eq u \cdot \nA \Eq u \cdot \pP \cdot \nA \Eq u \cdot \aPA = t
+\]
+Furthermore, if $t$ is a reduced term, then \texttt{U.[Q]A} will be a reduced type parameter.
+
+\begin{algorithm}[Get root associated type for symbol]\label{alg:assoc type anchor}
+Takes a reduced term $u$ and an \index{associated type symbol}associated type symbol $\aPA$ as input. Outputs an \index{associated type declaration!in requirement machine}associated type declaration named \nA.
+\begin{enumerate}
+\item If $u$ is empty, perform a \index{qualified lookup!in requirement machine}qualified lookup into \tP\ to find all associated type declarations named \nA\ among \tP\ and all protocols it inherits.
+\item Otherwise, look up the property bag for $u$ in the property map with \AlgRef{alg:look up term suffix}, and issue a qualified lookup into each protocol to look for an associated type declaration named \nA. (The bag must exist, and the lookup must return at least one result, because at the very least, $u$ conforms to \tP.)
+\item Using \AlgRef{associated type order}, return the minimum associated type declaration from the list of candidates collected by Step~1 or Step~2.
+\end{enumerate}
+\end{algorithm}
+
+In the implementation, each property bag also has a cache that maps identifiers to associated type declarations, to avoid repeated lookups in the previous algorithm.
+
+\begin{algorithm}[Build type for term in generic signature]\label{alg:build type generic}
+As input, takes a requirement machine for a generic signature, and a non-empty term $t$ that starts with a \index{generic parameter symbol!in property map}generic parameter symbol. The prefix of $t$ with length $|t|-1$ must be reduced. Outputs $\Type(t)$.
+\begin{enumerate}
+\item (Initialize) Set $n := 1$. Let \ttgp{d}{i} be the first symbol in $t$. Set \tT\ to the \index{generic parameter type}generic parameter type \ttgp{d}{i}.
+\item (End) If $n = |t|$, return \tT.
+\item (Unbound) If $t[n]$ is a \index{name symbol}name symbol \nA, set $\tT$ to the \index{unbound dependent member type!in requirement machine}unbound dependent member type \texttt{\tT.A}.
+\item (Bound) If $t[n]$ is an \index{associated type symbol}associated type symbol $\aPA$,
+call \AlgRef{alg:assoc type anchor} with $t[:n]$ (the prefix of $t$ of length $n$) and $t[n]$ to get an associate type declaration \texttt{[Q]A}.
+
+Set \tT\ to the \index{bound dependent member type!in requirement machine}bound dependent member type \texttt{T.[Q]A}.
+\item (Next) Set $n \leftarrow n + 1$, and go back to Step~2.
+\end{enumerate}
+\end{algorithm}
+
+The next algorithm is almost identical, but it operates on terms in a \index{protocol machine}protocol machine.
+
+\begin{algorithm}[Build type for term in protocol]\label{alg:build type protocol}
+As input, takes a protocol machine for a protocol \tP\ and a non-empty term $t$ that starts with a protocol or associated type symbol. The prefix of $t$ with length $|t|-1$ must be reduced. Outputs $\TypeP{P}(t)$.
+\begin{enumerate}
+\item (Initialize) Set $n := 0$. Set \tT\ to the \IndexSelf{}protocol \tSelf\ type.
+\item (End) If $n = |t|$, return \tT.
+\item (Root) If $t[n]$ is a \index{protocol symbol}protocol symbol, go to Step~6.
+\item (Unbound) If $t[n]$ is a \index{name symbol}name symbol \nA, set $\tT$ to the \index{unbound dependent member type!in requirement machine}unbound dependent member type \texttt{\tT.A}.
+\item (Bound) If $t[n]$ is an \index{associated type symbol}associated type symbol $\aPA$, call \AlgRef{alg:assoc type anchor} with $t[:n]$ (the prefix of $t$ of length $n$) and $t[n]$ to get an associate type declaration \texttt{[Q]A}.
+
+Set \tT\ to the \index{bound dependent member type!in requirement machine}bound dependent member type \texttt{T.[Q]A}.
+\item (Next) Set $n \leftarrow n + 1$, and go back to Step~2.
+\end{enumerate}
+\end{algorithm}
+
+Note that these algorithms only perform property map lookups on proper prefixes of the term $t$, so they admit terms that are not completely reduced. This won't happen with generic signature queries, but we'll encounter such terms in \SecRef{sec:build requirements} when translating rewrite rules into same-type requirements.
+
+\pagebreak
+
+We also need the inverse of \AlgRef{alg:build concrete symbol}, to convert \index{superclass symbol!to interface type}superclass and \index{concrete type symbol!to interface type}concrete type symbols back into interface types.
+
+\begin{algorithm}[Build type from concrete type symbol]\label{alg:symbol to type}
+As input, takes a requirement machine, a superclass or concrete type symbol $p$, and optionally, a protocol declaration~\tP.
+Outputs an \index{interface type!in requirement machine}interface type.
+\begin{enumerate}
+\item Decompose $p$ into its pattern type \tX\ and a list of \index{substitution term}substitution terms $t_0$, \ldots, $t_n$.
+\item For each occurrence of a generic parameter type \ttgp{0}{$i$} in \tX\ (recall that all generic parameter types appearing in a pattern type have \index{depth}depth 0):
+\begin{enumerate}
+\item If \tP\ is null, compute $\tT_i := \Type(t_i)$ with \AlgRef{alg:build type generic}.
+\item Otherwise, compute $\tT_i := \Type_\tP(t_i)$ with \AlgRef{alg:build type protocol}.
+\end{enumerate}
+\item Form the interface type $\tX'$ by replacing each generic parameter type \ttgp{0}{$i$} in \tX\ with the type parameter $\tT_i$ constructed above.
+\item Return $\tX'$.
+\end{enumerate}
+\end{algorithm}
+
+We are ready to work through the implementation of each \index{generic signature query}generic signature query. Each query takes a generic signature $G$, a type parameter~\tT, and in the one-off case of $\Query{requiresProtocol}{}$, a protocol declaration. They all share a common shape:
+\begin{enumerate}
+\item We begin by asking the \index{rewrite context}rewrite context for a \index{query machine}query machine for $G$, which constructs one first if necessary. (\ChapRef{chap:basic operation} described this lazy construction process.)
+\item We translate \tT\ into a term $\Term(\tT)$ with \AlgRef{build term generic}, and reduce this term to \index{normal form algorithm!in property map}normal form with \AlgRef{alg:trie normal form}.
+\item We look up the property bag for the reduced term~$\Lambda(\Term(\tT))$ with \AlgRef{alg:look up term suffix}.
+\item If this bag is null, we output some kind of default value. Otherwise, we output some piece of information from the bag.
+\end{enumerate}
+
+\paragraph{Basic queries.}
+Let's begin. Here is the real implementation of \IndexQuery{requiresProtocol}$\Query{requiresProtocol}{}$:
+
+\begin{algorithm}[$\Query{requiresProtocol}{}$ generic signature query]\label{alg:requires protocol}
+Takes a generic signature~$G$, a type parameter \tT, and a protocol \tP\ as input. Outputs true or false.
+\begin{enumerate}
+\item Look up the query machine for $G$.
+\item Let $t := \Lambda(\Term(\tT))$, and find the property bag for $t$.
+\item If there is no bag, return false.
+\item Otherwise, check if its list of protocols contains \tP.
+\end{enumerate}
+\end{algorithm}
+
+While we already saw that we can implement $\Query{requiresProtocol}{}$ with two invocations of the normal form algorithm, the above is marginally more efficient, because it only requires computing the normal form of a single term.
+
+Next, we look at \IndexQuery{getRequiredProtocols}$\Query{getRequiredProtocols}{}$. Recall that if we have a rule $(u \cdot \pP, u)$ and \tP\ inherits from \tQ, we will also always have $u \cdot \pQ \Red u$, possibly via a rule $(v \cdot \pQ, v)$ where $v$ is some \index{suffix}suffix of $u$. Thus, the property bag for $u$ will always contain both \tP~and~\tQ. However, $\Query{getRequiredProtocols}{}$ is specified to return a minimal list of protocols, so we remove any protocol that is inherited by some other protocol below.
+
+\begin{algorithm}[$\Query{getRequiredProtocols}{}$ generic signature query]\label{alg:get required protocols}
+Takes a generic signature~$G$ and a type parameter \tT\ as input. Outputs a list of protocols.
+\begin{enumerate}
+\item Look up the query machine for $G$.
+\item Let $t := \Lambda(\Term(\tT))$, and find the property bag for $t$.
+\item If there is no such bag, return $\varnothing$.
+\item Otherwise, construct a minimal, canonical list of protocols as follows:
+\begin{enumerate}
+\item Remove any protocol \tQ\ which is inherited by some other protocol \tP\ in the list.
+\item Sort the remaining protocols with \AlgRef{linear protocol order}.
+\end{enumerate}
+\end{enumerate}
+\end{algorithm}
+
+\begin{example}
+We use a compact notation for the property map, where each property bag only shows the symbol $p$ in each property rule $(u \cdot p, u)$. Here is the property map that we construct for the generic signature of \texttt{algorithm()} from \ExRef{ex:property map 1}, where we already saw that $\Query{getRequiredProtocols}{G,\,\texttt{\rU.A}}$ is $\{\pQ,\pR\}$, for example:
+\begin{propertymap}
+$\aPA$ & $\pQ$ \\
+\rT & $\pP$ \\
+\rU & $\pP$ \\
+$\rU \cdot \aPA$ & $\pQ$, $\pR$ \\
+\end{propertymap}
+\end{example}
+
+\begin{example}
+Here is an example with protocol inheritance. Let $G$ be the generic signature of \texttt{algorithmFour()}:
+\VerbInput{property-map/protocol_inheritance.swift}
+Recall that the standard library \IndexProto{Comparable}\texttt{Comparable} protocol inherits from \IndexProto{Equatable}\texttt{Equatable}. Here are the relevant rules in the requirement machine for $G$:
+\begin{gather*}
+\ProtoConf{\pComparable}{Equatable} \tag{1} \\
+\midrule
+\ProtoConf{\assocsym{Indexable}{Index}}{Equatable} \tag{2} \\
+\midrule
+\ProtoConf{\rT}{Indexable} \tag{3} \\
+\ProtoConf{\rT \cdot \assocsym{Indexable}{Index}}{Comparable} \tag{4}
+\end{gather*}
+While the left-hand side of rule~4 overlaps with rule~1, the \index{trivial critical pair}critical pair is trivial, because the first term in the pair reduces via rule~2. Here is the property map for the above:
+\begin{propertymap}
+$\pComparable$ & $\pEquatable$ \\
+$\assocsym{Indexable}{Index}$ & $\pEquatable$ \\
+$\rT$ & $\protosym{Indexable}$ \\
+$\rT \cdot \assocsym{Indexable}{Index}$ & $\pComparable$, $\pEquatable$ \\
+\end{propertymap}
+We have the following:
+\begin{enumerate}
+\item $\Query{requiresProtocol}{G,\,\texttt{\rT.Index},\,\texttt{Equatable}}$ is true.
+\item $\Query{requiresProtocol}{G,\,\texttt{\rT.Index},\,\texttt{Comparable}}$ is true.
+\item $\Query{getRequiredProtocols}{G,\,\texttt{\rT.Index}}$ is $\{\texttt{Comparable}\}$, because \texttt{Comparable} inherits from \texttt{Equatable}, so this list of protocols is minimal.
+\end{enumerate}
+\end{example}
+
+As we already saw, the other two basic generic signature queries are implemented by computing normal forms: $\Query{areReducedTypeParametersEqual}{}$ is \AlgRef{alg:areReducedTypeParametersEqual}, and $\Query{isValidTypeParameter}{}$ is \AlgRef{alg:isValidTypeParameter}.
+
+\paragraph{Concrete type queries.}
+We move on to the next two queries, which we use to reason about type parameters fixed to concrete types via same-type requirements.
+
+\IndexQuery{isConcreteType}
+\begin{algorithm}[$\Query{isConcreteType}{}$ generic signature query]\label{alg:is concrete type}
+Takes a generic signature~$G$ and a type parameter \tT\ as input. Outputs true or false.
+\begin{enumerate}
+\item Look up the query machine for $G$.
+\item Let $t := \Lambda(\Term(\tT))$, and find the property bag for $t$.
+\item If there is no such bag, return false.
+\item Otherwise, check whether the bag contains a \index{concrete type symbol!in property map}concrete type symbol.
+\end{enumerate}
+\end{algorithm}
+
+\IndexQuery{getConcreteType}
+\begin{algorithm}[$\Query{getConcreteType}{}$ generic signature query]\label{alg:get concrete type}
+Takes a generic signature~$G$ and a type parameter \tT\ as input. Outputs an interface type if this type parameter is fixed to a concrete type, or null otherwise.
+\begin{enumerate}
+\item Let $t := \Lambda(\Term(\tT))$, and find the property bag for $t$ with \AlgRef{alg:look up term suffix}.
+\item If there is no such bag, or the bag does not hold a concrete type symbol, return null.
+\item Otherwise, let $u$ be the property bag's key. If $u$ is a proper suffix of $t$, adjust the concrete type symbol with \AlgRef{alg:adjust concrete type} first.
+\item Convert the possibly adjusted concrete type symbol to a type with \AlgRef{alg:symbol to type}, and return the result.
+\end{enumerate}
+\end{algorithm}
+
+\begin{example}\label{ex:concrete type query}
+Consider these declarations, and let $G$ be the generic signature of \texttt{algorithmFive()}:
+\VerbInput{property-map/concrete_types.swift}
+Here are some of the rewrite rules in the requirement machine for $G$:
+\begin{gather*}
+\ProtoConf{\protosym{Derived}}{Base} \\
+\PropertyRule{\assocsym{Derived}{A}}{\concretesubstsym{Array<\rT>}{\assocsym{Derived}{B}}} \\
+\midrule
+\ProtoConf{\rT}{Derived} \\
+\ProtoConf{\rT}{Base} \\
+\PropertyRule{\rT \cdot \assocsym{Derived}{B}}{\concretesym{Int}}
+\end{gather*}
+Here is the property map:
+\begin{propertymap}
+$\protosym{Derived}$ & $\protosym{Base}$ \\
+$\assocsym{Derived}{A}$ & $\concretesubstsym{Array<\rT>}{\assocsym{Derived}{B}}$ \\
+$\rT$ & $\protosym{Derived}$, $\protosym{Base}$ \\
+$\rT \cdot \assocsym{Derived}{B}$ & $\concretesym{Int}$ \\
+\end{propertymap}
+Now:
+\begin{itemize}
+\item $\Query{isConcreteType}{G,\,\rT}$ is false.
+\item $\Query{isConcreteType}{G,\,\texttt{\rT.A}}$ is true.
+\item $\Query{isConcreteType}{G,\,\texttt{\rT.B}}$ is true.
+\item $\Query{getConcreteType}{G,\,\texttt{\rT.A}}$ is \texttt{Array<\rT.[Derived]B>}.
+
+Here, we adjust the symbol with \AlgRef{alg:adjust concrete type}, to prefix \rT\ to the substitution term $\assocsym{Derived}{B}$ before we convert it to a type parameter with ``$\Type$.''
+\item $\Query{getConcreteType}{G,\,\texttt{\rT.B}}$ is \texttt{Int}.
+\end{itemize}
+We can see that $\Query{getConcreteType}{}$ does not recursively replace any type parameters that are themselves fixed to concrete types, it just gives us \emph{some} concrete type that is equivalent to the given type parameter. To get the ``most reduced'' type that is equivalent to a given interface type, we need to use $\Query{getReducedType}{}$.
+\end{example}
+
+\paragraph{Reduced type queries.}
+Recall the definition of a \index{reduced type!in property map}reduced type from \DefRef{def:reduced type}. Unlike the rest, the reduced type queries operate on \index{interface type!in requirement machine}interface types and not just type parameters, by performing a recursive walk over the interface type.
+
+\IndexQuery{isReducedType}
+\begin{algorithm}[$\Query{isReducedType}{}$ generic signature query]\label{alg:is reduced type}
+Takes a generic signature~$G$ and an interface type \tX\ as input. Outputs true or false.
+\begin{enumerate}
+\item If \tX\ is not a \index{canonical type!in requirement machine}canonical type, return false. (Every reduced type is canonical, so a type that contains \index{sugared type}type sugar is not reduced.)
+\item If \tX\ does not contain any type parameters, return true. (A fully-concrete canonical type is reduced.)
+\item Otherwise, look up the query machine for $G$.
+\item For each type parameter $\tT$ that appears in \tX:
+\begin{enumerate}
+\item Let $t := \Lambda(\Term(\tT))$.
+\item Find the property bag for $t$ with \AlgRef{alg:look up term suffix}. If this bag contains a concrete type symbol, return false.
+\item Compute $\tT' := \Type(t)$ with \AlgRef{alg:build type generic}. ($\tT'$ is guaranteed to be a reduced type parameter, equivalent to $\tT$.)
+\item If $\tT$ is not identical to $\tT'$, return false.
+\end{enumerate}
+\item Otherwise, \tX\ must be a reduced type. Return true.
+\end{enumerate}
+\end{algorithm}
+
+The previous algorithm just checks if a given interface type is a reduced type. To actually compute the reduced type of an interface type, we begin by computing its canonical type to eliminate type sugar, and then, we apply a pair of transformations until fixed point: first, we replace every type parameter that is fixed to concrete type, and second, we replace every type parameter that remains with the reduced type parameter in its equivalence class. (In particular, any remaining type parameter will be a \index{bound type parameter}bound type parameter, but the below example won't demonstrate this behavior.)
+
+\IndexQuery{getReducedType}
+\begin{algorithm}[$\Query{getReducedType}{}$ generic signature query]\label{alg:get reduced type}
+Takes a generic signature~$G$ and an interface type~\tX\ as input. Outputs the reduced type of~\tX.
+\begin{enumerate}
+\item If \tX\ is not a canonical type, first replace \tX\ with its canonical type.
+\item If \tX\ does not contain any type parameters, return \tX.
+\item Otherwise, look up the query machine for $G$.
+\item Recursively transform \tX\ by replacing any type parameter \tT\ it contains with a new type, as follows:
+\begin{enumerate}
+\item Let $t := \Lambda(\Term(\tT))$, and find the property bag for $t$.
+\item If this bag contains a concrete type symbol, adjust the symbol if necessary, convert it to a concrete type $\tX'$, recursively compute $\Query{getReducedType}{G,\,\tX'}$, and replace $\tT$ with $\tX'$ in \tX.
+\item Otherwise, let $\tT' := \Type(t)$, and replace \tT\ with $\tT'$ in \tX.
+\end{enumerate}
+\item Return the transformed type \tX.
+\end{enumerate}
+\end{algorithm}
+
+To guarantee \index{termination}termination, we must disallow generic signatures with self-referential \index{same-type requirement!recursive}same-type requirements. Otherwise, computing the reduced type of \rT\ in a generic signature with a same-type requirement like $\SameReq{\rT}{G<\rT>}$ would recurse forever in Step~4b above, as we reduce \rT\ to \texttt{G<\rT>}, \texttt{G<G<\rT>>}, and so on. We will see how such requirements are caught in \SecRef{sec:concrete types}.
+
+\begin{example}
+To continue with \ExRef{ex:concrete type query}, we see that the three interface types below all have the same reduced type:
+\begin{itemize}
+\item $\Query{getReducedType}{G,\,\texttt{\rT.A}}$ is $\texttt{Array<Int>}$.
+\item $\Query{getReducedType}{G,\,\texttt{Array<\rT.B>}}$ is $\texttt{Array<Int>}$.
+\item $\Query{getReducedType}{G,\,\texttt{Array<Int>}}$ is $\texttt{Array<Int>}$, trivially.
+\end{itemize}
+Whereas, of course, $\Query{getReducedType}{G,\,\rT}$ is just $\rT$.
+\end{example}
+
+\paragraph{Class queries.} The remaining three queries concern the behavior of type parameters represented by \index{class type}class types. Such type parameters are distinguished by the fact that their instances can be assumed to have a \index{reference counting}reference-counted pointer representation, which allows for simpler code generation in \index{IRGen}IRGen.
+
+\IndexQuery{requiresClass}
+\begin{algorithm}[$\Query{requiresClass}{}$ generic signature query]\label{alg:requires class}
+Takes a generic signature~$G$ and a type parameter \tT\ as input. Returns true or false.
+\begin{enumerate}
+\item Look up the query machine for $G$.
+\item Let $t := \Lambda(\Term(\tT))$, and find the property bag for $t$.
+\item If there is no such bag, return false.
+\item Otherwise, check if this bag has the $\lAnyObject$ or $\lNativeClass$ layout symbol.
+\end{enumerate}
+\end{algorithm}
+
+The next query is a more precise variant of the above. It allows \index{IRGen}IRGen to decide if it should use the more general reference counting operations in the \index{Objective-C}Objective-C runtime, or if it can use the more efficient Swift runtime entry points.
+
+\IndexQuery{getLayoutConstraint}
+\begin{algorithm}[$\Query{getLayoutConstraint}{}$ generic signature query]\label{alg:get layout constraint}
+Takes a generic signature~$G$ and a type parameter \tT\ as input. Returns a layout constraint, or null.
+\begin{enumerate}
+\item Look up the query machine for $G$.
+\item Let $t := \Lambda(\Term(\tT))$, and find the property bag for $t$.
+\item If there is no such bag, return null.
+\item If the bag contains at least one of $\lAnyObject$ or $\lNativeClass$, return the minimal \index{layout constraint!in property map}layout constraint with respect to the order:
+\[
+\texttt{\char`_NativeClass} < \texttt{AnyObject}
+\]
+\item Otherwise, return null.
+\end{enumerate}
+\end{algorithm}
+
+Note that we do not need to explicitly check for superclass symbols, or concrete type symbols with a class type, because Step~5 of \AlgRef{alg:insert property rule} introduces a rewrite rule $(u \cdot l, u)$ with the correct layout symbol $l$ when inserting a superclass symbol or concrete type symbol with a class type into the property bag.
+
+\begin{example}
+In \ExRef{ex:layout query example}, we had a generic signature $G$ with three generic parameters that all have a reference-counted pointer representation:
+\begin{quote}
+\begin{verbatim}
+<τ_0_0, τ_0_1, τ_0_2 where τ_0_0: Form, τ_0_1: Shape, τ_0_2: Entity>
+\end{verbatim}
+\end{quote}
+Recall that the \texttt{Form} protocol states an \texttt{AnyObject} layout constraint, \texttt{Shape} is a class, and the \texttt{Entity} protocol states a superclass bound of \texttt{Shape}. Here are the relevant rules in the requirement machine for $G$. Rules introduced by completion and property map construction are indicated with $\diamond$ and $\circ$, respectively:
+\begin{gather*}
+\PropertyRule{\protosym{Form}}{\lAnyObject} \tag{1} \\
+\midrule
+\PropertyRule{\protosym{Entity}}{\supersym{Shape}} \tag{2} \\
+\PropertyRule{\protosym{Entity}}{\lNativeClass} \tag{$\PRule{3}$} \\
+\midrule
+\ProtoConf{\rT}{Form} \tag{4} \\
+\PropertyRule{\rU}{\supersym{Shape}} \tag{5} \\
+\ProtoConf{\rV}{Entity} \tag{6} \\
+\PropertyRule{\rT}{\lAnyObject} \tag{$\CRule{7}$} \\
+\PropertyRule{\rU}{\lNativeClass} \tag{$\PRule{8}$} \\
+\PropertyRule{\rV}{\supersym{Shape}} \tag{$\CRule{9}$} \\
+\PropertyRule{\rV}{\lNativeClass} \tag{$\PRule{10}$}
+\end{gather*}
+Here is the property map:
+\begin{propertymap}
+$\protosym{Form}$ & $\lAnyObject$ \\
+\midrule
+$\protosym{Entity}$ & $\supersym{Shape}$, $\lNativeClass$ \\
+\midrule
+$\rT$ & $\protosym{Form}$, $\lAnyObject$ \\
+$\rU$ & $\supersym{Shape}$, $\lNativeClass$ \\
+$\rV$ & $\protosym{Entity}$, $\supersym{Shape}$, $\lNativeClass$ \\
+\end{propertymap}
+\end{example}
+
+Finally, we have \IndexQuery{getSuperclassBound}$\Query{getSuperclassBound}{}$, which is similar to $\Query{getConcreteType}{}$.
+
+\begin{algorithm}[$\Query{getSuperclassBound}{}$ generic signature query]\label{alg:get superclass bound}
+Takes a generic signature~$G$ and a type parameter \tT\ as input. Returns the interface type for the type parameter's superclass bound if it has one, or null.
+\begin{enumerate}
+\item Let $t := \Lambda(\Term(\tT))$, and find the property bag for $t$ with \AlgRef{alg:look up term suffix}.
+\item If there is no such bag, or the bag does not hold a \index{superclass symbol}superclass symbol, return null.
+\item Otherwise, let $u$ be the property bag's key, and pick the most specific superclass bound by comparing inheritance depth, if there is one more than one.
+\item If $u$ is a proper suffix of $t$, adjust this superclass symbol with \AlgRef{alg:adjust concrete type} first.
+\item Convert the possibly adjusted superclass symbol to a type with \AlgRef{alg:symbol to type}, and return the result.
+\end{enumerate}
+\end{algorithm}
+
+\section{Concrete Types}\label{sec:concrete types}
+
+In \SecRef{sec:requirement desugaring}, we saw that a same-type requirement with concrete types on both sides, like $\SameReq{Array<\rT>}{Array<Int>}$, must be \index{requirement desugaring}desugared to $\SameReq{\rT}{Int}$ before it enters the rewriting system, where we expect that a same-type requirement has a type parameter on the left-hand side. This can be observed with a contrived example:
+\begin{Verbatim}
+extension Array where Array<Element> == Array<Int> {...}
+\end{Verbatim}
+This scenario also arises in more realistic code, either as a result of \index{requirement inference}requirement inference (\SecRef{sec:requirement inference}), or when the compiler builds a generic signature with the \Request{abstract generic signature request} after applying a \index{substituted requirement}substitution map to the requirements of an existing generic signature.
+
+\begin{example}\label{ex:concrete unification}
+An analogous situation can occur inside the Requirement Machine. Here is a slight variation on \ExRef{ex:concrete type query}. The only difference from the prior example is that we've replaced $\SameReq{\rT.B}{Int}$ in the generic signature of our function with $\SameReq{\rT.A}{Array<Int>}$:
+\VerbInput{property-map/concrete_unification.swift}
+Let $G$ be the generic signature of \texttt{algorithmSix()}. When we build the property map for $G$, we see that the property bag for $\rT \cdot \assocsym{Derived}{A}$ holds two concrete type symbols:
+\begin{gather*}
+\concretesubstsym{Array<\rT>}{\rT\cdot\assocsym{Derived}{B}} \\
+\concretesym{Array<Int>}
+\end{gather*}
+Now, if we ask for $\Query{getReducedType}{G,\,\texttt{\rT.A}}$, which symbol do we pick? We get \texttt{Array<\rT.B>} by picking the first, and \texttt{Array<Int>} by picking the second. The trouble is that unless we take further action, these will be distinct reduced types, because unlike the situation in \ExRef{ex:concrete type query}, \texttt{\rT.B} is not explicitly fixed to a concrete type. To solve this conundrum, we do the moral equivalent of forming the same-type requirement $\SameReq{Array<\rT.B>}{Array<Int>}$ from the two concrete type symbols, desugaring this requirement with \AlgRef{alg:desugar same type}, and then recording the consequence $\SameReq{\rT.B}{Int}$ as a rewrite rule. Having done so, end up with the following in our property map:
+\begin{propertymap}
+\ldots \\
+$\rT \cdot \assocsym{Derived}{A}$ & $\concretesubstsym{Array<\rT>}{\rT \cdot \assocsym{Derived}{B}}$ \\
+& $\concretesym{Array<Int>}$ \\[\medskipamount]
+$\rT \cdot \assocsym{Derived}{B}$ & $\concretesym{Int}$ \\
+\ldots \\
+\end{propertymap}
+Notice how the non-determinism has disappeared, and $\Query{getReducedType}{G,\,\texttt{\rT.A}}$ will now output \texttt{Array<Int>}, irrespective of what symbol we pick.
+\end{example}
+
+This is an instance of a \IndexDefinition{unification}\emph{unification} problem (see Section~4.4 of \cite{sicp}). As we mentioned in \SecRef{sec:derived requirements}, the \index{derived requirement}derived requirements formalism is \index{limitation!of derived requirements}incomplete. In particular, it is missing \index{inference rule}inference rules to express concrete type unification; a concrete type appearing in a same-type requirement is viewed as an opaque entity in the formalism. However, we can explain concrete type unification directly in terms of the rewriting system.
+
+First, a technical detail. The implementation of concrete type symbol unification avoids the round-trip from terms to types and back to terms suggested in the example above, and operates directly on symbols instead. To achieve this, we need to able to \emph{extract} a new concrete type symbol from an existing concrete type symbol. This extraction procedure is defined as follows.
+
+Suppose that $\concretesubstsym{X}{t_0,\ldots,t_n}$ is a concrete type symbol, and \tX\ contains \tY. If \tY\ does not contain any generic parameter types, the extracted symbol is simply $\concretesym{Y}$, with no substitution terms.
+
+Otherwise, we take the appropriate subset of substitution terms from $t_0$, \ldots, $t_n$ that appear in \tY; these must always form a contiguous subrange, because of the order in which \AlgRef{alg:build concrete symbol} walks the original type when forming the pattern type. We then renumber the generic parameter types in \tY\ so that their indices start from zero to get our pattern type $\tY'$, and form a new concrete type symbol from $\tY'$ and the corresponding subrange of substitution terms. An example will make this clear.
+
+\begin{example}
+Consider the following concrete type symbol, where $t_0$, $t_1$, and $t_2$ are arbitrary terms:
+\[
+\concretesubstsym{Dictionary<\ttgp{0}{0}, Array<\ttgp{0}{1}, \ttgp{0}{2}>>}{t_0,t_1,t_2}\]
+If we extract \texttt{Array<\ttgp{0}{1}, \ttgp{0}{2}>}, we get the following concrete type symbol; note that the \index{index}index of each generic parameter has been decremented by one:
+\[
+\concretesubstsym{Array<\ttgp{0}{0}, \ttgp{0}{1}>}{t_1,t_2}
+\]
+\end{example}
+We define extraction from superclass symbols similarly. For reasons that will become clear, the extracted symbol is always a concrete type symbol, even if we started with a superclass symbol.
+
+\IndexDefinition{concrete type unification}
+
+\begin{algorithm}[Unify concrete type symbols]\label{alg:unify concrete types}
+As input, takes a requirement machine, and two property rules $(u \cdot p_1, u)$ and $(v \cdot p_2, v)$, where $p_1$ and $p_2$ are either concrete type or superclass symbols. Can add rules to the rewriting system, and record conflicts.
+\begin{enumerate}
+\item If $u$ is a proper suffix of $v$, or if $v$ is a proper suffix of $u$, adjust one of $p_1$ or $p_2$ with \AlgRef{alg:adjust concrete type} first. (Otherwise, $u$ and $v$ must be identical, because both rules appear in the same property bag.)
+\item Let $\tX_1$ and $\tX_2$ denote the \index{pattern type}pattern types of $p_1$ and $p_2$, respectively.
+\item Let $t_0$, \ldots, $t_m$ and $t_0'$, \ldots, $t_n'$ denote the \index{substitution term}substitution terms that are stored inside $p_1$~and~$p_2$, respectively.
+\item Walk $\tX_1$ and $\tX_2$ in parallel, decomposing their parallel concrete type structure.
+
+\item If $\tX_1$ contains a generic parameter type \ttgp{0}{$i$}, and $\tX_2$ contains a generic parameter type \ttgp{0}{$j$} at the same position:
+
+Add a rewrite rule $(t_i, t_j')$. (Even when $i=j$, because in general, $t_i \neq t_j'$!)
+
+\item If $\tX_1$ contains a generic parameter type \ttgp{0}{$i$} and $\tX_2$ contains a concrete type $\tY_2$ at the same position:
+
+Extract $\tY_2$ from $p_2$ to get a new concrete type symbol $q_2$, and add the rule $(t_i \cdot q_2, t_i)$.
+
+\item If $\tX_1$ contains a concrete type $\tY_1$, and $\tX_2$ contains a generic parameter type \ttgp{0}{$j$} at the same position:
+
+Extract $\tY_1$ from $p_1$ to get a new concrete type symbol $q_1$, and add the rule $(t_j' \cdot q_1, t_j')$.
+
+\item If $\tX_1$ contains a concrete type $\tY_1$, and $\tX_2$ contains a concrete type $\tY_2$ at the same position, and $\tY_1$ does not match $\tY_2$:
+
+Record a conflict between the two rules $(u \cdot p_1, u)$ and $(v \cdot p_2, v)$.
+\end{enumerate}
+\end{algorithm}
+
+Observe that in Step~5, we take action even if both generic parameter types are identical. This is because a generic parameter type represents a substitution term stored in the same symbol, and the two symbols may very well have different substitution terms.
+
+\begin{example}\label{ex:concrete unification 2}
+We deduce that $\SameReq{\rU}{\rV}$ inside the extension:
+\VerbInput{property-map/concrete_unification_2.swift}
+(We declare an extension to get around the linguistic restriction from \ChapRef{chap:building generic signatures} that prevents us from stating ``useless'' generic parameters that are fixed to concrete types.)
+
+In the requirement machine for the extension's generic signature, the property bag for \rT\ contains two concrete type symbols:
+\begin{propertymap}
+\rT & $\concretesubstsym{Array<\rT>}{\rU}$ \\
+& $\concretesubstsym{Array<\rT>}{\rV}$ \\
+\end{propertymap}
+
+Both symbols have the same pattern type \texttt{Array<\rT>}, but the \rT\ in the pattern type refers to the substitution term, and the two symbols have different substitution terms, \rU\ and \rV. Unification introduces the rewrite rule $\rV \Red \rU$, so the reduced type of \rV\ becomes \rU.
+\end{example}
+
+\paragraph{Conflicting requirements.}
+Recall from \SecRef{sec:requirement desugaring} that two types \emph{match} at the outermost level if they have the same kind, same number of child types, and exactly equal non-type information. If we find that the two pattern types contain children that do not match in Step~8 of our algorithm, then we conclude that \index{conflicting requirements}the generic signature's requirements are in conflict, and we \index{diagnostic!conflicting requirements}diagnose an error.
+
+\begin{example}
+Here is a somewhat non-trivial example that again uses the \texttt{Base} protocol from \ExRef{ex:concrete type query} and \ExRef{ex:concrete unification}. Notice how the protocol itself is fine, and the function would also be fine if instead of \texttt{DerivedTwo}, we conformed \texttt{T} to \texttt{Base}:
+\VerbInput{property-map/concrete_conflict.swift}
+We start with the following rewrite rules:
+\begin{gather*}
+\AssocIntro{Base}{A} \tag{1} \\
+\AssocIntro{Base}{B} \tag{2} \\
+\midrule
+\AssocIntro{DerivedTwo}{A} \tag{3} \\
+\AssocIntro{DerivedTwo}{B} \tag{4} \\
+\PropertyRule{\assocsym{DerivedTwo}{A}}{\concretesym{Array<Int>}} \tag{5} \\
+\PropertyRule{\assocsym{DerivedTwo}{B}}{\concretesym{Array<Bool>}} \tag{6} \\
+\midrule
+\ProtoConf{\rT}{DerivedTwo} \tag{7} \\
+\rT \cdot \nB \Red \rT \cdot \nA \tag{8}
+\end{gather*}
+Completion then generates more rules. We only care about these two:
+\begin{gather*}
+\rT \cdot \assocsym{DerivedTwo}{B} \Red \rT \cdot \assocsym{DerivedTwo}{A} \tag{$\CRule{9}$}\\
+\PropertyRule{\rT \cdot \assocsym{DerivedTwo}{A}}{\concretesym{Array<Bool>}} \tag{$\CRule{10}$}
+\end{gather*}
+We get rule $\CRule{10}$ by considering the overlap between rule $\CRule{9}$ and rule 6. We build the property map, and discover that the property bag for $\rT \cdot \assocsym{DerivedTwo}{A}$ holds two concrete type symbols, $\concretesym{Array<Int>}$ from rule 5, and $\concretesym{Array<Bool>}$ from rule $\CRule{10}$. They don't unify, and we diagnose the error shown above.
+\end{example}
+
+We diagnose \index{conflicting requirement}conflicting requirements at the end of \index{requirement minimization}requirement minimization, when building the \index{minimization machine}minimization machine for a new generic signature. When building a \index{query machine}query machine from an existing generic signature, we still detect conflicts, but we do not \index{diagnostic!conflicting requirements}diagnose them. (We should have already diagnosed any conflicts when we first built the generic signature with a minimization machine, and we don't have a source location for emitting diagnostics from a query machine.)
+
+While we're on the topic of minimization, it's worth mentioning that the actual implementation of \AlgRef{alg:unify concrete types} is more complicated than our description suggests, because we also need to construct a rewrite path to relate any new rules we add with the existing concrete type rules whose symbols are being unified. These rewrite paths again use the \index{exotic rewrite steps}exotic rewrite step kinds that we do not describe in this book.
+
+\index{requirement minimization!concrete type unification}This allows requirement minimization to simplify same-type requirements that involve concrete types. For example, \texttt{algorithmSix()} in \ExRef{ex:concrete unification} receives the same generic signature as \texttt{algorithmFive()} from \ExRef{ex:concrete type query}:
+\begin{quote}
+\begin{verbatim}
+<τ_0_0 where τ_0_0: Derived, τ_0_0.[Base]B == Int>
+\end{verbatim}
+\end{quote}
+The extension in \ExRef{ex:concrete unification} receives the following generic signature:
+\begin{quote}
+\begin{verbatim}
+<τ_0_0 where τ_0_0 == Array<τ_0_1>, τ_0_1 == τ_0_2>
+\end{verbatim}
+\end{quote}
+
+\paragraph{Superclass symbols.}
+If we find that a property bag contains two \index{superclass symbol!in property map}superclass symbols for the same \index{class declaration!in property map}class declaration, we attempt to unify the symbols with the same algorithm as before. However, we also need to make some additional deductions.
+
+The first step is we must saturate the property bag with all possible superclass symbols by walking up the class inheritance hierarchy. That is, whenever we have a property rule $(u \cdot \supersym{C}, u)$ where \tC\ itself has a superclass $\tC'$, we add a rule $(u \cdot \supersym{$\tC'$}, u)$, and we repeat this until we get to a root class. To get from a superclass symbol representing a class type to a superclass symbol representing that class type's superclass, we build upon \AlgRef{alg:superclass type of type}. For example, \index{horse}consider these two declarations:
+\begin{Verbatim}
+class Ungulate<T> {}
+class Horse<T: Sequence>: Ungulate<T.Element> {}
+\end{Verbatim}
+First, suppose we take the superclass symbol $\supersym{Horse<Array<Int>>}$. Applying \AlgRef{alg:superclass type of type} to \texttt{Horse<Array<Int>>} yields \texttt{Ungulate<Int>}, and we can immediately form a new superclass symbol from this new pattern type:
+\[
+\supersym{Horse<Array<Int>>} \mapsto \supersym{Ungulate<Int>}
+\]
+However, this is insufficient in general. Suppose that \tT\ is an arbitrary type parameter, and consider the class type \texttt{Horse<\tT>}, which is represented by the superclass symbol $\supersubstsym{Horse<\rT>}{t}$ where $t := \Term(\tT)$. If we just take the superclass type of its pattern type, we get an invalid symbol:
+\begin{gather*}
+\supersubstsym{Horse<\rT>}{t} \not\mapsto \supersubstsym{Ungulate<\rU.[Sequence]Element>}{t}
+\end{gather*}
+Indeed, this is not a valid pattern type by \DefRef{def:pattern type}, because it contains a \index{dependent member type!in property map}dependent member type. Here, we need to lift this dependent member type into the substitution term, so we want the following:
+\begin{gather*}
+\supersubstsym{Horse<\rT>}{t} \mapsto \supersubstsym{Ungulate<\rT>}{t \cdot \assocsym{Sequence}{Element}}
+\end{gather*}
+
+Another issue is that the superclass type of the pattern type might not use all of the substitution terms from the original symbol. For example, suppose we again want the superclass of $\supersubstsym{Horse<\rT>}{t}$, but with this alternate declaration of \texttt{Horse}:
+\begin{Verbatim}
+class Horse<T: Sequence>: Ungulate<Int> {}
+\end{Verbatim}
+Both issues are handled by a pair of algorithms.
+
+\begin{algorithm}[Build relative concrete type symbol]\label{alg:relative concrete type symbol}
+As input, takes a concrete type or superclass symbol $p$ with substitution terms $t_0$, \ldots, $t_n$, and an interface type \tY\ that only contains generic parameter types of the form \ttgp{0}{$k$} where $k \leq n$. (However, \tY\ may wrap these generic parameter types with dependent member types.) Returns a new pattern type $\tY'$ and a new list of substitution terms $t_0'$, \ldots, $t_m'$.
+\begin{enumerate}
+\item Set $S\leftarrow\{\}$. Set $i\leftarrow 0$.
+\item Perform a pre-order walk over the tree structure of \tY, and transform every type parameter~\tT\ that occurs in \tY\ as follows, to form a new type~$\tY'$:
+\begin{enumerate}
+\item Let $t' := \Term(\tT)$. The first symbol of $t$ is a \index{generic parameter symbol!in property map}generic parameter symbol \ttgp{0}{$k$} with $k \leq n$, so we can write $t' = \ttgp{0}{$k$} \cdot u$ for some term $u$. Let $t'' := t_k \cdot u$. Set $S \leftarrow S + \{t''\}$.
+\item Replace this occurrence of \tT\ with \ttgp{0}{$i$}. Set $i\leftarrow i + 1$.
+\end{enumerate}
+\item Return the pattern type $\tY'$, and the array of substitution terms~$S$.
+\end{enumerate}
+\end{algorithm}
+
+The previous algorithm is similar to \AlgRef{alg:build concrete symbol}. We will use it again in the next section when we get around to expanding type witnesses from concrete conformances. For now, we need it for the following:
+
+\begin{algorithm}[Get superclass of superclass symbol]
+As input, takes a superclass symbol $p$. Returns the superclass symbol for the superclass of $p$, or null if it doesn't have a superclass.
+\begin{enumerate}
+\item Decompose $p$ into a pattern type \tC\ and a list of substitution terms $t_0$, \ldots, $t_n$.
+\item Apply \AlgRef{alg:superclass type of type} to \tC\ to get its superclass type $\tC'$. If $\tC'$ is null, return null.
+\item Otherwise, apply \AlgRef{alg:relative concrete type symbol} to $\tC'$ and $t_0$, \ldots, $t_n$ to new a new pattern type $\tC''$ and list of substitution terms $t_0'$, \ldots, $t_m'$. Form a new superclass symbol from this pattern type and substitution terms.
+\end{enumerate}
+\end{algorithm}
+
+Once we use the above algorithm to introduce rules for each superclass in our property bag, we proceed to unify all superclass symbols at each level of the inheritance hierarchy. We can also detect \index{conflicting requirement!class inheritance}conflicts by checking the presence of superclass symbols where neither one's declaration is a superclass of the other.
+
+\begin{example}
+Here is an example using our \texttt{Ungulate} and \texttt{Horse} classes from before:
+\VerbInput{property-map/superclass_unification.swift}
+The generic signature of \texttt{Barn} has a superclass requirement $\ConfReq{\rU}{Ungulate<\rT>}$. To build the generic signature of the extension, we take the generic signature of \texttt{Barn} and add $\ConfReq{\rU}{Horse<Array<Int>>}$. We saw that any subclass of \texttt{Horse<Array<Int>>} is also a subclass of \texttt{Ungulate<Int>}, so \rU\ is a subclass of \texttt{Ungulate<Int>}, but the requirement on \texttt{Barn} tells us that \rU\ must be a subclass of \texttt{Ungulate<\rT>}. The only way a type can be a subclass of both \texttt{Ungulate<Int>} and \texttt{Ungulate<\rT>} is if in fact \rT\ is fixed to \texttt{Int}. We deduce this as follows.
+
+The minimization machine for building the extension's generic signature starts out with two rewrite rules:
+\begin{gather*}
+\PropertyRule{\rU}{\supersubstsym{Ungulate<\rT>}{\rT}} \\
+\PropertyRule{\rU}{\supersym{Horse<Array<Int>>}}
+\end{gather*}
+When we build the property map, we add a third rule:
+\begin{gather*}
+\PropertyRule{\rU}{\supersym{Ungulate<Int>}}
+\end{gather*}
+Now, the property bag for \rU\ contains two superclass symbols for the class declaration \texttt{Ungulate}. We unify the two symbols, and add a fourth rule:
+\begin{gather*}
+\PropertyRule{\rT}{\concretesym{Int}}
+\end{gather*}
+The first two superclass rules are now completely redundant, and after minimization, the extension's generic signature becomes:
+\begin{quote}
+\begin{verbatim}
+<τ_0_0, τ_0_1 where τ_0_0 == Int, τ_0_1: Horse<Array<Int>>>
+\end{verbatim}
+\end{quote}
+This allows the body of \texttt{f()} to type check successfully, where we assume that \tT\ is the same type as \texttt{Int}. The older \IndexGSB\texttt{GenericSignatureBuilder} was unable to deduce this fact.
+\end{example}
+
+\begin{example}
+Finally, here the superclass requirements are in conflict:
+\VerbInput{property-map/superclass_conflict.swift}
+As the diagnostic suggests, no possible class type can inherit from both \texttt{Ungulate} and \texttt{Chicken}, because Swift does not allow \index{multiple inheritance}multiple inheritance.
+\end{example}
+
+The \IndexTwoFlag{debug-requirement-machine}{concrete-unification}\IndexTwoFlag{debug-requirement-machine}{conflicting-rules}
+\verb|-debug-requirement-machine| frontend flag (\SecRef{sec:rqm debugging flags}) accepts two options, \texttt{concrete-unification} and \texttt{conflicting-rules}, to enable debugging output during concrete type unification in general, or when conflicting rules are detected. Conflicting rules can also be observed in \IndexFlag{dump-requirement-machine}\verb|-dump-requirement-machine| output, because they have the \index{conflicting rule}\textbf{conflicting} rule flag set.
+
+\paragraph{Substitution simplification.}
+The Requirement Machine implements a simplification pass analogous to the left-hand side and right-hand side simplification algorithms from \AlgRef{sec:rule simplification}, known as \IndexDefinition{substitution simplification}\emph{substitution simplification}. This pass is performed in two places, from Knuth-Bendix completion (Step~6 of \AlgRef{alg:knuthbendix}), and also when building the property map (Step~6 of \AlgRef{alg:build property map}).
+
+When this pass is invoked from completion, we consider each property rule $(u \cdot p, u)$ where $u$ is a concrete type, superclass, or concrete conformance symbol, skipping any rule that was previously marked as \textbf{substitution-simplified}. We decompose $p$ into its pattern type \tX\ and list of substitution terms $t_0$, \ldots, $t_n$, and compute their normal forms, $\Lambda(t_0)$, \ldots, $\Lambda(t_n)$. If $\Lambda(t_i) \neq t_i$ for at least one substitution term $t_i$, we form a new concrete type symbol $p'$ from \tX\ and the new list of substitution terms, add the rewrite rule $(u \cdot p', u)$, and mark the old rule $(u \cdot p, u)$ as \textbf{substitution-simplified}.
+
+When performing substitution simplification while building the property map, we proceed as above, but we also attempt a further simplification, where we check if the property bag for any reduced substitution term $\Lambda(t_i)$ contains a concrete type symbol, say $q := \concretesubstsym{Y}{s_0,\ldots,s_m}$. If so, we ``splice'' this symbol $q$ into $p$, to get a ``more concrete'' symbol, as follows:
+\begin{enumerate}
+\item First, we form a new pattern type $\tY'$ by replacing each generic parameter type \ttgp{d}{$j$} in \tY\ with \ttgp{d}{$(i+j)$}.
+\item We replace the entry for $t_i$ in the list of substitution terms for $p$ with $s_0$, \ldots, $q_m$, the list of substitution terms for $q$.
+\item Then, we replace the generic parameter type \ttgp{0}{$i$} which represents the now-concrete substitution term $t_i$ with $\tY'$ in the pattern type \tX.
+\item Finally, we update \tX, replacing each subsequent generic parameter type \ttgp{d}{$j$} appearing in \tX\ with \ttgp{d}{$(j+m-1)$}.
+\end{enumerate}
+After performing this simplification, we form a new concrete type symbol $p'$ from our new pattern type $\tX'$ and list of substitution terms, and proceed to record a new rule $(u \cdot p', u)$ as before.
+
+Just like \AlgRef{alg:simplify left} and \AlgRef{alg:simplify right}, substitution simplification only considers \index{local rule}local rules, because any \index{imported rule}imported rules were already simplified when we constructed the protocol machine from which they were imported.
+
+The purpose of substitution simplification is to ensure that any concrete same-type and superclass requirements output by \index{minimal requirement}requirement minimization only contain reduced types. For example, when the user-written requirement $\SameReq{\rT}{Array<\rU.Element>}$ enters the rewriting system, we form a substitution term $\rU \cdot \nElement$ that contains a \index{name symbol}name symbol. Assuming that $\ConfReq{\rU}{Sequence}$, substitution simplification reduces this term to $\rU \cdot \assocsym{Sequence}{Element}$, and requirement minimization then outputs the \index{reduced requirement}reduced requirement $\SameReq{\rT}{Array<\rU.[Sequence]Element>}$, which represents the generic argument with a \index{bound dependent member type}bound dependent member type.
+
+\begin{example}
+Substitution simplification also allows us to detect self-referential same-type requirements:
+\VerbInput{property-map/self_referential_requirement.swift}
+In the generic signature of the above extension, \rT\ does not have a \index{reduced type!self-referential requirement}reduced type (recall the discussion following \AlgRef{alg:get reduced type}). Indeed, substitution simplification does not converge while attempting to simplify the substitution term in the rule $\PropertyRule{\rT}{\concretesubstsym{Array<\rT>}{\rT}}$. We hit the \index{termination check}concrete nesting limit (see the remark following \AlgRef{alg:knuthbendix}), and reject this generic signature.
+\end{example}
+
+\paragraph{Further deductions.}
+Finally, certain kinds of conflicts may arise when a property bag contains symbols with distinct kinds. We check for the following conditions, and record a conflict if any of them hold:
+\begin{enumerate}
+\item If we have a \index{concrete type symbol!in property map}concrete type symbol $\concretesym{X}$ together with a \index{layout symbol!in property map}layout symbol $\lAnyObject$, and \tX\ does not satisfy this layout constraint.
+\item If we have a concrete type symbol $\concretesym{X}$ where \tX\ is not a class type, and a superclass symbol $\supersym{C}$. (If \tX\ is a class type, we deduce the superclass rule $(u \cdot \supersym{X}, u)$ in Step~5 of \AlgRef{alg:insert property rule}, and any conflicts between \tX\ and \tC\ are instead discovered by superclass unification.)
+\item If we have a \index{concrete type symbol!in property map}concrete type symbol $\concretesym{X}$ and a \index{protocol symbol!in property map}protocol symbol $\pP$, and \tX\ does not conform to \tP.
+\end{enumerate}
+
+If we discover that \tX\ does conform to \tP\ in (3) above, we also record a \emph{concrete conformance} rule. These rules allow us to make further deductions, which will be revealed in the next section. Similarly, if our property bag contains a superclass symbol $\supersym{C}$ and a protocol symbol $\pP$, we also check if \tC\ conforms to \tP, and record a concrete conformance rule if so. However, unlike the concrete type case, it is not an error for the superclass bound to not conform, because the requirements of our generic signature can still be satisfied by a subclass of \tC\ that conforms to \tP:
+\begin{example}
+The following \index{diagnostic!conflicting requirements}diagnoses an error:
+\VerbInput{property-map/layout_conflict.swift}
+However, this is fine, as per the remark above:
+\begin{Verbatim}
+func sortObjects<T: NSObject & Comparable>(_ array: [T]) {...}  // okay
+\end{Verbatim}
+\end{example}
+
+We can describe all of the above with an algorithm. Recall that we invoke the below algorithm at the end of \AlgRef{alg:build property map}.
+
+\begin{algorithm}[Perform additional concrete type deductions]\label{alg:concrete deductions}
+Takes a property bag with key $u$ as input. Has side effects on the property map and rewriting system.
+\begin{enumerate}
+\item If the bag holds a \index{concrete type symbol!in property map}concrete type symbol $\concretesubstsym{X}{\ldots}$ and a \index{layout symbol!in property map}layout symbol, check if \tX\ satisfies this layout constraint, as described by \AlgRef{alg:req satisfied}. If not, record a conflict between the two property rules that introduced these symbols.
+\item If the bag holds a concrete type symbol $\concretesubstsym{X}{\ldots}$ where \tX\ is not a \index{class type!in property map}class type, and a superclass symbol $\supersubstsym{C}{\ldots}$, record a conflict.
+\item If the bag holds a \index{protocol symbol!in property map}protocol symbol $\pP$ and a concrete type symbol $\concretesubstsym{X}{\ldots}$:
+\begin{enumerate}
+\item Perform the \index{global conformance lookup!in property map}global conformance lookup $\PP \otimes \tX$.
+\item If this outputs an \index{invalid conformance!in property map}invalid conformance, record a conflict between the two property rules that introduced these symbols.
+\item Otherwise, adjust the concrete type symbol with \AlgRef{alg:adjust concrete type} if it originates from a rule whose right-hand side is a proper suffix of $u$, to get a new symbol $\concretesubstsym{X}{t_1,\ldots,t_n}$.
+\item Construct the \index{concrete conformance symbol}concrete conformance symbol $p := \concreteconfsubstsym{X}{P}{t_1,\ldots,t_n}$ with the same pattern type and substitution terms.
+\item Add the rewrite rule $(u \cdot p, u)$.
+\end{enumerate}
+\item If the bag holds a \index{protocol symbol!in property map}protocol symbol $\pP$ and a superclass symbol $\supersubstsym{C}{\ldots}$:
+\begin{enumerate}
+\item Perform the \index{global conformance lookup!in property map}global conformance lookup $\PP \otimes \tC$.
+\item If this outputs an \index{invalid conformance!in property map}invalid conformance, do nothing.
+\item Otherwise, adjust the superclass symbol with \AlgRef{alg:adjust concrete type} if it originates from a rule whose right-hand side is a proper suffix of $u$, to get a new symbol $\supersubstsym{C}{t_1,\ldots,t_n}$.
+\item Construct the \index{concrete conformance symbol}concrete conformance symbol $p := \concreteconfsubstsym{X}{P}{t_1,\ldots,t_n}$ with the same pattern type and substitution terms.
+\item Add the rule $(u \cdot p, u)$.
+\end{enumerate}
+\end{enumerate}
+\end{algorithm}
+
+\section{Type Witnesses}\label{sec:rqm type witnesses}
+
+We will now describe one final kind of deduction we make with the property map. If a type parameter~\tT\ is fixed to a concrete type \tX, and also \tT\ is known to conform to a protocol \tP, then for each associated type \nA\ of \tP, we deduce a property rule to describe the \index{dependent member type!in property map}dependent member type \texttt{T.[P]A}, by looking at the \index{type witness!in property map}type witness for \nA\ in \index{conformance!in property map}conformance $\XP$. (Recall the discussion of type witnesses in conformances from \SecRef{sec:type witnesses}, and the notation for \index{type witness projection!in property map}type witness projection in our type substitution algebra.)
+
+\begin{example}
+Suppose we declare this protocol extension:
+\begin{Verbatim}
+extension Collection where Indices == Range<Int> {
+  func f(_ index: Self.Index) -> Int {
+    return index  // okay!
+  }
+}
+\end{Verbatim}
+We looked at a simplified version of the \tCollection\ protocol in \ExRef{protocol collection example}. The real protocol in the \index{standard library}standard library also declares an \texttt{Indices} associated type that recursively conforms to \tCollection, and an \texttt{Index} associated type, together with the associated same-type requirement $\SameReq{Self.Index}{Self.Indices.Element}$.
+
+The standard library \texttt{Range} type conforms to \tCollection, and the type witness for \nElement\ in $\ConfReq{Range<\rT>}{Collection}$ is \rT. Thus, in the specialized conformance $\ConfReq{Range<Int>}{Collection}$, the type witness for \nElement\ is \texttt{Int}.
+
+Now, if we call a member of our protocol extension on a value of some type~\tX, then~\tX\ must conform to \tCollection, and the type witness for \texttt{Indices} in the conformance $\ConfReq{X}{Collection}$ must be \texttt{Range<Int>}. By the above, this implies that the type witness for \texttt{Index} in $\ConfReq{X}{Collection}$ must be \texttt{Int}.
+
+Thus, we can deduce that $\Query{getConcreteType}{G,\,\texttt{Self.Index}}$ is always \texttt{Int} in the body of our protocol extension.
+\end{example}
+
+We implement this as follows. Recall that whenever the property bag for a term $u$ contains a concrete type symbol $\concretesym{X}$ and a protocol symbol $\pP$, we introduce a rewrite rule $(u \cdot \concreteconfsym{X}{P}, u)$ in \AlgRef{alg:concrete deductions}. Then, the \index{concrete conformance symbol!in property map}concrete conformance symbol $\concreteconfsym{X}{P}$ ends up in the property bag for $u$. The final step in building a property map visits each property bag, and looks for concrete conformance symbols. For each such symbol, we look up the conformance $\XP$ again. (We already know it exists, because we would not have recorded this rule otherwise.) Then, we repeat the below algorithm for each associated type declaration \nA\ of \tP.
+
+\begin{algorithm}[Expand type witness from concrete conformance]\label{alg:expand type witness}
+As input, takes a rule $(u \cdot \concreteconfsubstsym{X}{P}{t_0,\ldots,t_n}$, the corresponding conformance $\XP$, and an associated type declaration \nA\ of \tP. Has side effects on the rewriting system.
+\begin{enumerate}
+\item \index{type witness projection!in property map}Project the type witness $\tY\ := \APA \otimes \XP$.
+\item (Abstract) If \tY\ is a type parameter:
+\begin{enumerate}
+\item Let $t := \Term(\tY)$, and write $t = \ttgp{0}{$i$} \cdot t'$ for some term $t'$. (Note that~$t$ starts with a generic parameter symbol at depth 0, because all generic parameters in \tX\ have depth 0 by construction.)
+\item Add the rule $(u \cdot \aPA, t_i \cdot t')$.
+\end{enumerate}
+\item (Concrete) If \tY\ is a concrete type:
+\begin{enumerate}
+\item If \tY\ does not contain any type parameters, first look up each non-empty prefix $v$ of $u$ in property map, and check if $v$'s property bag contains the symbol $\concretesym{Y}$.
+
+If so, $u$ and $v$ are both fixed to the same concrete type. Record a rule $(u, v)$ to equate the term $u$ with $v$, and return.
+\item Otherwise, apply \AlgRef{alg:relative concrete type symbol} to \tY\ and $t_0$, \ldots, $t_n$ to get a pattern type $\tY'$ and a list of substitution terms $t_0'$, \ldots, $t_m'$.
+
+Form a concrete type symbol $p$, and add the rule $(u \cdot \aPA \cdot p, u \cdot \aPA)$.
+\end{enumerate}
+\end{enumerate}
+\end{algorithm}
+
+To understand the purpose of the check in Step~3a in the above, we will look at some examples of type witness expansion with \index{recursive conformance!in property map}recursive conformances. Recall \IndexProto{N}protocol \tN\ that we've seen a number of times:
+\VerbInput{generic-signatures/N.swift}
+In \SecRef{sec:recursive conformances}, we studied various conformances to \tN, and the \index{substituted conformance graph}substituted conformance graph we get in each case. We saw that with any conformance to \tN, this graph will be a cycle, a finite path leading to a cycle, or an infinite ray. We're going to declare a generic signature with a conformance requirement $\ConfReq{\rT}{N}$, together with a same-type requirement fixing \texttt{\rT.A} to various concrete types that conform to \tN, and see that we can only represent the cases where the substituted conformance graph is finite.
+
+\begin{example}
+Consider the generic signature of \texttt{f1()}:
+\VerbInput{property-map/subst_conf_graph_cycle.swift}
+Recall from \ExRef{ex:subst conf graph cycle} that the substituted conformance graph of $\ConfReq{Toe}{N}$ is a cycle. Here are three of the initial rules in this generic signature's requirement machine:
+\begin{gather*}
+\ProtoConf{\aNA}{N} \tag{1} \\
+\midrule
+\ProtoConf{\rT}{N} \tag{2} \\
+\PropertyRule{\rT \cdot \aNA}{\concretesym{Toe}} \tag{3}
+\end{gather*}
+
+For convenience, we use the notation from \DefRef{def:power of word}, where $\aNA^n$ means the term consisting of $\aNA$, repeated $n$ times.
+
+The first thing we notice is that the property bag for $\rT \cdot \aNA$ contains a protocol symbol $\pN$ from rule~1, and a concrete type symbol $\concretesym{Toe}$ from rule~3. We introduce a concrete conformance rule:
+\[
+\PropertyRule{\rT \cdot \aNA}{\concreteconfsym{Toe}{N}} \tag{$\PRule{4}$}
+\]
+We rebuild the property map, and now the property bag for $\rT \cdot \aNA$ contains a concrete conformance symbol. We get to \AlgRef{alg:expand type witness}, where we see that the type witness for \nA\ in $\ConfReq{Toe}{N}$ is \texttt{Tie}, so we generate the following rule:
+\[
+\PropertyRule{\rT \cdot \aNA^2}{\concretesym{Tie}} \tag{$\PRule{5}$}
+\]
+We rebuild the property map again. Now, the property bag for $\rT \cdot \aNA^2$ contains a protocol symbol $\pN$ from rule~1, and a concrete type symbol $\concretesym{Tie}$ from rule~$\PRule{5}$. We add another concrete conformance rule. This continues for a few more rounds:
+\begin{gather*}
+\PropertyRule{\rT \cdot \aNA^2}{\concreteconfsym{Tie}{N}} \tag{$\PRule{6}$} \\[\smallskipamount]
+\PropertyRule{\rT \cdot \aNA^3}{\concretesym{Pie}} \tag{$\PRule{7}$} \\
+\PropertyRule{\rT \cdot \aNA^3}{\concreteconfsym{Pie}{N}} \tag{$\PRule{8}$} \\[\smallskipamount]
+\PropertyRule{\rT \cdot \aNA^4}{\concretesym{Poe}} \tag{$\PRule{9}$} \\
+\PropertyRule{\rT \cdot \aNA^4}{\concreteconfsym{Poe}{N}} \tag{$\PRule{10}$}
+\end{gather*}
+Finally, in Step~3a, we discover that \texttt{\rT.A.A.A.A.A} is fixed to the same concrete type, \texttt{Toe}, as \texttt{\rT.A}. We generate the below rule to close off the recursion:
+\[
+\rT \cdot \aNA^5 \Red \rT \cdot \aNA \tag{$\PRule{11}$}
+\]
+
+No further deductions can be made. At the end of this process, the property map contains the following symbols in each property bag:
+\begin{propertymap}
+$\rT$ & $\pN$ \\
+$\rT \cdot \aNA$ & $\pN$, $\concretesym{Toe}$, $\concreteconfsym{Toe}{N}$ \\
+$\rT \cdot \aNA^2$ & $\pN$, $\concretesym{Tie}$, $\concreteconfsym{Tie}{N}$ \\
+$\rT \cdot \aNA^3$ & $\pN$, $\concretesym{Pie}$, $\concreteconfsym{Pie}{N}$ \\
+$\rT \cdot \aNA^4$ & $\pN$, $\concretesym{Poe}$, $\concreteconfsym{Poe}{N}$ \\
+\end{propertymap}
+Notice how without the check in Step~3a of \AlgRef{alg:expand type witness}, we would continue generating more rules forever.
+\end{example}
+
+\begin{example}
+Now consider the generic signature of \texttt{f2()}, together with the four nominal type declarations from the previous example:
+\VerbInput{property-map/subst_conf_graph_finite.swift}
+Recall from \ExRef{ex:subst conf graph finite} that the substituted conformance graph of $\ConfReq{H<H<Toe>>}{N}$ is a path leading to a cycle. We omit the details, but property map construction also converges successfully in this case.
+\end{example}
+
+The next example exhibits a \index{limitation!infinite substituted conformance graph in the Requirement Machine}limitation of the current implementation.
+
+\begin{example}
+Consider the generic signature of \texttt{f3()}:
+\VerbInput{property-map/subst_conf_graph_infinite.swift}
+Recall from \ExRef{ex:subst conf graph infinite} that for any type \tT, the substituted conformance graph of $\ConfReq{G<T>}{N}$ is an infinite ray. Thus, we generate an infinite sequence of rewrite rules:
+\begin{gather*}
+\PropertyRule{\rT \cdot \aNA}{\concretesym{G<Int>}} \\
+\PropertyRule{\rT \cdot \aNA}{\concreteconfsym{G<Int>}{N}} \\[\smallskipamount]
+\PropertyRule{\rT \cdot \aNA^2}{\concretesym{G<G<Int>>}} \\
+\PropertyRule{\rT \cdot \aNA^2}{\concreteconfsym{G<G<Int>>}{N}} \\[\smallskipamount]
+\PropertyRule{\rT \cdot \aNA^3}{\concretesym{G<G<G<Int>>>}} \\
+\PropertyRule{\rT \cdot \aNA^3}{\concreteconfsym{G<G<G<Int>>>}{N}} \\
+\ldots
+\end{gather*}
+Eventually, we hit a termination limit and diagnose an error:
+\begin{quote}
+\begin{verbatim}
+error: cannot build rewrite system for generic signature;
+rule length limit exceeded
+\end{verbatim}
+\end{quote}
+While the Requirement Machine allows generic signatures with an infinite set of type parameters, it cannot represent an infinite set of type parameters \textsl{that are fixed to distinct concrete types}. Designing a correct extension of our model that can also express this remains an \index{open problem}open problem.
+\end{example}
+
+\begin{example}
+Our last example concerns a source compatibility hack.
+Protocol~\tN\ is a simplified version of the \index{SwiftUI}SwiftUI \IndexProto{View}\texttt{View} protocol, and SwiftUI makes heavy use of opaque result types. Recall from \ExRef{opaque archetype witness example} that an  \index{opaque archetype}opaque archetype can be a type witness in a \index{normal conformance!opaque type witness}conformance. Thus, we can conjure up a generic signature where a type parameter is both fixed to an opaque archetype, and subject to a conformance requirement:
+\VerbInput{property-map/opaque_type_witness.swift}
+In the generic signature of the extension, \texttt{\rT.Body} is fixed to an opaque archetype, and the type witness for \texttt{Body} in its conformance to \texttt{View} is another opaque archetype, and so on. However, the \IndexGSB\texttt{GenericSignatureBuilder} did not expand type witnesses of opaque archetypes at all, and code like the above was accepted, with the caveat that the compiler did not deduce that \texttt{\rT.Body.Body}, \texttt{\rT.Body.Body.Body}, and so on, were all fixed to distinct opaque archetypes inside the body of that extension of \texttt{View}.
+
+To avoid breaking the above code, the Requirement Machine continues to not expand type witnesses in conformances of opaque archetypes. While the correct behavior can be enabled with the \IndexFlag{enable-requirement-machine-opaque-archetypes}\verb|-enable-requirement-machine-opaque-archetypes| frontend flag, with this flag enabled, property map construction does not converge with the above example. For this reason, it remains \index{limitation!opaque archetypes in the Requirement Machine}off by default.
+\end{example}
+
+Finally, the
+\IndexTwoFlag{debug-requirement-machine}{concretize-nested-types}
+\verb|-debug-requirement-machine=concretize-nested-types| frontend flag turns on debugging output from type witness expansion (\SecRef{sec:rqm debugging flags}).
+
+\section{Source Code Reference}\label{src:property map}
+
+Key source files:
+\begin{itemize}
+\item \SourceFile{lib/AST/RequirementMachine/Trie.h}
+\item \SourceFile{lib/AST/RequirementMachine/PropertyMap.h}
+\item \SourceFile{lib/AST/RequirementMachine/PropertyMap.cpp}
+\item \SourceFile{lib/AST/RequirementMachine/InterfaceType.cpp}
+\end{itemize}
+
+\apiref{rewriting::Trie}{template class}
+This was described in \SecRef{src:symbols terms rules}. The \texttt{MatchKind} template parameter selects between a shortest or longest match lookup strategy. We use \texttt{MatchKind::Longest} for the \IndexSource{property trie}property map. The right-to-left lookup is accomplished by having the property map pass in the reverse iterator pair \texttt{rbegin()} and \texttt{rend()} for a \texttt{Term}. With these parameters, \texttt{find()} implements \AlgRef{alg:look up term suffix}, and \texttt{insert()} implements \AlgRef{alg:insert term suffix}.
+
+\apiref{rewriting::PropertyBag}{class}
+A \IndexSource{property bag}property bag.
+\begin{itemize}
+\item \texttt{Key} is the \IndexSource{term}\texttt{Term} for this bag.
+\item \texttt{ConformsTo} is a \texttt{TinyPtrVector} of all \texttt{ProtocolDecl}s that this term conforms to.
+\item \texttt{Layout} is the most specific \IndexSource{layout constraint}layout constraint for this term.
+\item \texttt{Superclasses} is a list of all superclass bounds for this term, up to the root class.
+\item \texttt{ConcreteType} is the most specific concrete type for this term.
+\item \texttt{AssocTypes} is the cache for \AlgRef{alg:assoc type anchor}.
+\item \texttt{getAssociatedType()} implements \AlgRef{alg:assoc type anchor}.
+\item \texttt{copyPropertiesFrom()} implements Step~3 from \AlgRef{alg:insert property rule}.
+\end{itemize}
+
+\apiref{rewriting::PropertyMap}{class}
+The property map data structure. Every \texttt{RequirementMachine} instance has one of these.
+\begin{itemize}
+\item \texttt{addProperty()} implements \AlgRef{alg:insert property rule}.
+\item \texttt{buildPropertyMap()} implements \AlgRef{alg:build property map}.
+\item \texttt{verify()} checks various invariants that must hold after construction.
+\item \texttt{dump()} prints the contents of each property bag in the \texttt{PropertyMap}.
+\item \texttt{getTypeForTerm()} has two overloads, for translating terms into types, in generic signatures (\AlgRef{alg:build type generic}) and protocol components (\AlgRef{alg:build type protocol}).
+\item \texttt{getTypeFromSubstitutionSchema()} implements \AlgRef{alg:symbol to type}.
+\end{itemize}
+
+\subsection*{Generic Signature Queries}
+
+Key source files:
+\begin{itemize}
+\item \SourceFile{lib/AST/RequirementMachine/GenericSignatureQueries.cpp}
+\end{itemize}
+
+\apiref{rewriting::RequirementMachine}{class}
+See also \SecRef{src:basic operation}. A series of methods implement each \IndexSource{generic signature query}generic signature query from \SecRef{sec:queries}:
+\begin{itemize}
+\item Basic queries:
+\begin{itemize}
+\item \IndexQuerySource{requiresProtocol}\texttt{requiresProtocol()} implements \AlgRef{alg:requires protocol}.
+\item \IndexQuerySource{areReducedTypeParametersEqual}\texttt{areReducedTypeParametersEqual()} implements \AlgRef{alg:areReducedTypeParametersEqual}, that was described two chapters ago.
+\item \IndexQuerySource{isValidTypeParameter}\texttt{isValidTypeParameter()} implements \AlgRef{alg:isValidTypeParameter}, that was described in the previous chapter.
+\item \IndexQuerySource{getRequiredProtocols}\texttt{getRequiredProtocols()} implements \AlgRef{alg:get required protocols}.
+\end{itemize}
+\item Concrete type queries:
+\begin{itemize}
+\item \IndexQuerySource{isConcreteType}\texttt{isConcreteType()} implements \AlgRef{alg:is concrete type}.
+\item \IndexQuerySource{getConcreteType}\texttt{getConcreteType()} implements \AlgRef{alg:get concrete type}.
+\end{itemize}
+\item Reduced type queries:
+\begin{itemize}
+\item \IndexQuerySource{isReducedType}\texttt{isReducedType()} implements \AlgRef{alg:is reduced type}.
+\item \IndexQuerySource{getReducedType}\texttt{getReducedType()} implements \AlgRef{alg:get reduced type}.
+\end{itemize}
+\item Class queries:
+\begin{itemize}
+\item \IndexQuerySource{requiresClass}\texttt{requiresClass()} implements \AlgRef{alg:requires class}.
+\item \IndexQuerySource{getLayoutConstraint}\texttt{getLayoutConstraint()} implements \AlgRef{alg:get layout constraint}.
+\item \IndexQuerySource{getSuperclassBound}\texttt{getSuperclassBound()} implements \AlgRef{alg:get superclass bound}.
+\end{itemize}
+\end{itemize}
+The above are not intended to be called directly. Instead, use the methods with the same names on \texttt{GenericSignatureImpl}, described in \SecRef{src:generic signatures}.
+
+\apiref{ProtocolType}{class}
+See also \SecRef{src:types} and \SecRef{src:existential types}.
+\begin{itemize}
+\item \texttt{canonicalizeProtocols()} is a static method that takes an array of protocol declarations, removes any protocols which some other protocol inherits from, and sorts them in canonical order.
+
+This is used by the implementation of \texttt{getRequiredProtocols()} above.
+\end{itemize}
+
+\subsection*{Concrete Types}
+
+Concrete type unification, conflict detection, and substitution simplification live here:
+\begin{itemize}
+\item \SourceFile{lib/AST/RequirementMachine/PropertyUnification.cpp}
+\item \SourceFile{lib/AST/RequirementMachine/TypeDifference.cpp}
+\item \SourceFile{lib/AST/RequirementMachine/SimplifySubstitutions.cpp}
+\end{itemize}
+
+\IndexSource{concrete type unification}Concrete type unification uses the \texttt{TypeMatcher} template visitor class from \SecRef{src:building generic signatures}, to find mismatches between two concrete types.
+
+\apiref{rewriting::RewriteSystem}{class}
+See also \SecRef{src:symbols terms rules} and \SecRef{src:completion}.
+\begin{itemize}
+\item \texttt{simplifySubstitutions()} implements the substitution simplification pass from \SecRef{sec:concrete types}.
+\item \texttt{recordConflict()} records a \IndexSource{conflicting requirement}conflict between two rules. Any conflicts are diagnosed at the end of requirement minimization.
+\end{itemize}
+
+\apiref{rewriting::RewriteContext}{class}
+See also \SecRef{src:basic operation} and \SecRef{src:symbols terms rules}.
+\begin{itemize}
+\item \texttt{getRelativeSubstitutionSchemaFromType()} implements \AlgRef{alg:relative concrete type symbol}.
+\end{itemize}
+
+\apiref{rewriting::PropertyMap}{class}
+\begin{itemize}
+\item \texttt{checkConcreteTypeRequirements()} implements \AlgRef{alg:concrete deductions}.
+\end{itemize}
+
+\subsection*{Type Witnesses}
+The code for expanding type witnesses from concrete conformances lives here:
+\begin{itemize}
+\item \SourceFile{lib/AST/RequirementMachine/ConcreteTypeWitness.cpp}
+\end{itemize}
+
+\apiref{rewriting::PropertyMap}{class}
+\begin{itemize}
+\item \texttt{concretizeNestedTypesFromConcreteParents()} expands type witnesses from concrete conformances in all property bags.
+\item \texttt{concretizeNestedTypesFromConcreteParent()} expands type witnesses from a given \IndexSource{concrete conformance symbol!in property map}concrete conformance rule.
+\item \texttt{concretizeTypeWitnessInConformance()} expands a given \IndexSource{type witness!in property map}type witness in a concrete conformance. This is \AlgRef{alg:expand type witness}.
+\end{itemize}
 
 \end{document}

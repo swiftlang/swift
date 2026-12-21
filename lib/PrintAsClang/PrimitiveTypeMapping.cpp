@@ -15,7 +15,7 @@
 #include "swift/AST/Decl.h"
 #include "swift/AST/Identifier.h"
 #include "swift/AST/Module.h"
-#include "swift/Basic/Assertions.h"
+#include "swift/AST/NameLookup.h"
 #include "swift/ClangImporter/ClangImporter.h"
 #include <optional>
 
@@ -31,15 +31,26 @@ static TypeDecl *findTypeInModuleByName(ASTContext &ctx, Identifier moduleName,
   // Find all of the declarations with this name in the Swift module.
   SmallVector<ValueDecl *, 1> results;
   module->lookupValue(typeName, NLKind::UnqualifiedLookup, results);
+  if (results.empty()) {
+    // A type that the module only re-exports is not found above, because
+    // lookupValue does not follow re-exports. This is how the Clang types of
+    // the module that a Swift overlay shadows are named, e.g. 'simd_float3'
+    // from the 'simd' module.
+    module->lookupQualified(module, DeclNameRef(typeName), SourceLoc(),
+                            NLOptions(NLFlags::QualifiedDefault) |
+                                NLFlags::OnlyTypes,
+                            results);
+  }
   assert(results.size() <= 1 &&
          "Expected at most one match for a primitive type");
-  for (auto result : results) {
-    if (auto nominal = dyn_cast<NominalTypeDecl>(result))
-      return nominal;
+  if (results.size() != 1)
+    return nullptr;
 
-    if (auto typealias = dyn_cast<TypeAliasDecl>(result))
-      return typealias;
-  }
+  if (auto nominal = dyn_cast<NominalTypeDecl>(results[0]))
+    return nominal;
+
+  if (auto typealias = dyn_cast<TypeAliasDecl>(results[0]))
+    return typealias;
 
   return nullptr;
 }
@@ -63,8 +74,8 @@ void PrimitiveTypeMapping::initialize(ASTContext &ctx) {
     auto typealias = dyn_cast<TypeAliasDecl>(decl);
     if (applyToUnderlying && typealias) {
       auto underlying = typealias->getDeclaredInterfaceType()->getAnyNominal();
-      if (underlying && !mappedTypeNames.contains(underlying))
-        mappedTypeNames[underlying] = info;
+      if (underlying)
+        mappedTypeNames.try_emplace(underlying, info);
     }
   };
 
@@ -89,8 +100,25 @@ void PrimitiveTypeMapping::initialize(ASTContext &ctx) {
   MAP(CChar16, "char16_t", false);
   MAP(CChar32, "char32_t", false);
 
-  // Set after CChar32 to prefer char32_t for the shared underlying
-  // Unicode.Scalar. char32_t is stable across platforms.
+  // Map Unicode.Scalar to char32_t.
+  //
+  // char32_t is a superset of Unicode.Scalar value-wise (it can hold invalid
+  // Unicode scalars) so this is sound in return position but not in argument
+  // position.
+  if (auto *unicodeEnum = dyn_cast_or_null<EnumDecl>(findTypeInModuleByName(
+          ctx, ctx.StdlibModuleName, ctx.getIdentifier("Unicode")))) {
+    for (auto *result :
+         unicodeEnum->lookupDirect(ctx.getIdentifier("Scalar"))) {
+      if (auto *scalarDecl = dyn_cast<StructDecl>(result)) {
+        mappedTypeNames[scalarDecl] = {"char32_t",
+                                       std::optional<StringRef>("char32_t"),
+                                       std::optional<StringRef>("char32_t"),
+                                       /*canBeNullable=*/false};
+        break;
+      }
+    }
+  }
+
   MAP(CWideChar, "wchar_t", false);
 
   MAP(CSignedChar, "signed char", false);
@@ -112,10 +140,12 @@ void PrimitiveTypeMapping::initialize(ASTContext &ctx) {
   MAP(Int16, "int16_t", false);
   MAP(Int32, "int32_t", false);
   MAP(Int64, "int64_t", false);
+  MAP(Int128, "__int128", false);
   MAP(UInt8, "uint8_t", false);
   MAP(UInt16, "uint16_t", false);
   MAP(UInt32, "uint32_t", false);
   MAP(UInt64, "uint64_t", false);
+  MAP(UInt128, "unsigned __int128", false);
 
   MAP(Float, "float", false);
   MAP(Double, "double", false);
@@ -131,6 +161,8 @@ void PrimitiveTypeMapping::initialize(ASTContext &ctx) {
   MAP(OpaquePointer, "void *", true);
   MAP(UnsafeRawPointer, "void const *", true);
   MAP(UnsafeMutableRawPointer, "void *", true);
+
+  MAP(CVaListPointer, "va_list", false);
 
   // Map other module types.
 

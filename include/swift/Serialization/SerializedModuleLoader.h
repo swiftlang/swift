@@ -19,6 +19,7 @@
 #include "swift/AST/ModuleLoader.h"
 #include "swift/AST/SearchPathOptions.h"
 #include "swift/Serialization/Validation.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/PrefixMapper.h"
 #include "llvm/TargetParser/Triple.h"
@@ -27,9 +28,11 @@ namespace swift {
 class ModuleFile;
 class PathObfuscator;
 class ModuleFileSharedCore;
+struct ExplicitSwiftModuleMap;
+struct ExplicitClangModuleMap;
 enum class ModuleLoadingBehavior;
 namespace file_types {
-  enum ID : uint8_t;
+enum ID : uint8_t;
 }
 
 /// How a dependency should be loaded.
@@ -86,6 +89,11 @@ class SerializedModuleLoaderBase : public ModuleLoader {
 
   SmallVector<std::unique_ptr<ModuleFile>, 2> OrphanedModuleFiles;
 
+  /// Modules that were skipped because they were built without Embedded
+  /// Swift and have an underlying Clang module. Later requests for these
+  /// modules are skipped without validating the module or diagnosing again.
+  llvm::SmallDenseSet<Identifier, 2> SkippedNonEmbeddedModules;
+
 protected:
   ASTContext &Ctx;
   ModuleLoadingMode LoadMode;
@@ -97,6 +105,8 @@ protected:
   void collectVisibleTopLevelModuleNamesImpl(SmallVectorImpl<Identifier> &names,
                                              StringRef extension) const;
 
+  /// \p isSourceCanImport is threaded to the target-mismatch guard below; see
+  /// \c ModuleLoader::canImportModule.
   virtual bool findModule(
       ImportPath::Element moduleID, SmallVectorImpl<char> *moduleInterfacePath,
       SmallVectorImpl<char> *moduleInterfaceSourcePath,
@@ -104,7 +114,8 @@ protected:
       std::unique_ptr<llvm::MemoryBuffer> *moduleDocBuffer,
       std::unique_ptr<llvm::MemoryBuffer> *moduleSourceInfoBuffer,
       std::string *CacheKey, bool isCanImportLookup,
-      bool isTestableDependencyLookup, bool &isFramework, bool &isSystemModule);
+      bool isTestableDependencyLookup, bool &isFramework, bool &isSystemModule,
+      bool isSourceCanImport);
 
   /// Attempts to search the provided directory for a loadable serialized
   /// .swiftmodule with the provided `ModuleFilename`. Subclasses must
@@ -195,6 +206,7 @@ protected:
                                         bool isFramework,
                                         StringRef SDKName,
                                         const llvm::Triple &target,
+                                        bool isEmbedded,
                                         StringRef packageName,
                                         llvm::vfs::FileSystem *fileSystem,
                                         PathObfuscator &recoverer);
@@ -221,6 +233,13 @@ public:
           std::unique_ptr<llvm::MemoryBuffer> moduleSourceInfoInputBuffer,
           bool isFramework);
 
+  /// Whether to ignore the serialized module in \p moduleBuffer because it
+  /// was built without Embedded Swift, the current compilation uses Embedded
+  /// Swift, and a Clang module with the same name exists. The Clang module
+  /// is then imported without its overlay.
+  bool shouldSkipNonEmbeddedModuleWithClangModule(
+      ImportPath::Module path, const llvm::MemoryBuffer &moduleBuffer);
+
   /// Check whether the module with a given name can be imported without
   /// importing it.
   ///
@@ -232,7 +251,8 @@ public:
   virtual bool
   canImportModule(ImportPath::Module named, SourceLoc loc,
                   ModuleVersionInfo *versionInfo,
-                  bool isTestableDependencyLookup = false) override;
+                  bool isTestableDependencyLookup,
+                  bool isSourceCanImport) override;
 
   /// Import a module with the given module path.
   ///
@@ -269,7 +289,12 @@ public:
   /// attempt with a given status, to be used for diagnostic output.
   static std::optional<std::string> invalidModuleReason(serialization::Status status);
 
-  virtual void addExplicitModulePath(StringRef name, std::string path) {};
+  virtual ExplicitSwiftModuleMap *getExplicitSwiftModuleMap() {
+    return nullptr;
+  }
+  virtual ExplicitClangModuleMap *getExplicitClangModuleMap() {
+    return nullptr;
+  }
 };
 
 /// Imports serialized Swift modules into an ASTContext.
@@ -355,7 +380,8 @@ public:
 
   bool canImportModule(ImportPath::Module named, SourceLoc loc,
                        ModuleVersionInfo *versionInfo,
-                       bool isTestableDependencyLookup = false) override;
+                       bool isTestableDependencyLookup,
+                       bool isSourceCanImport) override;
 
   ModuleDecl *
   loadModule(SourceLoc importLoc,
@@ -528,6 +554,9 @@ public:
   virtual void
   collectLinkLibraries(ModuleDecl::LinkLibraryCallback callback) const override;
 
+  void collectOriginallyDefinedInModuleNames(
+      llvm::SetVector<Identifier> &names) const override;
+
   virtual void loadDependenciesForTestable(SourceLoc diagLoc) const override;
 
   Identifier getDiscriminatorForPrivateDecl(const Decl *D) const override;
@@ -581,8 +610,11 @@ bool extractCompilerFlagsFromInterface(
     std::optional<llvm::Triple> PreferredTarget = std::nullopt,
     DiagnosticEngine *diagEngine = nullptr);
 
-/// Extract the user module version number from an interface file.
-llvm::VersionTuple extractUserModuleVersionFromInterface(StringRef moduleInterfacePath);
+/// Extract the user module version number from an interface file read from
+/// \p FS.
+llvm::VersionTuple
+extractUserModuleVersionFromInterface(StringRef moduleInterfacePath,
+                                      llvm::vfs::FileSystem &FS);
 
 /// Extract embedded bridging header from binary module.
 std::unique_ptr<llvm::MemoryBuffer>

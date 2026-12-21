@@ -6,7 +6,10 @@
 // and it is needed for conformances on macOS < 15.
 // RUN: %target-build-swift -parse-stdlib %s -module-name Reflection -I %S/Inputs/Mirror/ -Xlinker %t/Mirror.mm.o -o %t/a.out -lswiftCoreGraphics -module-cache-path %t/cache
 // RUN: %target-codesign %t/a.out
-// RUN: %target-run %t/a.out %S/Inputs/shuffle.jpg | %FileCheck %s
+// RUN: %target-run %t/a.out %S/Inputs/shuffle.jpg | %FileCheck %s --check-prefixes=CHECK,SWIFT5
+// RUN: %target-build-swift -parse-stdlib %s -module-name Reflection -I %S/Inputs/Mirror/ -Xlinker %t/Mirror.mm.o -o %t/a4.out -lswiftCoreGraphics -module-cache-path %t/cache -language-mode 4
+// RUN: %target-codesign %t/a4.out
+// RUN: %target-run %t/a4.out %S/Inputs/shuffle.jpg | %FileCheck %s --check-prefixes=CHECK,SWIFT4
 
 // REQUIRES: executable_test
 // REQUIRES: objc_interop
@@ -82,10 +85,11 @@ print("We cannot properly reflect \(ComparisonResult.orderedAscending) yet")
 print("NSURL:")
 dump(NSURL(fileURLWithPath: "/Volumes", isDirectory: true))
 
+#if swift(<5)
 // -- Check that quick look Cocoa objects get binned correctly to their
 //    associated enum tag.
 
-// CHECK-NEXT: got the expected quick look text
+// SWIFT4-NEXT: got the expected quick look text
 switch PlaygroundQuickLook(reflecting: "woozle wuzzle" as NSString) {
 case .text("woozle wuzzle"):
   print("got the expected quick look text")
@@ -93,14 +97,14 @@ case let x:
   print("NSString: got something else: \(x)")
 }
 
-// CHECK-NEXT: foobar
+// SWIFT4-NEXT: foobar
 let somesubclassofnsstring = ("foo" + "bar") as NSString
 switch PlaygroundQuickLook(reflecting: somesubclassofnsstring) {
   case .text(let text): print(text)
   case let x: print("not the expected quicklook: \(x)")
 }
 
-// CHECK-NEXT: got the expected quick look attributed string
+// SWIFT4-NEXT: got the expected quick look attributed string
 let astr = NSAttributedString(string: "yizzle pizzle")
 switch PlaygroundQuickLook(reflecting: astr) {
 case .attributedString(let astr2 as NSAttributedString)
@@ -110,7 +114,7 @@ case let x:
   print("NSAttributedString: got something else: \(x)")
 }
 
-// CHECK-NEXT: got the expected quick look int
+// SWIFT4-NEXT: got the expected quick look int
 switch PlaygroundQuickLook(reflecting: Int.max as NSNumber) {
 case .int(+Int64(Int.max)):
   print("got the expected quick look int")
@@ -118,7 +122,7 @@ case let x:
   print("NSNumber(Int.max): got something else: \(x)")
 }
 
-// CHECK-NEXT: got the expected quick look uint
+// SWIFT4-NEXT: got the expected quick look uint
 switch PlaygroundQuickLook(reflecting: NSNumber(value: UInt64.max)) {
 case .uInt(UInt64.max):
   print("got the expected quick look uint")
@@ -126,7 +130,7 @@ case let x:
   print("NSNumber(Int64.max): got something else: \(x)")
 }
 
-// CHECK-NEXT: got the expected quick look double
+// SWIFT4-NEXT: got the expected quick look double
 switch PlaygroundQuickLook(reflecting: 22.5 as NSNumber) {
 case .double(22.5):
   print("got the expected quick look double")
@@ -134,7 +138,7 @@ case let x:
   print("NSNumber(22.5): got something else: \(x)")
 }
 
-// CHECK-NEXT: got the expected quick look float
+// SWIFT4-NEXT: got the expected quick look float
 switch PlaygroundQuickLook(reflecting: Float32(1.25)) {
 case .float(1.25):
   print("got the expected quick look float")
@@ -142,9 +146,9 @@ case let x:
   print("NSNumber(Float32(1.25)): got something else: \(x)")
 }
 
-// CHECK-NEXT: got the expected quick look image
-// CHECK-NEXT: got the expected quick look color
-// CHECK-NEXT: got the expected quick look bezier path
+// SWIFT4-NEXT: got the expected quick look image
+// SWIFT4-NEXT: got the expected quick look color
+// SWIFT4-NEXT: got the expected quick look bezier path
 
 let image = OSImage(contentsOfFile:CommandLine.arguments[1])!
 switch PlaygroundQuickLook(reflecting: image) {
@@ -169,6 +173,7 @@ case .bezierPath(let path2 as OSBezierPath) where path === path2:
 case let x:
   print("OSBezierPath: got something else: \(x)")
 }
+#endif
 
 // CHECK-LABEL: Reflecting NSArray:
 // CHECK-NEXT: [ 1 2 3 4 5 ]
@@ -216,6 +221,7 @@ dump(CGSize(width: 30, height: 60))
 // CHECK-NEXT:    height: 150.0
 dump(CGRect(x: 50, y: 60, width: 100, height: 150))
 
+#if swift(<5)
 // rdar://problem/18513769 -- Make sure that QuickLookObject lookup correctly
 // manages memory.
 
@@ -273,24 +279,25 @@ func testQLO<T : CanaryBase>(_ type: T.Type) {
 }
 
 testQLO(IsDebugQLO.self)
-// CHECK-NEXT: IsDebugQLO overboard
+// SWIFT4-NEXT: IsDebugQLO overboard
 
 testQLO(HasDebugQLO.self)
-// CHECK-NEXT: HasDebugQLO overboard
-// CHECK-NEXT: IsDebugQLO overboard
+// SWIFT4-NEXT: HasDebugQLO overboard
+// SWIFT4-NEXT: IsDebugQLO overboard
 
 testQLO(HasNumberQLO.self)
-// CHECK-NEXT: HasNumberQLO overboard
+// SWIFT4-NEXT: HasNumberQLO overboard
 // TODO: tagged numbers are immortal, so we can't reliably check for
 //   cleanup here
 
 testQLO(HasAttributedQLO.self)
-// CHECK-NEXT: HasAttributedQLO overboard
-// CHECK-NEXT: CanaryBase overboard
+// SWIFT4-NEXT: HasAttributedQLO overboard
+// SWIFT4-NEXT: CanaryBase overboard
 
 testQLO(HasStringQLO.self)
-// CHECK-NEXT: HasStringQLO overboard
-// CHECK-NEXT: CanaryBase overboard
+// SWIFT4-NEXT: HasStringQLO overboard
+// SWIFT4-NEXT: CanaryBase overboard
+#endif
 
 let x = float4(0)
 print("float4 has \(Mirror(reflecting: x).children.count) children")

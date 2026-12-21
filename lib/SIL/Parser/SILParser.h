@@ -35,6 +35,7 @@ struct ParsedSpecAttr {
   Identifier spiGroupID;
   ModuleDecl *spiModule;
   AvailabilityRange availability = AvailabilityRange::alwaysAvailable();
+  bool specializedSpelling;
 };
 
 /// The parser for an individual SIL function.
@@ -62,11 +63,10 @@ private:
   llvm::DenseMap<Identifier, SILBasicBlock *> BlocksByName;
   llvm::DenseMap<SILBasicBlock *, Located<Identifier>> UndefinedBlocks;
 
-  /// The set of opened packs in the function, indexed by UUID.
-  /// Note that we don't currently support parsing references to
-  /// opened packs prior to their instruction, although this is
-  /// theoretically possible if basic blocks are not sorted in
-  /// dominance order.
+  /// The set of opened packs in the function, indexed by environment ID.
+  /// Note that we don't currently support parsing references to opened
+  /// packs prior to their instruction, although this is theoretically
+  /// possible if basic blocks are not sorted in dominance order.
   SILTypeResolutionContext::OpenedPackElementsMap OpenedPackElements;
 
   /// Data structures used to perform name lookup for local values.
@@ -101,12 +101,15 @@ public:
   /// getGlobalNameForReference - Given a reference to a global name, look it
   /// up and return an appropriate SIL function.
   SILFunction *getGlobalNameForReference(Identifier Name, CanSILFunctionType Ty,
+                                         ActorIsolation isolation,
                                          SourceLoc Loc,
                                          bool IgnoreFwdRef = false);
   /// getGlobalNameForDefinition - Given a definition of a global name, look
   /// it up and return an appropriate SIL function.
   SILFunction *getGlobalNameForDefinition(Identifier Name,
-                                          CanSILFunctionType Ty, SourceLoc Loc);
+                                          CanSILFunctionType Ty,
+                                          ActorIsolation isolation,
+                                          SourceLoc Loc);
 
   /// getBBForDefinition - Return the SILBasicBlock for a definition of the
   /// specified block.
@@ -296,11 +299,23 @@ public:
   }
   /// @}
 
+  enum class ValueDeclPredicate {
+    None,
+    Storage,
+    Var,
+    StoredVar
+  };
+  bool applyValueDeclPredicate(ValueDeclPredicate predicate,
+                               ValueDecl *&Decl,
+                               SmallVectorImpl<ValueDecl *> &values);
+
   bool parseSILDottedPath(ValueDecl *&Decl,
                           SmallVectorImpl<ValueDecl *> &values);
-  bool parseSILDottedPath(ValueDecl *&Decl) {
+  bool parseSILDottedPath(ValueDecl *&Decl, ValueDeclPredicate predicate) {
     SmallVector<ValueDecl *, 4> values;
-    return parseSILDottedPath(Decl, values);
+    if (parseSILDottedPath(Decl, values))
+      return true;
+    return applyValueDeclPredicate(predicate, Decl, values);
   }
   bool parseSILDottedPathWithoutPound(ValueDecl *&Decl,
                                       SmallVectorImpl<ValueDecl *> &values);
@@ -328,10 +343,14 @@ public:
     SourceLoc Tmp;
     return parseTypedValueRef(Result, Tmp, B);
   }
+  /// Parses `$T * %count : $Builtin.IntN` after `[tail_elems`.
+  bool parseTailElems(SmallVectorImpl<SILType> &ElementTypes,
+                      SmallVectorImpl<SILValue> &ElementCounts, SILBuilder &B);
   bool parseSILOpcode(SILInstructionKind &Opcode, SourceLoc &OpcodeLoc,
                       StringRef &OpcodeName);
   bool parseSILDebugVar(SILDebugVariable &Var);
 
+  bool parseSILDebugTransformBlock(SILBasicBlock *&DebugBB, SILBuilder &B);
   bool parseSILDebugInfoExpression(SILDebugInfoExpression &DIExpr);
 
   /// Parses the basic block arguments as part of branch instruction.
@@ -351,6 +370,7 @@ public:
   bool parseSILFunctionRef(SILLocation InstLoc, SILFunction *&ResultFn);
 
   bool parseSILBasicBlock(SILBuilder &B);
+  bool parseSILBasicBlockArgList(SILBasicBlock *BB, bool isEntry);
   bool parseKeyPathPatternComponent(KeyPathPatternComponent &component,
                                     SmallVectorImpl<SILType> &operandTypes,
                                     SourceLoc componentLoc,
@@ -415,7 +435,8 @@ public:
   }
   
   /// Parse into checked cast options, such as [prohibit_isolated_conformances].
-  CheckedCastInstOptions parseCheckedCastInstOptions(bool *isExact);
+  CheckedCastInstOptions parseCheckedCastInstOptions(bool *isExact,
+                                                     bool *isCopy = nullptr);
 };
 
 } // namespace swift

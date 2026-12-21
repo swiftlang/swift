@@ -1,4 +1,5 @@
 // RUN: %target-typecheck-verify-swift -verify-ignore-unrelated -verify-ignore-unknown
+// RUN: %target-typecheck-verify-swift -verify-ignore-unrelated -verify-ignore-unknown -verify-additional-prefix swift4- -language-mode 4
 
 import StdlibUnittest
 import StdlibCollectionUnittest
@@ -48,8 +49,9 @@ func sortResultIgnored<
   array.sorted { $0 < $1 } // expected-warning {{result of call to 'sorted(by:)' is unused}}
 }
 
-// expected-warning@+2 {{'Indexable' is deprecated: renamed to 'Collection'}}
-// expected-note@+1 {{use 'Collection' instead}}
+#if swift(<5)
+// expected-swift4-warning@+2 {{'Indexable' is deprecated: renamed to 'Collection'}}
+// expected-swift4-note@+1 {{use 'Collection' instead}}
 struct GoodIndexable : Indexable { 
   func index(after i: Int) -> Int { return i + 1 }
   var startIndex: Int { return 0 }
@@ -60,8 +62,8 @@ struct GoodIndexable : Indexable {
 }
 
 
-// expected-warning@+2 {{'Indexable' is deprecated: renamed to 'Collection'}}
-// expected-note@+1 {{use 'Collection' instead}}
+// expected-swift4-warning@+2 {{'Indexable' is deprecated: renamed to 'Collection'}}
+// expected-swift4-note@+1 {{use 'Collection' instead}}
 struct AnotherGoodIndexable1 : Indexable {
   func index(after i: Int) -> Int { return i + 1 }
   var startIndex: Int { return 0 }
@@ -70,10 +72,10 @@ struct AnotherGoodIndexable1 : Indexable {
   subscript(pos: Int) -> Int { return 0 }
 }
 
-// expected-warning@+4 {{'Indexable' is deprecated: renamed to 'Collection'}}
-// expected-error@+3 {{type 'BadIndexable2' does not conform to protocol 'Collection'}}
-// expected-note@+2 {{use 'Collection' instead}}
-// expected-note@+1 {{add stubs for conformance}}
+// expected-swift4-warning@+4 {{'Indexable' is deprecated: renamed to 'Collection'}}
+// expected-swift4-error@+3 {{type 'BadIndexable2' does not conform to protocol 'Collection'}}
+// expected-swift4-note@+2 {{use 'Collection' instead}}
+// expected-swift4-note@+1 {{add stubs for conformance}}
 struct BadIndexable2 : Indexable {
   var startIndex: Int { return 0 }
   var endIndex: Int { return 0 }
@@ -83,8 +85,8 @@ struct BadIndexable2 : Indexable {
   // Missing index(after:) -> Int
 }
 
-// expected-warning@+2 {{'BidirectionalIndexable' is deprecated: renamed to 'BidirectionalCollection'}}
-// expected-note@+1 {{use 'BidirectionalCollection' instead}}
+// expected-swift4-warning@+2 {{'BidirectionalIndexable' is deprecated: renamed to 'BidirectionalCollection'}}
+// expected-swift4-note@+1 {{use 'BidirectionalCollection' instead}}
 struct GoodBidirectionalIndexable1 : BidirectionalIndexable {
   var startIndex: Int { return 0 }
   var endIndex: Int { return 0 }
@@ -97,8 +99,8 @@ struct GoodBidirectionalIndexable1 : BidirectionalIndexable {
 
 // We'd like to see: {{type 'BadBidirectionalIndexable' does not conform to protocol 'BidirectionalIndexable'}}
 // But the compiler doesn't generate that error.
-// expected-warning@+2 {{'BidirectionalIndexable' is deprecated: renamed to 'BidirectionalCollection'}}
-// expected-note@+1 {{use 'BidirectionalCollection' instead}}
+// expected-swift4-warning@+2 {{'BidirectionalIndexable' is deprecated: renamed to 'BidirectionalCollection'}}
+// expected-swift4-note@+1 {{use 'BidirectionalCollection' instead}}
 struct BadBidirectionalIndexable : BidirectionalIndexable {
   var startIndex: Int { return 0 }
   var endIndex: Int { return 0 }
@@ -109,9 +111,10 @@ struct BadBidirectionalIndexable : BidirectionalIndexable {
   // This is a poor error message; it would be better to get a message
   // that index(before:) was missing.
   //
-  // expected-error@+1 {{'index(after:)' has different argument labels from those required by protocol 'BidirectionalCollection' ('index(before:)'}}
+  // expected-swift4-error@+1 {{'index(after:)' has different argument labels from those required by protocol 'BidirectionalCollection' ('index(before:)'}}
   func index(after i: Int) -> Int { return 0 }
 }
+#endif
 
 //
 // Check that RangeReplaceableCollection.SubSequence is defaulted.

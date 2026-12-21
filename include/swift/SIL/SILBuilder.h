@@ -51,9 +51,10 @@ class SILBuilderContext {
 
   SILModule &Module;
 
-  /// Allow the SIL module conventions to be overridden within the builder.
-  /// This supports passes that lower SIL to a new stage.
-  SILModuleConventions silConv = SILModuleConventions(Module);
+  /// The builder's address conventions, overridable for passes that lower SIL
+  /// to a new stage. Seeded with the Raw-stage SIL representation.
+  SILAddressConventions silConv =
+      SILAddressConventions::forRawSIL(Module);
 
   /// If this pointer is non-null, then any inserted instruction is
   /// recorded in this list.
@@ -72,7 +73,7 @@ public:
   // Allow a pass to override the current SIL module conventions. This should
   // only be done by a pass responsible for lowering SIL to a new stage
   // (e.g. AddressLowering).
-  void setSILConventions(SILModuleConventions silConv) {
+  void setSILConventions(SILAddressConventions silConv) {
     this->silConv = silConv;
   }
 
@@ -195,7 +196,7 @@ public:
   // Allow a pass to override the current SIL module conventions. This should
   // only be done by a pass responsible for lowering SIL to a new stage
   // (e.g. AddressLowering).
-  void setSILConventions(SILModuleConventions silConv) { C.silConv = silConv; }
+  void setSILConventions(SILAddressConventions silConv) { C.silConv = silConv; }
 
   SILFunction &getFunction() const {
     ASSERT(F && "cannot create this instruction without a function context");
@@ -207,6 +208,9 @@ public:
   SILFunction *maybeGetFunction() const { return F; }
 
   bool isInsertingIntoGlobal() const { return F == nullptr; }
+  bool isInsertingIntoDebugReconstructionBlock() const {
+    return BB && BB->isDebugReconstructionBlock();
+  }
 
   TypeExpansionContext getTypeExpansionContext() const {
     if (!F)
@@ -235,7 +239,7 @@ public:
 
   /// Apply a debug location override. If loc is None, the current override is
   /// removed. Otherwise, newly created debug locations use the given location.
-  /// Note: the override location does not apply to debug_value[_addr].
+  /// Note: the override location does not apply to debug variables.
   void applyDebugLocOverride(std::optional<SILLocation> loc) {
     CurDebugLocOverride = loc;
   }
@@ -251,30 +255,20 @@ public:
     // FIXME: Audit all uses and enable this assertion.
     // assert(getCurrentDebugScope() && "no debug scope");
     auto Scope = getCurrentDebugScope();
-    if (!Scope && F)
-        Scope = F->getDebugScope();
+    // The content of debug reconstruction block is always scopeless.
+    if (BB && BB->isDebugReconstructionBlock())
+      Scope = nullptr;
+    else if (!Scope && F)
+      Scope = F->getDebugScope();
     auto overriddenLoc = CurDebugLocOverride ? *CurDebugLocOverride : Loc;
     return SILDebugLocation(overriddenLoc, Scope);
   }
 
-  /// When the frontend generates synthesized conformances it generates a
-  /// fully-typechecked AST without source locations. This means that the
-  /// ASTScope-based mechanism to generate SILDebugScopes doesn't work, which
-  /// means we can't disambiguate local variables in different lexical
-  /// scopes. To avoid a verification error later in the pipeline, drop all
-  /// variables without a proper source location.
-  bool shouldDropVariable(SILDebugVariable Var, SILLocation Loc) {
-    if (Var.ArgNo)
-      return false;
-    if (Var.Loc)
-      return Var.Loc->isSynthesizedAST();
-    return Loc.isSynthesizedAST();
-  }
-
-
   /// If we have a SILFunction, return SILFunction::hasOwnership(). If we have a
   /// SILGlobalVariable, just return false.
   bool hasOwnership() const {
+    if (BB && BB->isDebugReconstructionBlock())
+      return false;
     if (F)
       return F->hasOwnership();
     return false;
@@ -369,7 +363,8 @@ public:
       SubstitutionMap subs, ParameterConvention calleeConvention,
       SILFunctionTypeIsolation resultIsolation,
       PartialApplyInst::OnStackKind onStack =
-          PartialApplyInst::OnStackKind::NotOnStack);
+          PartialApplyInst::OnStackKind::NotOnStack,
+      std::optional<ExecutionSemantics> executionSemantics = std::nullopt);
 
   //===--------------------------------------------------------------------===//
   // CFG Manipulation
@@ -411,11 +406,6 @@ public:
   // SILInstruction Creation Methods
   //===--------------------------------------------------------------------===//
 
-  /// Substitute anonymous function arguments with "_$ArgNo".
-  std::optional<SILDebugVariable>
-  substituteAnonymousArgs(llvm::SmallString<4> Name,
-                          std::optional<SILDebugVariable> Var, SILLocation Loc);
-
   AllocStackInst *createAllocStack(
       SILLocation Loc, SILType elementType,
       std::optional<SILDebugVariable> Var = std::nullopt,
@@ -424,22 +414,16 @@ public:
       IsFromVarDecl_t isFromVarDecl = IsNotFromVarDecl,
       UsesMoveableValueDebugInfo_t wasMoved = DoesNotUseMoveableValueDebugInfo,
       bool skipVarDeclAssert = false) {
-    llvm::SmallString<4> Name;
     Loc.markAsPrologue();
-#ifndef NDEBUG
-    if (dyn_cast_or_null<VarDecl>(Loc.getAsASTNode<Decl>()))
-      ASSERT((skipVarDeclAssert || Loc.isSynthesizedAST() || Var) &&
-             "location is a VarDecl, but SILDebugVariable is empty");
-#else
-    (void)skipVarDeclAssert;
-#endif
+    ASSERT((skipVarDeclAssert || Loc.isSynthesizedAST() ||
+            !dyn_cast_or_null<VarDecl>(Loc.getAsASTNode<Decl>()) || Var) &&
+           "location is a VarDecl, but SILDebugVariable is empty");
     // Don't apply location overrides on variables.
     if (Var && !Var->Loc)
       Var->Loc = Loc.strippedForDebugVariable();
     return insert(AllocStackInst::create(
-        getSILDebugLocation(Loc, true), elementType, getFunction(),
-        substituteAnonymousArgs(Name, Var, Loc), dynamic, isLexical,
-        isFromVarDecl, wasMoved));
+        getSILDebugLocation(Loc, true), elementType, getFunction(), Var,
+        dynamic, isLexical, isFromVarDecl, wasMoved));
   }
 
   AllocPackInst *createAllocPack(SILLocation loc, SILType packType) {
@@ -448,16 +432,20 @@ public:
   }
   AllocPackMetadataInst *
   createAllocPackMetadata(SILLocation loc,
-                          std::optional<SILType> elementType = std::nullopt) {
+                          std::optional<SILType> elementType = std::nullopt,
+                          StackAllocationIsNested_t isNested =
+                            StackAllocationIsNested) {
     return insert(new (getModule()) AllocPackMetadataInst(
         getSILDebugLocation(loc),
         elementType.value_or(
             SILType::getEmptyTupleType(getModule().getASTContext())
-                .getAddressType())));
+                .getAddressType()),
+        isNested));
   }
 
   AllocRefInst *createAllocRef(SILLocation Loc, SILType ObjectType,
                                bool objc, bool canAllocOnStack, bool isBare,
+                               StackAllocationIsNested_t isNested,
                                ArrayRef<SILType> ElementTypes,
                                ArrayRef<SILValue> ElementCountOperands) {
     // AllocRefInsts expand to function calls and can therefore not be
@@ -465,12 +453,14 @@ public:
     ASSERT(!Loc.isInPrologue());
     return insert(AllocRefInst::create(getSILDebugLocation(Loc), getFunction(),
                                        ObjectType, objc, canAllocOnStack, isBare,
+                                       isNested,
                                        ElementTypes, ElementCountOperands));
   }
 
   AllocRefDynamicInst *createAllocRefDynamic(SILLocation Loc, SILValue operand,
                                              SILType type, bool objc,
                                              bool canAllocOnStack,
+                                             StackAllocationIsNested_t isNested,
                                     ArrayRef<SILType> ElementTypes,
                                     ArrayRef<SILValue> ElementCountOperands) {
     // AllocRefDynamicInsts expand to function calls and can therefore
@@ -478,24 +468,7 @@ public:
     ASSERT(!Loc.isInPrologue());
     return insert(AllocRefDynamicInst::create(
         getSILDebugLocation(Loc), *F, operand, type, objc, canAllocOnStack,
-        ElementTypes, ElementCountOperands));
-  }
-
-  /// Helper function that calls \p createAllocBox after constructing a
-  /// SILBoxType for \p fieldType.
-  AllocBoxInst *createAllocBox(
-      SILLocation loc, SILType fieldType,
-      std::optional<SILDebugVariable> Var = std::nullopt,
-      HasDynamicLifetime_t hasDynamicLifetime = DoesNotHaveDynamicLifetime,
-      bool reflection = false,
-      UsesMoveableValueDebugInfo_t usesMoveableValueDebugInfo =
-          DoesNotUseMoveableValueDebugInfo,
-      HasPointerEscape_t hasPointerEscape = DoesNotHavePointerEscape) {
-    return createAllocBox(loc, SILBoxType::get(fieldType.getASTType()), Var,
-                          hasDynamicLifetime, reflection,
-                          usesMoveableValueDebugInfo,
-                          /*skipVarDeclAssert*/ false,
-                          hasPointerEscape);
+        isNested, ElementTypes, ElementCountOperands));
   }
 
   AllocBoxInst *createAllocBox(
@@ -506,22 +479,19 @@ public:
       UsesMoveableValueDebugInfo_t usesMoveableValueDebugInfo =
           DoesNotUseMoveableValueDebugInfo,
       bool skipVarDeclAssert = false,
-      HasPointerEscape_t hasPointerEscape = DoesNotHavePointerEscape) {
-#if NDEBUG
-    (void)skipVarDeclAssert;
-#endif
-    llvm::SmallString<4> Name;
+      HasPointerEscape_t hasPointerEscape = DoesNotHavePointerEscape,
+      bool inferredImmutable = false) {
     Loc.markAsPrologue();
-#if defined(NDEBUG)
-    (void) skipVarDeclAssert;
-#endif
-    ASSERT((skipVarDeclAssert ||
+    ASSERT((skipVarDeclAssert || Loc.isSynthesizedAST() ||
             !dyn_cast_or_null<VarDecl>(Loc.getAsASTNode<Decl>()) || Var) &&
            "location is a VarDecl, but SILDebugVariable is empty");
-    return insert(AllocBoxInst::create(
-        getSILDebugLocation(Loc, true), BoxType, *F,
-        substituteAnonymousArgs(Name, Var, Loc), hasDynamicLifetime, reflection,
-        usesMoveableValueDebugInfo, hasPointerEscape));
+    // Don't apply location overrides on variables.
+    if (Var && !Var->Loc)
+      Var->Loc = Loc.strippedForDebugVariable();
+    return insert(AllocBoxInst::create(getSILDebugLocation(Loc, true), BoxType,
+                                       *F, Var, hasDynamicLifetime, reflection,
+                                       usesMoveableValueDebugInfo,
+                                       hasPointerEscape, inferredImmutable));
   }
 
   AllocExistentialBoxInst *
@@ -544,10 +514,13 @@ public:
       SILLocation loc, SILValue callee, SubstitutionMap subs,
       ArrayRef<SILValue> args, ApplyOptions options,
       const GenericSpecializationInformation *specializationInfo = nullptr,
-      std::optional<ApplyIsolationCrossing> isolationCrossing = std::nullopt) {
-    return insert(ApplyInst::create(getSILDebugLocation(loc), callee, subs,
-                                    args, options, C.silConv, *F,
-                                    specializationInfo, isolationCrossing));
+      std::optional<ApplyIsolationCrossing> isolationCrossing = std::nullopt,
+      std::optional<ArrayRef<SILLocation>> argLocs = std::nullopt) {
+    ASSERT((!argLocs || argLocs->empty() || argLocs->size() == args.size()) &&
+           "createApply argLocs, when supplied, must be parallel to args");
+    return insert(ApplyInst::create(
+        getSILDebugLocation(loc), callee, subs, args, options, C.silConv, *F,
+        specializationInfo, isolationCrossing, argLocs));
   }
 
   TryApplyInst *createTryApply(
@@ -557,11 +530,32 @@ public:
       const GenericSpecializationInformation *specializationInfo = nullptr,
       std::optional<ApplyIsolationCrossing> isolationCrossing = std::nullopt,
       ProfileCounter normalCount = ProfileCounter(),
-      ProfileCounter errorCount = ProfileCounter()) {
+      ProfileCounter errorCount = ProfileCounter(),
+      std::optional<ArrayRef<SILLocation>> argLocs = std::nullopt) {
+    ASSERT((!argLocs || argLocs->empty() || argLocs->size() == args.size()) &&
+           "createTryApply argLocs, when supplied, must be parallel to args");
     return insertTerminator(TryApplyInst::create(
         getSILDebugLocation(loc), callee, subs, args, normalBB, errorBB,
-        options, *F, specializationInfo, isolationCrossing,
-        normalCount, errorCount));
+        options, *F, specializationInfo, isolationCrossing, normalCount,
+        errorCount, argLocs));
+  }
+
+  TryBeginApplyInst *createTryBeginApply(
+      SILLocation loc, SILValue callee, SubstitutionMap subs,
+      ArrayRef<SILValue> args, SILBasicBlock *normalBB, SILBasicBlock *errorBB,
+      ApplyOptions options = ApplyOptions(),
+      const GenericSpecializationInformation *specializationInfo = nullptr,
+      std::optional<ApplyIsolationCrossing> isolationCrossing = std::nullopt,
+      ProfileCounter normalCount = ProfileCounter(),
+      ProfileCounter errorCount = ProfileCounter(),
+      std::optional<ArrayRef<SILLocation>> argLocs = std::nullopt) {
+    ASSERT((!argLocs || argLocs->empty() || argLocs->size() == args.size()) &&
+           "createTryBeginApply argLocs, when supplied, must be parallel to "
+           "args");
+    return insertTerminator(TryBeginApplyInst::create(
+        getSILDebugLocation(loc), callee, subs, args, normalBB, errorBB,
+        options, *F, specializationInfo, isolationCrossing, normalCount,
+        errorCount, argLocs));
   }
 
   PartialApplyInst *createPartialApply(
@@ -569,9 +563,12 @@ public:
       ArrayRef<SILValue> Args, ParameterConvention CalleeConvention,
       SILFunctionTypeIsolation ResultIsolation =
           SILFunctionTypeIsolation::forUnknown(),
+      std::optional<ExecutionSemantics> Semantics = std::nullopt,
       PartialApplyInst::OnStackKind OnStack =
           PartialApplyInst::OnStackKind::NotOnStack,
-      const GenericSpecializationInformation *SpecializationInfo = nullptr) {
+      StackAllocationIsNested_t IsNested = StackAllocationIsNested,
+      const GenericSpecializationInformation *SpecializationInfo = nullptr,
+      std::optional<ArrayRef<SILLocation>> ArgLocs = std::nullopt) {
     ASSERT(OnStack == PartialApplyInst::OnStackKind::OnStack ||
            llvm::all_of(Args,
                         [](SILValue value) {
@@ -579,19 +576,27 @@ public:
                               OwnershipKind::Owned);
                         }) &&
                "Must have an owned compatible object");
+    ASSERT((!ArgLocs || ArgLocs->empty() || ArgLocs->size() == Args.size()) &&
+           "createPartialApply ArgLocs, when supplied, must be parallel to "
+           "Args");
     return insert(PartialApplyInst::create(
         getSILDebugLocation(Loc), Fn, Args, Subs, CalleeConvention,
-        ResultIsolation, *F, SpecializationInfo, OnStack));
+        ResultIsolation, *F, SpecializationInfo, OnStack, IsNested, Semantics,
+        ArgLocs));
   }
 
   BeginApplyInst *createBeginApply(
       SILLocation loc, SILValue callee, SubstitutionMap subs,
       ArrayRef<SILValue> args, ApplyOptions options = ApplyOptions(),
       const GenericSpecializationInformation *specializationInfo = nullptr,
-      std::optional<ApplyIsolationCrossing> isolationCrossing = std::nullopt) {
+      std::optional<ApplyIsolationCrossing> isolationCrossing = std::nullopt,
+      std::optional<ArrayRef<SILLocation>> argLocs = std::nullopt,
+      bool isUnresolved = false) {
+    ASSERT((!argLocs || argLocs->empty() || argLocs->size() == args.size()) &&
+           "createBeginApply argLocs, when supplied, must be parallel to args");
     return insert(BeginApplyInst::create(
         getSILDebugLocation(loc), callee, subs, args, options, C.silConv, *F,
-        specializationInfo, isolationCrossing));
+        specializationInfo, isolationCrossing, argLocs, isUnresolved));
   }
 
   AbortApplyInst *createAbortApply(SILLocation loc, SILValue beginApply) {
@@ -603,7 +608,7 @@ public:
     return insert(new (getModule()) EndApplyInst(getSILDebugLocation(loc),
                                                  beginApply, ResultType));
   }
-  
+
   BuiltinInst *createBuiltin(SILLocation Loc, Identifier Name, SILType ResultTy,
                              SubstitutionMap Subs,
                              ArrayRef<SILValue> Args) {
@@ -786,14 +791,15 @@ public:
   LoadInst *createLoad(SILLocation Loc, SILValue LV,
                        LoadOwnershipQualifier Qualifier) {
     ASSERT((Qualifier != LoadOwnershipQualifier::Unqualified) ||
-           !hasOwnership() && "Unqualified inst in qualified function");
+           !hasOwnership() &&
+           "Unqualified inst in qualified function");
     ASSERT((Qualifier == LoadOwnershipQualifier::Unqualified) ||
            hasOwnership() && "Qualified inst in unqualified function");
     ASSERT(isLoadableOrOpaque(LV->getType()));
     return insert(new (getModule())
                       LoadInst(getSILDebugLocation(Loc), LV, Qualifier));
   }
-  
+
   KeyPathInst *createKeyPath(SILLocation Loc,
                              KeyPathPattern *Pattern,
                              SubstitutionMap Subs,
@@ -834,11 +840,11 @@ public:
     lowering.emitLoweredStore(*this, Loc, Value, Addr, Qual, ExpansionKind);
   }
 
-  LoadBorrowInst *createLoadBorrow(SILLocation Loc, SILValue LV) {
+  LoadBorrowInst *createLoadBorrow(SILLocation Loc, SILValue LV, SILValue valueHint = SILValue()) {
     ASSERT(isLoadableOrOpaque(LV->getType()) &&
            !LV->getType().isTrivial(getFunction()));
     return insert(new (getModule())
-                      LoadBorrowInst(getSILDebugLocation(Loc), LV));
+                      LoadBorrowInst(getSILDebugLocation(Loc), LV, valueHint));
   }
 
   BeginBorrowInst *createBeginBorrow(
@@ -948,10 +954,11 @@ public:
                                      SILAccessKind accessKind,
                                      SILAccessEnforcement enforcement,
                                      bool noNestedConflict,
-                                     bool fromBuiltin) {
+                                     bool fromBuiltin,
+                                     bool isUnresolved = false) {
     return insert(new (getModule()) BeginAccessInst(
         getSILDebugLocation(loc), address, accessKind, enforcement,
-        noNestedConflict, fromBuiltin));
+        noNestedConflict, fromBuiltin, isUnresolved));
   }
 
   EndAccessInst *createEndAccess(SILLocation loc, SILValue address,
@@ -1062,24 +1069,28 @@ public:
 
   DebugValueInst *createDebugValue(
       SILLocation Loc, SILValue src, SILDebugVariable Var,
-      PoisonRefs_t poisonRefs = DontPoisonRefs,
       UsesMoveableValueDebugInfo_t wasMoved = DoesNotUseMoveableValueDebugInfo,
-      bool trace = false, bool overrideLoc = true);
-  DebugValueInst *createDebugValueAddr(
-      SILLocation Loc, SILValue src, SILDebugVariable Var,
+      bool trace = false);
+  DebugValueInst *createDebugValue(
+      SILLocation Loc, ArrayRef<SILValue> operands, SILDebugVariable Var,
+      UsesMoveableValueDebugInfo_t wasMoved = DoesNotUseMoveableValueDebugInfo,
+      bool trace = false);
+
+  /// Create a debug_value which describes \p Var as optimized out. \p Var must
+  /// be complete.
+  DebugValueInst *createKilledDebugValue(
+      SILLocation Loc, SILDebugVariable Var,
+      UsesMoveableValueDebugInfo_t wasMoved = DoesNotUseMoveableValueDebugInfo);
+
+  /// Create a debug_value for an undef empty tuple. Used when the type of the
+  /// variable cannot be represented.
+  DebugValueInst *createVoidVariableDebugValue(
+      SILLocation Loc, SILDebugVariable Var,
       UsesMoveableValueDebugInfo_t wasMoved = DoesNotUseMoveableValueDebugInfo,
       bool trace = false);
 
   DebugStepInst *createDebugStep(SILLocation Loc) {
     return insert(new (getModule()) DebugStepInst(getSILDebugLocation(Loc)));
-  }
-
-  /// Create a debug_value according to the type of \p src
-  DebugValueInst *emitDebugDescription(SILLocation Loc, SILValue src,
-                                       SILDebugVariable Var) {
-    if (src->getType().isAddress())
-      return createDebugValueAddr(Loc, src, Var);
-    return createDebugValue(Loc, src, Var);
   }
 
   SpecifyTestInst *createSpecifyTestInst(SILLocation Loc,
@@ -1090,7 +1101,7 @@ public:
 
   UnownedCopyValueInst *createUnownedCopyValue(SILLocation Loc,
                                                SILValue operand) {
-    ASSERT(!getFunction().getModule().useLoweredAddresses());
+    ASSERT(!getFunction().hasLoweredAddresses());
     auto type = operand->getType()
                     .getReferenceStorageType(getFunction().getASTContext(),
                                              ReferenceOwnership::Unowned)
@@ -1100,7 +1111,7 @@ public:
   }
 
   WeakCopyValueInst *createWeakCopyValue(SILLocation Loc, SILValue operand) {
-    ASSERT(!getFunction().getModule().useLoweredAddresses());
+    ASSERT(!getFunction().hasLoweredAddresses());
     auto type = operand->getType()
                     .getReferenceStorageType(getFunction().getASTContext(),
                                              ReferenceOwnership::Weak)
@@ -1211,20 +1222,21 @@ public:
                                                      base, inToken, tokenTy));
   }
 
-  ConvertFunctionInst *createConvertFunction(SILLocation Loc, SILValue Op,
-                                             SILType Ty,
-                                             bool WithoutActuallyEscaping) {
-    return createConvertFunction(Loc, Op, Ty, WithoutActuallyEscaping,
+  ConvertFunctionInst *
+  createConvertFunction(SILLocation Loc, SILValue Op, SILType Ty,
+                        ConvertFunctionInst::Kind ConversionKind =
+                            ConvertFunctionInst::Kind::Ordinary) {
+    return createConvertFunction(Loc, Op, Ty, ConversionKind,
                                  Op->getOwnershipKind());
   }
 
   ConvertFunctionInst *
   createConvertFunction(SILLocation Loc, SILValue Op, SILType Ty,
-                        bool WithoutActuallyEscaping,
+                        ConvertFunctionInst::Kind ConversionKind,
                         ValueOwnershipKind forwardingOwnershipKind) {
-    return insert(ConvertFunctionInst::create(
-        getSILDebugLocation(Loc), Op, Ty, getModule(), F,
-        WithoutActuallyEscaping, forwardingOwnershipKind));
+    return insert(ConvertFunctionInst::create(getSILDebugLocation(Loc), Op, Ty,
+                                              getModule(), F, ConversionKind,
+                                              forwardingOwnershipKind));
   }
 
   ThunkInst *createThunk(SILLocation Loc, SILValue Op, ThunkInst::Kind kind,
@@ -1398,9 +1410,9 @@ public:
   }
 
   RawPointerToRefInst *createRawPointerToRef(SILLocation Loc, SILValue Op,
-                                             SILType Ty) {
-    return insert(new (getModule())
-                      RawPointerToRefInst(getSILDebugLocation(Loc), Op, Ty));
+                                             SILType Ty, bool isImmortal) {
+    return insert(new (getModule()) RawPointerToRefInst(
+        getSILDebugLocation(Loc), Op, Ty, isImmortal));
   }
 
   ThinToThickFunctionInst *createThinToThickFunction(SILLocation Loc,
@@ -1439,7 +1451,7 @@ public:
     ASSERT(!operand->getType().isTrivial(getFunction()) &&
            "Should not be passing trivial values to this api. Use instead "
            "emitCopyValueOperation");
-    ASSERT((getModule().getStage() == SILStage::Raw
+    ASSERT((getFunction().getFunctionStage() == SILStage::Raw
             || !operand->getType().isMoveOnly())
            && "should not be copying move-only values in canonical SIL");
     return insert(new (getModule())
@@ -1456,7 +1468,6 @@ public:
   }
 
   DestroyValueInst *createDestroyValue(SILLocation Loc, SILValue operand,
-                                       PoisonRefs_t poisonRefs = DontPoisonRefs,
                                        IsDeadEnd_t isDeadEnd = IsntDeadEnd) {
     ASSERT(getFunction().hasOwnership());
     ASSERT(isLoadableOrOpaque(operand->getType()));
@@ -1464,7 +1475,7 @@ public:
            "Should not be passing trivial values to this api. Use instead "
            "emitDestroyValueOperation");
     return insert(new (getModule()) DestroyValueInst(
-        getSILDebugLocation(Loc), operand, poisonRefs, isDeadEnd));
+        getSILDebugLocation(Loc), operand, isDeadEnd));
   }
 
   MoveValueInst *createMoveValue(
@@ -1546,6 +1557,11 @@ public:
         getSILDebugLocation(loc), src));
   }
 
+  ValueToAddressInst *createValueToAddress(SILLocation loc, SILValue src) {
+    return insert(new (getModule())
+                      ValueToAddressInst(getSILDebugLocation(loc), src));
+  }
+
   MoveOnlyWrapperToCopyableValueInst *
   createOwnedMoveOnlyWrapperToCopyableValue(SILLocation loc, SILValue src) {
     return insert(new (getModule()) MoveOnlyWrapperToCopyableValueInst(
@@ -1567,36 +1583,37 @@ public:
         getSILDebugLocation(Loc), Operand, Operand->getOwnershipKind()));
   }
 
-  UnconditionalCheckedCastInst *
-  createUnconditionalCheckedCast(SILLocation Loc,
-                                 CheckedCastInstOptions options,
-                                 SILValue op,
-                                 SILType destLoweredTy,
-                                 CanType destFormalTy) {
-    return createUnconditionalCheckedCast(Loc, options, op,
+  UncheckedOwnershipInst *createUncheckedOwnership(SILLocation Loc,
+                                  SILValue Operand,
+                                  ValueOwnershipKind forwardingOwnershipKind) {
+    return insert(new (getModule()) UncheckedOwnershipInst(
+        getSILDebugLocation(Loc), Operand, forwardingOwnershipKind));
+  }
+
+  UnconditionalCheckedCastInst *createUnconditionalCheckedCast(
+      SILLocation Loc, CheckedCastInstOptions options, SILValue op,
+      CanType srcFormalTy, SILType destLoweredTy, CanType destFormalTy) {
+    return createUnconditionalCheckedCast(Loc, options, op, srcFormalTy,
                                           destLoweredTy, destFormalTy,
                                           op->getOwnershipKind());
   }
 
-  UnconditionalCheckedCastInst *
-  createUnconditionalCheckedCast(SILLocation Loc,
-                                 CheckedCastInstOptions options,
-                                 SILValue op,
-                                 SILType destLoweredTy, CanType destFormalTy,
-                                 ValueOwnershipKind forwardingOwnershipKind) {
+  UnconditionalCheckedCastInst *createUnconditionalCheckedCast(
+      SILLocation Loc, CheckedCastInstOptions options, SILValue op,
+      CanType srcFormalTy, SILType destLoweredTy, CanType destFormalTy,
+      ValueOwnershipKind forwardingOwnershipKind) {
     return insert(UnconditionalCheckedCastInst::create(
-        getSILDebugLocation(Loc), options, op, destLoweredTy,
+        getSILDebugLocation(Loc), options, op, srcFormalTy, destLoweredTy,
         destFormalTy, getFunction(), forwardingOwnershipKind));
   }
 
-  UnconditionalCheckedCastAddrInst *
-  createUnconditionalCheckedCastAddr(SILLocation Loc,
-                                     CheckedCastInstOptions options,
-                                     SILValue src, CanType sourceFormalType,
-                                     SILValue dest, CanType targetFormalType) {
+  UnconditionalCheckedCastAddrInst *createUnconditionalCheckedCastAddr(
+      SILLocation Loc, CheckedCastInstOptions options, SILValue src,
+      CanType sourceFormalType, SILValue dest, CanType targetFormalType,
+      bool isCopy = false) {
     return insert(UnconditionalCheckedCastAddrInst::create(
-        getSILDebugLocation(Loc), options, src, sourceFormalType,
-        dest, targetFormalType, getFunction()));
+        getSILDebugLocation(Loc), options, isCopy, src, sourceFormalType, dest,
+        targetFormalType, getFunction()));
   }
 
   RetainValueInst *createRetainValue(SILLocation Loc, SILValue operand,
@@ -1699,6 +1716,11 @@ public:
                            ArrayRef<SILValue> Elements,
                            ValueOwnershipKind forwardingOwnershipKind) {
     ASSERT(isLoadableOrOpaque(Ty) || isInsertingIntoGlobal());
+    // Debug reconstruction blocks have no ownership semantics.
+    if (BB && BB->isDebugReconstructionBlock())
+      forwardingOwnershipKind = OwnershipKind::None;
+    else
+      forwardingOwnershipKind = forwardingOwnershipKind.forwardToInit(Ty);
     return insert(StructInst::create(getSILDebugLocation(Loc), Ty, Elements,
                                      getModule(), forwardingOwnershipKind));
   }
@@ -1714,7 +1736,8 @@ public:
   TupleInst *createTuple(SILLocation Loc, SILType Ty,
                          ArrayRef<SILValue> Elements,
                          ValueOwnershipKind forwardingOwnershipKind) {
-    ASSERT(isLoadableOrOpaque(Ty));
+    ASSERT(isLoadableOrOpaque(Ty) ||
+           (isInsertingIntoGlobal() && getTypeLowering(Ty).isFixedABI()));
     return insert(TupleInst::create(getSILDebugLocation(Loc), Ty, Elements,
                                     getModule(), forwardingOwnershipKind));
   }
@@ -1725,7 +1748,7 @@ public:
   createTupleAddrConstructor(SILLocation Loc, SILValue DestAddr,
                              ArrayRef<SILValue> Elements,
                              IsInitialization_t IsInitOfDest) {
-    ASSERT(getFunction().getModule().useLoweredAddresses());
+    ASSERT(getFunction().hasLoweredAddresses());
     return insert(TupleAddrConstructorInst::create(getSILDebugLocation(Loc),
                                                    DestAddr, Elements,
                                                    IsInitOfDest, getModule()));
@@ -1747,6 +1770,12 @@ public:
            (isInsertingIntoGlobal() && getTypeLowering(Ty).isFixedABI()));
     // Assert that this works and does not crash.
     (void)getModule().getCaseIndex(Element);
+
+    // Debug reconstruction blocks have no ownership semantics.
+    if (BB && BB->isDebugReconstructionBlock())
+      forwardingOwnershipKind = OwnershipKind::None;
+    else
+      forwardingOwnershipKind = forwardingOwnershipKind.forwardToInit(Ty);
 
     return insert(new (getModule())
                       EnumInst(getSILDebugLocation(Loc), Operand, Element, Ty,
@@ -1830,6 +1859,64 @@ public:
     SILType EltType = Operand->getType().getEnumElementType(
         Element, getModule(), getTypeExpansionContext());
     return createUncheckedTakeEnumDataAddr(Loc, Operand, Element, EltType);
+  }
+
+  UncheckedInPlaceEnumDataAddrInst *
+  createUncheckedInPlaceEnumDataAddr(SILLocation Loc, SILValue Operand,
+                                  EnumElementDecl *Element, SILType Ty) {
+    // Assert that this works and does not crash.
+    (void)getModule().getCaseIndex(Element);
+
+    return insert(new (getModule()) UncheckedInPlaceEnumDataAddrInst(
+        getSILDebugLocation(Loc), Operand, Element, Ty));
+  }
+
+  UncheckedInPlaceEnumDataAddrInst *
+  createUncheckedInPlaceEnumDataAddr(SILLocation Loc, SILValue Operand,
+                                  EnumElementDecl *Element) {
+    SILType EltType = Operand->getType().getEnumElementType(
+        Element, getModule(), getTypeExpansionContext());
+    return createUncheckedInPlaceEnumDataAddr(Loc, Operand, Element, EltType);
+  }
+
+  UncheckedEnumDataAddrInstBase *
+  createUncheckedEnumDataAddrForTake(SILLocation Loc, SILValue Operand,
+                                     EnumElementDecl *Element, SILType Ty) {
+    if (UncheckedEnumDataAddrInstBase::isDestructive(Element->getParentEnum(),
+                                                     &getFunction())) {
+      return createUncheckedTakeEnumDataAddr(Loc, Operand, Element, Ty);
+    }
+    return createUncheckedInPlaceEnumDataAddr(Loc, Operand, Element, Ty);
+  }
+
+  UncheckedEnumDataAddrInstBase *
+  createUncheckedEnumDataAddrForTake(SILLocation Loc, SILValue Operand,
+                                     EnumElementDecl *Element) {
+    if (UncheckedEnumDataAddrInstBase::isDestructive(Element->getParentEnum(),
+                                                     &getFunction())) {
+      return createUncheckedTakeEnumDataAddr(Loc, Operand, Element);
+    }
+    return createUncheckedInPlaceEnumDataAddr(Loc, Operand, Element);
+  }
+
+  UncheckedBorrowEnumDataAddrInst *
+  createUncheckedBorrowEnumDataAddr(SILLocation Loc, SILValue Enum,
+                                    SILValue Scratch,
+                                  EnumElementDecl *Element, SILType Ty) {
+    // Assert that this works and does not crash.
+    (void)getModule().getCaseIndex(Element);
+
+    return insert(new (getModule()) UncheckedBorrowEnumDataAddrInst(
+        getSILDebugLocation(Loc), Enum, Scratch, Element, Ty));
+  }
+
+  UncheckedBorrowEnumDataAddrInst *
+  createUncheckedBorrowEnumDataAddr(SILLocation Loc, SILValue Enum,
+                                    SILValue Scratch,
+                                  EnumElementDecl *Element) {
+    SILType EltType = Enum->getType().getEnumElementType(
+        Element, getModule(), getTypeExpansionContext());
+    return createUncheckedBorrowEnumDataAddr(Loc, Enum, Scratch, Element, EltType);
   }
 
   InjectEnumAddrInst *createInjectEnumAddr(SILLocation Loc, SILValue Operand,
@@ -1922,7 +2009,7 @@ public:
                       ValueOwnershipKind forwardingOwnershipKind) {
     return insert(new (getModule()) StructExtractInst(
         getSILDebugLocation(Loc), Operand, Field, ResultTy,
-        Operand->getOwnershipKind()));
+        forwardingOwnershipKind));
   }
 
   StructElementAddrInst *createStructElementAddr(SILLocation Loc,
@@ -2007,7 +2094,7 @@ public:
     SILType opTy = operand->getType();
     if (opTy.is<TupleType>())
       return createDestructureTuple(loc, operand);
-    if (opTy.getStructOrBoundGenericStruct())
+    if (opTy.getStructDecl())
       return createDestructureStruct(loc, operand);
     llvm_unreachable("Can not emit a destructure for this type of operand.");
   }
@@ -2056,6 +2143,12 @@ public:
                                    SILDeclRef Member, SILType MethodTy) {
     return insert(ObjCMethodInst::create(getSILDebugLocation(Loc), Operand,
                                          Member, MethodTy, &getFunction()));
+  }
+
+  COMMethodInst *createCOMMethod(SILLocation Loc, SILValue Operand,
+                                 SILDeclRef Member, SILType MethodTy) {
+    return insert(COMMethodInst::create(getSILDebugLocation(Loc), Operand,
+                                        Member, MethodTy, &getFunction()));
   }
 
   ObjCSuperMethodInst *createObjCSuperMethod(SILLocation Loc, SILValue Operand,
@@ -2111,6 +2204,20 @@ public:
                            ValueOwnershipKind forwardingOwnershipKind) {
     return insert(new (getModule()) OpenExistentialRefInst(
         getSILDebugLocation(Loc), Operand, Ty, forwardingOwnershipKind));
+  }
+
+  OpenCOMExistentialInst *
+  createOpenCOMExistential(SILLocation Loc, SILValue Operand, SILType Ty) {
+    return createOpenCOMExistential(Loc, Operand, Ty,
+                                    Operand->getOwnershipKind());
+  }
+
+  OpenCOMExistentialInst *
+  createOpenCOMExistential(SILLocation Loc, SILValue Operand, SILType Ty,
+                           ValueOwnershipKind forwardingOwnershipKind) {
+    auto instruction = new (getModule()) OpenCOMExistentialInst(
+        getSILDebugLocation(Loc), Operand, Ty, forwardingOwnershipKind);
+    return insert(instruction);
   }
 
   OpenExistentialBoxInst *
@@ -2174,6 +2281,7 @@ public:
                            CanType FormalConcreteType, SILValue Concrete,
                            ArrayRef<ProtocolConformanceRef> Conformances,
                            ValueOwnershipKind forwardingOwnershipKind) {
+    ASSERT(FormalConcreteType->isBridgeableObjectType());
     return insert(InitExistentialRefInst::create(
         getSILDebugLocation(Loc), ExistentialType, FormalConcreteType, Concrete,
         Conformances, &getFunction(), forwardingOwnershipKind));
@@ -2260,7 +2368,7 @@ public:
                                                SILValue packIndex,
                                                SILValue tuple,
                                                SILType elementType) {
-    ASSERT(!getFunction().getModule().useLoweredAddresses());
+    ASSERT(!getFunction().hasLoweredAddresses());
     return insert(TuplePackExtractInst::create(
         getFunction(), getSILDebugLocation(loc), packIndex, tuple, elementType,
         tuple->getOwnershipKind()));
@@ -2348,6 +2456,12 @@ public:
   ExtendLifetimeInst *createExtendLifetime(SILLocation Loc, SILValue Operand) {
     return insert(new (getModule())
                       ExtendLifetimeInst(getSILDebugLocation(Loc), Operand));
+  }
+
+  DiagnoseInst *createDiagnose(SILLocation Loc, SILValue Operand,
+                               DiagnoseInst::DiagnoseKind Kind) {
+    return insert(new (getModule()) DiagnoseInst(getSILDebugLocation(Loc),
+                                                 Operand, Kind));
   }
 
   UncheckedOwnershipConversionInst *
@@ -2439,6 +2553,11 @@ public:
     return insert(new (getModule()) EndCOWMutationAddrInst(
         getSILDebugLocation(Loc), operand));
   }
+  EndFormalScopeInst *createEndFormalScope(SILLocation Loc,
+                                           SILValue operand) {
+    return insert(new (getModule()) EndFormalScopeInst(
+        getSILDebugLocation(Loc), operand));
+  }
   DestroyNotEscapedClosureInst *createDestroyNotEscapedClosure(SILLocation Loc,
                                                  SILValue operand,
                                                  unsigned VerificationType) {
@@ -2465,9 +2584,13 @@ public:
     return insert(new (getModule())
                     DeallocStackRefInst(getSILDebugLocation(Loc), operand));
   }
-  DeallocRefInst *createDeallocRef(SILLocation Loc, SILValue operand) {
-    return insert(new (getModule()) DeallocRefInst(
-        getSILDebugLocation(Loc), operand));
+  DeallocRefInst *
+  createDeallocRef(SILLocation Loc, SILValue operand,
+                   ArrayRef<SILType> ElementTypes = {},
+                   ArrayRef<SILValue> ElementCountOperands = {}) {
+    return insert(DeallocRefInst::create(getSILDebugLocation(Loc),
+                                         getFunction(), operand, ElementTypes,
+                                         ElementCountOperands));
   }
   DeallocPartialRefInst *createDeallocPartialRef(SILLocation Loc,
                                                  SILValue operand,
@@ -2584,9 +2707,11 @@ public:
   //===--------------------------------------------------------------------===//
 
   IndexAddrInst *createIndexAddr(SILLocation Loc, SILValue Operand,
-                                 SILValue Index, bool needsStackProtection) {
+                                 SILValue Index, bool needsStackProtection,
+                                 bool isProjection) {
     return insert(new (getModule()) IndexAddrInst(getSILDebugLocation(Loc),
-                                    Operand, Index, needsStackProtection));
+                                    Operand, Index, needsStackProtection,
+                                    isProjection));
   }
 
   TailAddrInst *createTailAddr(SILLocation Loc, SILValue Operand,
@@ -2661,6 +2786,11 @@ public:
   //===--------------------------------------------------------------------===//
 
   UnreachableInst *createUnreachable(SILLocation Loc) {
+    if (F->hasOwnership()) {
+      // Notify the current pass that lifetimes may have been cut off at the
+      // `unreachable` which must be completed again.
+      F->setNeedCompleteLifetimes();
+    }
     return insertTerminator(new (getModule())
                                 UnreachableInst(getSILDebugLocation(Loc)));
   }
@@ -2697,7 +2827,7 @@ public:
         YieldInst::create(getSILDebugLocation(loc), yieldedValues,
                           resumeBB, unwindBB, getFunction()));
   }
-  
+
   AwaitAsyncContinuationInst *createAwaitAsyncContinuation(SILLocation loc,
                                                            SILValue continuation,
                                                            SILBasicBlock *resumeBB,
@@ -2707,48 +2837,16 @@ public:
                                                      continuation,
                                                      resumeBB, errorBB));
   }
-  
+
   CondBranchInst *
   createCondBranch(SILLocation Loc, SILValue Cond, SILBasicBlock *Target1,
                    SILBasicBlock *Target2,
                    ProfileCounter Target1Count = ProfileCounter(),
                    ProfileCounter Target2Count = ProfileCounter()) {
     return insertTerminator(
-        CondBranchInst::create(getSILDebugLocation(Loc), Cond, Target1, Target2,
-                               Target1Count, Target2Count, getFunction()));
-  }
-
-  CondBranchInst *
-  createCondBranch(SILLocation Loc, SILValue Cond, SILBasicBlock *Target1,
-                   ArrayRef<SILValue> Args1, SILBasicBlock *Target2,
-                   ArrayRef<SILValue> Args2,
-                   ProfileCounter Target1Count = ProfileCounter(),
-                   ProfileCounter Target2Count = ProfileCounter()) {
-    return insertTerminator(
-        CondBranchInst::create(getSILDebugLocation(Loc), Cond, Target1, Args1,
-                               Target2, Args2, Target1Count, Target2Count, getFunction()));
-  }
-
-  CondBranchInst *
-  createCondBranch(SILLocation Loc, SILValue Cond, SILBasicBlock *Target1,
-                   OperandValueArrayRef Args1, SILBasicBlock *Target2,
-                   OperandValueArrayRef Args2,
-                   ProfileCounter Target1Count = ProfileCounter(),
-                   ProfileCounter Target2Count = ProfileCounter()) {
-    SmallVector<SILValue, 6> ArgsCopy1;
-    SmallVector<SILValue, 6> ArgsCopy2;
-
-    ArgsCopy1.reserve(Args1.size());
-    ArgsCopy2.reserve(Args2.size());
-
-    for (auto I = Args1.begin(), E = Args1.end(); I != E; ++I)
-      ArgsCopy1.push_back(*I);
-    for (auto I = Args2.begin(), E = Args2.end(); I != E; ++I)
-      ArgsCopy2.push_back(*I);
-
-    return insertTerminator(CondBranchInst::create(
-        getSILDebugLocation(Loc), Cond, Target1, ArgsCopy1, Target2, ArgsCopy2,
-        Target1Count, Target2Count, getFunction()));
+        new (getModule()) CondBranchInst(getSILDebugLocation(Loc),
+                                         Cond, Target1, Target2,
+                                         Target1Count, Target2Count));
   }
 
   BranchInst *createBranch(SILLocation Loc, SILBasicBlock *TargetBlock) {
@@ -2839,7 +2937,7 @@ public:
                           CheckedCastInstOptions options,
                           SILValue op,
                           CanType srcFormalTy, SILType destLoweredTy,
-                          CanType destFormalTy, SILBasicBlock *successBB, 
+                          CanType destFormalTy, SILBasicBlock *successBB,
                           SILBasicBlock *failureBB,
                           ValueOwnershipKind forwardingOwnershipKind,
                           ProfileCounter Target1Count = ProfileCounter(),
@@ -2889,7 +2987,7 @@ public:
     auto U = emitStrongRelease(Loc, Operand);
     if (U.isNull())
       return nullptr;
-    if (auto *SRI = U.dyn_cast<StrongReleaseInst *>())
+    if (auto *SRI = dyn_cast<StrongReleaseInst *>(U))
       return SRI;
     cast<StrongRetainInst *>(U)->eraseFromParent();
     return nullptr;
@@ -2906,7 +3004,7 @@ public:
     auto U = emitReleaseValue(Loc, Operand);
     if (U.isNull())
       return nullptr;
-    if (auto *RVI = U.dyn_cast<ReleaseValueInst *>())
+    if (auto *RVI = dyn_cast<ReleaseValueInst *>(U))
       return RVI;
     cast<RetainValueInst *>(U)->eraseFromParent();
     return nullptr;
@@ -2923,7 +3021,7 @@ public:
     auto U = emitDestroyValue(Loc, Operand);
     if (U.isNull())
       return nullptr;
-    if (auto *DVI = U.dyn_cast<DestroyValueInst *>())
+    if (auto *DVI = dyn_cast<DestroyValueInst *>(U))
       return DVI;
     auto *CVI = cast<CopyValueInst *>(U);
     CVI->replaceAllUsesWith(CVI->getOperand());
@@ -3180,6 +3278,57 @@ public:
   }
 
   //===--------------------------------------------------------------------===//
+  // Borrows
+  //===--------------------------------------------------------------------===//
+
+  MakeBorrowInst *createMakeBorrow(SILLocation Loc, SILValue referent) {
+    auto borrowTy = BuiltinBorrowType::get(referent->getType().getASTType());
+    return insert(new (getModule()) MakeBorrowInst(
+      getSILDebugLocation(Loc), referent,
+      SILType::getPrimitiveObjectType(borrowTy->getCanonicalType())));
+  }
+
+  DereferenceBorrowInst *createDereferenceBorrow(SILLocation Loc, SILValue borrow) {
+    auto referentTy = borrow->getType().castTo<BuiltinBorrowType>()
+      ->getReferentType();
+    return insert(new (getModule()) DereferenceBorrowInst(
+      getSILDebugLocation(Loc), borrow,
+      SILType::getPrimitiveObjectType(referentTy)));
+  }
+
+  MakeAddrBorrowInst *createMakeAddrBorrow(SILLocation Loc, SILValue referent) {
+    auto borrowTy = BuiltinBorrowType::get(referent->getType().getASTType());
+    return insert(new (getModule()) MakeAddrBorrowInst(
+      getSILDebugLocation(Loc), referent,
+      SILType::getPrimitiveObjectType(borrowTy->getCanonicalType())));
+  }
+
+  DereferenceAddrBorrowInst *createDereferenceAddrBorrow(SILLocation Loc,
+                                                         SILValue borrow) {
+    auto referentTy = borrow->getType().castTo<BuiltinBorrowType>()
+      ->getReferentType();
+    return insert(new (getModule()) DereferenceAddrBorrowInst(
+      getSILDebugLocation(Loc), borrow,
+      SILType::getPrimitiveAddressType(referentTy)));
+  }
+
+  InitBorrowAddrInst *createInitBorrowAddr(SILLocation Loc,
+                                           SILValue dest,
+                                           SILValue referent) {
+    return insert(new (getModule()) InitBorrowAddrInst(
+      getSILDebugLocation(Loc), dest, referent));
+  }
+
+  DereferenceBorrowAddrInst *createDereferenceBorrowAddr(SILLocation Loc,
+                                                         SILValue borrow) {
+    auto referentTy = borrow->getType().castTo<BuiltinBorrowType>()
+      ->getReferentType();
+    return insert(new (getModule()) DereferenceBorrowAddrInst(
+      getSILDebugLocation(Loc), borrow,
+      SILType::getPrimitiveAddressType(referentTy)));
+  }
+
+  //===--------------------------------------------------------------------===//
   // Misc Uses
   //===--------------------------------------------------------------------===//
 
@@ -3217,21 +3366,30 @@ private:
 #ifndef NDEBUG
     // A vector instruction can only be in a global initializer. Therefore there
     // is no point in verifying debug info or ownership.
-    if (!isa<VectorInst>(TheInst)) {
+    if (!isa<VectorInst>(TheInst) && !BB->isDebugReconstructionBlock()) {
       // If we are inserting into a specific function (rather than a block for a
       // global_addr), verify that our instruction/the associated location are in
       // sync. We don't care if an instruction is used in global_addr.
       if (F)
         TheInst->verifyDebugInfo();
-      TheInst->verifyOperandOwnership(&C.silConv);
+      // Treat the operands as lowered if either the builder's configured
+      // conventions say so or the function itself has been lowered.
+      SILAddressConventions opOwnershipConv =
+          SILAddressConventions::forFunctionWithOverride(getModule(), C.silConv,
+                                                         F);
+      TheInst->verifyOperandOwnership(&opOwnershipConv);
     }
 #endif
   }
 
   bool isLoadableOrOpaque(SILType Ty) {
-    auto &M = C.Module;
+    // Per-function lowered state when building into a function, build-mode
+    // default when inserting into a global (no function in scope).
+    bool loweredAddresses =
+        SILAddressConventions::forFunctionOrRawSIL(maybeGetFunction(), C.Module)
+            .useLoweredAddresses();
 
-    if (!SILModuleConventions(M).useLoweredAddresses())
+    if (!loweredAddresses)
       return true;
 
     return getTypeProperties(Ty).isLoadable();
@@ -3270,6 +3428,10 @@ private:
 /// SIL instructions.
 class SILBuilderWithScope : public SILBuilder {
   void inheritScopeFrom(SILInstruction *I) {
+    // Instructions in a debug reconstruction block are scaffolding for a DWARF
+    // expression rather than real code, so they carry no debug scope.
+    if (I->getParent() && I->getParent()->isDebugReconstructionBlock())
+      return;
     ASSERT(I->getDebugScope() && "instruction has no debug scope");
     SILBasicBlock::iterator II(*I);
     auto End = I->getParent()->end();

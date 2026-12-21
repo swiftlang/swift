@@ -34,6 +34,9 @@ internal func _swift_bufferAllocate(
 /// any live elements in the `deinit` of a subclass.
 /// - Note: Subclasses must not have any stored properties; any storage
 ///   needed should be included in `Header`.
+#if hasFeature(TailAllocatedAttribute)
+@_tailAllocated(counts: _tailCount, types: Element)
+#endif
 @_fixed_layout
 open class ManagedBuffer<Header, Element: ~Copyable> {
   /// The stored `Header` instance.
@@ -44,6 +47,13 @@ open class ManagedBuffer<Header, Element: ~Copyable> {
   /// reading the `header` property during `ManagedBuffer.create` is undefined.
   @_preInverseGenerics
   public final var header: Header
+
+  #if $Embedded
+  /// The number of tail-allocated elements, as passed to the allocation, for
+  /// typed deallocation and `capacity`.
+  @usableFromInline
+  internal final var _tailCount: Int
+  #endif
 
   #if $Embedded
   // In embedded mode this initializer has to be public, otherwise derived
@@ -89,6 +99,10 @@ extension ManagedBuffer where Element: ~Copyable {
     let p = Builtin.allocWithTailElems_1(
          self,
          minimumCapacity._builtinWordValue, Element.self)
+    #if $Embedded
+    // Before the factory, which may read `capacity`.
+    p._tailCount = minimumCapacity
+    #endif
 
     let initHeaderVal = try factory(p)
     unsafe p.headerAddress.initialize(to: initHeaderVal)
@@ -108,11 +122,15 @@ extension ManagedBuffer where Element: ~Copyable {
   @inlinable
   @available(OpenBSD, unavailable, message: "malloc_size is unavailable.")
   public final var capacity: Int {
+    #if $Embedded
+    return _tailCount
+    #else
     let storageAddr = UnsafeMutableRawPointer(Builtin.bridgeToRawPointer(self))
     let endAddr = unsafe storageAddr + _swift_stdlib_malloc_size(storageAddr)
     let realCapacity = unsafe endAddr.assumingMemoryBound(to: Element.self) -
       firstElementAddress
     return realCapacity
+    #endif
   }
 
   @_preInverseGenerics
@@ -134,9 +152,12 @@ extension ManagedBuffer where Element: ~Copyable {
   /// `Header`.
   ///
   /// - Note: This pointer is valid only for the duration of the
-  ///   call to `body`.
-  @_alwaysEmitIntoClient
+  ///   call to `body`. The caller is responsible for ensuring that
+  ///   the buffer is not being accessed elsewhere while performing
+  ///   this call.
+  @export(implementation)
   @inline(__always)
+  @unsafe
   public final func withUnsafeMutablePointerToHeader<E: Error, R: ~Copyable>(
     _ body: (UnsafeMutablePointer<Header>) throws(E) -> R
   ) throws(E) -> R {
@@ -147,9 +168,12 @@ extension ManagedBuffer where Element: ~Copyable {
   /// storage.
   ///
   /// - Note: This pointer is valid only for the duration of the
-  ///   call to `body`.
-  @_alwaysEmitIntoClient
+  ///   call to `body`. The caller is responsible for ensuring that
+  ///   the buffer is not being accessed elsewhere while performing
+  ///   this call.
+  @export(implementation)
   @inline(__always)
+  @unsafe
   public final func withUnsafeMutablePointerToElements<E: Error, R: ~Copyable>(
     _ body: (UnsafeMutablePointer<Element>) throws(E) -> R
   ) throws(E) -> R {
@@ -160,9 +184,12 @@ extension ManagedBuffer where Element: ~Copyable {
   /// and raw `Element` storage.
   ///
   /// - Note: These pointers are valid only for the duration of the
-  ///   call to `body`.
-  @_alwaysEmitIntoClient
+  ///   call to `body`. The caller is responsible for ensuring that
+  ///   the buffer is not being accessed elsewhere while performing
+  ///   this call.
+  @export(implementation)
   @inline(__always)
+  @unsafe
   public final func withUnsafeMutablePointers<E: Error, R: ~Copyable>(
     _ body: (
       UnsafeMutablePointer<Header>, UnsafeMutablePointer<Element>
@@ -268,6 +295,7 @@ public struct ManagedBufferPointer<
   @_preInverseGenerics
   @inlinable
   @available(OpenBSD, unavailable, message: "malloc_size is unavailable.")
+  @_unavailableInEmbedded
   public init(
     bufferClass: AnyClass,
     minimumCapacity: Int,
@@ -339,7 +367,9 @@ public struct ManagedBufferPointer<
     bufferClass: AnyClass,
     minimumCapacity: Int
   ) {
+    #if !$Embedded
     ManagedBufferPointer._checkValidBufferClass(bufferClass, creating: true)
+    #endif
     _precondition(
       minimumCapacity >= 0,
       "ManagedBufferPointer must have non-negative capacity")
@@ -356,8 +386,10 @@ public struct ManagedBufferPointer<
     _uncheckedBufferClass: AnyClass,
     minimumCapacity: Int
   ) {
+    #if !$Embedded
     ManagedBufferPointer._internalInvariantValidBufferClass(
       _uncheckedBufferClass, creating: true)
+    #endif
     _internalInvariant(
       minimumCapacity >= 0,
       "ManagedBufferPointer must have non-negative capacity")
@@ -418,17 +450,25 @@ extension ManagedBufferPointer where Element: ~Copyable {
   @inlinable
   @available(OpenBSD, unavailable, message: "malloc_size is unavailable.")
   public var capacity: Int {
+    #if $Embedded
+    let managedBuffer: ManagedBuffer<Header, Element> =
+      Builtin.castFromNativeObject(_nativeBuffer)
+    return managedBuffer._tailCount
+    #else
     return (
       _capacityInBytes &- ManagedBufferPointer._elementOffset
     ) / MemoryLayout<Element>.stride
+    #endif
   }
 
   /// Call `body` with an `UnsafeMutablePointer` to the stored
   /// `Header`.
   ///
-  /// - Note: This pointer is valid only
-  ///   for the duration of the call to `body`.
-  @_alwaysEmitIntoClient
+  /// - Note: This pointer is valid only for the duration of the call to
+  /// `body`. The caller is responsible for ensuring that the buffer is not
+  /// being accessed anyone else while performing this call.
+  @export(implementation)
+  @unsafe
   public func withUnsafeMutablePointerToHeader<E: Error, R: ~Copyable>(
     _ body: (UnsafeMutablePointer<Header>) throws(E) -> R
   ) throws(E) -> R {
@@ -439,8 +479,10 @@ extension ManagedBufferPointer where Element: ~Copyable {
   /// storage.
   ///
   /// - Note: This pointer is valid only for the duration of the
-  ///   call to `body`.
-  @_alwaysEmitIntoClient
+  ///   call to `body`. The caller is responsible for ensuring that the
+  ///   buffer is not being accessed anyone else while performing this call.
+  @export(implementation)
+  @unsafe
   public func withUnsafeMutablePointerToElements<E: Error, R: ~Copyable>(
     _ body: (UnsafeMutablePointer<Element>) throws(E) -> R
   ) throws(E) -> R {
@@ -451,8 +493,11 @@ extension ManagedBufferPointer where Element: ~Copyable {
   /// and raw `Element` storage.
   ///
   /// - Note: These pointers are valid only for the duration of the
-  ///   call to `body`.
-  @_alwaysEmitIntoClient
+  ///   call to `body`. The caller is responsible for ensuring that
+  ///   the buffer is not being accessed elsewhere while performing
+  ///   this call.
+  @export(implementation)
+  @unsafe
   public func withUnsafeMutablePointers<E: Error, R: ~Copyable>(
     _ body: (
       UnsafeMutablePointer<Header>, UnsafeMutablePointer<Element>
@@ -508,6 +553,7 @@ extension ManagedBufferPointer {
 extension ManagedBufferPointer where Element: ~Copyable {
   @_preInverseGenerics
   @inlinable
+  @_unavailableInEmbedded
   internal static func _checkValidBufferClass(
     _ bufferClass: AnyClass, creating: Bool = false
   ) {
@@ -527,6 +573,7 @@ extension ManagedBufferPointer where Element: ~Copyable {
 
   @_preInverseGenerics
   @inlinable
+  @_unavailableInEmbedded
   internal static func _internalInvariantValidBufferClass(
     _ bufferClass: AnyClass, creating: Bool = false
   ) {
@@ -598,8 +645,14 @@ extension ManagedBufferPointer where Element: ~Copyable {
   @inlinable
   internal var _elementPointer: UnsafeMutablePointer<Element> {
     _onFastPath()
+    #if $Embedded
+    let managedBuffer: ManagedBuffer<Header, Element> =
+      Builtin.castFromNativeObject(_nativeBuffer)
+    return unsafe managedBuffer.firstElementAddress
+    #else
     return unsafe (_address + ManagedBufferPointer._elementOffset).assumingMemoryBound(
       to: Element.self)
+    #endif
   }
 
   /// Offset from the allocated storage for `self` to the `Element` storage

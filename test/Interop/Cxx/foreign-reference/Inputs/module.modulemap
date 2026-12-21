@@ -1,5 +1,5 @@
-module Constructor {
-  header "constructor.h"
+module FRTConstructors {
+  header "frt-constructors.h"
   requires cplusplus
 }
 
@@ -23,9 +23,20 @@ module Nullable {
   requires cplusplus
 }
 
-module Inheritance {
-  header "inheritance.h"
+module InheritanceLayout {
+  header "inheritance-layout.h"
   requires cplusplus
+}
+
+module InheritFRT {
+  header "inherit-frt.hpp"
+  requires cplusplus
+}
+
+module InheritFRTSubclassing {
+  header "inherit-frt-subclassing.h"
+  requires cplusplus
+  export *
 }
 
 module WitnessTable {
@@ -43,8 +54,8 @@ module ReferenceCountedObjCProperty {
   export *
 }
 
-module LifetimeOperationMethods {
-  header "lifetime-operation-methods.h"
+module RefCountingMethods {
+  header "refcounting-methods.h"
   requires cplusplus
 }
 
@@ -65,6 +76,11 @@ module DerivedFieldGetterReturnsOwnedFRT {
 
 module FunctionsAndMethodsReturningFRT {
   header "cxx-functions-and-methods-returning-frt.h"
+  requires cplusplus
+}
+
+module BorrowAccessorOptionalClosure {
+  header "borrow-accessor-optional-closure.h"
   requires cplusplus
 }
 
@@ -100,5 +116,71 @@ module FRTReferenceReturns {
 
 module RefCountedSmartPtrs {
   header "refcounted-smartptrs.h"
+  requires cplusplus
+}
+
+module RefKit {
+  header "refkit.hpp"
+  requires cplusplus
+}
+
+module Upcast {
+  header "upcast.h"
+  requires cplusplus
+}
+
+module SuperStaticDispatch {
+  header "super-static-dispatch.h"
+  requires cplusplus
+  export *
+}
+
+module SuperVirtualDispatch {
+  header "super-virtual-dispatch.h"
+  requires cplusplus
+  export *
+}
+
+module ImmortalFRTHashable {
+  header "immortal-frt-hashable.h"
+  requires cplusplus
+}
+
+module FrtSequence {
+  header "frt-sequence.h"
+  requires cplusplus
+}
+
+module VirtualMethodAttrs {
+  header "virtual-methods-attrs.h"
+  requires cplusplus
+}
+
+module InheritedGenericArgument {
+  header "inherited-generic-argument.h"
+  requires cplusplus
+}
+
+module LibkernOwnership {
+  header "libkern-ownership.hpp"
+  requires cplusplus
+}
+
+module CDeclFRT {
+  header "cdecl.h"
+}
+
+module CFReturnsAttributesFRT {
+  header "frt-cf-returns-attributes.h"
+  requires cplusplus
+}
+
+module MultiPayloadEnum {
+  header "multi-payload-enum.h"
+  requires cplusplus
+}
+
+module AnyReferenceFRTs {
+  header "any-reference.h"
   requires cplusplus
 }

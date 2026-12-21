@@ -1,0 +1,88 @@
+// RUN: %target-sil-opt %s -lifetime-resolution | %FileCheck %s
+
+// A `mark_dependence` on storage whose result is stored back into that storage.
+
+sil_stage raw
+
+import Builtin
+import Swift
+
+class Kl {}
+
+struct S {
+  var k: Kl
+  var p: Builtin.RawPointer
+}
+
+sil @useK : $@convention(thin) (@guaranteed Kl) -> ()
+sil @consumeS : $@convention(thin) (@owned S) -> ()
+sil @useRawPtr : $@convention(thin) (Builtin.RawPointer) -> ()
+
+// The writeback of an `AutoreleasingUnsafeMutablePointer` argument doesn't keep the storage
+// initialized afterwards, so it can still be taken.
+
+// CHECK-LABEL: sil [ossa] @autoreleasing_writeback :
+// CHECK:       [[A:%.*]] = alloc_stack $Kl
+// CHECK:       [[DEP:%.*]] = mark_dependence {{%.*}} on [[A]]
+// CHECK-NEXT:  store [[DEP]] to [assign] [[A]]
+// CHECK-NEXT:  dealloc_stack
+// CHECK-NEXT:  [[X:%.*]] = load [take] [[A]]
+// CHECK-NEXT:  dealloc_stack [[A]]
+// CHECK-NEXT:  return [[X]]
+// CHECK-LABEL: } // end sil function 'autoreleasing_writeback'
+sil [ossa] [unresolved] @autoreleasing_writeback : $@convention(thin) (@owned Kl) -> @owned Kl {
+bb0(%0 : @owned $Kl):
+  %useRawPtrFn = function_ref @useRawPtr : $@convention(thin) (Builtin.RawPointer) -> ()
+  %a = alloc_stack $Kl
+  store %0 to [init] %a
+  %tmp = alloc_stack $@sil_unmanaged Kl
+  %b = load_borrow %a
+  %u = ref_to_unmanaged %b to $@sil_unmanaged Kl
+  end_borrow %b
+  store %u to [trivial] %tmp
+  %ptr = address_to_pointer %tmp to $Builtin.RawPointer
+  apply %useRawPtrFn(%ptr) : $@convention(thin) (Builtin.RawPointer) -> ()
+  %u2 = load [trivial] %tmp
+  %r = unmanaged_to_ref %u2 to $Kl
+  %c = copy_value %r
+  %d = mark_dependence %c on %a
+  store %d to [assign] %a
+  dealloc_stack %tmp
+  %x = load [take] %a
+  dealloc_stack %a
+  return %x
+}
+
+// Other values stored back into the storage they depend on may still need it: here `%p` points
+// into `%a`, so `%a` can't be taken before the read through `%p`.
+
+// CHECK-LABEL: sil [ossa] @stored_back_pointer :
+// CHECK:       [[A:%.*]] = alloc_stack $S
+// CHECK:       end_borrow
+// CHECK-NEXT:  [[X:%.*]] = load [copy] [[A]]
+// CHECK-NEXT:  diagnose [unpermitted_copy] [[X]]
+// CHECK-LABEL: } // end sil function 'stored_back_pointer'
+sil [ossa] [unresolved] @stored_back_pointer : $@convention(thin) (@owned S, @owned Kl) -> () {
+bb0(%0 : @owned $S, %1 : @owned $Kl):
+  %useFn = function_ref @useK : $@convention(thin) (@guaranteed Kl) -> ()
+  %consumeFn = function_ref @consumeS : $@convention(thin) (@owned S) -> ()
+  %a = alloc_stack $S
+  store %0 to [init] %a
+  %kAddr = struct_element_addr %a, #S.k
+  %ptr = address_to_pointer %kAddr to $Builtin.RawPointer
+  %s = struct $S (%1, %ptr)
+  %d = mark_dependence %s on %a
+  store %d to [assign] %a
+  %b = load_borrow %a
+  %p = struct_extract %b, #S.p
+  end_borrow %b
+  %x = load [take] %a
+  apply %consumeFn(%x) : $@convention(thin) (@owned S) -> ()
+  %addr = pointer_to_address %p to [strict] $*Kl
+  %k = load [copy] %addr
+  apply %useFn(%k) : $@convention(thin) (@guaranteed Kl) -> ()
+  destroy_value %k
+  dealloc_stack %a
+  %t = tuple ()
+  return %t
+}

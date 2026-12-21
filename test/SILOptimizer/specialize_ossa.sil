@@ -1213,6 +1213,37 @@ bb2:
   unwind
 }
 
+sil [ossa] @calling_generic_co_routine_with_exit_edge : $@convention(thin) <T> (@in_guaranteed T) -> () {
+bb0(%0 : $*T):
+  %1 = function_ref @generic_begin_apply_callee_inout : $@yield_once @convention(thin) <T> (@in_guaranteed T) -> @yields @inout T
+  (%2, %3) = begin_apply %1<T>(%0) : $@yield_once @convention(thin) <T> (@in_guaranteed T) -> @yields @inout T
+  cond_br undef, bb1, bb2
+
+bb1:
+  end_borrow %3
+  unreachable
+
+bb2:
+  %7 = end_apply %3 as $()
+  %8 = tuple ()
+  return %8
+}
+
+
+// Just make sure we pass the verifiers.
+//
+// CHECK-LABEL: sil [ossa] @test_calling_generic_co_routine_with_exit_edge :
+// CHECK:         %2 = load_borrow %0
+// CHECK:         apply %1(%2)
+// CHECK:       } // end sil function 'test_calling_generic_co_routine_with_exit_edge'
+sil [ossa] @test_calling_generic_co_routine_with_exit_edge : $@convention(thin) (@in_guaranteed String) -> () {
+bb0(%0 : $*String):
+  %1 = function_ref @calling_generic_co_routine_with_exit_edge : $@convention(thin) <T> (@in_guaranteed T) -> ()
+  %2 = apply %1<String>(%0) : $@convention(thin) <T> (@in_guaranteed T) -> ()
+  %3 = tuple ()
+  return %3
+}
+
 // Just make sure we pass the verifiers.
 //
 // CHECK-LABEL: sil [ossa] @test_begin_apply_inguaranteed : $@convention(thin) (Builtin.Int32, @guaranteed Builtin.NativeObject) -> () {
@@ -1297,6 +1328,33 @@ bb0(%0 : $Builtin.Int32, %1 : @guaranteed $Builtin.NativeObject):
   return %9999 : $()
 }
 
+// CHECK-LABEL: sil [ossa] @co_routine_with_exit_edge :
+// CHECK:         [[L:%.*]] = load_borrow %0
+// CHECK:         ({{%.*}}, [[T:%.*]]) = begin_apply {{%.*}}([[L]]) : $@yield_once @convention(thin) (@guaranteed String) -> @yields @inout String
+// CHECK:       bb1:
+// CHECK:         end_borrow [[T]]
+// CHECK:         end_borrow [[L]]
+// CHECK:         unreachable
+// CHECK:       bb2:
+// CHECK:         end_apply [[T]]
+// CHECK:         end_borrow [[L]]
+// CHECK:       } // end sil function 'co_routine_with_exit_edge'
+sil [ossa] @co_routine_with_exit_edge : $@convention(thin) (@in_guaranteed String) -> () {
+bb0(%0 : $*String):
+  %1 = function_ref @generic_begin_apply_callee_inout : $@yield_once @convention(thin) <T> (@in_guaranteed T) -> @yields @inout T
+  (%2, %3) = begin_apply %1<String>(%0) : $@yield_once @convention(thin) <T> (@in_guaranteed T) -> @yields @inout T
+  cond_br undef, bb1, bb2
+
+bb1:
+  end_borrow %3
+  unreachable
+
+bb2:
+  %7 = end_apply %3 as $()
+  %8 = tuple ()
+  return %8
+}
+
 sil @genericReturn : $@convention(thin) <τ_0_0> (@guaranteed AnyObject) -> @out τ_0_0
 
 // rdar://99874173: assert; PrunedLiveness; No user in LiveWithin block
@@ -1310,11 +1368,9 @@ sil @genericReturn : $@convention(thin) <τ_0_0> (@guaranteed AnyObject) -> @out
 // CHECK:   [[SB:%.*]] = store_borrow %0 to %{{.*}} : $*AnyObject
 // CHECK:   [[LB:%.*]] = load_borrow [[SB]] : $*AnyObject
 // CHECK:   apply %{{.*}}<Never>(%{{.*}}, [[LB]]) : $@convention(thin) <τ_0_0> (@guaranteed AnyObject) -> @out τ_0_0
-// CHECK:   end_borrow [[SB]] : $*AnyObject
-// CHECK:   unreachable
-// CHECK: bb1:
-// CHECK:   end_borrow [[LB]] : $AnyObject
-// CHECK:   end_borrow [[SB]] : $*AnyObject
+// CHECK-NEXT:   end_borrow [[LB]]
+// CHECK-NEXT:   end_borrow [[SB]]
+// CHECK-NEXT:   unreachable
 // CHECK-LABEL: } // end sil function '$s26testNoReturnSpecializations5NeverO_Tt0g5'
 sil [ossa] @testNoReturnSpecialization : $@convention(thin) <T> (@in_guaranteed AnyObject, @thick T.Type) -> () {
 bb0(%0 : $*AnyObject, %1 : $@thick T.Type):
@@ -1621,14 +1677,17 @@ bb0(%0 : $*T):
 
 // CHECK-LABEL: sil [ossa] @call_generic_func_with_no_arg_read :
 // CHECK-NOT:     load
-// CHECK:           = apply {{%[0-9]+}}() :
-// CHECK-NOT:     end_borrow
+// CHECK:           [[L:%.*]] = load_borrow %1
+// CHECK:           = apply {{%[0-9]+}}([[L]]) :
+// CHECK:           end_borrow [[L]]
 // CHECK:       } // end sil function 'call_generic_func_with_no_arg_read'
-sil [ossa] @call_generic_func_with_no_arg_read : $@convention(thin) () -> () {
-bb0:
+sil [ossa] @call_generic_func_with_no_arg_read : $@convention(thin) (@owned Klass) -> () {
+bb0(%0 : @owned $Klass):
   %1 = alloc_stack $Klass
+  store %0 to [init] %1
   %2 = function_ref @unused_argument : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> ()
   %3 = apply %2<Klass>(%1) : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> ()
+  destroy_addr %1
   dealloc_stack %1 : $*Klass
   %5 = tuple ()
   return %5 : $()
@@ -1713,9 +1772,110 @@ bb0(%0 : @guaranteed $String):
   return %13
 }
 
+struct Wrapper {
+  @_hasStorage var value: String { get set }
+}
+
+sil @get_value_addr : $@convention(thin) (@in_guaranteed Wrapper) -> @guaranteed_address String {
+bb0(%0 : $*Wrapper):
+  %1 = struct_element_addr %0, #Wrapper.value
+  return %1 : $*String
+}
+
+// CHECK-LABEL: sil shared [noinline] [ossa] @$s11test_borrow4main7WrapperV_Tg5 :
+// CHECK:         store_borrow
+// CHECK:         apply
+// CHECK:         load [copy]
+// CHECK:         end_borrow
+// CHECK-LABEL: } // end sil function '$s11test_borrow4main7WrapperV_Tg5'
+sil hidden [noinline] [ossa] @test_borrow : $@convention(thin) <T> (@in_guaranteed T) -> @owned String {
+bb0(%0 : $*T):
+  %1 = unchecked_addr_cast %0 : $*T to $*Wrapper
+  %2 = function_ref @get_value_addr : $@convention(thin) (@in_guaranteed Wrapper) -> @guaranteed_address String
+  %3 = apply %2(%1) : $@convention(thin) (@in_guaranteed Wrapper) -> @guaranteed_address String
+  %4 = load [copy] %3 : $*String
+  return %4 : $String
+}
+
+sil [ossa] @borrow_caller : $@convention(thin) (@guaranteed Wrapper) -> @owned String {
+bb0(%0 : @guaranteed $Wrapper):
+  %1 = alloc_stack $Wrapper
+  %2 = store_borrow %0 to %1 : $*Wrapper
+  %3 = function_ref @test_borrow : $@convention(thin) <T> (@in_guaranteed T) -> @owned String
+  %4 = apply %3<Wrapper>(%2) : $@convention(thin) <T> (@in_guaranteed T) -> @owned String
+  end_borrow %2 : $*Wrapper
+  dealloc_stack %1 : $*Wrapper
+  return %4 : $String
+}
 
 
+/////////////////////////
+// TryBeginApply Tests //
+/////////////////////////
 
+sil [ossa] @generic_throwing_coroutine : $@yield_once_2 @convention(thin) <T> (@in_guaranteed T) -> (@yields @in_guaranteed T, @error any Error) {
+bb0(%0 : $*T):
+  yield %0 : $*T, resume bb1, unwind bb2
 
+bb1:
+  %r = tuple ()
+  return %r : $()
 
+bb2:
+  unwind
+}
 
+sil [ossa] @generic_throwing_coroutine_caller : $@convention(thin) <T> (@in_guaranteed T) -> @error any Error {
+bb0(%0 : $*T):
+  %f = function_ref @generic_throwing_coroutine : $@yield_once_2 @convention(thin) <T> (@in_guaranteed T) -> (@yields @in_guaranteed T, @error any Error)
+  try_begin_apply %f<T>(%0) : $@yield_once_2 @convention(thin) <T> (@in_guaranteed T) -> (@yields @in_guaranteed T, @error any Error), normal bb1, error bb2
+
+bb1(%yield : $*T, %token : @guaranteed $Builtin.SILToken, %alloc : $*Builtin.SILToken):
+  end_apply %token as $()
+  dealloc_stack %alloc : $*Builtin.SILToken
+  %r = tuple ()
+  return %r : $()
+
+bb2(%error : @owned $any Error):
+  throw %error : $any Error
+}
+
+// The try_begin_apply of a generic coroutine is specialized, and so is a
+// generic function containing one, whose body is cloned.
+//
+// CHECK-LABEL: sil shared [ossa] @$s33generic_throwing_coroutine_callerBi32__Tg5 : $@convention(thin) (Builtin.Int32) -> @error any Error {
+// CHECK:         try_begin_apply {{%[0-9]+}}({{%[0-9]+}}) : $@yield_once_2 @convention(thin) (Builtin.Int32) -> (@yields @in_guaranteed Builtin.Int32, @error any Error), normal bb1, error bb2
+// CHECK-LABEL: } // end sil function '$s33generic_throwing_coroutine_callerBi32__Tg5'
+
+// CHECK-LABEL: sil [ossa] @test_try_begin_apply : $@convention(thin) (Builtin.Int32) -> @error any Error {
+// CHECK:         try_begin_apply {{%[0-9]+}}({{%[0-9]+}}) : $@yield_once_2 @convention(thin) (Builtin.Int32) -> (@yields @in_guaranteed Builtin.Int32, @error any Error), normal bb1, error bb3
+// CHECK:         {{%[0-9]+}} = function_ref @$s33generic_throwing_coroutine_callerBi32__Tg5
+// CHECK-LABEL: } // end sil function 'test_try_begin_apply'
+sil [ossa] @test_try_begin_apply : $@convention(thin) (Builtin.Int32) -> @error any Error {
+bb0(%0 : $Builtin.Int32):
+  %a = alloc_stack $Builtin.Int32
+  store %0 to [trivial] %a : $*Builtin.Int32
+  %f = function_ref @generic_throwing_coroutine : $@yield_once_2 @convention(thin) <T> (@in_guaranteed T) -> (@yields @in_guaranteed T, @error any Error)
+  try_begin_apply %f<Builtin.Int32>(%a) : $@yield_once_2 @convention(thin) <T> (@in_guaranteed T) -> (@yields @in_guaranteed T, @error any Error), normal bb1, error bb3
+
+bb1(%yield : $*Builtin.Int32, %token : @guaranteed $Builtin.SILToken, %alloc : $*Builtin.SILToken):
+  end_apply %token as $()
+  dealloc_stack %alloc : $*Builtin.SILToken
+  %c = function_ref @generic_throwing_coroutine_caller : $@convention(thin) <T> (@in_guaranteed T) -> @error any Error
+  try_apply %c<Builtin.Int32>(%a) : $@convention(thin) <T> (@in_guaranteed T) -> @error any Error, normal bb2, error bb4
+
+bb2(%v : $()):
+  dealloc_stack %a : $*Builtin.Int32
+  %r = tuple ()
+  return %r : $()
+
+bb3(%error : @owned $any Error):
+  br bb5(%error : $any Error)
+
+bb4(%error2 : @owned $any Error):
+  br bb5(%error2 : $any Error)
+
+bb5(%error3 : @owned $any Error):
+  dealloc_stack %a : $*Builtin.Int32
+  throw %error3 : $any Error
+}

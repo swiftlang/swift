@@ -18,13 +18,14 @@
 #include "ImporterImpl.h"
 #include "SwiftDeclSynthesizer.h"
 #include "swift/AST/ASTContext.h"
+#include "swift/AST/Attr.h"
 #include "swift/AST/DiagnosticsClangImporter.h"
 #include "swift/AST/Expr.h"
 #include "swift/AST/ParameterList.h"
 #include "swift/AST/Stmt.h"
 #include "swift/AST/Types.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/PrettyStackTrace.h"
+#include "swift/Basic/Statistic.h"
 #include "swift/Basic/Unicode.h"
 #include "swift/ClangImporter/ClangModule.h"
 #include "clang/AST/ASTContext.h"
@@ -40,6 +41,40 @@
 using namespace swift;
 using namespace importer;
 
+static Type importMacroTypeOverride(ClangImporter::Implementation &Impl,
+                                    DeclContext *DC,
+                                    const clang::IdentifierInfo *II,
+                                    const clang::MacroInfo *macro,
+                                    ClangNode ClangN) {
+  if (!II)
+    return Type();
+
+  clang::Sema &S = Impl.getClangSema();
+  auto Info = S.ProcessAPINotes(ClangN.getOwningClangModule(), II,
+                                macro->getDefinitionLoc());
+  if (!Info || Info->getType().empty())
+    return Type();
+
+  if (!S.ParseTypeFromStringCallback)
+    return Type();
+
+  // Resolve the APINotes 'Type:' annotation. Parsing the C type string is left
+  // to Clang's parser (via ParseTypeFromStringCallback); we only trigger it.
+  auto Ty = S.ParseTypeFromStringCallback(Info->getType(), "<API Notes>",
+                                          macro->getDefinitionLoc());
+  if (!Ty.isUsable())
+    return Type();
+
+  clang::QualType QualTy = clang::Sema::GetTypeFromParser(Ty.get());
+  if (QualTy.isNull())
+    return Type();
+
+  return Impl.importTypeIgnoreIUO(
+      QualTy, ImportTypeKind::Value,
+      ImportDiagnosticAdder(Impl, macro, macro->getDefinitionLoc()),
+      isInSystemModule(DC), Bridgeability::None, ImportTypeAttrs());
+}
+
 template <typename T = clang::Expr>
 static const T *
 parseNumericLiteral(ClangImporter::Implementation &impl,
@@ -48,11 +83,6 @@ parseNumericLiteral(ClangImporter::Implementation &impl,
   if (result.isUsable())
     return dyn_cast<T>(result.get());
   return nullptr;
-}
-
-// FIXME: Duplicated from ImportDecl.cpp.
-static bool isInSystemModule(DeclContext *D) {
-  return cast<ClangModuleUnit>(D->getModuleScopeContext())->isSystemModule();
 }
 
 static std::optional<StringRef>
@@ -66,9 +96,29 @@ getTokenSpelling(ClangImporter::Implementation &impl, const clang::Token &tok) {
   return tokenSpelling;
 }
 
+static bool applyCIntegerCastExpr(llvm::APSInt &Value, clang::QualType Ty,
+                                  const clang::ASTContext &C) {
+  if (Ty.isNull() || !Ty->isIntegerType() || Ty->isBooleanType())
+    return false;
+
+  Value = Value.extOrTrunc(C.getIntWidth(Ty));
+  Value.setIsUnsigned(Ty->isUnsignedIntegerOrEnumerationType());
+  return true;
+}
+
+static bool importedSwiftTypeIsUnsigned(Type type, const ASTContext &ctx) {
+  auto nominal = type->getAnyNominal();
+  if (!nominal)
+    return false;
+  return nominal == ctx.getUIntDecl()   || nominal == ctx.getUInt8Decl()  ||
+         nominal == ctx.getUInt16Decl() || nominal == ctx.getUInt32Decl() ||
+         nominal == ctx.getUInt64Decl() || nominal == ctx.getUInt128Decl();
+}
+
 static ValueDecl *
 createMacroConstant(ClangImporter::Implementation &Impl,
                     const clang::MacroInfo *macro,
+                    const clang::IdentifierInfo *II,
                     Identifier name,
                     DeclContext *dc,
                     Type type,
@@ -76,6 +126,9 @@ createMacroConstant(ClangImporter::Implementation &Impl,
                     ConstantConvertKind convertKind,
                     bool isStatic,
                     ClangNode ClangN) {
+  if (Type T = importMacroTypeOverride(Impl, dc, II, macro, ClangN))
+    type = T;
+
   Impl.ImportedMacroConstants[macro] = {value, type};
   return SwiftDeclSynthesizer(Impl).createConstant(name, dc, type, value,
                                                    convertKind, isStatic,
@@ -85,6 +138,7 @@ createMacroConstant(ClangImporter::Implementation &Impl,
 static ValueDecl *importNumericLiteral(ClangImporter::Implementation &Impl,
                                        DeclContext *DC,
                                        const clang::MacroInfo *MI,
+                                       const clang::IdentifierInfo *II,
                                        Identifier name,
                                        const clang::Token *signTok,
                                        const clang::Token &tok,
@@ -144,6 +198,15 @@ static ValueDecl *importNumericLiteral(ClangImporter::Implementation &Impl,
           value.flipAllBits();
         }
       }
+      // Unsigned C types such as NSUInteger and size_t can be imported as the
+      // signed Swift type Int. Preserve the existing signed value in that case
+      // instead of producing an unsigned value that overflows the Swift type.
+      // Signed C casts must still be applied so an unsigned literal with its
+      // high bit set is interpreted using the destination's signedness.
+      if (castType.isNull() ||
+          !castType->isUnsignedIntegerOrEnumerationType() ||
+          importedSwiftTypeIsUnsigned(constantType, ctx))
+        applyCIntegerCastExpr(value, castType, Impl.getClangASTContext());
 
       // Make sure the destination type actually conforms to the builtin literal
       // protocol or is Bool before attempting to import, otherwise we'll crash
@@ -156,7 +219,7 @@ static ValueDecl *importNumericLiteral(ClangImporter::Implementation &Impl,
           !ctx.getIntBuiltinInitDecl(constantTyNominal)) {
         return nullptr;
       }
-      return createMacroConstant(Impl, MI, name, DC, constantType,
+      return createMacroConstant(Impl, MI, II, name, DC, constantType,
                                  clang::APValue(value),
                                  ConstantConvertKind::None,
                                  /*static*/ false, ClangN);
@@ -184,7 +247,7 @@ static ValueDecl *importNumericLiteral(ClangImporter::Implementation &Impl,
       if (!ctx.getFloatBuiltinInitDecl(constantTyNominal))
         return nullptr;
 
-      return createMacroConstant(Impl, MI, name, DC, constantType,
+      return createMacroConstant(Impl, MI, II, name, DC, constantType,
                                  clang::APValue(value),
                                  ConstantConvertKind::None,
                                  /*static*/ false, ClangN);
@@ -240,6 +303,7 @@ static ValueDecl *importStringLiteral(ClangImporter::Implementation &Impl,
 static ValueDecl *importLiteral(ClangImporter::Implementation &Impl,
                                 DeclContext *DC,
                                 const clang::MacroInfo *MI,
+                                const clang::IdentifierInfo *II,
                                 Identifier name,
                                 const clang::Token &tok,
                                 ClangNode ClangN,
@@ -247,7 +311,8 @@ static ValueDecl *importLiteral(ClangImporter::Implementation &Impl,
   switch (tok.getKind()) {
   case clang::tok::numeric_constant: {
     ValueDecl *importedNumericLiteral = importNumericLiteral(
-        Impl, DC, MI, name, /*signTok*/ nullptr, tok, ClangN, castType);
+        Impl, DC, MI, II, name, /*signTok*/ nullptr, tok, ClangN,
+        castType);
     if (!importedNumericLiteral) {
       Impl.addImportDiagnostic(
           &tok, Diagnostic(diag::macro_not_imported_invalid_numeric_literal),
@@ -387,7 +452,7 @@ getIntegerConstantForMacroToken(ClangImporter::Implementation &impl,
       macroNode = moduleMacro;
     }
     auto importedID = impl.getNameImporter().importMacroName(rawID, macroInfo);
-    (void)impl.importMacro(importedID, macroNode);
+    (void)impl.importMacro(importedID, macroNode, rawID);
 
     auto searcher = impl.ImportedMacroConstants.find(macroInfo);
     if (searcher == impl.ImportedMacroConstants.end()) {
@@ -437,19 +502,22 @@ ValueDecl *importDeclAlias(ClangImporter::Implementation &clang,
                                                    D->getLocation());
                        }, /*AllowsNSUIntegerAsInt*/true,
                        Bridgeability::None, { });
-  swift::Type GetterTy = FunctionType::get({}, Ty.getType(), ASTExtInfo{});
+  swift::Type GetterTy = FunctionType::get({}, {}, Ty.getType(), ASTExtInfo{});
   swift::Type SetterTy =
-      FunctionType::get({AnyFunctionType::Param(Ty.getType())},
-                        Ctx.TheEmptyTupleType, ASTExtInfo{});
+      FunctionType::get({AnyFunctionType::Param::bodyAccess(Ty.getType())},
+                        /* yields */ {}, Ctx.TheEmptyTupleType, ASTExtInfo{});
 
   /* Storage */
-  swift::VarDecl *V =
-      new (Ctx) VarDecl(/*IsStatic*/false, VarDecl::Introducer::Var,
-                        SourceLoc(), alias, DC);
+  auto *V = new (Ctx) VarDecl(/*isStatic=*/false, VarDecl::Introducer::Var,
+                              /*nameLoc=*/SourceLoc(), alias, DC);
+
   V->setAccess(swift::AccessLevel::Public);
   V->setInterfaceType(Ty.getType());
+
   V->addAttribute(new (Ctx) TransparentAttr(/*Implicit*/ true));
   V->addAttribute(new (Ctx) InlineAttr(InlineKind::AlwaysUnderscored));
+  V->addAttribute(new (Ctx) PreconcurrencyAttr(/*IsImplicit=*/true));
+  V->setSynthesized();
 
   /* Accessor */
   swift::AccessorDecl *G = nullptr;
@@ -471,8 +539,8 @@ ValueDecl *importDeclAlias(ClangImporter::Implementation &clang,
   }
 
   swift::AccessorDecl *S = nullptr;
-  if (isa<clang::VarDecl>(D) &&
-      !cast<clang::VarDecl>(D)->getType().isConstQualified()) {
+  if (const auto *Var = dyn_cast<clang::VarDecl>(D);
+      Var && !Var->getType().isConstQualified()) {
     S = AccessorDecl::createImplicit(Ctx, AccessorKind::Set, V, false, false,
                                      TypeLoc(), Ctx.TheEmptyTupleType, DC);
     S->setAccess(swift::AccessLevel::Public);
@@ -495,18 +563,16 @@ ValueDecl *importDeclAlias(ClangImporter::Implementation &clang,
                AbstractFunctionDecl::BodyKind::TypeChecked);
   }
 
-  /* Bind */
-  V->setImplInfo(S ? StorageImplInfo::getMutableComputed()
-                   : StorageImplInfo::getImmutableComputed());
-  V->setAccessors(SourceLoc(), S ? ArrayRef{G,S} : ArrayRef{G}, SourceLoc());
+  ClangImporter::Implementation::makeComputed(V, G, S);
 
   return V;
 }
-}
+} // namespace
 
 static ValueDecl *importMacro(ClangImporter::Implementation &impl,
                               llvm::SmallSet<StringRef, 4> &visitedMacros,
                               DeclContext *DC, Identifier name,
+                              const clang::IdentifierInfo *II,
                               const clang::MacroInfo *macro, ClangNode ClangN,
                               clang::QualType castType) {
   if (name.empty()) return nullptr;
@@ -603,7 +669,8 @@ static ValueDecl *importMacro(ClangImporter::Implementation &impl,
 
     // If it's a literal token, we might be able to translate the literal.
     if (tok.isLiteral()) {
-      return importLiteral(impl, DC, macro, name, tok, ClangN, castType);
+      return importLiteral(impl, DC, macro, II, name, tok, ClangN,
+                           castType);
     }
 
     if (tok.is(clang::tok::identifier)) {
@@ -637,8 +704,8 @@ static ValueDecl *importMacro(ClangImporter::Implementation &impl,
 
           // FIXME: This was clearly intended to pass the cast type down, but
           // doing so would be a behavior change.
-          return importMacro(impl, visitedMacros, DC, name, macroID, ClangN,
-                             /*castType*/ {});
+          return importMacro(impl, visitedMacros, DC, name, II, macroID,
+                             ClangN, /*castType*/ {});
         }
       }
 
@@ -667,7 +734,7 @@ static ValueDecl *importMacro(ClangImporter::Implementation &impl,
 
     if (isSignToken(first) && second.is(clang::tok::numeric_constant)) {
       ValueDecl *importedNumericLiteral = importNumericLiteral(
-          impl, DC, macro, name, &first, second, ClangN, castType);
+          impl, DC, macro, II, name, &first, second, ClangN, castType);
       if (!importedNumericLiteral) {
         impl.addImportDiagnostic(
             macro, Diagnostic(diag::macro_not_imported, name.str()),
@@ -866,7 +933,26 @@ static ValueDecl *importMacro(ClangImporter::Implementation &impl,
       return nullptr;
     }
 
-    return createMacroConstant(impl, macro, name, DC, resultSwiftType,
+    // Honor integer casts unless an unsigned C type is imported as a signed
+    // Swift type. In that case, preserve the signed value to avoid overflowing
+    // the Swift type (for example, (size_t)-1 imported as Int).
+    if (!castType.isNull() && castType->isIntegerType() &&
+        !castType->isBooleanType()) {
+      Type castSwiftType = impl.importTypeIgnoreIUO(
+          castType, ImportTypeKind::Value,
+          ImportDiagnosticAdder(impl, macro, macro->getDefinitionLoc()),
+          isInSystemModule(DC), Bridgeability::None, ImportTypeAttrs());
+      if (!castSwiftType)
+        return nullptr;
+      if (!castType->isUnsignedIntegerOrEnumerationType() ||
+          importedSwiftTypeIsUnsigned(castSwiftType, impl.SwiftContext)) {
+        applyCIntegerCastExpr(resultValue, castType, impl.getClangASTContext());
+        resultSwiftType = castSwiftType;
+      }
+    }
+
+    return createMacroConstant(impl, macro, II, name, DC,
+                               resultSwiftType,
                                clang::APValue(resultValue),
                                ConstantConvertKind::None,
                                /*isStatic=*/false, ClangN);
@@ -910,11 +996,19 @@ static ValueDecl *importMacro(ClangImporter::Implementation &impl,
   return nullptr;
 }
 
-ValueDecl *ClangImporter::Implementation::importMacro(Identifier name,
-                                                      ClangNode macroNode) {
+ValueDecl *ClangImporter::Implementation::importMacro(
+    Identifier name, ClangNode macroNode,
+    const clang::IdentifierInfo *II) {
   const clang::MacroInfo *macro = macroNode.getAsMacro();
   if (!macro)
     return nullptr;
+
+  if (!II) {
+    if (const auto *M = macroNode.getAsModuleMacro())
+      II = M->getName();
+    else
+      II = getClangPreprocessor().getIdentifierInfo(name.str());
+  }
 
   PrettyStackTraceStringAction stackRAII{"importing macro", name.str()};
 
@@ -927,8 +1021,11 @@ ValueDecl *ClangImporter::Implementation::importMacro(Identifier name,
   } else {
     // Check whether this macro has already been imported.
     for (const auto &entry : known->second) {
-      if (entry.first == macro)
+      if (entry.first == macro) {
+        if (auto *Stats = SwiftContext.Stats)
+          ++Stats->getFrontendCounters().ClangImportMacroCacheHit;
         return entry.second;
+      }
     }
 
     // Otherwise, check whether this macro is identical to a macro that has
@@ -940,6 +1037,8 @@ ValueDecl *ClangImporter::Implementation::importMacro(Identifier name,
       if (macro->isIdenticalTo(*entry.first, clangPP, true)) {
         ValueDecl *result = entry.second;
         known->second.push_back({macro, result});
+        if (auto *Stats = SwiftContext.Stats)
+          ++Stats->getFrontendCounters().ClangImportMacroCacheHit;
         return result;
       }
     }
@@ -948,17 +1047,21 @@ ValueDecl *ClangImporter::Implementation::importMacro(Identifier name,
     known->second.push_back({macro, nullptr});
   }
 
+  if (auto *Stats = SwiftContext.Stats)
+    ++Stats->getFrontendCounters().ClangImportMacroCacheMiss;
+
   startedImportingEntity();
 
   // We haven't tried to import this macro yet. Do so now, and cache the
   // result.
 
   DeclContext *DC;
-  if (const clang::Module *module =
-          importer::getClangOwningModule(macroNode, getClangASTContext())) {
+  const clang::Module *Module =
+      importer::getClangOwningModule(macroNode, getClangASTContext());
+  if (Module) {
     // Get the parent module because currently we don't model Clang submodules
     // in Swift.
-    DC = getWrapperForModule(module->getTopLevelModule());
+    DC = getWrapperForModule(Module->getTopLevelModule());
   } else {
     DC = ImportedHeaderUnit;
   }
@@ -966,7 +1069,7 @@ ValueDecl *ClangImporter::Implementation::importMacro(Identifier name,
   llvm::SmallSet<StringRef, 4> visitedMacros;
   visitedMacros.insert(name.str());
   auto valueDecl =
-      ::importMacro(*this, visitedMacros, DC, name, macro, macroNode,
+      ::importMacro(*this, visitedMacros, DC, name, II, macro, macroNode,
                     /*castType*/ {});
 
   // Update the entry for the value we just imported.
@@ -981,6 +1084,27 @@ ValueDecl *ClangImporter::Implementation::importMacro(Identifier name,
     assert(entryIter != llvm::reverse(ImportedMacros[name]).end() &&
            "placeholder not found");
     entryIter->second = valueDecl;
+
+    // If APINotes renamed this macro and we imported it under its original C
+    // name, mark this declaration as unavailable and redirect to the Swift
+    // name, mirroring how renamed Clang declarations are imported. The Swift
+    // name is whatever importMacroName resolves for the original identifier; if
+    // it differs from the name we imported under, this is the renamed-from C
+    // name.
+    Identifier invalid;
+    Identifier imported =
+        getNameImporter().importMacroName(II, macro, Module, &invalid);
+    if (!invalid.empty()) {
+      diagnose(HeaderLoc(macro->getDefinitionLoc()),
+               diag::invalid_swift_name_for_decl, invalid.str(), valueDecl);
+    } else if (!imported.empty() && imported != name) {
+      ASTContext &AST = valueDecl->getASTContext();
+      auto Renamed = AST.AllocateCopy(imported.str());
+      auto Attr =
+          AvailableAttr::createUnavailableInSwift(AST, /*Message=*/StringRef(),
+                                                  Renamed);
+      valueDecl->addAttribute(Attr);
+    }
   }
 
   return valueDecl;

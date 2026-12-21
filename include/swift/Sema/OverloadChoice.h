@@ -18,11 +18,9 @@
 #ifndef SWIFT_SEMA_OVERLOADCHOICE_H
 #define SWIFT_SEMA_OVERLOADCHOICE_H
 
-#include "swift/AST/AvailabilityRange.h"
 #include "swift/AST/FunctionRefInfo.h"
 #include "swift/AST/Types.h"
 #include "llvm/ADT/PointerIntPair.h"
-#include "llvm/Support/ErrorHandling.h"
 
 namespace swift {
 
@@ -221,7 +219,7 @@ public:
   }
 
   /// Retrieve an overload choice for a declaration that was found via
-  /// dynamic member lookup. The `ValueDecl` is a `subscript(dynamicMember:)`
+  /// dynamic member lookup. The `ValueDecl` is a `subscript(dynamicMember:...)`
   /// method.
   static OverloadChoice getDynamicMemberLookup(Type base, ValueDecl *value,
                                                Identifier name,
@@ -280,6 +278,7 @@ public:
     case OverloadChoiceKind::KeyPathApplication:
       return false;
     }
+    llvm_unreachable("covered switch");
   }
 
   /// Determine whether this choice is for a declaration.

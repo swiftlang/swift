@@ -1,10 +1,9 @@
-// RUN: %target-swift-frontend-typecheck -verify -verify-ignore-unrelated -target %target-swift-5.1-abi-triple %s -package-name myPkg -enable-experimental-feature BorrowAndMutateAccessors -enable-experimental-feature CoroutineAccessors
-// RUN: %target-swift-frontend-typecheck -enable-testing -verify -verify-ignore-unrelated -target %target-swift-5.1-abi-triple %s -package-name myPkg -enable-experimental-feature BorrowAndMutateAccessors -enable-experimental-feature CoroutineAccessors
+// RUN: %target-swift-frontend-typecheck -verify -verify-ignore-unrelated -target %target-swift-5.1-abi-triple %s -package-name myPkg -enable-experimental-feature CoroutineAccessors
+// RUN: %target-swift-frontend-typecheck -enable-testing -verify -verify-ignore-unrelated -target %target-swift-5.1-abi-triple %s -package-name myPkg -enable-experimental-feature CoroutineAccessors
 
 // Swift.AdditiveArithmetic:3:17: note: cannot yet register derivative default implementation for protocol requirements
 
 // REQUIRES: swift_feature_CoroutineAccessors
-// REQUIRES: swift_feature_BorrowAndMutateAccessors
 
 import _Differentiation
 
@@ -249,15 +248,14 @@ extension StaticMethod {
 // Test instance methods.
 
 protocol InstanceMethod: Differentiable {
+  // expected-note @+1 {{'foo' declared here}}
   func foo(_ x: Self) -> Self
+  // expected-note @+1 {{'generic' declared here}}
   func generic<T: Differentiable>(_ x: T) -> Self
 }
 
 extension InstanceMethod {
-  // expected-note @+1 {{'foo' defined here}}
   func foo(_ x: Self) -> Self { x }
-
-  // expected-note @+1 {{'generic' defined here}}
   func generic<T: Differentiable>(_ x: T) -> Self { self }
 }
 
@@ -438,21 +436,21 @@ extension Struct {
   }
   // The `@derivative(of:)` annotations below specify
   // .`yielding borrow` and .`yielding mutate`
-  // expected-note @+2 {{cannot register derivative for yielding borrow accessor}}
-  // expected-note @+1 {{cannot register derivative for yielding mutate accessor}}
+  // expected-cparser-note @+2 {{cannot register derivative for yielding borrow accessor}}
+  // expected-cparser-note @+1 {{cannot register derivative for yielding mutate accessor}}
   var computedProperty2: T {
     yielding borrow { yield x }
     yielding mutate { yield &x }
   }
   // The `@derivative(of:)` annotations below specify .borrow and .mutate
-  // expected-note @+2 {{cannot register derivative for yielding borrow accessor}}
-  // expected-note @+1 {{cannot register derivative for yielding mutate accessor}}
+  // expected-cparser-note @+2 {{cannot register derivative for yielding borrow accessor}}
+  // expected-cparser-note @+1 {{cannot register derivative for yielding mutate accessor}}
   var computedProperty2a: T {
     yielding borrow { yield x }
     yielding mutate { yield &x }
   }
-  // expected-note @+2 {{cannot register derivative for borrow accessor}}
-  // expected-note @+1 {{cannot register derivative for mutate accessor}}
+  // expected-cparser-note @+2 {{cannot register derivative for borrow accessor}}
+  // expected-cparser-note @+1 {{cannot register derivative for mutate accessor}}
   var computedProperty3: T {
     borrow { return x }
     mutate { return &x }
@@ -484,7 +482,7 @@ extension Struct where T: Differentiable & AdditiveArithmetic {
     fatalError()
   }
 
-  // expected-error @+1 {{referenced declaration 'computedProperty2' could not be resolved}}
+  // expected-cparser-error @+1 {{referenced declaration 'computedProperty2' could not be resolved}} expected-astgen-error@+1 {{cannot find type 'computedProperty2' in scope}}
   @derivative(of: computedProperty2.`yielding borrow`)
   mutating func vjpPropertyYieldingBorrow(_ newValue: T) -> (
     value: (), pullback: (inout TangentVector) -> T.TangentVector
@@ -493,7 +491,7 @@ extension Struct where T: Differentiable & AdditiveArithmetic {
   }
 
 
-  // expected-error @+1 {{referenced declaration 'computedProperty2' could not be resolved}}
+  // expected-cparser-error @+1 {{referenced declaration 'computedProperty2' could not be resolved}} expected-astgen-error@+1 {{cannot find type 'computedProperty2' in scope}}
   @derivative(of: computedProperty2.`yielding mutate`)
   mutating func vjpPropertyYieldingMutate(_ newValue: T) -> (
     value: (), pullback: (inout TangentVector) -> T.TangentVector
@@ -502,7 +500,7 @@ extension Struct where T: Differentiable & AdditiveArithmetic {
   }
 
   // We can match `.borrow` or `.mutate` to a yielding borrow or mutate
-  // expected-error @+1 {{referenced declaration 'computedProperty2a' could not be resolved}}
+  // expected-cparser-error @+1 {{referenced declaration 'computedProperty2a' could not be resolved}} expected-astgen-error@+1 {{cannot find type 'computedProperty2a' in scope}}
   @derivative(of: computedProperty2a.borrow)
   mutating func vjpProperty2Borrow(_ newValue: T) -> (
     value: (), pullback: (inout TangentVector) -> T.TangentVector
@@ -511,7 +509,7 @@ extension Struct where T: Differentiable & AdditiveArithmetic {
   }
 
   // We can match `.borrow` or `.mutate` to a yielding borrow or mutate
-  // expected-error @+1 {{referenced declaration 'computedProperty2a' could not be resolved}}
+  // expected-cparser-error @+1 {{referenced declaration 'computedProperty2a' could not be resolved}} expected-astgen-error@+1 {{cannot find type 'computedProperty2a' in scope}}
   @derivative(of: computedProperty2a.mutate)
   mutating func vjpProperty2Mutate(_ newValue: T) -> (
     value: (), pullback: (inout TangentVector) -> T.TangentVector
@@ -519,7 +517,7 @@ extension Struct where T: Differentiable & AdditiveArithmetic {
     fatalError()
   }
 
-  // expected-error @+1 {{referenced declaration 'computedProperty3' could not be resolved}}
+  // expected-cparser-error @+1 {{referenced declaration 'computedProperty3' could not be resolved}} expected-astgen-error@+1 {{cannot find type 'computedProperty3' in scope}}
   @derivative(of: computedProperty3.borrow)
   mutating func vjpPropertyBorrow(_ newValue: T) -> (
     value: (), pullback: (inout TangentVector) -> T.TangentVector
@@ -527,7 +525,7 @@ extension Struct where T: Differentiable & AdditiveArithmetic {
     fatalError()
   }
 
-  // expected-error @+1 {{referenced declaration 'computedProperty3' could not be resolved}}
+  // expected-cparser-error @+1 {{referenced declaration 'computedProperty3' could not be resolved}} expected-astgen-error@+1 {{cannot find type 'computedProperty3' in scope}}
   @derivative(of: computedProperty3.mutate)
   mutating func vjpPropertyMutate(_ newValue: T) -> (
     value: (), pullback: (inout TangentVector) -> T.TangentVector
@@ -805,17 +803,23 @@ extension HasStoredProperty {
   }
 }
 
-// Test derivative registration for protocol requirements. Currently unsupported.
-// TODO(TF-982): Lift this restriction and add proper support.
-
+// Test derivative registration for protocol requirements.
 protocol ProtocolRequirementDerivative {
-  // expected-note @+1 {{cannot yet register derivative default implementation for protocol requirements}}
   func requirement(_ x: Float) -> Float
+  func requirementWithDefault(_ x: Float) -> Float
 }
 extension ProtocolRequirementDerivative {
-  // expected-error @+1 {{referenced declaration 'requirement' could not be resolved}}
+  func requirementWithDefault(_ x: Float) -> Float {
+    fatalError()
+  }
+}
+extension ProtocolRequirementDerivative {
   @derivative(of: requirement)
   func vjpRequirement(_ x: Float) -> (value: Float, pullback: (Float) -> Float) {
+    fatalError()
+  }
+  @derivative(of: requirementWithDefault)
+  func vjpRequirementWithDefault(_ x: Float) -> (value: Float, pullback: (Float) -> Float) {
     fatalError()
   }
 }
@@ -1049,7 +1053,8 @@ extension Differentiable where Self: AdditiveArithmetic {
 
 extension AdditiveArithmetic
 where Self: Differentiable, Self == Self.TangentVector {
-  // expected-error @+1 {{referenced declaration '+' could not be resolved}}
+  // expected-error @+2 {{unexpected derivative function declaration; '+' requires the derivative function 'vjpPlusInstanceMethod(x:y:)' to be a 'static' method}}
+  // expected-note @+2 {{make derivative function 'vjpPlusInstanceMethod(x:y:)' a 'static' method}}
   @derivative(of: +)
   func vjpPlusInstanceMethod(x: Self, y: Self) -> (
     value: Self, pullback: (Self) -> (Self, Self)
@@ -1073,12 +1078,9 @@ extension HasADefaultImplementation {
 
 // Test default derivatives of requirements.
 protocol HasADefaultDerivative {
-  // expected-note @+1 {{cannot yet register derivative default implementation for protocol requirements}}
   func req(_ x: Float) -> Float
 }
 extension HasADefaultDerivative {
-  // TODO(TF-982): Support default derivatives for protocol requirements.
-  // expected-error @+1 {{referenced declaration 'req' could not be resolved}}
   @derivative(of: req)
   func vjpReq(_ x: Float) -> (value: Float, pullback: (Float) -> Float) {
     (x, { 10 * $0 })

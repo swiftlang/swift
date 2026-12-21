@@ -21,16 +21,17 @@
 #include "swift/AST/AvailabilityScope.h"
 #include "swift/AST/DiagnosticsFrontend.h"
 #include "swift/AST/DiagnosticsSema.h"
-#include "swift/AST/FileSystem.h"
 #include "swift/AST/Module.h"
 #include "swift/AST/ModuleDependencies.h"
 #include "swift/AST/PluginLoader.h"
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/Basic/Assertions.h"
+#include "swift/Basic/CodeGenerationModel.h"
 #include "swift/Basic/FileTypes.h"
 #include "swift/Basic/Platform.h"
 #include "swift/Basic/SourceManager.h"
 #include "swift/Basic/Statistic.h"
+#include "swift/Basic/Version.h"
 #include "swift/DependencyScan/ModuleDependencyScanner.h"
 #include "swift/Frontend/CachingUtils.h"
 #include "swift/Frontend/CompileJobCacheKey.h"
@@ -39,12 +40,12 @@
 #include "swift/SIL/SILModule.h"
 #include "swift/SILOptimizer/PassManager/Passes.h"
 #include "swift/SILOptimizer/Utils/Generics.h"
-#include "swift/Serialization/ScanningLoaders.h"
 #include "swift/Serialization/SerializationOptions.h"
 #include "swift/Serialization/SerializedModuleLoader.h"
 #include "swift/Strings.h"
 #include "swift/Subsystems.h"
 #include "clang/AST/ASTContext.h"
+#include "clang/Frontend/CompilerInstance.h"
 #include "llvm/ADT/Hashing.h"
 #include "llvm/ADT/IntrusiveRefCntPtr.h"
 #include "llvm/ADT/SmallVector.h"
@@ -56,7 +57,7 @@
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/Process.h"
-#include "llvm/Support/ThreadPool.h"
+#include "llvm/Support/SandboxingFileSystem.h"
 #include "llvm/Support/VirtualOutputBackends.h"
 #include "llvm/TargetParser/Triple.h"
 #include <llvm/ADT/StringExtras.h>
@@ -64,6 +65,9 @@
 using namespace swift;
 
 CompilerInstance::CompilerInstance() = default;
+CompilerInstance::CompilerInstance(
+    llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> FS)
+    : SourceMgr(std::move(FS)) {}
 CompilerInstance::~CompilerInstance() = default;
 
 std::string CompilerInvocation::getPCHHash() const {
@@ -77,21 +81,6 @@ std::string CompilerInvocation::getPCHHash() const {
                            SILOpts.getPCHHashComponents(),
                            IRGenOpts.getPCHHashComponents(),
                            CASOpts.getPCHHashComponents());
-
-  return llvm::toString(llvm::APInt(64, Code), 36, /*Signed=*/false);
-}
-
-std::string CompilerInvocation::getModuleScanningHash() const {
-  using llvm::hash_combine;
-
-  auto Code = hash_combine(LangOpts.getModuleScanningHashComponents(),
-                           FrontendOpts.getModuleScanningHashComponents(),
-                           ClangImporterOpts.getModuleScanningHashComponents(),
-                           SearchPathOpts.getModuleScanningHashComponents(),
-                           DiagnosticOpts.getModuleScanningHashComponents(),
-                           SILOpts.getModuleScanningHashComponents(),
-                           IRGenOpts.getModuleScanningHashComponents(),
-                           CASOpts.getModuleScanningHashComponents());
 
   return llvm::toString(llvm::APInt(64, Code), 36, /*Signed=*/false);
 }
@@ -144,7 +133,12 @@ std::string CompilerInvocation::getConstValuesFilePathForPrimary(
 std::string
 CompilerInvocation::getSerializedDiagnosticsPathForAtMostOnePrimary() const {
   return getPrimarySpecificPathsForAtMostOnePrimary()
-      .SupplementaryOutputs.SerializedDiagnosticsPath;
+      .SupplementaryOutputs.LLVMBitcodeDiagnosticsPath;
+}
+std::string
+CompilerInvocation::getSARIFDiagnosticsPathForAtMostOnePrimary() const {
+  return getPrimarySpecificPathsForAtMostOnePrimary()
+      .SupplementaryOutputs.SARIFDiagnosticsPath;
 }
 std::string CompilerInvocation::getTBDPathForWholeModule() const {
   assert(getFrontendOptions().InputsAndOutputs.isWholeModule() &&
@@ -189,7 +183,8 @@ std::string CompilerInvocation::getAPIDescriptorPathForWholeModule() const {
 }
 
 SerializationOptions CompilerInvocation::computeSerializationOptions(
-    const SupplementaryOutputPaths &outs, const ModuleDecl *module) const {
+    const SupplementaryOutputPaths &outs, const ModuleDecl *module,
+    llvm::vfs::FileSystem &FS) const {
   const FrontendOptions &opts = getFrontendOptions();
 
   SerializationOptions serializationOpts;
@@ -213,12 +208,13 @@ SerializationOptions CompilerInvocation::computeSerializationOptions(
   serializationOpts.PublicDependentLibraries =
       getIRGenOptions().PublicLinkLibraries;
   serializationOpts.SDKName = getLangOptions().SDKName;
-  serializationOpts.SDKVersion = swift::getSDKBuildVersion(
-                                          getSearchPathOptions().getSDKPath());
+  serializationOpts.SDKVersion =
+      swift::getSDKBuildVersion(getSearchPathOptions().getSDKPath(), FS);
   serializationOpts.ABIDescriptorPath = outs.ABIDescriptorOutputPath.c_str();
   serializationOpts.emptyABIDescriptor = opts.emptyABIDescriptor;
 
-  if (!getIRGenOptions().ForceLoadSymbolName.empty())
+  if (!getIRGenOptions().ForceLoadSymbolName.empty() &&
+      !getIRGenOptions().DisableForceLoadSymbols)
     serializationOpts.AutolinkForceLoad = true;
 
   // Options contain information about the developer's computer,
@@ -227,6 +223,11 @@ SerializationOptions CompilerInvocation::computeSerializationOptions(
   serializationOpts.SerializeOptionsForDebugging =
       opts.SerializeOptionsForDebugging.value_or(
           !module->isExternallyConsumed());
+
+  serializationOpts.PrefixMapSourceInfo = opts.PrefixMapSourceInfo;
+  if (opts.PrefixMapSourceInfo) {
+    serializationOpts.SourceInfoPrefixMap = getIRGenOptions().FilePrefixMap;
+  }
 
   serializationOpts.PathObfuscator = opts.serializedPathObfuscator;
   if (serializationOpts.SerializeOptionsForDebugging &&
@@ -275,9 +276,7 @@ SerializationOptions CompilerInvocation::computeSerializationOptions(
   // This is important to get diagnostics for errors which are located in imported modules.
   // Such errors can sometimes only be detected when building the client module, because
   // the error can be in a generic function which is specialized in the client module.
-  if (serializationOpts.EmbeddedSwiftModule &&
-      // Except for the stdlib core. We don't want to get error locations inside stdlib internals.
-      !getParseStdlib()) {
+  if (serializationOpts.EmbeddedSwiftModule) {
     serializationOpts.SerializeDebugInfoSIL = true;
   }
 
@@ -285,23 +284,64 @@ SerializationOptions CompilerInvocation::computeSerializationOptions(
       getLangOptions().SkipNonExportableDecls;
 
   serializationOpts.SkipImplementationOnlyDecls =
-      getLangOptions().hasFeature(Feature::CheckImplementationOnly);
+      getLangOptions().hasFeature(Feature::CheckImplementationOnlyStrict) &&
+      !::getenv("SWIFT_DISABLE_IMPLICIT_CHECK_IMPLEMENTATION_ONLY");
 
   serializationOpts.ExplicitModuleBuild = FrontendOpts.DisableImplicitModules;
 
   serializationOpts.EnableSerializationRemarks =
       getLangOptions().EnableModuleSerializationRemarks;
+  serializationOpts.IRGenOpts = &getIRGenOptions();
+  serializationOpts.EnableHiddenTypeLayoutSerializationRemarks =
+      getLangOptions().EnableHiddenTypeLayoutSerializationRemarks;
 
   return serializationOpts;
+}
+
+std::string CompilerInstance::getModuleScanningHash() const {
+  using llvm::hash_combine;
+
+  // The compiler version is folded into the hash so that swapping the
+  // swift-frontend binary forces the serialized scanner cache to be
+  // discarded. Without this, a Clang module's contextHash can shift
+  // (for example because ClangImporter injects -D__SWIFT_COMPILER_VERSION
+  // into every Clang invocation), causing the live scan to produce a new
+  // variant of a module already in the loaded cache.
+  static const char *forcedDependencyScanVersion =
+      ::getenv("SWIFT_DEBUG_FORCE_DEPENDENCY_SCAN_VERSION");
+  std::string compilerVersion = forcedDependencyScanVersion
+                                    ? std::string(forcedDependencyScanVersion)
+                                    : version::getSwiftFullVersion();
+
+  // Include ImplicitModulesValidationKeys to invalidate the serialized scanner
+  // cache when they change.
+  const auto &clangValidationKeys = getASTContext()
+                                        .getClangModuleLoader()
+                                        ->getClangInstance()
+                                        .getHeaderSearchOpts()
+                                        .ImplicitModulesValidationKeys;
+
+  auto Code = hash_combine(
+      compilerVersion,
+      Invocation.getLangOptions().getModuleScanningHashComponents(),
+      Invocation.getFrontendOptions().getModuleScanningHashComponents(),
+      Invocation.getClangImporterOptions().getModuleScanningHashComponents(),
+      Invocation.getSearchPathOptions().getModuleScanningHashComponents(),
+      Invocation.getDiagnosticOptions().getModuleScanningHashComponents(),
+      Invocation.getSILOptions().getModuleScanningHashComponents(),
+      Invocation.getIRGenOptions().getModuleScanningHashComponents(),
+      Invocation.getCASOptions().getModuleScanningHashComponents(),
+      llvm::hash_combine_range(clangValidationKeys.begin(),
+                               clangValidationKeys.end()));
+
+  return llvm::toString(llvm::APInt(64, Code), 36, /*Signed=*/false);
 }
 
 Lowering::TypeConverter &CompilerInstance::getSILTypes() {
   if (auto *tc = TheSILTypes.get())
     return *tc;
 
-  auto *tc = new Lowering::TypeConverter(
-      *getMainModule(),
-      /*loweredAddresses=*/!Context->SILOpts.EnableSILOpaqueValues);
+  auto *tc = new Lowering::TypeConverter(*getMainModule());
   TheSILTypes.reset(tc);
   return *tc;
 }
@@ -338,7 +378,7 @@ bool CompilerInstance::setUpASTContextIfNeeded() {
       Invocation.getSILOptions(), Invocation.getSearchPathOptions(),
       Invocation.getClangImporterOptions(), Invocation.getSymbolGraphOptions(),
       Invocation.getCASOptions(), Invocation.getSerializationOptions(),
-      SourceMgr, Diagnostics, Invocation.getSDKInfo(), OutputBackend));
+      SourceMgr, Diagnostics, OutputBackend));
   if (!Invocation.getFrontendOptions().ModuleAliasMap.empty())
     Context->setModuleAliases(Invocation.getFrontendOptions().ModuleAliasMap);
 
@@ -395,8 +435,9 @@ void CompilerInstance::setupStatsReporter() {
   };
 
   auto getClangSourceManager = [](ASTContext &Ctx) -> clang::SourceManager * {
-    if (auto *clangImporter = static_cast<ClangImporter *>(
-            Ctx.getClangModuleLoader())) {
+    if (auto *clangImporter =
+            static_cast<ClangImporter *>(Ctx.getClangModuleLoader());
+        clangImporter && clangImporter->getClangInstance().hasASTContext()) {
       return &clangImporter->getClangASTContext().getSourceManager();
     }
     return nullptr;
@@ -421,7 +462,8 @@ void CompilerInstance::setupStatsReporter() {
       Invoke.getFrontendOptions().TraceStats,
       Invoke.getFrontendOptions().ProfileEvents,
       Invoke.getFrontendOptions().ProfileEntities,
-      Invoke.getFrontendOptions().PrintZeroStats);
+      Invoke.getFrontendOptions().PrintZeroStats,
+      Invoke.getFrontendOptions().IncrementalBuildStats);
   // Hand the stats reporter down to the ASTContext so the rest of the compiler
   // can use it.
   getASTContext().setStatsReporter(Reporter.get());
@@ -438,7 +480,8 @@ bool CompilerInstance::setupDiagnosticVerifierIfNeeded() {
         SourceMgr, InputSourceCodeBufferIDs, diagOpts.AdditionalVerifierFiles,
         diagOpts.VerifyMode == DiagnosticOptions::VerifyAndApplyFixes,
         diagOpts.VerifyIgnoreUnknown, diagOpts.VerifyIgnoreUnrelated,
-        diagOpts.VerifyIgnoreMacroLocationNote, diagOpts.UseColor,
+        diagOpts.VerifyIgnoreMacroLocationNote, diagOpts.VerifyChildNotes,
+        diagOpts.UseColor,
         diagOpts.AdditionalDiagnosticVerifierPrefixes);
 
     addDiagnosticConsumer(DiagVerifier.get());
@@ -472,26 +515,35 @@ void CompilerInstance::setupDependencyTrackerIfNeeded() {
   DepTracker = std::make_unique<DependencyTracker>(*collectionMode);
 }
 
-bool CompilerInstance::setupCASIfNeeded(ArrayRef<const char *> Args) {
+bool CompilerInstance::setupCASIfNeeded() {
   if (!getInvocation().requiresCAS())
     return false;
 
-  const auto &Opts = getInvocation().getCASOptions();
-  if (Opts.CASOpts.CASPath.empty() && Opts.CASOpts.PluginPath.empty()) {
-    Diagnostics.diagnose(SourceLoc(), diag::error_cas_initialization,
-                         "no CAS options provided");
-    return true;
+  if (!CAS) {
+    const auto &Opts = getInvocation().getCASOptions();
+    if (Opts.Config.CASPath.empty() && Opts.Config.PluginPath.empty()) {
+      Diagnostics.diagnose(SourceLoc(), diag::error_cas_initialization,
+                           "no CAS options provided");
+      return true;
+    }
+    auto MaybeDB = Opts.Config.createDatabases();
+    if (!MaybeDB) {
+      Diagnostics.diagnose(SourceLoc(), diag::error_cas_initialization,
+                           toString(MaybeDB.takeError()));
+      return true;
+    }
+    std::tie(CAS, ResultCache) = *MaybeDB;
   }
-  auto MaybeDB = Opts.CASOpts.getOrCreateDatabases();
-  if (!MaybeDB) {
-    Diagnostics.diagnose(SourceLoc(), diag::error_cas_initialization,
-                         toString(MaybeDB.takeError()));
-    return true;
-  }
-  std::tie(CAS, ResultCache) = *MaybeDB;
+  return false;
+}
+
+bool CompilerInstance::setupCompileJobBaseKeyIfNeeded(
+    ArrayRef<const char *> Args) {
+  if (!getInvocation().requiresCAS())
+    return false;
 
   // create baseline key.
-  auto BaseKey = createCompileJobBaseCacheKey(*CAS, Args);
+  auto BaseKey = createCompileJobBaseCacheKey(*CAS, Args, BaseFS);
   if (!BaseKey) {
     Diagnostics.diagnose(SourceLoc(), diag::error_cas,
                          "creating base cache key",
@@ -510,36 +562,17 @@ void CompilerInstance::setupOutputBackend() {
   OutputBackend =
       llvm::makeIntrusiveRefCnt<llvm::vfs::OnDiskOutputBackend>();
 
-  // Mirror the output into CAS.
+  // Store the outputs into CAS. The CAS backend also writes them on disk, by
+  // exporting them from the CAS.
   if (supportCaching()) {
-    auto &InAndOuts = Invocation.getFrontendOptions().InputsAndOutputs;
     CASOutputBackend = createSwiftCachingOutputBackend(
-        *CAS, *ResultCache, *CompileJobBaseKey, InAndOuts,
+        *CAS, *ResultCache, *CompileJobBaseKey,
+        Invocation.getFrontendOptions().InputsAndOutputs,
         Invocation.getFrontendOptions(),
-        Invocation.getFrontendOptions().RequestedAction);
-
-    if (Invocation.getIRGenOptions().UseCASBackend) {
-      auto OutputFiles = InAndOuts.copyOutputFilenames();
-      std::unordered_set<std::string> OutputFileSet(
-          std::make_move_iterator(OutputFiles.begin()),
-          std::make_move_iterator(OutputFiles.end()));
-      // Filter the object file output if MCCAS is enabled, we do not want to
-      // store the object file itself, but store the MCCAS CASID instead.
-      auto FilterBackend = llvm::vfs::makeFilteringOutputBackend(
-          CASOutputBackend,
-          [&, OutputFileSet](StringRef Path,
-                             std::optional<llvm::vfs::OutputConfig> Config) {
-            if (InAndOuts.getPrincipalOutputType() != file_types::ID::TY_Object)
-              return true;
-            return !(OutputFileSet.find(Path.str()) != OutputFileSet.end());
-          });
-      OutputBackend =
-          llvm::vfs::makeMirroringOutputBackend(OutputBackend, FilterBackend);
-      return;
-    }
-
-    OutputBackend =
-        llvm::vfs::makeMirroringOutputBackend(OutputBackend, CASOutputBackend);
+        Invocation.getFrontendOptions().RequestedAction,
+        Invocation.getCASOptions().WriteOutputHashXAttr,
+        Invocation.getIRGenOptions().UseCASBackend);
+    OutputBackend = CASOutputBackend;
   }
 
   // Setup verification backend.
@@ -565,14 +598,14 @@ void CompilerInstance::setupCachingDiagnosticsProcessorIfNeeded() {
 bool CompilerInstance::setup(const CompilerInvocation &Invoke,
                              std::string &Error, ArrayRef<const char *> Args) {
   Invocation = Invoke;
+  BaseFS = SourceMgr.getFileSystem();
 
-  if (setupCASIfNeeded(Args)) {
+  if (setupCASIfNeeded()) {
     Error = "Setting up CAS failed";
     return true;
   }
 
   setupDependencyTrackerIfNeeded();
-  setupOutputBackend();
 
   // If initializing the overlay file system fails there's no sense in
   // continuing because the compiler will read the wrong files.
@@ -580,6 +613,14 @@ bool CompilerInstance::setup(const CompilerInvocation &Invoke,
     Error = "Setting up virtual file system overlays failed";
     return true;
   }
+
+  // Compute the cache key after the CAS file system is set up so that a
+  // missing include tree is diagnosed with a better error message first.
+  if (setupCompileJobBaseKeyIfNeeded(Args)) {
+    Error = "Setting up compile job cache key failed";
+    return true;
+  }
+  setupOutputBackend();
   setUpLLVMArguments();
   setUpDiagnosticOptions();
 
@@ -590,6 +631,11 @@ bool CompilerInstance::setup(const CompilerInvocation &Invoke,
     return true;
   }
 
+  if (setupDiagnosticVerifierIfNeeded()) {
+    Error = "Setting up diagnostics verifier failed";
+    return true;
+  }
+
   if (setUpASTContextIfNeeded()) {
     Error = "Setting up ASTContext failed";
     return true;
@@ -597,11 +643,6 @@ bool CompilerInstance::setup(const CompilerInvocation &Invoke,
 
   if (hasASTContext()) {
     setupStatsReporter();
-  }
-
-  if (setupDiagnosticVerifierIfNeeded()) {
-    Error = "Setting up diagnostics verifier failed";
-    return true;
   }
 
   // Setup caching diagnostics processor. It should be setup after all other
@@ -633,13 +674,22 @@ bool CompilerInstance::setup(const CompilerInvocation &Invoke,
 
 bool CompilerInstance::setupForReplay(const CompilerInvocation &Invoke,
                                       std::string &Error,
-                                      ArrayRef<const char *> Args) {
+                                      ArrayRef<const char *> Args,
+                                      std::shared_ptr<llvm::cas::ObjectStore> CAS,
+                                      std::shared_ptr<llvm::cas::ActionCache> Cache) {
   // This is the fast path for setup an instance for replay but cannot run
   // regular compilation.
   Invocation = Invoke;
+  BaseFS = SourceMgr.getFileSystem();
 
-  if (setupCASIfNeeded(Args)) {
+  setSharedCASInstances(CAS, Cache);
+  if (setupCASIfNeeded()) {
     Error = "Setting up CAS failed";
+    return true;
+  }
+
+  if (setupCompileJobBaseKeyIfNeeded(Args)) {
+    Error = "Setting up compile job cache key failed";
     return true;
   }
 
@@ -655,6 +705,51 @@ bool CompilerInstance::setUpVirtualFileSystemOverlays() {
           Invocation.getFrontendOptions().RequestedAction)) {
     Diagnostics.diagnose(SourceLoc(), diag::error_caching_no_cas_fs);
     return true;
+  }
+
+  if (!CASOpts.DepscanCASFileSystemRootID.empty() &&
+      Invocation.getFrontendOptions().RequestedAction ==
+          FrontendOptions::ActionType::ScanDependencies) {
+    if (CASOpts.requireCASFS()) {
+      Diagnostics.diagnose(
+          SourceLoc(), diag::error_option_incompatible, "-scanner-cas-fs",
+          "-clang-include-tree-root | -clang-include-tree-filelist | "
+          "-input-file-key | -bridging-header-pch-key");
+      return true;
+    }
+
+    auto reportError = [&](llvm::Error E) -> bool {
+      Diagnostics.diagnose(SourceLoc(), diag::error_cas_fs_creation,
+                           toString(std::move(E)));
+      return true;
+    };
+
+    auto ID = CAS->parseID(CASOpts.DepscanCASFileSystemRootID);
+    if (!ID)
+      return reportError(ID.takeError());
+    auto CASFS = llvm::cas::createCASFileSystem(CAS, *ID);
+    if (!CASFS)
+      return reportError(CASFS.takeError());
+
+    if (!CASOpts.CASFSEscapePaths.empty()) {
+      SmallVector<StringRef, 4> EscapePaths;
+      for (const auto &Path : CASOpts.CASFSEscapePaths) {
+        EscapePaths.push_back(Path);
+      }
+      auto SandboxFS = llvm::vfs::createSandboxingFileSystem(
+          SourceMgr.getFileSystem(), EscapePaths);
+      if (!SandboxFS) {
+        Diagnostics.diagnose(SourceLoc(), diag::error_cas_fs_creation,
+                             toString(SandboxFS.takeError()));
+        return true;
+      }
+      auto OverlayFS = llvm::makeIntrusiveRefCnt<llvm::vfs::OverlayFileSystem>(
+          std::move(*CASFS));
+      OverlayFS->pushOverlay(std::move(*SandboxFS));
+      SourceMgr.setFileSystem(std::move(OverlayFS));
+    } else {
+      SourceMgr.setFileSystem(std::move(*CASFS));
+    }
   }
 
   if (Invocation.getCASOptions().requireCASFS()) {
@@ -676,16 +771,23 @@ bool CompilerInstance::setUpVirtualFileSystemOverlays() {
     const auto &ClangOpts = getInvocation().getClangImporterOptions();
 
     if (!CASOpts.BridgingHeaderPCHCacheKey.empty()) {
-      if (auto loadedBuffer = loadCachedCompileResultFromCacheKey(
-              getObjectStore(), getActionCache(), Diagnostics,
-              CASOpts.BridgingHeaderPCHCacheKey, file_types::ID::TY_PCH,
-              ClangOpts.getPCHInputPath()))
-        MemFS->addFile(Invocation.getClangImporterOptions().getPCHInputPath(),
-                       0, std::move(loadedBuffer));
-      else
-        Diagnostics.diagnose(
-            SourceLoc(), diag::error_load_input_from_cas,
-            Invocation.getClangImporterOptions().getPCHInputPath());
+      auto Proxy = loadCachedCompileResultProxy(
+          getObjectStore(), getActionCache(), CASOpts.BridgingHeaderPCHCacheKey,
+          file_types::ID::TY_PCH);
+
+      if (!Proxy) {
+        Diagnostics.diagnose(SourceLoc(), diag::error_cas, "loading pch file",
+                             llvm::toString(Proxy.takeError()));
+        return true;
+      }
+      if (!*Proxy) {
+        Diagnostics.diagnose(SourceLoc(), diag::error_load_input_from_cas,
+                             ClangOpts.getPCHInputPath());
+        return true;
+      }
+      MemFS->addFile(ClangOpts.getPCHInputPath(), 0,
+                     (*Proxy)->getMemoryBuffer());
+      CASIDForPCH = (*Proxy)->getID().toString();
     }
     if (!CASOpts.InputFileKey.empty()) {
       if (Invocation.getFrontendOptions()
@@ -710,12 +812,38 @@ bool CompilerInstance::setUpVirtualFileSystemOverlays() {
     llvm::IntrusiveRefCntPtr<llvm::vfs::OverlayFileSystem> OverlayVFS =
         new llvm::vfs::OverlayFileSystem(MemFS);
     OverlayVFS->pushOverlay(SourceMgr.getFileSystem());
+
+    if (CASOpts.CASFSInputOverlay) {
+      // Overlay the input files that exist on disk on top of the CAS file
+      // system, so that editing them takes effect while every other file the
+      // compilation sees still comes from the CAS.
+      llvm::IntrusiveRefCntPtr<llvm::vfs::InMemoryFileSystem> InputFS =
+          new llvm::vfs::InMemoryFileSystem();
+      for (const auto &Input :
+           Invocation.getFrontendOptions().InputsAndOutputs.getAllInputs()) {
+        StringRef InputPath = Input.getFileName();
+        // An input that is not on disk is provided by the CAS file system.
+        if (InputPath == "-" || !BaseFS->exists(InputPath))
+          continue;
+        auto Buffer = BaseFS->getBufferForFile(InputPath);
+        if (!Buffer) {
+          Diagnostics.diagnose(SourceLoc(), diag::error_open_input_file,
+                               InputPath, Buffer.getError().message());
+          return true;
+        }
+        InputFS->addFile(InputPath, 0, std::move(*Buffer));
+      }
+      OverlayVFS->pushOverlay(std::move(InputFS));
+    }
+
     SourceMgr.setFileSystem(std::move(OverlayVFS));
   }
 
+  // The files redirected by the overlays are read from the base file system,
+  // even when the CAS file system is used.
   auto ExpectedOverlay =
       Invocation.getSearchPathOptions().makeOverlayFileSystem(
-          SourceMgr.getFileSystem());
+          SourceMgr.getFileSystem(), BaseFS);
   if (!ExpectedOverlay) {
     llvm::handleAllErrors(
         ExpectedOverlay.takeError(), [&](const llvm::FileError &FE) {
@@ -748,7 +876,9 @@ void CompilerInstance::setUpLLVMArguments() {
            i != e; ++i)
         Args.push_back(Invocation.getFrontendOptions().LLVMArgs[i].c_str());
       Args.push_back(nullptr);
-      llvm::cl::ParseCommandLineOptions(Args.size()-1, Args.data());
+      llvm::cl::ParseCommandLineOptions(Args.size() - 1, Args.data(),
+                                        /*Overview=*/"", /*Errs=*/nullptr,
+                                        SourceMgr.getFileSystem().get());
     }
   }
 }
@@ -758,7 +888,7 @@ void CompilerInstance::setUpDiagnosticOptions() {
   // the diagnostic engine. However, it needs to be reconfigured here in case
   // there is any new configuration that should effect diagnostics for the rest
   // of the compile.
-  Invocation.setUpDiagnosticEngine(Diagnostics);
+  Invocation.setUpDiagnosticEngine(Diagnostics, *SourceMgr.getFileSystem());
 }
 
 // The ordering of ModuleLoaders is important!
@@ -834,7 +964,11 @@ bool CompilerInstance::setUpModuleLoaders() {
   if (ExplicitModuleBuild ||
       !Invocation.getSearchPathOptions().ExplicitSwiftModuleMapPath.empty() ||
       !Invocation.getSearchPathOptions().ExplicitSwiftModuleInputs.empty()) {
-    if (Invocation.getCASOptions().EnableCaching ||
+    // The dependency scanner loads the explicit module inputs from the file
+    // system, even when it scans for compilation caching.
+    bool IsDependencyScan = Invocation.getFrontendOptions().RequestedAction ==
+                            FrontendOptions::ActionType::ScanDependencies;
+    if ((Invocation.getCASOptions().EnableCaching && !IsDependencyScan) ||
         Invocation.getCASOptions().ImportModuleFromCAS)
       ESML = ExplicitCASModuleLoader::create(
           *Context, getObjectStore(), getActionCache(), getDependencyTracker(),
@@ -849,17 +983,29 @@ bool CompilerInstance::setUpModuleLoaders() {
           IgnoreSourceInfoFile);
   }
 
+  bool needTargetCodeGenOpts =
+      FrontendOptions::doesActionGenerateSIL(FEOpts.RequestedAction);
+
   // Wire up the Clang importer. If the user has specified an SDK, use it.
   // Otherwise, we just keep it around as our interface to Clang's ABI
   // knowledge.
-  std::unique_ptr<ClangImporter> clangImporter =
-    ClangImporter::create(*Context, &Invocation.getIRGenOptions(),
-                          Invocation.getPCHHash(),
-                          getDependencyTracker());
+  std::unique_ptr<ClangImporter> clangImporter = ClangImporter::create(
+      *Context, &Invocation.getIRGenOptions(), Invocation.getPCHHash(),
+      CASIDForPCH, getDependencyTracker(), /*ignoreFileMapping=*/false,
+      /*needCodeGenTargetOpts=*/needTargetCodeGenOpts, getSharedCASInstance(),
+      getSharedCacheInstance());
   if (!clangImporter) {
     Diagnostics.diagnose(SourceLoc(), diag::error_clang_importer_create_fail);
     return true;
   }
+
+  // If memory statistics were requested, start tracking per-module materialized
+  // decl counts now, before any significant deserialization occurs. The
+  // incremental build statistics don't need them: their set has no Clang
+  // memory counters.
+  if (FEOpts.CompilerDebuggingOpts.PrintClangStats ||
+      (!FEOpts.StatsOutputDir.empty() && !FEOpts.IncrementalBuildStats))
+    clangImporter->enableMemoryStatistics();
 
   // Configure ModuleInterfaceChecker for the ASTContext.
   auto const &Clang = clangImporter->getClangInstance();
@@ -906,12 +1052,14 @@ bool CompilerInstance::setUpModuleLoaders() {
     InterfaceSubContextDelegateImpl ASTDelegate(
         Context->SourceMgr, &Context->Diags, Context->SearchPathOpts,
         Context->LangOpts, Context->ClangImporterOpts, Context->CASOpts,
+        Context->SILOpts,
         LoaderOpts,
         /*buildModuleCacheDirIfAbsent*/ false, ClangModuleCachePath,
         FEOpts.PrebuiltModuleCachePath, FEOpts.BackupModuleInterfaceDir,
         FEOpts.CacheReplayPrefixMap,
         FEOpts.SerializeModuleInterfaceDependencyHashes,
-        FEOpts.shouldTrackSystemDependencies());
+        FEOpts.shouldTrackSystemDependencies(),
+        getSharedCASInstance(), getSharedCacheInstance());
   }
 
   return false;
@@ -1137,6 +1285,8 @@ static bool shouldImportConcurrencyByDefault(const llvm::Triple &target) {
 #if SWIFT_IMPLICIT_CONCURRENCY_IMPORT
   if (target.isOSWASI())
     return true;
+  if (target.isOSEmscripten())
+    return true;
   if (target.isOSOpenBSD())
     return true;
   if (target.isOSFreeBSD())
@@ -1177,6 +1327,15 @@ bool CompilerInvocation::shouldImportCxx() const {
     return false;
 
   return true;
+}
+
+bool CompilerInvocation::shouldImportCOM() const {
+  const auto &LangOpts = getLangOptions();
+  const auto &FEOpts = getFrontendOptions();
+
+  return LangOpts.EnableCOMInterop &&
+      !LangOpts.DisableImplicitCOMModuleImport &&
+      FEOpts.InputMode != FrontendOptions::ParseInputMode::SwiftModuleInterface;
 }
 
 /// Implicitly import the SwiftOnoneSupport module in non-optimized
@@ -1266,6 +1425,12 @@ bool CompilerInstance::canImportCxxShim() const {
               .DependencyScanningSubInvocation;
 }
 
+bool CompilerInstance::canImportCOM() const {
+  const auto &ASTContext = getASTContext();
+  ImportPath::Module::Builder mod(ASTContext.getIdentifier(COM_MODULE_NAME));
+  return ASTContext.testImportModule(mod.get());
+}
+
 bool CompilerInstance::supportCaching() const {
   if (!Invocation.getCASOptions().EnableCaching)
     return false;
@@ -1276,6 +1441,13 @@ bool CompilerInstance::supportCaching() const {
 
 bool CompilerInstance::downgradeInterfaceVerificationErrors() const {
   auto &FrontendOpts = Invocation.getFrontendOptions();
+  // An explicit '-downgrade-typecheck-interface-error' or
+  // '-no-downgrade-typecheck-interface-error' takes precedence over the
+  // blocklists, so that the interface of a blocklisted module can still be
+  // verified.
+  if (FrontendOpts.DowngradeInterfaceVerificationError.has_value())
+    return *FrontendOpts.DowngradeInterfaceVerificationError;
+
   if (Context->blockListConfig.hasBlockListAction(FrontendOpts.ModuleName,
                                              BlockListKeyKind::ModuleName,
                         BlockListAction::DowngradeInterfaceVerificationFailure)) {
@@ -1283,7 +1455,7 @@ bool CompilerInstance::downgradeInterfaceVerificationErrors() const {
                             FrontendOpts.ModuleName);
     return true;
   }
-  return FrontendOpts.DowngradeInterfaceVerificationError;
+  return false;
 }
 
 ImplicitImportInfo CompilerInstance::getImplicitImportInfo() const {
@@ -1348,6 +1520,10 @@ ImplicitImportInfo CompilerInstance::getImplicitImportInfo() const {
     if (canImportCxxShim())
       pushImport(CXX_SHIM_NAME, {ImportFlags::ImplementationOnly});
   }
+
+  if (Invocation.getLangOptions().EnableCOMInterop)
+    if (Invocation.shouldImportCOM() && canImportCOM())
+      pushImport(COM_MODULE_NAME);
 
   imports.ShouldImportUnderlyingModule = frontendOpts.ImportUnderlyingModule;
   if (frontendOpts.ModuleHasBridgingHeader) {
@@ -1452,9 +1628,12 @@ static void configureAvailabilityDomains(const ASTContext &ctx,
                                          ModuleDecl *mainModule) {
   llvm::SmallDenseMap<Identifier, const CustomAvailabilityDomain *> domainMap;
   auto createAndInsertDomain = [&](const std::string &name,
-                                   CustomAvailabilityDomain::Kind kind) {
-    auto *domain = CustomAvailabilityDomain::get(name, kind, mainModule,
-                                                 nullptr, nullptr, ctx);
+                                   CustomAvailabilityDomain::Kind kind,
+                                   bool versioned = false,
+                                   StringRef predicateSymbol = StringRef()) {
+    auto *domain =
+        CustomAvailabilityDomain::get(name, kind, mainModule, nullptr, nullptr,
+                                      ctx, versioned, predicateSymbol);
     bool inserted = domainMap.insert({domain->getName(), domain}).second;
     ASSERT(inserted); // Domains must be unique.
   };
@@ -1466,8 +1645,9 @@ static void configureAvailabilityDomains(const ASTContext &ctx,
                           CustomAvailabilityDomain::Kind::AlwaysEnabled);
   for (auto disabled : opts.AvailabilityDomains.DisabledDomains)
     createAndInsertDomain(disabled, CustomAvailabilityDomain::Kind::Disabled);
-  for (auto dynamic : opts.AvailabilityDomains.DynamicDomains)
-    createAndInsertDomain(dynamic, CustomAvailabilityDomain::Kind::Dynamic);
+  for (auto &dynamic : opts.AvailabilityDomains.DynamicDomains)
+    createAndInsertDomain(dynamic.Name, CustomAvailabilityDomain::Kind::Dynamic,
+                          dynamic.IsVersioned, dynamic.PredicateSymbol);
 
   // If we didn't see the UnicodeNormalization availability domain, set it
   // appropriately.
@@ -1521,7 +1701,7 @@ ModuleDecl *CompilerInstance::getMainModule() const {
     }
     if (Invocation.getLangOptions().hasFeature(Feature::LibraryEvolution))
       MainModule->setResilienceStrategy(ResilienceStrategy::Resilient);
-    if (Invocation.getLangOptions().isLanguageModeAtLeast(6))
+    if (Invocation.getLangOptions().isLanguageModeAtLeast(LanguageMode::v6))
       MainModule->setIsConcurrencyChecked(true);
     if (Invocation.getLangOptions().EnableCXXInterop &&
         Invocation.getLangOptions()
@@ -1535,10 +1715,21 @@ ModuleDecl *CompilerInstance::getMainModule() const {
       MainModule->setSerializePackageEnabled();
     if (Invocation.getLangOptions().hasFeature(Feature::StrictMemorySafety))
       MainModule->setStrictMemorySafety(true);
-    if (Invocation.getLangOptions().hasFeature(Feature::Embedded) &&
-        Invocation.getLangOptions().hasFeature(Feature::DeferredCodeGen))
-      MainModule->setDeferredCodeGen(true);
-
+    if (Invocation.getLangOptions().hasFeature(Feature::Embedded)) {
+      CodeGenerationModel model =
+          Invocation.getLangOptions().CodeGenerationModelOverride
+              .value_or(CodeGenerationModel::Inlinable);
+      MainModule->setCodeGenerationModel(model);
+    } else {
+      // CodeGenerationModelOverride is rejected at parse time outside Embedded.
+      MainModule->setCodeGenerationModel(CodeGenerationModel::Interface);
+    }
+    if (Invocation.getSILOptions().CMOMode ==
+          CrossModuleOptimizationMode::Aggressive ||
+        Invocation.getSILOptions().CMOMode ==
+          CrossModuleOptimizationMode::Everything) {
+      MainModule->setAggressiveCMOEnabled(true);
+    }
     configureAvailabilityDomains(getASTContext(),
                                  Invocation.getFrontendOptions(), MainModule);
 
@@ -1578,7 +1769,8 @@ void CompilerInstance::setMainModule(ModuleDecl *newMod) {
 }
 
 bool CompilerInstance::performParseAndResolveImportsOnly() {
-  FrontendStatsTracer tracer(getStatsReporter(), "parse-and-resolve-imports");
+  FrontendStatsTracer tracer(getStatsReporter(), "parse-and-resolve-imports",
+                             /*IsIncrementalBuildEvent=*/true);
 
   // NOTE: Do not add new logic to this function, use the request evaluator to
   // lazily evaluate instead. Once the below computations are requestified we
@@ -1595,7 +1787,8 @@ bool CompilerInstance::performParseAndResolveImportsOnly() {
 void CompilerInstance::performSema() {
   performParseAndResolveImportsOnly();
 
-  FrontendStatsTracer tracer(getStatsReporter(), "perform-sema");
+  FrontendStatsTracer tracer(getStatsReporter(), "perform-sema",
+                             /*IsIncrementalBuildEvent=*/true);
 
   forEachFileToTypeCheck([&](SourceFile &SF) {
     performTypeChecking(SF);
@@ -1709,6 +1902,8 @@ void CompilerInstance::finishTypeChecking() {
     loadDerivativeConfigurations(SF);
     return false;
   });
+
+  handleOSLogStringSectionName(*getMainModule());
 }
 
 SourceFile::ParsingOptions
@@ -1741,6 +1936,11 @@ CompilerInstance::getSourceFileParsingOptions(bool forPrimary) const {
     // Suppress parse warnings for non-primaries, as they'll get parsed multiple
     // times.
     opts |= ParsingFlags::SuppressWarnings;
+  }
+
+  if (action == ActionType::ScanDependencies) {
+    // Leave source-file parse diagnostics to the compile job.
+    opts |= ParsingFlags::SuppressParserDiagnostics;
   }
 
   // Turn off new parser round-trip and diagnostics checking for
@@ -1804,9 +2004,13 @@ void CompilerInstance::freeASTContext() {
 /// Perform "stable" optimizations that are invariant across compiler versions.
 static bool performMandatorySILPasses(CompilerInvocation &Invocation,
                                       SILModule *SM) {
+  FrontendStatsTracer tracer(SM->getASTContext().Stats,
+                             "SIL-mandatory-passes",
+                             /*IsIncrementalBuildEvent=*/true);
+  auto Action = Invocation.getFrontendOptions().RequestedAction;
+
   // Don't run diagnostic passes at all when merging modules.
-  if (Invocation.getFrontendOptions().RequestedAction ==
-      FrontendOptions::ActionType::MergeModules) {
+  if (Action == FrontendOptions::ActionType::MergeModules) {
     return false;
   }
   if (Invocation.getDiagnosticOptions().SkipDiagnosticPasses) {
@@ -1814,7 +2018,18 @@ static bool performMandatorySILPasses(CompilerInvocation &Invocation,
     // to run the ownership evaluator.
     return runSILOwnershipEliminatorPass(*SM);
   }
-  return runSILDiagnosticPasses(*SM);
+
+  const bool RequestedSILGenOSSA =
+    (Action == FrontendOptions::ActionType::EmitSILGenOSSA);
+
+  // Run the passes SILGen relies on to reach verified OSSA SIL.
+  runSILGenPasses(*SM, /*VerifySILGen=*/RequestedSILGenOSSA);
+
+  // Stop here if the OSSA after SILGen is all that was requested.
+  if (RequestedSILGenOSSA)
+    return true;
+
+  return runSILDiagnosticPasses(*SM, /*RunSILGenPasses=*/false);
 }
 
 /// Perform SIL optimization passes if optimizations haven't been disabled.
@@ -1822,7 +2037,8 @@ static bool performMandatorySILPasses(CompilerInvocation &Invocation,
 static void performSILOptimizations(CompilerInvocation &Invocation,
                                     SILModule *SM) {
   FrontendStatsTracer tracer(SM->getASTContext().Stats,
-                             "SIL optimization");
+                             "SIL optimization",
+                             /*IsIncrementalBuildEvent=*/true);
   if (Invocation.getFrontendOptions().RequestedAction ==
       FrontendOptions::ActionType::MergeModules ||
       !Invocation.getSILOptions().shouldOptimize()) {
@@ -1858,6 +2074,10 @@ static void countStatsPostSILOpt(UnifiedStatsReporter &Stats,
 }
 
 bool CompilerInstance::performSILProcessing(SILModule *silModule) {
+  FrontendStatsTracer tracer(silModule->getASTContext().Stats,
+                             "SIL-processing",
+                             /*IsIncrementalBuildEvent=*/true);
+
   if (performMandatorySILPasses(Invocation, silModule) &&
       !Invocation.getFrontendOptions().AllowModuleWithCompilerErrors)
     return true;
@@ -1865,12 +2085,14 @@ bool CompilerInstance::performSILProcessing(SILModule *silModule) {
   {
     FrontendStatsTracer tracer(silModule->getASTContext().Stats,
                                "SIL verification, pre-optimization");
-    silModule->verify();
+    // OwnershipModelEliminator verifies ownership before lowering it.
+    silModule->verify(/*checkLinearLifetime=*/false);
   }
 
   performSILOptimizations(Invocation, silModule);
 
-  if (auto *stats = getStatsReporter())
+  auto *stats = getStatsReporter();
+  if (stats && stats->isCollectingSubsystem("SILModule"))
     countStatsPostSILOpt(*stats, *silModule);
 
   {
@@ -1898,6 +2120,7 @@ void CompilerInstance::emitEndOfPipelineDebuggingOutput() {
 
   if (opts.DumpClangLookupTables && ctx.getClangModuleLoader())
     ctx.getClangModuleLoader()->dumpSwiftLookupTables();
+
 }
 
 bool CompilerInstance::isCancellationRequested() const {

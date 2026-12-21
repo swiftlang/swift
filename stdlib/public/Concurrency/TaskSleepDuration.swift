@@ -18,16 +18,8 @@ extension ContinuousClock {
   func timestamp(for instant: Instant)
     -> (clockID: _ClockID, seconds: Int64, nanoseconds: Int64)
   {
-    let (seconds, nanoseconds) = durationComponents(for: instant._value)
+    let (seconds, nanoseconds) = instant._value._saturatedSecondsAndNanoseconds
     return (clockID: .continuous, seconds: seconds, nanoseconds: nanoseconds)
-  }
-
-  func durationComponents(for duration: Duration)
-    -> (seconds: Int64, nanoseconds: Int64)
-  {
-    let (seconds, attoseconds) = duration.components
-    let nanoseconds = attoseconds / 1_000_000_000
-    return (seconds: seconds, nanoseconds: nanoseconds)
   }
 }
 
@@ -36,16 +28,8 @@ extension SuspendingClock {
   func timestamp(for instant: Instant)
     -> (clockID: _ClockID, seconds: Int64, nanoseconds: Int64)
   {
-    let (seconds, nanoseconds) = durationComponents(for: instant._value)
+    let (seconds, nanoseconds) = instant._value._saturatedSecondsAndNanoseconds
     return (clockID: .suspending, seconds: seconds, nanoseconds: nanoseconds)
-  }
-
-  func durationComponents(for duration: Duration)
-    -> (seconds: Int64, nanoseconds: Int64)
-  {
-    let (seconds, attoseconds) = duration.components
-    let nanoseconds = attoseconds / 1_000_000_000
-    return (seconds: seconds, nanoseconds: nanoseconds)
   }
 }
 
@@ -64,10 +48,8 @@ fileprivate func timestamp<C: Clock>(for instant: C.Instant, clock: C)
 fileprivate func durationComponents<C: Clock>(for duration: C.Duration, clock: C)
   -> (seconds: Int64, nanoseconds: Int64) {
   #if !$Embedded
-  if let continuousClock = clock as? ContinuousClock {
-    return continuousClock.durationComponents(for: duration as! ContinuousClock.Duration)
-  } else if let suspendingClock = clock as? SuspendingClock {
-    return suspendingClock.durationComponents(for: duration as! SuspendingClock.Duration)
+  if clock is ContinuousClock || clock is SuspendingClock {
+    return (duration as! Swift.Duration)._saturatedSecondsAndNanoseconds
   }
   #endif
   fatalError("unknown clock in fallback path")
@@ -77,6 +59,7 @@ fileprivate func durationComponents<C: Clock>(for duration: C.Duration, clock: C
 @_unavailableInEmbedded
 extension Task where Success == Never, Failure == Never {
   @available(StdlibDeploymentTarget 5.7, *)
+  @diagnose(UselessAvailabilityCheck, as: ignored)
   internal static func _sleep<C: Clock>(
     until instant: C.Instant,
     tolerance: C.Duration?,
@@ -235,7 +218,7 @@ extension Task where Success == Never, Failure == Never {
   ///       try await Task.sleep(for: .seconds(3))
   ///
   @available(SwiftStdlib 5.7, *)
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public static func sleep<C: Clock>(
     for duration: C.Instant.Duration,
     tolerance: C.Instant.Duration? = nil,
@@ -260,7 +243,7 @@ extension Task where Success == Never, Failure == Never {
   }
   @available(SwiftStdlib 5.7, *)
   @available(*, unavailable, message: "Unavailable in task-to-thread concurrency model")
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public static func sleep<C: Clock>(
     for duration: C.Instant.Duration,
     tolerance: C.Instant.Duration? = nil,

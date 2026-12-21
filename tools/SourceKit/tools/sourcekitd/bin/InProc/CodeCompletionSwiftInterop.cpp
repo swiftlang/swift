@@ -13,8 +13,6 @@
 #include "CodeCompletionSwiftInterop.h"
 #include "SourceKit/Core/Context.h"
 #include "sourcekitd/sourcekitdInProc-Internal.h"
-#include "swift/AST/ASTPrinter.h"
-#include "swift/AST/USRGeneration.h"
 #include "swift/Basic/StringExtras.h"
 #include "swift/Driver/FrontendUtil.h"
 #include "swift/Frontend/PrintingDiagnosticConsumer.h"
@@ -108,7 +106,7 @@ public:
 
   FileSystemRef createFileSystem() {
     auto *overlayFS =
-        new llvm::vfs::OverlayFileSystem(llvm::vfs::getRealFileSystem());
+        new llvm::vfs::OverlayFileSystem(llvm::vfs::createPhysicalFileSystem());
     overlayFS->pushOverlay(new SharedStringInMemoryFS(modifiedFiles));
     return overlayFS;
   }
@@ -356,11 +354,6 @@ void Connection::codeComplete(
     return;
   }
 
-  // Create a buffer for code completion. This contains '\0' at 'Offset'
-  // position of 'UnresolvedInputFile' buffer.
-  auto newBuffer = ide::makeCodeCompletionMemoryBuffer(
-      inputBuffer.get().get(), offset, bufferIdentifier);
-
   CompilerInvocation invocation;
   SourceManager SM;
   DiagnosticEngine diags(SM);
@@ -387,7 +380,7 @@ void Connection::codeComplete(
       });
 
   ideInspectionInstance->codeComplete(
-      invocation, args, fileSystem, newBuffer.get(), offset, &ciDiags,
+      invocation, args, fileSystem, inputBuffer.get().get(), offset, &ciDiags,
       completionContext, cancellationFlag, callback);
 }
 
@@ -491,8 +484,8 @@ swiftide_completion_result_get_kind(swiftide_completion_response_t _response) {
     return SWIFTIDE_COMPLETION_KIND_NONE;
   case CompletionKind::Import:
     return SWIFTIDE_COMPLETION_KIND_IMPORT;
-  case CompletionKind::Using:
-    return SWIFTIDE_COMPLETION_KIND_USING;
+  case CompletionKind::FileDefault:
+    return SWIFTIDE_COMPLETION_KIND_FILEDEFAULT;
   case CompletionKind::UnresolvedMember:
     return SWIFTIDE_COMPLETION_KIND_UNRESOLVEDMEMBER;
   case CompletionKind::DotExpr:

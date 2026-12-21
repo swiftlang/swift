@@ -1,4 +1,4 @@
-// RUN: %target-swift-emit-sil -I %S/Inputs -cxx-interoperability-mode=upcoming-swift -disable-availability-checking -diagnostic-style llvm %s -validate-tbd-against-ir=none -Xcc -fignore-exceptions | %FileCheck %s
+// RUN: %target-swift-emit-sil -I %S/Inputs -cxx-interoperability-mode=upcoming-swift -target %target-swift-5.8-abi-triple -diagnostic-style llvm %s -validate-tbd-against-ir=none -Xcc -fignore-exceptions | %FileCheck %s
 
 import FunctionsAndMethodsReturningFRT
 
@@ -275,6 +275,23 @@ func testDefaultOwnershipAnnotation() {
 
   let _ = DefaultOwnershipInheritance.createDerivedTypeNonDefaultUnretained()
   // CHECK: function_ref @$sSo27DefaultOwnershipInheritanceO020createDerivedTypeNonA10UnretainedAB0efgA0VyFZTo : $@convention(c) () -> DefaultOwnershipInheritance.DerivedTypeNonDefault
+}
+
+func testDefaultRetainedOwnershipAnnotation() {
+  let _ = DefaultRetainedOwnership.returnRefTyDefRetained()
+  // CHECK: function_ref @{{.*}} : $@convention(c) () -> @owned DefaultRetainedOwnership.RefTyDefRetained
+
+  let _ = DefaultRetainedOwnership.returnRefTyDefRetainedAnnotatedUnretained()
+  // CHECK: function_ref @{{.*}} : $@convention(c) () -> DefaultRetainedOwnership.RefTyDefRetained
+
+  let _ = DefaultRetainedOwnership.returnRetainedBase()
+  // CHECK: function_ref @{{.*}} : $@convention(c) () -> @owned DefaultRetainedOwnership.RetainedBase
+
+  let _ = DefaultRetainedOwnership.returnRetainedDerived()
+  // CHECK: function_ref @{{.*}} : $@convention(c) () -> @owned DefaultRetainedOwnership.RetainedDerived
+
+  let _ = DefaultRetainedOwnership.returnRetainedOverUnretained()
+  // CHECK: function_ref @{{.*}} : $@convention(c) () -> @owned DefaultRetainedOwnership.RetainedOverUnretained
 }
 
 func testTemplateMemberFunctions() {

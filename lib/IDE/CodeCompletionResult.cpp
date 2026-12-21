@@ -15,7 +15,6 @@
 #include "swift/AST/ASTDemangler.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/Module.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/IDE/CodeCompletionResultPrinter.h"
 #include "swift/IDE/CodeCompletionResultSink.h"
 
@@ -207,7 +206,6 @@ getDeclNameForDiagnostics(const Decl *D, CodeCompletionResultSink &Sink) {
     llvm::SmallString<64> Name;
     llvm::raw_svector_ostream NameOS(Name);
     NameOS << "'";
-    llvm::SmallString<64> Scratch;
     VD->getName().printPretty(NameOS);
     NameOS << "'";
     return NullTerminatedStringRef(NameOS.str(), Sink.getAllocator());
@@ -315,7 +313,8 @@ ContextFreeCodeCompletionResult::getCodeCompletionDeclKind(const Decl *D) {
   case DeclKind::OpaqueType:
   case DeclKind::BuiltinTuple:
   case DeclKind::MacroExpansion:
-  case DeclKind::Using:
+  case DeclKind::FileDefault:
+  case DeclKind::HiddenTypeLayoutInfo:
     llvm_unreachable("not expecting such a declaration result");
   case DeclKind::Module:
     return CodeCompletionDeclKind::Module;
@@ -437,7 +436,7 @@ ContextFreeCodeCompletionResult::calculateContextualTypeRelation(
 // MARK: - CodeCompletionResult
 
 const Decl *CodeCompletionResult::getAssociatedDecl() const {
-  if (auto *Ctx = DeclOrCtx.dyn_cast<ASTContext *>()) {
+  if (auto *Ctx = dyn_cast_if_present<ASTContext *>(DeclOrCtx)) {
     auto SwiftUSR = ContextFree.getSwiftUSR();
     if (SwiftUSR.empty())
       return nullptr;
@@ -445,7 +444,7 @@ const Decl *CodeCompletionResult::getAssociatedDecl() const {
     DeclOrCtx = Demangle::getDeclForUSR(*Ctx, SwiftUSR);
   }
 
-  return DeclOrCtx.dyn_cast<const Decl *>();
+  return dyn_cast_if_present<const Decl *>(DeclOrCtx);
 }
 
 CodeCompletionResult *

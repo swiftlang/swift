@@ -2,13 +2,15 @@
 
 \begin{document}
 
+\setcounter{chapter}{12}
+
 \chapter{Opaque Result Types}\label{chap:opaque result types}
 
 \lettrine{O}{paque result types} introduce a new form of abstraction that cannot be expressed with the other language features we've described so far. Despite this conceptual leap, we will see that opaque result types are assembled from existing building blocks: generic signatures (\ChapRef{chap:generic signatures}), substitution maps (\ChapRef{chap:substitution maps}), and abstract conformances (\SecRef{abstract conformances}). We will begin with an intuitive overview, look at the concrete syntax, and finally, detail the semantics.
 
 The fundamental idea behind opaque result types is that they ``reverse'' the usual relationship between the caller and callee of a generic declaration. While an ordinary ``input'' generic parameter abstracts over a generic argument provided by the caller, an opaque result type is like an ``output'' generic parameter in that it abstracts over a fixed concrete type that is only known to the \emph{callee}. We refer to this concrete type as the \IndexDefinition{underlying type!opaque result type}\emph{underlying type} of the opaque result type.
 
-Like ordinary generic parameters, opaque result types can be subject to requirements. When type checking the body of a declaration with an opaque result type, we infer its underlying type from the statements in the body, and we ensure this underlying type satisfies the requirements imposed upon it. If we then encounter a call to a declaration with an opaque result type, we say that result type of the call is an \emph{opaque archetype} subject to these requirements; the caller does not know the underlying type.
+Like ordinary generic parameters, opaque result types can be subject to requirements. When type checking the body of a declaration with an opaque result type, we infer its underlying type from the statements in the body, and we ensure this underlying type satisfies the requirements imposed upon it. If we then encounter a call to a declaration with an opaque result type, we say that the result type of the call is an \emph{opaque archetype} subject to these requirements; the caller does not know the underlying type.
 
 \paragraph{Opaque result declarations.}
 Recall how in parameter position, the \texttt{some} keyword denotes an \index{opaque parameter}opaque \emph{parameter} declaration, which was simply syntax sugar for an unnamed generic parameter together with a single conformance requirement (\SecRef{generic params}). Now, when \texttt{some} appears in the \emph{return type} of a \index{function declaration!opaque result type}function or \index{subscript declaration!opaque result type}subscript declaration, or as the type of a \index{variable declaration!opaque result type}variable declaration, we get an \IndexDefinition{opaque result declaration}opaque \emph{result} declaration instead:
@@ -19,7 +21,7 @@ struct S {
   subscript(_: Int) -> some Sequence {...}
 }
 \end{Verbatim}
-Opaque result declarations come into existence when we evaluate the \IndexDefinition{opaque result type request}\Request{opaque result type request}. This request receives a value declaration as input. In the evaluation function, we check if the declaration's return type contains any occurrences of \texttt{some}. If not, we're done; otherwise, we construct an opaque result declaration.
+Opaque result declarations come into existence when we evaluate the \IndexDefinition{opaque result type request}\Request{opaque result type request}. This request receives a \index{value declaration!opaque result type}value declaration as input. In the evaluation function, we check if the declaration's return type contains any occurrences of \texttt{some}. If not, we're done; otherwise, we construct an opaque result declaration.
 
 \paragraph{Opaque result generic signatures.}
 An opaque result declaration points back to its \IndexDefinition{owner declaration}\emph{owner declaration}, which is the \index{value declaration}value declaration that declares this opaque result type. There is a one-to-one correspondence between opaque result declarations, and their owner declarations. Since the \texttt{some} keyword may appear any number of times in the owner declaration's return type, an opaque result declaration will in general declare one or more \IndexDefinition{opaque result type}\emph{opaque result types}.
@@ -35,7 +37,7 @@ If the owner declaration is not actually generic, all new generic parameters hav
 
 \item For each new generic parameter, we also add a requirement with this generic parameter on the left-hand side, and the constraint type on the right-hand side.
 
-When the constraint type is a \index{protocol type!opaque result type}protocol type, a \index{protocol composition type!opaque result type}protocol composition type, or a \index{parameterized protocol type!opaque result type}parameterized protocol type, this will be a \index{conformance requirement!opaque result type}conformance requirement. When we have a protocol composition or parameterized protocol type, the request will \index{requirement decomposition}decompose the requirement into simpler requirements automatically (\SecRef{requirement desugaring}).
+When the constraint type is a \index{protocol type!opaque result type}protocol type, a \index{protocol composition type!opaque result type}protocol composition type, or a \index{parameterized protocol type!opaque result type}parameterized protocol type, this will be a \index{conformance requirement!opaque result type}conformance requirement. When we have a protocol composition or parameterized protocol type, the request will \index{requirement decomposition!opaque result type}decompose the requirement into simpler requirements automatically (\SecRef{sec:requirement desugaring}).
 
 Otherwise, the constraint type must be a \index{class type!opaque result type}class type, and we add a \index{superclass requirement!opaque result type}superclass requirement instead.
 
@@ -46,7 +48,7 @@ The opaque result generic signature does not depend on the underlying type of it
 \begin{example}
 The below is a list of the opaque result generic signatures that we obtain in a few simple instances. We will revisit some of these examples later.
 \begin{enumerate}
-\item Here we get a completely unconstrained opaque result type, because \Index{Any@\texttt{Any}}\texttt{Any} is the empty protocol composition; a conformance requirement to \texttt{Any} is a no-op:
+\item Here we get a completely unconstrained opaque result type, because \Index{Any@\texttt{Any}!opaque result type}\texttt{Any} is the empty protocol composition; a conformance requirement to \texttt{Any} is a no-op:
 \begin{Verbatim}
 func fullyOpaque() -> some Any {...}
 \end{Verbatim}
@@ -119,7 +121,7 @@ func twoSequences(_ b: Bool) -> some Sequence {
 }
 \end{Verbatim}
 \end{example}
-There is one exception to this rule. We allow the underlying type of an opaque result type to depend on \index{availability}\emph{availability}. We will not discuss availability checking in the this book, except to say that the outcome of an availability check, which is written with the special ``\verb|if #available(...)|'' syntax, does not change during program execution. Thus, we allow a function with an opaque result type to contain \texttt{return} statements with mismatched types, as long as they're in different branches of an availability check.
+There is one exception to this rule. We allow the underlying type of an opaque result type to depend on \index{availability}\emph{availability}. We will not discuss availability checking in this book, except to say that the outcome of an availability check, which is written with the special ``\verb|if #available(...)|'' syntax, does not change during program execution. Thus, we allow a function with an opaque result type to contain \texttt{return} statements with mismatched types, as long as they're in different branches of an availability check.
 \begin{example}
 On a \index{macOS}macOS host, the \texttt{bestWidget()} function will return one of two underlying types, depending on the operating system version:
 \begin{Verbatim}
@@ -167,7 +169,7 @@ Applying this substitution map to the \index{same-type requirement!opaque result
 \paragraph{History.}
 Opaque result types were first introduced in \IndexSwift{5.1}Swift 5.1 \cite{se0244}, so they actually predate opaque parameter declarations~\cite{se0341}. The initial implementation only allowed \texttt{some} to appear once at the outermost level of a type representation. \IndexSwift{5.7}Swift~5.7 generalized this to allow \texttt{some} to appear one or more times, nested in arbitrary types \cite{se0328}. Swift~5.7 also introduced opaque result types that depend on availability~\cite{se0360}.
 
-\section{Opaque Archetypes}\label{opaquearchetype}
+\section{Opaque Archetypes}\label{sec:opaque archetypes}
 
 Once we have the opaque result generic signature, we can proceed to \index{type resolution!opaque archetype}type resolution, where we build the \index{interface type!opaque result type}interface type of the \index{owner declaration}owner declaration. To get the interface type for an occurrence of \texttt{some} in return position, we take the corresponding generic parameter in the opaque result generic signature, and form the \IndexDefinition{opaque archetype}\emph{opaque archetype} representing this generic parameter. This opaque archetype then appears in the interface type of the owner declaration.
 
@@ -177,8 +179,8 @@ An opaque archetype similarly packages up a type parameter with a generic signat
 
 \begin{definition}
 If $d$~is an opaque result declaration and \tT~is a \index{reduced type parameter!opaque archetype}reduced \index{type parameter!opaque archetype}type parameter for the opaque result generic signature of~$d$, we will denote the opaque archetype for~\tT\ by~$\Ot_d$, or~$\Ot$ when $d$~is implied from context. (The symbol \index{$\Ot$}
-\index{$\Ot$!z@\igobble|seealso{opaque archetype}}
-``$\circlearrowright$'' is, of course, an amalgamation of ``o'' for opaque and  ``\texttt{->}'' for result type.) 
+\index{$\Ot$!z@\igobble|seealso{opaque archetype}}\index{opaque archetype!notation}
+``$\circlearrowright$'' is, of course, an amalgamation of ``o'' for opaque and  ``\texttt{->}'' for result type.)
 \end{definition}
 
 \begin{example}\label{some equatable example}
@@ -208,16 +210,16 @@ Recall that both arguments to ``\texttt{==}'' must have the same type, and this 
 \SubstMapC{&\SubstType{\rT}{$\Ox$}}{\\
 &\SubstConf{\rT}{$\Ox$}{Equatable}}
 \end{align*}
-Our input generic signature states a conformance requirement, so we need to \index{global conformance lookup!opaque archetype}look up the conformance of $\Ox$ to \texttt{Equatable} when we build our substitution map. We extended global conformance lookup to archetypes in \SecRef{local requirements}. It behaves identically with primary and opaque archetypes. When given an opaque archetype whose opaque result generic signature states a conformance requirement, global conformance lookup will output an \index{abstract conformance!opaque archetype}abstract conformance whose subject type is this opaque archetype:
+Our input generic signature states a conformance requirement, so we need to \index{global conformance lookup!opaque archetype}look up the conformance of $\Ox$ to \texttt{Equatable} when we build our substitution map. We extended global conformance lookup to archetypes in \SecRef{sec:local requirements}. It behaves identically with primary and opaque archetypes. When given an opaque archetype whose opaque result generic signature states a conformance requirement, global conformance lookup will output an \index{abstract conformance!opaque archetype}abstract conformance whose subject type is this opaque archetype:
 \[
 \Proto{Equatable} \otimes \Ox = \ConfReq{$\Ox$}{Equatable}
 \]
 \end{example}
 
-We shorten this by saying we get an \IndexDefinition{opaque abstract conformance}\emph{opaque abstract conformance}. Next, we will demonstrate \index{type witness!opaque archetype}type witness projection from an opaque abstract conformance. To do that, we constrain our opaque result type to a protocol with associated types. 
+We shorten this by saying we get an \IndexDefinition{opaque abstract conformance}\emph{opaque abstract conformance}. Next, we will demonstrate \index{type witness!opaque archetype}type witness projection from an opaque abstract conformance. To do that, we constrain our opaque result type to a protocol with associated types.
 
 \begin{example}\label{opaque type witness example}
-In the final line of the below listing, the call expression \texttt{someSequence()} has the type~$\Ox$. We will deduce the type of \texttt{pick(someSequence())}:
+In the final line of the below listing, the \index{call expression}call expression \texttt{someSequence()} has the type~$\Ox$. We will deduce the type of \texttt{pick(someSequence())}:
 \begin{Verbatim}
 func someSequence() -> some Sequence {
   return [1, 2, 3]
@@ -254,7 +256,7 @@ Therefore, at run time, a value of type $\Opaque{\rT.Element}$ is actually an \t
 Recall our discussion of type declarations from \ChapRef{chap:decls}. We didn't mention it at the time, but an opaque result declaration is actually a special kind of type declaration, so we must also give it a \index{declared interface type!opaque result type}declared interface type. We say that the declared interface type of an opaque result declaration is the \index{owner declaration}owner declaration's return type. Note that this type will \emph{contain} at least one opaque archetype, but it may not necessarily \emph{be} an opaque archetype. Thus, an opaque result declaration can be said to ``declare'' all opaque archetypes that appear in its declared interface type, which can otherwise contain arbitrary structure. In the implementation, the declared interface type of a type declaration must be set to \emph{something}, and setting it to \emph{this} turns out to be convenient for the implementation.
 
 \paragraph{Type substitution.}
-Under \AlgRef{type subst algo}, a primary archetype~$\archetype{T}$ behaves like the type parameter \tT\ that it represents, in the sense that if we have a substitution map~$\Sigma$, then $\archetype{T} \otimes \Sigma = \tT \otimes \Sigma$. Opaque archetypes are rather different: applying a substitution map to an opaque archetype produces a new opaque archetype.
+Under \AlgRef{alg:substitute type}, a primary archetype~$\archetype{T}$ behaves like the type parameter \tT\ that it represents, in the sense that if we have a substitution map~$\Sigma$, then $\archetype{T} \otimes \Sigma = \tT \otimes \Sigma$. Opaque archetypes are rather different: applying a substitution map to an opaque archetype produces a new opaque archetype.
 
 In full generality, an opaque archetype is really a \emph{triple} $(\tT, d, \Sigma)$ where \tT\ is a reduced type parameter in the opaque result generic signature of~$d$, and $\Sigma$ is a substitution map \index{input generic signature!opaque archetype}for the \index{outer generic signature}outer generic signature of~$d$. (If the owner declaration of~$d$ is not generic, $\Sigma$ is always the \index{empty substitution map!opaque archetype}empty substitution map, and all of the below trivializes.)
 
@@ -319,12 +321,12 @@ The \index{output generic signature!opaque result type}output generic signature 
 
 We saw that if we take an opaque archetype for the identity substitution map, and apply a substitution map $\Sigma$, we get a new opaque archetype for this substitution map~$\Sigma$. More \index{type substitution!opaque archetype}generally, if an opaque archetype carries an arbitrary substitution map, applying another \index{opaque archetype!type substitution}substitution map to this archetype will \index{substitution map composition}compose the two substitution maps.
 
-\begin{algorithm}[Apply substitution map to opaque archetype]\label{opaquearchetypesubst}
-Receives an opaque archetype~$\Opaque{T}_d \otimes \Sigma$ and a substitution map $\Sigma^\prime$ as input. Outputs $(\Ot_d\otimes\Sigma)\otimes\Sigma^\prime$.
+\begin{algorithm}[Apply substitution map to opaque archetype]\label{alg:substitute opaque archetype}
+Receives an opaque archetype~$\Opaque{T}_d \otimes \Sigma$ and a substitution map $\Sigma'$ as input. Outputs $(\Ot_d\otimes\Sigma)\otimes\Sigma'$.
 \begin{enumerate}
 \item Decompose $\Ot_d \otimes \Sigma$ into a triple $(\tT, d, \Sigma)$ for some type parameter \tT, opaque result declaration $d$, and substitution map $\Sigma$.
-\item Construct $\Sigma \otimes \Sigma^\prime$ (\DefRef{subst map composition}).
-\item Construct an opaque archetype from the triple $(\tT, d, \Sigma\otimes\Sigma^\prime)$, and return it. (This opaque archetype is written as $\Ot_d \otimes (\Sigma\otimes\Sigma^\prime)$ in our notation, for reasons that are now hopefully clear.) 
+\item Construct the substitution map composition $\Sigma \otimes \Sigma'$ (\DefRef{subst map composition}).
+\item Construct an opaque archetype from the triple $(\tT, d, \Sigma\otimes\Sigma')$, and return it. (This opaque archetype is written as $\Ot_d \otimes (\Sigma\otimes\Sigma')$ in our notation, for reasons that are now hopefully clear.)
 \end{enumerate}
 \end{algorithm}
 Notice how if we start with $\Ot_d = \Ot_d\otimes 1_G$ and apply a substitution map~$\Sigma$, the above algorithm reduces to directly constructing a new opaque archetype with this substitution map, because $1_G \otimes \Sigma = \Sigma$:
@@ -346,7 +348,7 @@ We amend \DefRef{interface type def} as follows. Suppose that $\Ot_d \otimes \Si
 \[
 \Ot_d \otimes \Sigma \in \TypeObj{H}
 \]
-Thus, an opaque archetype is an interface type for the \index{output generic signature!opaque archetype}output generic signature of its \index{substitution map!opaque archetype}substitution map. In particular, if $\Sigma$ is the identity substitution map~$1_G$, then:
+Thus, an opaque archetype is an \index{interface type!opaque archetype}interface type for the \index{output generic signature!opaque archetype}output generic signature of its \index{substitution map!opaque archetype}substitution map. In particular, if $\Sigma$ is the identity substitution map~$1_G$, then:
 \[
 \Ot \otimes 1_G = \Ot \in \TypeObj{G}
 \]
@@ -368,7 +370,7 @@ However, this time, $\Ot \otimes \Sigma$ is another opaque archetype, and $\PP \
 \]
 More generally, the subject type of an opaque abstract conformance might have a non-identity substitution map, at which point the notation becomes slightly awkward:
 \[
-\ConfReq{$(\Ot \otimes \Sigma)$}{P} \otimes \Sigma^\prime := \ConfReq{$(\Ot \otimes (\Sigma \otimes \Sigma^\prime))$}{P}
+\ConfReq{$(\Ot \otimes \Sigma)$}{P} \otimes \Sigma' := \ConfReq{$(\Ot \otimes (\Sigma \otimes \Sigma'))$}{P}
 \]
 The key fact is applying a substitution map to an opaque abstract conformance always outputs another opaque abstract conformance. This is unlike the situation with abstract conformances whose subject types are type parameters or primary archetypes.
 
@@ -433,13 +435,13 @@ Every opaque archetype is instantiated from an \IndexDefinition{opaque generic e
 
 While every opaque archetype represents a reduced type parameter, it is not the case that every reduced type parameter in the opaque result generic signature is represented by an opaque archetype. We recall that a generic parameter in the \index{opaque result generic signature}opaque result generic signature is either part of the outer generic signature, or it represents an opaque result type. Thus, if we consider the \IndexDefinition{root generic parameter}\emph{root} generic parameter that remains after we peel off any \index{dependent member type!base type}dependent member types, we see the opaque result generic signature has two varieties of reduced type parameter:
 \begin{enumerate}
-\item If a type parameter is rooted in a generic parameter of the owner declaration, we say it is an \index{outer type parameter!opaque result type}\emph{outer} type parameter.
+\item If a type parameter is rooted in a generic parameter of the owner declaration, we say it is an \IndexDefinition{outer type parameter!opaque result type}\emph{outer} type parameter.
 \item All other valid type parameters are rooted in one of the new generic parameters added by the opaque result declaration, so they represent opaque result types.
 \end{enumerate}
 Only reduced type parameters of the second kind are represented by opaque archetypes; a type parameter of the first kind is handled differently below.
 
 \begin{algorithm}[Map type parameter into opaque generic environment]\label{map into opaque alg}
-As input, takes an \index{opaque generic environment}opaque generic environment $(d, \Sigma)$ for some opaque result declaration~$d$ and substitution map~$\Sigma$, and a type parameter \tT. Outputs $\Ot_d \otimes \Sigma$ if the archetype exists, otherwise an interface or contextual type for the output generic signature of $\Sigma$.
+As input, takes an \index{opaque generic environment}opaque generic environment $(d, \Sigma)$ for some opaque result declaration~$d$ and substitution map~$\Sigma$, and a type parameter \tT. Outputs $\Ot_d \otimes \Sigma$ if the archetype exists, otherwise an interface or contextual type for the \index{output generic signature!opaque result type}output generic signature of $\Sigma$.
 \begin{enumerate}
 \item Let $O$ be the opaque result generic signature of~$d$.
 \item (Reduce) Set \IndexQuery{getReducedType}$\tX\leftarrow\Query{getReducedType}{O,\,\tT}$.
@@ -456,7 +458,7 @@ To actually observe a concrete type in Step~3 or an outer type parameter in Step
 The following is a fancier variant of \ExRef{opaque type witness example}:
 \begin{Verbatim}
 func someSequenceOfInt() -> some Sequence<Int> {
-  return [n]
+  return [1, 2, 3]
 }
 
 func pick<S: Sequence>(_ s: S) -> S.Element {...}
@@ -485,15 +487,15 @@ func someSequenceOfT<T>(_ t: T) -> some Sequence<T> {
 
 func pick<S: Sequence>(_ s: S) -> S.Element {...}
 
-print(pick(sequenceOfT(true)))
+print(pick(someSequenceOfT(true)))
 \end{Verbatim}
-The generic signature of \texttt{sequenceOfT()} is \texttt{<\rT>}, and we call it with the substitution map $\Sigma := \SubstMap{\SubstType{\rT}{Bool}}$ on the final line of the above. Also, let $d$ be the opaque result declaration of \texttt{someSequenceOfT()}, and let~$O$ be the opaque result generic signature:
+The generic signature of \texttt{someSequenceOfT()} is \texttt{<\rT>}, and we call it with the substitution map $\Sigma := \SubstMap{\SubstType{\rT}{Bool}}$ on the last line above. We let $d$ be the opaque result declaration of \texttt{someSequenceOfT()}, and let~$O$ be the opaque result generic signature:
 \begin{quote}
 \begin{verbatim}
 <τ_0_0, τ_1_0 where τ_0_0 == τ_1_0.Element, τ_1_0: Sequence>
 \end{verbatim}
 \end{quote}
-The return type of \texttt{sequenceOfT(true)}, and hence the argument type of \texttt{pick()}, is the opaque archetype $\Oy \otimes \Sigma$. Hence, we can obtain the return type of \texttt{pick()} by projecting the type witness for $\AElement$ from the conformance $\ConfReq{$(\Oy \otimes \Sigma)$}{Sequence}$.
+The return type of \texttt{someSequenceOfT(true)}, and hence the argument type of \texttt{pick()}, is the opaque archetype $\Oy \otimes \Sigma$. Hence, we can obtain the return type of \texttt{pick()} by projecting the type witness for $\AElement$ from the conformance $\ConfReq{$(\Oy \otimes \Sigma)$}{Sequence}$.
 
 To get this type witness, we map \texttt{\rO.Element} into the opaque generic environment $(d,\Sigma)$, and to do that, we must first compute $\Query{getReducedType}{O,\,\texttt{\rO.Element}}$. The result is \rT, which is an outer type parameter of $d$, so we end up in Step~5 of \AlgRef{map into opaque alg}. We apply $\Sigma$ to \rT\ and arrive at our answer:
 \begin{gather*}
@@ -509,7 +511,7 @@ To get this type witness, we map \texttt{\rO.Element} into the opaque generic en
 We use protocol \texttt{N} from \ExRef{protocol n example} in the below, but in fact, any protocol that allows us to state a reduced type parameter of \index{type parameter length}length $> 2$ will do. (Also, we take \texttt{pick()} from the previous two examples.)
 \begin{Verbatim}
 func someSequenceOfLong<T: N>() -> some Sequence<T.A.A> {
-  return Array<T.A.A>
+  return Array<T.A.A>()
 }
 
 print(pick(someSequenceOfLong(...)))
@@ -529,7 +531,7 @@ Since $|\texttt{\rO.Element}|=2$ and $|\texttt{\rT.A.A}|=3$, \AlgRef{type parame
 \end{example}
 
 \begin{definition}
-In addition to storing its depth and index, a \index{generic parameter type!opaque result type}generic parameter type stores a \emph{weight}, which is either 0 or 1. The generic parameters of an ordinary generic signature have weight~0, so in particular, the \index{outer type parameter!weight}outer generic parameters of the \index{opaque result generic signature!weight}opaque result generic signature have weight~0. Generic parameters that represent \index{opaque result type!weight}opaque result types in the opaque result generic signature have weight~1.
+In addition to storing its depth and index, a \index{generic parameter type!opaque result type}generic parameter type stores a \emph{weight}, which is either 0 or 1. The generic parameters of an ordinary generic signature have weight~0, so in particular, the \index{outer type parameter!opaque result type}outer generic parameters of the \index{opaque result generic signature!weight}opaque result generic signature have weight~0. Generic parameters that represent \index{opaque result type!weight}opaque result types in the opaque result generic signature have weight~1.
 \end{definition}
 
 The \emph{weighted type parameter order} compares weight before comparing length, so that outer type parameters (weight~0) always precede opaque result types (weight~1).
@@ -537,9 +539,9 @@ The \emph{weighted type parameter order} compares weight before comparing length
 \begin{algorithm}[Weighted type parameter order]
 \IndexDefinition{opaque archetype order}Takes two \index{type parameter order!opaque result type}type parameters \tT\ and \tU\ as input. Returns one of ``$<$'', ``$>$'', or ``$=$'' as output.
 \begin{enumerate}
-\item Let $\tT^\prime$ and $\tU^\prime$ denote the root generic parameters of \tT\ and \tU, respectively.
-\item If $\tT^\prime$ has weight~0 and $\tU^\prime$ has weight~1, return ``$<$''.
-\item If $\tT^\prime$ has weight~1 and $\tU^\prime$ has weight~0, return ``$>$''.
+\item Let $\tT'$ and $\tU'$ denote the root generic parameters of \tT\ and \tU, respectively.
+\item If $\tT'$ has weight~0 and $\tU'$ has weight~1, return ``$<$''.
+\item If $\tT'$ has weight~1 and $\tU'$ has weight~0, return ``$>$''.
 \item Otherwise both have equal weight. Compare \tT\ and \tU\ with \AlgRef{type parameter order}.
 \end{enumerate}
 \end{algorithm}
@@ -558,14 +560,14 @@ func unsupportedNesting() -> some Sequence<some Equatable> {...}
 
 In fact, the above has a clear interpretation in terms of the following opaque result generic signature:
 \begin{verbatim}
-<τ_0_0, τ_1_0 where τ_0_0: Sequence, τ_0_1: Equatable,
+<τ_0_0, τ_0_1 where τ_0_0: Sequence, τ_0_1: Equatable,
                     τ_0_1 == τ_0_0.Element>
 \end{verbatim}
-This one could be resolved with relatively little effort. 
+This one could be resolved with relatively little effort.
 \end{example}
 
 \begin{example}
-Unlike ordinary ``input'' type parameters, opaque result types are not \index{limitation!opaque result type}considered by \index{requirement inference!opaque result type}requirement inference (\SecRef{requirementinference}):
+Unlike ordinary ``input'' type parameters, opaque result types are not \index{limitation!opaque result type}considered by \index{requirement inference!opaque result type}requirement inference (\SecRef{sec:requirement inference}):
 \begin{Verbatim}
 func goodInference(_: Set<some Any>) {}  // actually Hashable
 func badInference() -> Set<some Any> {}  // error
@@ -576,7 +578,7 @@ We infer the requirement $\ConfReq{\rT}{Hashable}$ when we build the generic sig
 
 \section{Opaque Type Witnesses}\label{reference opaque archetype}
 
-Recall the discussion of \index{type witness!opaque result type}type witnesses from \SecRef{type witnesses}, and \index{associated type inference!opaque result type}associated type inference from \SecRef{associated type inference}. We will now see that if a \index{value requirement}value requirement in a protocol returns an associated type, and a \index{candidate value witness!opaque result type}candidate value witness returns an opaque archetype, associated type inference will deduce that the type witness is this opaque archetype. Therefore, an \index{opaque archetype!type witness}opaque archetype can witness an associated type requirement in a conformance. 
+Recall the discussion of \index{type witness!opaque result type}type witnesses from \SecRef{sec:type witnesses}, and \index{associated type inference!opaque result type}associated type inference from \SecRef{associated type inference}. We will now see that if a \index{value requirement}value requirement in a protocol returns an associated type, and a \index{candidate value witness!opaque result type}candidate value witness returns an opaque archetype, associated type inference will deduce that the type witness is this opaque archetype. Therefore, an \index{opaque archetype!type witness}opaque archetype can witness an associated type requirement in a conformance.
 
 \begin{example}\label{opaque archetype witness example}
 The \index{normal conformance!opaque type witness}normal conformance \index{horse}$\ConfReq{Horses}{Sequence}$ shown below witnesses the \nElement\ and \nIterator\ associated types with a pair of opaque archetypes:
@@ -721,7 +723,7 @@ We can generate a textual interface for \ExRef{opaque archetype witness example}
 \begin{Verbatim}
 public struct Horses : Swift.Sequence {
   public func makeIterator() -> some Swift.IteratorProtocol
-  
+
   public typealias Element =
     (@_opaqueReturnTypeOf("$s5horse6HorsesV12makeIteratorQryF", 0) __)
       .Element
@@ -729,7 +731,7 @@ public struct Horses : Swift.Sequence {
     @_opaqueReturnTypeOf("$s5horse6HorsesV12makeIteratorQryF", 0) __
 }
 \end{Verbatim}
-We use the ``\texttt{some}'' syntax when we print out the return type of \texttt{Horse.makeIterator()}, because this denotes the declaration of a new opaque result type. The underlying types of our two type aliases, on the other hand, use the \verb|@_opaqueReturnTypeOf| syntax to refer to existing opaque archetypes. Note that ``\verb|$s5horse6HorsesV12makeIteratorQryF|'' is the mangled name of our \texttt{makeIterator()} method.
+We use the ``\texttt{some}'' syntax to print the return type of \texttt{Horses.makeIterator()}, because this denotes the declaration of a new opaque result type. The underlying types of our two type aliases, on the other hand, use the \verb|@_opaqueReturnTypeOf| syntax to refer to existing opaque archetypes. Note that ``\verb|$s5horse6HorsesV12makeIteratorQryF|'' is the mangled name of our \texttt{makeIterator()} method.
 \end{example}
 
 \begin{example}
@@ -741,14 +743,14 @@ public protocol P {
 }
 extension p.P {
   public func f() -> some Any
-  
+
 }
 public struct S : p.P {
   public typealias A =
     @_opaqueReturnTypeOf("$s1p1PPAAE1fQryF", 0) __<p.S>
 }
 \end{Verbatim}
-Notice how we refer to the opaque archetype with a substitution map. Let's use the \index{demangler}\texttt{swift-demangle} tool to print out the mangled name of the owner declaration:
+Notice how we refer to the opaque archetype with a substitution map. Let's use the \index{demangler}\texttt{swift-demangle} tool to print out the \index{mangling}mangled name of the owner declaration:
 \begin{Verbatim}
 $ swift-demangle s1p1PPAAE1fQryF
 s1p1PPAAE1fQryF ---> (extension in p):p.P.f() -> some
@@ -790,29 +792,29 @@ As input, takes a mangled name~$s$, an integer~\texttt{i}, and an optional list 
 
 \section{Runtime Representation}\label{opaque result runtime}
 
-Back in \ChapRef{chap:introduction}, we learned that Swift implements separate compilation of generic functions by encoding the function's generic signature in the calling convention. The caller constructs a runtime representation of each replacement type and conformance in the substitution map, and the callee manipulates generic values abstractly, using the metadata and witness tables provided by the caller. The implementation of opaque result types is analogous, but ``backwards.''
+Back in \ChapRef{chap:introduction}, we learned that Swift implements separate compilation of generic functions by encoding the function's generic signature in the calling convention. The caller constructs a runtime representation of each replacement type and conformance in the substitution map, and the callee manipulates generic values abstractly, using the metadata and witness tables provided by the caller. The implementation of \index{opaque result type!runtime representation}opaque result types is analogous, but ``backwards.''
 
 The caller of a function with an opaque result type must manipulate the resulting value abstractly, using \index{runtime type metadata!opaque result type}runtime type metadata. To this end, the compiler emits an \IndexDefinition{opaque type descriptor}\emph{opaque type descriptor} when compiling the callee. The opaque type descriptor references the runtime type metadata for the opaque archetype's underlying type.
 
 We will first define the underlying type of an opaque archetype in a precise way.
-To simplify the discussion, we only consider the case where the underlying type of an opaque result type does not depend on \index{availability}availability, so there is only one \index{underlying type substitution map}underlying type substitution map. Say we have an opaque result declaration~$d$ with opaque result generic signature~$O$, underlying type substitution map $\Sigma^\prime$, and outer generic signature~$G$.
+To simplify the discussion, we only consider the case where the underlying type of an opaque result type does not depend on \index{availability}availability, so there is only one \index{underlying type substitution map}underlying type substitution map. Say we have an opaque result declaration~$d$ with opaque result generic signature~$O$, underlying type substitution map $\Sigma'$, and outer generic signature~$G$.
 
 \begin{definition}
 Let $\Ot_d \otimes \Sigma$ be an opaque archetype. The \IndexDefinition{underlying type!opaque archetype}\emph{underlying type} of $\Ot_d \otimes \Sigma$ is the following substituted type:
 \[
-\tT \otimes \Sigma^\prime \otimes \Sigma
+\tT \otimes \Sigma' \otimes \Sigma
 \]
 If $\Sigma \in \SubMapObj{G}{H}$, then $\Ot_d \otimes \Sigma \in \TypeObj{H}$, by definition. As we expect, the underlying type of $\Ot_d \otimes \Sigma$ is also an element of $\TypeObj{H}$. Indeed:
 \begin{gather*}
-\tT \otimes \Sigma^\prime \in \TypeObj{O}\\
-\tT \otimes \Sigma^\prime \otimes \Sigma \in \TypeObj{H}
+\tT \otimes \Sigma' \in \TypeObj{O}\\
+\tT \otimes \Sigma' \otimes \Sigma \in \TypeObj{H}
 \end{gather*}
 Analogously, if $\Sigma \in \SubMapObjCtx{G}{H}$, then the underlying type of $\Ot_d \otimes \Sigma$ is an element of $\TypeObjCtx{H}$.
 \end{definition}
 
 \begin{definition}
 We also define the \IndexDefinition{underlying conformance}\emph{underlying conformance} of an \index{opaque abstract conformance!underlying conformance}opaque abstract conformance $\ConfReq{$(\Ot_d \otimes \Sigma)$}{P}$ as follows:
-\[\TP \otimes \Sigma^\prime \otimes \Sigma\]
+\[\TP \otimes \Sigma' \otimes \Sigma\]
 That is, we apply the underlying type substitution map to the abstract conformance for the type parameter \tT\ of our opaque archetype. Once again, by the definition of substitution map composition, if $\ConfReq{$(\Ot_d \otimes \Sigma)$}{P} \in \ConfObj{H}$, then its underlying conformance is also an element of $\ConfObj{H}$. (Likewise for $\ConfObjCtx{H}$.)
 \end{definition}
 
@@ -825,7 +827,7 @@ func someSequence2<T>(_ t: T) -> some Sequence {
 \end{Verbatim}
 Here is the underlying type substitution map:
 \begin{align*}
-\Sigma^\prime := \SubstMapC{
+\Sigma' := \SubstMapC{
 &\SubstType{\rT}{\rT}\\
 &\SubstType{\rO}{Array<\rT>}
 }{\\
@@ -834,19 +836,19 @@ Here is the underlying type substitution map:
 \end{align*}
 Now, let $\Sigma := \SubstMap{\SubstType{\rT}{Int}}$ be a substitution map for the outer generic signature \texttt{<\rT>}. The underlying type of $\Oy \otimes \Sigma$ is the following:
 \[
-\rO \otimes \Sigma^\prime \otimes \Sigma = \texttt{Array<\rT>} \otimes \Sigma = \texttt{Array<Int>}
+\rO \otimes \Sigma' \otimes \Sigma = \texttt{Array<\rT>} \otimes \Sigma = \texttt{Array<Int>}
 \]
 The underlying type of $\Opaque{\rO.Element} \otimes \Sigma$ is:
 \[
-\texttt{\rO.Element} \otimes \Sigma^\prime \otimes \Sigma = \texttt{\rT} \otimes \Sigma = \texttt{Int}
+\texttt{\rO.Element} \otimes \Sigma' \otimes \Sigma = \texttt{\rT} \otimes \Sigma = \texttt{Int}
 \]
 \end{example}
 
 \paragraph{Runtime entry points.} The Swift runtime exports a pair of entry points that receive an opaque type descriptor, and project the \index{runtime type metadata!opaque result type}type metadata and \index{witness table!opaque result type}witness tables for the replacement types and conformances of its underlying type \index{substitution map!runtime type metadata}substitution map:
-\begin{itemize}
+\begin{enumerate}
 \item \verb|swift_getOpaqueTypeMetadata2()| takes an opaque type descriptor and the index of an opaque result type in the opaque result generic signature, and returns type metadata for the corresponding underlying type.
 \item \verb|swift_getOpaqueTypeConformance2()| takes an opaque type descriptor and the index of a conformance requirement in the opaque result generic signature, and returns the witness table for the corresponding underlying conformance.
-\end{itemize}
+\end{enumerate}
 Since the underlying type substitution map depends on the \index{outer generic signature!runtime type metadata}outer generic signature, each runtime entry point also takes the full set of type metadata and witness tables that would be passed to a generic function with the same signature. Thus, the caller of a function with an opaque result type must invoke these entry points with the same substitution map that was used for the call. This will yield type metadata and witness tables describing the opaque archetype, and from that point on, instances of this opaque archetype can be manipulated like instances of ordinary type parameters.
 
 \begin{example}
@@ -859,15 +861,15 @@ print(pick(someSequence2(123)))
 
 The entry point for \texttt{someSequence2()} takes three parameters: a buffer to hold the return value of type $\Oy$, the type metadata for \rT\ which here is \texttt{Int}, and a pointer to a value of type \rT.
 
-To determine the size of the return value buffer, we generate a call to the appropriate Swift runtime entry point, handing it the opaque type descriptor for \texttt{someSequence2()}, and the type metadata for \rT. At run time, this outputs type metadata for the underlying type, which is \texttt{Array<Int>}. We recover the type's size from its metadata, and generate a dynamic stack allocation with the result.
+To determine the \index{size of value}size of the return value buffer, we generate a call to the first Swift runtime entry point above, handing it the opaque type descriptor for \texttt{someSequence2()}, and the type metadata for \rT. At run time, this outputs type metadata for the underlying type, which is \texttt{Array<Int>}. We recover the type's size from its metadata, and generate a dynamic stack allocation with the result.
 
-We then hand the result of \texttt{someSequence2()} to \texttt{pick()}. The entry point for \texttt{pick()} takes four parameters: a buffer for the return value of type \texttt{\rT.Element}, the type metadata for \rT, and a witness table for $\ConfReq{\rT}{Sequence}$. For the latter, we must pass in the witness table for $\ConfReq{$\Oy \otimes \Sigma$}{Sequence}$. To obtain this witness table, we generate a call to the other Swift runtime entry point, again handing it the opaque type descriptor, and the type metadata for \texttt{Int}. This runtime entry point outputs the witness table for the underlying conformance, $\ConfReq{Array<Int>}{Sequence}$.
+We then hand the result of \texttt{someSequence2()} to \texttt{pick()}. The entry point for \texttt{pick()} takes four parameters: a buffer for the return value of type \texttt{\rT.Element}, the type metadata for \rT, a witness table for $\ConfReq{\rT}{Sequence}$, and a pointer to the argument of type \rT. To obtain the witness table for $\ConfReq{$\Oy \otimes \Sigma$}{Sequence}$, we generate a call to the second Swift runtime entry point, again handing it the opaque type descriptor, and the type metadata for \texttt{Int}. This runtime entry point outputs the witness table for the underlying conformance, $\ConfReq{Array<Int>}{Sequence}$.
 
 Finally, to abstractly manipulate the return value of \texttt{pick()}, and in particular, to recover the size of a \texttt{\rT.Element}, we generate a call to the \index{metadata access function}metadata access function for the \nElement\ associated type in the witness table for $\ConfReq{$\Oy \otimes \Sigma$}{Sequence}$.
 \end{example}
 
 \paragraph{Specialization.}
-This implementation strategy is \index{resilience!opaque result type}resilient to library evolution. If the callee is in a shared library and the callee links against this library, we can freely change the callee's underlying type. As long as the opaque result generic signature does not change, the layout of the generated opaque type descriptor remains the same, and binary compatibility with the caller is maintained.
+This implementation strategy is \index{resilience!opaque result type}resilient to library evolution. If the callee is in a shared library and the caller links against this library, we can freely change the callee's underlying type. As long as the opaque result generic signature does not change, the layout of the generated opaque type descriptor remains the same, and binary compatibility with the caller is maintained.
 
 On the other hand, there are many situations where the caller and callee are always compiled together---for example, if they're declared in the same \index{source file}source file. In this case, the type checker must continue to maintain the illusion that the underlying type of an opaque archetype is hidden from the caller. However, in code generation, we can avoid the abstraction penalty imposed by runtime type metadata, instead manipulating values of the opaque archetype as if they were the underlying type.
 
@@ -893,7 +895,7 @@ Suppose that $f$ is the function declaration currently being lowered, and $\Ot_d
 
 In \index{whole module optimization}whole module mode, every source file is primary, so the optimization is most effective in that case. The \verb|@inlinable| restriction ensures we avoid leaking implementation details when we serialize the SIL representation of an \verb|@inlinable| function as part of a \index{binary module}binary module (\SecRef{module system}). This serialized representation cannot depend on the underlying types of any non-\verb|@inlinable| functions, even within the same module.
 
-When the above visibility condition holds, we can obtain the underlying type substitution map~$\Sigma^\prime$ for~$d$, and safely assume that the underlying type of~$\Ot$ will always be equal to~$\tT \otimes \Sigma^\prime$ inside~$f$. However, there is one more thing to check.
+When the above visibility condition holds, we can obtain the underlying type substitution map~$\Sigma'$ for~$d$, and safely assume that the underlying type of~$\Ot$ will always be equal to~$\tT \otimes \Sigma'$ inside~$f$. However, there is one more thing to check.
 
 The \index{access control}\emph{access control} keywords (\texttt{fileprivate}, \texttt{internal}, \texttt{public}) determine not only the visibility of declarations from \index{name lookup!access control}name lookup at compile time, but also the visibility of symbols in the generated \index{object file}object file. In particular, we can only replace an opaque archetype with its underlying type if every nominal type appearing in the underlying type is visible. For example, if our opaque result type~$d$ is declared in another source file and its underlying type involves a \texttt{private struct}, we cannot directly reference the underlying type, even if we are allowed to know what this type is.
 
@@ -904,13 +906,13 @@ The three mutually-recursive \IndexDefinition{replace opaque archetypes with und
 \begin{algorithm}[Specialize opaque archetypes within a type]\label{unwrap opaque type algorithm}
 Receives a type expansion context and a type.
 \begin{itemize}
-\item For an \index{opaque archetype}\textbf{opaque archetype} $\Ot_d \otimes \Sigma$: 
+\item For an \index{opaque archetype}\textbf{opaque archetype} $\Ot_d \otimes \Sigma$:
 \begin{enumerate}
-\item If its underlying type is visible, substitute in underlying type, and recurse if this underlying type further contains opaque archetypes.
-\item Otherwise, recursively transform~$\Sigma$ and form a new opaque archetype.
+\item If its underlying type is visible, substitute in underlying type, and recursively transform the underlying type if it contains further opaque archetypes.
+\item Otherwise, recursively transform~$\Sigma$ with \AlgRef{unwrap opaque substitution map algorithm} and form a new opaque archetype with the transformed substitution map.
 \end{enumerate}
 
-\item For an \index{existential archetype}\textbf{existential archetype} $\Et \otimes \Sigma$: recursively transform $\Sigma$. (We will meet these in \SecRef{open existential archetypes}.)
+\item For an \index{existential archetype}\textbf{existential archetype} $\Et \otimes \Sigma$:  transform $\Sigma$ with \AlgRef{unwrap opaque substitution map algorithm}. (We will meet existential archetypes in \SecRef{sec:existential opening}.)
 
 \item For \textbf{every other type} \tX: recursively transform the child types of \tX\ if any, and construct a new type with the transformed children.
 \end{itemize}
@@ -919,26 +921,26 @@ Receives a type expansion context and a type.
 \begin{algorithm}[Specialize opaque archetypes within a conformance]\label{unwrap opaque conformance algorithm}
 Receives a type expansion context and a conformance.
 \begin{itemize}
-\item For a \index{specialized conformance!opaque archetype}\textbf{specialized conformance} $\XP \otimes \Sigma$: recursively transform~$\Sigma$ and return a new specialized conformance.
+\item For a \index{specialized conformance!opaque archetype}\textbf{specialized conformance} $\XP \otimes \Sigma$: transform~$\Sigma$ with \AlgRef{unwrap opaque substitution map algorithm} and return a new specialized conformance.
 
 \item For an \index{opaque abstract conformance}\textbf{opaque abstract conformance} $\ConfReq{$(\Ot \otimes \Sigma)$}{P}$:
   \begin{enumerate}
-  \item If its underlying conformance is visible, substitute in the underlying conformance. Recurse if the conforming type again contains opaque archetypes.
-  \item Otherwise, recursively transform~$\Sigma$.
+  \item If its underlying conformance is visible, substitute in the underlying conformance. Recurse if its conforming type again contains opaque archetypes.
+  \item Otherwise, recursively transform~$\Sigma$ with \AlgRef{unwrap opaque substitution map algorithm}.
 \end{enumerate}
-\item For an \index{existential abstract conformance}\textbf{existential abstract conformance} $\ConfReq{$(\Et \otimes \Sigma)$}{P}$: recursively transform~$\Sigma$ and form a new existential abstract conformance.
+\item For an \index{existential abstract conformance}\textbf{existential abstract conformance} $\ConfReq{$(\Et \otimes \Sigma)$}{P}$: transform~$\Sigma$ with \AlgRef{unwrap opaque substitution map algorithm} and form a new existential abstract conformance.
 \end{itemize}
 \end{algorithm}
 
 \begin{algorithm}[Specialize opaque archetypes within a substitution map]\label{unwrap opaque substitution map algorithm}
-Receives a type expansion context and substitution map.
+Receives a type expansion context and substitution map $\Sigma$.
 \begin{itemize}
-\item Recursively transform each replacement type and conformance with \AlgRef{unwrap opaque type algorithm} and \AlgRef{unwrap opaque conformance algorithm}, and form a new substitution map.
+\item Recursively transform each replacement type of $\Sigma$ with \AlgRef{unwrap opaque type algorithm}, and each conformance with \AlgRef{unwrap opaque conformance algorithm}, and form a new substitution map.
 \end{itemize}
 \end{algorithm}
 
 \paragraph{Circularity.}
-We encountered \index{non-terminating computation}non-terminating compile-time computation in our prior discussion of conditional and recursive conformances (\SecRef{sec:conditional conformances}, \SecRef{recursive conformances}). This issue can also arise with opaque result types, because nothing in our discussion so far precludes the possibility of an \index{opaque result type!circularity}opaque result type whose underlying type is \index{circular reference}defined in terms of itself. If this were to happen, our algorithm for replacing an opaque archetype with its underlying type would run forever, if implemented as described. However, in reality, we attempt to detect this and \index{diagnostic!opaque result type}diagnose an error, as we will see now.
+We encountered \index{termination}\index{non-terminating computation}non-terminating compile-time computation in our prior discussion of conditional and recursive conformances (\SecRef{sec:conditional conformances}, \SecRef{sec:recursive conformances}). This issue can also arise with opaque result types, because nothing in our discussion so far precludes the possibility of an \index{opaque result type!circularity}opaque result type whose underlying type is \index{circular reference}defined in terms of itself. If this were to happen, our algorithm for replacing an opaque archetype with its underlying type would run forever, if implemented as described. However, in reality, we attempt to \index{termination check}detect this and \index{diagnostic!opaque result type}diagnose an error, as we will see now.
 
 \begin{example}
 The simplest example is when a function with an opaque result type calls itself on all control flow paths. Here, the opaque result types of \texttt{f1a()} and \texttt{f1b()} are defined in terms of each other:
@@ -967,7 +969,7 @@ func f2() -> some Any {
 \end{Verbatim}
 \end{example}
 
-Beyond these simple examples, the technique in \SecRef{halting problem} of encoding a \index{tag system}tag system in terms of type substitution can be modified slightly to use opaque result types instead, so in fact, opaque archetype specialization is Turing-complete, and it an \index{undecidable problem!halting problem}undecidable in general if this process terminates. Thus, the only way to prevent non-terminating computation is to impose an upper bound on the total amount of work we can do, and signal an error if this limit is breached:
+Beyond these simple examples, the technique in \SecRef{sec:halting problem} of encoding a \index{tag system}tag system in terms of type substitution can be modified slightly to use opaque result types instead, so in fact, opaque archetype specialization is Turing-complete, and it is an \index{undecidable problem!halting problem}undecidable problem if this process terminates in general. Thus, the only way to prevent non-terminating computation is to impose an upper bound on the total amount of work we can do, and signal an error if this limit is breached:
 \begin{enumerate}
 \item To catch most cases, we eagerly attempt to fully specialize every declared opaque result type from the \index{type-check primary file request}\Request{type-check primary file request}. If this happens, we emit a diagnostic, as shown with the two examples above.
 
@@ -978,7 +980,7 @@ In the future, it would be nice to \index{limitation!opaque result type}diagnose
 
 Finally, while the default limits should be sufficient for all reasonable programs, it is possible to change them with a pair of \index{frontend flag}frontend flags:
 \begin{itemize}
-\item \IndexFlag{max-substitution-depth}\texttt{-max-substitution-depth} is the maximum number of recursive calls, in the sense where the underlying type of an opaque archetype involves another opaque archetype, which involves another, and so on. The default value is 500.
+\item \IndexFlag{max-substitution-depth}\texttt{-max-substitution-depth} is the maximum number of recursive calls to \AlgRef{unwrap opaque type algorithm}. The default value is 500.
 
 \item \IndexFlag{max-substitution-count}\texttt{-max-substitution-count} is the total number of opaque archetypes that can be visited within a single type before we give up. The default value is 120,000.
 \end{itemize}
@@ -987,6 +989,7 @@ Finally, while the default limits should be sufficient for all reasonable progra
 
 Key source files:
 \begin{itemize}
+\item \SourceFile{include/swift/AST/Decl.h}
 \item \SourceFile{lib/Sema/MiscDiagnostics.cpp}
 \item \SourceFile{lib/Sema/TypeCheckGeneric.cpp}
 \end{itemize}
@@ -1036,16 +1039,17 @@ Recall from \SecRef{src:archetypes} that every archetype has a \texttt{getInterf
 See also \SecRef{src:archetypes}.
 \begin{itemize}
 \item \texttt{forOpaqueType()} is a static factory method that returns the unique opaque generic environment for the given opaque result declaration and substitution map.
-\item \texttt{getKind()} returns \texttt{GenericEnvironment::Kind::Opaque} for an \IndexSource{opaque generic environment}opaque generic environment. The generic environment of an opaque archetype is always one.
+\item \texttt{getKind()} returns \texttt{GenericEnvironment::Kind::Opaque} in this case.
 \item \texttt{getOpaqueTypeDecl()} returns the opaque result declaration for this environment.
 \item \texttt{getOuterSubstitutions()} returns this generic environment's substitution map.
+\item \texttt{mapTypeIntoEnvironment()} implements \AlgRef{map into opaque alg}.
 \end{itemize}
 
 \subsection*{Opaque Type Witnesses}
 
 Key source files:
 \begin{itemize}
-\item \SourceFile{lib/AST/SourceFile.cpp}
+\item \SourceFile{lib/AST/Module.cpp}
 \item \SourceFile{lib/Sema/TypeCheckType.cpp}
 \end{itemize}
 
@@ -1056,7 +1060,7 @@ This is \AlgRef{resolve opaque archetype algorithm}, to resolve the special \ver
 See also \SecRef{src:compilation model}.
 \begin{itemize}
 \item \texttt{addUnvalidatedDeclWithOpaqueResultType()} records a declaration as having an opaque result type in the per-source file list. Invoked by the parser.
-\item \texttt{getOpaqueReturnTypeDecls()} walks this above list, constructs each opaque result declaration, and populates the per-source file lookup table with the mangled name of each owner declaration. This is Step 1~and~2 of \AlgRef{resolve opaque archetype algorithm}.
+\item \texttt{getOpaqueReturnTypeDecls()} populates the per-source file lookup table with the mangled name of each owner declaration. This is Step 1~and~2 of \AlgRef{resolve opaque archetype algorithm}.
 \item \texttt{lookupOpaqueResultType()} returns an opaque result declaration for the given \IndexSource{mangling}mangled name. This is Step~3 of \AlgRef{resolve opaque archetype algorithm}.
 \end{itemize}
 

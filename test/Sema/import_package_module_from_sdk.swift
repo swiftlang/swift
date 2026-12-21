@@ -9,7 +9,6 @@
 // RUN:     -module-name LibInSDK \
 // RUN:     -package-name libPkg \
 // RUN:     -o %t/SDK/Frameworks/LibInSDK.framework/Modules/LibInSDK.swiftmodule/%module-target-triple.swiftmodule \
-// RUN:     -swift-version 5 \
 // RUN:     %t/Lib.swift
 
 // RUN: test -f %t/SDK/Frameworks/LibInSDK.framework/Modules/LibInSDK.swiftmodule/%module-target-triple.swiftmodule
@@ -29,7 +28,8 @@
 package func log(level: Int) {}
 
 //--- Client1.swift
-import LibInSDK // expected-warning {{module 'LibInSDK' is in package 'libPkg' but was loaded from SDK; modules of the same package should be built locally from source only}}
+import LibInSDK
+// expected-warning@-1 {{module 'LibInSDK' is in package 'libPkg' but was loaded from SDK; modules of the same package should be built locally from source only}}{{group-name=PackageModuleLoadedFromSDK}}
 
 func someFunc() {
   log(level: 1)

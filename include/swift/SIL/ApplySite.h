@@ -22,6 +22,7 @@
 #define SWIFT_SIL_APPLYSITE_H
 
 #include "swift/AST/ExtInfo.h"
+#include "swift/AST/SubstitutionMap.h"
 #include "swift/Basic/STLExtras.h"
 #include "swift/SIL/SILArgument.h"
 #include "swift/SIL/SILBasicBlock.h"
@@ -43,6 +44,7 @@ struct ApplySiteKind {
     PartialApplyInst = unsigned(SILInstructionKind::PartialApplyInst),
     TryApplyInst = unsigned(SILInstructionKind::TryApplyInst),
     BeginApplyInst = unsigned(SILInstructionKind::BeginApplyInst),
+    TryBeginApplyInst = unsigned(SILInstructionKind::TryBeginApplyInst),
   } value;
 
   explicit ApplySiteKind(SILInstructionKind kind) {
@@ -71,6 +73,8 @@ private:
       return ApplySiteKind::TryApplyInst;
     case SILInstructionKind::BeginApplyInst:
       return ApplySiteKind::BeginApplyInst;
+    case SILInstructionKind::TryBeginApplyInst:
+      return ApplySiteKind::TryBeginApplyInst;
     default:
       return std::nullopt;
     }
@@ -94,6 +98,7 @@ public:
   ApplySite(PartialApplyInst *inst) : Inst(inst) {}
   ApplySite(TryApplyInst *inst) : Inst(inst) {}
   ApplySite(BeginApplyInst *inst) : Inst(inst) {}
+  ApplySite(TryBeginApplyInst *inst) : Inst(inst) {}
 
   SILModule &getModule() const { return Inst->getModule(); }
 
@@ -109,6 +114,8 @@ public:
       return ApplySite(cast<BeginApplyInst>(inst));
     case ApplySiteKind::TryApplyInst:
       return ApplySite(cast<TryApplyInst>(inst));
+    case ApplySiteKind::TryBeginApplyInst:
+      return ApplySite(cast<TryBeginApplyInst>(inst));
     case ApplySiteKind::PartialApplyInst:
       return ApplySite(cast<PartialApplyInst>(inst));
     }
@@ -145,6 +152,8 @@ public:
       return cast<PartialApplyInst>(Inst)->OPERATION;                          \
     case ApplySiteKind::TryApplyInst:                                          \
       return cast<TryApplyInst>(Inst)->OPERATION;                              \
+    case ApplySiteKind::TryBeginApplyInst:                                     \
+      return cast<TryBeginApplyInst>(Inst)->OPERATION;                         \
     }                                                                          \
     llvm_unreachable("covered switch");                                        \
   } while (0)
@@ -168,6 +177,12 @@ public:
   /// convert_function, and thin to thick function until we find a function_ref.
   SILFunction *getCalleeFunction() const {
     FOREACH_IMPL_RETURN(getCalleeFunction());
+  }
+
+  /// Gets the referenced function by looking through partial apply,
+  /// convert_function, and thin to thick function until we find a function_ref.
+  SILDeclRef getCalleeDeclRef() const {
+    FOREACH_IMPL_RETURN(getCalleeDeclRef());
   }
 
   bool isCalleeDynamicallyReplaceable() const {
@@ -213,7 +228,9 @@ public:
   }
   /// Get the conventions of the callee without the applied substitutions.
   SILFunctionConventions getOrigCalleeConv() const {
-    return SILFunctionConventions(getOrigCalleeType(), getModule());
+    return SILFunctionConventions(
+        getOrigCalleeType(),
+        SILAddressConventions::forFunction(*getFunction()));
   }
 
   /// Get the type of the callee with the applied substitutions.
@@ -229,7 +246,9 @@ public:
 
   /// Get the conventions of the callee with the applied substitutions.
   SILFunctionConventions getSubstCalleeConv() const {
-    return SILFunctionConventions(getSubstCalleeType(), getModule());
+    return SILFunctionConventions(
+        getSubstCalleeType(),
+        SILAddressConventions::forFunction(*getFunction()));
   }
 
   bool isAsync() const {
@@ -254,6 +273,7 @@ public:
   bool isCalleeThin() const {
     switch (getSubstCalleeType()->getRepresentation()) {
     case SILFunctionTypeRepresentation::CFunctionPointer:
+    case SILFunctionTypeRepresentation::COMMethod:
     case SILFunctionTypeRepresentation::CXXMethod:
     case SILFunctionTypeRepresentation::Thin:
     case SILFunctionTypeRepresentation::Method:
@@ -303,7 +323,7 @@ public:
   // The apply operand at the given index into the callee's function's
   // arguments.
   Operand &getArgumentRefAtCalleeArgIndex(unsigned i) const {
-    return getArgumentRef(i - getCalleeArgIndexOfFirstAppliedArg());
+    return getArgumentRef(i - getSubstCalleeArgIndexOfFirstAppliedArg());
   }
 
   /// Return the ith applied argument.
@@ -311,7 +331,7 @@ public:
 
   // The argument at the given index into the callee's function's arguments.
   SILValue getArgumentAtCalleeArgIndex(unsigned i) const {
-    return getArgument(i - getCalleeArgIndexOfFirstAppliedArg());
+    return getArgument(i - getSubstCalleeArgIndexOfFirstAppliedArg());
   }
 
   /// Set the ith applied argument.
@@ -328,7 +348,37 @@ public:
   unsigned getOperandIndexOfFirstArgument() const {
     FOREACH_IMPL_RETURN(getArgumentOperandNumber());
   }
+
+  /// Returns the SILLocation associated with the argument at \p argIdx,
+  /// falling back to the apply's anchor location when no per-argument
+  /// override has been stored.
+  SILLocation getArgumentLoc(unsigned argIdx) const {
+    FOREACH_IMPL_RETURN(getArgumentLoc(argIdx));
+  }
+
+  /// Set the per-argument location for the argument at \p argIdx. Requires
+  /// that the apply was constructed with per-argument location storage;
+  /// \p loc must be a valid (non-null) SILLocation.
+  void setArgumentLoc(unsigned argIdx, SILLocation loc) const {
+    FOREACH_IMPL_RETURN(setArgumentLoc(argIdx, loc));
+  }
+
+  /// Returns the per-argument SILLocations stored on this apply, parallel
+  /// to `getArguments()`. `std::nullopt` when no per-argument storage was
+  /// reserved at construction time.
+  std::optional<ArrayRef<SILLocation>> getArgumentLocs() const {
+    FOREACH_IMPL_RETURN(getArgumentLocs());
+  }
 #undef FOREACH_IMPL_RETURN
+
+  /// Returns the SILLocation associated with the apply argument referred to
+  /// by \p op, with anchor fallback. \p op must be an argument operand of
+  /// this apply (not the callee or a type-dependent operand).
+  SILLocation getArgumentLoc(const Operand *op) const {
+    assert(op->getUser() == Inst && "operand is not from this apply");
+    assert(isArgumentOperand(*op) && "operand is not an argument operand");
+    return getArgumentLoc(getAppliedArgIndex(*op));
+  }
 
   /// Returns true if \p oper is an argument operand and not the callee
   /// operand.
@@ -377,45 +427,103 @@ public:
     return appliedArgIndex;
   }
 
-  /// Return the callee's function argument index corresponding to the first
-  /// applied argument: 0 for full applies; >= 0 for partial applies.
-  unsigned getCalleeArgIndexOfFirstAppliedArg() const {
+private:
+  /// The argument index of the first applied argument in \p calleeConv: 0 for
+  /// full applies, >= 0 for partial applies.
+  unsigned argIndexOfFirstAppliedArg(SILFunctionConventions calleeConv) const {
     switch (ApplySiteKind(Inst->getKind())) {
     case ApplySiteKind::ApplyInst:
     case ApplySiteKind::BeginApplyInst:
     case ApplySiteKind::TryApplyInst:
+    case ApplySiteKind::TryBeginApplyInst:
       return 0;
     case ApplySiteKind::PartialApplyInst:
       // The arguments to partial_apply are a suffix of the partial_apply's
-      // callee. Note that getSubstCalleeConv is function type of the callee
-      // argument passed to this apply, not necessarily the function type of
-      // the underlying callee function (i.e. it is based on the `getCallee`
-      // type, not the `getCalleeOrigin` type).
+      // callee.
       //
       // pa1 = partial_apply f(c) : $(a, b, c)
       // pa2 = partial_apply pa1(b) : $(a, b)
       // apply pa2(a)
-      return getSubstCalleeConv().getNumSILArguments() - getNumArguments();
+      return calleeConv.getNumSILArguments() - getNumArguments();
     }
     llvm_unreachable("covered switch");
   }
 
-  /// Return the callee's function argument index corresponding to the given
-  /// apply operand. Each function argument index identifies a
-  /// SILFunctionArgument in the callee and can be used as a
-  /// SILFunctionConvention argument index.
+public:
+  /// Return the callee function's argument that applied operand \p op maps to,
+  /// or nullptr if the callee is not a concrete function with a body (indirect
+  /// call, closure value, witness/vtable dispatch, or an external declaration).
   ///
-  /// Note: Passing an applied argument index into SILFunctionConvention, as
-  /// opposed to a function argument index, is incorrect.
-  unsigned getCalleeArgIndex(const Operand &oper) const {
-    return getCalleeArgIndexOfFirstAppliedArg() + getAppliedArgIndex(oper);
+  /// The index is resolved against the callee's conventions, so it is correct
+  /// even when the callee function's lowered-address form differs from that of
+  /// the function containing this apply (the caller). This is the safe way to
+  /// reach the argument in the callee function's definition. This is in
+  /// contrast to getSubstCalleeArgIndex, which indexes into the space of
+  /// arguments in *this* particular apply of the callee, from the perspective
+  /// of *this* caller.
+  ///
+  /// The raw callee-space index, if needed, is the returned argument's
+  /// getIndex().
+  SILArgument *getCalleeArgument(const Operand &op) const {
+    auto *callee = getCalleeFunction();
+    if (!callee || callee->empty())
+      return nullptr;
+    return getCalleeArgument(callee, op);
+  }
+
+  /// Return \p callee's argument that applied operand \p op maps to.
+  ///
+  /// Use this overload only when \p callee was obtained other than through
+  /// getCalleeFunction() (e.g. getReferencedFunctionOrNull, or a devirtualized
+  /// target); otherwise prefer getCalleeArgument(op). \p callee must be a
+  /// function this apply can call, i.e. with at least getNumArguments()
+  /// arguments.
+  SILArgument *getCalleeArgument(SILFunction *callee, const Operand &op) const {
+    ASSERT(callee->getArguments().size() >= getNumArguments() &&
+           "applying more arguments than the callee has");
+    unsigned idx = argIndexOfFirstAppliedArg(callee->getConventions()) +
+                   getAppliedArgIndex(op);
+    return callee->getArgument(idx);
+  }
+
+  /// The index of the first applied argument in this call's substituted-callee
+  /// conventions: 0 for full applies; >= 0 for partial applies.
+  unsigned getSubstCalleeArgIndexOfFirstAppliedArg() const {
+    return argIndexOfFirstAppliedArg(getSubstCalleeConv());
+  }
+
+  /// The argument index of applied operand \p oper in this call's
+  /// *substituted-callee* conventions, the call site's own view of its
+  /// arguments.
+  ///
+  /// This is NOT an index into the callee function's arguments. The two
+  /// disagree on two independent axes:
+  ///   - per-function address lowering can leave caller and callee in different
+  ///     lowered-address forms mid-pipeline
+  ///   - getSubstCalleeType (the callee value's type here) can have a different
+  ///     SIL-argument structure than the callee function's own signature
+  ///     (generic substitution, reabstraction thunks).
+  ///
+  /// To reach the SILFunctionArgument declared in the callee function's
+  /// definition, use getCalleeArgument. Never pass a substituted callee
+  /// argument index into SILFunction::getArgument.
+  unsigned getSubstCalleeArgIndex(const Operand &oper) const {
+    return getSubstCalleeArgIndexOfFirstAppliedArg() + getAppliedArgIndex(oper);
   }
 
   /// Return the SILArgumentConvention for the given applied argument operand.
   SILArgumentConvention getArgumentConvention(const Operand &oper) const {
     unsigned calleeArgIdx =
-        getCalleeArgIndexOfFirstAppliedArg() + getAppliedArgIndex(oper);
+        getSubstCalleeArgIndexOfFirstAppliedArg() + getAppliedArgIndex(oper);
     return getSubstCalleeConv().getSILArgumentConvention(calleeArgIdx);
+  }
+
+  /// Return the SILParameterInfo for the given applied parameter operand, from
+  /// this call site's substituted-callee conventions. \p oper must be a
+  /// parameter operand (not an indirect result).
+  SILParameterInfo getParamInfoForOperand(const Operand &oper) const {
+    return getSubstCalleeConv().getParamInfoForSILArg(
+        getSubstCalleeArgIndex(oper));
   }
 
   /// Return the SILArgumentConvention for the given applied argument operand at
@@ -443,6 +551,10 @@ public:
       return pai->isOnStack() ? SILArgumentConvention::Direct_Guaranteed
                               : SILArgumentConvention::Direct_Owned;
     case SILArgumentConvention::Indirect_In:
+      if (hasContextOwnedAddressArgument(oper))
+        return SILArgumentConvention::Indirect_In;
+      return pai->isOnStack() ? SILArgumentConvention::Indirect_In_Guaranteed
+                              : SILArgumentConvention::Indirect_In;
     case SILArgumentConvention::Indirect_In_Guaranteed:
     case SILArgumentConvention::Indirect_In_CXX:
       return pai->isOnStack() ? SILArgumentConvention::Indirect_In_Guaranteed
@@ -458,6 +570,17 @@ public:
     llvm_unreachable("covered switch");
   }
 
+  /// Returns true if \p oper is an address argument of an on-stack
+  /// `partial_apply` that the closure's context owns.
+  bool hasContextOwnedAddressArgument(const Operand &oper) const {
+    auto *pai = dyn_cast<PartialApplyInst>(Inst);
+    if (!pai || !pai->isOnStack() || !pai->isNoncopyable())
+      return false;
+    SILType type = oper.get()->getType();
+    return type.isAddress() && type.isMoveOnly() &&
+           getArgumentConvention(oper) == SILArgumentConvention::Indirect_In;
+  }
+
   /// Return true if 'self' is an applied argument.
   bool hasSelfArgument() const {
     switch (ApplySiteKind(Inst->getKind())) {
@@ -467,6 +590,8 @@ public:
       return cast<BeginApplyInst>(Inst)->hasSelfArgument();
     case ApplySiteKind::TryApplyInst:
       return cast<TryApplyInst>(Inst)->hasSelfArgument();
+    case ApplySiteKind::TryBeginApplyInst:
+      return cast<TryBeginApplyInst>(Inst)->hasSelfArgument();
     case ApplySiteKind::PartialApplyInst:
       llvm_unreachable("unhandled case");
     }
@@ -482,6 +607,8 @@ public:
       return cast<BeginApplyInst>(Inst)->getSelfArgument();
     case ApplySiteKind::TryApplyInst:
       return cast<TryApplyInst>(Inst)->getSelfArgument();
+    case ApplySiteKind::TryBeginApplyInst:
+      return cast<TryBeginApplyInst>(Inst)->getSelfArgument();
     case ApplySiteKind::PartialApplyInst:
       llvm_unreachable("unhandled case");
     }
@@ -497,6 +624,8 @@ public:
       return cast<BeginApplyInst>(Inst)->getSelfArgumentOperand();
     case ApplySiteKind::TryApplyInst:
       return cast<TryApplyInst>(Inst)->getSelfArgumentOperand();
+    case ApplySiteKind::TryBeginApplyInst:
+      return cast<TryBeginApplyInst>(Inst)->getSelfArgumentOperand();
     case ApplySiteKind::PartialApplyInst:
       llvm_unreachable("Unhandled cast");
     }
@@ -512,6 +641,8 @@ public:
       return cast<BeginApplyInst>(Inst)->getIsolatedArgumentOperandOrNullPtr();
     case ApplySiteKind::TryApplyInst:
       return cast<TryApplyInst>(Inst)->getIsolatedArgumentOperandOrNullPtr();
+    case ApplySiteKind::TryBeginApplyInst:
+      return cast<TryBeginApplyInst>(Inst)->getIsolatedArgumentOperandOrNullPtr();
     case ApplySiteKind::PartialApplyInst:
       llvm_unreachable("Unhandled case");
     }
@@ -527,6 +658,8 @@ public:
       return cast<BeginApplyInst>(Inst)->getArgumentsWithoutSelf();
     case ApplySiteKind::TryApplyInst:
       return cast<TryApplyInst>(Inst)->getArgumentsWithoutSelf();
+    case ApplySiteKind::TryBeginApplyInst:
+      return cast<TryBeginApplyInst>(Inst)->getArgumentsWithoutSelf();
     case ApplySiteKind::PartialApplyInst:
       llvm_unreachable("Unhandled case");
     }
@@ -542,6 +675,8 @@ public:
       return cast<BeginApplyInst>(Inst)->getOperandsWithoutSelf();
     case ApplySiteKind::TryApplyInst:
       return cast<TryApplyInst>(Inst)->getOperandsWithoutSelf();
+    case ApplySiteKind::TryBeginApplyInst:
+      return cast<TryBeginApplyInst>(Inst)->getOperandsWithoutSelf();
     case ApplySiteKind::PartialApplyInst:
       llvm_unreachable("Unhandled case");
     }
@@ -556,6 +691,8 @@ public:
       return cast<BeginApplyInst>(Inst)->getOperandsWithoutSelf();
     case ApplySiteKind::TryApplyInst:
       return cast<TryApplyInst>(Inst)->getOperandsWithoutSelf();
+    case ApplySiteKind::TryBeginApplyInst:
+      return cast<TryBeginApplyInst>(Inst)->getOperandsWithoutSelf();
     case ApplySiteKind::PartialApplyInst:
       llvm_unreachable("Unhandled case");
     }
@@ -568,6 +705,20 @@ public:
       return cast<ApplyInst>(Inst)->hasGuaranteedResult();
     case ApplySiteKind::BeginApplyInst:
     case ApplySiteKind::TryApplyInst:
+    case ApplySiteKind::TryBeginApplyInst:
+    case ApplySiteKind::PartialApplyInst:
+      return false;
+    }
+    llvm_unreachable("covered switch");
+  }
+
+  bool hasAddressResult() const {
+    switch (ApplySiteKind(Inst->getKind())) {
+    case ApplySiteKind::ApplyInst:
+      return cast<ApplyInst>(Inst)->hasAddressResult();
+    case ApplySiteKind::BeginApplyInst:
+    case ApplySiteKind::TryApplyInst:
+    case ApplySiteKind::TryBeginApplyInst:
     case ApplySiteKind::PartialApplyInst:
       return false;
     }
@@ -590,6 +741,8 @@ public:
       return cast<BeginApplyInst>(Inst)->getApplyOptions();
     case ApplySiteKind::TryApplyInst:
       return cast<TryApplyInst>(Inst)->getApplyOptions();
+    case ApplySiteKind::TryBeginApplyInst:
+      return cast<TryBeginApplyInst>(Inst)->getApplyOptions();
     case ApplySiteKind::PartialApplyInst:
       return ApplyOptions();
     }
@@ -641,7 +794,7 @@ public:
            "Can only be applied to non-out parameters");
 
     // The ParameterInfo is going to be the parameter in the caller.
-    unsigned calleeArgIndex = getCalleeArgIndex(oper);
+    unsigned calleeArgIndex = getSubstCalleeArgIndex(oper);
     return getSubstCalleeConv().getParamInfoForSILArg(calleeArgIndex);
   }
 
@@ -699,6 +852,7 @@ struct FullApplySiteKind {
     ApplyInst = unsigned(SILInstructionKind::ApplyInst),
     TryApplyInst = unsigned(SILInstructionKind::TryApplyInst),
     BeginApplyInst = unsigned(SILInstructionKind::BeginApplyInst),
+    TryBeginApplyInst = unsigned(SILInstructionKind::TryBeginApplyInst),
   } value;
 
   explicit FullApplySiteKind(SILInstructionKind kind) {
@@ -726,6 +880,8 @@ private:
       return FullApplySiteKind::TryApplyInst;
     case SILInstructionKind::BeginApplyInst:
       return FullApplySiteKind::BeginApplyInst;
+    case SILInstructionKind::TryBeginApplyInst:
+      return FullApplySiteKind::TryBeginApplyInst;
     default:
       return std::nullopt;
     }
@@ -744,6 +900,7 @@ public:
   FullApplySite(ApplyInst *inst) : ApplySite(inst) {}
   FullApplySite(BeginApplyInst *inst) : ApplySite(inst) {}
   FullApplySite(TryApplyInst *inst) : ApplySite(inst) {}
+  FullApplySite(TryBeginApplyInst *inst) : ApplySite(inst) {}
 
   static FullApplySite isa(SILInstruction *inst) {
     auto kind = FullApplySiteKind::fromNodeKind(inst->getKind());
@@ -756,6 +913,8 @@ public:
       return FullApplySite(cast<BeginApplyInst>(inst));
     case FullApplySiteKind::TryApplyInst:
       return FullApplySite(cast<TryApplyInst>(inst));
+    case FullApplySiteKind::TryBeginApplyInst:
+      return FullApplySite(cast<TryBeginApplyInst>(inst));
     }
     llvm_unreachable("covered switch");
   }
@@ -790,9 +949,9 @@ public:
     switch (getKind()) {
     case FullApplySiteKind::ApplyInst:
       return SILValue(cast<ApplyInst>(getInstruction()));
-    case FullApplySiteKind::BeginApplyInst: {
+    case FullApplySiteKind::BeginApplyInst:
+    case FullApplySiteKind::TryBeginApplyInst:
       return SILValue();
-    }
     case FullApplySiteKind::TryApplyInst: {
       auto *normalBlock = cast<TryApplyInst>(getInstruction())->getNormalBB();
       assert(normalBlock->getNumArguments() == 1 &&
@@ -809,11 +968,12 @@ public:
     case FullApplySiteKind::ApplyInst:
     case FullApplySiteKind::BeginApplyInst:
       return SILValue();
-    case FullApplySiteKind::TryApplyInst: {
+    case FullApplySiteKind::TryApplyInst:
+    case FullApplySiteKind::TryBeginApplyInst: {
       if (getNumIndirectSILErrorResults())
         return SILValue(); // Not a direct @error convention.
 
-      auto *errBlock = cast<TryApplyInst>(getInstruction())->getErrorBB();
+      auto *errBlock = cast<TryApplyInstBase>(getInstruction())->getErrorBB();
       assert(errBlock->getNumArguments() == 1 &&
              "Expected this try_apply to have a single direct error result");
       return errBlock->getArgument(0);
@@ -862,6 +1022,8 @@ public:
       return cast<ApplyInst>(getInstruction())->getInoutArguments();
     case FullApplySiteKind::TryApplyInst:
       return cast<TryApplyInst>(getInstruction())->getInoutArguments();
+    case FullApplySiteKind::TryBeginApplyInst:
+      return cast<TryBeginApplyInst>(getInstruction())->getInoutArguments();
     case FullApplySiteKind::BeginApplyInst:
       return cast<BeginApplyInst>(getInstruction())->getInoutArguments();
     }
@@ -874,6 +1036,8 @@ public:
       return cast<ApplyInst>(getInstruction())->getAutoDiffSemanticResultArguments();
     case FullApplySiteKind::TryApplyInst:
       return cast<TryApplyInst>(getInstruction())->getAutoDiffSemanticResultArguments();
+    case FullApplySiteKind::TryBeginApplyInst:
+      return cast<TryBeginApplyInst>(getInstruction())->getAutoDiffSemanticResultArguments();
     case FullApplySiteKind::BeginApplyInst:
       return cast<BeginApplyInst>(getInstruction())->getAutoDiffSemanticResultArguments();
     }
@@ -893,6 +1057,7 @@ public:
     case FullApplySiteKind::TryApplyInst:
       return false;
     case FullApplySiteKind::BeginApplyInst:
+    case FullApplySiteKind::TryBeginApplyInst:
       return true;
     }
     llvm_unreachable("Covered switch isn't covered?!");
@@ -902,15 +1067,15 @@ public:
   /// result argument to the apply site.
   bool isIndirectResultOperand(const Operand &op) const {
     return isArgumentOperand(op)
-      && (getCalleeArgIndex(op) < getNumIndirectSILResults());
+      && (getSubstCalleeArgIndex(op) < getNumIndirectSILResults());
   }
 
   /// Returns true if \p op is an operand that passes an indirect
   /// result argument to the apply site.
   bool isIndirectErrorResultOperand(const Operand &op) const {
     return isArgumentOperand(op)
-      && (getCalleeArgIndex(op) >= getNumIndirectSILResults())
-      && (getCalleeArgIndex(op) < getNumIndirectSILResults() + getNumIndirectSILErrorResults());
+      && (getSubstCalleeArgIndex(op) >= getNumIndirectSILResults())
+      && (getSubstCalleeArgIndex(op) < getNumIndirectSILResults() + getNumIndirectSILErrorResults());
   }
 
   std::optional<ApplyIsolationCrossing> getIsolationCrossing() const {
@@ -921,7 +1086,24 @@ public:
       return cast<TryApplyInst>(**this)->getIsolationCrossing();
     case FullApplySiteKind::BeginApplyInst:
       return cast<BeginApplyInst>(**this)->getIsolationCrossing();
+    case FullApplySiteKind::TryBeginApplyInst:
+      return cast<TryBeginApplyInst>(**this)->getIsolationCrossing();
     }
+    llvm_unreachable("covered switch");
+  }
+
+  SubstitutionMap getSubstitutionMap() const {
+    switch (getKind()) {
+    case FullApplySiteKind::ApplyInst:
+      return cast<ApplyInst>(**this)->getSubstitutionMap();
+    case FullApplySiteKind::TryApplyInst:
+      return cast<TryApplyInst>(**this)->getSubstitutionMap();
+    case FullApplySiteKind::BeginApplyInst:
+      return cast<BeginApplyInst>(**this)->getSubstitutionMap();
+    case FullApplySiteKind::TryBeginApplyInst:
+      return cast<TryBeginApplyInst>(**this)->getSubstitutionMap();
+    }
+    llvm_unreachable("covered switch");
   }
 
   /// Return the applied argument index for the given operand ignoring indirect
@@ -938,25 +1120,130 @@ public:
            getNumIndirectSILErrorResults();
   }
 
-  std::optional<ActorIsolation> getActorIsolation() const {
-    if (auto isolation = getIsolationCrossing();
-        isolation && isolation->getCalleeIsolation())
-      return isolation->getCalleeIsolation();
-    auto *calleeFunction = getCalleeFunction();
-    if (!calleeFunction)
-      return {};
-    return calleeFunction->getActorIsolation();
-  }
-
-  bool isCallerIsolationInheriting() const {
-    auto isolation = getActorIsolation();
-    return isolation && isolation->isCallerIsolationInheriting();
+  bool isNonisolatedNonsending() const {
+    return getSubstCalleeType()->hasNonisolatedNonsendingIsolation();
   }
 
   static FullApplySite getFromOpaqueValue(void *p) { return FullApplySite(p); }
 
   static bool classof(const SILInstruction *inst) {
     return bool(FullApplySiteKind::fromNodeKind(inst->getKind()));
+  }
+};
+
+//===----------------------------------------------------------------------===//
+//                             CoroutineApplySite
+//===----------------------------------------------------------------------===//
+
+/// A begin_apply or a try_begin_apply.
+class CoroutineApplySite : public FullApplySite {
+public:
+  CoroutineApplySite() : FullApplySite() {}
+  explicit CoroutineApplySite(SILInstruction *inst) : FullApplySite(inst) {
+    assert(classof(inst) && "not a coroutine apply instruction?");
+  }
+  CoroutineApplySite(BeginApplyInst *inst) : FullApplySite(inst) {}
+  CoroutineApplySite(TryBeginApplyInst *inst) : FullApplySite(inst) {}
+
+  static CoroutineApplySite isa(SILInstruction *inst) {
+    if (auto *bai = dyn_cast<BeginApplyInst>(inst)) {
+      return bai;
+    }
+    if (auto *tbai = dyn_cast<TryBeginApplyInst>(inst)) {
+      return tbai;
+    }
+    return CoroutineApplySite();
+  }
+
+  /// Returns the coroutine apply site whose token is \p value, or an empty
+  /// site if \p value is not a token.
+  static CoroutineApplySite forToken(SILValue value);
+
+  /// Returns the coroutine apply site that yields \p value, or an empty site
+  /// if \p value is not a yielded value.
+  static CoroutineApplySite forYieldedValue(SILValue value);
+
+  bool isCalleeAllocated() const {
+    return getSubstCalleeType()->isCalleeAllocatedCoroutine();
+  }
+
+  SILValue getToken() const {
+    if (auto *bai = dyn_cast<BeginApplyInst>(getInstruction())) {
+      return bai->getTokenResult();
+    }
+    return cast<TryBeginApplyInst>(getInstruction())->getTokenArgument();
+  }
+
+  /// Returns null if the coroutine is not callee-allocated.
+  SILValue getCalleeAllocation() const {
+    if (auto *bai = dyn_cast<BeginApplyInst>(getInstruction())) {
+      return bai->getCalleeAllocationResult();
+    }
+    return cast<TryBeginApplyInst>(getInstruction())
+        ->getCalleeAllocationArgument();
+  }
+
+  unsigned getNumYields() const {
+    return getSubstCalleeType()->getNumYields();
+  }
+
+  SILValue getYieldedValue(unsigned index) const {
+    if (auto *bai = dyn_cast<BeginApplyInst>(getInstruction())) {
+      return bai->getYieldedValues()[index];
+    }
+    return cast<TryBeginApplyInst>(getInstruction())->getYieldedValues()[index];
+  }
+
+  void getYieldedValues(SmallVectorImpl<SILValue> &values) const {
+    for (unsigned i : range(getNumYields())) {
+      values.push_back(getYieldedValue(i));
+    }
+  }
+
+  EndApplyRange getEndApplyUses() const {
+    return makeOptionalTransformRange(getToken()->getUses(), EndApplyFilter());
+  }
+
+  /// The block in which the coroutine is suspended: the parent block of a
+  /// begin_apply, or the normal block of a try_begin_apply.
+  SILBasicBlock *getSuspendedBlock() const {
+    if (auto *tbai = dyn_cast<TryBeginApplyInst>(getInstruction())) {
+      return tbai->getNormalBB();
+    }
+    return getParent();
+  }
+
+  /// True if the coroutine's end points are not yet in their final place.
+  /// try_begin_apply is never unresolved.
+  bool isUnresolved() const {
+    if (auto *bai = dyn_cast<BeginApplyInst>(getInstruction())) {
+      return bai->isUnresolved();
+    }
+    return false;
+  }
+
+  void getCoroutineEndPoints(
+      SmallVectorImpl<EndApplyInst *> &endApplyInsts,
+      SmallVectorImpl<AbortApplyInst *> &abortApplyInsts,
+      SmallVectorImpl<EndBorrowInst *> *endBorrowInsts = nullptr) const {
+    for (auto *use : getEndApplyUses()) {
+      auto *user = use->getUser();
+      if (auto *end = dyn_cast<EndApplyInst>(user)) {
+        endApplyInsts.push_back(end);
+        continue;
+      }
+      if (auto *abort = dyn_cast<AbortApplyInst>(user)) {
+        abortApplyInsts.push_back(abort);
+        continue;
+      }
+      if (endBorrowInsts) {
+        endBorrowInsts->push_back(cast<EndBorrowInst>(user));
+      }
+    }
+  }
+
+  static bool classof(const SILInstruction *inst) {
+    return ::llvm::isa<BeginApplyInst, TryBeginApplyInst>(inst);
   }
 };
 
@@ -1008,14 +1295,6 @@ struct simplify_type<const ::swift::FullApplySite>
     : public simplify_type<const ::swift::ApplySite> {};
 
 template <> struct DenseMapInfo<::swift::ApplySite> {
-  static ::swift::ApplySite getEmptyKey() {
-    return ::swift::ApplySite::getFromOpaqueValue(
-        llvm::DenseMapInfo<void *>::getEmptyKey());
-  }
-  static ::swift::ApplySite getTombstoneKey() {
-    return ::swift::ApplySite::getFromOpaqueValue(
-        llvm::DenseMapInfo<void *>::getTombstoneKey());
-  }
   static unsigned getHashValue(::swift::ApplySite AS) {
     auto *I = AS.getInstruction();
     return DenseMapInfo<::swift::SILInstruction *>::getHashValue(I);
@@ -1026,14 +1305,6 @@ template <> struct DenseMapInfo<::swift::ApplySite> {
 };
 
 template <> struct DenseMapInfo<::swift::FullApplySite> {
-  static ::swift::FullApplySite getEmptyKey() {
-    return ::swift::FullApplySite::getFromOpaqueValue(
-        llvm::DenseMapInfo<void *>::getEmptyKey());
-  }
-  static ::swift::FullApplySite getTombstoneKey() {
-    return ::swift::FullApplySite::getFromOpaqueValue(
-        llvm::DenseMapInfo<void *>::getTombstoneKey());
-  }
   static unsigned getHashValue(::swift::FullApplySite AS) {
     auto *I = AS.getInstruction();
     return DenseMapInfo<::swift::SILInstruction *>::getHashValue(I);
@@ -1053,6 +1324,10 @@ namespace swift {
 
 inline FullApplySite ApplySite::asFullApplySite() const {
   return FullApplySite::isa(getInstruction());
+}
+
+inline CoroutineApplySite EndApplyInst::getBeginApply() const {
+  return CoroutineApplySite::forToken(getToken());
 }
 
 inline bool ApplySite::isIndirectResultOperand(const Operand &op) const {

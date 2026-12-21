@@ -1,6 +1,5 @@
 // RUN: %target-sil-opt -sil-print-types -enable-sil-verify-all -deadobject-elim %s | %FileCheck %s
 
-// REQUIRES: swift_in_compiler
 
 import Swift
 import Builtin
@@ -414,7 +413,7 @@ sil @trivial_destructor_on_stack : $@convention(thin) () -> () {
 // CHECK: alloc_ref
 sil @trivial_destructor_may_trap : $@convention(thin) () -> () {
   %0 = alloc_ref $TrivialDestructor
-  %1 = unconditional_checked_cast %0 : $TrivialDestructor to AnyObject
+  %1 = unconditional_checked_cast TrivialDestructor in %0 : $TrivialDestructor to AnyObject
   strong_release %0 : $TrivialDestructor
   %4 = tuple()
   return %4 : $()

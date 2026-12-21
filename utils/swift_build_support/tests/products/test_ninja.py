@@ -42,6 +42,7 @@ class NinjaTestCase(unittest.TestCase):
         self.toolchain = host_toolchain()
         self.toolchain.cc = '/path/to/cc'
         self.toolchain.cxx = '/path/to/cxx'
+        self.toolchain.cmake = '/path/to/cmake'
 
         # Setup args
         self.args = argparse.Namespace(

@@ -16,12 +16,10 @@
 
 #include "swift/Frontend/CachedDiagnostics.h"
 
-#include "swift/AST/DiagnosticBridge.h"
 #include "swift/AST/DiagnosticConsumer.h"
 #include "swift/AST/DiagnosticsCommon.h"
 #include "swift/AST/DiagnosticsFrontend.h"
 #include "swift/AST/DiagnosticsSema.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/SourceManager.h"
 #include "swift/Frontend/Frontend.h"
 #include "swift/Frontend/FrontendInputsAndOutputs.h"
@@ -141,12 +139,11 @@ struct DiagnosticSerializer {
     // they don't contain diagnostics because FileSpecificDiagConsumer need
     // has references to input files to find subconsumer.
     auto addInputToSourceMgr = [&](const InputFile &Input) {
-      auto Path = remapFilePath(Input.getFileName());
-      SrcMgr.getExternalSourceBufferID(Path);
-
       // Fetch the source buffer from original SourceManager and create a
-      // serialized file from it.
-      auto Idx = SM.getExternalSourceBufferID(Path);
+      // serialized file from it. The original SourceManager knows the input
+      // by its name before prefix mapping, while the serializing SourceManager
+      // registers it with the remapped name.
+      auto Idx = SM.getExternalSourceBufferID(Input.getFileName());
       if (Idx != 0)
         getFileIDFromBufferID(SM, Idx);
 
@@ -346,7 +343,8 @@ unsigned DiagnosticSerializer::getFileIDFromBufferID(SourceManager &SM,
                          IsFileBacked ? "" : FileContent};
 
   // Add file to serializing source manager.
-  unsigned NewIdx = SrcMgr.addMemBufferCopy(Buf.Buffer.get());
+  unsigned NewIdx =
+      SrcMgr.addMemBufferCopy(Buf.Buffer->getBuffer(), remapFilePath(Filename));
   FileMapper[&SrcMgr].insert({CurrentFileID, NewIdx});
 
   Files.emplace_back(std::move(File));
@@ -473,13 +471,13 @@ DiagnosticSerializer::convertDiagnosticInfo(SourceManager &SM,
   };
 
   std::vector<std::string> educationalNotes;
-  if (!Info.CategoryDocumentationURL.empty())
-    educationalNotes.push_back(Info.CategoryDocumentationURL);
+  if (!Info.getCategoryDocumentationURL().empty())
+    educationalNotes.push_back(Info.getCategoryDocumentationURL().str());
   return {(uint32_t)Info.ID,
           convertSourceLoc(SM, Info.Loc),
           (uint8_t)Info.Kind,
           std::string(Text.data(), Text.size()),
-          Info.Category.str(),
+          Info.getCategoryName().str(),
           convertSourceLoc(SM, Info.BufferIndirectlyCausingDiagnostic),
           convertDiagnosticInfoArray(Info.ChildDiagnosticInfo),
           educationalNotes,
@@ -529,15 +527,35 @@ DiagnosticSerializer::deserializeFile(const SerializedFile &File) {
   auto FileName = remapFilePath(File.FileName);
 
   if (!File.ContentCASID.empty()) {
-    auto ID = CAS.parseID(File.ContentCASID);
-    if (!ID)
-      return ID.takeError();
+    auto getContentFromCAS = [this](StringRef FileName, StringRef ContentCASID)
+        -> llvm::Expected<std::unique_ptr<llvm::MemoryBuffer>> {
+      auto ID = CAS.parseID(ContentCASID);
+      if (!ID)
+        return ID.takeError();
+      auto IDRef = CAS.getReference(*ID);
+      if (!IDRef)
+        return nullptr;
 
-    auto Proxy = CAS.getProxy(*ID);
-    if (!Proxy)
-      return Proxy.takeError();
+      std::optional<llvm::cas::ObjectProxy> Proxy;
+      if (llvm::Error E = CAS.getProxyIfExists(*IDRef).moveInto(Proxy))
+        return E;
+      if (!Proxy)
+        return nullptr;
 
-    auto Content = Proxy->getMemoryBuffer(FileName);
+      return Proxy->getMemoryBuffer(FileName);
+    };
+
+    std::unique_ptr<llvm::MemoryBuffer> Content;
+    if (llvm::Error E =
+            getContentFromCAS(FileName, File.ContentCASID).moveInto(Content))
+      return E;
+    if (!Content) {
+      // Fallback to reading the file from the filesystem.
+      auto MBOrErr = llvm::MemoryBuffer::getFile(FileName);
+      if (!MBOrErr)
+        return llvm::createFileError(FileName, MBOrErr.getError());
+      Content = std::move(*MBOrErr);
+    }
     return SrcMgr.addNewSourceBuffer(std::move(Content));
   }
 
@@ -628,7 +646,7 @@ llvm::Error DiagnosticSerializer::deserializeDiagnosticInfo(
                                   FixIts,
                                   Info.IsChildNote};
   if (Info.EducationalNotePaths.size() == 1)
-    DeserializedInfo.CategoryDocumentationURL = Info.EducationalNotePaths[0];
+    DeserializedInfo.setCategoryDocumentationURL(Info.EducationalNotePaths[0]);
   return callback(DeserializedInfo);
 }
 

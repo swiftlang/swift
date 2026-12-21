@@ -23,16 +23,15 @@
 #include "SILGenBuilder.h"
 #include "swift/AST/AnyFunctionRef.h"
 #include "swift/Basic/Assertions.h"
-#include "swift/Basic/NoDiscard.h"
 #include "swift/Basic/ProfileCounter.h"
 #include "swift/Basic/Statistic.h"
 #include "swift/SIL/SILBuilder.h"
 #include "swift/SIL/SILInstruction.h"
 #include "swift/SIL/SILType.h"
-#include "llvm/ADT/PointerIntPair.h"
 
 namespace swift {
 
+class AvailabilityQuery;
 class ParameterList;
 class ProfileCounterRef;
 
@@ -199,6 +198,7 @@ static inline bool isBorrowAccess(SGFAccessKind kind) {
   case SGFAccessKind::OwnedObjectConsume:
     return false;
   }
+  llvm_unreachable("covered switch");
 }
 
 static inline bool isReadAccess(SGFAccessKind kind) {
@@ -219,6 +219,7 @@ static inline bool isConsumeAccess(SGFAccessKind kind) {
   case SGFAccessKind::OwnedObjectConsume:
     return true;
   }
+  llvm_unreachable("covered switch");
 }
 
 /// Given a read access kind, does it require an owned result?
@@ -317,6 +318,15 @@ enum class StorageReferenceOperationKind {
   Consume
 };
 
+/// The kind of resignID to call.
+enum class DistributedResignIDKind {
+  // `resignID(_:)`
+  ResignID,
+  // `resignRemoteID(_:)`
+  // Available since: Swift 6.5
+  ResignRemoteID,
+};
+
 /// SILGenFunction - an ASTVisitor for producing SIL from function bodies.
 class LLVM_LIBRARY_VISIBILITY SILGenFunction
   : public ASTVisitor<SILGenFunction>
@@ -328,8 +338,8 @@ public:
   /// The SILFunction being constructed.
   SILFunction &F;
 
-  /// The SILModuleConventions for this SIL module.
-  SILModuleConventions silConv;
+  /// F's lowered-addresses state, for conventions queries.
+  SILAddressConventions silConv;
 
   bool useLoweredAddresses() const { return silConv.useLoweredAddresses(); }
 
@@ -449,6 +459,10 @@ public:
   /// This records information about the currently active cleanups.
   CleanupManager Cleanups;
 
+  /// Features that might require cleanup at the end of emission.
+  using EmissionFinalizer = std::function<void(SILGenFunction&)>;
+  std::vector<EmissionFinalizer> EmissionFinalizers;
+
   /// The current context where formal evaluation cleanups are managed.
   FormalEvaluationContext FormalEvalContext;
 
@@ -546,35 +560,47 @@ public:
       : stateOrAlias(original)
     {
     }
-    
+
+    AddressableBuffer(const AddressableBuffer &other) = delete;
+    AddressableBuffer &operator=(const AddressableBuffer &other) = delete;
+
     AddressableBuffer(AddressableBuffer &&other)
-      : stateOrAlias(other.stateOrAlias)
+      : stateOrAlias(other.stateOrAlias), insertPoint(other.insertPoint),
+        cleanupPoints(std::move(other.cleanupPoints))
     {
+      // Make sure we clear out the state on `other` since we don't want its
+      // destructor to do anything.
       other.stateOrAlias = (State*)nullptr;
-      cleanupPoints.swap(other.cleanupPoints);
+      other.insertPoint = nullptr;
     }
     
     AddressableBuffer &operator=(AddressableBuffer &&other) {
-      if (auto state = stateOrAlias.dyn_cast<State*>()) {
-        delete state;
+      if (&other != this) {
+        this->~AddressableBuffer();
+        new (this) AddressableBuffer(std::move(other));
       }
-      stateOrAlias = other.stateOrAlias;
-      cleanupPoints.swap(other.cleanupPoints);
       return *this;
     }
 
     State *getState() {
       ASSERT(!isa<VarDecl *>(stateOrAlias) &&
              "must get state from original AddressableBuffer");
-      return stateOrAlias.dyn_cast<State*>();
+      return dyn_cast_if_present<State *>(stateOrAlias);
     }
     
     ~AddressableBuffer();
   };
   llvm::DenseMap<ValueDecl *, AddressableBuffer> AddressableBuffers;
-    
+
+  /// The function argument of a parameter that the caller passes by address
+  /// but that opaque values represent as a guaranteed object. The address of
+  /// such a parameter is value_to_address of this argument. The value that the
+  /// parameter is bound to can be a copy of it, which has a different address.
+  llvm::DenseMap<ParamDecl *, SILFunctionArgument *>
+      GuaranteedIndirectArguments;
+
   AddressableBuffer *getAddressableBufferInfo(ValueDecl *vd);
-  
+
   /// Establish the scope for the addressable buffer that might be allocated
   /// for a local variable binding.
   ///
@@ -585,9 +611,21 @@ public:
   /// cleanup is tracked to determine whether the variable is initialized on
   /// every exit path out of the scope. Otherwise, the variable is assumed to
   /// be active on every exit.
-  void enterLocalVariableAddressableBufferScope(VarDecl *decl,
-                    CleanupHandle destroyVarCleanup = CleanupHandle::invalid());
-  
+  ///
+  /// If \c endsWithFormalAccess is true, the binding's own scope ends with a
+  /// formal access, as for a borrow binding. Formal accesses end before the
+  /// enclosing scope's cleanups are emitted, so the buffer has to end with a
+  /// formal access too, pushed after the binding's, to end before the binding
+  /// does. \c destroyVarCleanup must not be provided in that case.
+  void enterLocalVariableAddressableBufferScope(
+      VarDecl *decl, CleanupHandle destroyVarCleanup = CleanupHandle::invalid(),
+      bool endsWithFormalAccess = false);
+
+  /// Tear down the addressable buffer of \c decl if it has been formed, and
+  /// otherwise remember where to, in case it is formed later.
+  void emitLocalVariableAddressableBufferCleanup(
+      CleanupLocation loc, ValueDecl *decl, CleanupHandle destroyVarCleanup);
+
   /// Get a stable address which is suitable for forming dependent pointers
   /// if possible.
   SILValue getVariableAddressableBuffer(VarDecl *decl,
@@ -687,6 +725,12 @@ public:
                                                            CanType refType,
                                                            SILValue addr,
                                                            SGFContext C);
+
+  /// Whether the initializer that the current `self.init` or `super.init`
+  /// delegates to borrows `self` rather than consuming it. This is the case for
+  /// the C++ constructor of a C++ foreign reference type.
+  bool isInitDelegationBorrowingSelf() const;
+
   /// The metatype argument to an allocating constructor, if we're emitting one.
   SILValue AllocatorMetatype;
 
@@ -966,6 +1010,10 @@ public:
   /// Return to the previous debug scope.
   void leaveDebugScope();
 
+  /// Enter the debug scope at the closing brace of the block that \p Loc
+  /// ends. Code emitted when falling off the end of a block runs there.
+  void enterBlockEndDebugScope(CleanupLocation Loc);
+
   InitializationPtr
   prepareIndirectResultInit(SILLocation loc,
                             AbstractionPattern origResultType,
@@ -1009,6 +1057,22 @@ public:
   /// Generates code for a class (isolated-)deallocating destructor. This
   /// calls the destroying destructor and then deallocates 'self'.
   void emitDeallocatingClassDestructor(DestructorDecl *dd, bool isIsolated);
+
+  /// The `@_tailAllocated` element types of \p classType's class, substituted
+  /// for it, as formal types and lowered with the owner's generic abstraction
+  /// (which the SIL verifier requires of `alloc_ref` and `dealloc_ref`).
+  /// Returns false if the class has none or this isn't Embedded Swift.
+  bool getTailAllocatedElementTypes(CanType classType,
+                                    SmallVectorImpl<CanType> &formalTypes,
+                                    SmallVectorImpl<SILType> &loweredTypes);
+
+  /// The tail elements of a `@_tailAllocated` class instance, for its
+  /// `dealloc_ref`: the attribute's element types and the counts read from its
+  /// counts property. Empty if the class has none or this isn't Embedded
+  /// Swift.
+  void emitTailAllocatedElements(SILLocation loc, SILValue selfValue,
+                                 SmallVectorImpl<SILType> &tailTypes,
+                                 SmallVectorImpl<SILValue> &tailCounts);
 
   /// Generates code for the deinit of the move only type and destroys all of
   /// the fields.
@@ -1054,9 +1118,12 @@ public:
   /// \param selfDecl The 'self' declaration within the current function.
   /// \param field The stored property that has to be initialized.
   /// \param substitutions The substitutions to apply to initializer and setter.
-  void emitMemberInitializer(DeclContext *dc, VarDecl *selfDecl,
-                             PatternBindingDecl *field,
-                             SubstitutionMap substitutions);
+  /// \param initAccessorSubsumedStorage Stored properties set up through an init
+  /// accessor on another property; their own initializer is skipped.
+  void emitMemberInitializer(
+      DeclContext *dc, VarDecl *selfDecl, PatternBindingDecl *field,
+      SubstitutionMap substitutions,
+      const llvm::SmallPtrSetImpl<VarDecl *> &initAccessorSubsumedStorage);
 
   void emitMemberInitializationViaInitAccessor(DeclContext *dc,
                                                VarDecl *selfDecl,
@@ -1321,6 +1388,32 @@ public:
 
   void mergeCleanupBlocks();
 
+  void finalizeEmission();
+  void finalizeAddTaskLocalValue(BuiltinInst *builtin);
+  void finalizeTaskPushDeadline(BuiltinInst *builtin);
+
+  /// Add a callback that will run when emission is complete for the
+  /// current function. The callback is expected to have signature:
+  ///
+  ///   void (SILGenFunction &)
+  ///
+  /// The callback escapes the local scope and therefore must not capture
+  /// local variables by reference (i.e. do not use `[&]` in your lambda).
+  ///
+  /// Using this is generally a sign of a hack. Most "clean-up" work
+  /// should be handled by inserting instructions normally, either
+  /// immediately during emission or using a Cleanup object that will
+  /// insert code along exits from the current language-level scope. And
+  /// if the clean-up requires any kind of sophisticated analysis, it
+  /// probably deserves to go in a proper pass. An emission finalizer
+  /// might be appropriate for a hack that solves a narrow problem that
+  /// you can't justify solving in a more principled way, like patching
+  /// up scopes around a specific builtin call.
+  template <class Fn>
+  void addEmissionFinalizer(Fn &&fn) {
+    EmissionFinalizers.emplace_back(std::forward<Fn>(fn));
+  }
+
   //===--------------------------------------------------------------------===//
   // Concurrency
   //===--------------------------------------------------------------------===//
@@ -1421,9 +1514,11 @@ public:
   ManagedValue emitGlobalActorIsolation(SILLocation loc,
                                         CanType globalActorType);
 
-  /// Emit a "hoppable" reference to an executor for the opaque isolation
-  /// stored in an @isolated(any) function value.
-  SILValue emitLoadErasedExecutor(SILLocation loc, ManagedValue fn);
+  /// Generate a hop to the opaque isolation stored in an @isolated(any)
+  /// function value. The borrow of the function ends after the hop, so the
+  /// caller can consume the function afterward.
+  ExecutorBreadcrumb emitHopToErasedIsolation(SILLocation loc,
+                                              ManagedValue fn);
 
   /// Load the opaque isolation value from an @isolated(any) function
   /// value.
@@ -1451,6 +1546,19 @@ public:
 
   /// Emit debug info for the artificial error inout argument.
   void emitErrorArgument(SILLocation Loc, unsigned ArgNo);
+
+  /// Returns true if no value of the given type can exist from the point of
+  /// view of this function. A resilient enum with no cases isn't uninhabited,
+  /// since a future version of the enum's module may add cases.
+  bool isUninhabited(Type type);
+
+  /// Returns true if no value of the given type, such as 'Never' or
+  /// '(Never, Int)', can exist from the point of view of this function.
+  bool isStructurallyUninhabited(Type type);
+
+  /// Emit a call to the runtime function that reports a value of an enum case
+  /// that this function doesn't know about, followed by an unreachable.
+  void emitTrapForUnexpectedEnumCase(SILLocation loc, CanType type);
 
   /// emitProlog - Generates prolog code to allocate and clean up mutable
   /// storage for closure captures and local arguments.
@@ -1540,8 +1648,14 @@ public:
   /// emitSelfDecl - Emit a SILArgument for 'self', register it in varlocs, set
   /// up debug info, etc.  This returns the 'self' value.
   ///
-  /// This is intended to only be used for destructors.
-  SILValue emitSelfDeclForDestructor(VarDecl *selfDecl);
+  /// This is intended to only be used for class `deinit`s.
+  SILValue emitSelfDeclForClassDeinit(VarDecl *selfDecl);
+
+  /// emitSelfDecl - Emit a SILArgument for 'self', register it in varlocs, set
+  /// up debug info, etc.  This returns the 'self' value.
+  ///
+  /// This is intended to only be used for struct or enum `deinit`s.
+  SILValue emitSelfDeclForMoveOnlyDeinit(VarDecl *selfDecl);
 
   /// Emits a temporary allocation that will be deallocated automatically at the
   /// end of the current scope. Returns the address of the allocation.
@@ -1724,6 +1838,12 @@ public:
                                             CanType inputTy,
                                             SILType resultTy);
 
+  ManagedValue emitDoubleToCGFloat(SILLocation loc,
+                                   SILValue doubleValue, SGFContext C);
+
+  ManagedValue emitCGFloatToDouble(SILLocation loc,
+                                   SILValue cgfloatValue, SGFContext C);
+
   ManagedValue manageOpaqueValue(ManagedValue value,
                                  SILLocation loc,
                                  SGFContext C);
@@ -1765,12 +1885,15 @@ public:
                             CanType existentialType,
                             SGFContext C = SGFContext());
 
-  RValue emitCollectionConversion(SILLocation loc,
-                                  FuncDecl *fn,
-                                  CanType fromCollection,
-                                  CanType toCollection,
-                                  ManagedValue mv,
-                                  SGFContext C);
+  enum class CollectionCastKind {
+    Upcast,
+    ForceDowncast,
+    ConditionalDowncast,
+  };
+
+  RValue emitCollectionConversion(SILLocation loc, CanType fromCollection,
+                                  CanType toCollection, ManagedValue mv,
+                                  CollectionCastKind castKind, SGFContext C);
 
   //===--------------------------------------------------------------------===//
   // Recursive entry points
@@ -1801,7 +1924,8 @@ public:
   // Patterns
   //===--------------------------------------------------------------------===//
 
-  void emitStmtCondition(StmtCondition Cond, JumpDest FalseDest, SILLocation loc,
+  void emitStmtCondition(StmtCondition Cond, JumpDest FalseDest,
+                         Stmt *parentStmt,
                          ProfileCounter NumTrueTaken = ProfileCounter(),
                          ProfileCounter NumFalseTaken = ProfileCounter());
 
@@ -1824,6 +1948,9 @@ public:
   /// The location defaults to \c E.
   void emitExprInto(Expr *E, Initialization *I,
                     std::optional<SILLocation> L = std::nullopt);
+
+  /// Borrow the given expression into a borrow binding's Initialization.
+  void emitBorrowInto(Expr *E, Initialization *I, SILLocation loc);
 
   /// Emit the given expression as an r-value.
   RValue emitRValue(Expr *E, SGFContext C = SGFContext());
@@ -2047,8 +2174,6 @@ public:
   void emitFinishAsyncLet(SILLocation loc, SILValue asyncLet, SILValue resultBuf);
 
   ManagedValue emitReadAsyncLetBinding(SILLocation loc, VarDecl *var);
-  
-  ManagedValue emitCancelAsyncTask(SILLocation loc, SILValue task);
 
   ManagedValue emitCreateAsyncMainTask(SILLocation loc, SubstitutionMap subs,
                                        ManagedValue flags,
@@ -2086,7 +2211,7 @@ public:
                                         bool isOnSelfParameter);
 
   ManagedValue applyBorrowMutateAccessor(SILLocation loc, ManagedValue fn,
-                                         bool canUnwind, SubstitutionMap subs,
+                                         SubstitutionMap subs,
                                          ArrayRef<ManagedValue> args,
                                          CanSILFunctionType substFnType,
                                          ApplyOptions options);
@@ -2267,8 +2392,9 @@ public:
                        SILValue selfValue,
                        SILDeclRef methodConstant,
                        SubstitutionMap subMap);
-  
-  SILValue emitMetatypeOfValue(SILLocation loc, Expr *baseExpr);
+
+  SILValue emitMetatypeOfValue(SILLocation loc, Expr *baseExpr,
+                               CanType resultType = CanType());
 
   void emitReturnExpr(SILLocation loc, Expr *ret);
 
@@ -2385,9 +2511,10 @@ public:
                             bool canUnwind, SubstitutionMap subs,
                             ArrayRef<SILValue> args,
                             SmallVectorImpl<SILValue> &yields);
-  void emitEndApplyWithRethrow(SILLocation loc,
-                               MultipleValueInstructionResult *token,
-                               SILValue allocation);
+  SILValue emitEndApplyWithRethrow(SILLocation loc,
+                                   MultipleValueInstructionResult *token,
+                                   SILValue allocation,
+                                   SILType resultType);
 
   ManagedValue emitExtractFunctionIsolation(SILLocation loc,
                                         ArgumentSource &&fnValue);
@@ -2450,6 +2577,13 @@ public:
   void emitOpenExistentialExpr(OpenExistentialExpr *e, F emitSubExpr) {
     emitOpenExistentialExprImpl(e, emitSubExpr);
   }
+
+  /// A mapping from opaque statements to the statements that should be emitted.
+  llvm::SmallDenseMap<OpaqueStmt *, Stmt *> OpaqueStmts;
+
+  /// A mapping from OpaqueValueExprs to the whole expressions that should be
+  /// emitted.
+  llvm::SmallDenseMap<OpaqueValueExpr *, Expr *> OpaqueExprs;
 
   /// Mapping from OpaqueValueExpr/PackElementExpr to their values.
   llvm::SmallDenseMap<Expr *, ManagedValue> OpaqueValues;
@@ -2751,6 +2885,11 @@ public:
   /// Emit an `if #available` query, returning the resulting boolean test value.
   SILValue emitIfAvailableQuery(SILLocation loc, PoundAvailableInfo *info);
 
+  /// Emit an availability query for the given `AvailabilityQuery`, returning
+  /// the resulting boolean test value
+  SILValue emitAvailabilityQuery(SILLocation loc,
+                                 const AvailabilityQuery &query);
+
   //===--------------------------------------------------------------------===//
   // Back Deployment thunks
   //===--------------------------------------------------------------------===//
@@ -2809,6 +2948,10 @@ public:
   /// corresponding SIL function for it.
   void emitDistributedActorFactory(FuncDecl *fd); // TODO(distributed): this is the "resolve"
 
+  /// Emits a call to `__isRemoteActor(self)` and returns the unwrapped i1.
+  SILValue emitDistributedActorIsRemote(SILLocation Loc, SILValue selfValue,
+                                        Type selfTy);
+
   void emitDistributedIfRemoteBranch(SILLocation Loc, SILValue selfValue,
                                      Type selfTy, SILBasicBlock *isRemoteBB,
                                      SILBasicBlock *isLocalBB);
@@ -2824,7 +2967,7 @@ public:
   /// Specifically, this code emits SIL that performs the call
   ///
   /// \verbatim
-  ///   self.actorSystem.resignID(self.id)
+  ///   self.actorSystem.resign(Remote)ID(self.id)
   /// \endverbatim
   ///
   /// using the current builder's state as the injection point.
@@ -2832,7 +2975,8 @@ public:
   /// \param actorDecl the declaration corresponding to the actor
   /// \param actorSelf the SIL value representing the distributed actor instance
   void emitDistributedActorSystemResignIDCall(SILLocation loc,
-                              ClassDecl *actorDecl, ManagedValue actorSelf);
+                              ClassDecl *actorDecl, ManagedValue actorSelf,
+                              DistributedResignIDKind kind);
 
   /// Emits check for remote actor and a branch that implements deallocating
   /// deinit for remote proxy. Calls \p emitLocalDeinit to generate branch for
@@ -2862,9 +3006,11 @@ public:
   void emitPatternBinding(PatternBindingDecl *D, unsigned entry,
                           bool generateDebugInfo);
 
-  InitializationPtr
-  emitPatternBindingInitialization(Pattern *P, JumpDest failureDest,
-                                   bool generateDebugInfo = true);
+  InitializationPtr emitPatternBindingInitialization(
+      Pattern *P, JumpDest failureDest, bool generateDebugInfo = true,
+      ProfileCounter numTrueTaken = ProfileCounter(),
+      ProfileCounter numFalseTaken = ProfileCounter(),
+      std::optional<SILLocation> customInitLoc = std::nullopt);
 
   void visitNominalTypeDecl(NominalTypeDecl *D) {
     // No lowering support needed.
@@ -3060,9 +3206,6 @@ public:
                                               SILValue addr,
                                               CanType concreteFormalType,
                                               ExistentialRepresentation repr);
-
-  /// Enter a cleanup to cancel the given task.
-  CleanupHandle enterCancelAsyncTaskCleanup(SILValue task);
 
   // Enter a cleanup to cancel and destroy an AsyncLet as it leaves the scope.
   CleanupHandle enterAsyncLetCleanup(SILValue alet, SILValue resultBuf);
@@ -3338,6 +3481,27 @@ public:
   /// If context is init accessor, find a mapping between the given type
   /// property and argument declaration synthesized for it.
   ParamDecl *isMappedToInitAccessorArgument(VarDecl *property);
+  
+  /// Arrange for an end-of-formal-scope marker for the given variable
+  /// binding value to be emitted when the current scope is exited.
+  /// 
+  /// This instruction by itself does not have any effects, but serves as a
+  /// marker for lifetime resolution so that it can reason about the formal
+  /// scopes of variables.
+  void enterFormalScopeCleanup(SILLocation loc, SILValue value);
+  
+  /// Arrange for an end-of-formal-scope marker for the given variable
+  /// binding value (which may not yet be determined, but must be bound before
+  /// the cleanup runs) to be emitted when the current scope is exited.
+  /// 
+  /// This instruction by itself does not have any effects, but serves as a
+  /// marker for lifetime resolution so that it can reason about the formal
+  /// scopes of variables.
+  void enterLetBindingFormalScopeCleanup(VarDecl *vd);
+
+  /// Are we using the SILMoveOnlyWrappedType to check bindings that are
+  /// @noImplicitCopy?
+  bool usingWrapperTypeImplicitCopyEnforcement();
 };
 
 

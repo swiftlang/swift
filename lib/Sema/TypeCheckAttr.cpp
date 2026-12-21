@@ -27,38 +27,55 @@
 #include "swift/AST/ASTVisitor.h"
 #include "swift/AST/Attr.h"
 #include "swift/AST/AttrKind.h"
+#include "swift/AST/AvailabilityQuery.h"
 #include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/DeclExportabilityVisitor.h"
+#include "swift/AST/DiagnosticEngine.h"
 #include "swift/AST/DiagnosticsParse.h"
 #include "swift/AST/DiagnosticsSema.h"
 #include "swift/AST/Effects.h"
 #include "swift/AST/ExistentialLayout.h"
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/ImportCache.h"
+#include "swift/AST/LookupKinds.h"
 #include "swift/AST/MacroDefinition.h"
 #include "swift/AST/ModuleNameLookup.h"
 #include "swift/AST/NameLookup.h"
 #include "swift/AST/NameLookupRequests.h"
 #include "swift/AST/ParameterList.h"
 #include "swift/AST/PropertyWrappers.h"
+#include "swift/AST/SemanticAttrs.h"
 #include "swift/AST/SourceFile.h"
 #include "swift/AST/StorageImpl.h"
 #include "swift/AST/SwiftNameTranslation.h"
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/AST/Types.h"
 #include "swift/Basic/Assertions.h"
+#include "swift/Basic/SourceLoc.h"
+#include "swift/Basic/SourceManager.h"
+#include "swift/Basic/UUID.h" // for COM
+#include "swift/ClangImporter/ClangImporter.h"
 #include "swift/Parse/Lexer.h"
 #include "swift/Parse/ParseDeclName.h"
 #include "swift/Sema/IDETypeChecking.h"
+#include "clang/AST/Decl.h"
 #include "clang/Basic/CharInfo.h"
+#include "clang/Basic/TargetInfo.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/TinyPtrVector.h"
 #include "llvm/Support/Debug.h"
 #include <optional>
 
 using namespace swift;
+
+/// Returns the name of \p attr as written in source for a diagnostic, with the
+/// `@` of an attribute, such as `@callable(once)`.
+static std::string getAttrNameForDiagnostics(const DeclAttribute *attr) {
+  return (attr->isDeclModifier() ? "" : "@") + attr->getAttrName().str();
+}
 
 namespace {
 /// This visits each attribute on a decl.  The visitor should return true if
@@ -102,19 +119,34 @@ public:
   /// Emits a diagnostic if there is no availability specified for the given
   /// platform, as required by the given attribute. Returns true if a diagnostic
   /// was emitted.
-  bool diagnoseMissingAvailability(DeclAttribute *attr, PlatformKind platform) {
+  bool diagnoseMissingAvailability(OriginallyDefinedInAttr *attr, PlatformKind platform) {
     auto IntroVer = D->getIntroducedOSVersion(platform);
-    if (IntroVer.has_value())
-      return false;
-
-    if (auto *VD = dyn_cast<ValueDecl>(D)) {
-      diagnose(attr->AtLoc, diag::attr_requires_decl_availability_for_platform,
-               attr, VD->getName(), prettyPlatformString(platform));
+    if (IntroVer.has_value()) {
+      if (IntroVer.value() > attr->getMovedVersion()) {
+        diagnose(attr->AtLoc,
+                 diag::originally_definedin_must_not_before_available_version);
+        return true;
+      }
     } else {
-      diagnose(attr->AtLoc, diag::attr_requires_availability_for_platform, attr,
-               prettyPlatformString(platform));
+      // Also accept explicit unconditional unavailability as sufficient
+      // availability annotation. This handles the case where @_spi_available is
+      // rewritten to @available(platform, unavailable) in the public
+      // swiftinterface. Only apply this relaxation when parsing a textual
+      // interface file, since meaningful introductory version is necessary for us
+      // to emit linker directives while compiling source code.
+      if (D->getDeclContext()->isInSwiftinterface()) {
+        for (auto semanticAttr :
+             D->getSemanticAvailableAttrs(/*includeInactive=*/true)) {
+          if (semanticAttr.getPlatform() == platform &&
+              semanticAttr.isUnconditionallyUnavailable())
+            return false;
+        }
+      }
+      diagnose(attr->AtLoc, diag::attr_requires_decl_availability_for_platform,
+               attr, D, prettyPlatformString(platform));
+      return true;
     }
-    return true;
+    return false;
   }
 
   void checkIsolatedDeinitAttr(DeclAttribute *attr) {
@@ -164,6 +196,7 @@ public:
   IGNORED_ATTR(AlwaysEmitIntoClient)
   IGNORED_ATTR(HasInitialValue)
   IGNORED_ATTR(ClangImporterSynthesizedType)
+  IGNORED_ATTR(Callable) // Only valid on closures; see ClosureAttributeChecker.
   IGNORED_ATTR(Convenience)
   IGNORED_ATTR(Effects)
   IGNORED_ATTR(Exported)
@@ -174,10 +207,10 @@ public:
   IGNORED_ATTR(ObjCBridged)
   IGNORED_ATTR(ObjCNonLazyRealization)
   IGNORED_ATTR(ObjCRuntimeName)
+  IGNORED_ATTR(Once) // Only valid on closures; see ClosureAttributeChecker.
   IGNORED_ATTR(RawDocComment)
   IGNORED_ATTR(RequiresStoredPropertyInits)
   IGNORED_ATTR(RestatedObjCConformance)
-  IGNORED_ATTR(Semantics)
   IGNORED_ATTR(NoLocks)
   IGNORED_ATTR(NoAllocation)
   IGNORED_ATTR(NoRuntime)
@@ -205,9 +238,9 @@ public:
   IGNORED_ATTR(Documentation)
   IGNORED_ATTR(LexicalLifetimes)
   IGNORED_ATTR(AllowFeatureSuppression)
-  IGNORED_ATTR(PreInverseGenerics)
   IGNORED_ATTR(Safe)
-  IGNORED_ATTR(Warn)
+  IGNORED_ATTR(Diagnose)
+  IGNORED_ATTR(CArrayProjection)
 #undef IGNORED_ATTR
 
   void visitABIAttr(ABIAttr *attr) {
@@ -317,6 +350,13 @@ public:
   void visitOwnedAttr(OwnedAttr *attr) {
     assert(!D->hasClangNode() && "@_owned on imported declaration?");
 
+    if (!Ctx.LangOpts.hasFeature(Feature::UnderscoreOwned) &&
+        !D->getDeclContext()->isInSwiftinterface()) {
+      Ctx.Diags.diagnose(attr->getLocation(),
+                         diag::attribute_requires_experimental_feature, attr,
+                         "UnderscoreOwned");
+    }
+
     auto *ASD = cast<AbstractStorageDecl>(D);
 
     // Ensure it defines a 'get' for read accesses.
@@ -393,10 +433,14 @@ public:
   void visitAvailableAttr(AvailableAttr *attr);
 
   void visitCDeclAttr(CDeclAttr *attr);
+  void visitCxxDeclAttr(CxxDeclAttr *attr);
+  void visitCOMAttr(COMAttr *attr);
   void visitExposeAttr(ExposeAttr *attr);
   void visitExternAttr(ExternAttr *attr);
   void visitUsedAttr(UsedAttr *attr);
   void visitSectionAttr(SectionAttr *attr);
+  void visitTargetAttr(TargetAttr *attr);
+  void visitTailAllocatedAttr(TailAllocatedAttr *attr);
 
   void visitDynamicCallableAttr(DynamicCallableAttr *attr);
 
@@ -405,6 +449,7 @@ public:
   void visitNSCopyingAttr(NSCopyingAttr *attr);
   void visitRequiredAttr(RequiredAttr *attr);
   void visitRethrowsAttr(RethrowsAttr *attr);
+  void visitReparentableAttr(ReparentableAttr *attr);
 
   void checkApplicationMainAttribute(DeclAttribute *attr,
                                      Identifier Id_ApplicationDelegate,
@@ -436,7 +481,9 @@ public:
   void visitOptimizeAttr(OptimizeAttr *attr);
   void visitExclusivityAttr(ExclusivityAttr *attr);
   void visitNeverEmitIntoClientAttr(NeverEmitIntoClientAttr *attr);
+  void diagnoseNeverEmittedIntoClientInBackDeployedType(DeclAttribute *attr);
   void visitExportAttr(ExportAttr *attr);
+  void visitSemanticsAttr(SemanticsAttr *attr);
 
   void visitDiscardableResultAttr(DiscardableResultAttr *attr);
   void visitDynamicReplacementAttr(DynamicReplacementAttr *attr);
@@ -498,7 +545,8 @@ public:
   void visitSendableAttr(SendableAttr *attr);
 
   void visitMacroRoleAttr(MacroRoleAttr *attr);
-  
+
+  void visitPreInverseGenericsAttr(PreInverseGenericsAttr *attr);
   void visitRawLayoutAttr(RawLayoutAttr *attr);
 
   void visitNonEscapableAttr(NonEscapableAttr *attr);
@@ -512,6 +560,9 @@ public:
   void visitAddressableForDependenciesAttr(AddressableForDependenciesAttr *attr);
   void visitUnsafeAttr(UnsafeAttr *attr);
   void visitUnsafeSelfDependentResultAttr(UnsafeSelfDependentResultAttr *attr);
+
+  void visitCoroutineAttr(CoroutineAttr *attr);
+  void visitScopeParamsAttr(ScopeParamsAttr *attr);
 };
 
 } // end anonymous namespace
@@ -680,7 +731,7 @@ void AttributeChecker::visitMutationAttr(DeclAttribute *attr) {
     }
 
     // Types who are marked @_staticExclusiveOnly cannot have mutating functions.
-    if (auto SD = contextTy->getStructOrBoundGenericStruct()) {
+    if (auto SD = contextTy->getStructDecl()) {
       if (SD->getAttrs().hasAttribute<StaticExclusiveOnlyAttr>() &&
           attrModifier == SelfAccessKind::Mutating) {
         diagnoseAndRemoveAttr(attr, diag::attr_static_exclusive_only_mutating,
@@ -738,35 +789,45 @@ void AttributeChecker::visitMutationAttr(DeclAttribute *attr) {
     diagnoseAndRemoveAttr(attr, diag::static_functions_not_mutating);
 
   auto *accessor = dyn_cast<AccessorDecl>(FD);
-  if (accessor &&
-      (accessor->isBorrowAccessor() || accessor->isMutateAccessor())) {
-    if (attrModifier == SelfAccessKind::Consuming ||
-        attrModifier == SelfAccessKind::LegacyConsuming) {
-      diagnoseAndRemoveAttr(
-          attr, diag::consuming_invalid_borrow_mutate_accessor,
-          getAccessorNameForDiagnostic(accessor, /*article*/ true));
+  if (accessor) {
+    if (accessor->isBorrowAccessor() || accessor->isMutateAccessor()) {
+      if (attrModifier == SelfAccessKind::Consuming ||
+          attrModifier == SelfAccessKind::LegacyConsuming) {
+        diagnoseAndRemoveAttr(
+            attr, diag::modifier_invalid_borrow_mutate_accessor,
+            getAccessorNameForDiagnostic(accessor, /*article*/ true),
+            "consuming");
+      }
     }
-    if (attrModifier == SelfAccessKind::NonMutating &&
-        accessor->isMutateAccessor()) {
-      diagnoseAndRemoveAttr(
-          attr, diag::ownership_modifier_unsupported_borrow_mutate_accessor,
-          attr->getAttrName(),
-          getAccessorNameForDiagnostic(accessor, /*article*/ true));
-    }
-    if (attrModifier == SelfAccessKind::Mutating &&
-        accessor->isBorrowAccessor()) {
-      diagnoseAndRemoveAttr(
-          attr, diag::ownership_modifier_unsupported_borrow_mutate_accessor,
-          attr->getAttrName(),
-          getAccessorNameForDiagnostic(accessor, /*article*/ true));
+    if (accessor->isMutateAccessor()) {
+      if (attrModifier == SelfAccessKind::Borrowing) {
+        diagnoseAndRemoveAttr(
+            attr, diag::modifier_invalid_borrow_mutate_accessor,
+            getAccessorNameForDiagnostic(accessor, /*article*/ true),
+            "borrowing");
+      }
     }
   }
 }
 
 void AttributeChecker::visitDynamicAttr(DynamicAttr *attr) {
   // Members cannot be both dynamic and @_transparent.
-  if (D->getAttrs().hasAttribute<TransparentAttr>())
+  if (D->getAttrs().hasAttribute<TransparentAttr>()) {
     diagnoseAndRemoveAttr(attr, diag::dynamic_with_transparent);
+    return;
+  }
+
+  // Embedded Swift does not support dynamic replacement, so 'dynamic' is
+  // ignored (see IsDynamicRequest).
+  if (attr->isImplicit())
+    return;
+  auto *dc = isa<DeclContext>(D) ? cast<DeclContext>(D) : D->getDeclContext();
+  if (auto behavior =
+          shouldDiagnoseEmbeddedLimitations(dc, attr->getLocation())) {
+    diagnose(attr->getLocation(), diag::dynamic_in_embedded_swift, D)
+        .limitBehavior(*behavior)
+        .fixItRemove(attr->getRange());
+  }
 }
 
 /// Replaces asynchronous IBActionAttr/IBSegueActionAttr function declarations
@@ -1038,7 +1099,7 @@ isAcceptableOutletType(Type type, bool &isArray, ASTContext &ctx) {
     isArray = true;
 
     // Handle Array<T>. T must be an Objective-C class or protocol.
-    auto boundTy = type->castTo<BoundGenericStructType>();
+    auto boundTy = type->castTo<StructType>();
     auto boundArgs = boundTy->getGenericArgs();
     assert(boundArgs.size() == 1 && "invalid Array declaration");
     Type elementTy = boundArgs.front();
@@ -1337,7 +1398,7 @@ void AttributeChecker::visitAccessControlAttr(AccessControlAttr *attr) {
             diagnose(attr->getLocation(),
                      diag::access_control_non_objc_open_member, VD)
                 .fixItReplace(attr->getRange(), "public")
-                .warnUntilFutureLanguageMode();
+                .warnUntilLanguageMode(LanguageMode::future);
           }
         }
       }
@@ -1544,8 +1605,14 @@ void AttributeChecker::visitObjCAttr(ObjCAttr *attr) {
     if (!Ext->getSelfClassDecl())
       error = diag::objc_extension_not_class;
   } else if (auto ED = dyn_cast<EnumDecl>(D)) {
-    if (ED->isGenericContext())
-      error = diag::objc_enum_generic;
+    // @objc (and @c) enums cannot be generic.
+    if (ED->isGenericContext()) {
+      diagnoseAndRemoveAttr(attr, diag::objc_enum_generic, ED,
+                            getObjCDiagnosticAttrKind(reason))
+          .limitBehavior(behavior);
+      reason.describe(D);
+      return;
+    }
   } else if (auto EED = dyn_cast<EnumElementDecl>(D)) {
     auto ED = EED->getParentEnum();
     if (!ED->getAttrs().hasAttribute<ObjCAttr>())
@@ -1553,7 +1620,10 @@ void AttributeChecker::visitObjCAttr(ObjCAttr *attr) {
     else if (attr->hasName() && EED->getParentCase()->getElements().size() > 1)
       error = diag::objc_enum_case_multi;
   } else if (auto *func = dyn_cast<FuncDecl>(D)) {
-    if (!checkObjCDeclContext(D))
+    // A top-level function may be @objc (SE-0495): it is exposed as a
+    // C-callable entry point that accepts Objective-C types, rather than an
+    // Objective-C method.
+    if (!checkObjCDeclContext(D) && !func->isObjCGlobalFunction())
       error = diag::invalid_objc_decl_context;
     else if (auto accessor = dyn_cast<AccessorDecl>(func))
       if (!accessor->isGetterOrSetter()) {
@@ -1595,8 +1665,9 @@ void AttributeChecker::visitObjCAttr(ObjCAttr *attr) {
   if (auto objcName = attr->getName()) {
     if (isa<ClassDecl>(D) || isa<ProtocolDecl>(D) || isa<VarDecl>(D)
         || isa<EnumDecl>(D) || isa<EnumElementDecl>(D)
-        || isa<ExtensionDecl>(D)) {
-      // Types and properties can only have nullary
+        || isa<ExtensionDecl>(D)
+        || (isa<FuncDecl>(D) && cast<FuncDecl>(D)->isObjCGlobalFunction())) {
+      // Types, properties, and top-level functions can only have nullary
       // names. Complain and recover by chopping off everything
       // after the first name.
       if (objcName->getNumArgs() > 0) {
@@ -1716,27 +1787,6 @@ void AttributeChecker::visitNonObjCAttr(NonObjCAttr *attr) {
   }
 }
 
-static bool hasObjCImplementationFeature(Decl *D, ObjCImplementationAttr *attr,
-                                         Feature requiredFeature) {
-  auto &ctx = D->getASTContext();
-
-  if (ctx.LangOpts.hasFeature(requiredFeature))
-    return true;
-
-  // Allow the use of @_objcImplementation *without* Feature::ObjCImplementation
-  // as long as you're using the early adopter syntax. (Avoids breaking existing
-  // adopters.)
-  if (requiredFeature == Feature::ObjCImplementation && attr->isEarlyAdopter())
-    return true;
-
-  // Either you're using Feature::ObjCImplementation without the early adopter
-  // syntax, or you're using Feature::CImplementation. Either way, no go.
-  ctx.Diags.diagnose(attr->getLocation(), diag::requires_experimental_feature,
-                     attr->getAttrName(), attr->isDeclModifier(),
-                     requiredFeature.getName());
-  return false;
-}
-
 static SourceRange getArgListRange(ASTContext &Ctx, DeclAttribute *attr) {
   // attr->getRange() covers the attr name and argument list; adjust it to
   // exclude the first token.
@@ -1746,6 +1796,293 @@ static SourceRange getArgListRange(ASTContext &Ctx, DeclAttribute *attr) {
     return SourceRange(newStart, attr->getRange().End);
   }
   return SourceRange();
+}
+
+/// Collect every `_SwiftifyImport`-generated peer function across the macro
+/// expansion buffers \p peerBuffers of \p importedAFD into \p swiftifyPeers.
+static void
+collectSwiftifyPeers(AbstractFunctionDecl *importedAFD,
+                     ArrayRef<unsigned> peerBuffers, SourceManager &sourceMgr,
+                     SmallVectorImpl<AbstractFunctionDecl *> &swiftifyPeers) {
+  for (unsigned bufferID : peerBuffers) {
+    const GeneratedSourceInfo *info =
+        sourceMgr.getGeneratedSourceInfo(bufferID);
+    if (!info || info->macroName != "_SwiftifyImport")
+      continue;
+
+    SourceLoc startLoc = sourceMgr.getLocForBufferStart(bufferID);
+    auto *moduleDecl = importedAFD->getModuleContext();
+    auto *peerFile = moduleDecl->getSourceFileContainingLocation(startLoc);
+    if (!peerFile)
+      continue;
+
+    for (auto *peer : peerFile->getTopLevelDecls())
+      if (auto *peerFunc = dyn_cast<AbstractFunctionDecl>(peer))
+        swiftifyPeers.push_back(peerFunc);
+  }
+}
+
+/// Emit per-parameter type/ownership mismatch diagnostics for a safe
+/// `@implementation` \p safeAFD whose signature did not match \p peer, a
+/// same-arity `_SwiftifyImport`-generated wrapper.
+static void diagnoseParamTypeMismatches(ASTContext &ctx,
+                                        AbstractFunctionDecl *safeAFD,
+                                        AbstractFunctionDecl *peer) {
+  auto *safeParams = safeAFD->getParameters();
+  auto *peerParams = peer->getParameters();
+  for (unsigned i = 0, n = safeParams->size(); i < n; ++i) {
+    auto *safeParam = safeParams->get(i);
+    auto *peerParam = peerParams->get(i);
+    Type safeTy = safeParam->getInterfaceType();
+    Type peerTy = peerParam->getInterfaceType();
+    if (safeTy.isNull() || peerTy.isNull())
+      continue;
+    if (!safeTy->isEqual(peerTy)) {
+      ctx.Diags.diagnoseWithNotes(
+          ctx.Diags.diagnose(safeParam,
+                             diag::implementation_safe_param_type_mismatch,
+                             safeAFD, i + 1, safeTy, peerTy),
+          [&]() {
+            ctx.Diags.diagnose(peer,
+                               diag::implementation_safe_swiftify_peer_here);
+          });
+    } else if (safeParam->getSpecifier() != peerParam->getSpecifier()) {
+      ctx.Diags.diagnoseWithNotes(
+          ctx.Diags.diagnose(
+              safeParam, diag::implementation_safe_param_ownership_mismatch,
+              safeAFD, i + 1,
+              getNameForParamSpecifier(safeParam->getSpecifier()),
+              getNameForParamSpecifier(peerParam->getSpecifier())),
+          [&]() {
+            ctx.Diags.diagnose(peer,
+                               diag::implementation_safe_swiftify_peer_here);
+          });
+    }
+  }
+
+  // The parameters can line up while the result type does not; the generated
+  // peer forwards in the C result context, so report that mismatch here too.
+  auto *safeFn = dyn_cast<FuncDecl>(safeAFD);
+  auto *peerFn = dyn_cast<FuncDecl>(peer);
+  if (safeFn && peerFn) {
+    Type safeResult = safeFn->getResultInterfaceType();
+    Type peerResult = peerFn->getResultInterfaceType();
+    if (!safeResult.isNull() && !peerResult.isNull() &&
+        !safeResult->isEqual(peerResult)) {
+      ctx.Diags.diagnoseWithNotes(
+          ctx.Diags.diagnose(safeAFD,
+                             diag::implementation_safe_result_type_mismatch,
+                             safeAFD, safeResult, peerResult),
+          [&]() {
+            ctx.Diags.diagnose(peer,
+                               diag::implementation_safe_swiftify_peer_here);
+          });
+    }
+  }
+}
+
+/// Walk the macro-expanded peers of \p importedAFD, find the
+/// `@_SwiftifyImport`-generated safe wrapper(s), and compare their signatures
+/// against the user's safe `@implementation` function \p safeAFD.
+///
+/// `@_SwiftifyImport` may emit more than one safe overload for the same C
+/// function (e.g. an `UnsafeBufferPointer<T>`-typed overload when only
+/// `__counted_by` is present, plus a `Span<T>`-typed overload when
+/// `__noescape` is also present). The safe original is a structural match if
+/// it has the same parameter list as *any* generated overload; otherwise we
+/// diagnose against the first peer and let the user line up their C
+/// annotations accordingly (e.g. add `__noescape` to get a `Span` overload).
+///
+/// Returns true (and the caller should stop) when a diagnostic was emitted:
+/// either the C function has no swiftify annotations at all (no peers), so
+/// `@implementation` has no effect, or the safe signature matches no
+/// generated overload. Returns false when a matching peer was found.
+[[nodiscard]] static bool
+diagnoseSwiftifyPeerOverload(AbstractFunctionDecl *safeAFD,
+                             AbstractFunctionDecl *importedAFD) {
+  ASTContext &ctx = safeAFD->getASTContext();
+  SourceManager &sourceMgr = ctx.SourceMgr;
+
+  // `_SwiftifyImport` is attached eagerly during import, so its peer
+  // expansion has typically already happened by the time we reach here.
+  // Plain `ExpandPeerMacroRequest` evaluation returns the cached buffer IDs
+  // when that's the case, or runs the expansion now if it hasn't yet.
+  auto peerBuffers =
+      evaluateOrDefault(ctx.evaluator, ExpandPeerMacroRequest{importedAFD}, {});
+
+  // Returns true if \p peerFunc has the same signature as the user's safe
+  // original. Parameter types are compared by canonical equality —
+  // `UnsafeBufferPointer<T>` and `Span<T>` are *not* equivalent here. The
+  // user is expected to pick the C annotations (e.g. add `__noescape` to
+  // get a `Span` overload from `_SwiftifyImport`) so that the safe Swift
+  // signature matches a generated peer exactly. Ownership specifiers must also
+  // match: `getInterfaceType()` drops them, so e.g. `borrowing MutableSpan`
+  // and `inout MutableSpan` have equal types but are not interchangeable. The
+  // result type must match too: the generated peer forwards `return safe(...)`
+  // in the C entry point's result context, so a result mismatch would resolve
+  // the call to the (disabled) wrapper rather than the user's implementation.
+  auto *safeParams = safeAFD->getParameters();
+  auto signatureMatches = [&](AbstractFunctionDecl *peerFunc) -> bool {
+    auto *peerParams = peerFunc->getParameters();
+    if (safeParams->size() != peerParams->size())
+      return false;
+    for (unsigned i = 0, n = safeParams->size(); i < n; ++i) {
+      Type safeTy = safeParams->get(i)->getInterfaceType();
+      Type peerTy = peerParams->get(i)->getInterfaceType();
+      if (safeTy.isNull() || peerTy.isNull())
+        return false;
+      if (!safeTy->isEqual(peerTy))
+        return false;
+      if (safeParams->get(i)->getSpecifier() !=
+          peerParams->get(i)->getSpecifier())
+        return false;
+    }
+    auto *safeFn = dyn_cast<FuncDecl>(safeAFD);
+    auto *peerFn = dyn_cast<FuncDecl>(peerFunc);
+    if (safeFn && peerFn) {
+      Type safeResult = safeFn->getResultInterfaceType();
+      Type peerResult = peerFn->getResultInterfaceType();
+      if (safeResult.isNull() || peerResult.isNull() ||
+          !safeResult->isEqual(peerResult))
+        return false;
+    }
+    return true;
+  };
+
+  // Collect all swiftify-generated peers across every `_SwiftifyImport`
+  // buffer attached to the imported decl. Treat the safe original as a
+  // structural match if *any* generated overload matches; otherwise report a
+  // single mismatch against the first peer with the same parameter count, or
+  // a parameter-count mismatch against the first peer overall.
+  SmallVector<AbstractFunctionDecl *, 2> swiftifyPeers;
+  collectSwiftifyPeers(importedAFD, peerBuffers, sourceMgr, swiftifyPeers);
+
+  // No `_SwiftifyImport` peer means the matching C function carries no
+  // `__counted_by`/`__sized_by`/`noescape` annotations, so there is nothing
+  // for `@implementation` to invert and no distinct unsafe entry point
+  // to synthesize. Warn that the attribute has no effect and stop, rather than
+  // letting an `@_AddSafeFFImplPeer` peer be attached whose signature would
+  // just collide with the safe original.
+  if (swiftifyPeers.empty()) {
+    SourceLoc loc = safeAFD->getLoc();
+    if (auto *implAttr =
+            safeAFD->getAttrs().getAttribute<ObjCImplementationAttr>(
+                /*AllowInvalid=*/true))
+      loc = implAttr->getLocation();
+    ctx.Diags.diagnoseWithNotes(
+        ctx.Diags.diagnose(loc, diag::implementation_safe_no_annotations,
+                           safeAFD),
+        [&]() {
+          ctx.Diags.diagnose(importedAFD->getLoc(),
+                             diag::implementation_safe_no_swiftify_peer_here);
+        });
+
+    return true;
+  }
+
+  bool anyMatched = llvm::any_of(swiftifyPeers, signatureMatches);
+  AbstractFunctionDecl *firstSameArityPeer = nullptr;
+  if (!anyMatched) {
+    auto sameArity = llvm::find_if(swiftifyPeers, [&](auto *peer) {
+      return peer->getParameters()->size() == safeParams->size();
+    });
+    if (sameArity != swiftifyPeers.end())
+      firstSameArityPeer = *sameArity;
+  }
+
+  // `swiftifyPeers` is guaranteed non-empty here (the no-peers case returned
+  // above). If no generated wrapper matched, the signature is wrong: report
+  // per-parameter type mismatches against a same-arity wrapper when one exists,
+  // otherwise a generic "no matching wrapper" error. Either way this is a hard
+  // stop -- we must not fall through and attach `@_AddSafeFFImplPeer` for a
+  // signature that matches no wrapper.
+  if (!anyMatched) {
+    if (firstSameArityPeer) {
+      diagnoseParamTypeMismatches(ctx, safeAFD, firstSameArityPeer);
+    } else {
+      ctx.Diags.diagnose(safeAFD, diag::implementation_safe_no_matching_wrapper,
+                         safeAFD);
+    }
+    return true;
+  }
+
+  return false;
+}
+
+void swift::attachSafeFFImplPeerMacroIfNeeded(Decl *decl) {
+  auto *AFD = dyn_cast_or_null<AbstractFunctionDecl>(decl);
+  if (!AFD)
+    return;
+
+  // Only a safe-classified `@c @implementation` (its signature uses
+  // safe-interop types) synthesizes the `@_AddSafeFFImplPeer` peer.
+  if (!AFD->isSafeFFImpl())
+    return;
+
+  // An `async`/`throws` safe original is rejected at its source location by
+  // TypeCheckCDeclFunctionRequest (the generated C entry point cannot be
+  // async or throwing). Don't synthesize a peer that would merely fail to
+  // compile with a confusing diagnostic inside the expansion buffer.
+  if (AFD->hasAsync() || AFD->hasThrows())
+    return;
+
+  ASTContext &ctx = AFD->getASTContext();
+  if (!ctx.LangOpts.hasFeature(Feature::SafeForeignFunctionImpl))
+    return;
+
+  auto *cdeclAttr =
+      AFD->getAttrs().getAttribute<CDeclAttr>(/*AllowInvalid=*/true);
+  if (!cdeclAttr || cdeclAttr->Underscored)
+    return;
+
+  Decl *implDecl = AFD->getImplementedObjCDecl();
+  auto *importedAFD = dyn_cast_or_null<AbstractFunctionDecl>(implDecl);
+  if (!importedAFD ||
+      !isa_and_nonnull<clang::FunctionDecl>(importedAFD->getClangDecl()))
+    return;
+
+  // `@c` cannot implement a function with C++ language linkage; the
+  // ObjCImplementationChecker diagnoses that, so generate no entry point.
+  if (cast<clang::FunctionDecl>(importedAFD->getClangDecl())
+          ->getLanguageLinkage() == clang::CXXLanguageLinkage)
+    return;
+
+  // The safe wrapper may take Span<[Mutable]Cell<T>> parameters, which the
+  // inverse transform does not support yet.
+  // FIXME: support Cell span parameters in `@_AddSafeFFImplPeer`.
+  if (ctx.LangOpts.hasFeature(Feature::SafeInteropCellSpanParameters)) {
+    ctx.Diags.diagnose(AFD->getLoc(),
+                       diag::implementation_safe_cell_span_parameters, AFD);
+    return;
+  }
+
+  // A safe-interop result type is not yet supported: the inverse transform
+  // emits no result conversion, so the generated C entry point would forward
+  // to itself (infinite recursion). Diagnose and stop before attaching the
+  // peer.
+  if (AFD->hasSafeInteropResultType()) {
+    ctx.Diags.diagnose(AFD->getLoc(), diag::implementation_safe_result, AFD,
+                       cast<FuncDecl>(AFD)->getResultInterfaceType());
+    return;
+  }
+
+  auto *clangLoader = ctx.getClangModuleLoader();
+  if (!clangLoader)
+    return;
+
+  // The imported clang decl normally has `@_SwiftifyImport` attached, which
+  // synthesizes a peer that wraps the unsafe C function in safe Swift types.
+  // Now that the user has supplied their own safe `@implementation`, walk
+  // the swiftify expansion and diagnose any structural signature mismatch
+  // against the safe wrapper.
+  if (diagnoseSwiftifyPeerOverload(AFD, importedAFD))
+    return;
+
+  // A matching `_SwiftifyImport` peer exists (verified above), so the C
+  // function has bounds/lifetime info to invert; synthesize the unsafe entry
+  // point. Any failure here is an internal inconsistency, not a user error, so
+  // there is nothing further to diagnose.
+  clangLoader->attachSafeFFImplPeerMacro(AFD, importedAFD->getName());
 }
 
 void AttributeChecker::
@@ -1758,6 +2095,8 @@ visitObjCImplementationAttr(ObjCImplementationAttr *attr) {
     D->getAttrs().getAttribute<ObjCAttr>(/*AllowInvalid=*/true);
   if (!langAttr)
     langAttr = D->getAttrs().getAttribute<CDeclAttr>(/*AllowInvalid=*/true);
+  if (!langAttr)
+    langAttr = D->getAttrs().getAttribute<CxxDeclAttr>(/*AllowInvalid=*/true);
 
   if (!langAttr) {
     diagnose(attr->getLocation(), diag::attr_implementation_requires_language);
@@ -1775,9 +2114,6 @@ visitObjCImplementationAttr(ObjCImplementationAttr *attr) {
   }
 
   if (auto ED = dyn_cast<ExtensionDecl>(D)) {
-    if (!hasObjCImplementationFeature(D, attr, Feature::ObjCImplementation))
-      return;
-
     auto objcLangAttr = dyn_cast<ObjCAttr>(langAttr);
     assert(objcLangAttr && "extension with @_cdecl or another lang attr???");
 
@@ -1883,12 +2219,58 @@ visitObjCImplementationAttr(ObjCImplementationAttr *attr) {
       attr->setCategoryNameInvalid();
     }
 
-    // FIXME: if (AFD->getCDeclName().empty())
+    // A `@c @implementation` whose signature uses safe-interop types is a safe
+    // implementation of an imported C function: the C entry point is generated
+    // by an implicit `@_AddSafeFFImplPeer` peer macro. Classify it up front so
+    // we can require the experimental feature and a non-underscored `@c`
+    // attribute. To ensure peer macro expansions aren't evaluated and cached
+    // before we have time to attach the macro invocation, `@_AddSafeFFImplPeer`
+    // is attached as part of `ExpandPeerMacroRequest::evaluate`, when relevant.
+    bool isSafe = AFD->hasSafeInteropSignature();
+    if (isSafe) {
+      if (!Ctx.LangOpts.hasFeature(Feature::SafeForeignFunctionImpl)) {
+        diagnoseAndRemoveAttr(attr, diag::implementation_safe_requires_feature,
+                              AFD);
+        return;
+      }
+      auto *cdeclAttr = dyn_cast<CDeclAttr>(langAttr);
+      if (!cdeclAttr || cdeclAttr->Underscored) {
+        diagnoseAndRemoveAttr(attr, diag::implementation_safe_requires_c, AFD);
+        return;
+      }
+    }
 
-    if (!AFD->getImplementedObjCDecl()) {
-      diagnose(attr->getLocation(),
-               diag::attr_objc_implementation_func_not_found,
-               AFD->getCDeclName(), AFD);
+    auto interfaces = AFD->getAllImplementedObjCDecls();
+    if (interfaces.size() != 1) {
+      // A @cxx function whose signature is not representable in C++ cannot
+      // match anything; the representability diagnostics explain the failure
+      // better than "not found" would, so check them first and stand down if
+      // they fire.
+      if (auto *cxxAttr = AFD->getAttrs().getAttribute<CxxDeclAttr>(
+              /*AllowInvalid=*/true)) {
+        auto *FD = dyn_cast<FuncDecl>(AFD);
+        if (FD && !cxxAttr->isInvalid())
+          evaluateOrDefault(Ctx.evaluator,
+                            TypeCheckForeignFunctionRequest{FD, cxxAttr}, {});
+        if (cxxAttr->isInvalid())
+          return;
+      }
+
+      if (interfaces.empty()) {
+        StringRef name = AFD->getCDeclName();
+        if (name.empty())
+          name = AFD->getNameStr();
+        diagnose(attr->getLocation(),
+                 diag::attr_objc_implementation_func_not_found, name, AFD);
+      } else {
+        // Several imported overloads have the same signature in Swift, so the
+        // function could implement any of them.
+        diagnose(attr->getLocation(),
+                 diag::attr_objc_implementation_func_ambiguous_overload, AFD,
+                 AFD->getCDeclName());
+        for (auto *interface : interfaces)
+          interface->diagnose(diag::found_candidate);
+      }
     }
   }
 }
@@ -1940,7 +2322,7 @@ void TypeChecker::checkDeclAttributes(Decl *D) {
       if (!attr->isImplicit()
             && !D->getASTContext().LangOpts.hasFeature(*feature)) {
         Checker.diagnoseAndRemoveAttr(attr, diag::requires_experimental_feature,
-                                      attr->getAttrName(), false,
+                                      getAttrNameForDiagnostics(attr), false,
                                       feature->getName());
         continue;
       }
@@ -2086,215 +2468,113 @@ visitDynamicCallableAttr(DynamicCallableAttr *attr) {
   }
 }
 
-static bool hasSingleNonVariadicParam(SubscriptDecl *decl,
-                                      Identifier expectedLabel,
-                                      bool ignoreLabel = false) {
-  auto *indices = decl->getIndices();
-  if (decl->isInvalid() || indices->size() != 1)
-    return false;
-
-  auto *index = indices->get(0);
-  if (index->isVariadic() || !index->hasInterfaceType())
-    return false;
-
-  if (ignoreLabel) {
-    return true;
-  }
-
-  return index->getArgumentName() == expectedLabel;
-}
-
-/// Returns true if the given subscript method is an valid implementation of
-/// the `subscript(dynamicMember:)` requirement for @dynamicMemberLookup.
-/// The method is given to be defined as `subscript(dynamicMember:)`.
-bool swift::isValidDynamicMemberLookupSubscript(SubscriptDecl *decl,
-                                                bool ignoreLabel) {
-  // It could be
-  // - `subscript(dynamicMember: {Writable}KeyPath<...>)`; or
-  // - `subscript(dynamicMember: String*)`
-  return isValidKeyPathDynamicMemberLookup(decl, ignoreLabel) ||
-         isValidStringDynamicMemberLookup(decl, ignoreLabel);
-}
-
-bool swift::isValidStringDynamicMemberLookup(SubscriptDecl *decl,
-                                             bool ignoreLabel) {
-  auto &ctx = decl->getASTContext();
-  // There are two requirements:
-  // - The subscript method has exactly one, non-variadic parameter.
-  // - The parameter type conforms to `ExpressibleByStringLiteral`.
-  if (!hasSingleNonVariadicParam(decl, ctx.Id_dynamicMember,
-                                 ignoreLabel))
-    return false;
-
-  const auto *param = decl->getIndices()->get(0);
-  auto paramType = param->getTypeInContext();
-
-  // If this is `subscript(dynamicMember: String*)`
-  return TypeChecker::conformsToKnownProtocol(
-      paramType, KnownProtocolKind::ExpressibleByStringLiteral);
-}
-
-BoundGenericType *
-swift::getKeyPathTypeForDynamicMemberLookup(SubscriptDecl *decl,
-                                            bool ignoreLabel) {
-  auto &ctx = decl->getASTContext();
-  if (!hasSingleNonVariadicParam(decl, ctx.Id_dynamicMember,
-                                 ignoreLabel))
-    return nullptr;
-
-  auto paramTy = decl->getIndices()->get(0)->getInterfaceType();
-
-  // Allow to compose key path type with a `Sendable` protocol as
-  // a way to express sendability requirement.
-  if (auto *existential = paramTy->getAs<ExistentialType>()) {
-    auto layout = existential->getExistentialLayout();
-
-    auto protocols = layout.getProtocols();
-    if (!llvm::all_of(protocols,
-                      [&](ProtocolDecl *proto) {
-                        if (proto->isSpecificProtocol(KnownProtocolKind::Sendable))
-                          return true;
-
-                        if (proto->getInvertibleProtocolKind())
-                          return true;
-
-                        return false;
-                      })) {
-      return nullptr;
-    }
-
-    paramTy = layout.getSuperclass();
-    if (!paramTy)
-      return nullptr;
-  }
-
-  if (!paramTy->isKeyPath() &&
-      !paramTy->isWritableKeyPath() &&
-      !paramTy->isReferenceWritableKeyPath()) {
-    return nullptr;
-  }
-  return paramTy->getAs<BoundGenericType>();
-}
-
-bool swift::isValidKeyPathDynamicMemberLookup(SubscriptDecl *decl,
-                                              bool ignoreLabel) {
-  return bool(getKeyPathTypeForDynamicMemberLookup(decl, ignoreLabel));
-}
-
 /// The @dynamicMemberLookup attribute is only allowed on types that have at
 /// least one subscript member declared like this:
 ///
-/// subscript<KeywordType: ExpressibleByStringLiteral, LookupValue>
-///   (dynamicMember name: KeywordType) -> LookupValue { get }
+/// subscript(dynamicMember name: T, ...) -> U
+///   (where T is a concrete type conforming to `ExpressibleByStringLiteral`)
+///
+///   or
+///
+/// subscript(dynamicMember name: {{Reference}Writable}KeyPath<T, U>, ...) -> V
 ///
 /// ... but doesn't care about the mutating'ness of the getter/setter.
 /// We just manually check the requirements here.
-void AttributeChecker::
-visitDynamicMemberLookupAttr(DynamicMemberLookupAttr *attr) {
+void AttributeChecker::visitDynamicMemberLookupAttr(
+    DynamicMemberLookupAttr *attr) {
   // This attribute is only allowed on nominal types.
   auto decl = cast<NominalTypeDecl>(D);
   auto type = decl->getDeclaredType();
   auto &ctx = decl->getASTContext();
 
-  auto emitInvalidTypeDiagnostic = [&](const SourceLoc loc) {
-    diagnose(loc, diag::invalid_dynamic_member_lookup_type, type);
-    attr->setInvalid();
-  };
-
-  // Look up `subscript(dynamicMember:)` candidates.
-  DeclNameRef subscriptName(
-      { ctx, DeclBaseName::createSubscript(), { ctx.Id_dynamicMember } });
-  auto candidates = TypeChecker::lookupMember(decl, type, subscriptName);
-
-  if (!candidates.empty()) {
-    // If no candidates are valid, then reject one.
-    auto oneCandidate = candidates.front().getValueDecl();
-    candidates.filter([&](LookupResultEntry entry, bool isOuter) -> bool {
-      auto cand = cast<SubscriptDecl>(entry.getValueDecl());
-      return isValidDynamicMemberLookupSubscript(cand);
-    });
-
-    if (candidates.empty()) {
-      emitInvalidTypeDiagnostic(oneCandidate->getLoc());
-      return;
-    }
-
-    // Diagnose if there are no candidates that are sufficiently accessible.
-    auto requiredAccessScope = decl->getFormalAccessScope(/*useDC=*/nullptr);
-    auto accessDC = requiredAccessScope.getDeclContext();
-    auto inaccessibleCandidate = candidates.front().getValueDecl();
-    candidates.filter([&](LookupResultEntry entry, bool isOuter) -> bool {
-      return entry.getValueDecl()->isAccessibleFrom(accessDC);
-    });
-
-    if (candidates.empty()) {
-      auto futureVersion = version::Version::getFutureMajorLanguageVersion();
-      bool shouldError = ctx.isLanguageModeAtLeast(futureVersion);
-
-      // Diagnose as an error in resilient modules regardless of language
-      // version since this will break the swiftinterface. Don't diagnose
-      // cases in existing swiftinterface files, though.
-      shouldError |= decl->getModuleContext()->isResilient() &&
-                     !decl->getDeclContext()->isInSwiftinterface();
-
-      auto diag = diagnose(inaccessibleCandidate->getLoc(),
-                            diag::dynamic_member_lookup_candidate_inaccessible,
-                            inaccessibleCandidate);
-      fixItAccess(diag, inaccessibleCandidate,
-                  requiredAccessScope.requiredAccessForDiagnostics(),
-                  /*isForSetter=*/false, /*useDefaultAccess=*/false,
-                  /*updateAttr=*/false);
-      diag.warnUntilLanguageModeIf(!shouldError, futureVersion);
-
-      if (shouldError) {
-        attr->setInvalid();
-        return;
-      }
-    }
-
-    return;
-  }
-
-  // If we couldn't find any candidates, it's likely because:
-  //
-  // 1. We don't have a subscript with `dynamicMember` label.
-  // 2. We have a subscript with `dynamicMember` label, but no argument label.
-  //
-  // Let's do another lookup using just the base name.
-  auto newCandidates =
+  // Because dynamic member subscripts can take any number of parameters, we
+  // can't look them up by specific name: we'll find all subscript members on
+  // the type and filter for ones attempting to fulfill the
+  // `@dynamicMemberLookup` requirement.
+  auto candidates =
       TypeChecker::lookupMember(decl, type, DeclNameRef::createSubscript());
 
-  // Validate the candidates while ignoring the label.
-  newCandidates.filter([&](const LookupResultEntry entry, bool isOuter) {
-    auto cand = cast<SubscriptDecl>(entry.getValueDecl());
-    return isValidDynamicMemberLookupSubscript(cand, /*ignoreLabel*/ true);
-  });
+  // For validity and diagnostics, there are 4 kinds of subscripts we care
+  // about:
+  //
+  //   1. Subscripts which are both valid for fulfilling the requirement, and
+  //      are accessible from outside the type
+  //   2. Subscripts which are valid for fulfilling the requirement but which
+  //      are inaccessible from outside the type
+  //   3. Subscripts which have a `dynamicMember` argument/parameter label for
+  //      at least one parameter (so are considered for validation) but which
+  //      are invalid
+  //   4. Subscripts which _would_ be valid if a `dynamicMember` argument label
+  //      were inserted for their first argument (we can offer a fix-it)
+  //
+  // If we have any of (1), the attribute requirements will be considered
+  // fulfilled and we won't diagnose; if not, then we'll go through (2), (3),
+  // and (4) in order and produce diagnostics/fix-its for the first non-empty
+  // group. (2) produces warnings in the current language mode, which will be
+  // upgraded to errors in the next language mode (hence the separate diagnostic
+  // stages).
+  SubscriptDecl *validButInaccessible = nullptr;
+  SmallVector<std::pair<SubscriptDecl *, DynamicMemberLookupSubscriptEligibility>>
+      invalid;
 
-  // If there were no potentially valid candidates, then throw an error.
-  if (newCandidates.empty()) {
-    emitInvalidTypeDiagnostic(attr->getLocation());
+  auto requiredAccessScope = decl->getFormalAccessScope();
+  auto accessDC = requiredAccessScope.getDeclContext();
+  for (auto &candidate : candidates) {
+    auto *SD = dyn_cast<SubscriptDecl>(candidate.getValueDecl());
+    if (!SD) {
+      continue;
+    }
+
+    auto eligibility = evaluateOrFatal(
+        ctx.evaluator, DynamicMemberLookupSubscriptRequest{SD});
+    if (eligibility.isValid()) {
+      if (SD->isAccessibleFrom(accessDC)) {
+        return;
+      }
+
+      validButInaccessible = SD;
+      continue;
+    }
+
+    invalid.emplace_back(SD, eligibility);
+  }
+
+  bool diagnosed = false;
+
+  if (validButInaccessible != nullptr) {
+    const auto languageModeForError = LanguageMode::future;
+    bool shouldError = ctx.isLanguageModeAtLeast(languageModeForError);
+
+    // Diagnose as an error in resilient modules regardless of language version
+    // since this will break the swiftinterface. Don't diagnose cases in
+    // existing swiftinterface files, though.
+    shouldError |= decl->getModuleContext()->isResilient() &&
+                   !decl->getDeclContext()->isInSwiftinterface();
+
+    auto diag = diagnose(validButInaccessible->getLoc(),
+                         diag::dynamic_member_lookup_candidate_inaccessible,
+                         validButInaccessible);
+    fixItAccess(diag, validButInaccessible,
+                requiredAccessScope.requiredAccessForDiagnostics(),
+                /*isForSetter=*/false, /*useDefaultAccess=*/false,
+                /*updateAttr=*/false);
+    diag.warnUntilLanguageModeIf(!shouldError, languageModeForError);
+
+    if (shouldError)
+      attr->setInvalid();
+
     return;
   }
 
-  // For each candidate, emit a diagnostic. If we don't have an explicit
-  // argument label, then emit a fix-it to suggest the user to add one.
-  for (auto cand : newCandidates) {
-    auto SD = cast<SubscriptDecl>(cand.getValueDecl());
-    auto index = SD->getIndices()->get(0);
-    diagnose(SD, diag::invalid_dynamic_member_lookup_type, type);
-
-    // If we have something like `subscript(foo:)` then we want to insert
-    // `dynamicMember` before `foo`.
-    if (index->getParameterNameLoc().isValid() &&
-        index->getArgumentNameLoc().isInvalid()) {
-      diagnose(SD, diag::invalid_dynamic_member_subscript)
-          .highlight(index->getSourceRange())
-          .fixItInsert(index->getParameterNameLoc(), "dynamicMember ");
+  if (!invalid.empty()) {
+    for (const auto &pair : invalid) {
+      diagnosed |= pair.second.diagnose(pair.first);
     }
   }
 
   attr->setInvalid();
-  return;
+  if (!diagnosed)
+    diagnose(attr->getStartLoc(), diag::invalid_dynamic_member_lookup_type, type);
 }
 
 /// Get the innermost enclosing declaration for a declaration.
@@ -2312,17 +2592,18 @@ static std::optional<std::pair<SemanticAvailableAttr, const Decl *>>
 getSemanticAvailableRangeDeclAndAttr(const Decl *decl,
                                      AvailabilityDomain domain) {
   auto &ctx = decl->getASTContext();
-  AvailabilityConstraintFlags flags =
-      AvailabilityConstraintFlag::SkipEnclosingExtension;
-  if (auto constraint = swift::getAvailabilityConstraintForDeclInDomain(
-          decl, AvailabilityContext::forAlwaysAvailable(ctx), domain, flags)) {
-    switch (constraint->getReason()) {
-    case AvailabilityConstraint::Reason::UnavailableUnconditionally:
-    case AvailabilityConstraint::Reason::UnavailableObsolete:
+  AvailabilityRestrictionFlags flags =
+      AvailabilityRestrictionFlag::SkipEnclosingExtension;
+  if (auto restriction = AvailabilityContext::forAlwaysAvailable(ctx)
+                             .restrictionForDeclInDomain(decl, domain, flags)) {
+    switch (restriction->getReason()) {
+    case AvailabilityRestriction::Reason::UnavailableUnconditionally:
+    case AvailabilityRestriction::Reason::UnavailableObsolete:
+    case AvailabilityRestriction::Reason::Deprecated:
       break;
-    case AvailabilityConstraint::Reason::UnavailableUnintroduced:
-    case AvailabilityConstraint::Reason::Unintroduced:
-      return std::make_pair(constraint->getAttr(), decl);
+    case AvailabilityRestriction::Reason::UnavailableUnintroduced:
+    case AvailabilityRestriction::Reason::Unintroduced:
+      return std::make_pair(restriction->getAttr(), decl);
     }
   }
 
@@ -2330,6 +2611,45 @@ getSemanticAvailableRangeDeclAndAttr(const Decl *decl,
     return getSemanticAvailableRangeDeclAndAttr(parent, domain);
 
   return std::nullopt;
+}
+
+// The raw values of this enum must be kept in sync with the select clause
+// in diag::availability_stored_property_no_potential and
+// diag::availability_stored_property_no_unavailable.
+enum NoAvailableAttrDiagnosticPropertyKind : unsigned {
+  StoredProperty,
+  ComputedPropertyWithInitialValue,
+};
+
+static std::optional<NoAvailableAttrDiagnosticPropertyKind>
+getPropertyKindForAvailableAttrDiagnostic(const VarDecl *VD) {
+  if (VD->hasStorageOrWrapsStorage())
+    return StoredProperty;
+
+  if (VD->hasInitialValue())
+    return ComputedPropertyWithInitialValue;
+
+  return std::nullopt;
+}
+
+/// Returns a non-null language mode if diagnostics about the availability of
+/// \p D relative to \p domain should be downgraded to a warning until that
+/// language mode.
+static std::optional<LanguageMode>
+getLanguageModeForPropertyAvailabilityErrors(const Decl *D,
+                                             AvailabilityDomain domain) {
+  auto *VD = dyn_cast<VarDecl>(D);
+  if (!VD)
+    return std::nullopt;
+
+  auto kind = getPropertyKindForAvailableAttrDiagnostic(VD);
+  if (kind != ComputedPropertyWithInitialValue)
+    return std::nullopt;
+
+  if (!domain.isPlatform() && !domain.isUniversal())
+    return std::nullopt;
+
+  return LanguageMode::future;
 }
 
 void AttributeChecker::visitAvailableAttr(AvailableAttr *parsedAttr) {
@@ -2423,7 +2743,7 @@ void AttributeChecker::visitAvailableAttr(AvailableAttr *parsedAttr) {
     if (auto enclosingAvailable =
             getSemanticAvailableRangeDeclAndAttr(parent, attr->getDomain())) {
       SemanticAvailableAttr enclosingAttr = enclosingAvailable->first;
-      const Decl *enclosingDecl = enclosingAvailable->second;
+      const Decl *enclosingAvailabilityDecl = enclosingAvailable->second;
       enclosingIntroducedRange = enclosingAttr.getIntroducedRange(Ctx);
       if (enclosingIntroducedRange &&
           !introducedRange->isContainedIn(*enclosingIntroducedRange)) {
@@ -2432,21 +2752,29 @@ void AttributeChecker::visitAvailableAttr(AvailableAttr *parsedAttr) {
           // Incorrect availability for an implicit declaration is likely a
           // compiler bug so make the diagnostic a warning.
           limit = DiagnosticBehavior::Warning;
-        } else if (enclosingDecl != parent) {
+        } else if (enclosingAvailabilityDecl != parent) {
           // Members of extensions of nominal types with available ranges were
           // not diagnosed previously, so only emit a warning in that case.
           if (isa<ExtensionDecl>(DC->getTopmostDeclarationDeclContext()))
             limit = DiagnosticBehavior::Warning;
         }
-        diagnose(D->isImplicit() ? enclosingDecl->getLoc()
-                                 : parsedAttr->getLocation(),
-                 diag::availability_decl_more_than_enclosing, D)
+        auto diagLoc = parsedAttr->getLocation();
+        if (D->isImplicit()) {
+          // Walk up until we find a non-implicit decl to diagnose.
+          const auto *diagDecl = D;
+          while (diagDecl && diagDecl->isImplicit())
+            diagDecl = diagDecl->parentDeclForAvailability();
+
+          diagLoc = diagDecl ? diagDecl->getLoc()
+                             : enclosingAvailabilityDecl->getLoc();
+        }
+        diagnose(diagLoc, diag::availability_decl_more_than_enclosing, D)
             .limitBehavior(limit);
-        if (D->isImplicit())
-          diagnose(enclosingDecl->getLoc(),
-                   diag::availability_implicit_decl_here, D,
+        if (D->isImplicit()) {
+          diagnose(diagLoc, diag::availability_implicit_decl_here, D,
                    Ctx.getTargetAvailabilityDomain(), *introducedRange);
-        diagnose(enclosingDecl->getLoc(),
+        }
+        diagnose(enclosingAvailabilityDecl->getLoc(),
                  diag::availability_decl_more_than_enclosing_here,
                  Ctx.getTargetAvailabilityDomain(), *enclosingIntroducedRange);
       }
@@ -2454,7 +2782,7 @@ void AttributeChecker::visitAvailableAttr(AvailableAttr *parsedAttr) {
   }
 }
 
-static bool canDeclareSymbolName(StringRef symbol, ModuleDecl *fromModule) {
+bool swift::canDeclareSymbolName(StringRef symbol, ModuleDecl *fromModule) {
   // The Swift standard library needs to be able to define reserved symbols.
   if (fromModule->isStdlibModule()
       || fromModule->getName() == fromModule->getASTContext().Id_Concurrency
@@ -2466,6 +2794,10 @@ static bool canDeclareSymbolName(StringRef symbol, ModuleDecl *fromModule) {
   // experimental feature is enabled.
   auto &ctx = fromModule->getASTContext();
   if (ctx.LangOpts.hasFeature(Feature::AllowRuntimeSymbolDeclarations))
+    return true;
+
+  // Only consider "swift_"-containing symbols.
+  if (!symbol.contains("swift_"))
     return true;
 
   // Swift runtime functions are a private contract between the compiler and
@@ -2508,18 +2840,122 @@ void AttributeChecker::visitCDeclAttr(CDeclAttr *attr) {
              attr, "func");
   }
 
+  // @c (and @objc) enums cannot be generic.
+  if (auto *ED = dyn_cast<EnumDecl>(D)) {
+    if (ED->isGenericContext()) {
+      unsigned reasonKind = attr->Underscored
+                                ? unsigned(ObjCReason::ExplicitlyUnderscoreCDecl)
+                                : unsigned(ObjCReason::ExplicitlyCDecl);
+      diagnoseAndRemoveAttr(attr, diag::objc_enum_generic, ED, reasonKind);
+    }
+  }
+
   // Reject using both @c and @objc on the same decl.
   if (D->getAttrs().getAttribute<ObjCAttr>()) {
     diagnose(attr->getLocation(), diag::cdecl_incompatible_with_objc, D);
   }
 }
 
+void AttributeChecker::visitCxxDeclAttr(CxxDeclAttr *attr) {
+  // @cxx requires C++ interop.
+  if (!Ctx.LangOpts.EnableCXXInterop)
+    diagnose(attr->getLocation(), diag::cxx_attr_requires_cxx_interop,
+             attr->getAttrName());
+
+  // @cxx may appear on a global function or on a function declared in a Swift
+  // extension of an imported C++ namespace or C++ record.
+  auto *dc = D->getDeclContext();
+  if (dc->isTypeContext() && !importer::isClangNamespace(dc) &&
+      !importer::isClangCxxRecord(dc))
+    diagnose(attr->getLocation(), diag::cxx_invalid_context, attr);
+
+  // Reject using both @cxx and @objc on the same decl.
+  if (D->getAttrs().getAttribute<ObjCAttr>())
+    diagnose(attr->getLocation(), diag::cxx_incompatible_with_objc, D);
+
+  // Reject using both @cxx and @c/@_cdecl on the same decl.
+  if (auto *cAttr = D->getAttrs().getAttribute<CDeclAttr>())
+    diagnose(attr->getLocation(), diag::cxx_incompatible_with_cdecl, cAttr, D);
+
+  // @cxx currently requires @implementation.
+  // AllowInvalid=true so that if @implementation is present but malformed, its
+  // own diagnostics cover the problem.
+  if (!D->getAttrs().getAttribute<ObjCImplementationAttr>(
+          /*AllowInvalid=*/true))
+    diagnose(attr->getLocation(), diag::cxx_attr_requires_implementation);
+}
+
+void AttributeChecker::visitCOMAttr(COMAttr *attr) {
+  if (!Ctx.LangOpts.EnableCOMInterop) {
+    diagnoseAndRemoveAttr(attr, diag::attr_com_requires_flag);
+    return;
+  }
+
+  if (isa<ProtocolDecl>(D)) {
+    if (attr->IID.empty()) {
+      diagnose(attr->getLocation(), diag::attr_com_protocol_requires_iid);
+      attr->setInvalid();
+      return;
+    }
+
+    if (attr->CLSID) {
+      diagnose(attr->getLocation(), diag::attr_com_protocol_unexpected_arg, "CLSID");
+      attr->setInvalid();
+      return;
+    }
+
+    // FIXME: Replace this usage of UUID::fromString() with something self-contained.
+
+    if (!UUID::fromString(attr->IID.str().c_str())) {
+      diagnose(attr->getLocation(), diag::attr_com_invalid_guid, attr->IID);
+      attr->setInvalid();
+      return;
+    }
+  } else if (auto *CD = dyn_cast<ClassDecl>(D)) {
+    if (!attr->IID.empty()) {
+      diagnose(attr->getLocation(), diag::attr_com_class_unexpected_iid);
+      attr->setInvalid();
+      return;
+    }
+
+    if (attr->CLSID && (attr->CLSID->empty() ||
+                        !UUID::fromString(attr->CLSID->str().c_str()))) {
+      diagnose(attr->getLocation(), diag::attr_com_invalid_guid, *attr->CLSID);
+      attr->setInvalid();
+      return;
+    }
+
+    const ProtocolDecl *ISO = Ctx.getProtocol(KnownProtocolKind::ISwiftObject);
+    if (!ISO) {
+      diagnose(SourceLoc(), diag::com_module_missing_type, "ISwiftObject");
+      return;
+    }
+
+    bool AnyObject = false;
+    InvertibleProtocolSet inverses;
+    auto inherited =
+        getDirectlyInheritedNominalTypeDecls(CD, inverses, AnyObject);
+    const auto &entry =
+        llvm::find_if(inherited, [ISO](const auto &E) { return E.Item == ISO; });
+    if (entry != inherited.end()) {
+      diagnose(entry->Loc, diag::attr_com_explicit_iswiftobject);
+      diagnose(attr->getLocation(), diag::attr_com_iswiftobject_implied);
+      attr->setInvalid();
+      return;
+    }
+  }
+}
+
 void AttributeChecker::visitExposeAttr(ExposeAttr *attr) {
   switch (attr->getExposureKind()) {
   case ExposureKind::Wasm: {
-    // Only top-level func decls are currently supported.
-    if (!isa<FuncDecl>(D) || D->getDeclContext()->isTypeContext())
-      diagnose(attr->getLocation(), diag::expose_wasm_not_at_top_level_func);
+    const bool isGlobalFunc =
+        isa<FuncDecl>(D) && !D->getDeclContext()->isTypeContext();
+    auto *VD = dyn_cast<VarDecl>(D);
+    const bool isGlobalVar = VD && VD->hasStorage() &&
+                             (VD->isGlobalStorage() || VD->isTopLevelGlobal());
+    if (!isGlobalFunc && !isGlobalVar)
+      diagnose(attr->getLocation(), diag::expose_wasm_unsupported_decl);
     break;
   }
   case ExposureKind::NotCxx:
@@ -2550,7 +2986,8 @@ void AttributeChecker::visitExposeAttr(ExposeAttr *attr) {
     }
 
     // Verify that the declaration is exposable.
-    auto repr = cxx_translation::getDeclRepresentation(VD, std::nullopt);
+    auto repr = cxx_translation::getDeclRepresentation(
+        VD, /*layoutQueries=*/nullptr);
     if (repr.isUnsupported())
       diagnose(attr->getLocation(),
                cxx_translation::diagnoseRepresenationError(*repr.error, VD));
@@ -2571,6 +3008,15 @@ bool IsCCompatibleDeclRequest::evaluate(Evaluator &evaluator,
                                         ValueDecl *VD) const {
   if (VD->isInvalid())
     return false;
+
+  // `@c @implementation` keeps the Swift function as a Swift symbol
+  // and emits the C entry point via a macro-expanded peer. The peer (not
+  // this decl) is what must satisfy the C-representability check, so skip
+  // the check on the safe original to avoid spurious "cannot be represented
+  // in C" errors on intentionally safe parameter types like `Span`.
+  if (auto *AFD = dyn_cast<AbstractFunctionDecl>(VD);
+      AFD && AFD->isSafeFFImpl())
+    return true;
 
   if (auto FD = dyn_cast<FuncDecl>(VD)) {
     bool foundError = false;
@@ -2717,13 +3163,14 @@ void AttributeChecker::visitSILGenNameAttr(SILGenNameAttr *A) {
   }
 }
 
+void AttributeChecker::visitCoroutineAttr(CoroutineAttr *attr) {
+  // FIXME: allow only on @differentiable for modify accessorts
+}
+
 void AttributeChecker::visitUsedAttr(UsedAttr *attr) {
   if (D->getDeclContext()->isLocalContext())
     diagnose(attr->getLocation(), diag::attr_only_at_non_local_scope, attr);
-  else if (D->getDeclContext()->isGenericContext() &&
-           !D->getDeclContext()
-                ->getGenericSignatureOfContext()
-                ->areAllParamsConcrete())
+  else if (D->getDeclContext()->isEffectivelyGenericContext())
     diagnose(attr->getLocation(), diag::attr_only_at_non_generic_scope, attr);
   else if (auto *VarD = dyn_cast<VarDecl>(D)) {
     if (!VarD->isStatic() && !D->getDeclContext()->isModuleScopeContext()) {
@@ -2737,25 +3184,187 @@ void AttributeChecker::visitUsedAttr(UsedAttr *attr) {
 
 void AttributeChecker::visitSectionAttr(SectionAttr *attr) {
   // The name must not be empty.
-  if (attr->Name.empty())
+  if (attr->Name && attr->Name->empty())
     diagnose(attr->getLocation(), diag::section_empty_name);
 
-  if (D->getDeclContext()->isLocalContext())
-    return; // already diagnosed
+  // All of the remaining restrictions apply only to variables. Functions can
+  // have a '@section' anywhere, because all functions go into a text section.
+  auto *VarD = dyn_cast<VarDecl>(D);
+  if (!VarD)
+    return;
 
-  if (D->getDeclContext()->isGenericContext() &&
-      !D->getDeclContext()
-           ->getGenericSignatureOfContext()
-           ->areAllParamsConcrete())
+  if (D->getDeclContext()->isLocalContext()) {
+    diagnose(attr->getLocation(), diag::attr_only_at_non_local_scope, attr);
+  } else if (D->getDeclContext()->isEffectivelyGenericContext()) {
     diagnose(attr->getLocation(), diag::attr_only_at_non_generic_scope, attr);
-  else if (auto *VarD = dyn_cast<VarDecl>(D)) {
-    if (!VarD->isStatic() && !D->getDeclContext()->isModuleScopeContext()) {
-      diagnose(attr->getLocation(), diag::attr_only_on_static_properties, attr);
-    } else if (!VarD->hasStorageOrWrapsStorage()) {
-      diagnose(attr->getLocation(), diag::attr_not_on_computed_properties,
-               attr);
+  } else if (!VarD->isStatic() &&
+             !D->getDeclContext()->isModuleScopeContext()) {
+    diagnose(attr->getLocation(), diag::attr_only_on_static_properties, attr);
+  } else if (!VarD->hasStorageOrWrapsStorage()) {
+    diagnose(attr->getLocation(), diag::attr_not_on_computed_properties, attr);
+  }
+}
+
+void AttributeChecker::visitTailAllocatedAttr(TailAllocatedAttr *attr) {
+  auto *classDecl = cast<ClassDecl>(D);
+  if (!Ctx.LangOpts.hasFeature(Feature::Embedded)) {
+    diagnoseAndRemoveAttr(attr, diag::attr_tail_allocated_requires_embedded);
+    return;
+  }
+  // An actor's deallocation doesn't go through dealloc_ref.
+  if (classDecl->isAnyActor()) {
+    diagnoseAndRemoveAttr(attr, diag::attr_tail_allocated_actor);
+    return;
+  }
+  // The deallocation uses the nearest attribute, so one in a superclass would
+  // describe an allocation that no longer exists.
+  if (auto *superclass = classDecl->getSuperclassDecl()) {
+    if (auto *inheritedOwner = superclass->getTailAllocatedAttr().second) {
+      diagnoseAndRemoveAttr(attr, diag::attr_tail_allocated_inherited,
+                            classDecl, inheritedOwner);
+      return;
     }
   }
+
+  if (llvm::any_of(attr->getResolvedTypes(classDecl),
+                   [](Type type) { return type->hasError(); }))
+    attr->setInvalid();
+}
+
+ArrayRef<Type> ResolveTailAllocatedTypesRequest::evaluate(
+    Evaluator &evaluator, ClassDecl *owner, TailAllocatedAttr *attr) const {
+  // Resolve the element types in the class's generic context.
+  auto resolution = TypeResolution::forInterface(
+      owner, TypeResolverContext::None,
+      /*unboundTyOpener=*/nullptr, /*placeholderHandler=*/nullptr,
+      /*packElementOpener=*/nullptr);
+  auto &ctx = owner->getASTContext();
+  SmallVector<Type, 4> types;
+  for (auto *typeRepr : attr->getTypeReprs()) {
+    Type type = resolution.resolveType(typeRepr);
+    types.push_back(type ? type : ErrorType::get(ctx));
+  }
+  return ctx.AllocateCopy(types);
+}
+
+VarDecl *
+TailAllocatedCountsDeclRequest::evaluate(Evaluator &evaluator, ClassDecl *owner,
+                                         TailAllocatedAttr *attr) const {
+  if (auto *resolver = attr->Resolver)
+    return resolver->loadTailAllocatedCountsDecl(attr,
+                                                 attr->ResolverContextData);
+  for (auto *cls = owner; cls; cls = cls->getSuperclassDecl()) {
+    for (auto *member : cls->lookupDirect(DeclName(attr->getCountsName()))) {
+      auto *var = dyn_cast<VarDecl>(member);
+      if (var && var->isInstanceMember())
+        return var;
+    }
+  }
+  return nullptr;
+}
+
+void TypeChecker::checkTailAllocatedCounts(ClassDecl *classDecl) {
+  auto *attr = classDecl->getAttrs().getAttribute<TailAllocatedAttr>();
+  if (!attr)
+    return;
+  auto &Ctx = classDecl->getASTContext();
+  auto typeReprs = attr->getTypeReprs();
+
+  // The counts property, in the class or a superclass: one Int per element
+  // type (Int, or a tuple of Ints), read by the deinit. It must be final, so
+  // that a subclass can't change the counts.
+  VarDecl *countsVar = attr->getCountsDecl(classDecl);
+  // An invalid type has been diagnosed already.
+  if (countsVar && countsVar->getInterfaceType()->hasError()) {
+    attr->setInvalid();
+    return;
+  }
+  Type intType = Ctx.getIntType();
+  Type countsType = intType;
+  if (typeReprs.size() > 1) {
+    SmallVector<TupleTypeElt, 4> elts(typeReprs.size(), TupleTypeElt(intType));
+    countsType = TupleType::get(elts, Ctx);
+  }
+  auto *getter =
+      countsVar ? countsVar->getAccessor(AccessorKind::Get) : nullptr;
+  if (!countsVar || !countsVar->isFinal() ||
+      !countsVar->getInterfaceType()->isEqual(countsType) ||
+      (getter && (getter->hasAsync() || getter->hasThrows()))) {
+    Ctx.Diags.diagnose(attr->getCountsNameLoc(),
+                       diag::attr_tail_allocated_counts_property,
+                       attr->getCountsName(), classDecl, countsType);
+    attr->setInvalid();
+    return;
+  }
+  // The deinit, which reads the property, can be emitted in another module.
+  auto classScope = classDecl->getFormalAccessScope(
+      /*useDC=*/nullptr, /*treatUsableFromInlineAsPublic=*/true);
+  auto countsScope = countsVar->getFormalAccessScope(
+      /*useDC=*/nullptr, /*treatUsableFromInlineAsPublic=*/true);
+  if ((classScope.isPublic() && !countsScope.isPublic()) ||
+      (classScope.isPackage() && !countsScope.isPublicOrPackage())) {
+    Ctx.Diags.diagnose(
+        attr->getCountsNameLoc(), diag::attr_tail_allocated_counts_not_visible,
+        attr->getCountsName(), classDecl, classScope.isPackage());
+    attr->setInvalid();
+  }
+}
+
+void AttributeChecker::visitTargetAttr(TargetAttr *attr) {
+  if (attr->Value.empty()) {
+    diagnoseAndRemoveAttr(attr, diag::attr_target_empty_string);
+    return;
+  }
+  if (attr->Value.contains("fpmath=")) {
+    diagnoseAndRemoveAttr(attr, diag::attr_target_unsupported_feature,
+                          "fpmath=");
+    return;
+  }
+  auto *clangImporter =
+      static_cast<ClangImporter *>(Ctx.getClangModuleLoader());
+  // This can only be null in unit tests.
+  if (!clangImporter)
+    return;
+  auto *TI = &clangImporter->getTargetInfo();
+  clang::ParsedTargetAttr Parsed = TI->parseTargetAttr(attr->Value);
+  if (!Parsed.Duplicate.empty()) {
+    diagnoseAndRemoveAttr(attr, diag::attr_target_duplicate_option,
+                          Parsed.Duplicate);
+    return;
+  }
+  if (!Parsed.CPU.empty() && !TI->isValidCPUName(Parsed.CPU)) {
+    diagnoseAndRemoveAttr(attr, diag::attr_target_unsupported_cpu, Parsed.CPU);
+    return;
+  }
+  if (!Parsed.Tune.empty() && !TI->isValidCPUName(Parsed.Tune)) {
+    diagnoseAndRemoveAttr(attr, diag::attr_target_unsupported_cpu, Parsed.Tune);
+    return;
+  }
+  for (StringRef feature : Parsed.Features) {
+    StringRef bare = feature.drop_front(); // remove leading + or -
+    if (!TI->isValidFeatureName(bare)) {
+      diagnoseAndRemoveAttr(attr, diag::attr_target_unsupported_feature, bare);
+      return;
+    }
+  }
+  if (!Parsed.BranchProtection.empty()) {
+    clang::TargetInfo::BranchProtectionInfo BPI;
+    StringRef DiagMsg;
+    auto &langOpts = clangImporter->getClangASTContext().getLangOpts();
+    if (!TI->validateBranchProtection(Parsed.BranchProtection, Parsed.CPU,
+                                      BPI, langOpts, DiagMsg)) {
+      diagnoseAndRemoveAttr(
+          attr, diag::attr_target_invalid_branch_protection,
+          DiagMsg.empty() ? Parsed.BranchProtection : DiagMsg);
+      return;
+    }
+  }
+
+  // Need to disallow @_transparent because it bypasses the ordinary
+  // performance-inliner feature compatibility guard.
+  if (auto *transparent = D->getAttrs().getAttribute<TransparentAttr>())
+    diagnoseAndRemoveAttr(attr, diag::attr_incompatible_with_attr, attr,
+                          transparent);
 }
 
 void AttributeChecker::visitUnsafeNoObjCTaggedPointerAttr(
@@ -3044,7 +3653,7 @@ void AttributeChecker::checkApplicationMainAttribute(DeclAttribute *attr,
                                decls, NLKind::QualifiedLookup,
                                namelookup::ResolutionKind::TypesOnly,
                                SF, attr->getLocation(),
-                               NL_QualifiedDefault);
+                               NLFlags::QualifiedDefault);
     if (decls.size() == 1)
       ApplicationDelegateProto = dyn_cast<ProtocolDecl>(decls[0]);
   }
@@ -3062,7 +3671,7 @@ void AttributeChecker::checkApplicationMainAttribute(DeclAttribute *attr,
     diagnose(attr->getLocation(),
              diag::attr_ApplicationMain_deprecated,
              applicationMainKind)
-        .warnUntilLanguageMode(6);
+        .warnUntilLanguageMode(LanguageMode::v6);
 
     diagnose(attr->getLocation(),
              diag::attr_ApplicationMain_deprecated_use_attr_main)
@@ -3107,19 +3716,18 @@ synthesizeMainBody(AbstractFunctionDecl *fn, void *arg) {
 
   FuncDecl *mainFunction = params->mainFunction;
   auto location = params->attr->getLocation();
-  NominalTypeDecl *nominal = fn->getDeclContext()->getSelfNominalTypeDecl();
 
-  auto *typeExpr = TypeExpr::createImplicit(nominal->getDeclaredType(), context);
+  // This is the type that is @main. It should not be generic.
+  auto mainType = fn->getDeclContext()->getDeclaredInterfaceType();
+  ASSERT(!mainType->hasTypeParameter());
 
-  SubstitutionMap substitutionMap;
-  if (auto *environment = mainFunction->getGenericEnvironment()) {
-    substitutionMap = SubstitutionMap::get(
-      environment->getGenericSignature(),
-      [&](SubstitutableType *type) { return nominal->getDeclaredType(); },
-      LookUpConformanceInModule());
-  } else {
-    substitutionMap = SubstitutionMap();
-  }
+  auto *typeExpr = TypeExpr::createImplicit(mainType, context);
+
+  // The main() function itself might be in a generic superclass or
+  // protocol extension. Form the correct substitution map for the
+  // call.
+  auto substitutionMap = mainType->getContextSubstitutionMap(
+      mainFunction->getDeclContext());
 
   auto funcDeclRef = ConcreteDeclRef(mainFunction, substitutionMap);
 
@@ -3139,8 +3747,8 @@ synthesizeMainBody(AbstractFunctionDecl *fn, void *arg) {
     auto *concurrencyModule = context.getLoadedModule(context.Id_Concurrency);
     if (!concurrencyModule) {
       context.Diags.diagnose(mainFunction->getAsyncLoc(),
-                             diag::async_main_no_concurrency);
-      auto result = new (context) ErrorExpr(mainFunction->getSourceRange());
+                             diag::no_concurrency_module, "async main");
+      auto result = new (context) ErrorExpr(mainFunction->getSourceRange(), ErrorType::get(context));
       ASTNode stmts[] = {result};
       auto body = BraceStmt::create(context, SourceLoc(), stmts, SourceLoc(),
                                     /*Implicit*/ true);
@@ -3272,26 +3880,31 @@ SynthesizeMainFunctionRequest::evaluate(Evaluator &evaluator,
   // `@MainActor () async throws(E) -> Void`
   {
     llvm::SmallVector<Type, 4> mainTypes = {
-        FunctionType::get(/*params*/ {}, context.TheEmptyTupleType,
-                          ASTExtInfoBuilder().withThrows(
-                            true, throwsTypeVar
-                          ).build()),
+        FunctionType::get(
+            /*params*/ {}, /*yields*/ {}, context.TheEmptyTupleType,
+            ASTExtInfoBuilder().withThrows(true, throwsTypeVar).build()),
 
         FunctionType::get(
-            /*params*/ {}, context.TheEmptyTupleType,
-            ASTExtInfoBuilder().withAsync()
-                .withThrows(true, throwsTypeVar).build())};
+            /*params*/ {}, /*yields*/ {}, context.TheEmptyTupleType,
+            ASTExtInfoBuilder()
+                .withAsync()
+                .withThrows(true, throwsTypeVar)
+                .build())};
 
     Type mainActor = context.getMainActorType();
     if (mainActor) {
-      auto extInfo = ASTExtInfoBuilder().withIsolation(
-          FunctionTypeIsolation::forGlobalActor(mainActor))
-        .withThrows(true, throwsTypeVar);
+      auto extInfo =
+          ASTExtInfoBuilder()
+              .withIsolation(FunctionTypeIsolation::forGlobalActor(mainActor))
+              .withThrows(true, throwsTypeVar)
+              .withSendable(context.LangOpts.hasFeature(
+                  Feature::GlobalActorIsolatedTypesUsability));
+
       mainTypes.push_back(FunctionType::get(
-          /*params*/ {}, context.TheEmptyTupleType,
+          /*params*/ {}, /*yields*/ {}, context.TheEmptyTupleType,
           extInfo.build()));
       mainTypes.push_back(FunctionType::get(
-          /*params*/ {}, context.TheEmptyTupleType,
+          /*params*/ {}, /*yields*/ {}, context.TheEmptyTupleType,
           extInfo.withAsync().build()));
     }
     TypeVariableType *mainType =
@@ -3404,6 +4017,13 @@ SynthesizeMainFunctionRequest::evaluate(Evaluator &evaluator,
   // just a pass-through to MainType.main.
   func->setIsDynamic(false);
 
+  // The entry points the compiler emits for the '@main' type go into the same
+  // section as the 'main' function they call.
+  if (auto *sectionAttr =
+          mainFunction->getAttrs().getAttribute<SectionAttr>()) {
+    func->getAttrs().add(sectionAttr->clone(context));
+  }
+
   auto *params = context.Allocate<MainTypeAttrParams>();
   params->mainFunction = mainFunction;
   params->attr = attr;
@@ -3463,8 +4083,8 @@ void AttributeChecker::visitRequiredAttr(RequiredAttr *attr) {
     return;
   }
   // Only classes can have required constructors.
-  if (parentTy->getClassOrBoundGenericClass() &&
-      !parentTy->getClassOrBoundGenericClass()->isActor()) {
+  if (parentTy->getClassDecl() &&
+      !parentTy->getClassDecl()->isActor()) {
     // The constructor must be declared within the class itself.
     // FIXME: Allow an SDK overlay to add a required initializer to a class
     // defined in Objective-C
@@ -3496,6 +4116,14 @@ void AttributeChecker::visitRethrowsAttr(RethrowsAttr *attr) {
 
   diagnose(attr->getLocation(), diag::rethrows_without_throwing_parameter);
   attr->setInvalid();
+}
+
+void AttributeChecker::visitReparentableAttr(ReparentableAttr *attr) {
+  if (!Ctx.LangOpts.hasFeature(Feature::Reparenting)) {
+    Ctx.Diags.diagnose(attr->getLocation(),
+                       diag::attribute_requires_experimental_feature, attr,
+                       "Reparenting");
+  }
 }
 
 /// Ensure that the requirements provided by the @_specialize attribute
@@ -3549,7 +4177,7 @@ static void checkSpecializeAttrRequirements(AbstractSpecializeAttr *attr,
   if (!attr->isFullSpecialization())
     return;
 
-  if (specializedSig->areAllParamsConcrete())
+  if (!specializedSig->isEffectivelyGeneric())
     return;
 
   SmallVector<GenericTypeParamType *, 2> unspecializedParams;
@@ -3581,17 +4209,260 @@ static void checkSpecializeAttrRequirements(AbstractSpecializeAttr *attr,
   }
 }
 
+/// Returns a type that a specialization uses but that isn't public, if any.
+static Type getNonPublicSpecializedType(Decl *D, SpecializedAttr *attr) {
+  auto sig = attr->getSpecializedSignature(D);
+  if (!sig)
+    return Type();
+  Type nonPublic;
+  for (auto param : sig.getGenericParams())
+    if (auto concrete = sig->getConcreteType(param))
+      concrete.findIf([&](Type type) {
+        auto *nominal = type->getAnyNominal();
+        if (nominal && !nominal->getFormalAccessScope().isPublic())
+          nonPublic = type;
+        return bool(nonPublic);
+      });
+  return nonPublic;
+}
+
+/// Why \p D is emitted into its clients, as an argument of
+/// 'specialized_attr_exported_emitted_into_client', if it is. The library
+/// can't own the specialized body of such code.
+static std::optional<unsigned> getEmittedIntoClientReason(const Decl *D) {
+  if (D->getAttrs().hasAttribute<TransparentAttr>())
+    return /*@_transparent*/ 2;
+  if (D->getExplicitCodeGenerationModel() ==
+      CodeGenerationModel::Implementation) {
+    // An accessor can take '@_alwaysEmitIntoClient' from its storage.
+    auto *accessor = dyn_cast<AccessorDecl>(D);
+    bool alwaysEmitIntoClient =
+        D->getAttrs().hasAttribute<AlwaysEmitIntoClientAttr>() ||
+        (accessor && accessor->getStorage()
+                         ->getAttrs()
+                         .hasAttribute<AlwaysEmitIntoClientAttr>());
+    return alwaysEmitIntoClient ? /*@_alwaysEmitIntoClient*/ 1
+                                : /*@export(implementation)*/ 0;
+  }
+  if (D->getModuleContext()->codeGenerationModel() ==
+      CodeGenerationModel::Implementation)
+    return /*implementation code generation model*/ 3;
+  return std::nullopt;
+}
+
+/// Finds another '@specialized' declaration without a body in \p VD's module,
+/// with the same name and type, that comes before \p VD, if any. Used for the
+/// "repeated" error.
+static ValueDecl *findEarlierSpecializationDeclaration(ValueDecl *VD) {
+  SmallVector<Decl *, 32> topLevelDecls, decls;
+  VD->getModuleContext()->getTopLevelDecls(topLevelDecls);
+  for (auto *decl : topLevelDecls) {
+    decls.push_back(decl);
+    if (auto *extension = dyn_cast<ExtensionDecl>(decl))
+      llvm::append_range(decls, extension->getMembers());
+  }
+  for (auto *decl : decls) {
+    if (decl == VD)
+      return nullptr;
+    auto *other = dyn_cast<ValueDecl>(decl);
+    if (other && other->getName() == VD->getName() &&
+        SpecializedAttr::isSpecializationDeclaration(other) &&
+        other->getInterfaceType()->isEqual(VD->getInterfaceType()))
+      return other;
+  }
+  return nullptr;
+}
+
+/// The module that already exports \p attr's specialization of \p target, if
+/// it is visible: \p target's module, a module with an exported '@specialized'
+/// extension of \p target's type, or a module that \p D's module links.
+/// Used for the "already exports" error.
+static ModuleDecl *findOtherExporter(Decl *D, ValueDecl *target,
+                                     SpecializedAttr *attr) {
+  auto sig = attr->getSpecializedSignature(D).getCanonicalSignature();
+  auto exports = [&](Decl *decl, const AbstractSpecializeAttr *other) {
+    return other->isExported() &&
+           other->getSpecializedSignature(decl).getCanonicalSignature() == sig;
+  };
+  // Also '@_specialize(exported: true)'.
+  for (auto *other : target->getAttrs().getAttributes<AbstractSpecializeAttr>())
+    if (exports(target, other))
+      return target->getModuleContext();
+  // A member also gets the specializations of its type, e.g. from
+  // '@specialized(exported: true, where T == Int) extension Lib.Box {}'.
+  if (auto *member = dyn_cast<AbstractFunctionDecl>(target)) {
+    SmallVector<SpecializedAttr::TypeLevelSpecialization, 2> typeLevelSigs;
+    SpecializedAttr::getTypeLevelSpecializations(member, typeLevelSigs);
+    for (auto [typeLevelSig, exported, module] : typeLevelSigs)
+      if (exported && typeLevelSig.getCanonicalSignature() == sig)
+        return const_cast<ModuleDecl *>(module);
+  }
+
+  SmallVector<ModuleDecl *, 8> modules;
+  SpecializedAttr::getModulesWithUsedSpecializations(D->getModuleContext(),
+                                                     modules);
+  for (auto *module : modules) {
+    SmallVector<Decl *, 8> decls;
+    module->getExportedPrespecializations(decls);
+    for (auto *decl : decls)
+      for (auto *other : decl->getAttrs().getAttributes<SpecializedAttr>())
+        if (other->getTargetFunctionDecl(cast<ValueDecl>(decl)) == target &&
+            exports(decl, other))
+          return module;
+  }
+  return nullptr;
+}
+
 /// Type check that a set of requirements provided by @_specialize/@specialize.
 /// Store the set of requirements in the attribute.
 void AttributeChecker::visitSpecializedAttr(SpecializedAttr *attr) {
+  auto invalid = [&](auto diagnostic, auto... args) {
+    diagnose(attr->getLocation(), diagnostic, args...);
+    attr->setInvalid();
+  };
+
+  // Not exported, a declaration without a body or an extension is accepted but
+  // has no effect: this module can't add a fast path to another module's body.
+  bool exported = attr->isExported();
+
+  // 1. On an extension, it specializes another module's type, whose
+  // specialization this module exports.
+  if (auto *extension = dyn_cast<ExtensionDecl>(D)) {
+    auto *nominal = extension->getExtendedNominal();
+    if (!nominal)
+      return attr->setInvalid();
+    // 1a. The experimental feature.
+    if (!Ctx.LangOpts.hasFeature(Feature::ExtendedSpecializedAttribute))
+      return invalid(diag::specialized_attr_declaration_experimental,
+                     /*extension=*/true);
+    // 1b. A generic type of another module, if exported public and without
+    // library evolution.
+    if (isa<ProtocolDecl>(nominal) || !nominal->isGenericContext())
+      return invalid(diag::specialized_attr_extension_not_generic);
+    if (exported && D->getModuleContext()->isResilient())
+      return invalid(diag::specialized_attr_exported_library_evolution);
+    if (nominal->getModuleContext() == D->getModuleContext())
+      return invalid(diag::specialized_attr_extension_local,
+                     nominal->getName());
+    if (exported && !nominal->getFormalAccessScope().isPublic())
+      return invalid(diag::specialized_attr_exported_not_public);
+    // 1c. The whole type, e.g. not 'extension Box where T: Equatable' or
+    // 'extension Box<Int>', with no members or conformances of its own.
+    if (!extension->getGenericSignature()->isEqual(
+            nominal->getGenericSignature()))
+      return invalid(diag::specialized_attr_extension_constrained);
+    if (llvm::any_of(extension->getMembers(), [](Decl *member) {
+          return !SpecializedAttr::isSpecializationDeclaration(member);
+        }))
+      return invalid(diag::specialized_attr_extension_member);
+    if (!extension->getInherited().empty())
+      return invalid(diag::specialized_attr_extension_conformance);
+    // 1d. The 'where' clause, with public types if exported.
+    if (exported)
+      if (auto type = getNonPublicSpecializedType(D, attr))
+        return invalid(diag::specialized_attr_exported_not_public_type, type);
+    visitAbstractSpecializeAttr(attr);
+    auto sig = attr->getSpecializedSignature(D);
+    if (!exported || attr->isInvalid() || !sig)
+      return;
+    // 1e. Only one module exports a specialization: the type's module, or one
+    // with such an extension.
+    auto type = sig.getReducedType(nominal->getDeclaredInterfaceType());
+    auto exports = [&](const Decl *decl) {
+      SmallVector<CanType, 2> types;
+      SpecializedAttr::getExportedTypeSpecializations(decl, types);
+      return llvm::is_contained(types, type);
+    };
+    const Decl *exporter = exports(nominal) ? nominal : nullptr;
+    for (auto *other : nominal->getExtensions())
+      if (!exporter && other != extension && exports(other))
+        exporter = other;
+    if (exporter)
+      invalid(diag::specialized_attr_declaration_already_exported,
+              exporter->getModuleContext()->getName(), nominal->getName());
+    return;
+  }
+
+  // 2. A declaration without a body names an imported declaration, whose
+  // specialization this module exports. It needs the experimental feature.
+  bool isDeclaration = SpecializedAttr::isSpecializationDeclaration(D);
+  if (isDeclaration &&
+      !Ctx.LangOpts.hasFeature(Feature::ExtendedSpecializedAttribute))
+    return invalid(diag::specialized_attr_declaration_experimental,
+                   /*extension=*/false);
+
+  // 3. On a type, '@specialized' is experimental. Exported, it needs a
+  // declaration that clients can use and whose specialization this module can
+  // own.
+  if (isa<NominalTypeDecl>(D) && !exported &&
+      !Ctx.LangOpts.hasFeature(Feature::ExtendedSpecializedAttribute))
+    diagnose(attr->getLocation(), diag::specialized_attr_type_experimental);
+  bool canExport = false;
+  if (exported) {
+    if (!Ctx.LangOpts.hasFeature(Feature::ExtendedSpecializedAttribute))
+      diagnose(attr->getLocation(),
+               diag::specialized_attr_exported_experimental);
+    else if (D->getModuleContext()->isResilient())
+      diagnose(attr->getLocation(),
+               diag::specialized_attr_exported_library_evolution);
+    // Clients can only use specializations of declarations they can see.
+    else if (!cast<ValueDecl>(D)->getFormalAccessScope().isPublic())
+      diagnose(attr->getLocation(), diag::specialized_attr_exported_not_public);
+    else if (auto type = getNonPublicSpecializedType(D, attr))
+      diagnose(attr->getLocation(),
+               diag::specialized_attr_exported_not_public_type, type);
+    else if (auto reason = getEmittedIntoClientReason(D))
+      diagnose(attr->getLocation(),
+               diag::specialized_attr_exported_emitted_into_client, *reason);
+    else
+      canExport = true;
+  }
+
+  // 4. A declaration without a body needs a target in an imported module,
+  // named by one declaration. If exported, the target can't be emitted into
+  // clients, and no other module may export the same specialization.
+  if (isDeclaration) {
+    auto *VD = cast<ValueDecl>(D);
+    // The target request reports when there is no target.
+    auto *target =
+        canExport || !exported ? attr->getTargetFunctionDecl(VD) : nullptr;
+    if (!target)
+      return attr->setInvalid();
+    if (target->getModuleContext() == D->getModuleContext())
+      return invalid(diag::specialized_attr_declaration_local,
+                     target->getName());
+    if (auto reason =
+            exported ? getEmittedIntoClientReason(target) : std::nullopt)
+      return invalid(diag::specialized_attr_exported_emitted_into_client,
+                     *reason);
+    // One declaration carries all the specializations of the function it
+    // names, so a repeat is reported once, for one of its attributes.
+    if (auto *earlier = findEarlierSpecializationDeclaration(VD)) {
+      if (attr == D->getAttrs().getAttribute<SpecializedAttr>(
+                      /*AllowInvalid=*/true)) {
+        diagnose(attr->getLocation(),
+                 diag::specialized_attr_declaration_repeated, VD->getName());
+        diagnose(earlier, diag::decl_declared_here, earlier);
+      }
+      return attr->setInvalid();
+    }
+    if (auto *exporter =
+            exported ? findOtherExporter(D, target, attr) : nullptr)
+      return invalid(diag::specialized_attr_declaration_already_exported,
+                     exporter->getName(), target->getName());
+  }
+  // 5. The 'where' clause.
   visitAbstractSpecializeAttr(attr);
 }
 void AttributeChecker::visitSpecializeAttr(SpecializeAttr *attr) {
   visitAbstractSpecializeAttr(attr);
 }
 void AttributeChecker::visitAbstractSpecializeAttr(AbstractSpecializeAttr *attr) {
-  auto *FD = cast<AbstractFunctionDecl>(D);
-  auto genericSig = FD->getGenericSignature();
+  // An extension specializes the type it extends.
+  auto *VD = dyn_cast<ValueDecl>(D);
+  if (auto *extension = dyn_cast<ExtensionDecl>(D))
+    VD = extension->getExtendedNominal();
+  auto genericSig = D->getAsGenericContext()->getGenericSignature();
   auto *trailingWhereClause = attr->getTrailingWhereClause();
 
   if (!trailingWhereClause) {
@@ -3613,46 +4484,47 @@ void AttributeChecker::visitAbstractSpecializeAttr(AbstractSpecializeAttr *attr)
   if (!genericSig) {
     // Only generic functions are permitted to have trailing where clauses.
     diagnose(attr->getLocation(),
-             diag::specialize_attr_nongeneric_trailing_where, FD->getName(),
-             attr->isPublic())
+             diag::specialize_attr_nongeneric_trailing_where, VD->getName(),
+             attr->isPublic(), isa<NominalTypeDecl>(VD))
         .highlight(trailingWhereClause->getSourceRange());
     return;
   }
 
-  (void)attr->getSpecializedSignature(FD);
+  (void)attr->getSpecializedSignature(D);
 
   // Force resolution of interface types written in requirements here to check
   // that generic types satisfy generic requirements, and so on.
-  WhereClauseOwner(FD, attr)
+  WhereClauseOwner(D->getInnermostDeclContext(), attr)
       .visitRequirements(TypeResolutionStage::Interface,
                          [](Requirement, RequirementRepr *) { return false; });
 }
 
 GenericSignature
 SerializeAttrGenericSignatureRequest::evaluate(Evaluator &evaluator,
-                                               const AbstractFunctionDecl *FD,
+                                               const Decl *D,
                                                AbstractSpecializeAttr *attr) const {
   if (attr->specializedSignature)
     return attr->specializedSignature;
 
-  auto &Ctx = FD->getASTContext();
-  auto genericSig = FD->getGenericSignature();
+  auto &Ctx = D->getASTContext();
+  auto *GC = D->getAsGenericContext();
+  auto genericSig = GC ? GC->getGenericSignature() : GenericSignature();
   if (!genericSig)
     return nullptr;
 
   InferredGenericSignatureRequest request{
       genericSig.getPointer(),
       /*genericParams=*/nullptr,
-      WhereClauseOwner(const_cast<AbstractFunctionDecl *>(FD), attr),
+      WhereClauseOwner(const_cast<DeclContext *>(D->getInnermostDeclContext()),
+                       attr),
       /*addedRequirements=*/{},
       /*inferenceSources=*/{},
       attr->getLocation(),
       /*forExtension=*/nullptr,
-      /*allowInverses=*/true};
+      ExpandDefaults};
 
   auto specializedSig = evaluateOrDefault(Ctx.evaluator, request,
-                                          GenericSignatureWithError())
-      .getPointer();
+                                          GenericSignature());
 
   // Check the validity of provided requirements.
   checkSpecializeAttrRequirements(attr, genericSig, specializedSig, Ctx);
@@ -3665,7 +4537,7 @@ SerializeAttrGenericSignatureRequest::evaluate(Evaluator &evaluator,
               dyn_cast<AttributedTypeRepr>(reqRepr.getSubjectRepr())) {
         if (attributedTy->has(TypeAttrKind::NoMetadata)) {
           const auto resolution = TypeResolution::forInterface(
-              FD->getDeclContext(), genericSig, std::nullopt,
+              D->getDeclContext(), genericSig, std::nullopt,
               /*unboundTyOpener*/ nullptr,
               /*placeholderHandler*/ nullptr,
               /*packElementOpener*/ nullptr);
@@ -3678,7 +4550,8 @@ SerializeAttrGenericSignatureRequest::evaluate(Evaluator &evaluator,
   attr->setTypeErasedParams(typeErasedParams);
 
   // Check the target function if there is one.
-  attr->getTargetFunctionDecl(FD);
+  if (auto *VD = dyn_cast<ValueDecl>(D))
+    attr->getTargetFunctionDecl(VD);
 
   return specializedSig;
 }
@@ -3735,7 +4608,7 @@ void AttributeChecker::visitUsableFromInlineAttr(UsableFromInlineAttr *attr) {
 
   // On internal declarations, @inlinable implies @usableFromInline.
   if (VD->getAttrs().hasAttribute<InlinableAttr>()) {
-    if (Ctx.isLanguageModeAtLeast(4, 2))
+    if (Ctx.isLanguageModeAtLeast(LanguageMode::v4_2))
       diagnoseAndRemoveAttr(attr, diag::inlinable_implies_usable_from_inline,
                             VD);
     return;
@@ -3752,10 +4625,17 @@ void AttributeChecker::visitInlineAttr(InlineAttr *attr) {
   if (attr->getKind() != InlineKind::Always)
     return;
 
-  // Can't have @inline(always) on @usableFromInline.
+  // Can't have @inline(always) on @usableFromInline: @usableFromInline
+  // exposes an entry point but not the body, so a caller in another module
+  // could not inline the function (SE-0496). Suggest @inlinable instead,
+  // rather than offering to remove @inline(always).
   auto *VD = cast<ValueDecl>(D);
-  if (VD->getAttrs().hasAttribute<UsableFromInlineAttr>()) {
-    diagnoseAndRemoveAttr(attr, diag::attr_inline_always_no_usable_from_inline);
+  if (auto *ufi = VD->getAttrs().getAttribute<UsableFromInlineAttr>()) {
+    attr->setInvalid();
+    auto diag = diagnose(attr->getLocation(),
+                         diag::attr_inline_always_no_usable_from_inline);
+    if (ufi->getLocation().isValid() && !ufi->isImplicit())
+      diag.fixItReplace(ufi->getRangeWithAt(), "@inlinable");
     return;
   }
   // Check that @inline(always) is only used on statically dispatched methods
@@ -3873,6 +4753,38 @@ void AttributeChecker::visitExclusivityAttr(ExclusivityAttr *attr) {
   attr->setInvalid();
 }
 
+void AttributeChecker::visitSemanticsAttr(SemanticsAttr *attr) {
+  StringRef value = attr->Value;
+  if (!value.starts_with(semantics::AVAILABILITY_OSVERSION))
+    return;
+
+  // An explicit kind must be one that we know about.
+  if (value.size() > semantics::AVAILABILITY_OSVERSION.size()) {
+    if (!parseOSVersionQuerySemanticsAttr(value)) {
+      StringRef kind = value.drop_front(
+          semantics::AVAILABILITY_OSVERSION.size());
+      kind.consume_front("(");
+      kind.consume_back(")");
+      diagnose(attr->getLocation(),
+               diag::attr_semantics_unknown_osversion_kind, kind);
+    }
+    return;
+  }
+
+  // Infer the kind of query function and add it to the attribute so that
+  // later stages need not look up the standard library's declarations to find
+  // it. Leave the attribute without a kind if there is no kind to infer.
+  auto *func = dyn_cast<FuncDecl>(D);
+  if (!func)
+    return;
+
+  auto kind = inferOSVersionQueryKind(func);
+  if (!kind)
+    return;
+
+  attr->Value = Ctx.AllocateCopy(getOSVersionQuerySemanticsAttr(*kind));
+}
+
 void AttributeChecker::visitExportAttr(ExportAttr *attr) {
   // @export cannot be combined with any of @inlinable, @usableFromInline,
   // @_alwaysEmitIntoClient, or @_neverEmitIntoClient
@@ -3886,19 +4798,83 @@ void AttributeChecker::visitExportAttr(ExportAttr *attr) {
     diagnoseAndRemoveAttr(attr, diag::attr_incompatible_with_attr, attr, other);
   if (auto other = D->getAttrs().getAttribute<ExternAttr>())
     diagnoseAndRemoveAttr(attr, diag::attr_incompatible_with_attr, attr, other);
+
+  if (attr->exportKind == ExportKind::Interface)
+    diagnoseNeverEmittedIntoClientInBackDeployedType(attr);
+
+  // In Embedded Swift, @export(interface) is not supported on generic types,
+  // extensions of generic types, or generic functions: IRGen emits a unique
+  // strong definition of the type metadata / conformance witness tables /
+  // function, and per-specialization emission of those globals is not
+  // compatible with that.
+  if (attr->exportKind == ExportKind::Interface &&
+      Ctx.LangOpts.hasFeature(Feature::Embedded)) {
+    if (auto required = D->getRequiredCodeGenerationModel()) {
+      if (*required != CodeGenerationModel::Interface) {
+        diagnoseAndRemoveAttr(attr,
+                              diag::export_interface_on_generic_in_embedded_swift,
+                              D);
+      }
+    }
+  }
 }
 
 void AttributeChecker::visitNeverEmitIntoClientAttr(NeverEmitIntoClientAttr *attr) {
   Ctx.Diags.diagnose(attr->getStartLoc(), diag::attr_renamed_warning,
                      "_neverEmitIntoClient", "export(interface)")
     .fixItReplace(attr->getRangeWithAt(), "@export(interface)");
+
+  diagnoseNeverEmittedIntoClientInBackDeployedType(attr);
+}
+
+/// Diagnose an attribute that keeps clients from emitting the body of a
+/// declaration that is back deployed along with its enclosing type, which
+/// clients need to emit in case the type's module doesn't provide it.
+void AttributeChecker::diagnoseNeverEmittedIntoClientInBackDeployedType(
+    DeclAttribute *attr) {
+  auto *VD = dyn_cast<ValueDecl>(D);
+  if (!VD)
+    return;
+
+  // A declaration that is marked @backDeployed itself is diagnosed along with
+  // that attribute.
+  const Decl *owner = D;
+  if (auto *accessor = dyn_cast<AccessorDecl>(D))
+    owner = accessor->getStorage();
+  if (owner->getAttrs().hasAttribute<BackDeployedAttr>())
+    return;
+
+  if (!D->isBackDeployed())
+    return;
+
+  auto *nominal = D->getDeclContext()->getSelfNominalTypeDecl();
+  if (!nominal)
+    return;
+
+  auto attrAndRange = nominal->getBackDeployedAttrAndRange();
+  if (!attrAndRange && Ctx.LangOpts.TargetVariant)
+    attrAndRange =
+        nominal->getBackDeployedAttrAndRange(/*forTargetVariant=*/true);
+  if (!attrAndRange)
+    return;
+
+  diagnoseAndRemoveAttr(attr, diag::attr_incompatible_with_back_deployed, attr,
+                        D);
+
+  auto *backDeployedAttr = attrAndRange->first;
+  auto domainAndRange =
+      backDeployedAttr->getAvailabilityDomain().getRemappedDomainAndRange(
+          backDeployedAttr->getVersion(), AvailabilityVersionKind::Introduced,
+          Ctx);
+  diagnose(D->getLoc(), diag::back_deployed_along_with_type, VD, nominal,
+           domainAndRange.getDomain(), domainAndRange.getRange());
 }
 
 void AttributeChecker::visitDiscardableResultAttr(DiscardableResultAttr *attr) {
   if (auto *FD = dyn_cast<FuncDecl>(D)) {
     if (auto result = FD->getResultInterfaceType()) {
       auto resultIsVoid = result->isVoid();
-      if (resultIsVoid || result->isUninhabited()) {
+      if (resultIsVoid || result->isUninhabited(FD)) {
         diagnoseAndRemoveAttr(attr,
                               diag::discardable_result_on_void_never_function,
                               resultIsVoid);
@@ -3942,9 +4918,9 @@ static void lookupReplacedDecl(DeclNameRef replacedDeclName,
   if (!typeCtx)
     typeCtx = cast<ExtensionDecl>(declCtxt->getAsDecl())->getExtendedNominal();
 
-  auto options = NL_QualifiedDefault;
+  NLOptions options = NLFlags::QualifiedDefault;
   if (declCtxt->isInSpecializeExtensionContext())
-    options |= NL_IncludeUsableFromInline;
+    options |= NLFlags::IncludeUsableFromInline;
 
   if (typeCtx)
     moduleScopeCtxt->lookupQualified({typeCtx}, replacedDeclName,
@@ -4098,10 +5074,43 @@ static FuncDecl *findTargetAccessor(DeclNameRefWithLoc replacedVarName,
                              /*forDynamicReplacement*/ false);
 }
 
+namespace {
+/// The high-level feature for which we are performing a "find similar"
+/// query.
+enum class FindSimilarReason {
+  /// We are looking for the original function whose implementation is
+  /// overridden by a dynamic replacement.
+  DynamicReplacement,
+  
+  /// We are looking for the function specialized by an explicit specialization.
+  Specialization,
+};
+}
+
 static AbstractFunctionDecl *
 findSimilarFunction(DeclNameRefWithLoc replacedFunctionName,
                     const AbstractFunctionDecl *base, DeclAttribute *attr,
-                    DiagnosticEngine *Diags, bool forDynamicReplacement) {
+                    DiagnosticEngine *Diags, FindSimilarReason reason) {
+  // Parameterize the matching behavior according to why we're looking for
+  // a match.
+  Diag<DeclNameRef> diag_function_not_found;
+  Diag<DeclNameRef, Type> diag_function_of_type_not_found;
+  Diag<DeclName, Type> diag_found_candidate;
+  switch (reason) {
+  case FindSimilarReason::DynamicReplacement:
+    diag_function_not_found = diag::dynamic_replacement_function_not_found;
+    diag_function_of_type_not_found =
+      diag::dynamic_replacement_function_of_type_not_found;
+    diag_found_candidate = diag::dynamic_replacement_found_function_of_type;
+    break;
+    
+  case FindSimilarReason::Specialization:
+    diag_function_not_found = diag::specialize_target_function_not_found;
+    diag_function_of_type_not_found =
+      diag::specialize_target_function_of_type_not_found;
+    diag_found_candidate = diag::specialize_found_function_of_type;
+    break;
+  }
 
   // Note: we might pass a constant attribute when typechecker is nullptr.
   // Any modification to attr must be guarded by a null check on TC.
@@ -4128,9 +5137,7 @@ findSimilarFunction(DeclNameRefWithLoc replacedFunctionName,
                                                         replacedFunctionName,
                                                         attr, base)) {
         Diags->diagnose(attr->getLocation(),
-                        forDynamicReplacement
-                        ? diag::dynamic_replacement_function_not_found
-                        : diag::specialize_target_function_not_found,
+                        diag_function_not_found,
                         replacedFunctionName.Name);
       }
     }
@@ -4140,14 +5147,19 @@ findSimilarFunction(DeclNameRefWithLoc replacedFunctionName,
   }
 
   auto replaceTy = base->getInterfaceType();
+  
+  bool isInit = isa<ConstructorDecl>(base);
 
   // Filter based on the exact type match first.
   SmallVector<AbstractFunctionDecl *> matches;
   llvm::copy_if(candidates, std::back_inserter(matches),
-                [&replaceTy](AbstractFunctionDecl *F) {
+                [&replaceTy, isInit](AbstractFunctionDecl *F) {
                   auto resultTy = F->getInterfaceType();
                   TypeMatchOptions matchMode =
                       TypeMatchFlags::AllowABICompatible;
+                  if (isInit) {
+                    matchMode |= TypeMatchFlags::MatchAsInit;
+                  }
                   matchMode |=
                       TypeMatchFlags::AllowCompatibleOpaqueTypeArchetypes;
                   return resultTy->matches(replaceTy, matchMode);
@@ -4159,13 +5171,16 @@ findSimilarFunction(DeclNameRefWithLoc replacedFunctionName,
   // declarations.
   if (matches.empty()) {
     llvm::copy_if(candidates, std::back_inserter(matches),
-                  [&replaceTy](AbstractFunctionDecl *F) {
+                  [&replaceTy, isInit](AbstractFunctionDecl *F) {
                     if (!F->hasClangNode())
                       return false;
 
                     auto resultTy = F->getInterfaceType();
                     TypeMatchOptions matchMode =
                         TypeMatchFlags::AllowABICompatible;
+                    if (isInit) {
+                      matchMode |= TypeMatchFlags::MatchAsInit;
+                    }
                     matchMode |=
                         TypeMatchFlags::AllowCompatibleOpaqueTypeArchetypes;
                     matchMode |= TypeMatchFlags::IgnoreFunctionSendability;
@@ -4173,17 +5188,54 @@ findSimilarFunction(DeclNameRefWithLoc replacedFunctionName,
                     return resultTy->matches(replaceTy, matchMode);
                   });
   }
+  
+  // For source compatibility, we allow specializations to mismatch with
+  // their original by parameter ownership. We really shouldn't, though, so
+  // warn about this.
+  bool matchedWithoutParamOwnership = false;
+  if (matches.empty() && reason == FindSimilarReason::Specialization) {
+    matchedWithoutParamOwnership = true;
+    llvm::copy_if(candidates, std::back_inserter(matches),
+                  [&replaceTy, isInit](AbstractFunctionDecl *F) {
+                    auto resultTy = F->getInterfaceType();
+                    TypeMatchOptions matchMode =
+                        TypeMatchFlags::AllowABICompatible;
+                    if (isInit) {
+                      matchMode |= TypeMatchFlags::MatchAsInit;
+                    }
+                    matchMode |=
+                        TypeMatchFlags::AllowCompatibleOpaqueTypeArchetypes;
+                    matchMode |=
+                        TypeMatchFlags::AllowMismatchedParameterOwnership;
+                    return resultTy->matches(replaceTy, matchMode);
+                  });
+  }
 
   if (matches.size() == 1) {
     auto result = matches.front();
-    if (forDynamicReplacement && !result->isDynamic()) {
-      if (Diags) {
-        Diags->diagnose(attr->getLocation(),
-                        diag::dynamic_replacement_function_not_dynamic,
-                        result->getName());
-        attr->setInvalid();
+    switch (reason) {
+    case FindSimilarReason::DynamicReplacement:
+      if (!result->isDynamic()) {
+        if (Diags) {
+          Diags->diagnose(attr->getLocation(),
+                          diag::dynamic_replacement_function_not_dynamic,
+                          result->getName());
+          attr->setInvalid();
+        }
+        return nullptr;
       }
-      return nullptr;
+      break;
+    
+    case FindSimilarReason::Specialization:
+      // Warn if the function being specialized doesn't match ownership with
+      // the original.
+      // This ought to be an error eventually.
+      if (Diags && matchedWithoutParamOwnership) {
+        Diags->diagnose(attr->getLocation(),
+                        diag::specialize_attr_ownership_mismatch,
+                        result->getName());
+      }
+      break;
     }
 
     return result;
@@ -4195,17 +5247,13 @@ findSimilarFunction(DeclNameRefWithLoc replacedFunctionName,
     return nullptr;
 
   Diags->diagnose(attr->getLocation(),
-                  forDynamicReplacement
-                      ? diag::dynamic_replacement_function_of_type_not_found
-                      : diag::specialize_target_function_of_type_not_found,
+                  diag_function_of_type_not_found,
                   replacedFunctionName.Name,
                   base->getInterfaceType()->getCanonicalType());
 
   for (auto *result : matches) {
     Diags->diagnose(SourceLoc(),
-                    forDynamicReplacement
-                        ? diag::dynamic_replacement_found_function_of_type
-                        : diag::specialize_found_function_of_type,
+                    diag_found_candidate,
                     result->getName(),
                     result->getInterfaceType()->getCanonicalType());
   }
@@ -4218,7 +5266,7 @@ findReplacedFunction(DeclNameRefWithLoc replacedFunctionName,
                      const AbstractFunctionDecl *replacement,
                      DynamicReplacementAttr *attr, DiagnosticEngine *Diags) {
   return findSimilarFunction(replacedFunctionName, replacement, attr, Diags,
-                             true /*forDynamicReplacement*/);
+                             FindSimilarReason::DynamicReplacement);
 }
 
 static AbstractFunctionDecl *
@@ -4226,7 +5274,7 @@ findTargetFunction(DeclNameRefWithLoc targetFunctionName,
                    const AbstractFunctionDecl *base,
                    AbstractSpecializeAttr * attr, DiagnosticEngine *diags) {
   return findSimilarFunction(targetFunctionName, base, attr, diags,
-                             false /*forDynamicReplacement*/);
+                             FindSimilarReason::Specialization);
 }
 
 static AbstractStorageDecl *
@@ -4258,6 +5306,21 @@ findReplacedStorageDecl(DeclNameRef replacedFunctionName,
 void AttributeChecker::visitDynamicReplacementAttr(DynamicReplacementAttr *attr) {
   assert(isa<AbstractFunctionDecl>(D) || isa<AbstractStorageDecl>(D));
   auto *replacement = cast<ValueDecl>(D);
+
+  // Embedded Swift does not support dynamic replacement, so the attribute is
+  // ignored (see DynamicallyReplacedDeclRequest).
+  auto *dc = isa<DeclContext>(D) ? cast<DeclContext>(D) : D->getDeclContext();
+  if (auto behavior =
+          shouldDiagnoseEmbeddedLimitations(dc, attr->getLocation())) {
+    diagnose(attr->getLocation(), diag::dynamic_replacement_in_embedded_swift,
+             D)
+        .limitBehavior(*behavior)
+        .fixItRemove(attr->getRangeWithAt());
+  }
+  if (Ctx.LangOpts.hasFeature(Feature::Embedded)) {
+    attr->setInvalid();
+    return;
+  }
 
   if (!isa<ExtensionDecl>(replacement->getDeclContext()) &&
       !replacement->getDeclContext()->isModuleScopeContext()) {
@@ -4610,8 +5673,12 @@ void AttributeChecker::visitImplementsAttr(ImplementsAttr *attr) {
   }
 
   // Check that the decl we're decorating is a member of a type that actually
-  // conforms to the specified protocol.
+  // conforms to the specified protocol. If we have an invalid extension, we
+  // can bail.
   NominalTypeDecl *NTD = DC->getSelfNominalTypeDecl();
+  if (!NTD)
+    return;
+
   if (auto *OtherPD = dyn_cast<ProtocolDecl>(NTD)) {
     if (!(OtherPD == PD || OtherPD->inheritsFrom(PD)) &&
         !(OtherPD->isSpecificProtocol(KnownProtocolKind::DistributedActor) ||
@@ -4884,7 +5951,7 @@ void AttributeChecker::visitCustomAttr(CustomAttr *attr) {
     // Diagnose and ignore arguments.
     if (attr->hasArgs()) {
       diagnose(attr->getLocation(), diag::result_builder_arguments)
-        .highlight(attr->getArgs()->getSourceRange());
+          .highlight(attr->getRangeWithAt());
     }
 
     // Complain if this isn't the primary result-builder attribute.
@@ -5038,11 +6105,11 @@ void AttributeChecker::visitResultBuilderAttr(ResultBuilderAttr *attr) {
 
       auto builderType = nominal->getDeclaredType();
       nominal->lookupQualified(builderType, DeclNameRef(buildPartialBlockFirst),
-                               attr->getLocation(), NL_QualifiedDefault,
+                               attr->getLocation(), NLFlags::QualifiedDefault,
                                buildPartialBlockFirstMatches);
       nominal->lookupQualified(
           builderType, DeclNameRef(buildPartialBlockAccumulated),
-          attr->getLocation(), NL_QualifiedDefault,
+          attr->getLocation(), NLFlags::QualifiedDefault,
           buildPartialBlockAccumulatedMatches);
 
       hasAccessibleBuildPartialBlockFirst = llvm::any_of(
@@ -5085,8 +6152,12 @@ AttributeChecker::visitImplementationOnlyAttr(ImplementationOnlyAttr *attr) {
 
   auto *VD = cast<ValueDecl>(D);
 
-  // @_implementationOnly on types only applies to non-public types.
-  if (isa<NominalTypeDecl>(D)) {
+  // @_implementationOnly on types only applies to non-public types and
+  // classes stored properties.
+  auto *varDecl = dyn_cast<VarDecl>(VD);
+  if (isa<NominalTypeDecl>(D) ||
+      (varDecl && varDecl->hasStorage() &&
+       isa<ClassDecl>(varDecl->getDeclContext()))) {
     auto access =
         VD->getFormalAccessScope(/*useDC=*/nullptr,
                                  /*treatUsableFromInlineAsPublic=*/true);
@@ -5133,6 +6204,7 @@ AttributeChecker::visitImplementationOnlyAttr(ImplementationOnlyAttr *attr) {
     // FIXME: Verify ExtInfo state is correct, not working by accident.
     FunctionType::ExtInfo derivedInterfaceInfo;
     derivedInterfaceTy = FunctionType::get(derivedInterfaceFuncTy->getParams(),
+                                           derivedInterfaceFuncTy->getYields(),
                                            derivedInterfaceFuncTy->getResult(),
                                            derivedInterfaceInfo);
     auto overrideInterfaceFuncTy =
@@ -5141,6 +6213,7 @@ AttributeChecker::visitImplementationOnlyAttr(ImplementationOnlyAttr *attr) {
     FunctionType::ExtInfo overrideInterfaceInfo;
     overrideInterfaceTy = FunctionType::get(
         overrideInterfaceFuncTy->getParams(),
+        overrideInterfaceFuncTy->getYields(),
         overrideInterfaceFuncTy->getResult(), overrideInterfaceInfo);
   }
 
@@ -5238,13 +6311,6 @@ void AttributeChecker::checkOriginalDefinedInAttrs(
 
     if (diagnoseMissingAvailability(Attr, Platform))
       return;
-
-    auto IntroVer = D->getIntroducedOSVersion(Platform);
-    if (IntroVer.value() > Attr->getMovedVersion()) {
-      diagnose(AtLoc,
-               diag::originally_definedin_must_not_before_available_version);
-      return;
-    }
   }
 }
 
@@ -5274,6 +6340,257 @@ getAvailableAttrGroups(ArrayRef<const AvailableAttr *> attrs) {
   }
 
   return results;
+}
+
+/// Check for platform availability attributes that could be consolidated using
+/// a single `@available(anyAppleOS ...)` attribute.
+void suggestAnyAppleOSAvailability(const Decl *D,
+                                   ArrayRef<AvailableAttr *> attrs,
+                                   ASTContext &ctx) {
+  auto &diags = ctx.Diags;
+  SourceFile *sf = D->getDeclContext()->getParentSourceFile();
+  if (!sf)
+    return;
+
+  // Skip implicit declarations. Availability for these declarations is
+  // typically derived from other declarations and those other declarations are
+  // the ones that should adopt anyAppleOS.
+  if (D->isImplicit())
+    return;
+
+  if (!diags.isDiagnosticGroupEnabled(sf,
+                                      DiagGroupID::UseAnyAppleOSAvailability))
+    return;
+
+  // Collect the attributes that could be replaced with an anyAppleOS attribute.
+  llvm::SmallDenseMap<llvm::VersionTuple,
+                      llvm::SmallVector<const AvailableAttr *, 6>>
+      attrsByIntroVersion;
+
+  for (const AvailableAttr *attr : attrs) {
+    // Only consider @available attributes that could indicate an introduction.
+    if (attr->getKind() != AvailableAttr::Kind::Default)
+      continue;
+
+    // Check whether the attributes have any fields besides 'introduced:' and
+    // skip if they do since we don't attempt to judge whether those fields
+    // match and could be consolidated.
+    // FIXME: This is conservative; attrs with matching fields could be merged.
+    if (attr->getRawDeprecated() || attr->getRawObsoleted() ||
+        !attr->getMessage().empty() || !attr->getRename().empty())
+      continue;
+
+    // @_spi_available attributes should not be considered.
+    if (attr->isSPI())
+      continue;
+
+    auto semAttr = D->getSemanticAvailableAttr(attr);
+    if (!semAttr || !semAttr->isPlatformSpecific())
+      continue;
+
+    auto platform = *semAttr->getPlatform();
+
+    // Don't diagnose any declaration that already has an anyAppleOS attribute.
+    if (platform == PlatformKind::anyAppleOS)
+      return;
+
+    if (!inheritsAvailabilityFromPlatform(platform, PlatformKind::anyAppleOS))
+      continue;
+
+    if (isApplicationExtensionPlatform(platform))
+      continue;
+
+    // anyAppleOS only supports versions 26 and later.
+    auto rawIntroduced = attr->getRawIntroduced();
+    if (!rawIntroduced || rawIntroduced->getMajor() < 26)
+      continue;
+
+    attrsByIntroVersion[rawIntroduced->normalize()].push_back(attr);
+  }
+
+  if (attrsByIntroVersion.empty())
+    return;
+
+  llvm::VersionTuple commonVersion;
+  llvm::SmallVector<const AvailableAttr *, 6> attrsForCommonVersion;
+  for (auto &[version, attrsForVersion] : attrsByIntroVersion) {
+    // Prefer replacing the longest list of attributes.
+    if (attrsForVersion.size() < attrsForCommonVersion.size())
+      continue;
+
+    // If the lists have the same length, prefer the earlier version.
+    if (attrsForVersion.size() == attrsForCommonVersion.size()) {
+      if (version > commonVersion)
+        continue;
+    }
+
+    commonVersion = version;
+    attrsForCommonVersion = attrsForVersion;
+  }
+
+  auto attrsToReplace = llvm::SmallSetVector<const AvailableAttr *, 6>(
+      attrsForCommonVersion.begin(), attrsForCommonVersion.end());
+  if (attrsToReplace.size() < 2)
+    return;
+
+  auto diag = diags.diagnose(D->getLoc(), diag::availability_use_any_apple_os,
+                             commonVersion);
+
+  // Note each introduced version that could be replaced.
+  for (auto *attr : attrsToReplace) {
+    auto semAttr = D->getSemanticAvailableAttr(attr);
+    if (!semAttr)
+      continue;
+
+    diags.diagnose(semAttr->getIntroducedSourceRange().Start,
+                   diag::availability_decl_is_available_in, D,
+                   semAttr->getDomain(), *semAttr->getIntroduced());
+  }
+
+  auto attrGroups = getAvailableAttrGroups(attrs);
+
+  // When all replaceable attrs live in a single short-form group, use an
+  // inner-replacement fix-it (that just replaces the specs inside the parens)
+  // so the source range is as narrow as possible.
+  if (attrGroups.size() == 1) {
+    llvm::SmallDenseSet<const AvailableAttr *> remainingAttrsToReplace(
+        attrsToReplace.begin(), attrsToReplace.end());
+
+    llvm::SmallString<128> replacement;
+    llvm::raw_svector_ostream os(replacement);
+    os << "anyAppleOS " << commonVersion;
+
+    auto groupHead = attrGroups.front();
+
+    // Get the location of the @available attr's right paren.
+    SourceLoc groupEndLoc = groupHead->getEndLoc();
+
+    // Build up the fix-it contents and find the starting source loc for the
+    // availability specs.
+    SourceLoc groupStartLoc = groupHead->getDomainLoc();
+    for (auto *member = groupHead; member != nullptr;
+         member = member->getNextGroupedAvailableAttr()) {
+      // The attributes are enumerated in reverse, so the group's starting loc
+      // is the last domain loc we see.
+      groupStartLoc = member->getDomainLoc();
+      if (remainingAttrsToReplace.erase(member))
+        continue;
+      if (auto semAttr = D->getSemanticAvailableAttr(member)) {
+        os << ", " << semAttr->getDomain().getNameForAttributePrinting();
+        if (auto v = member->getRawIntroduced())
+          os << " " << *v;
+      }
+    }
+    os << ", *";
+
+    if (remainingAttrsToReplace.empty()) {
+      // Make sure we have a valid source range in a single buffer. We might
+      // not if some attributes were expanded from an availability macro.
+      if (groupStartLoc.isInvalid() || groupEndLoc.isInvalid())
+        return;
+
+      auto startBuffer = ctx.SourceMgr.findBufferContainingLoc(groupStartLoc);
+      auto endBuffer = ctx.SourceMgr.findBufferContainingLoc(groupEndLoc);
+      if (startBuffer != endBuffer)
+        return;
+
+      diag.fixItReplaceChars(groupStartLoc, groupEndLoc, replacement);
+      return;
+    }
+
+    // Some replaceable attrs are outside the single group (e.g. long-form
+    // attrs mixed with a short-form group). Fall through to the general
+    // multi-attr fix-it below.
+  }
+
+  // The replaceable attrs span multiple separate @available
+  // attributes which could be long-form (`@available(iOS, introduced: 26)`),
+  // separate single-platform short-form (`@available(iOS 26, *)`), multiple
+  // groups, or a mix of those patterns.
+  //
+  // Replace the first attr in source with the consolidated anyAppleOS
+  // attribute and then remove the remaining attrs. Any non-replaced members of
+  // a partially- covered group are folded into the replacement text.
+
+  // Map each group member to its group head (the first attr in the chain).
+  llvm::SmallDenseMap<const AvailableAttr *, const AvailableAttr *>
+      memberToGroupHead;
+  for (auto *head : attrGroups)
+    for (auto *m = head; m; m = m->getNextGroupedAvailableAttr())
+      memberToGroupHead[m] = head;
+
+  // For each replaceable attr, find its group and collect any non-replaced
+  // members of the same group that must survive.
+  llvm::SmallDenseSet<const AvailableAttr *> groupHeadsToReplace;
+  llvm::SmallVector<const AvailableAttr *> groupMembersToKeep;
+
+  for (auto *attr : attrsToReplace) {
+    const AvailableAttr *head =
+        attr->isGroupMember() ? memberToGroupHead.lookup(attr) : attr;
+    if (!head)
+      return;
+    if (!groupHeadsToReplace.insert(head).second)
+      continue;
+
+    if (head->isGroupMember()) {
+      for (auto *m = head; m; m = m->getNextGroupedAvailableAttr()) {
+        if (!attrsToReplace.contains(m))
+          groupMembersToKeep.push_back(m);
+      }
+    }
+  }
+
+  if (groupHeadsToReplace.empty())
+    return;
+
+  // Validate that all source attrs have valid locations in a single buffer
+  // before sorting (isBeforeInBuffer requires valid locs in the same buffer).
+  // An invalid or cross-buffer location indicates an availability macro
+  // expansion.
+  std::optional<unsigned> primaryBuf;
+  for (auto *head : groupHeadsToReplace) {
+    auto range = head->getRangeWithAt();
+    if (range.Start.isInvalid() || range.End.isInvalid())
+      return;
+
+    auto buf = ctx.SourceMgr.findBufferContainingLoc(range.Start);
+    if (!primaryBuf) {
+      primaryBuf = buf;
+    } else if (buf != *primaryBuf) {
+      return;
+    }
+  }
+
+  // Sort by source location so the primary attr is first.
+  llvm::SmallVector<const AvailableAttr *> sortedGroupHeadsToReplace(
+      groupHeadsToReplace.begin(), groupHeadsToReplace.end());
+  llvm::sort(sortedGroupHeadsToReplace,
+             [&](const AvailableAttr *a, const AvailableAttr *b) {
+               return ctx.SourceMgr.isBeforeInBuffer(a->getRangeWithAt().Start,
+                                                     b->getRangeWithAt().Start);
+             });
+
+  // Build: @available(anyAppleOS N[, kept members from all groups...], *)
+  llvm::SmallString<128> fullReplacement;
+  llvm::raw_svector_ostream fos(fullReplacement);
+  fos << "@available(anyAppleOS " << commonVersion;
+  for (auto *kept : groupMembersToKeep) {
+    auto semAttr = D->getSemanticAvailableAttr(kept);
+    if (!semAttr)
+      continue;
+    fos << ", " << semAttr->getDomain().getNameForAttributePrinting();
+    if (auto v = kept->getRawIntroduced())
+      fos << " " << *v;
+  }
+  fos << ", *)";
+
+  // Replace the primary attr and remove the rest.
+  diag.fixItReplace(sortedGroupHeadsToReplace.front()->getRangeWithAt(),
+                    fullReplacement);
+
+  for (auto *head : llvm::drop_begin(sortedGroupHeadsToReplace)) {
+    diag.fixItRemove(head->getRangeWithAt());
+  }
 }
 
 void AttributeChecker::checkAvailableAttrs(ArrayRef<AvailableAttr *> attrs) {
@@ -5345,10 +6662,12 @@ void AttributeChecker::checkAvailableAttrs(ArrayRef<AvailableAttr *> attrs) {
     }
   }
 
+  suggestAnyAppleOSAvailability(D, attrs, Ctx);
+
   if (Ctx.LangOpts.DisableAvailabilityChecking)
     return;
 
-  // Compute availability constraints for the decl, relative to its parent
+  // Compute availability restrictions for the decl, relative to its parent
   // declaration or to the deployment target.
   auto availabilityContext = AvailabilityContext::forDeploymentTarget(Ctx);
   if (auto parent = D->parentDeclForAvailability()) {
@@ -5356,30 +6675,35 @@ void AttributeChecker::checkAvailableAttrs(ArrayRef<AvailableAttr *> attrs) {
     availabilityContext.constrainWithContext(parentAvailability, Ctx);
   }
 
-  auto availabilityConstraint =
-      getAvailabilityConstraintsForDecl(D, availabilityContext)
-          .getPrimaryConstraint();
-  if (!availabilityConstraint)
+  auto availabilityRestriction =
+      availabilityContext.unsatisfiedRestrictionForDecl(D);
+  if (!availabilityRestriction)
     return;
+
+  auto *parsedAttr = const_cast<AvailableAttr *>(
+      availabilityRestriction->getAttr().getParsedAttr());
+  auto domain = availabilityRestriction->getAttr().getDomain();
 
   // If the decl is unavailable relative to its parent and it's not a
   // declaration that is allowed to be unavailable, diagnose.
-  if (availabilityConstraint->isUnavailable()) {
-    auto attr = availabilityConstraint->getAttr();
-    if (auto diag = TypeChecker::diagnosticIfDeclCannotBeUnavailable(D, attr)) {
-      diagnoseAndRemoveAttr(const_cast<AvailableAttr *>(attr.getParsedAttr()),
-                            *diag);
+  if (availabilityRestriction->isUnavailable()) {
+    if (auto diag = TypeChecker::diagnosticIfDeclCannotBeUnavailable(
+            D, availabilityRestriction->getAttr())) {
+      diagnoseAndRemoveAttr(parsedAttr, *diag)
+          .warnUntilLanguageMode(
+              getLanguageModeForPropertyAvailabilityErrors(D, domain));
       return;
     }
   }
 
   // If the decl is potentially unavailable relative to its parent and it's
   // not a declaration that is allowed to be potentially unavailable, diagnose.
-  if (!availabilityConstraint->isUnavailable()) {
-    auto attr = availabilityConstraint->getAttr();
+  if (!availabilityRestriction->isUnavailable()) {
     if (auto diag =
             TypeChecker::diagnosticIfDeclCannotBePotentiallyUnavailable(D))
-      diagnose(attr.getParsedAttr()->getLocation(), diag.value());
+      diagnoseAndRemoveAttr(parsedAttr, *diag)
+          .warnUntilLanguageMode(
+              getLanguageModeForPropertyAvailabilityErrors(D, domain));
   }
 }
 
@@ -5408,8 +6732,8 @@ void AttributeChecker::checkBackDeployedAttrs(
                           D);
   }
 
-  // Only functions, methods, computed properties, and subscripts are
-  // back-deployable, so D should be ValueDecl.
+  // Only functions, methods, computed properties, subscripts, and frozen
+  // structs and enums are back-deployable, so D should be ValueDecl.
   auto *VD = cast<ValueDecl>(D);
   std::map<PlatformKind, SourceLoc> seenPlatforms;
 
@@ -5431,6 +6755,15 @@ void AttributeChecker::checkBackDeployedAttrs(
 
     if (isa<DestructorDecl>(D)) {
       diagnoseAndRemoveAttr(Attr, diag::attr_invalid_on_decl_kind, Attr, D);
+      continue;
+    }
+
+    // Back-deploying types is experimental.
+    if ((isa<StructDecl>(D) || isa<EnumDecl>(D)) &&
+        !Ctx.LangOpts.hasFeature(Feature::BackDeployFrozenValueTypes)) {
+      diagnoseAndRemoveAttr(Attr, diag::attribute_requires_experimental_feature,
+                            Attr,
+                            Feature::BackDeployFrozenValueTypes.getName());
       continue;
     }
 
@@ -5497,6 +6830,16 @@ void AttributeChecker::checkBackDeployedAttrs(
       }
     }
 
+    // A back-deployed type is emitted into its clients, so its layout must
+    // be fixed.
+    if (isa<StructDecl>(D) || isa<EnumDecl>(D)) {
+      if (!D->getAttrs().hasAttribute<FrozenAttr>()) {
+        diagnoseAndRemoveAttr(Attr, diag::back_deployed_requires_frozen, Attr,
+                              VD);
+        continue;
+      }
+    }
+
     if (auto *AFD = dyn_cast<AbstractFunctionDecl>(D)) {
       // Ignore this for ABI-only decls; ABIDeclChecker will diagnose it better.
       if (!AFD->hasBody() && ABIRoleInfo(AFD).providesAPI()) {
@@ -5512,18 +6855,23 @@ void AttributeChecker::checkBackDeployedAttrs(
     auto availability = AvailabilityContext::forLocation(
         D->getLoc(), D->getInnermostDeclContext());
 
-    // Unavailable decls cannot be back deployed.
-    if (availability.containsUnavailableDomain(Domain)) {
+    // Unavailable decls cannot be back deployed. Skip this check in
+    // swiftinterfaces, though, since the declaration may have been available
+    // in source. For example, `@_spi_available` is printed as
+    // `@available(..., unavailable)` in public swiftinterfaces.
+    if (availability.isUnavailableForDomain(Domain) &&
+        !D->getDeclContext()->isInSwiftinterface()) {
       diagnose(AtLoc, diag::attr_has_no_effect_on_unavailable_decl, Attr, VD,
                Domain.getRemappedDomain(Ctx));
 
       // Find the attribute that makes the declaration unavailable.
       const Decl *attrDecl = D;
       do {
+        // FIXME: Adopt AvailabilityRestriction::emitNoteForDecl()
         if (auto unavailableAttr = attrDecl->getUnavailableAttr()) {
           diagnose(unavailableAttr->getParsedAttr()->AtLoc,
                    diag::availability_marked_unavailable, VD)
-              .highlight(unavailableAttr->getParsedAttr()->getRange());
+              .highlight(unavailableAttr->getParsedAttr()->getRangeWithAt());
           break;
         }
 
@@ -5554,7 +6902,7 @@ void AttributeChecker::checkBackDeployedAttrs(
         diagnose(availableAttr.getParsedAttr()->AtLoc,
                  diag::availability_introduced_in_version, VD,
                  introDomainAndRange->getDomain(), introRange)
-            .highlight(availableAttr.getParsedAttr()->getRange());
+            .highlight(availableAttr.getParsedAttr()->getRangeWithAt());
         continue;
       }
     }
@@ -5613,7 +6961,14 @@ Type TypeChecker::checkReferenceOwnershipAttr(VarDecl *var, Type type,
     underlyingType = type;
 
   auto sig = var->getDeclContext()->getGenericSignatureOfContext();
-  if (!underlyingType->allowsOwnership(sig.getPointer())) {
+  if ((ownershipKind == ReferenceOwnership::Weak ||
+       ownershipKind == ReferenceOwnership::Unowned) &&
+      underlyingType->isCOMExistentialType()) {
+    Diags.diagnose(attr->getLocation(),
+                   diag::invalid_ownership_incompatible_class, underlyingType,
+                   ownershipKind);
+    attr->setInvalid();
+  } else if (!underlyingType->allowsOwnership(sig.getPointer())) {
     auto D = diag::invalid_ownership_type;
 
     if (underlyingType->isExistentialType() ||
@@ -5626,7 +6981,7 @@ Type TypeChecker::checkReferenceOwnershipAttr(VarDecl *var, Type type,
     attr->setInvalid();
   }
 
-  ClassDecl *underlyingClass = underlyingType->getClassOrBoundGenericClass();
+  ClassDecl *underlyingClass = underlyingType->getClassDecl();
   if (underlyingClass) {
     if (underlyingClass->isIncompatibleWithWeakReferences()) {
       Diags
@@ -5636,12 +6991,12 @@ Type TypeChecker::checkReferenceOwnershipAttr(VarDecl *var, Type type,
           .fixItRemove(attr->getRange());
       attr->setInvalid();
     }
-    // Foreign reference types cannot be held as weak references, since the
-    // Swift runtime has no way to make the pointer null when the object is
-    // deallocated.
+    // Foreign reference types and their Swift subclasses cannot be held as
+    // weak references, since the Swift runtime has no way to make the pointer
+    // null when the object is deallocated.
     // Unowned references to foreign reference types are supported.
     if (ownershipKind == ReferenceOwnership::Weak &&
-        underlyingClass->isForeignReferenceType()) {
+        underlyingClass->getForeignReferenceSuperclassOrSelf()) {
       Diags
           .diagnose(attr->getLocation(),
                     diag::invalid_ownership_incompatible_foreign_reference_type,
@@ -5657,20 +7012,23 @@ Type TypeChecker::checkReferenceOwnershipAttr(VarDecl *var, Type type,
     // properties of Objective-C protocols.
     auto D = diag::ownership_invalid_in_protocols;
     Diags.diagnose(attr->getLocation(), D, ownershipKind)
-        .warnUntilLanguageMode(5)
+        .warnUntilLanguageMode(LanguageMode::v5)
         .fixItRemove(attr->getRange());
     attr->setInvalid();
   }
 
-  // Embedded Swift prohibits weak/unowned but allows unowned(unsafe).
-  if (auto behavior = shouldDiagnoseEmbeddedLimitations(
-          dc, attr->getLocation(),
-          /*wasAlwaysEmbeddedError=*/true)) {
-    if (ownershipKind == ReferenceOwnership::Weak ||
-        ownershipKind == ReferenceOwnership::Unowned) {
-      Diags.diagnose(attr->getLocation(), diag::weak_unowned_in_embedded_swift,
-               ownershipKind)
-        .limitBehavior(*behavior);
+  // Embedded Swift always allows unowned(unsafe), but only allows weak/unowned
+  // on 64-bit targets.
+  if (!ctx.LangOpts.Target.isArch64Bit()) {
+    if (auto behavior = shouldDiagnoseEmbeddedLimitations(
+            dc, attr->getLocation(),
+            /*wasAlwaysEmbeddedError=*/true)) {
+      if (ownershipKind == ReferenceOwnership::Weak ||
+          ownershipKind == ReferenceOwnership::Unowned) {
+        Diags.diagnose(attr->getLocation(), diag::weak_unowned_in_embedded_swift,
+                 ownershipKind)
+          .limitBehavior(*behavior);
+      }
     }
   }
 
@@ -5696,7 +7054,8 @@ TypeChecker::diagnosticIfDeclCannotBePotentiallyUnavailable(const Decl *D) {
   }
 
   if (auto *VD = dyn_cast<VarDecl>(D)) {
-    if (!VD->hasStorageOrWrapsStorage())
+    auto disallowedKind = ::getPropertyKindForAvailableAttrDiagnostic(VD);
+    if (!disallowedKind)
       return std::nullopt;
 
     // Do not permit potential availability of script-mode global variables;
@@ -5708,7 +7067,8 @@ TypeChecker::diagnosticIfDeclCannotBePotentiallyUnavailable(const Decl *D) {
     // Globals and statics are lazily initialized, so they are safe
     // for potential unavailability.
     if (!VD->isStatic() && !DC->isModuleScopeContext())
-      return diag::availability_stored_property_no_potential;
+      return Diagnostic(diag::availability_stored_property_no_potential,
+                        unsigned(*disallowedKind));
 
   } else if (auto *EED = dyn_cast<EnumElementDecl>(D)) {
     // An enum element with an associated value cannot be potentially
@@ -5770,7 +7130,8 @@ TypeChecker::diagnosticIfDeclCannotBeUnavailable(const Decl *D,
   }
 
   if (auto *VD = dyn_cast<VarDecl>(D)) {
-    if (!VD->hasStorageOrWrapsStorage())
+    auto disallowedKind = ::getPropertyKindForAvailableAttrDiagnostic(VD);
+    if (!disallowedKind)
       return std::nullopt;
 
     if (parentIsUnavailable(D))
@@ -5794,7 +7155,8 @@ TypeChecker::diagnosticIfDeclCannotBeUnavailable(const Decl *D,
     // Globals and statics are lazily initialized, so they are safe for
     // unavailability.
     if (!VD->isStatic() && !D->getDeclContext()->isModuleScopeContext())
-      return diag::availability_stored_property_no_unavailable;
+      return Diagnostic(diag::availability_stored_property_no_unavailable,
+                        unsigned(*disallowedKind));
   }
 
   return std::nullopt;
@@ -5876,6 +7238,10 @@ DynamicallyReplacedDeclRequest::evaluate(Evaluator &evaluator,
   if (VD->isImplicit())
     return nullptr;
 
+  // Embedded Swift does not support dynamic replacement.
+  if (VD->getASTContext().LangOpts.hasFeature(Feature::Embedded))
+    return nullptr;
+
   auto *attr = VD->getAttrs().getAttribute<DynamicReplacementAttr>();
   if (!attr) {
     // It's likely that the accessor isn't annotated but its storage is.
@@ -5937,6 +7303,20 @@ SpecializeAttrTargetDeclRequest::evaluate(Evaluator &evaluator,
   DeclNameRefWithLoc targetFunctionName{attr->getTargetFunctionName(),
                                         attr->getTargetFunctionNameLoc(),
                                         std::nullopt};
+  // A '@specialized' declaration without a body names the imported
+  // declaration with its own name and type.
+  if (!targetFunctionName.Name && isa<SpecializedAttr>(attr) &&
+      SpecializedAttr::isSpecializationDeclaration(vd)) {
+    auto *target = findTargetFunction(
+        DeclNameRefWithLoc{DeclNameRef(vd->getName()),
+                           DeclNameLoc(vd->getNameLoc()), std::nullopt},
+        cast<AbstractFunctionDecl>(vd), attr, /*diags*/ nullptr);
+    if (!target)
+      ctx.Diags.diagnose(attr->getLocation(),
+                         diag::specialized_attr_declaration_not_found,
+                         vd->getName(), vd->getInterfaceType());
+    return target;
+  }
   if (!targetFunctionName.Name)
     return nullptr;
 
@@ -5959,6 +7339,8 @@ static bool conformsToDifferentiable(Type type,
   auto &ctx = type->getASTContext();
   auto *differentiableProto =
       ctx.getProtocol(KnownProtocolKind::Differentiable);
+  if (!differentiableProto)
+    return false;
   auto conf = checkConformance(type, differentiableProto);
   if (conf.isInvalid())
     return false;
@@ -6171,6 +7553,7 @@ static DescriptiveDeclKind getAccessorDescriptiveDeclKind(AccessorKind kind) {
   case AccessorKind::Mutate:
     return DescriptiveDeclKind::MutateAccessor;
   }
+  llvm_unreachable("covered switch");
 }
 
 /// An abstract function declaration lookup error.
@@ -6187,8 +7570,6 @@ enum class AbstractFunctionDeclLookupErrorKind {
   CandidateMissingAccessor,
   /// Candidate accessor type is not supported
   CandidateUnsupportedAccessor,
-  /// Lookup candidate is a protocol requirement.
-  CandidateProtocolRequirement,
   /// Lookup candidate could be resolved to an `AbstractFunctionDecl`.
   CandidateNotFunctionDeclaration
 };
@@ -6209,10 +7590,11 @@ enum class AbstractFunctionDeclLookupErrorKind {
 ///
 /// Used for resolving the referenced declaration in `@derivative` and
 /// `@transpose` attributes.
-static AbstractFunctionDecl *findAutoDiffOriginalFunctionDecl(
+static llvm::TinyPtrVector<AbstractFunctionDecl *>
+findAutoDiffOriginalFunctionDecl(
     DeclAttribute *attr, Type baseType,
     const DeclNameRefWithLoc &funcNameWithLoc, DeclContext *lookupContext,
-    NameLookupOptions lookupOptions,
+    NLOptions lookupOptions,
     const llvm::function_ref<std::optional<AbstractFunctionDeclLookupErrorKind>(
         AbstractFunctionDecl *)> &isValidCandidate,
     AnyFunctionType *expectedOriginalFnType) {
@@ -6226,8 +7608,8 @@ static AbstractFunctionDecl *findAutoDiffOriginalFunctionDecl(
 
   // Perform lookup.
   LookupResult results;
-  // If `baseType` is not null but `lookupContext` is a type context, set
-  // `baseType` to the `self` type of `lookupContext` to perform member lookup.
+  // If `baseType` is null but `lookupContext` is a type context, set `baseType`
+  // to the `self` type of `lookupContext` to perform member lookup.
   if (!baseType && lookupContext->isTypeContext())
     baseType = lookupContext->getSelfTypeInContext();
   if (baseType) {
@@ -6242,7 +7624,7 @@ static AbstractFunctionDecl *findAutoDiffOriginalFunctionDecl(
   if (results.empty()) {
     diags.diagnose(funcNameLoc, diag::cannot_find_in_scope, funcName,
                    funcName.isOperator());
-    return nullptr;
+    return {};
   }
 
   // Track invalid and valid candidates.
@@ -6275,6 +7657,14 @@ static AbstractFunctionDecl *findAutoDiffOriginalFunctionDecl(
           if (candidate) {
             maybeAccessorKind = AccessorKind::YieldingMutate;
           }
+        } else if (accessorKind == AccessorKind::Read) {
+          // With the CoroutineAccessors feature, a `_read` is represented as a
+          // `yielding borrow`.  Find it, but keep `maybeAccessorKind` as `Read`
+          // so diagnostics still refer to the `_read` spelling the user wrote.
+          candidate = asd->getOpaqueAccessor(AccessorKind::YieldingBorrow);
+        } else if (accessorKind == AccessorKind::Modify) {
+          // Likewise `_modify` is represented as a `yielding mutate`.
+          candidate = asd->getOpaqueAccessor(AccessorKind::YieldingMutate);
         }
       }
       // Error if candidate is missing the requested accessor.
@@ -6315,6 +7705,7 @@ static AbstractFunctionDecl *findAutoDiffOriginalFunctionDecl(
     // Otherwise, record valid candidate.
     validCandidates.push_back(candidate);
   }
+
   // If there are no valid candidates, emit diagnostics for invalid candidates.
   if (validCandidates.empty()) {
     assert(!invalidCandidates.empty());
@@ -6374,10 +7765,6 @@ static AbstractFunctionDecl *findAutoDiffOriginalFunctionDecl(
                        getAccessorDescriptiveDeclKind(accessorKind));
         break;
       }
-      case AbstractFunctionDeclLookupErrorKind::CandidateProtocolRequirement:
-        diags.diagnose(invalidCandidate,
-                       diag::derivative_attr_protocol_requirement_unsupported);
-        break;
       case AbstractFunctionDeclLookupErrorKind::CandidateNotFunctionDeclaration:
         diags.diagnose(invalidCandidate,
                        diag::autodiff_attr_original_decl_invalid_kind,
@@ -6385,10 +7772,15 @@ static AbstractFunctionDecl *findAutoDiffOriginalFunctionDecl(
         break;
       }
     }
-    return nullptr;
+    return {};
   }
-  // Error if there are multiple valid candidates.
-  if (validCandidates.size() > 1) {
+
+  // Success if there is one unambiguous valid candidate.
+  if (validCandidates.size() == 1)
+    return {validCandidates.front()};
+
+  auto diagnoseAmbiguity = [&]() {
+    // Error if there are multiple valid candidates.
     diags.diagnose(funcNameLoc, diag::autodiff_attr_original_decl_ambiguous,
                    funcName);
     for (auto *validCandidate : validCandidates) {
@@ -6397,9 +7789,29 @@ static AbstractFunctionDecl *findAutoDiffOriginalFunctionDecl(
                      validCandidate);
     }
     return nullptr;
+  };
+
+  // If we are having a derivative registered for a protocol requirement default
+  // implementation the lookup might end with multiple results: the requirement
+  // declaration in the protocol itself and corresponding default
+  // implementation. Attach derivative to both of them.
+  if (isa<ExtensionDecl>(lookupContext)) {
+    // Find the original protocol decl
+    ProtocolDecl *proto = lookupContext->getExtendedProtocolDecl();
+    for (auto *candidate : validCandidates) {
+      auto candidateDeclContext = candidate->getDeclContext();
+      if (candidateDeclContext != proto &&
+          candidateDeclContext->getExtendedProtocolDecl() != proto) {
+        diagnoseAmbiguity();
+        return {};
+      }
+    }
+  } else {
+    diagnoseAmbiguity();
+    return {};
   }
-  // Success if there is one unambiguous valid candidate.
-  return validCandidates.front();
+
+  return TinyPtrVector<AbstractFunctionDecl *>(ArrayRef(validCandidates));
 }
 
 /// Checks that the `candidate` function type equals the `required` function
@@ -6428,6 +7840,14 @@ static bool checkFunctionSignature(
     return false;
   // Check that the requirements are satisfied.
   if (!candidateGenSig.requirementsNotSatisfiedBy(requiredGenSig).empty())
+    return false;
+
+  // Check that both functions throws same error type (if any)
+  if (required->isThrowing() != candidateFnTy->isThrowing())
+    return false;
+  if (required->hasThrownError() != candidateFnTy->hasThrownError() ||
+      (required->hasThrownError() &&
+       !required->getThrownError()->isEqual(candidateFnTy->getThrownError())))
     return false;
 
   // Check that parameter types match, disregarding labels.
@@ -6471,19 +7891,20 @@ static bool checkFunctionSignature(
 /// Returns an `AnyFunctionType` from the given parameters, result type, and
 /// generic signature.
 static AnyFunctionType *
-makeFunctionType(ArrayRef<AnyFunctionType::Param> parameters, Type resultType,
+makeFunctionType(ArrayRef<AnyFunctionType::Param> parameters,
+                 ArrayRef<AnyFunctionType::Yield> yields, Type resultType,
                  bool throws, Type thrownError,
                  GenericSignature genericSignature) {
   // FIXME: Verify ExtInfo state is correct, not working by accident.
   if (genericSignature) {
     GenericFunctionType::ExtInfo info;
     info = info.withThrows(throws, thrownError);
-    return GenericFunctionType::get(genericSignature, parameters, resultType,
-                                    info);
+    return GenericFunctionType::get(genericSignature, parameters, yields,
+                                    resultType, info);
   }
   FunctionType::ExtInfo info;
   info = info.withThrows(throws, thrownError);
-  return FunctionType::get(parameters, resultType, info);
+  return FunctionType::get(parameters, yields, resultType, info);
 }
 
 /// Computes the original function type corresponding to the given derivative
@@ -6507,8 +7928,9 @@ getDerivativeOriginalFunctionType(AnyFunctionType *derivativeFnTy) {
          "Expected derivative result to be a two-element tuple");
   auto originalResult = derivativeResult->getElement(0).getType();
   auto *originalType = makeFunctionType(
-      curryLevels.back()->getParams(), originalResult,
-      curryLevels.back()->isThrowing(), curryLevels.back()->getThrownError(),
+      curryLevels.back()->getParams(), curryLevels.back()->getYields(),
+      originalResult, curryLevels.back()->isThrowing(),
+      curryLevels.back()->getThrownError(),
       curryLevels.size() == 1 ? derivativeFnTy->getOptGenericSignature()
                               : nullptr);
 
@@ -6518,12 +7940,12 @@ getDerivativeOriginalFunctionType(AnyFunctionType *derivativeFnTy) {
   for (auto pair : enumerate(llvm::reverse(curryLevelsWithoutLast))) {
     unsigned i = pair.index();
     AnyFunctionType *curryLevel = pair.value();
-    originalType =
-        makeFunctionType(curryLevel->getParams(), originalType,
-                         curryLevel->isThrowing(), curryLevel->getThrownError(),
-                         i == curryLevelsWithoutLast.size() - 1
-                             ? derivativeFnTy->getOptGenericSignature()
-                             : nullptr);
+    originalType = makeFunctionType(
+        curryLevel->getParams(), curryLevel->getYields(), originalType,
+        curryLevel->isThrowing(), curryLevel->getThrownError(),
+        i == curryLevelsWithoutLast.size() - 1
+            ? derivativeFnTy->getOptGenericSignature()
+            : nullptr);
   }
   return originalType;
 }
@@ -6534,6 +7956,7 @@ static AnyFunctionType *
 getTransposeOriginalFunctionType(AnyFunctionType *transposeFnType,
                                  IndexSubset *linearParamIndices,
                                  bool wrtSelf) {
+  assert(!transposeFnType->isCoroutine());
   unsigned transposeParamsIndex = 0;
 
   // Get the transpose function's parameters and result type.
@@ -6597,7 +8020,7 @@ getTransposeOriginalFunctionType(AnyFunctionType *transposeFnType,
     if (linearParamIndices->contains(i)) {
       auto resultType =
           transposeResultTypes[transposeResultTypesIndex++].getType();
-      originalParams.push_back(AnyFunctionType::Param(resultType));
+      originalParams.push_back(AnyFunctionType::Param::bodyAccess(resultType));
     }
     // Otherwise, the next original parameter is the next transpose parameter.
     else {
@@ -6609,23 +8032,25 @@ getTransposeOriginalFunctionType(AnyFunctionType *transposeFnType,
   AnyFunctionType *originalType;
   // If the transpose type is curried, the original function type is:
   // `(Self) -> (<original parameters>) -> <original result>`.
+  // TODO: These does not handle yields properly
   if (isCurried) {
     assert(selfType && "`Self` type should be resolved");
-    originalType = makeFunctionType(originalParams, originalResult,
-                                    transposeFnType->isThrowing(),
-                                    transposeFnType->getThrownError(),
-                                    /*genericSignature=*/nullptr);
     originalType = makeFunctionType(
-        AnyFunctionType::Param(selfType), originalType,
+        originalParams, /* yields */ {}, originalResult,
+        transposeFnType->isThrowing(), transposeFnType->getThrownError(),
+        /*genericSignature=*/nullptr);
+    originalType = makeFunctionType(
+        AnyFunctionType::Param::bodyAccess(selfType), /* yields */ {},
+        originalType,
         /*throws=*/false, Type(), transposeFnType->getOptGenericSignature());
   }
   // Otherwise, the original function type is simply:
   // `(<original parameters>) -> <original result>`.
   else {
-    originalType = makeFunctionType(originalParams, originalResult,
-                                    transposeFnType->isThrowing(),
-                                    transposeFnType->getThrownError(),
-                                    transposeFnType->getOptGenericSignature());
+    originalType = makeFunctionType(
+        originalParams, /* yields */ {}, originalResult,
+        transposeFnType->isThrowing(), transposeFnType->getThrownError(),
+        transposeFnType->getOptGenericSignature());
   }
   return originalType;
 }
@@ -6697,12 +8122,11 @@ bool resolveDifferentiableAttrDerivativeGenericSignature(
         /*inferenceSources=*/{},
         attr->getLocation(),
         /*forExtension=*/nullptr,
-        /*allowInverses=*/true};
+        ExpandDefaults};
 
     // Compute generic signature for derivative functions.
     derivativeGenSig = evaluateOrDefault(ctx.evaluator, request,
-                                         GenericSignatureWithError())
-        .getPointer();
+                                         GenericSignature());
 
     bool hadInvalidRequirements = false;
     for (auto req : derivativeGenSig.requirementsNotSatisfiedBy(originalGenSig)) {
@@ -7073,6 +8497,163 @@ void AttributeChecker::visitDifferentiableAttr(DifferentiableAttr *attr) {
   (void)attr->getParameterIndices();
 }
 
+static bool
+typeCheckOriginalFuncWithCustomDerivative(DerivativeAttr *attr,
+                                          AbstractFunctionDecl *originalAFD) {
+  Decl *D = attr->getOriginalDeclaration();
+  auto originalName = attr->getOriginalFunctionName();
+
+  auto &Ctx = D->getASTContext();
+  auto &diags = Ctx.Diags;
+  auto *derivative = cast<FuncDecl>(D);
+
+  // Diagnose original stored properties. Stored properties cannot have custom
+  // registered derivatives.
+  if (auto *accessorDecl = dyn_cast<AccessorDecl>(originalAFD)) {
+    // Diagnose original stored properties. Stored properties cannot have custom
+    // registered derivatives.
+    auto *asd = accessorDecl->getStorage();
+    if (asd->hasStorage()) {
+      diags.diagnose(originalName.Loc,
+                     diag::derivative_attr_original_stored_property_unsupported,
+                     originalName.Name);
+      diags.diagnose(originalAFD->getLoc(), diag::decl_declared_here, asd);
+      return true;
+    }
+    // Diagnose original class property and subscript setters.
+    // TODO(https://github.com/apple/swift/issues/55542): Fix derivative function typing results regarding class-typed function parameters.
+    if (asd->getDeclContext()->getSelfClassDecl() &&
+        accessorDecl->getAccessorKind() == AccessorKind::Set) {
+      diags.diagnose(originalName.Loc,
+                     diag::derivative_attr_class_setter_unsupported);
+      diags.diagnose(originalAFD->getLoc(), diag::decl_declared_here, asd);
+      return true;
+    }
+  }
+
+  // Diagnose if original function has opaque result types.
+  if (originalAFD->getOpaqueResultTypeDecl()) {
+    diags.diagnose(attr->getLocation(),
+                   diag::autodiff_attr_opaque_result_type_unsupported);
+    return true;
+  }
+
+  // Diagnose if original function is an invalid class member.
+  bool isOriginalClassMember =
+      originalAFD->getDeclContext() &&
+      originalAFD->getDeclContext()->getSelfClassDecl();
+  if (isOriginalClassMember) {
+    auto *classDecl = originalAFD->getDeclContext()->getSelfClassDecl();
+    assert(classDecl);
+    // Class members returning dynamic `Self` are not supported.
+    // Dynamic `Self` is supported only as a single top-level result for class
+    // members. JVP/VJP functions returning `(Self, ...)` tuples would not
+    // type-check.
+    if (isa<ConstructorDecl>(originalAFD)) {
+      // Diagnose class initializers in non-final classes.
+      if (!classDecl->isSemanticallyFinal()) {
+        diags.diagnose(attr->getLocation(),
+                       diag::derivative_attr_nonfinal_class_init_unsupported,
+                       classDecl->getDeclaredInterfaceType());
+        return true;
+      }
+    }
+
+    if (auto *FD = dyn_cast<FuncDecl>(originalAFD)) {
+      // Diagnose all other declarations returning dynamic `Self`.
+      if (FD->getResultInterfaceType()->hasDynamicSelfType()) {
+        diags.diagnose(
+            attr->getLocation(),
+            diag::derivative_attr_class_member_dynamic_self_result_unsupported,
+            DeclNameRef(originalAFD->getName()));
+        return true;
+      }
+    }
+  }
+
+  // Returns true if:
+  // - Original function and derivative function are static methods.
+  // - Original function and derivative function are non-static methods.
+  // - Original function is a Constructor declaration and derivative function is
+  // a static method.
+  auto compatibleStaticDecls = [&]() {
+    return (isa<ConstructorDecl>(originalAFD) || originalAFD->isStatic()) ==
+           derivative->isStatic();
+  };
+
+  // Diagnose if original function and derivative differ in terms of static declaration.
+  if (!compatibleStaticDecls()) {
+    bool derivativeMustBeStatic = !derivative->isStatic();
+    diags
+        .diagnose(originalName.Loc.getBaseNameLoc(),
+                  diag::derivative_attr_static_method_mismatch_original,
+                  originalAFD, derivative, derivativeMustBeStatic)
+        .highlight(originalName.Loc.getSourceRange());
+    if (originalAFD->getNameLoc())
+      diags.diagnose(originalAFD->getNameLoc(),
+                     diag::derivative_attr_static_method_mismatch_original_note,
+                     originalAFD, derivativeMustBeStatic);
+    auto fixItDiag =
+        diags.diagnose(derivative->getStartLoc(),
+                       diag::derivative_attr_static_method_mismatch_fix,
+                       derivative, derivativeMustBeStatic);
+    if (derivativeMustBeStatic) {
+      fixItDiag.fixItInsert(derivative->getStartLoc(), "static ");
+    } else {
+      fixItDiag.fixItRemove(derivative->getStaticLoc());
+    }
+    return true;
+  }
+
+  // Returns true if:
+  // - Original function and derivative function have the same access level.
+  // - Original function is public and derivative function is internal
+  //   `@usableFromInline`. This is the only special case.
+  auto compatibleAccessLevels = [&]() {
+    if (originalAFD->getFormalAccess() == derivative->getFormalAccess())
+      return true;
+    return originalAFD->getFormalAccess() == AccessLevel::Public &&
+           (derivative->getFormalAccess() == AccessLevel::Public ||
+            derivative->isUsableFromInline());
+  };
+
+  // Check access level compatibility for original and derivative functions.
+  if (!compatibleAccessLevels()) {
+    auto originalAccess = originalAFD->getFormalAccess();
+    auto derivativeAccess =
+        derivative->getFormalAccessScope().accessLevelForDiagnostics();
+    diags.diagnose(originalName.Loc,
+                   diag::derivative_attr_access_level_mismatch,
+                   originalAFD, originalAccess,
+                   derivative, derivativeAccess);
+    auto fixItDiag =
+        derivative->diagnose(diag::derivative_attr_fix_access, originalAccess);
+    // If original access is public, suggest adding `@usableFromInline` to
+    // derivative.
+    if (originalAccess == AccessLevel::Public) {
+      fixItDiag.fixItInsert(
+          derivative->getAttributeInsertionLoc(/*forModifier*/ false),
+          "@usableFromInline ");
+    }
+    // Otherwise, suggest changing derivative access level.
+    else {
+      fixItAccess(fixItDiag, derivative, originalAccess);
+    }
+    return true;
+  }
+
+  // If original function is definition, then derivative must match it in
+  // terms of exported interface / implementation.
+  if (originalAFD->hasBody() && originalAFD->isAlwaysEmittedIntoClient() !=
+      derivative->isAlwaysEmittedIntoClient()) {
+    diags.diagnose(derivative->getLoc(),
+                   diag::derivative_attr_always_emit_into_client_mismatch);
+    return true;
+  }
+
+  return false;
+}
+
 /// Type-checks the given `@derivative` attribute `attr` on declaration `D`.
 ///
 /// Effects are:
@@ -7160,12 +8741,6 @@ static bool typeCheckDerivativeAttr(DerivativeAttr *attr) {
 
   auto isValidOriginalCandidate = [&](AbstractFunctionDecl *originalCandidate)
       -> std::optional<AbstractFunctionDeclLookupErrorKind> {
-    // Error if the original candidate is a protocol requirement. Derivative
-    // registration does not yet support protocol requirements.
-    // TODO(TF-982): Allow default derivative implementations for protocol
-    // requirements.
-    if (isa<ProtocolDecl>(originalCandidate->getDeclContext()))
-      return AbstractFunctionDeclLookupErrorKind::CandidateProtocolRequirement;
     // Error if the original candidate is not defined in a type context
     // compatible with the derivative function.
     if (!hasValidTypeContext(originalCandidate))
@@ -7198,159 +8773,24 @@ static bool typeCheckDerivativeAttr(DerivativeAttr *attr) {
     derivativeTypeCtx = derivative->getParent();
   assert(derivativeTypeCtx);
 
-  // Look up original function.
-  auto *originalAFD = findAutoDiffOriginalFunctionDecl(
+  // Look up original function(s).
+  auto originalAFDs = findAutoDiffOriginalFunctionDecl(
       attr, baseType, originalName, derivativeTypeCtx, lookupOptions,
       isValidOriginalCandidate, originalFnType);
-  if (!originalAFD) {
+  if (originalAFDs.empty()) {
     attr->setInvalid();
     return true;
   }
 
-  // Diagnose original stored properties. Stored properties cannot have custom
-  // registered derivatives.
-  if (auto *accessorDecl = dyn_cast<AccessorDecl>(originalAFD)) {
-    // Diagnose original stored properties. Stored properties cannot have custom
-    // registered derivatives.
-    auto *asd = accessorDecl->getStorage();
-    if (asd->hasStorage()) {
-      diags.diagnose(originalName.Loc,
-                     diag::derivative_attr_original_stored_property_unsupported,
-                     originalName.Name);
-      diags.diagnose(originalAFD->getLoc(), diag::decl_declared_here, asd);
-      return true;
-    }
-    // Diagnose original class property and subscript setters.
-    // TODO(https://github.com/apple/swift/issues/55542): Fix derivative function typing results regarding class-typed function parameters.
-    if (asd->getDeclContext()->getSelfClassDecl() &&
-        accessorDecl->getAccessorKind() == AccessorKind::Set) {
-      diags.diagnose(originalName.Loc,
-                     diag::derivative_attr_class_setter_unsupported);
-      diags.diagnose(originalAFD->getLoc(), diag::decl_declared_here, asd);
-      return true;
-    }
-  }
-
-  // Diagnose if original function has opaque result types.
-  if (originalAFD->getOpaqueResultTypeDecl()) {
-    diags.diagnose(
-        attr->getLocation(),
-        diag::autodiff_attr_opaque_result_type_unsupported);
+  bool diagnosed = false;
+  for (auto *originalAFD : originalAFDs)
+    diagnosed |= typeCheckOriginalFuncWithCustomDerivative(attr, originalAFD);
+  if (diagnosed) {
     attr->setInvalid();
     return true;
   }
 
-  // Diagnose if original function is an invalid class member.
-  bool isOriginalClassMember =
-      originalAFD->getDeclContext() &&
-      originalAFD->getDeclContext()->getSelfClassDecl();
-  if (isOriginalClassMember) {
-    auto *classDecl = originalAFD->getDeclContext()->getSelfClassDecl();
-    assert(classDecl);
-    // Class members returning dynamic `Self` are not supported.
-    // Dynamic `Self` is supported only as a single top-level result for class
-    // members. JVP/VJP functions returning `(Self, ...)` tuples would not
-    // type-check.
-    if (isa<ConstructorDecl>(originalAFD)) {
-      // Diagnose class initializers in non-final classes.
-      if (!classDecl->isSemanticallyFinal()) {
-        diags.diagnose(attr->getLocation(),
-                       diag::derivative_attr_nonfinal_class_init_unsupported,
-                       classDecl->getDeclaredInterfaceType());
-        return true;
-      }
-    }
-
-    if (auto *FD = dyn_cast<FuncDecl>(originalAFD)) {
-      // Diagnose all other declarations returning dynamic `Self`.
-      if (FD->getResultInterfaceType()->hasDynamicSelfType()) {
-        diags.diagnose(
-            attr->getLocation(),
-            diag::derivative_attr_class_member_dynamic_self_result_unsupported,
-            DeclNameRef(originalAFD->getName()));
-        return true;
-      }
-    }
-  }
-
-  attr->setOriginalFunction(originalAFD);
-
-  // Returns true if:
-  // - Original function and derivative function are static methods.
-  // - Original function and derivative function are non-static methods.
-  // - Original function is a Constructor declaration and derivative function is
-  // a static method.
-  auto compatibleStaticDecls = [&]() {
-    return (isa<ConstructorDecl>(originalAFD) || originalAFD->isStatic()) ==
-           derivative->isStatic();
-  };
-
-  // Diagnose if original function and derivative differ in terms of static declaration.
-  if (!compatibleStaticDecls()) {
-    bool derivativeMustBeStatic = !derivative->isStatic();
-    diags
-        .diagnose(attr->getOriginalFunctionName().Loc.getBaseNameLoc(),
-                  diag::derivative_attr_static_method_mismatch_original,
-                  originalAFD, derivative, derivativeMustBeStatic)
-        .highlight(attr->getOriginalFunctionName().Loc.getSourceRange());
-    diags.diagnose(originalAFD->getNameLoc(),
-                   diag::derivative_attr_static_method_mismatch_original_note,
-                   originalAFD, derivativeMustBeStatic);
-    auto fixItDiag =
-        diags.diagnose(derivative->getStartLoc(),
-                       diag::derivative_attr_static_method_mismatch_fix,
-                       derivative, derivativeMustBeStatic);
-    if (derivativeMustBeStatic) {
-      fixItDiag.fixItInsert(derivative->getStartLoc(), "static ");
-    } else {
-      fixItDiag.fixItRemove(derivative->getStaticLoc());
-    }
-    return true;
-  }
-
-  // Returns true if:
-  // - Original function and derivative function have the same access level.
-  // - Original function is public and derivative function is internal
-  //   `@usableFromInline`. This is the only special case.
-  auto compatibleAccessLevels = [&]() {
-    if (originalAFD->getFormalAccess() == derivative->getFormalAccess())
-      return true;
-    return originalAFD->getFormalAccess() == AccessLevel::Public &&
-           (derivative->getFormalAccess() == AccessLevel::Public ||
-            derivative->isUsableFromInline());
-  };
-
-  // Check access level compatibility for original and derivative functions.
-  if (!compatibleAccessLevels()) {
-    auto originalAccess = originalAFD->getFormalAccess();
-    auto derivativeAccess =
-        derivative->getFormalAccessScope().accessLevelForDiagnostics();
-    diags.diagnose(originalName.Loc,
-                   diag::derivative_attr_access_level_mismatch,
-                   originalAFD, originalAccess,
-                   derivative, derivativeAccess);
-    auto fixItDiag =
-        derivative->diagnose(diag::derivative_attr_fix_access, originalAccess);
-    // If original access is public, suggest adding `@usableFromInline` to
-    // derivative.
-    if (originalAccess == AccessLevel::Public) {
-      fixItDiag.fixItInsert(
-          derivative->getAttributeInsertionLoc(/*forModifier*/ false),
-          "@usableFromInline ");
-    }
-    // Otherwise, suggest changing derivative access level.
-    else {
-      fixItAccess(fixItDiag, derivative, originalAccess);
-    }
-    return true;
-  }
-
-  if (originalAFD->isAlwaysEmittedIntoClient() !=
-      derivative->isAlwaysEmittedIntoClient()) {
-    diags.diagnose(derivative->getLoc(),
-                   diag::derivative_attr_always_emit_into_client_mismatch);
-    return true;
-  }
+  attr->setOriginalFunctions(Ctx, originalAFDs);
 
   // Get the resolved differentiability parameter indices.
   auto *resolvedDiffParamIndices = attr->getParameterIndices();
@@ -7388,7 +8828,7 @@ static bool typeCheckDerivativeAttr(DerivativeAttr *attr) {
       diags
           .diagnose(attr->getLocation(),
                     diag::autodiff_attr_original_void_result,
-                    originalAFD->getName())
+                    originalAFDs.front()->getName())
           .highlight(attr->getOriginalFunctionName().Loc.getSourceRange());
       return;
     case DerivativeFunctionTypeError::Kind::NoDifferentiabilityParameters:
@@ -7440,10 +8880,11 @@ static bool typeCheckDerivativeAttr(DerivativeAttr *attr) {
 
   // Check if differential/pullback type matches expected type.
   if (!actualLinearMapType->isEqual(expectedLinearMapType)) {
+    auto *diagAFD = originalAFDs.front();
     // Emit differential/pullback type mismatch error on attribute.
     diags.diagnose(attr->getLocation(),
                    diag::derivative_attr_result_func_type_mismatch,
-                   funcResultElt.getName(), originalAFD);
+                   funcResultElt.getName(), diagAFD);
     // Emit note with expected differential/pullback type on actual type
     // location.
     auto *tupleReturnTypeRepr =
@@ -7455,37 +8896,39 @@ static bool typeCheckDerivativeAttr(DerivativeAttr *attr) {
                   funcResultElt.getName(), expectedLinearMapType)
         .highlight(funcEltTypeRepr->getSourceRange());
     // Emit note showing original function location, if possible.
-    if (originalAFD->getLoc().isValid())
-      diags.diagnose(originalAFD->getLoc(),
-                     diag::derivative_attr_result_func_original_note,
+    auto originalLoc = diagAFD->getLoc();
+    if (originalLoc.isValid())
+      diags.diagnose(originalLoc,
+                     diag::derivative_attr_result_func_original_note, diagAFD,
+                     diagAFD->hasBody());
+    return true;
+  }
+
+  for (auto *originalAFD : originalAFDs) {
+    // Reject duplicate `@derivative` attributes.
+    auto &derivativeAttrs = Ctx.DerivativeAttrs[std::make_tuple(
+        originalAFD, resolvedDiffParamIndices, kind)];
+    derivativeAttrs.insert(attr);
+    if (derivativeAttrs.size() > 1) {
+      diags.diagnose(attr->getLocation(),
+                     diag::derivative_attr_original_already_has_derivative,
                      originalAFD);
-    return true;
-  }
-
-  // Reject duplicate `@derivative` attributes.
-  auto &derivativeAttrs = Ctx.DerivativeAttrs[std::make_tuple(
-      originalAFD, resolvedDiffParamIndices, kind)];
-  derivativeAttrs.insert(attr);
-  if (derivativeAttrs.size() > 1) {
-    diags.diagnose(attr->getLocation(),
-                   diag::derivative_attr_original_already_has_derivative,
-                   originalAFD);
-    for (auto *duplicateAttr : derivativeAttrs) {
-      if (duplicateAttr == attr)
-        continue;
-      diags.diagnose(duplicateAttr->getLocation(),
-                     diag::derivative_attr_duplicate_note);
+      for (auto *duplicateAttr : derivativeAttrs) {
+        if (duplicateAttr == attr)
+          continue;
+        diags.diagnose(duplicateAttr->getLocation(),
+                       diag::derivative_attr_duplicate_note);
+      }
+      return true;
     }
-    return true;
-  }
 
-  // Register derivative function configuration.
-  auto *resultIndices =
-    autodiff::getFunctionSemanticResultIndices(originalAFD,
-                                               resolvedDiffParamIndices);
-  originalAFD->addDerivativeFunctionConfiguration(
-      {resolvedDiffParamIndices, resultIndices,
-       derivative->getGenericSignature()});
+    // Register derivative function configuration.
+    auto *resultIndices = autodiff::getFunctionSemanticResultIndices(
+        originalAFD, resolvedDiffParamIndices);
+    originalAFD->addDerivativeFunctionConfiguration(
+        {resolvedDiffParamIndices, resultIndices,
+         derivative->getGenericSignature()});
+  }
 
   return false;
 }
@@ -7495,24 +8938,33 @@ void AttributeChecker::visitDerivativeAttr(DerivativeAttr *attr) {
     attr->setInvalid();
 }
 
-AbstractFunctionDecl *
+llvm::TinyPtrVector<AbstractFunctionDecl *>
 DerivativeAttrOriginalDeclRequest::evaluate(Evaluator &evaluator,
                                             DerivativeAttr *attr) const {
   // Try to resolve the original function.
-  if (attr->isValid() && attr->OriginalFunction.isNull())
+  if (attr->isValid() && attr->OriginalFunctions.isNull())
     if (typeCheckDerivativeAttr(attr))
       attr->setInvalid();
 
   // If the typechecker has resolved the original function, return it.
-  if (auto *FD = attr->OriginalFunction.dyn_cast<AbstractFunctionDecl *>())
-    return FD;
+  if (auto *FD =
+          dyn_cast_if_present<AbstractFunctionDecl **>(attr->OriginalFunctions))
+    return llvm::TinyPtrVector<AbstractFunctionDecl *>(
+        ArrayRef(FD, attr->NumOriginalFunctions));
 
   // If the function can be lazily resolved, do so now.
-  if (auto *Resolver = attr->OriginalFunction.dyn_cast<LazyMemberLoader *>())
-    return Resolver->loadReferencedFunctionDecl(attr,
-                                                attr->ResolverContextData);
+  if (auto *ResolverContextData =
+          dyn_cast_if_present<uint64_t *>(attr->OriginalFunctions)) {
+    assert(attr->Resolver && "resolver must be set");
+    llvm::TinyPtrVector<AbstractFunctionDecl *> resolvedAFDs;
+    for (auto declID :
+         ArrayRef(ResolverContextData, attr->NumOriginalFunctions))
+      resolvedAFDs.push_back(
+          attr->Resolver->loadReferencedFunctionDecl(attr, declID));
+    return resolvedAFDs;
+  }
 
-  return nullptr;
+  return {};
 }
 
 /// Computes the linearity parameter indices from the given parsed linearity
@@ -7775,7 +9227,7 @@ void AttributeChecker::visitTransposeAttr(TransposeAttr *attr) {
   auto lookupOptions =
       (attr->getBaseTypeRepr() ? defaultMemberLookupOptions
                                : defaultUnqualifiedLookupOptions) |
-      NameLookupFlags::IgnoreAccessControl;
+      NLFlags::IgnoreAccessControl;
   auto transposeTypeCtx = transpose->getInnermostTypeContext();
   if (!transposeTypeCtx) transposeTypeCtx = transpose->getParent();
   assert(transposeTypeCtx);
@@ -7784,13 +9236,14 @@ void AttributeChecker::visitTransposeAttr(TransposeAttr *attr) {
   auto funcLoc = originalName.Loc.getBaseNameLoc();
   if (attr->getBaseTypeRepr())
     funcLoc = attr->getBaseTypeRepr()->getLoc();
-  auto *originalAFD = findAutoDiffOriginalFunctionDecl(
+  auto originalAFDs = findAutoDiffOriginalFunctionDecl(
       attr, baseType, originalName, transposeTypeCtx, lookupOptions,
       isValidOriginalCandidate, expectedOriginalFnType);
-  if (!originalAFD) {
+  if (originalAFDs.empty()) {
     attr->setInvalid();
     return;
   }
+  auto *originalAFD = originalAFDs.front();
   attr->setOriginalFunction(originalAFD);
 
   // Diagnose if original function has opaque result types.
@@ -7862,13 +9315,27 @@ void AttributeChecker::visitActorAttr(ActorAttr *attr) {
 void AttributeChecker::visitDistributedActorAttr(DistributedActorAttr *attr) {
   auto dc = D->getDeclContext();
 
-  // distributed can be applied to actor definitions and their methods
+  // distributed can be applied to actor definitions and their funcs or vars
   if (auto varDecl = dyn_cast<VarDecl>(D)) {
     if (varDecl->isDistributed()) {
+      // distributed var must be declared inside a distributed actor
+      auto selfTy = dc->isTypeContext() ? dc->getSelfTypeInContext() : Type();
+      if (!selfTy || !selfTy->isDistributedActor()) {
+        auto diagnostic = diagnoseAndRemoveAttr(
+            attr, diag::distributed_actor_func_not_in_distributed_actor,
+            /*isComputedProperty=*/true);
+
+        if (auto *protoDecl = dc->getSelfProtocolDecl()) {
+          diagnoseDistributedFunctionInNonDistributedActorProtocol(protoDecl,
+                                                                   diagnostic);
+        }
+        return;
+      }
+
       if (checkDistributedActorProperty(varDecl, /*diagnose=*/true))
         return;
     } else {
-      // distributed can not be applied to stored properties
+      // distributed can not be applied to local properties
       diagnoseAndRemoveAttr(attr, diag::distributed_actor_property);
       return;
     }
@@ -7883,9 +9350,10 @@ void AttributeChecker::visitDistributedActorAttr(DistributedActorAttr *attr) {
       // good: `distributed actor`
       return;
     }
-  } else if (dyn_cast<StructDecl>(D) || dyn_cast<EnumDecl>(D)) {
+  } else if (isa<StructDecl>(D) || isa<EnumDecl>(D)) {
     diagnoseAndRemoveAttr(
-        attr, diag::distributed_actor_func_not_in_distributed_actor);
+        attr, diag::distributed_actor_func_not_in_distributed_actor,
+        /*isComputedProperty=*/false);
     return;
   }
 
@@ -7906,10 +9374,20 @@ void AttributeChecker::visitDistributedActorAttr(DistributedActorAttr *attr) {
     }
 
     // distributed func must be declared inside an distributed actor
+    // A 'distributed func' at file scope, or in any other non-type context,
+    // has no 'Self' type to inspect, so reject it before asking for one
+    if (!dc->isTypeContext()) {
+      diagnoseAndRemoveAttr(
+          attr, diag::distributed_actor_func_not_in_distributed_actor,
+          /*isComputedProperty=*/false);
+      return;
+    }
+
     auto selfTy = dc->getSelfTypeInContext();
-    if (!selfTy->isDistributedActor()) {
+    if (!selfTy || !selfTy->isDistributedActor()) {
       auto diagnostic = diagnoseAndRemoveAttr(
-        attr, diag::distributed_actor_func_not_in_distributed_actor);
+        attr, diag::distributed_actor_func_not_in_distributed_actor,
+        /*isComputedProperty=*/false);
 
       if (auto *protoDecl = dc->getSelfProtocolDecl()) {
         diagnoseDistributedFunctionInNonDistributedActorProtocol(protoDecl,
@@ -7941,7 +9419,7 @@ void AttributeChecker::visitSendableAttr(SendableAttr *attr) {
     if (isolation.isActorIsolated()) {
       diagnoseAndRemoveAttr(attr, diag::sendable_isolated_sync_function,
                             isolation, value)
-          .warnUntilLanguageMode(6);
+          .warnUntilLanguageMode(LanguageMode::v6);
     }
   }
   // Prevent Sendable Attr from being added to methods of non-sendable types
@@ -8025,12 +9503,12 @@ void AttributeChecker::visitNonisolatedAttr(NonisolatedAttr *attr) {
         if (var->supportsMutation() && !attr->isUnsafe() && !canBeNonisolated) {
           if (var->hasAttachedPropertyWrapper()) {
             diagnoseAndRemoveAttr(attr, diag::nonisolated_mutable_storage)
-                .warnUntilLanguageModeIf(attr->isImplicit(), 6)
+                .warnUntilLanguageModeIf(attr->isImplicit(), LanguageMode::v6)
                 .fixItInsertAfter(attr->getRange().End, "(unsafe)");
             return;
           } else if (var->getAttrs().hasAttribute<LazyAttr>()) {
             diagnoseAndRemoveAttr(attr, diag::nonisolated_mutable_storage)
-                .warnUntilLanguageMode(6)
+                .warnUntilLanguageMode(LanguageMode::v6)
                 .fixItInsertAfter(attr->getRange().End, "(unsafe)");
             return;
           } else {
@@ -8111,7 +9589,7 @@ void AttributeChecker::visitNonisolatedAttr(NonisolatedAttr *attr) {
         if (!ctor->hasAsync()) {
           // the isolation for a synchronous init cannot be `nonisolated`.
           diagnoseAndRemoveAttr(attr, diag::nonisolated_actor_sync_init)
-              .warnUntilLanguageMode(6);
+              .warnUntilLanguageMode(LanguageMode::v6);
           return;
         }
       }
@@ -8135,7 +9613,7 @@ void AttributeChecker::visitNonisolatedAttr(NonisolatedAttr *attr) {
       ctx.Diags
           .diagnose(attr->getStartLoc(),
                     diag::nonisolated_unsafe_uneffective_on_funcs, VD)
-          .fixItReplace(attr->getStartLoc(), "nonisolated");
+          .fixItReplace(attr->getRange(), "nonisolated");
     }
 
     (void)getActorIsolation(VD);
@@ -8161,6 +9639,33 @@ void AttributeChecker::visitGlobalActorAttr(GlobalActorAttr *attr) {
   }
 
   (void)nominal->isGlobalActor();
+
+  // GlobalActor requires 'shared' to always return the same actor instance.
+  // Only a stored 'let' guarantees this; any other shape
+  // can silently violate the contract.
+  if (auto *var = nominal->getGlobalActorInstance(); var && !var->isLet()) {
+    var->diagnose(diag::global_actor_shared_non_let_witness, var);
+
+    {
+      auto useLet =
+          var->diagnose(diag::global_actor_shared_non_let_witness_use_let);
+      SourceLoc fixItLoc = getFixItLocForVarToLet(var);
+      if (fixItLoc.isValid())
+        useLet.fixItReplace(fixItLoc, "let");
+    }
+
+    {
+      auto silence =
+          var->diagnose(diag::global_actor_shared_non_let_witness_silence);
+      if (auto *pbd = var->getParentPatternBinding()) {
+        SourceLoc insertLoc = pbd->getStartLoc();
+        if (insertLoc.isValid())
+          silence.fixItInsert(
+              insertLoc,
+              "@diagnose(UnstableGlobalActorShared, as: ignored) ");
+      }
+    }
+  }
 }
 
 void AttributeChecker::visitAsyncAttr(AsyncAttr *attr) {
@@ -8237,7 +9742,7 @@ void AttributeChecker::visitInheritActorContextAttr(
     diagnose(attr->getLocation(),
              diag::inherit_actor_context_only_on_sending_or_Sendable_params,
              attr)
-        .warnUntilFutureLanguageMode();
+        .warnUntilLanguageMode(LanguageMode::future);
   }
 
   // Either `async` or `@isolated(any)`.
@@ -8246,7 +9751,7 @@ void AttributeChecker::visitInheritActorContextAttr(
         attr,
         diag::inherit_actor_context_only_on_async_or_isolation_erased_params,
         attr)
-        .warnUntilFutureLanguageMode();
+        .warnUntilLanguageMode(LanguageMode::future);
   }
 }
 
@@ -8330,7 +9835,7 @@ void AttributeChecker::visitUnsafeInheritExecutorAttr(
     bool inConcurrencyModule = D->getDeclContext()->getParentModule()->getName()
         .str() == "_Concurrency";
     auto diag = fn->diagnose(diag::unsafe_inherits_executor_deprecated);
-    diag.warnUntilLanguageMode(6);
+    diag.warnUntilLanguageMode(LanguageMode::v6);
     diag.limitBehaviorIf(inConcurrencyModule, DiagnosticBehavior::Warning);
     replaceUnsafeInheritExecutorWithDefaultedIsolationParam(fn, diag);
   }
@@ -8491,6 +9996,73 @@ void AttributeChecker::visitMacroRoleAttr(MacroRoleAttr *attr) {
       {});
 }
 
+void AttributeChecker::visitPreInverseGenericsAttr(
+    PreInverseGenericsAttr *attr) {
+  if (attr->hasExcept(D) &&
+      !Ctx.LangOpts.hasFeature(Feature::PreInverseGenericsExcept) &&
+      !D->getDeclContext()->isInSwiftinterface()) {
+    Ctx.Diags.diagnose(attr->getLocation(),
+                       diag::attribute_requires_experimental_feature, attr,
+                       "PreInverseGenericsExcept");
+  }
+
+  // Trigger the request to resolve and validate the optional 'except:' argument.
+  (void)attr->getAllowedInverses(D);
+}
+
+Type
+ResolvePreInverseGenericsRequest::evaluate(Evaluator &evaluator,
+                                           Decl *decl,
+                                           PreInverseGenericsAttr *attr) const {
+  // Declarations deserialized from a module file should have the resolved
+  // type cached already and never reach here.
+  if (auto fileUnit =
+          dyn_cast<FileUnit>(decl->getDeclContext()->getModuleScopeContext()))
+    if (fileUnit->getKind() == FileUnitKind::SerializedAST)
+      llvm::report_fatal_error("cannot resolve serialized @_preInverseGenerics "
+                               "as it is missing the TypeRepr!");
+
+  auto &ctx = decl->getASTContext();
+  auto *typeRepr = attr->ExceptTypeRepr;
+
+  // Mangle zero inverses by returning the composition that contains none.
+  // This is also the fall-back if they didn't provide a valid except: argument.
+  if (!typeRepr)
+    return ctx.TheAnyType;
+
+  auto resolution = TypeResolution::forInterface(
+      decl->getDeclContext(),
+      TypeResolutionOptions(TypeResolverContext::GenericRequirement),
+      /*unboundTyOpener=*/nullptr, /*placeholderHandler=*/nullptr,
+      /*packElementOpener=*/nullptr);
+  Type resolvedTy = resolution.resolveType(typeRepr);
+
+  if (!resolvedTy || resolvedTy->hasError()) {
+    ctx.Diags.diagnose(attr->getLocation(),
+                       diag::attr_pre_inverse_generics_invalid_except);
+    return ctx.TheAnyType;
+  }
+
+  // Don't permit compositions with non-inverse members.
+  // Don't permit `@_preInverseGenerics(except: Any)` as that's just confusing.
+  auto *pct = resolvedTy->getCanonicalType()->getAs<ProtocolCompositionType>();
+  if (!pct || !pct->getMembers().empty() || pct->getCanonicalType() == ctx.TheAnyType) {
+    ctx.Diags.diagnose(attr->getLocation(),
+                       diag::attr_pre_inverse_generics_invalid_except);
+    return ctx.TheAnyType;
+  }
+
+  // TheUnconstrainedAnyType contains all inverses currently known.
+  // Just warn that `except: <all inverses>` is the same as not writing the
+  // attribute, according to this version of the compiler.
+  if (pct->getCanonicalType() == ctx.TheUnconstrainedAnyType) {
+    ctx.Diags.diagnose(attr->getLocation(),
+                       diag::attr_pre_inverse_generics_except_all);
+  }
+
+  return pct;
+}
+
 void AttributeChecker::visitRawLayoutAttr(RawLayoutAttr *attr) {
   if (!Ctx.LangOpts.hasFeature(Feature::RawLayout)) {
     diagnoseAndRemoveAttr(attr, diag::attr_rawlayout_experimental);
@@ -8577,6 +10149,12 @@ void AttributeChecker::visitWeakLinkedAttr(WeakLinkedAttr *attr) {
 }
 
 void AttributeChecker::visitLifetimeAttr(LifetimeAttr *attr) {
+  if (scopeRestrictionsEnabled(D->getDeclContext())) {
+    diagnoseAndRemoveAttr(attr, diag::scoped_lifetime_attr_unsupported,
+                          attr->getAttrName());
+    return;
+  }
+
   if (!attr->isUnderscored()) {
     // Allow @lifetime only in the stdlib, cxx and backward compatibility
     // modules under -enable-experimental-feature LifetimeDependence
@@ -8600,7 +10178,10 @@ void AttributeChecker::visitLifetimeAttr(LifetimeAttr *attr) {
 }
 
 void AttributeChecker::visitAddressableSelfAttr(AddressableSelfAttr *attr) {
-  if (!Ctx.LangOpts.hasFeature(Feature::AddressableParameters)) {
+  // Allowed in safe interop wrappers, which need it to keep references into a
+  // borrowed self valid.
+  if (!Ctx.LangOpts.hasFeature(Feature::AddressableParameters) &&
+      !Ctx.SourceMgr.isImportMacroGeneratedLoc(attr->getLocation())) {
     Ctx.Diags.diagnose(attr->getLocation(), diag::addressable_not_enabled);
   }
   
@@ -8622,11 +10203,21 @@ AttributeChecker::visitAddressableForDependenciesAttr(
 }
 
 void AttributeChecker::visitUnsafeAttr(UnsafeAttr *attr) {
+  // The Clang importer adds '@unsafe(always)' itself, so only spelled-out uses
+  // require the feature.
+  if (attr->isAlways() && !attr->isImplicit() &&
+      !Ctx.LangOpts.hasFeature(Feature::AlwaysUnsafeAttribute) &&
+      !Ctx.SourceMgr.isImportMacroGeneratedLoc(attr->getLocation())) {
+    diagnose(attr->getLocation(), diag::requires_experimental_feature,
+             "unsafe(always)", false,
+             Feature::AlwaysUnsafeAttribute.getName());
+  }
+
   if (auto safeAttr = D->getAttrs().getAttribute<SafeAttr>()) {
     D->diagnose(diag::safe_and_unsafe_attr, D)
-      .highlight(attr->getRange())
-      .highlight(safeAttr->getRange())
-      .warnInSwiftInterface(D->getDeclContext());
+        .highlight(attr->getRangeWithAt())
+        .highlight(safeAttr->getRangeWithAt())
+        .warnInSwiftInterface(D->getDeclContext());
   }
 }
 
@@ -8642,6 +10233,16 @@ void AttributeChecker::visitUnsafeSelfDependentResultAttr(
                      diag::unsafe_self_dependent_result_attr_on_invalid_decl);
 }
 
+void AttributeChecker::visitScopeParamsAttr(ScopeParamsAttr *attr) {
+  // `checkScopedSignature` diagnoses the scope parameters for functions where
+  // scopes are supported.
+  if (auto *fn = dyn_cast<AbstractFunctionDecl>(D);
+      fn && resolvesScopesInSignature(fn))
+    return;
+  // TODO: Support explicit scope parameters of types and accessors.
+  diagnoseAndRemoveAttr(attr, diag::scope_params_unsupported);
+}
+
 namespace {
 
 class ClosureAttributeChecker
@@ -8654,14 +10255,19 @@ public:
 
   void visitDeclAttribute(DeclAttribute *attr) {
     ctx.Diags
-        .diagnose(attr->getLocation(), diag::unsupported_closure_attr,
-                  attr->isDeclModifier(), attr)
+        .diagnose(attr->getLocation(), diag::unsupported_closure_attr, attr)
         .fixItRemove(attr->getRangeWithAt());
     attr->setInvalid();
   }
 
   void visitSendableAttr(SendableAttr *attr) {
     // Nothing else to check.
+  }
+
+  void visitSectionAttr(SectionAttr *attr) {
+    // The name must not be empty.
+    if (attr->Name && attr->Name->empty())
+      ctx.Diags.diagnose(attr->getLocation(), diag::section_empty_name);
   }
 
   void checkExecutionBehaviorAttribute(DeclAttribute *attr) {
@@ -8699,6 +10305,27 @@ public:
     }
   }
 
+  /// Diagnoses `@once` together with `@callable(once)`. The first one in
+  /// source order gives the closure its execution semantics.
+  void checkExecutionSemanticsAttr(DeclAttribute *attr) {
+    auto *winner =
+        getExecutionSemanticsAttr(closure->getAttrs(), ctx.SourceMgr);
+    if (winner == attr)
+      return;
+
+    ctx.Diags
+        .diagnose(attr->getLocation(), diag::mutually_exclusive_decl_attrs,
+                  attr, winner)
+        .fixItRemove(attr->getRangeWithAt());
+    attr->setInvalid();
+  }
+
+  void visitOnceAttr(OnceAttr *attr) { checkExecutionSemanticsAttr(attr); }
+
+  void visitCallableAttr(CallableAttr *attr) {
+    checkExecutionSemanticsAttr(attr);
+  }
+
   void visitCustomAttr(CustomAttr *attr) {
     // Check whether this custom attribute is the global actor attribute.
     auto globalActorAttr = evaluateOrDefault(
@@ -8713,7 +10340,7 @@ public:
                    diag::isolated_parameter_closure_combined_global_actor_attr,
                    param->getName())
               .fixItRemove(attr->getRangeWithAt())
-              .warnUntilLanguageMode(6);
+              .warnUntilLanguageMode(LanguageMode::v6);
           attr->setInvalid();
           break; // don't need to complain about this more than once.
         }
@@ -8737,8 +10364,7 @@ public:
 
     // Otherwise, it's an error.
     ctx.Diags
-        .diagnose(attr->getLocation(), diag::unsupported_closure_attr,
-                  attr->isDeclModifier(), attr)
+        .diagnose(attr->getLocation(), diag::unsupported_closure_attr, attr)
         .fixItRemove(attr->getRangeWithAt());
     attr->setInvalid();
   }
@@ -8747,8 +10373,21 @@ public:
 }
 
 void TypeChecker::checkClosureAttributes(ClosureExpr *closure) {
+  auto &ctx = closure->getASTContext();
   ClosureAttributeChecker checker(closure);
   for (auto attr : closure->getAttrs()) {
+    // If the attribute requires a feature that isn't enabled, diagnose and
+    // disable it, as for an attribute on a declaration.
+    if (auto feature = DeclAttribute::getRequiredFeature(attr->getKind())) {
+      if (!attr->isImplicit() && !ctx.LangOpts.hasFeature(*feature)) {
+        ctx.Diags.diagnose(
+            attr->getLocation(), diag::requires_experimental_feature,
+            getAttrNameForDiagnostics(attr), false, feature->getName());
+        attr->setInvalid();
+        continue;
+      }
+    }
+
     checker.visit(attr);
   }
 }
@@ -8817,13 +10456,13 @@ ValueDecl *RenamedDeclRequest::evaluate(Evaluator &evaluator,
 
   // Handle types separately
   if (isa<NominalTypeDecl>(attached)) {
-    if (!parsedName.ContextName.empty())
+    if (parsedName.isMember())
       return nullptr;
 
     SmallVector<ValueDecl *, 1> lookupResults;
     attachedContext->lookupQualified(attachedContext->getParentModule(),
                                      nameRef.withoutArgumentLabels(ctx),
-                                     attr->getLocation(), NL_OnlyTypes,
+                                     attr->getLocation(), NLFlags::OnlyTypes,
                                      lookupResults);
     if (lookupResults.size() == 1)
       return lookupResults[0];
@@ -8907,17 +10546,6 @@ ValueDecl *RenamedDeclRequest::evaluate(Evaluator &evaluator,
   return renamedDecl;
 }
 
-template <typename ATTR>
-static void forEachCustomAttribute(
-    Decl *decl,
-    llvm::function_ref<void(CustomAttr *attr, NominalTypeDecl *)> fn) {
-  for (auto *attr : decl->getAttrs().getAttributes<CustomAttr>()) {
-    auto *nominal = attr->getNominalDecl();
-    if (nominal && nominal->getAttrs().hasAttribute<ATTR>())
-      fn(attr, nominal);
-  }
-}
-
 ArrayRef<VarDecl *> InitAccessorReferencedVariablesRequest::evaluate(
     Evaluator &evaluator, DeclAttribute *attr, AccessorDecl *attachedTo,
     ArrayRef<Identifier> referencedVars) const {
@@ -8978,4 +10606,153 @@ ArrayRef<VarDecl *> InitAccessorReferencedVariablesRequest::evaluate(
     return ctx.AllocateCopy(ArrayRef<VarDecl *>());
 
   return ctx.AllocateCopy(results);
+}
+
+FileDefaults FileDefaultsRequest::evaluate(Evaluator &evaluator,
+                                           const SourceFile *file) const {
+  auto &ctx = file->getASTContext();
+  auto mainActor = ctx.getMainActorType();
+
+  FileDefaults result;
+
+  for (auto item : file->getTopLevelItems()) {
+    auto *FDD = dyn_cast_or_null<FileDefaultDecl>(dyn_cast<Decl *>(item));
+    if (!FDD)
+      continue;
+
+    // Generally there will only be one attribute, but @available is allowed and
+    // can produce multiple.
+    for (auto *attr : FDD->getSpecifiedAttributes()) {
+      if (isa<DiagnoseAttr>(attr)) {
+        // `@diagnose` is handled via the swift-syntax region tree.
+        continue;
+      }
+
+      // TODO: call validation when it exists! For example, validate the
+      // the structure of `@available`, if we do it for normal attrs.
+
+      if (auto *availAttr = dyn_cast<AvailableAttr>(attr)) {
+        result.availability.push_back(availAttr);
+        continue;
+      }
+
+      auto setDefaultIsolation = [&](DefaultIsolation isolation) {
+        if (result.isolation) {
+          FDD->diagnose(diag::invalid_redecl_of_file_isolation);
+          result.isolation.value().source->diagnose(
+              diag::invalid_redecl_of_file_isolation_prev);
+        } else {
+          result.isolation = {isolation, FDD};
+        }
+      };
+
+      if (isa<NonisolatedAttr>(attr)) {
+        setDefaultIsolation(DefaultIsolation::Nonisolated);
+        continue;
+      }
+
+      NominalTypeDecl *invalidNominal = nullptr;
+
+      if (auto *custom = dyn_cast<CustomAttr>(attr)) {
+        auto type = evaluateOrDefault(
+            ctx.evaluator,
+            CustomAttrTypeRequest{custom, FDD->getDeclContext(),
+                                  CustomAttrTypeKind::GlobalActor},
+            Type());
+        if (type) {
+          if (type->hasError()) {
+            // CustomAttrTypeRequest already produced an error. Instead of
+            // piling on, we can attach a note.
+            ctx.Diags.diagnose(attr->getLocation(),
+                               diag::file_default_invalid_attribute_note);
+            continue;
+          }
+
+          if (mainActor && type->isEqual(mainActor)) {
+            setDefaultIsolation(DefaultIsolation::MainActor);
+            continue;
+          }
+
+          auto *nominal = type->getAnyNominal();
+          if (nominal && nominal->isGlobalActor()) {
+            // Some non MainActor global actor, diagnose.
+            ctx.Diags.diagnose(attr->getLocation(),
+                               diag::invalid_actor_for_file_isolation, type);
+            ctx.Diags.diagnose(attr->getLocation(),
+                               diag::invalid_actor_for_file_isolation_note);
+            nominal->diagnose(diag::decl_declared_here, nominal);
+            continue;
+          }
+
+          invalidNominal = nominal;
+        }
+        // Not a global actor (some other illegal attribute) so fall through to
+        // the generic diagnostic.
+      }
+
+      ctx.Diags.diagnose(attr->getLocation(),
+                         diag::file_default_invalid_attribute, attr);
+      ctx.Diags.diagnose(attr->getLocation(),
+                         diag::file_default_invalid_attribute_note);
+      if (invalidNominal)
+        invalidNominal->diagnose(diag::decl_declared_here, invalidNominal);
+      // Some invalid attributes like @backDeployed can expand to multiple
+      // attrs, all of the same kind; just emit one error.
+      break;
+    }
+  }
+
+  return result;
+}
+
+bool ApplyFileDefaultsRequest::appliesTo(const Decl *decl) {
+  auto *dc = decl->getDeclContext();
+  return dc->isModuleScopeContext() &&
+         (isa<ValueDecl>(decl) || isa<ExtensionDecl>(decl)) &&
+         dc->getParentSourceFile();
+}
+
+evaluator::SideEffect ApplyFileDefaultsRequest::evaluate(Evaluator &evaluator,
+                                                         Decl *decl) const {
+  // Decl::applyFileDefaults() gates on appliesTo() before requesting, but
+  // nobody should call without checking to not waste time and cache.
+  //
+  // TODO: Would this be better served by a new `precondition` API for requests?
+  if (!appliesTo(decl)) {
+    DEBUG_ASSERT(false && "ApplyFileDefaultsRequest on a decl that can't have "
+                          "file defaults; caller should have checked");
+    return {};
+  }
+
+  // Known to exist thanks to appliesTo.
+  auto *file = decl->getDeclContext()->getParentSourceFile();
+  auto defaults = file->getFileDefaults();
+  if (defaults.availability.empty())
+    return {};
+
+  auto &ctx = decl->getASTContext();
+  auto &attrs = decl->getAttrs();
+
+  // Put defaults on the tail of the linked list, so explicit attrs take
+  // priority. With no attrs, use \c add to set the head.
+
+  DeclAttribute *tail = nullptr;
+  for (auto *existing : attrs)
+    tail = existing;
+
+  auto append = [&](DeclAttribute *attr) {
+    if (tail)
+      *tail->getMutableNext() = attr;
+    else
+      attrs.add(attr);
+    tail = attr;
+  };
+
+  // We append in reverse, since printing will reverse again, to get the printed
+  // order and priority order to correctly reflect the top to bottom order of
+  // the file-level defaults.
+  for (auto *attr : llvm::reverse(defaults.availability))
+    append(attr->clone(ctx, /*implicit=*/true));
+
+  return {};
 }

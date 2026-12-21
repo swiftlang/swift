@@ -9,12 +9,12 @@ func nonescapingClosure(_ body: () -> ()) {
     body()
 }
 
-func testNonescapingCaptureConsuming(x: consuming Class) { // expected-error{{}}
+func testNonescapingCaptureConsuming(x: consuming Class) { // expected-error{{missing reinitialization of inout parameter 'x' after consume}}
     nonescapingClosure { consume(x) } // expected-note{{consumed here}}
 }
 
 // TODO: `defer` should be allowed to consume local bindings
-func testDeferCaptureConsuming(x: consuming Class) { // expected-error{{}}
+func testDeferCaptureConsuming(x: consuming Class) { // expected-error{{missing reinitialization of inout parameter 'x' after consume}}
     defer { consume(x) } // expected-note{{consumed here}}
     do {}
 }
@@ -25,11 +25,11 @@ func testLocalFunctionCaptureConsuming(x: consuming Class) {
     }
 }
 
-func testNonescapingCaptureBorrowing(x: borrowing Class) { // expected-error{{}}
+func testNonescapingCaptureBorrowing(x: borrowing Class) { // expected-error{{'x' is borrowed and cannot be consumed}}
     nonescapingClosure { consume(x) } // expected-note{{consumed here}}
 }
 
-func testDeferCaptureBorrowing(x: borrowing Class) { // expected-error{{}}
+func testDeferCaptureBorrowing(x: borrowing Class) { // expected-error{{'x' is borrowed and cannot be consumed}}
     defer { consume(x) } // expected-note{{consumed here}}
     do {}
 }

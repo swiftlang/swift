@@ -13,14 +13,13 @@
 #include "AsyncRefactoring.h"
 #include "RefactoringActions.h"
 #include "swift/AST/Stmt.h"
-#include "swift/Basic/Assertions.h"
 
 using namespace swift::refactoring;
 
 /// Find the outermost call of the given location
 static CallExpr *findOuterCall(ResolvedCursorInfoPtr CursorInfo) {
   auto IncludeInContext = [](ASTNode N) {
-    if (auto *E = N.dyn_cast<Expr *>())
+    if (auto *E = dyn_cast<Expr *>(N))
       return !E->isImplicit();
     return false;
   };
@@ -49,7 +48,7 @@ static CallExpr *findOuterCall(ResolvedCursorInfoPtr CursorInfo) {
 /// either has a body or is a member of a protocol
 static FuncDecl *findFunction(ResolvedCursorInfoPtr CursorInfo) {
   auto IncludeInContext = [](ASTNode N) {
-    if (auto *D = N.dyn_cast<Decl *>())
+    if (auto *D = dyn_cast<Decl *>(N))
       return !D->isImplicit();
     return false;
   };

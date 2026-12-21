@@ -10,7 +10,6 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "swift/Basic/Assertions.h"
 #include "swift/SIL/ScopedAddressUtils.h"
 #include "swift/SIL/OwnershipUtils.h"
 #include "swift/SIL/PrunedLiveness.h"
@@ -18,8 +17,6 @@
 #include "swift/SIL/SILBuilder.h"
 #include "swift/SIL/SILInstruction.h"
 #include "swift/SIL/Test.h"
-#include "swift/SILOptimizer/Utils/InstructionDeleter.h"
-#include "swift/SILOptimizer/Utils/OwnershipOptUtils.h"
 
 using namespace swift;
 
@@ -60,6 +57,7 @@ bool ScopedAddressValue::isScopeEndingUse(Operand *op) const {
     return false;
   }
   }
+  llvm_unreachable("covered switch");
 }
 
 bool ScopedAddressValue::visitScopeEndingUses(
@@ -86,6 +84,7 @@ bool ScopedAddressValue::visitScopeEndingUses(
     return true;
   }
   }
+  llvm_unreachable("covered switch");
 }
 
 // Note: This is used to fixup an incomplete address scope, so cannot assume the
@@ -164,6 +163,7 @@ ScopedAddressValue::createScopeEnd(SILBasicBlock::iterator insertPt,
   case ScopedAddressValueKind::Invalid:
     llvm_unreachable("Using invalid case?!");
   }
+  llvm_unreachable("covered switch");
 }
 
 void ScopedAddressValue::endScopeAtLivenessBoundary(
@@ -186,8 +186,7 @@ void ScopedAddressValue::endScopeAtLivenessBoundary(
 }
 
 bool swift::hasOtherStoreBorrowsInLifetime(StoreBorrowInst *storeBorrow,
-                                           SSAPrunedLiveness *liveness,
-                                           DeadEndBlocks *deadEndBlocks) {
+                                           SSAPrunedLiveness *liveness) {
   SmallVector<StoreBorrowInst *, 4> otherStoreBorrows;
   // Collect all other store_borrows to the destination of \p storeBorrow
   for (auto *destUse : storeBorrow->getDest()->getUses()) {
@@ -201,8 +200,7 @@ bool swift::hasOtherStoreBorrowsInLifetime(StoreBorrowInst *storeBorrow,
 
   for (auto *otherStoreBorrow : otherStoreBorrows) {
     // Return true, if otherStoreBorrow was in \p storeBorrow's scope
-    if (liveness->isWithinBoundary(otherStoreBorrow,
-                                   /*deadEndBlocks=*/nullptr)) {
+    if (liveness->isWithinBoundary(otherStoreBorrow)) {
       return true;
     }
   }

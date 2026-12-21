@@ -1,4 +1,5 @@
 import argparse
+import os
 from pathlib import Path
 from typing import Any, List, Optional
 
@@ -10,6 +11,7 @@ class CliArguments(argparse.Namespace):
     clone_with_ssh: bool
     skip_history: bool
     skip_tags: bool
+    partial_clone: bool
     skip_repository_list: List[str]
     all_repositories: bool
     scheme: Optional[str]
@@ -27,6 +29,11 @@ class CliArguments(argparse.Namespace):
     use_submodules: bool
     verbose: bool
     command: Optional[Any]
+    # Class-level default so partially-populated namespaces (e.g. built by
+    # add-worktree) still resolve max_retries; parse_args overrides it.
+    max_retries: int = 3
+    restart: str = "all"
+    retry_base_delay: float = 10.0
 
     @staticmethod
     def parse_args() -> "CliArguments":
@@ -54,6 +61,13 @@ repositories.
         )
         parser.add_argument(
             "--skip-tags", help="Skip tags when obtaining sources", action="store_true"
+        )
+        parser.add_argument(
+            "--partial-clone",
+            help="Use partial clones (--filter=blob:none) to fetch only commits and "
+            "trees, deferring blob downloads until they are needed. Significantly "
+            "reduces clone size for CI. Requires Git 2.19 or later.",
+            action="store_true",
         )
         parser.add_argument(
             "--skip-repository",
@@ -104,7 +118,9 @@ repositories.
         parser.add_argument(
             "--github-comment",
             help="""Check out related pull requests referenced in the given
-            free-form GitHub-style comment.""",
+            free-form GitHub-style comment. Defaults to the value of the
+            ghprbCommentBody environment variable if set.""",
+            default=os.environ.get("ghprbCommentBody"),
             metavar="GITHUB-COMMENT",
         )
         parser.add_argument(
@@ -128,6 +144,31 @@ repositories.
             help="Check out adjacent repositories to match timestamp of "
             " current swift checkout.",
             action="store_true",
+        )
+        parser.add_argument(
+            "--max-retries",
+            help="Maximum number of times update-checkout will retry if the"
+            " cloning of any repository failed. 0 for no retries, -1 for"
+            " unlimited retries.",
+            type=int,
+            default=CliArguments.max_retries,
+        )
+        parser.add_argument(
+            "--restart",
+            help="What to do if updating changes update-checkout's"
+            " configuration or the script itself: 'never' prints a message"
+            " but never restarts; 'config' restarts the update when the"
+            " configuration changes, but keeps running the current script;"
+            " 'all' also restarts the whole script when it changes.",
+            choices=["never", "config", "all"],
+            default=CliArguments.restart,
+        )
+        parser.add_argument(
+            "--retry-base-delay",
+            help="Initial delay in seconds before retrying a git operation"
+            " The delay grows exponentially between retries.",
+            type=float,
+            default=CliArguments.retry_base_delay,
         )
         parser.add_argument(
             "-j",
@@ -158,4 +199,4 @@ repositories.
         subparsers = parser.add_subparsers(dest='command')
         subparsers.add_parser('status', help='Print the status of all the repositories')
 
-        return parser.parse_args()
+        return parser.parse_args(namespace=CliArguments())

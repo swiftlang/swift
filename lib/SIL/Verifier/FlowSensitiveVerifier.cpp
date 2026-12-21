@@ -15,6 +15,7 @@
 #include "swift/AST/ASTContext.h"
 #include "swift/SIL/BasicBlockUtils.h"
 #include "swift/SIL/SILFunction.h"
+#include "swift/SIL/StackAllocation.h"
 
 using namespace swift;
 using namespace swift::silverifier;
@@ -30,6 +31,16 @@ enum class CFGState {
   YieldUnwind
 };
 
+/// Whether to track the resume edge of 'yield' in \p F.
+static bool tracksYieldOnceResume(SILFunction *F) {
+  if (F->getFunctionStage() == SILStage::Raw) {
+    return false;
+  }
+  auto kind = F->getLoweredFunctionType()->getCoroutineKind();
+  return kind == SILCoroutineKind::YieldOnce ||
+         kind == SILCoroutineKind::YieldOnce2;
+}
+
 struct BBState {
   std::vector<SILValue> Stack;
 
@@ -38,7 +49,10 @@ struct BBState {
 
   CFGState CFG = CFGState::Normal;
 
-  GetAsyncContinuationInstBase *GotAsyncContinuation = nullptr;
+  /// The continuation that has been obtained but not yet awaited: the result of
+  /// a `get_async_continuation*`, or of a `getSplitContinuationAddr` builtin
+  /// which binds a continuation created in another function to this one.
+  SILValue GotAsyncContinuation;
 
   BBState() = default;
 
@@ -243,6 +257,7 @@ static SILValue getScopeEndingValueOfScopeInst(SILInstruction *i) {
     if (auto bk = bi->getBuiltinKind()) {
       switch (*bk) {
       case BuiltinValueKind::StartAsyncLetWithLocalBuffer:
+      case BuiltinValueKind::CreateSplitContinuation:
         return bi->getResult(0);
 
       default:
@@ -263,6 +278,7 @@ static bool isScopeEndingInst(SILInstruction *i) {
     if (auto bk = bi->getBuiltinKind()) {
       switch (*bk) {
       case BuiltinValueKind::FinishAsyncLet:
+      case BuiltinValueKind::DestroySplitContinuation:
         return true;
 
       default:
@@ -301,6 +317,16 @@ void swift::silverifier::verifyFlowSensitiveRules(SILFunction *F) {
     SILBasicBlock *BB = Worklist.pop_back_val();
     BBState state = visitedBBs[BB];
 
+    // A try_begin_apply's allocation and token become live on entry to its
+    // normal block.
+    if (auto *predBB = BB->getSinglePredecessorBlock()) {
+      if (auto *tbai = dyn_cast<TryBeginApplyInst>(predBB->getTerminator());
+          tbai && tbai->getNormalBB() == BB) {
+        state.Stack.push_back(tbai->getCalleeAllocationArgument());
+        state.handleScopeInst(tbai->getTokenArgument());
+      }
+    }
+
     for (SILInstruction &i : *BB) {
       auto _require = [&](bool value, StringLiteral msg) {
         if (value)
@@ -326,19 +352,21 @@ void swift::silverifier::verifyFlowSensitiveRules(SILFunction *F) {
         }
       }
 
-      if (i.isAllocatingStack()) {
+      if (auto allocation = i.getStackAllocation();
+          allocation && !isa<TryBeginApplyInst>(&i)) {
         // Nested stack allocations are pushed on the stack. Non-nested stack
         // allocations are treated as active ops so that we can at least
         // verify their joint post-dominance.
         if (i.isStackAllocationNested()) {
-          state.Stack.push_back(i.getStackAllocation());
+          state.Stack.push_back(allocation->getValue());
         } else {
-          state.handleScopeInst(i.getStackAllocation());
+          state.handleScopeInst(allocation->getValue());
         }
 
         // Also track begin_apply's token as an ActiveOp so we can also verify
         // its joint dominance.
-        if (auto *bai = dyn_cast<BeginApplyInst>(&i)) {
+        if (auto *bai = dyn_cast<BeginApplyInst>(&i);
+            bai && !bai->isUnresolved()) {
           state.handleScopeInst(bai->getTokenResult());
         }
         continue;
@@ -354,14 +382,9 @@ void swift::silverifier::verifyFlowSensitiveRules(SILFunction *F) {
 
         // First see if we have a begin_inst. In such a case, we need to handle
         // the token result first.
-        if (auto *beginInst =
-                llvm::dyn_cast_if_present<BeginApplyInst>(definingInst)) {
-          // Check if our value is the token result... in such a case, we need
-          // to handle scope ending inst and continue.
-          if (op == beginInst->getTokenResult()) {
-            state.handleScopeEndingUse(op, &i);
-            continue;
-          }
+        if (op->isBeginApplyToken()) {
+          state.handleScopeEndingUse(op, &i);
+          continue;
         }
 
         // Ok, we have some sort of memory. Lets check if our definingInst is
@@ -416,14 +439,37 @@ void swift::silverifier::verifyFlowSensitiveRules(SILFunction *F) {
         continue;
       }
 
+      // getSplitContinuationAddr obtains a continuation for this function
+      // just as get_async_continuation does, so it is subject to the same
+      // must-be-awaited-exactly-once rules.
+      if (auto *bi = dyn_cast<BuiltinInst>(&i)) {
+        if (bi->getBuiltinInfo().ID ==
+            BuiltinValueKind::GetSplitContinuationAddr) {
+          require(!state.GotAsyncContinuation,
+                  "getSplitContinuationAddr while unawaited continuation is "
+                  "already active");
+          state.GotAsyncContinuation = bi;
+          continue;
+        }
+      }
+
       auto *term = dyn_cast<TermInst>(&i);
       if (!term)
         continue;
 
       if (term->isFunctionExiting()) {
-        require(state.Stack.empty(),
-                "return with stack allocs that haven't been deallocated");
-        require(state.ActiveOps.empty(), "return with operations still active");
+        if (!state.Stack.empty()) {
+          verificationFailure("return with stack allocs that haven't been deallocated",
+                              term, [&](SILPrintContext &ctx) {
+            state.printStack(ctx, "current stack");
+          });
+        }
+        if (!state.ActiveOps.empty()) {
+          verificationFailure("return with operations still active",
+                              term, [&](SILPrintContext &ctx) {
+            state.printActiveOps(ctx, "current active operation set");
+          });
+        }
         require(!state.GotAsyncContinuation,
                 "return with unawaited async continuation");
 
@@ -433,10 +479,14 @@ void swift::silverifier::verifyFlowSensitiveRules(SILFunction *F) {
         } else {
           require(state.CFG != CFGState::YieldUnwind,
                   "encountered 'return' or 'throw' when on unwind path");
+          if (isa<ThrowInst, ThrowAddrInst>(term)) {
+            require(state.CFG != CFGState::YieldOnceResume,
+                    "encountered 'throw' after 'yield' in coroutine");
+          }
           if (isa<ReturnInst>(term) &&
               F->getLoweredFunctionType()->getCoroutineKind() ==
                   SILCoroutineKind::YieldOnce &&
-              F->getModule().getStage() != SILStage::Raw) {
+              F->getFunctionStage() != SILStage::Raw) {
             require(state.CFG == CFGState::YieldOnceResume,
                     "encountered 'return' before yielding a value in "
                     "yield_once coroutine");
@@ -559,9 +609,7 @@ void swift::silverifier::verifyFlowSensitiveRules(SILFunction *F) {
 
               // We check the yield_once rule in the mandatory analyses,
               // so we can't assert it yet in the raw stage.
-            } else if (F->getLoweredFunctionType()->getCoroutineKind() ==
-                           SILCoroutineKind::YieldOnce &&
-                       F->getModule().getStage() != SILStage::Raw) {
+            } else if (tracksYieldOnceResume(F)) {
               insertedState.CFG = CFGState::YieldOnceResume;
             }
           }

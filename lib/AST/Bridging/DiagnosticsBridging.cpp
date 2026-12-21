@@ -14,7 +14,7 @@
 
 #include "swift/AST/DiagnosticEngine.h"
 #include "swift/AST/DiagnosticsCommon.h"
-#include "swift/Basic/Assertions.h"
+#include "swift/Basic/LanguageMode.h"
 #include "swift/Basic/SourceManager.h"
 #include "swift/Basic/WarningGroupBehaviorRule.h"
 
@@ -33,6 +33,13 @@ BridgedDiagnosticArgument::BridgedDiagnosticArgument(SwiftInt i)
 BridgedDiagnosticArgument::BridgedDiagnosticArgument(BridgedStringRef s)
     : BridgedDiagnosticArgument(DiagnosticArgument(s.unbridged())) {}
 
+BridgedDiagnosticArgument::BridgedDiagnosticArgument(Identifier identifier)
+    : BridgedDiagnosticArgument(DiagnosticArgument(identifier)) {}
+
+BridgedDiagnosticArgument BridgedDiagnosticArgument_createUnsigned(unsigned value) {
+  return BridgedDiagnosticArgument(DiagnosticArgument(value));
+}
+
 static_assert(sizeof(BridgedDiagnosticFixIt) >= sizeof(DiagnosticInfo::FixIt),
               "BridgedDiagnosticFixIt has wrong size");
 
@@ -42,16 +49,36 @@ const swift::DiagnosticInfo::FixIt &unbridge(const BridgedDiagnosticFixIt &fixit
 
 BridgedDiagnosticFixIt::BridgedDiagnosticFixIt(SourceLoc start, uint32_t length,
                                                BridgedStringRef text) {
-  DiagnosticInfo::FixIt fixit(CharSourceRange(start, length), text.unbridged(),
-                              llvm::ArrayRef<DiagnosticArgument>());
-  *reinterpret_cast<swift::DiagnosticInfo::FixIt *>(&storage) = fixit;
+  new (&storage) DiagnosticInfo::FixIt(CharSourceRange(start, length),
+                                       text.unbridged(),
+                                       llvm::ArrayRef<DiagnosticArgument>());
+}
+
+static std::optional<LanguageMode> unbridge(BridgedLanguageMode mode) {
+  switch (mode) {
+#define LANGUAGE_MODE(NAME, MAJOR_VERSION, MINOR_VERSION)                      \
+  case BridgedLanguageMode_##NAME:                                             \
+    return LanguageMode::NAME;
+#include "swift/Basic/LanguageModes.def"
+  case BridgedLanguageMode_future:
+    return LanguageMode::future;
+  case BridgedLanguageMode_none:
+    return std::nullopt;
+  }
+  llvm_unreachable("unhandled language mode");
+}
+
+bool BridgedDiagnosticEngine_pointsToFirstBadToken(
+    BridgedDiagnosticEngine bridgedEngine, swift::DiagID diagID) {
+  return bridgedEngine.unbridged()->isDiagnosticPointsToFirstBadToken(diagID);
 }
 
 void BridgedDiagnosticEngine_diagnose(
     BridgedDiagnosticEngine bridgedEngine, SourceLoc loc, DiagID diagID,
     BridgedArrayRef /*BridgedDiagnosticArgument*/ bridgedArguments,
     SourceLoc highlightStart, uint32_t hightlightLength,
-    BridgedArrayRef /*BridgedDiagnosticFixIt*/ bridgedFixIts) {
+    BridgedArrayRef /*BridgedDiagnosticFixIt*/ bridgedFixIts,
+    BridgedLanguageMode warnUntilLanguageMode) {
   auto *D = bridgedEngine.unbridged();
 
   SmallVector<DiagnosticArgument, 2> arguments;
@@ -59,6 +86,9 @@ void BridgedDiagnosticEngine_diagnose(
     arguments.push_back(arg.unbridged());
   }
   auto inflight = D->diagnose(loc, diagID, arguments);
+
+  // Limit to a warning in language modes before the given one, if any.
+  inflight.warnUntilLanguageMode(unbridge(warnUntilLanguageMode));
 
   // Add highlight.
   if (highlightStart.isValid()) {
@@ -178,7 +208,7 @@ BridgedStringRef BridgedWarningGroupBehaviorRule_getGroupName(BridgedWarningGrou
 
 swift::WarningGroupBehavior
 BridgedWarningGroupBehaviorRule_getBehavior(BridgedWarningGroupBehaviorRule rule) {
-  return rule.unbridged()->getBehavior();
+  return rule.unbridged()->getValue();
 }
 
 SwiftInt BridgedDiagnosticGroupLinks_getCount() {

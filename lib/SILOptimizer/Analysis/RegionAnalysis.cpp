@@ -15,31 +15,22 @@
 #include "swift/SILOptimizer/Analysis/RegionAnalysis.h"
 
 #include "swift/AST/ASTWalker.h"
-#include "swift/AST/DiagnosticsSIL.h"
 #include "swift/AST/Expr.h"
 #include "swift/AST/Type.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/FrozenMultiMap.h"
-#include "swift/Basic/ImmutablePointerSet.h"
 #include "swift/Basic/SmallBitVector.h"
 #include "swift/SIL/BasicBlockData.h"
-#include "swift/SIL/BasicBlockDatastructures.h"
 #include "swift/SIL/DynamicCasts.h"
 #include "swift/SIL/MemAccessUtils.h"
-#include "swift/SIL/NodeDatastructures.h"
 #include "swift/SIL/OperandDatastructures.h"
 #include "swift/SIL/OwnershipUtils.h"
 #include "swift/SIL/PatternMatch.h"
-#include "swift/SIL/PrunedLiveness.h"
 #include "swift/SIL/SILBasicBlock.h"
-#include "swift/SIL/SILBuilder.h"
 #include "swift/SIL/SILFunction.h"
 #include "swift/SIL/SILInstruction.h"
 #include "swift/SIL/Test.h"
 #include "swift/SILOptimizer/PassManager/Transforms.h"
-#include "swift/SILOptimizer/Utils/InstOptUtils.h"
 #include "swift/SILOptimizer/Utils/PartitionUtils.h"
-#include "swift/SILOptimizer/Utils/VariableNameUtils.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/Support/Debug.h"
 
@@ -47,16 +38,6 @@ using namespace swift;
 using namespace swift::PartitionPrimitives;
 using namespace swift::PatternMatch;
 using namespace swift::regionanalysisimpl;
-
-bool swift::regionanalysisimpl::AbortOnUnknownPatternMatchError = false;
-
-static llvm::cl::opt<bool, true> AbortOnUnknownPatternMatchErrorCmdLine(
-    "sil-region-isolation-assert-on-unknown-pattern",
-    llvm::cl::desc("Abort if SIL region isolation detects an unknown pattern. "
-                   "Intended only to be used when debugging the compiler!"),
-    llvm::cl::Hidden,
-    llvm::cl::location(
-        swift::regionanalysisimpl::AbortOnUnknownPatternMatchError));
 
 //===----------------------------------------------------------------------===//
 //                              MARK: Utilities
@@ -91,6 +72,10 @@ regionanalysisimpl::getApplyIsolationCrossing(SILInstruction *inst) {
   return {};
 }
 
+//===----------------------------------------------------------------------===//
+//                     MARK: AddressBaseComputingVisitor
+//===----------------------------------------------------------------------===//
+
 namespace {
 
 /// A visitor that walks from uses -> def attempting to determine an object or
@@ -113,11 +98,38 @@ struct AddressBaseComputingVisitor
     : public AccessUseDefChainVisitor<AddressBaseComputingVisitor, SILValue> {
   bool isProjectedFromAggregate = false;
 
+  enum class ImmutablePrefixProjectionPathState {
+    Unknown,
+    KnownImmutable,
+    KnownMutable,
+  };
+
+  // We assume that our values are initially immutable and then conservatively
+  // make them mutable.
+  ImmutablePrefixProjectionPathState immutablePrefixProjectionPathState =
+      ImmutablePrefixProjectionPathState::Unknown;
+
+  void setPrefixProjectionPathState(bool isImmutable) {
+    if (isImmutable) {
+      immutablePrefixProjectionPathState =
+          ImmutablePrefixProjectionPathState::KnownImmutable;
+    } else {
+      immutablePrefixProjectionPathState =
+          ImmutablePrefixProjectionPathState::KnownMutable;
+    }
+  }
+
   SILValue value;
 
+  /// Top level entrypoint.
+  SILValue compute(SILValue initialValue) { return visitAll(initialValue); }
+
+  /// Top level loop. Visited recursively in certain subroutines.
   SILValue visitAll(SILValue sourceAddr) {
-    // If our initial value is Sendable, then it is our "value".
-    if (SILIsolationInfo::isSendableType(sourceAddr))
+    // If we have not yet found a value and our value is Sendable, then that is
+    // our value. If we have already found a value, then we are done and are
+    // searching for a base.
+    if (!value && SILIsolationInfo::isSendable(sourceAddr))
       value = sourceAddr;
 
     SILValue result = visit(sourceAddr);
@@ -131,24 +143,78 @@ struct AddressBaseComputingVisitor
     return result;
   }
 
-  SILValue visitBase(SILValue base, AccessStorage::Kind kind) {
-    // If we are passed a project_box, we want to return the box itself. The
-    // reason for this is that the project_box is considered to be non-aliasing
-    // memory. We want to treat it as part of the box which is
-    // aliasing... meaning that we need to merge.
-    if (kind == AccessStorage::Box)
-      return cast<ProjectBoxInst>(base)->getOperand();
+  //===---
+  // MARK: Base Accesses
+  //
+
+  /// Do not look through field.
+  SILValue visitClassAccess(RefElementAddrInst *reai) {
+    // If we do not have a let, we need to unset immutable prefix projection
+    // path.
+    setPrefixProjectionPathState(reai->getField()->isLet());
     return SILValue();
   }
+
+  SILValue visitBoxAccess(ProjectBoxInst *projection) {
+    SILValue box = projection->getOperand();
+    if (auto boxType = box->getType().getAs<SILBoxType>()) {
+      // Our prefix projection path is only immutable if all fields are
+      // immutable.
+      setPrefixProjectionPathState(
+          llvm::all_of(range(boxType->getNumFields()), [&](unsigned index) {
+            return !boxType->isFieldMutable(index);
+          }));
+    }
+    return box;
+  }
+
+  SILValue visitValueToAddressAccess(ValueToAddressInst *vta) {
+    return vta->getOperand();
+  }
+
+  /// If we have an unknown base, do not look through it and set
+  /// hasImmutablePrefixProjectionPath to false so we are conservative.
+  ///
+  /// DISCUSSION: All bases that we handle should be handled by overwriting the
+  /// individual base handling methods (e.x.: visitBoxAccess). See our super
+  /// class.
+  SILValue visitBase(SILValue base, AccessStorage::Kind kind) {
+    setPrefixProjectionPathState(false /*is immutable*/);
+    return SILValue();
+  }
+
+  /// Override AccessUseDefChainVisitor to ignore access markers and find the
+  /// outer access base.
+  ///
+  /// DISCUSSION: We use this as an opportunity to turn off
+  /// hasImmutablePrefixProjectionPath.
+  SILValue visitNestedAccess(BeginAccessInst *access) {
+    if (access->getAccessKind() != SILAccessKind::Read)
+      setPrefixProjectionPathState(false /*is immutable*/);
+    return visitAll(access->getSource());
+  }
+
+  /// Do not look through stack accesses, but also do not override
+  /// hasImmutablePrefixProjectionPath.
+  SILValue visitStackAccess(AllocStackInst *stack) { return SILValue(); }
+
+  //===---
+  // MARK: Non Base Visits
+  //
 
   SILValue visitNonAccess(SILValue value) {
     // For now since it is late in 6.2, work around vector base addr not being
     // treated as a projection.
     if (auto *v = dyn_cast<VectorBaseAddrInst>(value)) {
+      // This just adjusts the pointer... it shouldn't impact immutable prefix
+      // projection path.
       isProjectedFromAggregate = true;
       return v->getOperand();
     }
 
+    // If we have an unknown non-access, then set immutable prefix projection
+    // path to false to be conservative.
+    setPrefixProjectionPathState(false /*is immutable*/);
     return SILValue();
   }
 
@@ -156,19 +222,16 @@ struct AddressBaseComputingVisitor
     llvm_unreachable("Should never hit this");
   }
 
-  // Override AccessUseDefChainVisitor to ignore access markers and find the
-  // outer access base.
-  SILValue visitNestedAccess(BeginAccessInst *access) {
-    return visitAll(access->getSource());
-  }
-
   SILValue visitStorageCast(SingleValueInstruction *cast, Operand *sourceAddr,
                             AccessStorageCast castType) {
+    // Be conservative and say that this breaks immutable prefix projection
+    // path.
+    setPrefixProjectionPathState(false /*is immutable*/);
+
     // If this is a type case, see if the result of the cast is sendable. In
     // such a case, we do not want to look through this cast.
     if (castType == AccessStorageCast::Type &&
-        !SILIsolationInfo::isNonSendableType(cast->getType(),
-                                             cast->getFunction()))
+        SILIsolationInfo::isSendable(cast))
       return SILValue();
 
     // Do not look through begin_borrow [var_decl]. They are start new semantic
@@ -197,8 +260,18 @@ struct AddressBaseComputingVisitor
       // Currently if we load and then project_box from a memory location,
       // we treat that as a projection. This follows the semantics/notes in
       // getAccessProjectionOperand.
-      case ProjectionKind::Box:
-        return cast<ProjectBoxInst>(projInst)->getOperand();
+      case ProjectionKind::Box: {
+        SILValue box = cast<ProjectBoxInst>(projInst)->getOperand();
+        if (auto boxType = box->getType().getAs<SILBoxType>()) {
+          // Our prefix projection path is only immutable if all fields are
+          // immutable.
+          setPrefixProjectionPathState(
+              llvm::all_of(range(boxType->getNumFields()), [&](unsigned index) {
+                return !boxType->isFieldMutable(index);
+              }));
+        }
+        return box;
+      }
       case ProjectionKind::Upcast:
       case ProjectionKind::RefCast:
       case ProjectionKind::BlockStorageCast:
@@ -207,60 +280,58 @@ struct AddressBaseComputingVisitor
       case ProjectionKind::TailElems:
         llvm_unreachable("Shouldn't see this here");
       case ProjectionKind::Index:
+        // NOTE: Preserives immutability prefix path.
+
         // Index is always a merge.
         isProjectedFromAggregate = true;
         break;
       case ProjectionKind::Enum: {
-        auto op = cast<UncheckedTakeEnumDataAddrInst>(projInst)->getOperand();
-
-        bool isOperandSendable = !SILIsolationInfo::isNonSendableType(
-            op->getType(), op->getFunction());
+        // NOTE: Preserves immutability prefix path.
+        auto op = cast<UncheckedEnumDataAddrInstBase>(projInst)->getEnum();
 
         // If our operand is Sendable and our field is non-Sendable and we have
         // not stashed a value yet, stash value.
-        if (!value && isOperandSendable &&
-            SILIsolationInfo::isNonSendableType(projInst->getType(),
-                                                projInst->getFunction())) {
+        if (!value && SILIsolationInfo::isSendable(op) &&
+            SILIsolationInfo::isNonSendable(projInst)) {
           value = projInst;
         }
 
         break;
       }
       case ProjectionKind::Tuple: {
+        // NOTE: Preserves immutability prefix path.
+
         // These are merges if we have multiple fields.
         auto op = cast<TupleElementAddrInst>(projInst)->getOperand();
-
-        bool isOperandSendable = !SILIsolationInfo::isNonSendableType(
-            op->getType(), op->getFunction());
 
         // If our operand is Sendable and our field is non-Sendable, we need to
         // bail since we want to root the non-Sendable type in the Sendable
         // type.
-        if (!value && isOperandSendable &&
-            SILIsolationInfo::isNonSendableType(projInst->getType(),
-                                                projInst->getFunction()))
+        if (!value && SILIsolationInfo::isSendable(op) &&
+            SILIsolationInfo::isNonSendable(projInst))
           value = projInst;
 
         isProjectedFromAggregate |= op->getType().getNumTupleElements() > 1;
         break;
       }
-      case ProjectionKind::Struct:
-        auto op = cast<StructElementAddrInst>(projInst)->getOperand();
-
-        bool isOperandSendable = !SILIsolationInfo::isNonSendableType(
-            op->getType(), op->getFunction());
+      case ProjectionKind::Struct: {
+        auto *seai = cast<StructElementAddrInst>(projInst);
+        auto op = seai->getOperand();
 
         // If our operand is Sendable and our field is non-Sendable, we need to
         // bail since we want to root the non-Sendable type in the Sendable
         // type.
-        if (!value && isOperandSendable &&
-            SILIsolationInfo::isNonSendableType(projInst->getType(),
-                                                projInst->getFunction()))
+        if (!value && SILIsolationInfo::isSendable(op) &&
+            SILIsolationInfo::isNonSendable(projInst))
           value = projInst;
+
+        // Only preserves immutable projection path if the field is immutable.
+        setPrefixProjectionPathState(seai->getField()->isLet());
 
         // These are merges if we have multiple fields.
         isProjectedFromAggregate |= op->getType().getNumNominalFields() > 1;
         break;
+      }
       }
     }
 
@@ -280,6 +351,7 @@ static bool isStaticallyLookThroughInst(SILInstruction *inst) {
   case SILInstructionKind::BeginAccessInst:
   case SILInstructionKind::BeginCOWMutationInst:
   case SILInstructionKind::BeginDeallocRefInst:
+  case SILInstructionKind::BorrowedFromInst:
   case SILInstructionKind::BridgeObjectToRefInst:
   case SILInstructionKind::CopyValueInst:
   case SILInstructionKind::CopyableToMoveOnlyWrapperAddrInst:
@@ -307,10 +379,10 @@ static bool isStaticallyLookThroughInst(SILInstruction *inst) {
   case SILInstructionKind::RefToBridgeObjectInst:
   case SILInstructionKind::RefToUnownedInst:
   case SILInstructionKind::UncheckedRefCastInst:
-  case SILInstructionKind::UncheckedTakeEnumDataAddrInst:
   case SILInstructionKind::UnownedCopyValueInst:
   case SILInstructionKind::UnownedToRefInst:
   case SILInstructionKind::UpcastInst:
+  case SILInstructionKind::ValueToAddressInst:
   case SILInstructionKind::ValueToBridgeObjectInst:
   case SILInstructionKind::WeakCopyValueInst:
   case SILInstructionKind::StrongCopyWeakValueInst:
@@ -318,8 +390,6 @@ static bool isStaticallyLookThroughInst(SILInstruction *inst) {
   case SILInstructionKind::RefToUnmanagedInst:
   case SILInstructionKind::UnmanagedToRefInst:
   case SILInstructionKind::UncheckedEnumDataInst:
-  case SILInstructionKind::StructElementAddrInst:
-  case SILInstructionKind::TupleElementAddrInst:
   case SILInstructionKind::VectorBaseAddrInst:
     return true;
   case SILInstructionKind::MoveValueInst:
@@ -357,6 +427,11 @@ static bool isLookThroughIfOperandAndResultNonSendable(SILInstruction *inst) {
   case SILInstructionKind::ConvertFunctionInst:
   case SILInstructionKind::RefToRawPointerInst:
   case SILInstructionKind::RawPointerToRefInst:
+  case SILInstructionKind::StructElementAddrInst:
+  case SILInstructionKind::UncheckedTakeEnumDataAddrInst:
+  case SILInstructionKind::UncheckedBorrowEnumDataAddrInst:
+  case SILInstructionKind::UncheckedInPlaceEnumDataAddrInst:
+  case SILInstructionKind::TupleElementAddrInst:
     return true;
   }
 }
@@ -384,6 +459,7 @@ struct TermArgSources {
     case TermKind::YieldInst:
     case TermKind::UnwindInst:
     case TermKind::TryApplyInst:
+    case TermKind::TryBeginApplyInst:
     case TermKind::SwitchValueInst:
     case TermKind::SwitchEnumInst:
     case TermKind::SwitchEnumAddrInst:
@@ -413,8 +489,8 @@ private:
   }
 
   void init(CondBranchInst *cbi) {
-    addValues(makeOperandRefRange(cbi->getTrueOperands()), cbi->getTrueBB());
-    addValues(makeOperandRefRange(cbi->getFalseOperands()), cbi->getFalseBB());
+    // A cond_br passes no branch arguments (SIL has no critical edges), so
+    // there are no values flowing to its successor blocks.
   }
 
   void init(DynamicMethodBranchInst *dmBranchInst) {
@@ -432,7 +508,7 @@ private:
 static bool isProjectedFromAggregate(SILValue value) {
   assert(value->getType().isAddress());
   AddressBaseComputingVisitor visitor;
-  visitor.visitAll(value);
+  visitor.compute(value);
   return visitor.isProjectedFromAggregate;
 }
 
@@ -536,6 +612,86 @@ static bool isAsyncLetBeginPartialApply(PartialApplyInst *pai) {
   return *kind == BuiltinValueKind::StartAsyncLetWithLocalBuffer;
 }
 
+// The different kinds of instructions that use a closure value without
+// changing which closure it represents, e.g. as part of converting an
+// escaping closure to a non-escaping one, or adjusting its abstraction
+// level.
+enum class ClosureUseKind {
+  /// Not a closure use instruction that we look through.
+  Unsupported,
+  /// A thunk partial_apply that just forwards its single captured
+  /// argument.
+  Thunk,
+  /// A `convert_function`.
+  FunctionConversion,
+  /// A `convert_escape_to_noescape`.
+  EscapeToNoEscape,
+};
+
+static ClosureUseKind classifyClosureWrapper(SILInstruction *inst) {
+  if (!inst)
+    return ClosureUseKind::Unsupported;
+
+  if (auto *pai = dyn_cast<PartialApplyInst>(inst)) {
+    auto *calleeFn = pai->getCalleeFunction();
+    if (calleeFn && calleeFn->isThunk())
+      return ClosureUseKind::Thunk;
+    return ClosureUseKind::Unsupported;
+  }
+
+  if (isa<ConvertFunctionInst>(inst))
+    return ClosureUseKind::FunctionConversion;
+
+  if (isa<ConvertEscapeToNoEscapeInst>(inst))
+    return ClosureUseKind::EscapeToNoEscape;
+
+  return ClosureUseKind::Unsupported;
+}
+
+// Determine whether this partial application is only used as a non-escaping
+// value i.e. a closure that is passed to a non-escaping parameter.
+static bool isNoEscapePartialApply(PartialApplyInst *pai) {
+  SILValue value = pai;
+  while (auto *use = value->getSingleUse()) {
+    auto *user = use->getUser();
+    switch (classifyClosureWrapper(user)) {
+    case ClosureUseKind::Thunk:
+    case ClosureUseKind::FunctionConversion:
+      value = cast<SingleValueInstruction>(user);
+      continue;
+    case ClosureUseKind::EscapeToNoEscape:
+      return true;
+    case ClosureUseKind::Unsupported:
+      return false;
+    }
+  }
+
+  return false;
+}
+
+/// Given a value that could be a closure, attempt to walk up through its
+/// uses and get a `partial_apply` that forms it.
+static PartialApplyInst *getUnderlyingPartialApply(SILValue closure) {
+  auto tryLookthroughClosureUse = [](SILValue value) {
+    auto *inst = value->getDefiningInstruction();
+    switch (classifyClosureWrapper(inst)) {
+    case ClosureUseKind::Thunk:
+      return cast<PartialApplyInst>(inst)->getArgument(0);
+    case ClosureUseKind::FunctionConversion:
+    case ClosureUseKind::EscapeToNoEscape:
+      return cast<SingleValueInstruction>(inst)->getOperand(0);
+    case ClosureUseKind::Unsupported:
+      return SILValue();
+    }
+    llvm_unreachable("covered switch");
+  };
+
+  while (SILValue unwrapped = tryLookthroughClosureUse(closure))
+    closure = unwrapped;
+
+  return dyn_cast<PartialApplyInst>(closure);
+}
+
 /// Returns true if this is a function argument that is able to be sent in the
 /// body of our function.
 ///
@@ -547,12 +703,17 @@ static bool canFunctionArgumentBeSent(SILFunctionArgument *arg) {
 
   // If we have a closure capture...
   if (arg->isClosureCapture()) {
-    // And that closure capture is from an async let, treat it as sending. This
-    // is because we allow for disconnected values to be sent into async let
-    // closures.
-    if (auto declRef = arg->getFunction()->getDeclRef();
-        declRef && declRef.isAsyncLetClosure) {
-      return true;
+    if (auto declRef = arg->getFunction()->getDeclRef()) {
+      // And that closure capture is from an async let, treat it as sending.
+      // This is because we allow for disconnected values to be sent into async
+      // let closures.
+      if (declRef.isAsyncLetClosure)
+        return true;
+
+      // The captures of non-escaping noncopyable closures that can be
+      // inferred to be `sending` can be sent.
+      if (SILIsolationInfo::canInferSendingForClosureCapture(arg))
+        return true;
     }
   }
 
@@ -637,7 +798,7 @@ RegionAnalysisValueMap::initializeTrackableValue(
   self->stateIndexToEquivalenceClass[iter.first->second.getID()] = value;
 
   // Before we do anything, see if we have a Sendable value.
-  if (!SILIsolationInfo::isNonSendableType(value->getType(), fn)) {
+  if (!SILIsolationInfo::isNonSendable(value)) {
     iter.first->getSecond().addFlag(TrackableValueFlag::isSendable);
     return {{iter.first->first, iter.first->second}, true};
   }
@@ -680,7 +841,7 @@ TrackableValue RegionAnalysisValueMap::getTrackableValueHelper(
 
   // Then check our oracle to see if the value is actually sendable. If we have
   // a Sendable value, just return early.
-  if (!SILIsolationInfo::isNonSendableType(value->getType(), fn)) {
+  if (SILIsolationInfo::isSendable(value)) {
     iter.first->getSecond().addFlag(TrackableValueFlag::isSendable);
     return {iter.first->first, iter.first->second};
   }
@@ -696,8 +857,53 @@ TrackableValue RegionAnalysisValueMap::getTrackableValueHelper(
         iter.first->getSecond().removeFlag(TrackableValueFlag::isMayAlias);
       }
 
-      if (auto isolation = SILIsolationInfo::get(storage.base)) {
-        iter.first->getSecond().setIsolationRegionInfo(isolation);
+      // Determine whether this value is a non-Sendable field projected directly
+      // out of a Sendable aggregate (e.g. '.v' of an @unchecked Sendable struct
+      // 'W' stored on an actor). In that case the value was deliberately rooted
+      // as its own non-Sendable value by getUnderlyingTrackedValue (see
+      // AddressBaseComputingVisitor's Struct, Tuple, and Enum cases). Because
+      // it is reached *through* a Sendable value, it must not inherit the
+      // isolation of the underlying access base (e.g. the actor instance), so
+      // we skip the base-isolation inheritance below.
+      //
+      // NOTE: This is a check on the *operand* being Sendable, and a Sendable
+      // operand can be Sendable for two very different reasons:
+      //
+      //   1. It is @unchecked Sendable (an unchecked promise that its contents
+      //      may freely cross isolation boundaries). A field projected out of
+      //      it genuinely is disconnected.
+      //
+      //   2. It is global-actor isolated (global-actor-isolated value types are
+      //      implicitly Sendable). A field projected out of it is NOT
+      //      disconnected -- it is isolated to that global actor.
+      //
+      // Skipping the base-isolation inheritance is correct for *both* cases,
+      // and in particular does not lose the global-actor isolation of case 2.
+      // The reason is that the base isolation we skip here is the isolation of
+      // the *access base* (e.g. the enclosing actor instance), not the
+      // isolation of the field itself. A global-actor-isolated field carries
+      // its own isolation via its declaration, which is re-derived
+      // independently by the SILIsolationInfo::get(value) fallback at the end
+      // of this function (it runs precisely because we left the isolation
+      // region info unset here). So a global-actor field ends up global-actor
+      // isolated, while an
+      // @unchecked Sendable field -- which has no declared isolation -- has
+      // get(value) return nothing and so correctly ends up disconnected.
+      bool projectedOutOfSendableAggregate = false;
+      if (auto *svi = dyn_cast<SingleValueInstruction>(value)) {
+        if (isa<StructElementAddrInst, TupleElementAddrInst,
+                UncheckedEnumDataAddrInstBase>(svi)) {
+          SILValue op = svi->getOperand(0);
+          if (SILIsolationInfo::isSendable(op) &&
+              SILIsolationInfo::isNonSendable(value))
+            projectedOutOfSendableAggregate = true;
+        }
+      }
+
+      if (!projectedOutOfSendableAggregate) {
+        if (auto isolation = SILIsolationInfo::get(storage.base)) {
+          iter.first->getSecond().setIsolationRegionInfo(isolation);
+        }
       }
     }
   }
@@ -787,6 +993,31 @@ TrackableValue RegionAnalysisValueMap::getActorIntroducingRepresentative(
       introducingInst;
   iter.first->getSecond().setIsolationRegionInfo(actorIsolation);
   return {iter.first->first, iter.first->second};
+}
+
+TrackableValue
+RegionAnalysisValueMap::getRepresentativeValueForValueFromOverwrittenMemory(
+    Operand *op) const {
+  auto *self = const_cast<RegionAnalysisValueMap *>(this);
+  auto iter = self->equivalenceClassValuesToState.try_emplace(
+      op, TrackableValueState(equivalenceClassValuesToState.size()));
+
+  // If we did not insert, just return the already stored value.
+  if (!iter.second) {
+    return {iter.first->first, iter.first->second};
+  }
+
+  // Otherwise, wire up the value.
+  auto id = iter.first->second.getID();
+  self->stateIndexToEquivalenceClass[id] = op;
+
+  // Then we need to lookup the state of the original memory so that we can
+  // transfer it over... unfortunately causing us to do a potential lookup and
+  // potential iterator invalidation. So we need to do a 3rd lookup...
+  auto originalMemory = getTrackableValue(op->get());
+  auto iter2 = self->equivalenceClassValuesToState.find(op);
+  iter2->getSecond() = originalMemory.value.getValueState().getWithNewID(id);
+  return {iter2->getFirst(), iter2->getSecond()};
 }
 
 bool RegionAnalysisValueMap::valueHasID(SILValue value, bool dumpIfHasNoID) {
@@ -889,11 +1120,9 @@ private:
   /// Visit \p sourceValue returning a load base if we find one. The actual
   /// underlying object is value.
   SILValue visit(SILValue sourceValue) {
-    auto *fn = sourceValue->getFunction();
-
     // If our result is ever Sendable, we record that as our value if we do
     // not have a value yet. We always want to take the first one.
-    if (SILIsolationInfo::isSendableType(sourceValue->getType(), fn)) {
+    if (SILIsolationInfo::isSendable(sourceValue)) {
       if (!value) {
         value = sourceValue;
       }
@@ -901,8 +1130,8 @@ private:
 
     if (auto *svi = dyn_cast<SingleValueInstruction>(sourceValue)) {
       if (isStaticallyLookThroughInst(svi)) {
-        if (!value && SILIsolationInfo::isSendableType(svi->getOperand(0)) &&
-            SILIsolationInfo::isNonSendableType(svi)) {
+        if (!value && SILIsolationInfo::isSendable(svi->getOperand(0)) &&
+            SILIsolationInfo::isNonSendable(svi)) {
           value = svi;
         }
 
@@ -912,14 +1141,13 @@ private:
       // If we have a cast and our operand and result are non-Sendable, treat it
       // as a look through.
       if (isLookThroughIfOperandAndResultNonSendable(svi)) {
-        if (SILIsolationInfo::isNonSendableType(svi->getType(), fn) &&
-            SILIsolationInfo::isNonSendableType(svi->getOperand(0)->getType(),
-                                                fn)) {
+        if (SILIsolationInfo::isNonSendable(svi) &&
+            SILIsolationInfo::isNonSendable(svi->getOperand(0))) {
           return svi->getOperand(0);
         }
 
-        if (!value && SILIsolationInfo::isSendableType(svi->getOperand(0)) &&
-            SILIsolationInfo::isNonSendableType(svi)) {
+        if (!value && SILIsolationInfo::isSendable(svi->getOperand(0)) &&
+            SILIsolationInfo::isNonSendable(svi)) {
           value = svi;
         }
       }
@@ -927,8 +1155,8 @@ private:
 
     if (auto *inst = sourceValue->getDefiningInstruction()) {
       if (isStaticallyLookThroughInst(inst)) {
-        if (!value && SILIsolationInfo::isSendableType(inst->getOperand(0)) &&
-            SILIsolationInfo::isNonSendableType(sourceValue)) {
+        if (!value && SILIsolationInfo::isSendable(inst->getOperand(0)) &&
+            SILIsolationInfo::isNonSendable(sourceValue)) {
           value = sourceValue;
         }
 
@@ -942,7 +1170,7 @@ private:
 public:
   SILValue visitAll(SILValue sourceValue) {
     // Before we do anything,
-    if (SILIsolationInfo::isSendableType(sourceValue))
+    if (SILIsolationInfo::isSendable(sourceValue))
       value = sourceValue;
 
     SILValue result = visit(sourceValue);
@@ -980,7 +1208,7 @@ RegionAnalysisValueMap::UnderlyingTrackedValueInfo
 RegionAnalysisValueMap::getUnderlyingTrackedValueHelperAddress(
     SILValue value) const {
   AddressBaseComputingVisitor visitor;
-  SILValue base = visitor.visitAll(value);
+  SILValue base = visitor.compute(value);
   assert(base);
 
   // If we have an object base...
@@ -1655,6 +1883,7 @@ struct PartitionOpBuilder {
   bool valueHasID(SILValue value, bool dumpIfHasNoID = false);
 
   Element getActorIntroducingRepresentative(SILIsolationInfo actorIsolation);
+  Element getEltForOverwrittenMemoryLocation(Operand *overwrittingUse);
 
   void addAssignFresh(TrackableValue value) {
     if (value.isSendable())
@@ -1664,30 +1893,47 @@ struct PartitionOpBuilder {
         PartitionOp::AssignFresh(id, currentInst));
   }
 
-  void addAssignFresh(ArrayRef<SILValue> values) {
-    if (values.empty())
+  /// Assign fresh an entire range of values to the same region.
+  template <typename ValueRangeTy>
+  void addAssignFresh(ValueRangeTy values) {
+    auto iter = values.begin();
+    auto end = values.end();
+    if (iter == end)
       return;
 
-    auto first = lookupValueID(values.front());
+    TrackableValue first = *iter;
+    ++iter;
     currentInstPartitionOps->emplace_back(
-        PartitionOp::AssignFresh(first, currentInst));
+        PartitionOp::AssignFresh(first.getID(), currentInst));
 
-    auto transformedCollection =
-        makeTransformRange(values.drop_front(), [&](SILValue value) {
-          return lookupValueID(value);
-        });
-    for (auto id : transformedCollection) {
-      currentInstPartitionOps->emplace_back(
-          PartitionOp::AssignFreshAssign(id, first, currentInst));
+    while (iter != end) {
+      currentInstPartitionOps->emplace_back(PartitionOp::AssignFreshAssign(
+          (*iter).getID(), first.getID(), currentInst));
+      ++iter;
     }
   }
 
-  void addAssign(SILValue destValue, Operand *srcOperand) {
+  /// Assign to \p srcOperand to \p destValue as a direct result. This means
+  /// that the destValue can either be an address or object but in either case
+  /// must be a new SSA value. It is incorrect to use this API to assign into an
+  /// SSA value that is a separate memory address produced by a different
+  /// instruction.
+  ///
+  /// Ok:
+  ///
+  /// struct_extract // object.
+  /// pack_element_get // produces a new address that must be tracked
+  /// separately.
+  ///
+  /// Bad:
+  ///
+  /// alloc_stack
+  void addAssignDirectResult(TrackableValue destValue, Operand *srcOperand) {
     assert(valueHasID(srcOperand->get(), /*dumpIfHasNoID=*/true) &&
            "source value of assignment should already have been encountered");
 
     Element srcID = lookupValueID(srcOperand->get());
-    if (lookupValueID(destValue) == srcID) {
+    if (destValue.getID() == srcID) {
       REGIONBASEDISOLATION_LOG(llvm::dbgs()
                                << "    Skipping assign since tgt and src have "
                                   "the same representative.\n");
@@ -1696,12 +1942,49 @@ struct PartitionOpBuilder {
       return;
     }
 
-    currentInstPartitionOps->emplace_back(
-        PartitionOp::Assign(lookupValueID(destValue),
-                            lookupValueID(srcOperand->get()), srcOperand));
+    currentInstPartitionOps->emplace_back(PartitionOp::AssignDirect(
+        destValue.getID(), lookupValueID(srcOperand->get()), srcOperand));
   }
 
-  void addSend(TrackableValue value, Operand *op) {
+  /// Assign \p srcOperand to the memory location \p destOperand points to as an
+  /// indirect result.
+  ///
+  /// This is used when one is assigning to a memory location that was created
+  /// by a different instruction. We will regardless of init/assign always
+  /// create a new value for the old value that was potentially in the memory
+  /// location originally. If there wasn't a value there then we know that we
+  /// are just creating a new region for the value. We could in the future more
+  /// exactly track memory value initialization and destruction in the
+  /// dataflow. But for now we do not, so there isn't any harm.
+  ///
+  /// Example:
+  ///
+  ///   %0 = alloc_stack
+  ///   store %newValue to [init] %0
+  void addAssignIndirectResult(Operand *destOperand, Operand *srcOperand) {
+    assert(valueHasID(destOperand->get(), /*dumpIfHasNoID=*/true) &&
+           "dest value of assignment should have already been encountered");
+    assert(valueHasID(srcOperand->get(), /*dumpIfHasNoID=*/true) &&
+           "source value of assignment should already have been encountered");
+
+    Element destID = lookupValueID(destOperand->get());
+    Element srcID = lookupValueID(srcOperand->get());
+    if (destID == srcID) {
+      REGIONBASEDISOLATION_LOG(llvm::dbgs()
+                               << "    Skipping assign since tgt and src have "
+                                  "the same representative.\n");
+      REGIONBASEDISOLATION_LOG(llvm::dbgs()
+                               << "    Rep ID: %%" << srcID.num << ".\n");
+      return;
+    }
+
+    currentInstPartitionOps->emplace_back(PartitionOp::AssignIndirect(
+        destID, srcID, getEltForOverwrittenMemoryLocation(destOperand),
+        srcOperand));
+  }
+
+  void addSend(TrackableValue value, Operand *op,
+               PartitionOp::Options options = {}) {
     if (value.isSendable())
       return;
 
@@ -1710,7 +1993,7 @@ struct PartitionOpBuilder {
            "sent value should already have been encountered");
 
     currentInstPartitionOps->emplace_back(
-        PartitionOp::Send(lookupValueID(representative), op));
+        PartitionOp::Send(lookupValueID(representative), op, options));
   }
 
   void addUndoSend(TrackableValue value, SILInstruction *unsendingInst) {
@@ -1725,7 +2008,12 @@ struct PartitionOpBuilder {
         PartitionOp::UndoSend(lookupValueID(representative), unsendingInst));
   }
 
-  void addMerge(TrackableValue destValue, Operand *srcOperand) {
+  /// Undo the sends by \p sendingOps after \p unsendingInst.
+  void addUndoSendByOperands(ArrayRef<Operand *> sendingOps,
+                             SILInstruction *unsendingInst);
+
+  void addMerge(TrackableValue destValue, Operand *srcOperand,
+                RegionMergeReason reason = RegionMergeReason::Unknown) {
     if (destValue.isSendable())
       return;
     auto rep = destValue.getRepresentative().getValue();
@@ -1736,22 +2024,35 @@ struct PartitionOpBuilder {
     if (lookupValueID(rep) == lookupValueID(srcOperand->get()))
       return;
 
-    currentInstPartitionOps->emplace_back(PartitionOp::Merge(
-        lookupValueID(rep), lookupValueID(srcOperand->get()), srcOperand));
+    currentInstPartitionOps->emplace_back(
+        PartitionOp::Merge(lookupValueID(rep), lookupValueID(srcOperand->get()),
+                           reason, srcOperand));
   }
 
   /// Mark \p value artifically as being part of an actor-isolated region by
   /// introducing a new fake actor introducing representative and merging them.
-  void addActorIntroducingInst(SILValue sourceValue, Operand *sourceOperand,
+  void addActorIntroducingInst(TrackableValue sourceValue,
+                               Operand *sourceOperand,
                                SILIsolationInfo actorIsolation) {
-    assert(valueHasID(sourceValue, /*dumpIfHasNoID=*/true) &&
-           "merged values should already have been encountered");
-
     auto elt = getActorIntroducingRepresentative(actorIsolation);
     currentInstPartitionOps->emplace_back(
         PartitionOp::AssignFresh(elt, currentInst));
+    currentInstPartitionOps->emplace_back(PartitionOp::Merge(
+        elt, sourceValue.getID(), RegionMergeReason::ActorIntroducingInst,
+        sourceOperand));
+  }
+
+  void addActorIntroducingInst(
+      ArrayRef<std::pair<Operand *, TrackableValue>> sourceOperandTVPairs,
+      SILIsolationInfo actorIsolation) {
+    auto elt = getActorIntroducingRepresentative(actorIsolation);
     currentInstPartitionOps->emplace_back(
-        PartitionOp::Merge(lookupValueID(sourceValue), elt, sourceOperand));
+        PartitionOp::AssignFresh(elt, currentInst));
+    for (auto pair : sourceOperandTVPairs) {
+      currentInstPartitionOps->emplace_back(PartitionOp::Merge(
+          elt, pair.second.getID(), RegionMergeReason::ActorIntroducingInst,
+          pair.first));
+    }
   }
 
   void addRequire(TrackableValueLookupResult value);
@@ -1779,10 +2080,17 @@ public:
   }
 
   void addUnknownPatternError(SILValue value) {
-    if (shouldAbortOnUnknownPatternMatchError()) {
+    if (currentInst->getFunction()->getModule().getOptions()
+            .AbortOnUnknownRegionIsolationPatternError) {
       llvm::report_fatal_error(
-          "RegionIsolation: Aborting on unknown pattern match error");
+          "RegionIsolation: Found unknown SIL pattern in PartitionOpBuilder. "
+          "See -sil-region-isolation-assert-on-unknown-pattern");
     }
+    currentInstPartitionOps->emplace_back(
+        PartitionOp::UnknownPatternError(lookupValueID(value), currentInst));
+  }
+
+  void addMergeError(SILValue value) {
     currentInstPartitionOps->emplace_back(
         PartitionOp::UnknownPatternError(lookupValueID(value), currentInst));
   }
@@ -1831,13 +2139,26 @@ enum class TranslationSemantics {
   /// instruction does not have any non-Sendable operands, we produce a new
   /// singular region that all of the results are assigned to.
   ///
+  /// IMPORTANT: This semantic only handles direct (SSA) results. It does NOT
+  /// properly handle indirect results, i.e., memory locations that are written
+  /// to by the instruction. For instructions with indirect results, write a
+  /// custom handler using TranslationSemantics::Special that calls
+  /// translateSILMultiAssign with the indirect result operands passed as the
+  /// second parameter. This is necessary because indirect writes must track
+  /// the region of the value being overwritten, not just produce a new region.
+  ///
+  /// Note: It IS safe to use AssignDirect for instructions that produce a new
+  /// SSA address value (like init_existential_addr or ref_element_addr) since
+  /// these create new address references rather than writing to existing
+  /// memory.
+  ///
   /// From a partition op perspective, we emit require partition ops for each
   /// of the operands of the instruction, then merge the operand partition
   /// ops. If we do not have any non-Sendable operands, we then create an
   /// assign fresh op for the first result. If we do, we assign the first
   /// result to that merged region. Regardless of the case, we then assign all
   /// of the rest of the results to the region of the first operand.
-  Assign,
+  AssignDirect,
 
   /// An instruction that getUnderlyingTrackedValue looks through and thus we
   /// look through from a region translation perspective. The result of this
@@ -1895,7 +2216,7 @@ enum class TranslationSemantics {
 
 } // namespace
 
-namespace llvm {
+namespace {
 
 llvm::raw_ostream &operator<<(llvm::raw_ostream &os,
                               TranslationSemantics semantics) {
@@ -1906,7 +2227,7 @@ llvm::raw_ostream &operator<<(llvm::raw_ostream &os,
   case TranslationSemantics::AssignFresh:
     os << "assign_fresh";
     return os;
-  case TranslationSemantics::Assign:
+  case TranslationSemantics::AssignDirect:
     os << "assign";
     return os;
   case TranslationSemantics::LookThrough:
@@ -1941,10 +2262,19 @@ llvm::raw_ostream &operator<<(llvm::raw_ostream &os,
   llvm_unreachable("Covered switch isn't covered?!");
 }
 
-} // namespace llvm
+} // namespace
 
 namespace swift {
 namespace regionanalysisimpl {
+
+static void
+getPartitionOpsForInstruction(PartitionOpTranslator *translator,
+                              SILInstruction *inst,
+                              std::vector<PartitionOp> &foundPartitionOps);
+
+static void
+getPartitionOpsForBlock(PartitionOpTranslator *translator, SILBasicBlock *block,
+                        std::vector<PartitionOp> &foundPartitionOps);
 
 /// PartitionOpTranslator is responsible for performing the translation from
 /// SILInstructions to PartitionOps. Not all SILInstructions have an effect on
@@ -1964,7 +2294,11 @@ namespace regionanalysisimpl {
 ///       that reduce lists of PartitionOps to smaller, equivalent lists
 class PartitionOpTranslator {
   friend PartitionOpBuilder;
-
+  friend void(getPartitionOpsForInstruction)(PartitionOpTranslator *,
+                                             SILInstruction *,
+                                             std::vector<PartitionOp> &);
+  friend void(getPartitionOpsForBlock)(PartitionOpTranslator *, SILBasicBlock *,
+                                       std::vector<PartitionOp> &);
   SILFunction *function;
 
   /// The initial partition of the entry block.
@@ -1980,6 +2314,10 @@ class PartitionOpTranslator {
   PartialApplyReachabilityDataflow partialApplyReachabilityDataflow;
 
   RegionAnalysisValueMap &valueMap;
+
+  /// Creates the sets of operands that UndoSendByOperands ops undo the sends
+  /// of. The same factory creates the sets of operands that sent each region.
+  SendingOperandSetFactory &ptrSetFactory;
 
   void gatherFlowInsensitiveInformationBeforeDataflow() {
     REGIONBASEDISOLATION_LOG(llvm::dbgs()
@@ -2010,7 +2348,7 @@ class PartitionOpTranslator {
             // being uniquely identified and captured.
             SILValue val = op.get();
             if (val->getType().isAddress() &&
-                isNonSendableType(val->getType())) {
+                SILIsolationInfo::isNonSendable(val)) {
               auto trackVal = getTrackableValue(val, true);
               (void)trackVal;
               REGIONBASEDISOLATION_LOG(
@@ -2018,7 +2356,7 @@ class PartitionOpTranslator {
               continue;
             }
             if (auto *pbi = dyn_cast<ProjectBoxInst>(val)) {
-              if (isNonSendableType(pbi->getType())) {
+              if (SILIsolationInfo::isNonSendable(pbi)) {
                 auto trackVal = getTrackableValue(val, true);
                 (void)trackVal;
                 continue;
@@ -2033,13 +2371,238 @@ class PartitionOpTranslator {
     partialApplyReachabilityDataflow.propagateReachability();
   }
 
+  /// Returns the definition of the closure \p pai's callee, or nullptr if
+  /// it's unknown or only a declaration.
+  static SILFunction *getCalleeDefinition(PartialApplyInst *pai) {
+    auto *calleeFn = pai->getCalleeFunction();
+    if (!calleeFn || !calleeFn->isDefinition())
+      return nullptr;
+    return calleeFn;
+  }
+
+  /// The results of getSentCapturesOfNoncopyableClosure for the isolated
+  /// non-escaping noncopyable closures, which are needed both where the
+  /// closure is formed and where it's passed to a call.
+  llvm::DenseMap<PartialApplyInst *, std::optional<SentValues>>
+      isolatedClosureSentCaptures;
+
+  /// Returns the sent captures of the isolated non-escaping noncopyable closure
+  /// \p pai, or std::nullopt if its body isn't available.
+  std::optional<SentValues>
+  getSentCapturesOfIsolatedNoncopyableClosure(PartialApplyInst *pai) {
+    auto [iter, inserted] = isolatedClosureSentCaptures.try_emplace(pai);
+    if (inserted)
+      iter->second =
+          getSentCapturesOfNoncopyableClosure(pai, /*analyzeBody=*/true);
+    return iter->second;
+  }
+
+  /// Returns how each argument operand of \p pai is sent, relative to the
+  /// closure's isolation, or std::nullopt if the body needs to be analyzed but
+  /// isn't available.
+  std::optional<SentValues>
+  getSentCapturesOfNoncopyableClosure(PartialApplyInst *pai, bool analyzeBody) {
+    ApplySite callSite(pai);
+    auto captures = callSite.getArgumentOperands();
+    SentValues result(captures.size());
+
+    SmallVector<unsigned, 4> capturesToAnalyze;
+    for (auto [index, op] : llvm::enumerate(captures)) {
+      if (!tryToTrackValue(op.get()))
+        continue;
+      if (callSite.isSending(op))
+        result.markSent(index, /*outsideIsolation=*/true);
+      else if (analyzeBody)
+        capturesToAnalyze.push_back(index);
+    }
+    if (capturesToAnalyze.empty())
+      return result;
+
+    auto *calleeFn = getCalleeDefinition(pai);
+    if (!calleeFn)
+      return std::nullopt;
+
+    // A capture that can't be inferred to be `sending` isn't disconnected in
+    // the body, so the body can't send it.
+    SmallVector<unsigned, 4> inferableCaptures;
+    SmallVector<SILValue, 4> calleeArgs;
+    for (unsigned index : capturesToAnalyze) {
+      auto *calleeArg = cast<SILFunctionArgument>(
+          callSite.getCalleeArgument(calleeFn, captures[index]));
+      if (!SILIsolationInfo::canInferSendingForClosureCapture(calleeArg))
+        continue;
+      inferableCaptures.push_back(index);
+      calleeArgs.push_back(calleeArg);
+    }
+    if (inferableCaptures.empty())
+      return result;
+
+    // If the body can't be analyzed, conservatively send all of the captures
+    // that can be inferred to be `sending`.
+    PostOrderFunctionInfo calleePOFI(calleeFn);
+    RegionAnalysisFunctionInfo calleeInfo(calleeFn, &calleePOFI);
+    if (!calleeInfo.isSupportedFunction()) {
+      for (unsigned index : inferableCaptures)
+        result.markSent(index, /*outsideIsolation=*/true);
+      return result;
+    }
+
+    auto sentArgs = calleeInfo.wereValuesEverSent(
+        calleeArgs, SILIsolationInfo::getFunctionIsolation(calleeFn));
+    for (auto [argIndex, index] : llvm::enumerate(inferableCaptures)) {
+      if (sentArgs.isSent(argIndex))
+        result.markSent(index, sentArgs.isSentOutsideIsolation(argIndex));
+    }
+    return result;
+  }
+
+  /// How translateSILPartialApply translates a partial_apply.
+  enum class PartialApplyKind {
+    /// A Sendable closure that isn't global actor isolated, which isn't
+    /// tracked.
+    Untracked,
+    /// The closure of an async let.
+    AsyncLetBegin,
+    /// A reabstraction thunk.
+    ReabstractionThunk,
+    /// An isolated closure, which sends all of its captures when it's formed.
+    Isolated,
+    /// Any other closure.
+    Nonisolated,
+  };
+
+  /// Classifies how translateSILPartialApply translates \p pai. If \p pai is
+  /// an isolated closure, sets \p isolation to its isolation.
+  static PartialApplyKind classifyPartialApply(PartialApplyInst *pai,
+                                               SILIsolationInfo &isolation) {
+    // If our partial apply is Sendable and not global actor isolated, we will
+    // have emitted an earlier warning in Sema. If we have a
+    // global-actor-isolated partial_apply, we can be looser and can use region
+    // isolation since we know that the Sendable closure will be executed
+    // serially due to the closure having to run on the global actor queue
+    // meaning that we do not have to worry about the Sendable closure being run
+    // concurrency.
+    if (pai->getFunctionType()->isSendableType()) {
+      auto isolationInfo = SILIsolationInfo::get(pai);
+      if (!isolationInfo || !isolationInfo.hasActorIsolation() ||
+          !isolationInfo.getActorIsolation().isGlobalActor())
+        return PartialApplyKind::Untracked;
+    }
+
+    // NOTE: If it is an async_let, then the closure itself will be Sendable. We
+    // treat passing in a value into the async Sendable closure as sending
+    // it into the closure.
+    if (isAsyncLetBeginPartialApply(pai))
+      return PartialApplyKind::AsyncLetBegin;
+
+    if (auto *calleeFn = pai->getCalleeFunction();
+        calleeFn && calleeFn->isThunk() == IsReabstractionThunk)
+      return PartialApplyKind::ReabstractionThunk;
+
+    if (auto isolationInfo = SILIsolationInfo::get(pai);
+        isolationInfo && !isolationInfo.isDisconnected()) {
+      isolation = isolationInfo;
+      return PartialApplyKind::Isolated;
+    }
+    return PartialApplyKind::Nonisolated;
+  }
+
+  /// \p argument is a non-escaping noncopyable value. If it's an isolated
+  /// closure, which sends all of its captures when it's formed (see
+  /// translateIsolatedPartialApply), undo the send of the captures that can be
+  /// inferred to be `sending` but that its body doesn't actually send.
+  ///
+  /// The body can tie those captures to each other, to a parameter of the
+  /// closure, or to its result. So, like the captures of a nonisolated
+  /// noncopyable closure, which are merged into the closure's region, they are
+  /// merged with each other and with the other non-sending arguments and
+  /// results of the call, \p nonSendingOperands and \p nonSendingResults.
+  void tryUndoSendOfValuesCapturedByNonescapingNoncopyableClosure(
+      Operand *argument, ArrayRef<Operand *> nonSendingOperands,
+      ArrayRef<SILValue> nonSendingResults) {
+    // Dig up partial_apply that represents the closure.
+    auto *pai = getUnderlyingPartialApply(argument->get());
+    if (!pai || !pai->hasCalledAtMostOnceSemantics())
+      return;
+
+    // If the closure is nonisolated then it only sends the captures that its
+    // body sends (see translateSILNoncopyablePartialApply).
+    SILIsolationInfo isolation;
+    if (classifyPartialApply(pai, isolation) != PartialApplyKind::Isolated)
+      return;
+
+    auto *calleeFn = getCalleeDefinition(pai);
+    if (!calleeFn)
+      return;
+
+    auto sentCaptures = getSentCapturesOfIsolatedNoncopyableClosure(pai);
+    if (!sentCaptures)
+      return;
+
+    ApplySite callSite(pai);
+    SmallVector<Operand *, 4> unsentCaptures;
+    for (auto [index, op] : llvm::enumerate(callSite.getArgumentOperands())) {
+      if (sentCaptures->isSent(index))
+        continue;
+
+      // The other captures stay sent, like the captures of any other isolated
+      // closure.
+      if (!SILIsolationInfo::canInferSendingForClosureCapture(
+              cast<SILFunctionArgument>(
+                  callSite.getCalleeArgument(calleeFn, op))))
+        continue;
+
+      auto trackedValue = tryToTrackValue(op.get());
+      if (!trackedValue || trackedValue->value.isSendable())
+        continue;
+      unsentCaptures.push_back(&op);
+    }
+    if (unsentCaptures.empty())
+      return;
+
+    // Only undo the sends by the closure. If a capture's region was also sent
+    // by something else, such as a `sending` argument of the call, it stays
+    // sent.
+    builder.addUndoSendByOperands(unsentCaptures, argument->getUser());
+
+    // The other non-sending arguments and results of the call are already in
+    // the closure's region, so merge into any one of them. If there are none,
+    // don't merge into the closure's region, which is actor-isolated.
+    auto isNonSendable = [&](SILValue value) {
+      auto trackedValue = tryToTrackValue(value);
+      return trackedValue && trackedValue->value.isNonSendable();
+    };
+    SILValue dest;
+    for (Operand *op : nonSendingOperands) {
+      if (op != argument && isNonSendable(op->get())) {
+        dest = op->get();
+        break;
+      }
+    }
+    for (SILValue result : nonSendingResults) {
+      if (dest)
+        break;
+      if (isNonSendable(result))
+        dest = result;
+    }
+
+    auto capturesToMerge = ArrayRef(unsentCaptures);
+    if (!dest) {
+      dest = capturesToMerge.front()->get();
+      capturesToMerge = capturesToMerge.drop_front();
+    }
+    translateSILMerge(dest, capturesToMerge, /*requireOperands=*/false,
+                      RegionMergeReason::NonisolatedFunction);
+  }
+
 public:
   PartitionOpTranslator(SILFunction *function, PostOrderFunctionInfo *pofi,
                         RegionAnalysisValueMap &valueMap,
-                        IsolationHistory::Factory &historyFactory)
+                        IsolationHistory::Factory &historyFactory,
+                        SendingOperandSetFactory &ptrSetFactory)
       : function(function), initialEntryBlockPartition(),
         partialApplyReachabilityDataflow(function, valueMap, pofi),
-        valueMap(valueMap) {
+        valueMap(valueMap), ptrSetFactory(ptrSetFactory) {
     builder.translator = this;
 
     REGIONBASEDISOLATION_LOG(
@@ -2115,15 +2678,11 @@ public:
 
   RegionAnalysisValueMap &getValueMap() const { return valueMap; }
 
-private:
-  /// Check if the passed in type is NonSendable.
-  ///
-  /// NOTE: We special case RawPointer and NativeObject to ensure they are
-  /// treated as non-Sendable and strict checking is applied to it.
-  bool isNonSendableType(SILType type) const {
-    return SILIsolationInfo::isNonSendableType(type, function);
+  SendingOperandSetFactory &getOperandSetFactory() const {
+    return ptrSetFactory;
   }
 
+private:
   TrackableValueLookupResult
   getTrackableValue(SILValue value,
                     bool isAddressCapturedByPartialApply = false) {
@@ -2194,6 +2753,13 @@ public:
       return;
     }
 
+    if (auto *tryBeginApplyInst = dyn_cast<TryBeginApplyInst>(inst)) {
+      copy(tryBeginApplyInst->getNormalBB()->getArguments(),
+           std::back_inserter(foundResults));
+      foundResults.emplace_back(tryBeginApplyInst->getErrorBB()->getArgument(0));
+      return;
+    }
+
     llvm::report_fatal_error("all apply instructions should be covered");
   }
 
@@ -2206,25 +2772,18 @@ public:
   /// element isolation of disconnected. NOTE: The results will still be in the
   /// region of the non-Sendable arguments so at the region level they will have
   /// the same value.
-  template <typename TargetRange, typename SourceRange>
+  template <typename DirectResultsRangeTy, typename IndirectResultsRangeTy,
+            typename SourceValueRangeTy>
   void
-  translateSILMultiAssign(const TargetRange &directResultValues,
-                          const SourceRange &sourceValues,
+  translateSILMultiAssign(const DirectResultsRangeTy &directResultValues,
+                          const IndirectResultsRangeTy &indirectResultAddresses,
+                          const SourceValueRangeTy &sourceValues,
+                          RegionMergeReason reason,
                           SILIsolationInfo resultIsolationInfoOverride = {},
                           bool requireSrcValues = true) {
-    SmallVector<std::pair<Operand *, TrackableValue>, 8> assignOperands;
-    SmallVector<SILValue, 8> assignResults;
-
-    // A helper we use to emit an unknown patten error if our merge is
-    // invalid. This ensures we guarantee that if we find an actor merge error,
-    // the compiler halts. Importantly this lets our users know 100% that if the
-    // compiler exits successfully, actor merge errors could not have happened.
-    std::optional<SILDynamicMergedIsolationInfo> mergedInfo;
-    if (resultIsolationInfoOverride) {
-      mergedInfo = SILDynamicMergedIsolationInfo(resultIsolationInfoOverride);
-    } else {
-      mergedInfo = SILDynamicMergedIsolationInfo::getDisconnected(false);
-    }
+    SmallVector<std::pair<Operand *, TrackableValue>, 8> sourceOperandTVPairs;
+    SmallVector<TrackableValue, 8> directResultTVs;
+    SmallVector<std::pair<Operand *, TrackableValue>, 8> indirectResultTVPairs;
 
     // For each operand...
     for (Operand *srcOperand : sourceValues) {
@@ -2233,8 +2792,6 @@ public:
 
       // Perform our lookup result.
       if (auto lookupResult = tryToTrackValue(src)) {
-        auto value = lookupResult->value;
-
         // If our value is non-Sendable require it and if we have a base and
         // that base is non-Sendable, require that as well.
         //
@@ -2248,45 +2805,18 @@ public:
           builder.addRequire(*lookupResult);
         }
 
+        auto value = lookupResult->value;
+
         // If our value was actually Sendable, skip it, we do not want to merge
         // anything.
         if (value.isSendable())
           continue;
 
-        assignOperands.push_back({srcOperand, value});
-        auto originalMergedInfo = mergedInfo;
-        (void)originalMergedInfo;
-        if (mergedInfo)
-          mergedInfo = mergedInfo->merge(value.getIsolationRegionInfo());
-
-        // If we fail to merge, then we have an incompatibility in between some
-        // of our arguments (consider isolated to different actors) or with the
-        // isolationInfo we specified. Emit an unknown patten error.
-        if (!mergedInfo) {
-          REGIONBASEDISOLATION_LOG(
-              llvm::dbgs() << "Merge Failure!\n"
-                           << "Original Info: ";
-              if (originalMergedInfo) originalMergedInfo->printForDiagnostics(
-                  builder.getFunction(), llvm::dbgs());
-              else llvm::dbgs() << "nil";
-              llvm::dbgs() << "\nValue Rep: "
-                           << value.getRepresentative().getValue();
-              llvm::dbgs() << "Original Src: " << src;
-              llvm::dbgs() << "Value Info: ";
-              value.getIsolationRegionInfo().printForDiagnostics(
-                  builder.getFunction(), llvm::dbgs());
-              llvm::dbgs() << "\n");
-          builder.addUnknownPatternError(src);
-          continue;
-        }
+        sourceOperandTVPairs.push_back({srcOperand, value});
       }
     }
 
-    // Merge all srcs.
-    for (unsigned i = 1; i < assignOperands.size(); i++) {
-      builder.addMerge(assignOperands[i - 1].second, assignOperands[i].first);
-    }
-
+    // Then process our direct results.
     for (SILValue result : directResultValues) {
       // If we had isolation info explicitly passed in... use our
       // resultIsolationInfoError. Otherwise, we want to infer.
@@ -2298,21 +2828,45 @@ public:
           if (!nonSendableValue->second) {
             builder.addUnknownPatternError(result);
           }
-          assignResults.push_back(
-              nonSendableValue->first.getRepresentative().getValue());
+          directResultTVs.push_back(nonSendableValue->first);
         }
       } else {
         if (auto lookupResult = tryToTrackValue(result)) {
           if (lookupResult->value.isSendable())
             continue;
           auto value = lookupResult->value;
-          assignResults.push_back(value.getRepresentative().getValue());
+          directResultTVs.push_back(value);
         }
       }
     }
 
+    // Finally, process our indirect results.
+    for (Operand *result : indirectResultAddresses) {
+      if (auto lookupResult = tryToTrackValue(result->get())) {
+        if (lookupResult->value.isSendable())
+          continue;
+        auto value = lookupResult->value;
+        indirectResultTVPairs.emplace_back(result, value);
+      }
+    }
+
+    // Merge all srcs if we have any.
+    if (sourceOperandTVPairs.size()) {
+      // NOTE: A merge can fail if we have multiple operands with incompatible
+      // regions. We will dynamically emit an error in such a case and not merge
+      // that value into our region... we do want to merge /all/ other operands
+      // though so we merge as much as possible. To ensure that this happens, we
+      // merge all operands into the first operand's region to ensure that we
+      // are always accumulating into a value that we haven't skipped since we
+      // never skip the firstValue.
+      auto firstValue = sourceOperandTVPairs[0].second;
+      for (unsigned i = 1; i < sourceOperandTVPairs.size(); i++) {
+        builder.addMerge(firstValue, sourceOperandTVPairs[i].first, reason);
+      }
+    }
+
     // If we do not have any non sendable results, return early.
-    if (assignResults.empty()) {
+    if (directResultTVs.empty() && indirectResultTVPairs.empty()) {
       // If we did not have any non-Sendable results and we did have
       // non-Sendable operands and we are supposed to mark value as actor
       // derived, introduce a fake element so we just propagate the actor
@@ -2322,10 +2876,10 @@ public:
       // isolationInfo since we want to do this regardless of whether or not we
       // passed in a specific isolation info unlike earlier when processing
       // actual results.
-      if (assignOperands.size() && resultIsolationInfoOverride) {
-        builder.addActorIntroducingInst(
-            assignOperands.back().second.getRepresentative().getValue(),
-            assignOperands.back().first, resultIsolationInfoOverride);
+      if (sourceOperandTVPairs.size() && resultIsolationInfoOverride) {
+        builder.addActorIntroducingInst(sourceOperandTVPairs.back().second,
+                                        sourceOperandTVPairs.back().first,
+                                        resultIsolationInfoOverride);
       }
 
       return;
@@ -2333,16 +2887,33 @@ public:
 
     // If we do not have any non-Sendable srcs, then all of our results get one
     // large fresh region.
-    if (assignOperands.empty()) {
-      builder.addAssignFresh(assignResults);
+    if (sourceOperandTVPairs.empty()) {
+      auto transformRange = makeTransformRange(
+          iterator_range(indirectResultTVPairs),
+          [](const std::pair<Operand *, TrackableValue> &pair) {
+            return pair.second;
+          });
+      // TODO: How can we inject if there isn't an operand? I think we may need
+      // to make a cheating way to do it.
+      builder.addAssignFresh(
+          llvm::concat<TrackableValue>(directResultTVs, transformRange));
       return;
     }
+
+    if (resultIsolationInfoOverride)
+      builder.addActorIntroducingInst(sourceOperandTVPairs.back().second,
+                                      sourceOperandTVPairs.back().first,
+                                      resultIsolationInfoOverride);
 
     // Otherwise, we need to assign all of the results to be in the same region
     // as the operands. Without losing generality, we just use the first
     // non-Sendable one.
-    for (auto result : assignResults) {
-      builder.addAssign(result, assignOperands.front().first);
+    for (auto result : directResultTVs) {
+      builder.addAssignDirectResult(result, sourceOperandTVPairs.front().first);
+    }
+    for (auto result : indirectResultTVPairs) {
+      builder.addAssignIndirectResult(result.first,
+                                      sourceOperandTVPairs.front().first);
     }
   }
 
@@ -2454,6 +3025,41 @@ public:
       builder.addAssignFresh(lookupResult->value);
   }
 
+  void translateSILNoncopyablePartialApply(PartialApplyInst *pai) {
+    REGIONBASEDISOLATION_LOG(llvm::dbgs()
+                             << "Translating noncopyable Partial Apply!\n");
+
+    // A noncopyable closure sends its explicitly `sending` captures when
+    // it's formed. A nonescaping closure also sends the captures that its body
+    // sends (or it sends all of its non-Sendable captures if the body can't be
+    // analyzed). The remaining captures are merged into the closure's region.
+    auto sentCaptures = getSentCapturesOfNoncopyableClosure(
+        pai, /*analyzeBody=*/isNoEscapePartialApply(pai));
+
+    SmallVector<Operand *, 8> operandsToMerge;
+    for (auto [index, op] :
+         llvm::enumerate(ApplySite(pai).getArgumentOperands())) {
+      auto lookupResult = tryToTrackValue(op.get());
+      if (!lookupResult)
+        continue;
+
+      if (sentCaptures && !sentCaptures->isSent(index)) {
+        operandsToMerge.push_back(&op);
+        continue;
+      }
+      builder.addRequire(*lookupResult);
+      builder.addSend(lookupResult->value, &op);
+    }
+
+    SmallVector<SILValue, 8> directResults;
+    getApplyResults(pai, directResults);
+    translateSILMultiAssign(
+        directResults,
+        ArrayRef<Operand *>(), // No indirect results for a partial_apply.
+        operandsToMerge,
+        RegionMergeReason::NonisolatedClosure);
+  }
+
   /// Handles the semantics for SIL applies that cross isolation.
   ///
   /// Semantically this causes all arguments of the applysite to be sent.
@@ -2463,14 +3069,34 @@ public:
     REGIONBASEDISOLATION_LOG(llvm::dbgs()
                              << "Translating Isolated Partial Apply!\n");
 
+    // The body of a non-escaping noncopyable closure treats the captures that
+    // it sends as disconnected, even if they share the closure's isolation. So
+    // the captures that it sends outside of its own isolation domain must be
+    // sent like `sending` arguments, without eliding the send or later uses
+    // because the isolation matches. If the body isn't available, treat every
+    // capture as sent outside of the closure's isolation domain.
+    //
+    // Whether the body treats a capture as disconnected depends on the
+    // closure's AST type (see canInferSendingForClosureCapture), not on the
+    // shape of its uses, so don't check isNoEscapePartialApply here.
+    std::optional<SentValues> capturesSentByBody;
+    bool bodyCanSendCaptures = pai->hasCalledAtMostOnceSemantics();
+    if (bodyCanSendCaptures)
+      capturesSentByBody = getSentCapturesOfIsolatedNoncopyableClosure(pai);
+
     // For each argument operand.
-    for (auto &op : applySite.getArgumentOperands()) {
+    for (auto [index, op] : llvm::enumerate(applySite.getArgumentOperands())) {
       // See if we tracked it.
       if (auto lookupResult = tryToTrackValue(op.get())) {
         // If we are tracking it, sent it and if it is actor derived, mark
         // our partial apply as actor derived.
+        PartitionOp::Options options;
+        if (bodyCanSendCaptures &&
+            (!capturesSentByBody ||
+             capturesSentByBody->isSentOutsideIsolation(index)))
+          options |= PartitionOp::Flag::SendDespiteMatchingIsolation;
         builder.addRequire(*lookupResult);
-        builder.addSend(lookupResult->value, &op);
+        builder.addSend(lookupResult->value, &op, options);
       }
     }
 
@@ -2490,46 +3116,38 @@ public:
   }
 
   void translateSILPartialApply(PartialApplyInst *pai) {
-    // First check if our partial apply is Sendable and not global actor
-    // isolated. In such a case, we will have emitted an earlier warning in Sema
-    // and can return early. If we have a global-actor-isolated partial_apply,
-    // we can be looser and can use region isolation since we know that the
-    // Sendable closure will be executed serially due to the closure having to
-    // run on the global actor queue meaning that we do not have to worry about
-    // the Sendable closure being run concurrency.
-    if (pai->getFunctionType()->isSendableType()) {
-      auto isolationInfo = SILIsolationInfo::get(pai);
-      if (!isolationInfo || !isolationInfo.hasActorIsolation() ||
-          !isolationInfo.getActorIsolation().isGlobalActor())
-        return;
-    }
+    SILIsolationInfo isolation;
+    switch (classifyPartialApply(pai, isolation)) {
+    case PartialApplyKind::Untracked:
+      return;
 
-    // Then check if our partial_apply is fed into an async let begin. If so,
-    // handle it especially.
-    //
-    // NOTE: If it is an async_let, then the closure itself will be Sendable. We
-    // treat passing in a value into the async Sendable closure as sending
-    // it into the closure.
-    if (isAsyncLetBeginPartialApply(pai)) {
+    case PartialApplyKind::AsyncLetBegin:
       return translateSILPartialApplyAsyncLetBegin(pai);
+
+    // Just do an assign of all of the operands to the result of the
+    // partial_apply.
+    case PartialApplyKind::ReabstractionThunk:
+      return translateSILAssignDirect(pai, pai->getAllOperands());
+
+    case PartialApplyKind::Isolated:
+      return translateIsolatedPartialApply(pai, isolation);
+
+    case PartialApplyKind::Nonisolated:
+      break;
     }
 
-    // See if we have a reabstraction thunk. In such a case, just do an assign.
-    if (auto *calleeFn = pai->getCalleeFunction()) {
-      if (calleeFn->isThunk() == IsReabstractionThunk) {
-        return translateSILAssign(pai);
-      }
-    }
+    // Noncopyable closures are allowed to send their captures, which needs
+    // special handling.
+    if (pai->hasCalledAtMostOnceSemantics())
+      return translateSILNoncopyablePartialApply(pai);
 
-    if (auto isolationRegionInfo = SILIsolationInfo::get(pai);
-        isolationRegionInfo && !isolationRegionInfo.isDisconnected()) {
-      return translateIsolatedPartialApply(pai, isolationRegionInfo);
-    }
-
-    SmallVector<SILValue, 8> applyResults;
-    getApplyResults(pai, applyResults);
-    translateSILMultiAssign(applyResults,
-                            makeOperandRefRange(pai->getAllOperands()));
+    SmallVector<SILValue, 8> directResults;
+    getApplyResults(pai, directResults);
+    translateSILMultiAssign(
+        directResults,
+        ArrayRef<Operand *>(), // No indirect results for a partial_apply.
+        pai->getRealOperands(),
+        RegionMergeReason::NonisolatedClosure);
   }
 
   void translateCreateAsyncTask(BuiltinInst *bi) {
@@ -2537,6 +3155,10 @@ public:
       builder.addRequire(*lookupResult);
       builder.addSend(lookupResult->value, &bi->getAllOperands()[1]);
     }
+
+    // The new task and its initial context are fresh values.
+    translateSILMultiAssign(bi->getResults(), ArrayRef<Operand *>(),
+                            ArrayRef<Operand *>(), RegionMergeReason::Builtin);
   }
 
   void translateSILBuiltin(BuiltinInst *bi) {
@@ -2552,14 +3174,23 @@ public:
 
     // If we do not have a special builtin, just do a multi-assign. Builtins do
     // not cross async boundaries.
-    return translateSILMultiAssign(bi->getResults(),
-                                   makeOperandRefRange(bi->getAllOperands()));
+    //
+    // TODO: Change this into a large switch so when builtins are added, this
+    // code needs to be updated. We can even use a separate visitor if
+    // needed. The important thing is that in the future, builtins that use
+    // indirect results are passed in the indirect result array.
+    return translateSILMultiAssign(bi->getResults(), ArrayRef<Operand *>(),
+                                   makeOperandRefRange(bi->getAllOperands()),
+                                   RegionMergeReason::Builtin);
   }
 
   void translateNonIsolationCrossingSILApply(FullApplySite fas) {
     // For non-self parameters, gather all of the sending parameters and
     // gather our non-sending parameters.
     SmallVector<Operand *, 8> nonSendingParameters;
+    // Isolated non-escaping noncopyable closures require a post-call undo
+    // of their un-sent captures.
+    SmallVector<Operand *, 2> nonescapingCalledAtMostOnceArguments;
     SmallVector<Operand *, 8> sendingIndirectResults;
 
     // NOTE: We want to process indirect parameters as if they are
@@ -2579,6 +3210,16 @@ public:
       // If our parameter is not sending, just add it to the non-sending
       // parameters array and continue.
       if (!fas.isSending(op)) {
+        auto argumentType = op.get()->getType();
+
+        // Isolated non-escaping noncopyable closures require special
+        // handling to undo send of non-Sendable captures that
+        // weren't sent in the body.
+        if (argumentType.hasCalledAtMostOnceSemantics() &&
+            argumentType.containsNoEscapeFunction()) {
+          nonescapingCalledAtMostOnceArguments.push_back(&op);
+        }
+
         nonSendingParameters.push_back(&op);
         continue;
       }
@@ -2598,6 +3239,12 @@ public:
       }
     }
 
+    SmallVector<SILValue, 8> applyResults;
+    getApplyResults(*fas, applyResults);
+
+    auto type = fas.getSubstCalleeSILType().castTo<SILFunctionType>();
+    auto isolationInfo = SILIsolationInfo::get(*fas);
+
     SWIFT_DEFER {
       for (auto &op : fas->getAllOperands()) {
         if (!fas.isInOutSending(op))
@@ -2606,24 +3253,30 @@ public:
           builder.addUndoSend(lookupResult->value, op.getUser());
         }
       }
+
+      // Attempt to undo send of captures that weren't sent in the body of
+      // an isolated non-escaping noncopyable closure.
+      ArrayRef<SILValue> nonSendingResults;
+      if (!type->hasSendingResult())
+        nonSendingResults = applyResults;
+      for (Operand *op : nonescapingCalledAtMostOnceArguments) {
+        tryUndoSendOfValuesCapturedByNonescapingNoncopyableClosure(
+            op, nonSendingParameters, nonSendingResults);
+      }
     };
-
-    SmallVector<SILValue, 8> applyResults;
-    getApplyResults(*fas, applyResults);
-
-    auto type = fas.getSubstCalleeSILType().castTo<SILFunctionType>();
-    auto isolationInfo = SILIsolationInfo::get(*fas);
 
     // If our result is not a 'sending' result, just do the normal multi-assign.
     if (!type->hasSendingResult()) {
-      return translateSILMultiAssign(applyResults, nonSendingParameters,
-                                     isolationInfo);
+      return translateSILMultiAssign(
+          applyResults, ArrayRef<Operand *>(), nonSendingParameters,
+          RegionMergeReason::NonisolatedFunction, isolationInfo);
     }
 
     // If our result is a 'sending' result, then pass in empty as our results,
     // no override isolation, then perform assign fresh.
     ArrayRef<SILValue> empty;
-    translateSILMultiAssign(empty, nonSendingParameters, {});
+    translateSILMultiAssign(empty, ArrayRef<Operand *>(), nonSendingParameters,
+                            {});
 
     // Sending direct results.
     for (SILValue result : applyResults) {
@@ -2644,6 +3297,14 @@ public:
     // Handles normal builtins and async let start.
     if (auto *bi = dyn_cast<BuiltinInst>(inst)) {
       return translateSILBuiltin(bi);
+    }
+
+    if (auto *eai = dyn_cast<EndApplyInst>(inst)) {
+      // FIXME: This might not be not entirely correct.
+      auto *coroutine = eai->getBeginApply().getInstruction();
+      return translateSILMultiAssign(
+          eai->getResults(), ArrayRef<Operand *>(),
+          makeOperandRefRange(coroutine->getAllOperands()), {});
     }
 
     auto fas = FullApplySite::isa(inst);
@@ -2776,7 +3437,7 @@ public:
         // locations (which is how we grab our AST information).
         !(applyExpr && applyExpr->getIsolationCrossing()
                            ->getCalleeIsolation()
-                           .isNonisolated());
+                           .isNonisolatedOrConcurrent());
 
     for (auto result : applyResults) {
       if (auto lookupResult = tryToTrackValue(result)) {
@@ -2865,19 +3526,47 @@ public:
     }
   }
 
+  /// Perform an assign for dest that is an indirect parameter. It should be a
+  /// parameter of the current inst we are processing.
+  template <typename SourceOperandsTy>
+  void translateSILAssignIndirect(Operand *dest,
+                                  SourceOperandsTy sourceOperands) {
+    return translateSILMultiAssign(
+        ArrayRef<SILValue>(), TinyPtrVector<Operand *>(dest), sourceOperands);
+  }
+
+  /// Perform an assign for dest that is an indirect parameter. It should be a
+  /// parameter of the current inst we are processing.
+  template <>
+  void translateSILAssignIndirect<Operand *>(Operand *dest,
+                                             Operand *srcOperand) {
+    return translateSILMultiAssign(
+        ArrayRef<SILValue>(), TinyPtrVector<Operand *>(dest),
+        TinyPtrVector<Operand *>(srcOperand), RegionMergeReason::Assign);
+  }
+
+  /// Perform an assign for dest that is a direct parameter. It should be a
+  /// parameter of the current inst we are processing.
   template <typename Collection>
-  void translateSILAssign(SILValue dest, Collection collection) {
-    return translateSILMultiAssign(TinyPtrVector<SILValue>(dest), collection);
+  void translateSILAssignDirect(SILValue dest, Collection collection) {
+    return translateSILMultiAssign(TinyPtrVector<SILValue>(dest),
+                                   ArrayRef<Operand *>(), collection,
+                                   RegionMergeReason::Assign);
   }
 
   template <>
-  void translateSILAssign<Operand *>(SILValue dest, Operand *srcOperand) {
-    return translateSILAssign(dest, TinyPtrVector<Operand *>(srcOperand));
+  void translateSILAssignDirect(SILValue dest,
+                                MutableArrayRef<Operand> collection) {
+    auto transform = [](Operand &op) { return &op; };
+    return translateSILMultiAssign(
+        TinyPtrVector<SILValue>(dest), ArrayRef<Operand *>(),
+        makeTransformRange(collection, transform), RegionMergeReason::Assign);
   }
-
-  void translateSILAssign(SILInstruction *inst) {
-    return translateSILMultiAssign(inst->getResults(),
-                                   makeOperandRefRange(inst->getAllOperands()));
+  /// Perform an assign for dest that is a direct parameter. It should be a
+  /// parameter of the current inst we are processing.
+  template <>
+  void translateSILAssignDirect<Operand *>(SILValue dest, Operand *srcOperand) {
+    return translateSILAssignDirect(dest, TinyPtrVector<Operand *>(srcOperand));
   }
 
   /// If the passed SILValue is NonSendable, then create a fresh region for it,
@@ -2887,7 +3576,8 @@ public:
   /// isolationInfo is set.
   void translateSILAssignFresh(SILValue val) {
     return translateSILMultiAssign(TinyPtrVector<SILValue>(val),
-                                   TinyPtrVector<Operand *>());
+                                   ArrayRef<Operand *>(), ArrayRef<Operand *>(),
+                                   RegionMergeReason::Assign);
   }
 
   void translateSILAssignFresh(SILValue val, SILIsolationInfo info) {
@@ -2903,7 +3593,7 @@ public:
 
   template <typename Collection>
   void translateSILMerge(SILValue dest, Collection srcCollection,
-                         bool requireOperands,
+                         bool requireOperands, RegionMergeReason reason,
                          SILIsolationInfo resultIsolationInfoOverride = {}) {
     auto destResult =  tryToTrackValue(dest);
     if (!destResult)
@@ -2914,7 +3604,9 @@ public:
 
       if (resultIsolationInfoOverride && !srcCollection.empty()) {
         using std::begin;
-        builder.addActorIntroducingInst(dest, *begin(srcCollection), resultIsolationInfoOverride);
+        builder.addActorIntroducingInst(destResult->value,
+                                        *begin(srcCollection),
+                                        resultIsolationInfoOverride);
       }
     }
 
@@ -2927,21 +3619,23 @@ public:
         }
 
         if (srcResult->value.isNonSendable())
-          builder.addMerge(destResult->value, op);
+          builder.addMerge(destResult->value, op, reason);
       }
     }
   }
 
   template <>
-  void translateSILMerge<Operand *>(SILValue dest, Operand *src,
-                                    bool requireOperands,
-                                    SILIsolationInfo resultIsolationInfoOverride) {
+  void
+  translateSILMerge<Operand *>(SILValue dest, Operand *src,
+                               bool requireOperands, RegionMergeReason reason,
+                               SILIsolationInfo resultIsolationInfoOverride) {
     return translateSILMerge(dest, TinyPtrVector<Operand *>(src),
-                             requireOperands, resultIsolationInfoOverride);
+                             requireOperands, reason,
+                             resultIsolationInfoOverride);
   }
 
-  void translateSILMerge(MutableArrayRef<Operand> array,
-                         bool requireOperands,
+  void translateSILMerge(MutableArrayRef<Operand> array, bool requireOperands,
+                         RegionMergeReason reason,
                          SILIsolationInfo resultIsolationInfoOverride = {}) {
     if (array.size() < 2)
       return;
@@ -3003,10 +3697,11 @@ public:
       if (destResult.value().value.isNoAlias() &&
           !resultIsolationInfoOverride &&
           !isProjectedFromAggregate(destValue))
-        return translateSILAssign(destValue, src);
+        return translateSILAssignIndirect(dest, src);
 
       // Stores to possibly aliased storage must be treated as merges.
-      return translateSILMerge(destValue, src, /*requireOperand*/true,
+      return translateSILMerge(destValue, src, /*requireOperand*/ true,
+                               RegionMergeReason::Assign,
                                resultIsolationInfoOverride);
     }
 
@@ -3039,13 +3734,13 @@ public:
       // non-Sendable base.
       if (nonSendableTgt.value().value.isNoAlias() &&
           !isProjectedFromAggregate(dest))
-        return translateSILAssign(
+        return translateSILAssignDirect(
             dest, makeOperandRefRange(inst->getElementOperands()));
 
       // Stores to possibly aliased storage must be treated as merges.
-      return translateSILMerge(dest,
-                               makeOperandRefRange(inst->getElementOperands()),
-                               /*requireOperands=*/true);
+      return translateSILMerge(
+          dest, makeOperandRefRange(inst->getElementOperands()),
+          /*requireOperands=*/true, RegionMergeReason::Assign);
     }
 
     // Stores to storage of non-Sendable type can be ignored.
@@ -3065,7 +3760,8 @@ public:
     if (selectEnumInst.hasDefault())
       enumOperands.push_back(selectEnumInst.getDefaultResultOperand());
     return translateSILMultiAssign(
-        TinyPtrVector<SILValue>(selectEnumInst->getResult(0)), enumOperands);
+        TinyPtrVector<SILValue>(selectEnumInst->getResult(0)),
+        ArrayRef<Operand *>(), enumOperands, RegionMergeReason::Assign);
   }
 
   void translateSILSwitchEnum(SwitchEnumInst *switchEnumInst) {
@@ -3094,8 +3790,9 @@ public:
                        SILIsolationInfo resultIsolationInfoOverride = {}) {
     argSources.argSources.setFrozen();
     for (auto pair : argSources.argSources.getRange()) {
-      translateSILMultiAssign(TinyPtrVector<SILValue>(pair.first), pair.second,
-                              resultIsolationInfoOverride);
+      translateSILMultiAssign(
+          TinyPtrVector<SILValue>(pair.first), ArrayRef<Operand *>(),
+          pair.second, RegionMergeReason::Unknown, resultIsolationInfoOverride);
     }
   }
 
@@ -3115,6 +3812,44 @@ public:
     builder.addUnknownPatternError(value);
   }
 
+  void translatePredTransformingTerminator(
+      SILBasicBlock *basicBlock, std::vector<PartitionOp> &foundPartitionOps) {
+    // Always just use front for this purpose.
+    builder.reset(&basicBlock->front());
+    auto *singlePred = basicBlock->getSinglePredecessorBlock();
+    if (!singlePred)
+      return;
+
+    auto *termInst =
+        dyn_cast<CheckedCastBranchInst>(singlePred->getTerminator());
+    if (!termInst)
+      return;
+
+    auto castValue = tryToTrackValue(termInst->getOperand());
+
+    if (termInst->getSuccessBB() == basicBlock) {
+      if (auto argValue =
+              tryToTrackValue(basicBlock->getSILPhiArguments()[0])) {
+        builder.addAssignFresh(argValue->value);
+        if (castValue) {
+          builder.addMerge(argValue->value, &termInst->getOperandRef(),
+                           RegionMergeReason::Cast);
+        }
+      }
+      return;
+    }
+
+    // Along the non-success path for simplicity today, we just assign fresh and
+    // assign. TODO: We could make this lookthrough.
+    if (auto argValue = tryToTrackValue(basicBlock->getSILPhiArguments()[0])) {
+      builder.addAssignFresh(argValue->value);
+      if (castValue) {
+        builder.addAssignDirectResult(argValue->value,
+                                      &termInst->getOperandRef());
+      }
+    }
+  }
+
   /// Translate the instruction's in \p basicBlock to a vector of PartitionOps
   /// that define the block's dataflow.
   void translateSILBasicBlock(SILBasicBlock *basicBlock,
@@ -3129,6 +3864,14 @@ public:
     // Translate each SIL instruction to the PartitionOps that it represents if
     // any.
     builder.initialize(foundPartitionOps);
+
+    // First perform any operations that are sunk from terminators from previous
+    // blocks.
+    //
+    // E.x.: If we cast, we want to only merge each of the SIL phi parameters
+    // along their respective paths.
+    translatePredTransformingTerminator(basicBlock, foundPartitionOps);
+
     for (auto &instruction : *basicBlock) {
       REGIONBASEDISOLATION_LOG(llvm::dbgs() << "Visiting: " << instruction);
       translateSILInstruction(&instruction);
@@ -3137,6 +3880,8 @@ public:
 
 #define INST(INST, PARENT) TranslationSemantics visit##INST(INST *inst);
 #include "swift/SIL/SILNodes.def"
+
+  TranslationSemantics visitProjection(SingleValueInstruction *projection);
 
   /// Adds requires for all sending inout parameters to make sure that they are
   /// properly updated before the end of the function.
@@ -3165,6 +3910,7 @@ public:
     return visit##ID(cast<ID>(inst));
 #include "swift/SIL/SILNodes.def"
       }
+      llvm_unreachable("covered switch");
     };
 
     auto kind = computeOpKind();
@@ -3178,9 +3924,11 @@ public:
         translateSILAssignFresh(result);
       return;
 
-    case TranslationSemantics::Assign:
+    case TranslationSemantics::AssignDirect:
       return translateSILMultiAssign(
-          inst->getResults(), makeOperandRefRange(inst->getAllOperands()),
+          inst->getResults(), ArrayRef<Operand *>(),
+          makeOperandRefRange(inst->getAllOperands()),
+          RegionMergeReason::Assign,
           SILIsolationInfo::getConformanceIsolation(inst));
 
     case TranslationSemantics::Require:
@@ -3189,7 +3937,7 @@ public:
       return;
 
     case TranslationSemantics::LookThrough:
-      assert(inst->getNumRealOperands() == 1);
+      assert(inst->getNumRealOperands() == 1 || isa<BorrowedFromInst>(inst));
       assert((isStaticallyLookThroughInst(inst) ||
               isLookThroughIfOperandAndResultNonSendable(inst)) &&
              "Out of sync... should return true for one of these categories!");
@@ -3222,8 +3970,7 @@ public:
     case TranslationSemantics::AssertingIfNonSendable:
       // Do not error if all of our operands are sendable.
       if (llvm::none_of(inst->getOperandValues(), [&](SILValue value) {
-            return ::SILIsolationInfo::isNonSendableType(value->getType(),
-                                                         inst->getFunction());
+            return ::SILIsolationInfo::isNonSendable(value);
           }))
         return;
       llvm::errs() << "BadInst: " << *inst;
@@ -3241,8 +3988,29 @@ public:
 } // namespace regionanalysisimpl
 } // namespace swift
 
+void regionanalysisimpl::getPartitionOpsForInstruction(
+    PartitionOpTranslator *translator, SILInstruction *inst,
+    std::vector<PartitionOp> &foundPartitionOps) {
+  translator->builder.initialize(foundPartitionOps);
+  translator->translateSILInstruction(inst);
+}
+
+void regionanalysisimpl::getPartitionOpsForBlock(
+    PartitionOpTranslator *translator, SILBasicBlock *block,
+    std::vector<PartitionOp> &foundPartitionOps) {
+  translator->builder.initialize(foundPartitionOps);
+  translator->translateSILBasicBlock(block, foundPartitionOps);
+}
+
 Element PartitionOpBuilder::lookupValueID(SILValue value) {
   return translator->lookupValueID(value);
+}
+
+Element PartitionOpBuilder::getEltForOverwrittenMemoryLocation(
+    Operand *overwrittingUse) {
+  return translator->getValueMap()
+      .getRepresentativeValueForValueFromOverwrittenMemory(overwrittingUse)
+      .getID();
 }
 
 Element PartitionOpBuilder::getActorIntroducingRepresentative(
@@ -3307,6 +4075,14 @@ void PartitionOpBuilder::print(llvm::raw_ostream &os) const {
     }
   }
 #endif
+}
+
+void PartitionOpBuilder::addUndoSendByOperands(ArrayRef<Operand *> sendingOps,
+                                               SILInstruction *unsendingInst) {
+  SmallVector<Operand *, 4> sortedOps(sendingOps);
+  sortUnique(sortedOps);
+  currentInstPartitionOps->emplace_back(PartitionOp::UndoSendByOperands(
+      translator->getOperandSetFactory().get(sortedOps), unsendingInst));
 }
 
 void PartitionOpBuilder::addRequire(TrackableValue value,
@@ -3392,12 +4168,12 @@ CONSTANT_TRANSLATION(IntegerLiteralInst, AssignFresh)
 CONSTANT_TRANSLATION(FloatLiteralInst, AssignFresh)
 CONSTANT_TRANSLATION(StringLiteralInst, AssignFresh)
 // Metatypes are often, but not always, Sendable, but AnyObject isn't
-CONSTANT_TRANSLATION(ObjCMetatypeToObjectInst, Assign)
-CONSTANT_TRANSLATION(ObjCExistentialMetatypeToObjectInst, Assign)
+CONSTANT_TRANSLATION(ObjCMetatypeToObjectInst, AssignDirect)
+CONSTANT_TRANSLATION(ObjCExistentialMetatypeToObjectInst, AssignDirect)
 CONSTANT_TRANSLATION(MetatypeInst, AssignFresh)
 
 //===---
-// Assign
+// AssignDirect
 //
 
 // These are instructions that we treat as true assigns since we want to
@@ -3405,50 +4181,52 @@ CONSTANT_TRANSLATION(MetatypeInst, AssignFresh)
 // example, a cast would be inappropriate here. This is implemented by
 // propagating the operand's region into the result's region and by
 // requiring all operands.
-CONSTANT_TRANSLATION(LoadWeakInst, Assign)
-CONSTANT_TRANSLATION(StrongCopyUnownedValueInst, Assign)
-CONSTANT_TRANSLATION(ClassMethodInst, Assign)
-CONSTANT_TRANSLATION(ObjCMethodInst, Assign)
-CONSTANT_TRANSLATION(SuperMethodInst, Assign)
-CONSTANT_TRANSLATION(ObjCSuperMethodInst, Assign)
-CONSTANT_TRANSLATION(LoadUnownedInst, Assign)
+CONSTANT_TRANSLATION(LoadWeakInst, AssignDirect)
+CONSTANT_TRANSLATION(StrongCopyUnownedValueInst, AssignDirect)
+CONSTANT_TRANSLATION(ClassMethodInst, AssignDirect)
+CONSTANT_TRANSLATION(ObjCMethodInst, AssignDirect)
+CONSTANT_TRANSLATION(COMMethodInst, AssignDirect)
+CONSTANT_TRANSLATION(SuperMethodInst, AssignDirect)
+CONSTANT_TRANSLATION(ObjCSuperMethodInst, AssignDirect)
+CONSTANT_TRANSLATION(LoadUnownedInst, AssignDirect)
 
 // These instructions are in between look through and a true assign. We should
 // probably eventually treat them as look through but we haven't done the work
 // yet of validating that everything fits together in terms of
 // getUnderlyingTrackedObject.
-CONSTANT_TRANSLATION(AddressToPointerInst, Assign)
-CONSTANT_TRANSLATION(BaseAddrForOffsetInst, Assign)
-CONSTANT_TRANSLATION(ThunkInst, Assign)
-CONSTANT_TRANSLATION(CopyBlockInst, Assign)
-CONSTANT_TRANSLATION(CopyBlockWithoutEscapingInst, Assign)
-CONSTANT_TRANSLATION(IndexAddrInst, Assign)
-CONSTANT_TRANSLATION(InitBlockStorageHeaderInst, Assign)
-CONSTANT_TRANSLATION(InitExistentialAddrInst, Assign)
-CONSTANT_TRANSLATION(InitExistentialRefInst, Assign)
-CONSTANT_TRANSLATION(OpenExistentialBoxInst, Assign)
-CONSTANT_TRANSLATION(OpenExistentialRefInst, Assign)
-CONSTANT_TRANSLATION(TailAddrInst, Assign)
-CONSTANT_TRANSLATION(ThickToObjCMetatypeInst, Assign)
-CONSTANT_TRANSLATION(ThinToThickFunctionInst, Assign)
-CONSTANT_TRANSLATION(UncheckedAddrCastInst, Assign)
-CONSTANT_TRANSLATION(UncheckedOwnershipConversionInst, Assign)
-CONSTANT_TRANSLATION(IndexRawPointerInst, Assign)
-CONSTANT_TRANSLATION(MarkDependenceAddrInst, Assign)
-CONSTANT_TRANSLATION(ImplicitActorToOpaqueIsolationCastInst, Assign)
+CONSTANT_TRANSLATION(AddressToPointerInst, AssignDirect)
+CONSTANT_TRANSLATION(BaseAddrForOffsetInst, AssignDirect)
+CONSTANT_TRANSLATION(ThunkInst, AssignDirect)
+CONSTANT_TRANSLATION(CopyBlockInst, AssignDirect)
+CONSTANT_TRANSLATION(CopyBlockWithoutEscapingInst, AssignDirect)
+CONSTANT_TRANSLATION(IndexAddrInst, AssignDirect)
+CONSTANT_TRANSLATION(InitBlockStorageHeaderInst, AssignDirect)
+CONSTANT_TRANSLATION(OpenExistentialBoxInst, AssignDirect)
+CONSTANT_TRANSLATION(OpenExistentialRefInst, AssignDirect)
+CONSTANT_TRANSLATION(OpenCOMExistentialInst, AssignDirect)
+CONSTANT_TRANSLATION(TailAddrInst, AssignDirect)
+CONSTANT_TRANSLATION(ThickToObjCMetatypeInst, AssignDirect)
+CONSTANT_TRANSLATION(ThinToThickFunctionInst, AssignDirect)
+CONSTANT_TRANSLATION(UncheckedAddrCastInst, AssignDirect)
+CONSTANT_TRANSLATION(UncheckedOwnershipConversionInst, AssignDirect)
+CONSTANT_TRANSLATION(IndexRawPointerInst, AssignDirect)
+CONSTANT_TRANSLATION(MarkDependenceAddrInst, AssignDirect)
+CONSTANT_TRANSLATION(ImplicitActorToOpaqueIsolationCastInst, AssignDirect)
 
-CONSTANT_TRANSLATION(InitExistentialMetatypeInst, Assign)
-CONSTANT_TRANSLATION(OpenExistentialMetatypeInst, Assign)
-CONSTANT_TRANSLATION(ObjCToThickMetatypeInst, Assign)
-CONSTANT_TRANSLATION(ValueMetatypeInst, Assign)
-CONSTANT_TRANSLATION(ExistentialMetatypeInst, Assign)
+CONSTANT_TRANSLATION(InitExistentialMetatypeInst, AssignDirect)
+CONSTANT_TRANSLATION(OpenExistentialMetatypeInst, AssignDirect)
+CONSTANT_TRANSLATION(ObjCToThickMetatypeInst, AssignDirect)
+CONSTANT_TRANSLATION(ValueMetatypeInst, AssignDirect)
+CONSTANT_TRANSLATION(ExistentialMetatypeInst, AssignDirect)
 
 // These are used by SIL to aggregate values together in a gep like way. We
 // want to look at uses of structs, not the struct uses itself. So just
 // propagate.
-CONSTANT_TRANSLATION(ObjectInst, Assign)
-CONSTANT_TRANSLATION(StructInst, Assign)
-CONSTANT_TRANSLATION(TupleInst, Assign)
+CONSTANT_TRANSLATION(ObjectInst, AssignDirect)
+CONSTANT_TRANSLATION(StructInst, AssignDirect)
+CONSTANT_TRANSLATION(TupleInst, AssignDirect)
+CONSTANT_TRANSLATION(SelectEnumAddrInst, AssignDirect)
+CONSTANT_TRANSLATION(SelectEnumInst, AssignDirect)
 
 //===---
 // Look Through
@@ -3459,18 +4237,19 @@ CONSTANT_TRANSLATION(TupleInst, Assign)
 // underlying region.
 CONSTANT_TRANSLATION(BeginAccessInst, LookThrough)
 CONSTANT_TRANSLATION(BorrowedFromInst, LookThrough)
-CONSTANT_TRANSLATION(BeginDeallocRefInst, LookThrough)
 CONSTANT_TRANSLATION(BridgeObjectToRefInst, LookThrough)
 CONSTANT_TRANSLATION(CopyValueInst, LookThrough)
 CONSTANT_TRANSLATION(ExplicitCopyValueInst, LookThrough)
 CONSTANT_TRANSLATION(EndCOWMutationInst, LookThrough)
 CONSTANT_TRANSLATION(EndCOWMutationAddrInst, Ignored)
+CONSTANT_TRANSLATION(EndFormalScopeInst, Ignored)
 CONSTANT_TRANSLATION(ProjectBoxInst, LookThrough)
 CONSTANT_TRANSLATION(EndInitLetRefInst, LookThrough)
 CONSTANT_TRANSLATION(InitEnumDataAddrInst, LookThrough)
 CONSTANT_TRANSLATION(OpenExistentialAddrInst, LookThrough)
 CONSTANT_TRANSLATION(UncheckedRefCastInst, LookThrough)
 CONSTANT_TRANSLATION(UpcastInst, LookThrough)
+CONSTANT_TRANSLATION(ValueToAddressInst, LookThrough)
 CONSTANT_TRANSLATION(MarkUnresolvedNonCopyableValueInst, LookThrough)
 CONSTANT_TRANSLATION(MarkUnresolvedReferenceBindingInst, LookThrough)
 CONSTANT_TRANSLATION(CopyableToMoveOnlyWrapperValueInst, LookThrough)
@@ -3497,10 +4276,12 @@ CONSTANT_TRANSLATION(StrongCopyUnmanagedValueInst, LookThrough)
 CONSTANT_TRANSLATION(RefToUnmanagedInst, LookThrough)
 CONSTANT_TRANSLATION(UnmanagedToRefInst, LookThrough)
 CONSTANT_TRANSLATION(UncheckedEnumDataInst, LookThrough)
-CONSTANT_TRANSLATION(TupleElementAddrInst, LookThrough)
-CONSTANT_TRANSLATION(StructElementAddrInst, LookThrough)
 CONSTANT_TRANSLATION(VectorBaseAddrInst, LookThrough)
-CONSTANT_TRANSLATION(UncheckedTakeEnumDataAddrInst, LookThrough)
+CONSTANT_TRANSLATION(MakeBorrowInst, LookThrough)
+CONSTANT_TRANSLATION(DereferenceBorrowInst, LookThrough)
+CONSTANT_TRANSLATION(MakeAddrBorrowInst, LookThrough)
+CONSTANT_TRANSLATION(DereferenceAddrBorrowInst, LookThrough)
+CONSTANT_TRANSLATION(DereferenceBorrowAddrInst, LookThrough)
 
 //===---
 // Store
@@ -3512,12 +4293,20 @@ CONSTANT_TRANSLATION(UncheckedTakeEnumDataAddrInst, LookThrough)
 // the src value and tgt addr
 CONSTANT_TRANSLATION(CopyAddrInst, Store)
 CONSTANT_TRANSLATION(ExplicitCopyAddrInst, Store)
+// `assign` is ordinarily lowered away by DI before this pass but
+// non-escaping noncopyable closure and `async let` bodies require analysis
+// (when a noncopyable closure is formed or called, and at the `await` for
+// `async let`) to determine which captures are sent and that can happen
+// before DI run on the closure and so `assign` has to be treated as a
+// `store`.
+CONSTANT_TRANSLATION(AssignInst, Store)
 CONSTANT_TRANSLATION(StoreInst, Store)
 CONSTANT_TRANSLATION(StoreWeakInst, Store)
 CONSTANT_TRANSLATION(MarkUnresolvedMoveAddrInst, Store)
 CONSTANT_TRANSLATION(UncheckedRefCastAddrInst, Store)
 CONSTANT_TRANSLATION(UnconditionalCheckedCastAddrInst, Store)
 CONSTANT_TRANSLATION(StoreUnownedInst, Store)
+CONSTANT_TRANSLATION(InitBorrowAddrInst, Store)
 
 //===---
 // Ignored
@@ -3542,11 +4331,11 @@ CONSTANT_TRANSLATION(EndAccessInst, Ignored)
 CONSTANT_TRANSLATION(EndBorrowInst, Ignored)
 CONSTANT_TRANSLATION(EndLifetimeInst, Ignored)
 CONSTANT_TRANSLATION(ExtendLifetimeInst, Ignored)
+CONSTANT_TRANSLATION(DiagnoseInst, Ignored)
 CONSTANT_TRANSLATION(EndUnpairedAccessInst, Ignored)
 CONSTANT_TRANSLATION(HopToExecutorInst, Ignored)
 CONSTANT_TRANSLATION(InjectEnumAddrInst, Ignored)
 CONSTANT_TRANSLATION(DestroyNotEscapedClosureInst, Ignored)
-CONSTANT_TRANSLATION(EndApplyInst, Ignored)
 CONSTANT_TRANSLATION(AbortApplyInst, Ignored)
 CONSTANT_TRANSLATION(DebugStepInst, Ignored)
 CONSTANT_TRANSLATION(IncrementProfilerCounterInst, Ignored)
@@ -3591,7 +4380,6 @@ CONSTANT_TRANSLATION(YieldInst, Require)
 // Terminators that act as phis.
 CONSTANT_TRANSLATION(BranchInst, TerminatorPhi)
 CONSTANT_TRANSLATION(CondBranchInst, TerminatorPhi)
-CONSTANT_TRANSLATION(CheckedCastBranchInst, TerminatorPhi)
 CONSTANT_TRANSLATION(DynamicMethodBranchInst, TerminatorPhi)
 
 // Function exiting terminators.
@@ -3636,8 +4424,8 @@ CONSTANT_TRANSLATION(FunctionExtractIsolationInst, Require)
 // of Sendable, we actually do not have any way to truly test them. These are
 // just hypothetical assignments so we are complete.
 CONSTANT_TRANSLATION(AllocExistentialBoxInst, AssignFresh)
-CONSTANT_TRANSLATION(ProjectExistentialBoxInst, Assign)
-CONSTANT_TRANSLATION(OpenExistentialBoxValueInst, Assign)
+CONSTANT_TRANSLATION(ProjectExistentialBoxInst, AssignDirect)
+CONSTANT_TRANSLATION(OpenExistentialBoxValueInst, AssignDirect)
 CONSTANT_TRANSLATION(DeallocExistentialBoxInst, Ignored)
 
 //===---
@@ -3647,8 +4435,8 @@ CONSTANT_TRANSLATION(DeallocExistentialBoxInst, Ignored)
 CONSTANT_TRANSLATION(DifferentiabilityWitnessFunctionInst, AssignFresh)
 CONSTANT_TRANSLATION(DifferentiableFunctionExtractInst, LookThrough)
 CONSTANT_TRANSLATION(LinearFunctionExtractInst, LookThrough)
-CONSTANT_TRANSLATION(LinearFunctionInst, Assign)
-CONSTANT_TRANSLATION(DifferentiableFunctionInst, Assign)
+CONSTANT_TRANSLATION(LinearFunctionInst, AssignDirect)
+CONSTANT_TRANSLATION(DifferentiableFunctionInst, AssignDirect)
 
 //===---
 // Packs
@@ -3669,6 +4457,8 @@ CONSTANT_TRANSLATION(ApplyInst, Apply)
 CONSTANT_TRANSLATION(BeginApplyInst, Apply)
 CONSTANT_TRANSLATION(BuiltinInst, Apply)
 CONSTANT_TRANSLATION(TryApplyInst, Apply)
+CONSTANT_TRANSLATION(EndApplyInst, Apply)
+CONSTANT_TRANSLATION(TryBeginApplyInst, Apply)
 
 //===---
 // Asserting
@@ -3691,9 +4481,7 @@ CONSTANT_TRANSLATION(UnownedRetainInst, Asserting)
 CONSTANT_TRANSLATION(AllocPackMetadataInst, Asserting)
 CONSTANT_TRANSLATION(DeallocPackMetadataInst, Asserting)
 
-// All of these instructions should be removed by DI which runs before us in the
-// pass pipeline.
-CONSTANT_TRANSLATION(AssignInst, Asserting)
+// This should be removed by DI which runs before us in the pass pipeline.
 CONSTANT_TRANSLATION(AssignOrInitInst, Asserting)
 
 // We should never hit this since it can only appear as a final instruction in a
@@ -3704,7 +4492,7 @@ CONSTANT_TRANSLATION(VectorInst, Asserting)
 
 #define IGNORE_IF_SENDABLE_RESULT_ASSIGN_OTHERWISE(INST)                       \
   TranslationSemantics PartitionOpTranslator::visit##INST(INST *inst) {        \
-    return TranslationSemantics::Assign;                                       \
+    return TranslationSemantics::AssignDirect;                                 \
   }
 
 IGNORE_IF_SENDABLE_RESULT_ASSIGN_OTHERWISE(TupleExtractInst)
@@ -3721,8 +4509,8 @@ IGNORE_IF_SENDABLE_RESULT_ASSIGN_OTHERWISE(StructExtractInst)
   TranslationSemantics PartitionOpTranslator::visit##INST(INST *cast) {        \
     assert(isLookThroughIfOperandAndResultNonSendable(cast) && "Out of sync"); \
     bool isOperandNonSendable =                                                \
-        isNonSendableType(cast->getOperand()->getType());                      \
-    bool isResultNonSendable = isNonSendableType(cast->getType());             \
+        SILIsolationInfo::isNonSendable(cast->getOperand());                   \
+    bool isResultNonSendable = SILIsolationInfo::isNonSendable(cast);          \
                                                                                \
     if (isOperandNonSendable) {                                                \
       if (isResultNonSendable) {                                               \
@@ -3755,6 +4543,98 @@ LOOKTHROUGH_IF_NONSENDABLE_RESULT_AND_OPERAND(ConvertFunctionInst)
 #undef LOOKTHROUGH_IF_NONSENDABLE_RESULT_AND_OPERAND
 
 //===---
+// Structured Projections
+//
+
+TranslationSemantics
+PartitionOpTranslator::visitProjection(SingleValueInstruction *proj) {
+  assert(proj->getNumOperands() == 1);
+  bool isOperandNonSendable =
+      SILIsolationInfo::isNonSendable(proj->getOperand(0));
+  bool isResultNonSendable = SILIsolationInfo::isNonSendable(proj);
+
+  // If our operand is non-Sendable...
+  if (isOperandNonSendable) {
+    // And our result is non-Sendable... we are just lookthrough.
+    if (isResultNonSendable) {
+      return TranslationSemantics::LookThrough;
+    }
+
+    // If our result is Sendable, we know that we can ignore this extraction as
+    // long as we can prove that the field containing the Sendable value in the
+    // non-Sendable parent type can never be written to. If it can never be
+    // written to, then it can never be written to concurrently meaning that we
+    // can avoid needing to require our operand and can just ignore this use. If
+    // the field could be written to, then we need to require the operand to
+    // make sure we have not escaped into another isolation domain.
+    AddressBaseComputingVisitor visitor;
+    (void)visitor.compute(proj);
+    if (visitor.immutablePrefixProjectionPathState ==
+        AddressBaseComputingVisitor::ImmutablePrefixProjectionPathState::
+            KnownImmutable)
+      return TranslationSemantics::Ignored;
+
+    // Otherwise, we need to conservatively assume that our operand /could/ be
+    // written to concurrently so we need to perform a sendable mutable base
+    // require. This is different from a normal require since passing ::Require
+    // would normally just require the non-Sendable operand. We want to actually
+    // require our Sendable result so that when we require, we require of
+    // mutable base of sendable value instead.
+    translateSILRequire(proj);
+    return TranslationSemantics::Special;
+  }
+
+  // We always use assign fresh here regardless of whether or not a
+  // type is sendable.
+  //
+  // DISCUSSION: Since the typechecker is lazy, if there is a bug
+  // that causes us to not look up enough type information it is
+  // possible for a type to move from being Sendable to being
+  // non-Sendable. For example, we could call isNonSendableType and
+  // get that the type is non-Sendable, but as a result of calling
+  // that API, the type checker could get more information that the
+  // next time we call isNonSendableType, we will get that the type
+  // is non-Sendable.
+  return TranslationSemantics::AssignFresh;
+}
+
+#ifdef EMIT_PROJECTION
+#error "EMIT_PROJECTION already defined"
+#endif
+
+#define EMIT_PROJECTION(INST)                                                  \
+  TranslationSemantics PartitionOpTranslator::visit##INST(INST *proj) {        \
+    return visitProjection(proj);                                              \
+  }
+
+EMIT_PROJECTION(StructElementAddrInst)
+EMIT_PROJECTION(TupleElementAddrInst)
+EMIT_PROJECTION(UncheckedTakeEnumDataAddrInst)
+EMIT_PROJECTION(UncheckedInPlaceEnumDataAddrInst)
+
+#undef EMIT_PROJECTION
+
+TranslationSemantics
+PartitionOpTranslator::visitUncheckedBorrowEnumDataAddrInst(
+    UncheckedBorrowEnumDataAddrInst *proj) {
+  // The scratch operand is reachable only through the result.
+  // That's why we only check the enum operand.
+  SILValue enumAddr = proj->getEnum();
+
+  // If the payload is Sendable but the enum is not, require the enum.
+  if (SILIsolationInfo::isNonSendable(enumAddr) &&
+      !SILIsolationInfo::isNonSendable(proj)) {
+    translateSILRequire(proj);
+    return TranslationSemantics::Special;
+  }
+
+  // Otherwise, look through to the enum. If the enum is Sendable, the payload
+  // gets a fresh region.
+  translateSILLookThrough(SILValue(proj), enumAddr);
+  return TranslationSemantics::Special;
+}
+
+//===---
 // Custom Handling
 //
 
@@ -3785,13 +4665,14 @@ PartitionOpTranslator::visitStoreBorrowInst(StoreBorrowInst *sbi) {
   // per field basis to allow for us to assign.
   if (nonSendableDest.value().value.isNoAlias() &&
       !isProjectedFromAggregate(destValue)) {
-    translateSILMultiAssign(sbi->getResults(),
+    translateSILMultiAssign(sbi->getResults(), ArrayRef<Operand *>(),
                             makeOperandRefRange(sbi->getAllOperands()),
-                            SILIsolationInfo(), false /*require src*/);
+                            RegionMergeReason::Assign, SILIsolationInfo(),
+                            false /*require src*/);
   } else {
     // Stores to possibly aliased storage must be treated as merges.
     translateSILMerge(destValue, &sbi->getAllOperands()[StoreBorrowInst::Src],
-                      false /*require src*/);
+                      false /*require src*/, RegionMergeReason::Assign);
   }
 
   return TranslationSemantics::Special;
@@ -3802,7 +4683,7 @@ PartitionOpTranslator::visitAllocStackInst(AllocStackInst *asi) {
   // Before we do anything, see if asi is Sendable or if it is non-Sendable,
   // that it is from a var decl. In both cases, we can just return assign fresh
   // and exit early.
-  if (!SILIsolationInfo::isNonSendableType(asi) || asi->isFromVarDecl())
+  if (!SILIsolationInfo::isNonSendable(asi) || asi->isFromVarDecl())
     return TranslationSemantics::AssignFresh;
 
   // Ok at this point we know that our value is a non-Sendable temporary.
@@ -3825,21 +4706,21 @@ PartitionOpTranslator::visitAllocStackInst(AllocStackInst *asi) {
 
   // NOTE: To prevent an additional reinitialization by the canned AssignFresh
   // code, we do our own assign fresh and return special.
-  builder.addAssignFresh(v->first.getRepresentative().getValue());
+  builder.addAssignFresh(v->first);
   return TranslationSemantics::Special;
 }
 
 TranslationSemantics
 PartitionOpTranslator::visitMoveValueInst(MoveValueInst *mvi) {
   if (mvi->isFromVarDecl())
-    return TranslationSemantics::Assign;
+    return TranslationSemantics::AssignDirect;
   return TranslationSemantics::LookThrough;
 }
 
 TranslationSemantics
 PartitionOpTranslator::visitBeginBorrowInst(BeginBorrowInst *bbi) {
   if (bbi->isFromVarDecl())
-    return TranslationSemantics::Assign;
+    return TranslationSemantics::AssignDirect;
   return TranslationSemantics::LookThrough;
 }
 
@@ -3855,7 +4736,7 @@ PartitionOpTranslator::visitBeginBorrowInst(BeginBorrowInst *bbi) {
 /// the address so that if we have a load from a non-Sendable base, we properly
 /// require the base.
 TranslationSemantics PartitionOpTranslator::visitLoadInst(LoadInst *li) {
-  if (SILIsolationInfo::isSendableType(li->getOperand())) {
+  if (SILIsolationInfo::isSendable(li->getOperand())) {
     translateSILRequire(li->getOperand());
   }
 
@@ -3875,8 +4756,8 @@ TranslationSemantics PartitionOpTranslator::visitLoadInst(LoadInst *li) {
 /// require the base.
 TranslationSemantics
 PartitionOpTranslator::visitLoadBorrowInst(LoadBorrowInst *lbi) {
-  if (SILIsolationInfo::isSendableType(lbi->getOperand())) {
-    translateSILRequire(lbi->getOperand());
+  if (SILIsolationInfo::isSendable(lbi->getAddress())) {
+    translateSILRequire(lbi->getAddress());
   }
 
   return TranslationSemantics::Special;
@@ -3908,28 +4789,28 @@ PartitionOpTranslator::visitRefToBridgeObjectInst(RefToBridgeObjectInst *r) {
 
 TranslationSemantics
 PartitionOpTranslator::visitPackElementGetInst(PackElementGetInst *r) {
-  if (!isNonSendableType(r->getType()))
+  if (!SILIsolationInfo::isNonSendable(r))
     return TranslationSemantics::Require;
-  translateSILAssign(SILValue(r), r->getPackOperand());
+  translateSILAssignDirect(SILValue(r), r->getPackOperand());
   return TranslationSemantics::Special;
 }
 
 TranslationSemantics PartitionOpTranslator::visitTuplePackElementAddrInst(
     TuplePackElementAddrInst *r) {
-  if (!isNonSendableType(r->getType())) {
+  if (!SILIsolationInfo::isNonSendable(r)) {
     translateSILRequire(r->getTuple());
   } else {
-    translateSILAssign(SILValue(r), r->getTupleOperand());
+    translateSILAssignDirect(SILValue(r), r->getTupleOperand());
   }
   return TranslationSemantics::Special;
 }
 
 TranslationSemantics
 PartitionOpTranslator::visitTuplePackExtractInst(TuplePackExtractInst *r) {
-  if (!isNonSendableType(r->getType())) {
+  if (!SILIsolationInfo::isNonSendable(r)) {
     translateSILRequire(r->getTuple());
   } else {
-    translateSILAssign(SILValue(r), r->getTupleOperand());
+    translateSILAssignDirect(SILValue(r), r->getTupleOperand());
   }
   return TranslationSemantics::Special;
 }
@@ -3937,7 +4818,7 @@ PartitionOpTranslator::visitTuplePackExtractInst(TuplePackExtractInst *r) {
 TranslationSemantics
 PartitionOpTranslator::visitPackElementSetInst(PackElementSetInst *r) {
   // If the value we are storing is sendable, treat this as a require.
-  if (!isNonSendableType(r->getValue()->getType())) {
+  if (!SILIsolationInfo::isNonSendable(r->getValue())) {
     return TranslationSemantics::Require;
   }
 
@@ -3953,7 +4834,7 @@ PartitionOpTranslator::visitRawPointerToRefInst(RawPointerToRefInst *r) {
   //
   // NOTE: From RBI perspective, RawPointer is non-Sendable, so this is really
   // just look through if operand and result non-Sendable.
-  if (isNonSendableType(r->getType()))
+  if (SILIsolationInfo::isNonSendable(r))
     return TranslationSemantics::LookThrough;
 
   // Otherwise to be conservative, we need to treat this as a require.
@@ -3968,7 +4849,7 @@ PartitionOpTranslator::visitRefToRawPointerInst(RefToRawPointerInst *r) {
   //
   // NOTE: From RBI perspective, RawPointer is non-Sendable, so this is really
   // just look through if operand and result non-Sendable.
-  if (isNonSendableType(r->getOperand()->getType()))
+  if (SILIsolationInfo::isNonSendable(r->getOperand()))
     return TranslationSemantics::LookThrough;
 
   // Otherwise to be conservative, we need to treat the raw pointer as a fresh
@@ -3984,19 +4865,28 @@ PartitionOpTranslator::visitMarkDependenceInst(MarkDependenceInst *mdi) {
   return TranslationSemantics::Special;
 }
 
+TranslationSemantics
+PartitionOpTranslator::visitBeginDeallocRefInst(BeginDeallocRefInst *bdr) {
+  assert(isStaticallyLookThroughInst(bdr) && "Out of sync");
+  translateSILLookThrough(SILValue(bdr), bdr->getReference());
+  translateSILRequire(bdr->getAllocation());
+  return TranslationSemantics::Special;
+}
+
 TranslationSemantics PartitionOpTranslator::visitMergeIsolationRegionInst(
     MergeIsolationRegionInst *mir) {
   // But we want to require and merge the base into the result.
-  translateSILMerge(mir->getAllOperands(), true /*require operands*/);
+  translateSILMerge(mir->getAllOperands(), true /*require operands*/,
+                    RegionMergeReason::Assign);
   return TranslationSemantics::Special;
 }
 
 TranslationSemantics
 PartitionOpTranslator::visitPointerToAddressInst(PointerToAddressInst *ptai) {
-  if (!isNonSendableType(ptai->getType())) {
+  if (!SILIsolationInfo::isNonSendable(ptai)) {
     return TranslationSemantics::Require;
   }
-  return TranslationSemantics::Assign;
+  return TranslationSemantics::AssignDirect;
 }
 
 TranslationSemantics PartitionOpTranslator::visitUnconditionalCheckedCastInst(
@@ -4010,7 +4900,7 @@ TranslationSemantics PartitionOpTranslator::visitUnconditionalCheckedCastInst(
   }
 
   assert(!isStaticallyLookThroughInst(ucci) && "Out of sync");
-  return TranslationSemantics::Assign;
+  return TranslationSemantics::AssignDirect;
 }
 
 // RefElementAddrInst is not considered to be a lookThrough since we want to
@@ -4021,8 +4911,8 @@ TranslationSemantics PartitionOpTranslator::visitUnconditionalCheckedCastInst(
 // ref_element_addr to be merged into.
 TranslationSemantics
 PartitionOpTranslator::visitRefElementAddrInst(RefElementAddrInst *reai) {
-  // If our field is a NonSendableType...
-  if (!isNonSendableType(reai->getType())) {
+  // If our field is a Sendable type.
+  if (SILIsolationInfo::isSendable(reai)) {
     // And the field is a let... then ignore it. We know that we cannot race on
     // any writes to the field.
     if (reai->getField()->isLet()) {
@@ -4036,13 +4926,39 @@ PartitionOpTranslator::visitRefElementAddrInst(RefElementAddrInst *reai) {
     return TranslationSemantics::Require;
   }
 
-  return TranslationSemantics::Assign;
+  // Ok, our field is non-Sendable.
+
+  // See if our field has a specific isolation and our parent doesn't match that
+  // explicitly. In such a case, we need to do the following:
+  //
+  // 1. Require the operand.
+  // 2. AssignFresh the field.
+  //
+  // The reason why this is safe is that The field will be isolated to whatever
+  // actor isolation it has at the AST level. So any time we escape it or send
+  // it, we will properly get an error. Any other ref_element_addr to the same
+  // field will be a different region, but that doesn't matter since they all
+  // will still be isolated ot the same actor isolation meaning merges will not
+  // cause problems.
+  if (auto fieldIsolation = SILIsolationInfo::get(reai);
+      fieldIsolation && fieldIsolation.isActorIsolated()) {
+    if (auto parentIsolation = SILIsolationInfo::get(reai->getOperand());
+        !parentIsolation || !parentIsolation.hasSameIsolation(fieldIsolation)) {
+      // Require the Operand.
+      translateSILRequire(reai->getOperand());
+      translateSILAssignFresh(reai);
+      return TranslationSemantics::Special;
+    }
+  }
+
+  // Otherwise, we want to treat it as an assign direct.
+  return TranslationSemantics::AssignDirect;
 }
 
 TranslationSemantics
 PartitionOpTranslator::visitRefTailAddrInst(RefTailAddrInst *reai) {
   // If our trailing type is Sendable...
-  if (!isNonSendableType(reai->getType())) {
+  if (!SILIsolationInfo::isNonSendable(reai)) {
     // And our ref_tail_addr is immutable... we can ignore the access since we
     // cannot race against a write to any of these fields.
     if (reai->isImmutable()) {
@@ -4058,7 +4974,7 @@ PartitionOpTranslator::visitRefTailAddrInst(RefTailAddrInst *reai) {
 
   // If we have a NonSendable type, treat the address as a separate Element from
   // our base value.
-  return TranslationSemantics::Assign;
+  return TranslationSemantics::AssignDirect;
 }
 
 /// Enum inst is handled specially since if it does not have an argument,
@@ -4066,19 +4982,7 @@ PartitionOpTranslator::visitRefTailAddrInst(RefTailAddrInst *reai) {
 TranslationSemantics PartitionOpTranslator::visitEnumInst(EnumInst *ei) {
   if (ei->getNumOperands() == 0)
     return TranslationSemantics::AssignFresh;
-  return TranslationSemantics::Assign;
-}
-
-TranslationSemantics
-PartitionOpTranslator::visitSelectEnumAddrInst(SelectEnumAddrInst *inst) {
-  translateSILSelectEnum(inst);
-  return TranslationSemantics::Special;
-}
-
-TranslationSemantics
-PartitionOpTranslator::visitSelectEnumInst(SelectEnumInst *inst) {
-  translateSILSelectEnum(inst);
-  return TranslationSemantics::Special;
+  return TranslationSemantics::AssignDirect;
 }
 
 TranslationSemantics
@@ -4100,16 +5004,69 @@ PartitionOpTranslator::visitPartialApplyInst(PartialApplyInst *pai) {
 }
 
 TranslationSemantics
+PartitionOpTranslator::visitInitExistentialAddrInst(
+    InitExistentialAddrInst *ieai) {
+  // If the formal concrete type involves an opened archetype, the conformance
+  // is abstract — derived from an existing existential that was already
+  // validated at its formation site. SE-0470's dependent conformance rule
+  // guarantees the associated conformance can never be more isolated than the
+  // parent, so no new isolated-conformance region should be introduced.
+  //
+  // Instead, merge the result into the region of the opened existential (the
+  // type-dependent operand) along with the primary operand (the existential
+  // buffer), without passing a conformance isolation override.
+  if (ieai->getFormalConcreteType()->hasOpenedExistential()) {
+    translateSILMultiAssign(
+        ieai->getResults(),
+        ArrayRef<Operand *>(),
+        makeOperandRefRange(ieai->getAllOperands()),
+        RegionMergeReason::Assign);
+    return TranslationSemantics::Special;
+  }
+  return TranslationSemantics::AssignDirect;
+}
+
+TranslationSemantics
 PartitionOpTranslator::visitInitExistentialValueInst(InitExistentialValueInst *ievi) {
   if (isStaticallyLookThroughInst(ievi))
     return TranslationSemantics::LookThrough;
 
-  return TranslationSemantics::Assign;
+  if (ievi->getFormalConcreteType()->hasOpenedExistential()) {
+    translateSILMultiAssign(
+        ievi->getResults(),
+        ArrayRef<Operand *>(),
+        makeOperandRefRange(ievi->getAllOperands()),
+        RegionMergeReason::Assign);
+    return TranslationSemantics::Special;
+  }
+
+  return TranslationSemantics::AssignDirect;
+}
+
+TranslationSemantics
+PartitionOpTranslator::visitInitExistentialRefInst(
+    InitExistentialRefInst *ieri) {
+  if (ieri->getFormalConcreteType()->hasOpenedExistential()) {
+    translateSILMultiAssign(
+        ieri->getResults(),
+        ArrayRef<Operand *>(),
+        makeOperandRefRange(ieri->getAllOperands()),
+        RegionMergeReason::Assign);
+    return TranslationSemantics::Special;
+  }
+  return TranslationSemantics::AssignDirect;
 }
 
 TranslationSemantics PartitionOpTranslator::visitCheckedCastAddrBranchInst(
     CheckedCastAddrBranchInst *ccabi) {
   assert(ccabi->getSuccessBB()->getNumArguments() <= 1);
+
+  // A test_only cast has no destination operand.
+  // Only the source takes part, exactly as for checked_cast_br below.
+  if (!ccabi->hasDest()) {
+    translateSILRequire(ccabi->getSrc());
+    return TranslationSemantics::Special;
+  }
 
   // checked_cast_addr_br does not have any arguments in its resulting
   // block. We should just use a multi-assign on its operands.
@@ -4119,8 +5076,17 @@ TranslationSemantics PartitionOpTranslator::visitCheckedCastAddrBranchInst(
   // is. For now just keep the current behavior. It is more conservative,
   // but still correct.
   translateSILMultiAssign(ArrayRef<SILValue>(),
-                          makeOperandRefRange(ccabi->getAllOperands()),
+                          TinyPtrVector<Operand *>(&ccabi->getAllOperands()[1]),
+                          TinyPtrVector<Operand *>(&ccabi->getAllOperands()[0]),
+                          RegionMergeReason::Unknown,
                           SILIsolationInfo::getConformanceIsolation(ccabi));
+  return TranslationSemantics::Special;
+}
+
+TranslationSemantics PartitionOpTranslator::visitCheckedCastBranchInst(
+    CheckedCastBranchInst *ccabi) {
+  // Just require the operand. We perform merging/etc in the destination blocks.
+  translateSILRequire(ccabi->getOperand());
   return TranslationSemantics::Special;
 }
 
@@ -4258,13 +5224,18 @@ static bool canComputeRegionsForFunction(SILFunction *fn) {
   if (!fn->getASTContext().getProtocol(KnownProtocolKind::Sendable))
     return false;
 
+  // We do not check thunks. We only emit diagnostics for user created
+  // functions.
+  if (fn->isThunk())
+    return false;
+
   return true;
 }
 
 RegionAnalysisFunctionInfo::RegionAnalysisFunctionInfo(
     SILFunction *fn, PostOrderFunctionInfo *pofi)
     : allocator(), fn(fn), valueMap(fn), translator(), ptrSetFactory(allocator),
-      isolationHistoryFactory(allocator),
+      isolationHistoryFactory(allocator, shouldEmitIsolationHistoryFor(fn)),
       sendingOperandToStateMap(isolationHistoryFactory), blockStates(),
       pofi(pofi), solved(false), supportedFunction(true) {
   // Before we do anything, make sure that we support processing this function.
@@ -4275,8 +5246,8 @@ RegionAnalysisFunctionInfo::RegionAnalysisFunctionInfo(
     return;
   }
 
-  translator = new (allocator)
-      PartitionOpTranslator(fn, pofi, valueMap, isolationHistoryFactory);
+  translator = new (allocator) PartitionOpTranslator(
+      fn, pofi, valueMap, isolationHistoryFactory, ptrSetFactory);
   blockStates.emplace(fn, [this](SILBasicBlock *block) -> BlockPartitionState {
     return BlockPartitionState(block, *translator, ptrSetFactory,
                                isolationHistoryFactory,
@@ -4306,6 +5277,213 @@ bool RegionAnalysisFunctionInfo::isClosureCaptured(SILValue value,
                                                    Operand *op) {
   assert(supportedFunction && "Unsupported Function?!");
   return translator->isClosureCaptured(value, op->getUser());
+}
+
+namespace {
+
+/// A minimal evaluator used only to answer whole-function summary queries
+/// like RegionAnalysisFunctionInfo::wereValuesEverSent. It mirrors the real
+/// isolation/closure-capture callbacks used by SendNonSendable's
+/// DiagnosticEvaluator (so "sent" here matches what diagnostics would
+/// report, including elision), but never emits errors.
+struct SendQueryEvaluator final
+    : PartitionOpEvaluatorBaseImpl<SendQueryEvaluator> {
+  RegionAnalysisFunctionInfo *info;
+
+  SendQueryEvaluator(Partition &workingPartition,
+                     RegionAnalysisFunctionInfo *info,
+                     SendingOperandToStateMap &operandToStateMap)
+      : PartitionOpEvaluatorBaseImpl(
+            workingPartition, info->getOperandSetFactory(), operandToStateMap),
+        info(info) {}
+
+  void handleError(PartitionOpError &&error) const {}
+
+  bool isActorDerived(Element element) const {
+    return info->getValueMap().getIsolationRegion(element).isActorIsolated();
+  }
+
+  bool isTaskIsolatedDerived(Element element) const {
+    return info->getValueMap().getIsolationRegion(element).isTaskIsolated();
+  }
+
+  using Super::getIsolationRegionInfo;
+
+  SILIsolationInfo getIsolationRegionInfo(Element element) const {
+    return info->getValueMap().getIsolationRegion(element);
+  }
+
+  std::optional<Element> getElement(SILValue value) const {
+    auto trackableValue = info->getValueMap().getTrackableValue(value);
+    if (trackableValue.value.isSendable())
+      return {};
+    return trackableValue.value.getID();
+  }
+
+  SILValue getRepresentative(SILValue value) const {
+    return info->getValueMap()
+        .getTrackableValue(value)
+        .value.getRepresentative()
+        .maybeGetValue();
+  }
+
+  RepresentativeValue getRepresentativeValue(Element element) const {
+    return info->getValueMap().getRepresentativeValue(element);
+  }
+
+  bool isClosureCaptured(Element element, Operand *op) const {
+    auto value = info->getValueMap().maybeGetRepresentative(element);
+    if (!value)
+      return false;
+    return info->isClosureCaptured(value, op);
+  }
+};
+
+} // end anonymous namespace
+
+SentValues
+RegionAnalysisFunctionInfo::wereValuesEverSent(ArrayRef<SILValue> values,
+                                               SILIsolationInfo isolation) {
+  assert(supportedFunction && "Unsupported Function?!");
+  SentValues result(values.size());
+
+  // The cache is only valid for one isolation.
+  if (!sentValuesCacheIsolation ||
+      !sentValuesCacheIsolation->hasSameIsolation(isolation)) {
+    sentValuesCache.clear();
+    sentValuesCacheIsolation = isolation;
+  }
+
+  // First, use the answers that are already known, and find the elements of
+  // the values that need to be checked.
+  SmallVector<std::pair<unsigned, Element>, 4> pending;
+  for (auto [index, value] : llvm::enumerate(values)) {
+    if (auto iter = sentValuesCache.find(value);
+        iter != sentValuesCache.end()) {
+      if (iter->second != SentValueKind::NotSent)
+        result.markSent(index,
+                        iter->second == SentValueKind::SentOutsideIsolation);
+      continue;
+    }
+
+    auto trackableValue = getValueMap().getTrackableValue(value);
+    if (trackableValue.value.isSendable()) {
+      sentValuesCache[value] = SentValueKind::NotSent;
+      continue;
+    }
+    pending.push_back({unsigned(index), trackableValue.value.getID()});
+  }
+  if (pending.empty())
+    return result;
+
+  // A value that the function hands back to its caller through a `sending`
+  // indirect result is sent as well. A `sending` direct result is sent by the
+  // return itself, and an `inout sending` parameter is checked by the
+  // InOutSendingAtFunctionExit operations.
+  SmallVector<Element, 2> sendingIndirectResultElts;
+  for (auto *arg : fn->getIndirectResults()) {
+    if (!cast<SILFunctionArgument>(arg)->isSending())
+      continue;
+    auto argValue = getValueMap().getTrackableValue(arg);
+    if (!argValue.value.isSendable())
+      sendingIndirectResultElts.push_back(argValue.value.getID());
+  }
+
+  // Returns true if \p op sends its value anywhere other than to a region with
+  // \p isolation.
+  auto isSentOutsideIsolation = [&](Operand *op) {
+    if (!isolation.hasActorIsolation())
+      return true;
+
+    // The callee of a `sending` argument can send it anywhere.
+    if (auto fas = FullApplySite::isa(op->getUser())) {
+      if (fas.isSending(*op))
+        return true;
+    }
+
+    // So can the body of a noncopyable closure that sends a capture despite
+    // sharing the closure's isolation.
+    if (getSendingOperandToStateMap().get(op).sentDespiteMatchingIsolation)
+      return true;
+
+    return !SILIsolationInfo::get(op->getUser()).hasSameIsolation(isolation);
+  };
+
+  // The number of pending values that aren't known to be sent outside of
+  // isolation. Those values are known to be sent as well.
+  unsigned numUnknown = pending.size();
+  auto markSent = [&](unsigned index, bool outsideIsolation) {
+    if (outsideIsolation && !result.isSentOutsideIsolation(index))
+      --numUnknown;
+    result.markSent(index, outsideIsolation);
+  };
+
+  for (const auto &[block, blockState] : getRange()) {
+    if (!numUnknown)
+      break;
+    if (!blockState.getLiveness())
+      continue;
+
+    Partition workingPartition = blockState.getEntryPartition();
+    SendQueryEvaluator eval(workingPartition, this,
+                            getSendingOperandToStateMap());
+
+    // Marks the values in the region of \p outElt as sent.
+    auto markSentIfInRegionOf = [&](Element outElt) {
+      if (!workingPartition.isTrackingElement(outElt))
+        return;
+      for (auto [index, elt] : pending) {
+        if (workingPartition.isTrackingElement(elt) &&
+            workingPartition.areElementsInSameRegion(elt, outElt))
+          markSent(index, /*outsideIsolation=*/true);
+      }
+    };
+
+    for (auto &partitionOp : blockState.getPartitionOps()) {
+      eval.apply(partitionOp);
+      for (auto [index, elt] : pending) {
+        if (result.isSentOutsideIsolation(index))
+          continue;
+        // The operands that sent a region only change when a value is sent,
+        // or when the value's region becomes a sent region.
+        if (result.isSent(index) &&
+            partitionOp.getKind() != PartitionOpKind::Send)
+          continue;
+        auto *sentOperands = workingPartition.getSentOperandSet(elt);
+        if (!sentOperands)
+          continue;
+        markSent(index,
+                 llvm::any_of(sentOperands->data(), isSentOutsideIsolation));
+      }
+      // A value in the region of an `inout sending` parameter when the
+      // function exits is handed back to the caller.
+      if (partitionOp.getKind() == PartitionOpKind::InOutSendingAtFunctionExit)
+        markSentIfInRegionOf(partitionOp.getOpArg1());
+    }
+
+    // A value that the function merges into an actor's region is sent as
+    // well, since the actor can use it after the function returns.
+    for (auto [index, elt] : pending) {
+      if (result.isSentOutsideIsolation(index) ||
+          !workingPartition.isTrackingElement(elt))
+        continue;
+      auto regionInfo =
+          eval.getIsolationRegionInfo(workingPartition.getRegion(elt));
+      if (regionInfo && regionInfo->isActorIsolated() &&
+          !regionInfo->isUnsafeNonIsolated())
+        markSent(index, !isolation.hasActorIsolation() ||
+                            !regionInfo->hasSameIsolation(isolation));
+    }
+
+    if (!block.getTerminator()->isFunctionExiting())
+      continue;
+    for (auto outElt : sendingIndirectResultElts)
+      markSentIfInRegionOf(outElt);
+  }
+
+  for (auto [index, elt] : pending)
+    sentValuesCache[values[index]] = result[index];
+  return result;
 }
 
 void RegionAnalysisFunctionInfo::runDataflow() {
@@ -4351,8 +5529,8 @@ void RegionAnalysisFunctionInfo::runDataflow() {
         REGIONBASEDISOLATION_LOG(
             llvm::dbgs() << "    Pred. bb" << predBlock->getDebugID() << ": ";
             predState.exitPartition.print(llvm::dbgs()));
-        newEntryPartition =
-            Partition::join(newEntryPartition, predState.exitPartition);
+        newEntryPartition = Partition::join(newEntryPartition,
+                                            predState.exitPartition, predBlock);
       }
 
       // Update the entry partition. We need to still try to
@@ -4405,4 +5583,59 @@ static FunctionTest
                               llvm::outs() << '\n';
                             });
 
+// Arguments:
+// - SILInstruction: the instruction that we are lowering.
+// Dumps:
+// - The inferred isolation.
+static FunctionTest PartitionOpsTest(
+    "sil_regionanalysis_partitionoptranslation",
+    [](auto &function, auto &arguments, auto &test) {
+      llvm::BumpPtrAllocator allocator;
+      IsolationHistory::Factory historyFactory(allocator, /*enabled=*/true);
+      SendingOperandSetFactory ptrSetFactory(allocator);
+      RegionAnalysisValueMap valueMap(&function);
+      PartitionOpTranslator translator(
+          &function,
+          test.template getAnalysis<PostOrderAnalysis>()->get(&function),
+          valueMap, historyFactory, ptrSetFactory);
+
+      auto *valueInst = arguments.takeInstruction();
+      assert(valueInst);
+      std::vector<PartitionOp> blockPartitionOps;
+      getPartitionOpsForInstruction(&translator, valueInst, blockPartitionOps);
+      // First dump the value map.
+      valueMap.print(llvm::outs());
+      // Then dump the instructions.
+      for (auto &partitionOp : blockPartitionOps) {
+        partitionOp.print(llvm::outs());
+      }
+    });
+
+// Arguments:
+// - SILBasicBlock: the block that we are lowering.
+// Dumps:
+// - The inferred isolation.
+static FunctionTest PartitionOpsBlockLoweringTest(
+    "sil_regionanalysis_partitionoptranslation_block",
+    [](auto &function, auto &arguments, auto &test) {
+      llvm::BumpPtrAllocator allocator;
+      IsolationHistory::Factory historyFactory(allocator, /*enabled=*/true);
+      SendingOperandSetFactory ptrSetFactory(allocator);
+      RegionAnalysisValueMap valueMap(&function);
+      PartitionOpTranslator translator(
+          &function,
+          test.template getAnalysis<PostOrderAnalysis>()->get(&function),
+          valueMap, historyFactory, ptrSetFactory);
+
+      auto *blockInst = arguments.takeBlock();
+      assert(blockInst);
+      std::vector<PartitionOp> blockPartitionOps;
+      getPartitionOpsForBlock(&translator, blockInst, blockPartitionOps);
+      // First dump the value map.
+      valueMap.print(llvm::outs());
+      // Then dump the instructions.
+      for (auto &partitionOp : blockPartitionOps) {
+        partitionOp.print(llvm::outs());
+      }
+    });
 } // namespace swift::test

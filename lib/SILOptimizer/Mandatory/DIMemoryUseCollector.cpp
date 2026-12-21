@@ -13,8 +13,9 @@
 #define DEBUG_TYPE "definite-init"
 
 #include "DIMemoryUseCollector.h"
+#include "llvm/ADT/Statistic.h"
+
 #include "swift/AST/Expr.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/SIL/ApplySite.h"
 #include "swift/SIL/InstructionUtils.h"
 #include "swift/SIL/SILArgument.h"
@@ -22,11 +23,13 @@
 #include "swift/SIL/SILInstruction.h"
 #include "swift/SILOptimizer/Utils/DistributedActor.h"
 #include "llvm/ADT/StringExtras.h"
-#include "llvm/Support/Debug.h"
 #include "llvm/Support/SaveAndRestore.h"
 
 using namespace swift;
 using namespace ownership;
+
+STATISTIC(NumStructEltBaseScans,
+          "# of stored-property scans computing struct element base indices");
 
 //===----------------------------------------------------------------------===//
 //                                  Utility
@@ -34,6 +37,26 @@ using namespace ownership;
 
 static bool isVariableOrResult(MarkUninitializedInst *MUI) {
   return MUI->isVar() || MUI->isOut();
+}
+
+/// Under opaque values, an init accessor's epilog loads each local [out] slot
+/// and returns its value, either directly or as an element of a tuple.
+static bool isLoadForLocalOutReturn(LoadInst *LI) {
+  Operand *use = LI->getSingleUse();
+  if (!use)
+    return false;
+  SILInstruction *user = use->getUser();
+  if (isa<ReturnInst>(user))
+    return true;
+  if (auto *tuple = dyn_cast<TupleInst>(user)) {
+    Operand *tupleUse = tuple->getSingleUse();
+    if (!tupleUse)
+      return false;
+    SILInstruction *tupleUser = tupleUse->getUser();
+    if (isa<ReturnInst>(tupleUser))
+      return true;
+  }
+  return false;
 }
 
 static void gatherDestroysOfContainer(const DIMemoryObjectInfo &memoryInfo,
@@ -96,7 +119,7 @@ static unsigned getElementCountRec(TypeExpansionContext context,
   // for each of the tuple members.
   if (IsSelfOfNonDelegatingInitializer) {
     // Protocols never have a stored properties.
-    if (auto *NTD = T.getNominalOrBoundGenericNominal()) {
+    if (auto *NTD = T.getNominalDecl()) {
       unsigned NumElements = 0;
       for (auto *VD : NTD->getStoredProperties())
         NumElements += getElementCountRec(
@@ -128,11 +151,32 @@ computeMemorySILType(MarkUninitializedInst *MUI, SILValue Address) {
   if (!VDecl)
     return {MemorySILType, false};
 
-  return {MemorySILType, VDecl->isLet()};
+  return {MemorySILType, VDecl->isImmutable()};
+}
+
+static SingleValueInstruction *
+findUninitializedValue(MarkUninitializedInst *MemoryInst) {
+  SingleValueInstruction *inst = MemoryInst;
+  SILValue projectBoxUser = inst;
+
+  // Check for a project_box instruction (possibly via a borrow).
+  if (auto *bbi = projectBoxUser->getSingleUserOfType<BeginBorrowInst>()) {
+    projectBoxUser = bbi;
+  }
+  if (auto pbi = projectBoxUser->getSingleUserOfType<ProjectBoxInst>()) {
+    inst = pbi;
+  }
+
+  // Access move-only values through their marker.
+  if (auto mui = inst->getSingleUserOfType<MarkUnresolvedNonCopyableValueInst>()) {
+    inst = mui;
+  }
+
+  return inst;
 }
 
 DIMemoryObjectInfo::DIMemoryObjectInfo(MarkUninitializedInst *MI)
-    : MemoryInst(MI) {
+    : MemoryInst(MI), uninitializedValue(findUninitializedValue(MI)) {
   auto &Module = MI->getModule();
 
   SILValue Address = MemoryInst;
@@ -184,29 +228,8 @@ SILInstruction *DIMemoryObjectInfo::getFunctionEntryPoint() const {
   return &*getFunction().begin()->begin();
 }
 
-static SingleValueInstruction *
-getUninitializedValue(MarkUninitializedInst *MemoryInst) {
-  SingleValueInstruction *inst = MemoryInst;
-  SILValue projectBoxUser = inst;
-  
-  // Check for a project_box instruction (possibly via a borrow).
-  if (auto *bbi = projectBoxUser->getSingleUserOfType<BeginBorrowInst>()) {
-    projectBoxUser = bbi;
-  }
-  if (auto pbi = projectBoxUser->getSingleUserOfType<ProjectBoxInst>()) {
-    inst = pbi;
-  }
-
-  // Access move-only values through their marker.
-  if (auto mui = inst->getSingleUserOfType<MarkUnresolvedNonCopyableValueInst>()) {
-    inst = mui;
-  }
-
-  return inst;
-}
-
 SingleValueInstruction *DIMemoryObjectInfo::getUninitializedValue() const {
-  return ::getUninitializedValue(MemoryInst);
+  return uninitializedValue;
 }
 
 /// Given a symbolic element number, return the type of the element.
@@ -233,7 +256,7 @@ static SILType getElementTypeRec(TypeExpansionContext context,
   // Stored properties with tuple types are tracked with independent lifetimes
   // for each of the tuple members.
   if (IsSelfOfNonDelegatingInitializer) {
-    if (auto *NTD = T.getNominalOrBoundGenericNominal()) {
+    if (auto *NTD = T.getNominalDecl()) {
       bool HasStoredProperties = false;
       for (auto *VD : NTD->getStoredProperties()) {
         HasStoredProperties = true;
@@ -289,7 +312,7 @@ static void tryToResignIdentity(SILLocation loc, SILBuilder &B,
   if (var != nomDecl->getDistributedActorIDProperty())
     return;
 
-  emitResignIdentityCall(B, loc, cast<ClassDecl>(nomDecl),
+  emitResignIDCall(B, loc, cast<ClassDecl>(nomDecl),
                          actorInst, idRef);
 }
 
@@ -331,7 +354,7 @@ SILValue DIMemoryObjectInfo::emitElementAddressForDestroy(
     // classes.  Stored properties with tuple types are tracked with independent
     // lifetimes for each of the tuple members.
     if (IsSelf) {
-      if (auto *NTD = PointeeType.getNominalOrBoundGenericNominal()) {
+      if (auto *NTD = PointeeType.getNominalDecl()) {
         const bool IsDistributedActor = NTD->isDistributedActor();
         bool HasStoredProperties = false;
         for (auto *VD : NTD->getStoredProperties()) {
@@ -451,7 +474,7 @@ DIMemoryObjectInfo::getPathStringToElement(unsigned Element,
   // If this is indexing into a field of 'self', look it up.
   auto expansionContext = TypeExpansionContext(*MemoryInst->getFunction());
   if (isNonDelegatingInit() && !isDerivedClassSelfOnly()) {
-    if (auto *NTD = MemorySILType.getNominalOrBoundGenericNominal()) {
+    if (auto *NTD = MemorySILType.getNominalDecl()) {
       bool HasStoredProperty = false;
       for (auto *VD : NTD->getStoredProperties()) {
         HasStoredProperty = true;
@@ -510,7 +533,7 @@ bool DIMemoryObjectInfo::isElementLetProperty(unsigned Element) const {
   if (!isNonDelegatingInit())
     return IsLet;
 
-  auto NTD = MemorySILType.getNominalOrBoundGenericNominal();
+  auto NTD = MemorySILType.getNominalDecl();
 
   if (!NTD) {
     // Otherwise, we miscounted elements?
@@ -563,7 +586,7 @@ SingleValueInstruction *DIMemoryObjectInfo::findUninitializedSelfValue() const {
       // be some kind of `self` (root, delegating, derived etc.)
       // see \c MarkUninitializedInst::Kind for more details.
       if (!isVariableOrResult(MUI))
-        return ::getUninitializedValue(MUI);
+        return findUninitializedValue(MUI);
     }
   }
   return nullptr;
@@ -671,7 +694,7 @@ public:
 
     // If this is a delegating initializer, collect uses specially.
     if (IsSelfOfNonDelegatingInitializer &&
-        TheMemory.getASTType()->getClassOrBoundGenericClass() != nullptr) {
+        TheMemory.getASTType()->getClassDecl() != nullptr) {
       assert(!TheMemory.isDerivedClassSelfOnly() &&
              "Should have been handled outside of here");
       // If this is a class pointer, we need to look through ref_element_addrs.
@@ -778,6 +801,7 @@ void ElementUseCollector::collectStructElementUses(StructElementAddrInst *SEAI,
     if (SEAI->getField() == VD)
       break;
 
+    ++NumStructEltBaseScans;
     auto expansionContext = TypeExpansionContext(*SEAI->getFunction());
     auto FieldType = SEAI->getOperand()->getType().getFieldType(VD, Module, expansionContext);
     BaseEltNo += getElementCountRec(expansionContext, Module, FieldType, false);
@@ -850,6 +874,10 @@ void ElementUseCollector::collectUses(SILValue Pointer, unsigned BaseEltNo) {
 
     // Loads are a use of the value.
     if (isa<LoadInst>(User)) {
+      // Under opaque values, the epilog loads each local [out] slot
+      // to return it, which isn't a user-visible use of the property.
+      if (TheMemory.isOut() && isLoadForLocalOutReturn(cast<LoadInst>(User)))
+        continue;
       addElementUses(BaseEltNo, PointeeType, User, DIUseKind::Load);
       continue;
     }
@@ -1114,12 +1142,12 @@ void ElementUseCollector::collectUses(SILValue Pointer, unsigned BaseEltNo) {
       llvm_unreachable("bad access kind");
     }
 
-    // unchecked_take_enum_data_addr takes the address of the payload of an
+    // unchecked_*_enum_data_addr takes the address of the payload of an
     // optional, which could be used to update the payload. So, visit the
     // users of this instruction and ensure that there are no overwrites to an
     // immutable optional. Note that this special handling is for checking
     // immutability and is not for checking initialization before use.
-    if (auto *enumDataAddr = dyn_cast<UncheckedTakeEnumDataAddrInst>(User)) {
+    if (auto *enumDataAddr = dyn_cast<UncheckedEnumDataAddrInstBase>(User)) {
       // Keep track of the fact that we're inside of an enum. This informs our
       // recursion that tuple stores should not be treated as a partial
       // store. This is needed because if the enum has data it would be accessed
@@ -1215,8 +1243,7 @@ bool ElementUseCollector::addClosureElementUses(PartialApplyInst *pai,
   if (!VisitedClosures.insert(callee).second)
     return false;
 
-  unsigned argIndex = ApplySite(pai).getCalleeArgIndex(*argUse);
-  SILArgument *arg = callee->getArgument(argIndex);
+  SILArgument *arg = ApplySite(pai).getCalleeArgument(callee, *argUse);
   
   // Bail if arg is not the original 'self' object, but e.g. a projected member.
   assert(TheMemory.getType().isObject());
@@ -1239,6 +1266,7 @@ bool ElementUseCollector::addClosureElementUses(PartialApplyInst *pai,
       case DIUseKind::Load:
       case DIUseKind::Escape:
       case DIUseKind::InOutArgument:
+      case DIUseKind::InOutSelfArgument:
         break;
       default:
         return false;
@@ -1323,7 +1351,7 @@ ElementUseCollector::collectAssignOrInitUses(AssignOrInitInst *Inst,
 /// constructor.  The memory object has class type.
 void ElementUseCollector::collectClassSelfUses(SILValue ClassPointer) {
   assert(IsSelfOfNonDelegatingInitializer &&
-         TheMemory.getASTType()->getClassOrBoundGenericClass() != nullptr);
+         TheMemory.getASTType()->getClassDecl() != nullptr);
 
   // For efficiency of lookup below, compute a mapping of the local ivars in the
   // class to their element number.
@@ -1331,7 +1359,7 @@ void ElementUseCollector::collectClassSelfUses(SILValue ClassPointer) {
 
   {
     SILType T = TheMemory.getType();
-    auto *NTD = T.getNominalOrBoundGenericNominal();
+    auto *NTD = T.getNominalDecl();
     unsigned NumElements = 0;
     for (auto *VD : NTD->getStoredProperties()) {
       EltNumbering[VD] = NumElements;
@@ -1754,6 +1782,25 @@ void ElementUseCollector::collectClassSelfUses(
   }
 }
 
+/// Visit the uses of a load of `self` from its box, looking through the
+/// instructions that only re-express the same reference: SILGen borrows
+/// `self`, and casts it, e.g. upcasts it for an inherited member.
+static void visitSelfLoadUsers(SingleValueInstruction *load,
+                               llvm::function_ref<void(Operand *)> visit) {
+  assert((isa<LoadInst, LoadBorrowInst>(load)));
+  llvm::SmallVector<Operand *, 8> worklist(load->getUses());
+  while (!worklist.empty()) {
+    Operand *op = worklist.pop_back_val();
+    SILInstruction *user = op->getUser();
+    if (isa<BeginBorrowInst, UpcastInst, UncheckedRefCastInst>(user)) {
+      llvm::append_range(worklist,
+                         cast<SingleValueInstruction>(user)->getUses());
+      continue;
+    }
+    visit(op);
+  }
+}
+
 //===----------------------------------------------------------------------===//
 //                         DelegatingInitUseCollector
 //===----------------------------------------------------------------------===//
@@ -1870,6 +1917,30 @@ collectDelegatingInitUses(const DIMemoryObjectInfo &TheMemory,
           Kind = DIUseKind::FlowSensitiveSelfIsolation;
         }
       }
+    }
+
+    // Track assign_or_init that sets a property of this loaded `self` as the
+    // use instead of the load, so that DI checks the assignment itself.
+    //
+    // Similarly, end_borrow or destroy_value on the loaded copy, and
+    // value_metatype emitted for a class init accessor also aren't technically
+    // uses of `self`'s value.
+    bool foundAOI = false, hasOtherUse = false;
+    if (Kind == DIUseKind::Escape && isa<LoadInst, LoadBorrowInst>(User)) {
+      visitSelfLoadUsers(cast<SingleValueInstruction>(User), [&](Operand *Op) {
+        SILInstruction *User = Op->getUser();
+        if (auto *AOI = dyn_cast<AssignOrInitInst>(User);
+            AOI && AOI->getSelfOrLocalOperand() == Op->get()) {
+          UseInfo.trackUse(DIMemoryUse(AOI, Kind, 0, 1));
+          foundAOI = true;
+          return;
+        }
+        if (isa<EndBorrowInst, DestroyValueInst, ValueMetatypeInst>(User))
+          return;
+        hasOtherUse = true;
+      });
+      if (foundAOI && !hasOtherUse)
+        continue;
     }
 
     // We can safely handle anything else as an escape.  They should all happen
@@ -2054,9 +2125,7 @@ void ClassInitElementUseCollector::collectClassInitSelfLoadUses(
 
   // If we have a load, then this is a use of the box.  Look at the uses of
   // the load to find out more information.
-  llvm::SmallVector<Operand *, 8> Worklist(LI->use_begin(), LI->use_end());
-  while (!Worklist.empty()) {
-    auto *Op = Worklist.pop_back_val();
+  visitSelfLoadUsers(LI, [&](Operand *Op) {
     auto *User = Op->getUser();
 
     // Ignore any method lookup use.
@@ -2064,32 +2133,23 @@ void ClassInitElementUseCollector::collectClassInitSelfLoadUses(
         isa<ObjCSuperMethodInst>(User) ||
         isa<ClassMethodInst>(User) ||
         isa<ObjCMethodInst>(User)) {
-      continue;
+      return;
     }
 
     // We ignore retains of self.
     if (isa<StrongRetainInst>(User))
-      continue;
+      return;
 
     // Ignore end_borrow.
     if (isa<EndBorrowInst>(User))
-      continue;
+      return;
 
     // A release of a load from the self box in a class delegating
     // initializer might be releasing an uninitialized self, which requires
     // special processing.
     if (isa<StrongReleaseInst>(User) || isa<DestroyValueInst>(User)) {
       UseInfo.trackDestroy(User);
-      continue;
-    }
-
-    // Look through begin_borrow, upcast and unchecked_ref_cast.
-    if (isa<BeginBorrowInst>(User) ||
-        isa<UpcastInst>(User) ||
-        isa<UncheckedRefCastInst>(User)) {
-      auto I = cast<SingleValueInstruction>(User);
-      llvm::copy(I->getUses(), std::back_inserter(Worklist));
-      continue;
+      return;
     }
 
     // We only track two kinds of uses for delegating initializers:
@@ -2129,17 +2189,17 @@ void ClassInitElementUseCollector::collectClassInitSelfLoadUses(
 
         if (auto *li = dyn_cast<LoadInst>(src)) {
           if (li->getOperand() == MUI) {
-            continue;
+            return;
           }
         }
       }
     }
 
     if (isUninitializedMetatypeInst(User))
-      continue;
+      return;
 
     UseInfo.trackUse(DIMemoryUse(User, Kind, 0, 1));
-  }
+  });
 }
 
 //===----------------------------------------------------------------------===//
@@ -2151,7 +2211,7 @@ static bool shouldPerformClassInitSelf(const DIMemoryObjectInfo &MemoryInfo) {
     return true;
 
   return MemoryInfo.isNonDelegatingInit() &&
-         MemoryInfo.getASTType()->getClassOrBoundGenericClass() != nullptr &&
+         MemoryInfo.getASTType()->getClassDecl() != nullptr &&
          MemoryInfo.isDerivedClassSelfOnly();
 }
 

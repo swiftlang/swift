@@ -1,29 +1,29 @@
-// RUN: %target-typecheck-verify-swift -enable-experimental-feature Extern -disable-availability-checking
+// RUN: %target-typecheck-verify-swift -enable-experimental-feature Extern -target %target-swift-5.1-abi-triple
 
 // REQUIRES: swift_feature_Extern
 
 @_extern(wasm, module: "m1", name: "f1")
 func f1(x: Int) -> Int
 
-@_extern(wasm, module: "m2", name: ) // expected-error  {{expected string literal in '_extern' attribute}}
+@_extern(wasm, module: "m2", name: ) // expected-error  {{expected string literal in '_extern' attribute}} expected-astgen-error {{expected value in attribute}}
 func f2ErrorOnMissingNameLiteral(x: Int) -> Int // expected-error{{expected '{' in body of function declaration}}
 
 @_extern(wasm, module: "m3", name) // expected-error  {{expected ':' after label 'name'}}
 func f3ErrorOnMissingNameColon(x: Int) -> Int // expected-error{{expected '{' in body of function declaration}}
 
-@_extern(wasm, module: "m4",) // expected-error  {{expected name argument to '@_extern'}}
+@_extern(wasm, module: "m4",) // expected-cparser-error  {{expected name argument to '@_extern'}} expected-astgen-error {{expected ')' in '_extern' attribute}}
 func f4ErrorOnMissingNameLabel(x: Int) -> Int // expected-error{{expected '{' in body of function declaration}}
 
 @_extern(wasm, module: "m5") // expected-error {{expected ',' in '_extern' attribute}}
 func f5ErrorOnMissingName(x: Int) -> Int // expected-error{{expected '{' in body of function declaration}}
 
-@_extern(wasm, module: ) // expected-error {{expected string literal in '_extern' attribute}} expected-error {{expected ',' in '_extern' attribute}}
+@_extern(wasm, module: ) // expected-error {{expected string literal in '_extern' attribute}} expected-error {{expected ',' in '_extern' attribute}} expected-astgen-error {{expected value in attribute}}
 func f6ErrorOnMissingModuleLiteral(x: Int) -> Int // expected-error{{expected '{' in body of function declaration}}
 
 @_extern(wasm, module) // expected-error {{expected ':' after label 'module'}} expected-error {{expected ',' in '_extern' attribute}}
 func f7ErrorOnMissingModuleColon(x: Int) -> Int // expected-error{{expected '{' in body of function declaration}}
 
-@_extern(wasm,) // expected-error {{expected module argument to '@_extern'}} expected-error {{expected ',' in '_extern' attribute}}
+@_extern(wasm,) // expected-cparser-error {{expected module argument to '@_extern'}} expected-cparser-error {{expected ',' in '_extern' attribute}} expected-astgen-error {{expected ')' in '_extern' attribute}}
 func f8ErrorOnMissingModuleLabel(x: Int) -> Int // expected-error{{expected '{' in body of function declaration}}
 
 @_extern(wasm, module: "m9", name: "f9")
@@ -64,7 +64,7 @@ func 🥸_implicitInvalid()
 @_extern(c)
 func omitCName()
 
-@_extern(c, ) // expected-error {{expected string literal in '_extern' attribute}}
+@_extern(c, ) // expected-cparser-error {{expected string literal in '_extern' attribute}} expected-astgen-error {{expected ')' in '_extern' attribute}}
 func editingCName() // expected-error {{expected '{' in body of function declaration}}
 
 struct StructScopeC {
@@ -90,6 +90,11 @@ func funcScopeC() {
 
 @_extern(c, "c_value")
 var nonFunc: Int = 0 // expected-error{{'@_extern' variable cannot have an initializer}}
+
+// Forward references of extern vars is fine
+_ = forwardRef
+@_extern(c, "c_value2")
+var forwardRef: Int
 
 @_extern(c, "with_body")
 func withInvalidBody() {} // expected-error {{unexpected body of function declaration}}
@@ -140,23 +145,23 @@ func throwsFuncC() throws // expected-error {{raising errors from C functions is
 @_extern(c)
 func genericFuncC<T>(_: T) // expected-error {{'T' cannot be represented in C}}
 
-@_extern(c) // expected-error {{'@_extern' cannot be applied to an @_cdecl declaration}}
+@_extern(c) // expected-error {{'@_extern' cannot be applied to an '@_cdecl' declaration}}
 @_cdecl("another_c_name")
 func withAtCDecl_C()
 
-@_extern(wasm, module: "", name: "") // expected-error {{'@_extern' cannot be applied to an @_cdecl declaration}}
+@_extern(wasm, module: "", name: "") // expected-error {{'@_extern' cannot be applied to an '@_cdecl' declaration}}
 @_cdecl("another_c_name")
 func withAtCDecl_Wasm()
 
-@_extern(c) // expected-error {{'@_extern' cannot be applied to an @_silgen_name declaration}}
+@_extern(c) // expected-error {{'@_extern' cannot be applied to an '@_silgen_name' declaration}}
 @_silgen_name("another_sil_name")
 func withAtSILGenName_C()
 
-@_extern(wasm, module: "", name: "") // expected-error {{'@_extern' cannot be applied to an @_silgen_name declaration}}
+@_extern(wasm, module: "", name: "") // expected-error {{'@_extern' cannot be applied to an '@_silgen_name' declaration}}
 @_silgen_name("another_sil_name")
 func withAtSILGenName_Wasm()
 
-@_extern(c) // expected-error {{'@_extern' cannot be applied to an @_silgen_name declaration}} expected-error {{'@_extern' cannot be applied to an @_cdecl declaration}}
+@_extern(c) // expected-error {{'@_extern' cannot be applied to an '@_silgen_name' declaration}} expected-error {{'@_extern' cannot be applied to an '@_cdecl' declaration}}
 @_cdecl("another_c_name")
 @_silgen_name("another_sil_name")
 func withAtSILGenName_CDecl_C()

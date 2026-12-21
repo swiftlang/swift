@@ -65,14 +65,12 @@ import Swift
 /// The tasks must handle cancellation in some other way,
 /// such as returning the work completed so far, returning an empty result, or returning `nil`.
 /// For tasks that need to handle cancellation by throwing an error,
-/// use the `withThrowingDiscardingTaskGroup(returning:body:)` method instead.
+/// use the `withThrowingDiscardingTaskGroup(returning:isolation:body:)` method instead.
 ///
 /// - SeeAlso: ``TaskGroup``
-/// - SeeAlso: ``withThrowingDiscardingTaskGroup(returning:body:)``
+/// - SeeAlso: ``withThrowingDiscardingTaskGroup(returning:isolation:body:)``
 @available(SwiftStdlib 5.9, *)
-#if !hasFeature(Embedded)
 @backDeployed(before: SwiftStdlib 6.0)
-#endif
 @inlinable
 public func withDiscardingTaskGroup<GroupResult>(
   returning returnType: GroupResult.Type = GroupResult.self,
@@ -125,7 +123,7 @@ public func _unsafeInheritExecutor_withDiscardingTaskGroup<GroupResult>(
 /// A discarding group that contains dynamically created child tasks.
 ///
 /// To create a discarding task group,
-/// call the ``withDiscardingTaskGroup(returning:body:)`` method.
+/// call the ``withDiscardingTaskGroup(returning:isolation:body:)`` method.
 ///
 /// Don't use a task group from outside the task where you created it.
 /// In most cases,
@@ -154,8 +152,8 @@ public func _unsafeInheritExecutor_withDiscardingTaskGroup<GroupResult>(
 ///
 /// A canceled task group can still keep adding tasks, however they will start
 /// being immediately canceled, and may act accordingly to this. To avoid adding
-/// new tasks to an already canceled task group, use ``addTaskUnlessCancelled(priority:body:)``
-/// rather than the plain ``addTask(priority:body:)`` which adds tasks unconditionally.
+/// new tasks to an already canceled task group, use ``addTaskUnlessCancelled(priority:operation:)``
+/// rather than the plain ``addTask(priority:operation:)`` which adds tasks unconditionally.
 ///
 /// For information about the language-level concurrency model that `DiscardingTaskGroup` is part of,
 /// see [Concurrency][concurrency] in [The Swift Programming Language][tspl].
@@ -189,7 +187,7 @@ public struct DiscardingTaskGroup {
 
   /// A Boolean value that indicates whether the group has any remaining tasks.
   ///
-  /// At the start of the body of a `withDiscardingTaskGroup(of:returning:body:)` call,
+  /// At the start of the body of a `withDiscardingTaskGroup(returning:isolation:body:)` call,
   /// the task group is always empty.
   ///
   /// It's guaranteed to be empty when returning from that body
@@ -214,10 +212,20 @@ public struct DiscardingTaskGroup {
   /// however one should be very careful to not keep a reference to the
   /// group longer than the `with...TaskGroup(...) { ... }` method body is executing.
   ///
-  /// - SeeAlso: `Task.isCancelled`
-  /// - SeeAlso: `DiscardingTaskGroup.isCancelled`
+  /// - SeeAlso: ``Task/isCancelled-type.property``
+  /// - SeeAlso: ``DiscardingTaskGroup/isCancelled``
   public func cancelAll() {
     _taskGroupCancelAll(group: _group)
+  }
+
+  /// Cancel all of the remaining tasks in the group, recording a specific
+  /// `CancellationError.Reason`.
+  ///
+  /// See ``TaskGroup/cancelAll(reason:)`` for details.
+  @export(implementation)
+  @available(SwiftStdlib 6.5, *)
+  public func cancelAll(reason: CancellationError.Reason) {
+    _taskGroupCancelAllWithFlags(group: _group, flags: UInt(reason._rawValue))
   }
 
   /// A Boolean value that indicates whether the group was canceled.
@@ -227,6 +235,17 @@ public struct DiscardingTaskGroup {
   /// If the task that's currently running this group is canceled,
   /// the group is also implicitly canceled,
   /// which is also reflected in this property's value.
+  ///
+  /// ### Interaction with Task Cancellation Shields
+  ///
+  /// If cancellation has been suppressed by an active task cancellation shield,
+  /// reading `isCancelled` on a cancelled task returns `false`.
+  ///
+  /// Refer to ``withTaskCancellationShield(operation:)-2lzl8`` documentation
+  /// for detailed semantics.
+  ///
+  /// - SeeAlso: ``withTaskCancellationShield(operation:)-2lzl8``
+  /// - SeeAlso: ``withTaskCancellationShield(operation:)-8zlgh``
   public var isCancelled: Bool {
     return _taskGroupIsCancelled(group: _group)
   }
@@ -258,7 +277,7 @@ extension DiscardingTaskGroup: Sendable { }
 /// before returning from this function:
 ///
 /// ```
-/// try await withThrowingDiscardingTaskGroup(of: Void.self) { group in
+/// try await withThrowingDiscardingTaskGroup { group in
 ///   group.addTask { /* slow-task */ }
 ///   // slow-task executes...
 /// }
@@ -337,9 +356,7 @@ extension DiscardingTaskGroup: Sendable { }
 /// }
 /// ```
 @available(SwiftStdlib 5.9, *)
-#if !hasFeature(Embedded)
 @backDeployed(before: SwiftStdlib 6.0)
-#endif
 @inlinable
 public func withThrowingDiscardingTaskGroup<GroupResult>(
     returning returnType: GroupResult.Type = GroupResult.self,
@@ -405,7 +422,7 @@ public func _unsafeInheritExecutor_withThrowingDiscardingTaskGroup<GroupResult>(
 /// A throwing discarding group that contains dynamically created child tasks.
 ///
 /// To create a discarding task group,
-/// call the ``withDiscardingTaskGroup(returning:body:)`` method.
+/// call the ``withDiscardingTaskGroup(returning:isolation:body:)`` method.
 ///
 /// Don't use a task group from outside the task where you created it.
 /// In most cases,
@@ -448,8 +465,8 @@ public func _unsafeInheritExecutor_withThrowingDiscardingTaskGroup<GroupResult>(
 ///
 /// A canceled task group can still keep adding tasks, however they will start
 /// being immediately canceled, and may act accordingly to this. To avoid adding
-/// new tasks to an already canceled task group, use ``addTaskUnlessCancelled(priority:body:)``
-/// rather than the plain ``addTask(priority:body:)`` which adds tasks unconditionally.
+/// new tasks to an already canceled task group, use ``addTaskUnlessCancelled(priority:operation:)``
+/// rather than the plain ``addTask(priority:operation:)`` which adds tasks unconditionally.
 ///
 /// For information about the language-level concurrency model that `DiscardingTaskGroup` is part of,
 /// see [Concurrency][concurrency] in [The Swift Programming Language][tspl].
@@ -481,7 +498,7 @@ public struct ThrowingDiscardingTaskGroup<Failure: Error> {
 
   /// A Boolean value that indicates whether the group has any remaining tasks.
   ///
-  /// At the start of the body of a `withThrowingDiscardingTaskGroup(returning:body:)` call,
+  /// At the start of the body of a `withThrowingDiscardingTaskGroup(returning:isolation:body:)` call,
   /// the task group is always empty.
   ///
   /// It's guaranteed to be empty when returning from that body
@@ -506,10 +523,20 @@ public struct ThrowingDiscardingTaskGroup<Failure: Error> {
   /// however one should be very careful to not keep a reference to the
   /// group longer than the `with...TaskGroup(...) { ... }` method body is executing.
   ///
-  /// - SeeAlso: `Task.isCancelled`
-  /// - SeeAlso: `ThrowingDiscardingTaskGroup.isCancelled`
+  /// - SeeAlso: ``Task/isCancelled-type.property``
+  /// - SeeAlso: ``ThrowingDiscardingTaskGroup/isCancelled``
   public func cancelAll() {
     _taskGroupCancelAll(group: _group)
+  }
+
+  /// Cancel all of the remaining tasks in the group, recording a specific
+  /// `CancellationError.Reason`.
+  ///
+  /// See ``TaskGroup/cancelAll(reason:)`` for details.
+  @export(implementation)
+  @available(SwiftStdlib 6.5, *)
+  public func cancelAll(reason: CancellationError.Reason) {
+    _taskGroupCancelAllWithFlags(group: _group, flags: UInt(reason._rawValue))
   }
 
   /// A Boolean value that indicates whether the group was canceled.
@@ -519,6 +546,17 @@ public struct ThrowingDiscardingTaskGroup<Failure: Error> {
   /// If the task that's currently running this group is canceled,
   /// the group is also implicitly canceled,
   /// which is also reflected in this property's value.
+  ///
+  /// ### Interaction with Task Cancellation Shields
+  ///
+  /// If cancellation has been suppressed by an active task cancellation shield,
+  /// reading `isCancelled` on a cancelled task returns `false`.
+  ///
+  /// Refer to ``withTaskCancellationShield(operation:)-2lzl8`` documentation
+  /// for detailed semantics.
+  ///
+  /// - SeeAlso: ``withTaskCancellationShield(operation:)-2lzl8``
+  /// - SeeAlso: ``withTaskCancellationShield(operation:)-8zlgh``
   public var isCancelled: Bool {
     return _taskGroupIsCancelled(group: _group)
   }

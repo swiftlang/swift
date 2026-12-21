@@ -1,4 +1,4 @@
-// RUN: %target-swift-frontend -dump-ast %s | %FileCheck %s
+// RUN: %target-swift-frontend -dump-ast -verify %s | %FileCheck %s
 
 // https://github.com/apple/swift/issues/60806
 
@@ -22,7 +22,7 @@ let _: Foo<Bar> = Foo<Bar> { (a: Bar) -> Void in
   // CHECK-NEXT: (pattern_enum_element type="Baz" {{.*}} element="Baz.someCase"
   case let .someCase(value) as Baz:
     print(value)
-  // expected-warning@-1 {{cast from 'any Bar' to unrelated type 'NonBarBaz' always fails}}
+  // expected-warning@+1 {{cast from 'any Bar' to unrelated type 'NonBarBaz' always fails}}
   case let .someCase(value) as NonBarBaz:
     print(value)
   default:

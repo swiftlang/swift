@@ -11,7 +11,6 @@
 //===----------------------------------------------------------------------===//
 
 #include "RefactoringActions.h"
-#include "swift/Basic/Assertions.h"
 
 using namespace swift::refactoring;
 
@@ -35,7 +34,7 @@ bool RefactoringActionMoveMembersToExtension::isApplicable(
 
     // Check if contained nodes are all allowed decls.
     for (auto Node : Info.ContainedNodes) {
-      Decl *D = Node.dyn_cast<Decl *>();
+      Decl *D = dyn_cast<Decl *>(Node);
       if (!D)
         return false;
 

@@ -22,16 +22,18 @@
 #include "TypeCheckUnsafe.h"
 #include "TypeChecker.h"
 #include "swift/AST/ASTVisitor.h"
-#include "swift/AST/AvailabilityConstraint.h"
 #include "swift/AST/AvailabilityRange.h"
 #include "swift/AST/Decl.h"
+#include "swift/AST/Expr.h"
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/GenericSignature.h"
 #include "swift/AST/NameLookupRequests.h"
 #include "swift/AST/ParameterList.h"
 #include "swift/AST/TypeCheckRequests.h"
+#include "swift/AST/Types.h"
 #include "swift/AST/UnsafeUse.h"
-#include "swift/Basic/Assertions.h"
+#include "swift/Basic/LanguageMode.h"
+#include "llvm/ADT/SmallVector.h"
 using namespace swift;
 
 static void adjustFunctionTypeForOverride(Type &type) {
@@ -58,17 +60,19 @@ static Type dropResultOptionality(Type type, unsigned uncurryLevel) {
   // Determine the input and result types of this function.
   auto fnType = type->castTo<AnyFunctionType>();
   auto parameters = fnType->getParams();
+  auto yields = fnType->getYields();
   Type resultType =
       dropResultOptionality(fnType->getResult(), uncurryLevel - 1);
 
   // Produce the resulting function type.
   if (auto genericFn = dyn_cast<GenericFunctionType>(fnType)) {
     return GenericFunctionType::get(genericFn->getGenericSignature(),
-                                    parameters, resultType,
+                                    parameters, yields, resultType,
                                     fnType->getExtInfo());
   }
 
-  return FunctionType::get(parameters, resultType, fnType->getExtInfo());
+  return FunctionType::get(parameters, yields, resultType,
+                           fnType->getExtInfo());
 }
 
 Type swift::getMemberTypeForComparison(const ValueDecl *member,
@@ -103,8 +107,8 @@ Type swift::getMemberTypeForComparison(const ValueDecl *member,
     auto funcTy = memberType->castTo<AnyFunctionType>();
     // FIXME: Verify ExtInfo state is correct, not working by accident.
     FunctionType::ExtInfo info;
-    memberType =
-        FunctionType::get(funcTy->getParams(), funcTy->getResult(), info);
+    memberType = FunctionType::get(funcTy->getParams(), funcTy->getYields(),
+                                   funcTy->getResult(), info);
   } else {
     // For properties, strip off ownership.
     memberType = memberType->getReferenceStorageReferent();
@@ -151,6 +155,36 @@ areAccessorsOverrideCompatible(const AbstractStorageDecl *storage,
   return true;
 }
 
+static bool areOverrideCompatibleGeneric(const ValueDecl *decl,
+                                         const ValueDecl *parentDecl) {
+  // If their genericity is different, they aren't compatible.
+  if (auto genDecl = decl->getAsGenericContext()) {
+    auto genParentDecl = parentDecl->getAsGenericContext();
+    if (genDecl->hasGenericParamList() !=
+          genParentDecl->hasGenericParamList())
+      return false;
+
+    // We must have the same number of generic parameters, and they must
+    // have the same kind.
+    if (genDecl->hasGenericParamList()) {
+      auto *declGP = genDecl->getGenericParams();
+      auto *parentGP = genParentDecl->getGenericParams();
+      if (declGP->size() != parentGP->size()) {
+        return false;
+      }
+
+      for (unsigned i = 0, e = parentGP->size(); i < e; ++i) {
+        if (declGP->getParams()[i]->getParamKind() !=
+              parentGP->getParams()[i]->getParamKind()) {
+          return false;
+        }
+      }
+    }
+  }
+
+  return true;
+}
+
 bool swift::isOverrideBasedOnType(const ValueDecl *decl, Type declTy,
                                   const ValueDecl *parentDecl) {
   auto genericSig =
@@ -180,14 +214,7 @@ bool swift::isOverrideBasedOnType(const ValueDecl *decl, Type declTy,
         declCtx->hasGenericParamList())
       return false;
 
-    auto *parentCtx = parentDecl->getAsGenericContext();
-
-    if (declCtx->hasGenericParamList() != parentCtx->hasGenericParamList())
-      return false;
-
-    if (declCtx->hasGenericParamList() &&
-        (declCtx->getGenericParams()->size() !=
-         parentCtx->getGenericParams()->size()))
+    if (!areOverrideCompatibleGeneric(decl, parentDecl))
       return false;
 
     auto &ctx = decl->getASTContext();
@@ -250,14 +277,15 @@ static bool isUnavailableInAllVersions(ValueDecl *decl) {
   ASTContext &ctx = decl->getASTContext();
 
   auto deploymentContext = AvailabilityContext::forDeploymentTarget(ctx);
-  auto constraints = getAvailabilityConstraintsForDecl(decl, deploymentContext);
-  for (auto constraint : constraints) {
-    switch (constraint.getReason()) {
-    case AvailabilityConstraint::Reason::UnavailableUnconditionally:
-    case AvailabilityConstraint::Reason::UnavailableUnintroduced:
+  auto restrictions = deploymentContext.allRestrictionsForDecl(decl);
+  for (auto restriction : restrictions) {
+    switch (restriction.getReason()) {
+    case AvailabilityRestriction::Reason::UnavailableUnconditionally:
+    case AvailabilityRestriction::Reason::UnavailableUnintroduced:
       return true;
-    case AvailabilityConstraint::Reason::UnavailableObsolete:
-    case AvailabilityConstraint::Reason::Unintroduced:
+    case AvailabilityRestriction::Reason::UnavailableObsolete:
+    case AvailabilityRestriction::Reason::Unintroduced:
+    case AvailabilityRestriction::Reason::Deprecated:
       break;
     }
   }
@@ -316,16 +344,8 @@ static bool areOverrideCompatibleSimple(ValueDecl *decl,
     return false;
 
   // If their genericity is different, they aren't compatible.
-  if (auto genDecl = decl->getAsGenericContext()) {
-    auto genParentDecl = parentDecl->getAsGenericContext();
-    if (genDecl->hasGenericParamList() != genParentDecl->hasGenericParamList())
-      return false;
-
-    if (genDecl->hasGenericParamList() &&
-        (genDecl->getGenericParams()->size() !=
-         genParentDecl->getGenericParams()->size()))
-      return false;
-  }
+  if (!areOverrideCompatibleGeneric(decl, parentDecl))
+    return false;
 
   // Factory initializers cannot be overridden.
   if (auto parentCtor = dyn_cast<ConstructorDecl>(parentDecl))
@@ -581,7 +601,7 @@ static void diagnoseGeneralOverrideFailure(ValueDecl *decl,
             diags
                 .diagnose(decl, diag::override_sendability_mismatch,
                           decl->getName())
-                .limitBehaviorUntilLanguageMode(limit, 6)
+                .limitBehaviorUntilLanguageMode(limit, LanguageMode::v6)
                 .limitBehaviorIf(
                     fromContext.preconcurrencyBehavior(baseDeclClass));
             return false;
@@ -599,7 +619,7 @@ static void diagnoseGeneralOverrideFailure(ValueDecl *decl,
       diags
           .diagnose(decl, diag::override_global_actor_isolation_mismatch,
                     decl->getName())
-          .limitBehaviorUntilLanguageMode(DiagnosticBehavior::Warning, 6)
+          .warnUntilLanguageMode(LanguageMode::v6)
           .limitBehaviorIf(fromContext.preconcurrencyBehavior(baseDeclClass));
     }
     break;
@@ -666,8 +686,9 @@ static bool parameterTypesMatch(const ValueDecl *derivedDecl,
     auto *baseParam = baseParams->get(i);
     auto *derivedParam = derivedParams->get(i);
 
-    // Make sure inout-ness and varargs match.
-    if (baseParam->isInOut() != derivedParam->isInOut() ||
+    // Make sure ownership specifiers and varargs match.
+    if (!paramSpecifiersMatch(baseDecl, baseParam->getSpecifier(),
+                                       derivedParam->getSpecifier()) ||
         baseParam->isVariadic() != derivedParam->isVariadic()) {
       return false;
     }
@@ -915,9 +936,15 @@ OverrideMatcher::OverrideMatcher(ValueDecl *decl, bool ignoreMissingImports)
     if (auto superclassDecl = classDecl->getSuperclassDecl())
       superContexts.push_back(superclassDecl);
   } else if (auto protocol = dyn_cast<ProtocolDecl>(dc)) {
-    auto inheritedProtocols = protocol->getInheritedProtocols();
-    superContexts.insert(superContexts.end(), inheritedProtocols.begin(),
-                         inheritedProtocols.end());
+    for (auto inherited : protocol->getInheritedProtocols()) {
+      // Reparentable protocol members are never overridden by any members of
+      // protocols inheriting from it. This preserves the witness tables of
+      // those inheriting protocols.
+      if (inherited->getAttrs().hasAttribute<ReparentableAttr>())
+        continue;
+
+      superContexts.push_back(inherited);
+    }
   }
 }
 
@@ -958,9 +985,9 @@ SmallVector<OverrideMatch, 2> OverrideMatcher::match(
     for (auto *ctx : superContexts) {
       ctx->synthesizeSemanticMembersIfNeeded(membersName);
     }
-    auto lookupOptions = NL_QualifiedDefault;
+    NLOptions lookupOptions = NLFlags::QualifiedDefault;
     if (ignoreMissingImports)
-      lookupOptions |= NL_IgnoreMissingImports;
+      lookupOptions |= NLFlags::IgnoreMissingImports;
 
     dc->lookupQualified(superContexts, DeclNameRef(membersName), decl->getLoc(),
                         lookupOptions, members);
@@ -1119,9 +1146,10 @@ static void checkOverrideAccessControl(ValueDecl *baseDecl, ValueDecl *decl,
       diags.diagnose(decl, diag::override_of_non_open, decl);
     }
   } else if (baseHasOpenAccess &&
-             classDecl->hasOpenAccess(dc) &&
              decl->getFormalAccess() < AccessLevel::Public &&
-             !decl->isSemanticallyFinal()) {
+             !decl->isSemanticallyFinal() &&
+             classDecl->hasOpenAccess(dc) &&
+             classDecl->getFormalAccessScope(dc).isPublic()) {
     {
       auto diag = diags.diagnose(decl, diag::override_not_accessible,
                                  /*setter*/ false, decl,
@@ -1218,7 +1246,7 @@ bool OverrideMatcher::checkOverride(ValueDecl *baseDecl,
   // is helpful in several cases - just not this one.
   auto dc = decl->getDeclContext();
   auto classDecl = dc->getSelfClassDecl();
-  if (decl->getASTContext().isLanguageModeAtLeast(5) &&
+  if (decl->getASTContext().isLanguageModeAtLeast(LanguageMode::v5) &&
       baseDecl->getInterfaceType()->hasDynamicSelfType() &&
       !decl->getInterfaceType()->hasDynamicSelfType() &&
       !classDecl->isSemanticallyFinal()) {
@@ -1227,6 +1255,10 @@ bool OverrideMatcher::checkOverride(ValueDecl *baseDecl,
   }
 
   checkOverrideAccessControl(baseDecl, decl, ctx);
+
+  if (!isa<AccessorDecl>(decl))
+    diagnoseImplicitForceUnwrapOfIUOParams(decl, baseDecl,
+                                           /*isWitness=*/false);
 
   bool mayHaveMismatchedOptionals =
       (attempt == OverrideCheckingAttempt::MismatchedOptional ||
@@ -1495,6 +1527,10 @@ bool swift::checkOverrides(ValueDecl *decl) {
   if (decl->getAttrs().hasAttribute<NonOverrideAttr>())
     return false;
 
+  // Neither does a @cxx implementation; see OverriddenDeclsRequest.
+  if (decl->getAttrs().hasAttribute<CxxDeclAttr>(/*AllowInvalid=*/true))
+    return false;
+
   // If we already computed overridden declarations and either succeeded
   // or invalidated the attribute, there's nothing more to do.
   if (decl->overriddenDeclsComputed()) {
@@ -1593,8 +1629,13 @@ namespace  {
     UNINTERESTING_ATTR(Borrowed)
     UNINTERESTING_ATTR(Borrowing)
     UNINTERESTING_ATTR(CDecl)
+    UNINTERESTING_ATTR(COM)
+    UNINTERESTING_ATTR(Callable)
+    UNINTERESTING_ATTR(ScopeParams)
     UNINTERESTING_ATTR(Concurrent)
     UNINTERESTING_ATTR(Consuming)
+    UNINTERESTING_ATTR(Coroutine)
+    UNINTERESTING_ATTR(CxxDecl)
     UNINTERESTING_ATTR(Documentation)
     UNINTERESTING_ATTR(Dynamic)
     UNINTERESTING_ATTR(DynamicCallable)
@@ -1658,9 +1699,12 @@ namespace  {
     UNINTERESTING_ATTR(UIApplicationMain)
     UNINTERESTING_ATTR(UsableFromInline)
     UNINTERESTING_ATTR(ObjCNonLazyRealization)
+    UNINTERESTING_ATTR(Once)
     UNINTERESTING_ATTR(UnsafeNoObjCTaggedPointer)
     UNINTERESTING_ATTR(Used)
     UNINTERESTING_ATTR(Section)
+    UNINTERESTING_ATTR(Target)
+    UNINTERESTING_ATTR(TailAllocated)
     UNINTERESTING_ATTR(SwiftNativeObjCRuntimeBase)
     UNINTERESTING_ATTR(ShowInInterface)
     UNINTERESTING_ATTR(Specialize)
@@ -1683,6 +1727,7 @@ namespace  {
     UNINTERESTING_ATTR(Postfix)
     UNINTERESTING_ATTR(Infix)
     UNINTERESTING_ATTR(ReferenceOwnership)
+    UNINTERESTING_ATTR(CArrayProjection)
 
     UNINTERESTING_ATTR(SynthesizedProtocol)
     UNINTERESTING_ATTR(RequiresStoredPropertyInits)
@@ -1709,6 +1754,7 @@ namespace  {
     UNINTERESTING_ATTR(PropertyWrapper)
     UNINTERESTING_ATTR(DisfavoredOverload)
     UNINTERESTING_ATTR(ResultBuilder)
+    UNINTERESTING_ATTR(Reparentable)
     UNINTERESTING_ATTR(ProjectedValueProperty)
     UNINTERESTING_ATTR(OriginallyDefinedIn)
     UNINTERESTING_ATTR(Actor)
@@ -1757,7 +1803,7 @@ namespace  {
     UNINTERESTING_ATTR(Safe)
     UNINTERESTING_ATTR(AddressableForDependencies)
     UNINTERESTING_ATTR(UnsafeSelfDependentResult)
-    UNINTERESTING_ATTR(Warn)
+    UNINTERESTING_ATTR(Diagnose)
 #undef UNINTERESTING_ATTR
 
     void visitABIAttr(ABIAttr *attr) {
@@ -1829,13 +1875,13 @@ enum class OverrideAvailability {
   Ignored,
 };
 
-static std::pair<OverrideAvailability, std::optional<AvailabilityConstraint>>
+static std::pair<OverrideAvailability, std::optional<AvailabilityRestriction>>
 getOverrideAvailability(ValueDecl *override, ValueDecl *base) {
+  // FIXME: [availability] Adopt getRequirementMatchAvailabilityRestriction().
   auto &ctx = override->getASTContext();
 
-  // Availability is contravariant so make sure the availability of of an
-  // overridden declaration is fully contained in the availability of the
-  // overriding declaration.
+  // Availability is contravariant so make sure the overriding declaration is
+  // at least as available as the overridden declaration.
   auto baseAvailability = AvailabilityContext::forDeclSignature(base);
 
   // The override is allowed to be less available than the base decl as long as
@@ -1846,32 +1892,30 @@ getOverrideAvailability(ValueDecl *override, ValueDecl *base) {
 
   // In order to maintain source compatibility, universally unavailable decls
   // are allowed to override universally unavailable bases.
-  AvailabilityConstraintFlags flags;
-  flags |= AvailabilityConstraintFlag::
+  AvailabilityRestrictionFlags flags;
+  flags |= AvailabilityRestrictionFlag::
       AllowUniversallyUnavailableInCompatibleContexts;
 
-  if (auto constraint =
-          getAvailabilityConstraintsForDecl(override, baseAvailability, flags)
-              .getPrimaryConstraint()) {
-    if (constraint->isUnavailable())
-      return {OverrideAvailability::OverrideUnavailable, constraint};
+  if (auto restriction =
+          baseAvailability.unsatisfiedRestrictionForDecl(override, flags)) {
+    if (restriction->isUnavailable())
+      return {OverrideAvailability::OverrideUnavailable, restriction};
 
-    return {OverrideAvailability::OverrideLessAvailable, constraint};
+    return {OverrideAvailability::OverrideLessAvailable, restriction};
   }
 
   // Check whether the base is unavailable from the perspective of the override.
   auto overrideAvailability = AvailabilityContext::forDeclSignature(override);
-  if (auto baseConstraint =
-          getAvailabilityConstraintsForDecl(base, overrideAvailability, flags)
-              .getPrimaryConstraint()) {
-    if (baseConstraint->isUnavailable())
-      return {OverrideAvailability::BaseUnavailable, baseConstraint};
+  if (auto baseRestriction =
+          overrideAvailability.restrictionForDecl(base, flags)) {
+    if (baseRestriction->isUnavailable())
+      return {OverrideAvailability::BaseUnavailable, baseRestriction};
   }
 
   return {OverrideAvailability::Compatible, std::nullopt};
 }
 
-static std::pair<OverrideAvailability, std::optional<AvailabilityConstraint>>
+static std::pair<OverrideAvailability, std::optional<AvailabilityRestriction>>
 checkOverrideAvailability(ValueDecl *override, ValueDecl *base) {
   auto &ctx = override->getASTContext();
   if (ctx.LangOpts.DisableAvailabilityChecking)
@@ -1893,8 +1937,12 @@ checkOverrideAvailability(ValueDecl *override, ValueDecl *base) {
   if (baseAccessor && overrideAccessor) {
     // Skip implicit accessors since they're synthesized with availability that
     // matches the accessors that they were derived from and therefore
-    // diagnostics for them will be redundant.
-    if (baseAccessor->isImplicit())
+    // diagnostics for them will be redundant. An explicit unavailable accessor
+    // that overrides an implicit one (e.g. the setter of a stored property) is
+    // still reachable through dynamic dispatch, though.
+    if (baseAccessor->isImplicit() &&
+        (overrideAccessor->isImplicit() ||
+         result.first != OverrideAvailability::OverrideUnavailable))
       return {OverrideAvailability::Ignored, std::nullopt};
 
     // If we're checking an accessor that's overriding another accessor, ignore
@@ -1928,7 +1976,7 @@ static bool checkSingleOverride(ValueDecl *override, ValueDecl *base) {
          overrideASD->getAttrs().hasAttribute<LazyAttr>()) &&
         !overrideASD->hasObservers()) {
       bool downgradeToWarning = false;
-      if (!ctx.isLanguageModeAtLeast(5) &&
+      if (!ctx.isLanguageModeAtLeast(LanguageMode::v5) &&
           overrideASD->getAttrs().hasAttribute<LazyAttr>()) {
         // Swift 4.0 had a bug where lazy properties were considered
         // computed by the time of this check. Downgrade this diagnostic to
@@ -1994,6 +2042,28 @@ static bool checkSingleOverride(ValueDecl *override, ValueDecl *base) {
       diags.diagnose(overrideASD, diag::override_with_more_effects, overrideASD,
                      "throwing");
       return true;
+    }
+
+    // Make sure that if we're overriding a `@dynamicMemberLookup` subscript, it
+    // remains as valid as its parent. `@dynamicMemberLookup`-annotated types
+    // normally go through `AttributeChecker` for validation, but if
+    // `@dynamicMemberLookup` is inherited, there isn't an explicit attr to
+    // validate. Most potential mismatches have been caught at this point, but
+    // we do still need to check that, e.g., the overridden decl hasn't dropped
+    // a default value for one of its parameters.
+    if (auto parentSubscript = dyn_cast<SubscriptDecl>(baseASD)) {
+      auto owningTy = override->getDeclContext()->getDeclaredInterfaceType();
+      if (owningTy->hasDynamicMemberLookupAttribute() &&
+          (bool) parentSubscript->getDynamicMemberLookupKind()) {
+        auto overrideSubscript = cast<SubscriptDecl>(overrideASD);
+
+        auto eligibility = evaluateOrFatal(
+            overrideSubscript->getASTContext().evaluator,
+            DynamicMemberLookupSubscriptRequest{overrideSubscript});
+        if (eligibility.diagnose(overrideSubscript)) {
+          return true;
+        }
+      }
     }
   }
 
@@ -2096,7 +2166,7 @@ static bool checkSingleOverride(ValueDecl *override, ValueDecl *base) {
 
     // Check for a subtyping relationship.
     switch (compareThrownErrorsForSubtyping(
-                overrideThrownError, baseThrownError, overrideFn)) {
+                overrideThrownError, baseThrownError)) {
     case ThrownErrorSubtyping::DropsThrows:
       diags.diagnose(override, diag::override_with_more_effects, override,
                      "throwing");
@@ -2193,28 +2263,59 @@ static bool checkSingleOverride(ValueDecl *override, ValueDecl *base) {
     break;
   }
   case OverrideAvailability::OverrideUnavailable: {
+    // An unavailable override is still reachable through dynamic dispatch, so
+    // it must be rejected.
     auto unavailableAttr = constraint->getAttr();
     auto domain = unavailableAttr.getDomain();
     auto parsedAttr = unavailableAttr.getParsedAttr();
 
+    // Marking a refined protocol requirement unavailable is fine.
+    if (isa<ProtocolDecl>(override->getDeclContext()))
+      break;
+
+    // `@_spi_available` overrides are printed as unavailable in public
+    // interfaces so this diagnostic cannot be enforced in swiftinterfaces.
+    if (override->getDeclContext()->isInSwiftinterface())
+      break;
+
+    // Only unconditional unavailability is banned, since it is meant to
+    // represent unreachability at runtime.
+    if (constraint->getReason() !=
+        AvailabilityRestriction::Reason::UnavailableUnconditionally)
+      break;
+
+    std::optional<LanguageMode> warnUntilLanguageMode;
     switch (domain.getKind()) {
     case AvailabilityDomain::Kind::Universal:
     case AvailabilityDomain::Kind::SwiftLanguageMode:
     case AvailabilityDomain::Kind::StandaloneSwiftRuntime:
     case AvailabilityDomain::Kind::PackageDescription:
     case AvailabilityDomain::Kind::Platform:
-      // FIXME: [availability] Diagnose as an error in a future Swift version.
+      // Diagnosing overrides that are unavailable in these domains would be
+      // source breaking for Swift 6 and earlier.
+      warnUntilLanguageMode = LanguageMode::future;
       break;
     case AvailabilityDomain::Kind::Embedded:
     case AvailabilityDomain::Kind::Custom:
-      if (parsedAttr->getLocation().isValid())
-        ctx.Diags.diagnose(override, diag::override_unavailable, override)
-            .fixItRemove(parsedAttr->getRangeWithAt());
-      else
-        ctx.Diags.diagnose(override, diag::override_unavailable, override);
-      ctx.Diags.diagnose(base, diag::overridden_here);
       break;
     }
+
+    auto diag =
+        ctx.Diags.diagnose(override, diag::override_unavailable, override);
+    diag.warnUntilLanguageMode(warnUntilLanguageMode);
+
+    // Only suggest removing the attribute if it was written on the override,
+    // rather than inherited from an enclosing extension or added by a macro.
+    auto attrLoc = parsedAttr->getLocation();
+    bool isAttrWrittenOnOverride =
+        attrLoc.isValid() &&
+        llvm::is_contained(override->getAttrs(), parsedAttr) &&
+        ctx.SourceMgr.findBufferContainingLoc(attrLoc) ==
+            ctx.SourceMgr.findBufferContainingLoc(override->getLoc());
+    if (isAttrWrittenOnOverride)
+      diag.fixItRemove(parsedAttr->getRangeWithAt());
+    diag.flush();
+    ctx.Diags.diagnose(base, diag::overridden_here);
     break;
   }
   case OverrideAvailability::OverrideLessAvailable: {
@@ -2227,22 +2328,21 @@ static bool checkSingleOverride(ValueDecl *override, ValueDecl *base) {
     break;
   }
 
-  if (ctx.LangOpts.hasFeature(Feature::StrictMemorySafety, /*allowMigration=*/true)) {
-    // If the override is unsafe but the base declaration is not, then the
-    // inheritance itself is unsafe.
-    auto subs = SubstitutionMap::getOverrideSubstitutions(base, override);
-    ConcreteDeclRef overrideRef(override);
-    ConcreteDeclRef baseRef(base, subs);
-    if (isUnsafe(overrideRef) && !isUnsafe(baseRef)) {
-      // Don't diagnose @unsafe overrides if the subclass is @unsafe.
-      auto overridingClass = override->getDeclContext()->getSelfClassDecl();
-      bool shouldDiagnose = !overridingClass || !isUnsafe(overridingClass);
+  // If the override is unsafe but the base declaration is not, then the
+  // inheritance itself is unsafe.
+  auto subs = SubstitutionMap::getOverrideSubstitutions(base, override);
+  ConcreteDeclRef overrideRef(override);
+  ConcreteDeclRef baseRef(base, subs);
+  if (isUnsafe(overrideRef) && !isUnsafe(baseRef)) {
+    // Don't diagnose @unsafe overrides if the subclass is @unsafe.
+    auto overridingClass = override->getDeclContext()->getSelfClassDecl();
+    bool shouldDiagnose = !overridingClass || !isUnsafe(overridingClass);
 
-      if (shouldDiagnose) {
-        diagnoseUnsafeUse(UnsafeUse::forOverride(override, base));
-      }
+    if (shouldDiagnose) {
+      diagnoseUnsafeUse(UnsafeUse::forOverride(override, base));
     }
   }
+
   /// Check attributes associated with the base; some may need to merged with
   /// or checked against attributes in the overriding declaration.
   AttributeOverrideChecker attrChecker(base, override);
@@ -2314,6 +2414,19 @@ computeOverriddenAssociatedTypes(AssociatedTypeDecl *assocType) {
 
     // Objective-C protocols
     if (inheritedProto->isObjC()) return TypeWalker::Action::Continue;
+
+    // Associated types defined within reparentable protocol RP
+    // are not "overridden" by one defined in a downstream protocol, i.e.,
+    // if P inherits from RP, then P's associated type does not override RP's,
+    // causing P's associated type to serves as the anchor.
+    //
+    // We skip processing any protocols further inherited by RP as they should
+    // all be @reparentable as well.
+    //
+    // See a corresponding bit of code in `swift::removeOverriddenDecls`, where
+    // we deprioritize @reparentable associated types in name-lookup too.
+    if (inheritedProto->getAttrs().hasAttribute<ReparentableAttr>())
+      return TypeWalker::Action::SkipNode;
 
     // Look for associated types with the same name.
     bool foundAny = false;
@@ -2414,10 +2527,12 @@ computeOverriddenDecls(ValueDecl *decl, bool ignoreMissingImports) {
       case AccessorKind::DistributedGet:
       case AccessorKind::Read:
       case AccessorKind::YieldingBorrow:
+      case AccessorKind::Borrow:
         break;
 
       case AccessorKind::Modify:
       case AccessorKind::YieldingMutate:
+      case AccessorKind::Mutate:
       case AccessorKind::Set:
         // For setter accessors, we need the base's setter to be
         // accessible from the overriding context, or it's not an override.
@@ -2458,31 +2573,37 @@ computeOverriddenDecls(ValueDecl *decl, bool ignoreMissingImports) {
     return noResults;
   }
 
-  auto matches = matcher.match(OverrideCheckingAttempt::PerfectMatch);
-  if (matches.empty()) {
-    return noResults;
+  // Mismatches on @Sendable and global-actor attributes are treated as
+  // warnings depending on the language mode and declaration attributes.
+  // `checkOverrides` would produce mismatching override results and so
+  // should this method.
+  for (auto attempt : {OverrideCheckingAttempt::PerfectMatch,
+                       OverrideCheckingAttempt::MismatchedConcurrency}) {
+    auto matches = matcher.match(attempt);
+    if (matches.empty())
+      continue;
+
+    // If we have more than one potential match from a class, diagnose the
+    // ambiguity and fail.
+    if (matches.size() > 1 && decl->getDeclContext()->getSelfClassDecl()) {
+      diagnoseGeneralOverrideFailure(decl, matches, attempt);
+      invalidateOverrideAttribute(decl);
+      return noResults;
+    }
+
+    // Check the matches. If any are ill-formed, invalidate the override
+    // attribute
+    // so we don't try again.
+    return matcher.checkPotentialOverrides(matches, attempt);
   }
 
-  // If we have more than one potential match from a class, diagnose the
-  // ambiguity and fail.
-  if (matches.size() > 1 && decl->getDeclContext()->getSelfClassDecl()) {
-    diagnoseGeneralOverrideFailure(decl, matches,
-                                   OverrideCheckingAttempt::PerfectMatch);
-    invalidateOverrideAttribute(decl);
-    return noResults;
-  }
-
-  // Check the matches. If any are ill-formed, invalidate the override attribute
-  // so we don't try again.
-  return matcher.checkPotentialOverrides(matches,
-                                         OverrideCheckingAttempt::PerfectMatch);
+  return noResults;
 }
 
 llvm::TinyPtrVector<ValueDecl *>
 OverriddenDeclsRequest::evaluate(Evaluator &evaluator, ValueDecl *decl) const {
-  auto abiRole = ABIRoleInfo(decl);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart()) {
-    auto apiOverriddenDecls = abiRole.getCounterpart()->getOverriddenDecls();
+  if (auto *api = ABIRoleInfo(decl).getAPICounterpart()) {
+    auto apiOverriddenDecls = api->getOverriddenDecls();
 
     TinyPtrVector<ValueDecl *> abiOverriddenDecls;
     for (auto apiOverriddenDecl : apiOverriddenDecls) {
@@ -2492,6 +2613,13 @@ OverriddenDeclsRequest::evaluate(Evaluator &evaluator, ValueDecl *decl) const {
 
     return abiOverriddenDecls;
   }
+
+  // A @cxx implementation is the body of a C++ method, whose C++ declaration
+  // says what it overrides; the Swift function overrides nothing. Its
+  // `override` keyword is checked against the C++ declaration when it is
+  // matched to the imported method.
+  if (decl->getAttrs().hasAttribute<CxxDeclAttr>(/*AllowInvalid=*/true))
+    return {};
 
   auto &ctx = decl->getASTContext();
   auto overridden = computeOverriddenDecls(decl, false);

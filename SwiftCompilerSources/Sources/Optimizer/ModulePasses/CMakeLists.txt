@@ -7,9 +7,12 @@
 # See http://swift.org/CONTRIBUTORS.txt for Swift project authors
 
 swift_compiler_sources(Optimizer
+  ConformanceCheckOptimization.swift
   DiagnoseUnknownConstValues.swift
   EmbeddedSwiftDiagnostics.swift
+  FunctionSignatureOptimization.swift
   MandatoryPerformanceOptimizations.swift
   ReadOnlyGlobalVariables.swift
   StackProtection.swift
+  WitnessTableSpecialization.swift
 )

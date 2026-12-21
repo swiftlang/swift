@@ -15,9 +15,7 @@
 
 #include "swift/AST/ASTWalker.h"
 #include "swift/Basic/Defer.h"
-#include "swift/Basic/LLVM.h"
 #include "swift/Basic/SourceLoc.h"
-#include "llvm/ADT/PointerUnion.h"
 #include "llvm/Support/SaveAndRestore.h"
 
 namespace clang {
@@ -197,6 +195,8 @@ public:
   virtual bool visitModuleReference(ModuleEntity Mod, CharSourceRange Range);
 
   virtual bool shouldWalkIntoGenericParams() { return true; }
+
+  virtual bool shouldWalkIntoForEachDesugaredStmt() { return false; }
 
   /// Only walk the arguments of a macro, to represent the source as written.
   virtual MacroWalking getMacroWalkingBehavior() const {

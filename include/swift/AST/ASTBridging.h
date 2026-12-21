@@ -25,6 +25,7 @@
 #include "swift/AST/GenericTypeParamKind.h"
 #include "swift/AST/Identifier.h"
 #include "swift/AST/LayoutConstraintKind.h"
+#include "swift/AST/LookupKinds.h"
 #include "swift/AST/PlatformKind.h"
 #include "swift/Basic/BasicBridging.h"
 #include "swift/Basic/WarningGroupBehavior.h"
@@ -59,6 +60,7 @@ class DiagnosticEngine;
 enum class DifferentiabilityKind : uint8_t;
 class Fingerprint;
 class Identifier;
+class GenericEnvironment;
 class IfConfigClauseRangeInfo;
 class GenericSignature;
 class GenericSignatureImpl;
@@ -80,6 +82,8 @@ class RequirementRepr;
 class Type;
 class CanType;
 class TypeBase;
+class ScopeRepr;
+class ScopeRestrictionRepr;
 class StmtConditionElement;
 class SubstitutionMap;
 enum class RequirementReprKind : unsigned;
@@ -93,12 +97,15 @@ class BridgedLangOptions;
 struct BridgedSubstitutionMap;
 struct BridgedGenericSignature;
 struct BridgedCanGenericSignature;
+struct BridgedGenericEnvironment;
 struct BridgedConformance;
 class BridgedParameterList;
+class BridgedDiagnosticArgument;
 
 // Forward declare the underlying AST node type for each wrapper.
 namespace swift {
 #define AST_BRIDGING_WRAPPER(Name) class Name;
+#define AST_BRIDGING_FORWARD_DECLARE
 #include "swift/AST/ASTBridgingWrappers.def"
 } // end namespace swift
 
@@ -262,12 +269,33 @@ SWIFT_NAME("BridgedASTContext.getIdentifier(self:_:)")
 swift::Identifier BridgedASTContext_getIdentifier(BridgedASTContext cContext,
                                                   BridgedStringRef cStr);
 
+/// If \p name is the real name of a module that was aliased with
+/// -module-alias, return the alias; otherwise return an empty string.
+SWIFT_NAME("BridgedASTContext.aliasForAliasedRealModuleName(self:_:)")
+BridgedStringRef
+BridgedASTContext_aliasForAliasedRealModuleName(BridgedASTContext cContext,
+                                                swift::Identifier name);
+
+/// Whether declarations named with a '$' prefix are allowed at \p loc: the
+/// language option is on, or the location is inside a macro expansion or a
+/// module interface.
+SWIFT_NAME("BridgedASTContext.allowsDollarIdentifierDecls(self:at:in:)")
+bool BridgedASTContext_allowsDollarIdentifierDecls(BridgedASTContext cContext,
+                                                   swift::SourceLoc loc,
+                                                   BridgedDeclContext cDC);
+
 SWIFT_NAME("BridgedASTContext.getDollarIdentifier(self:_:)")
 swift::Identifier
 BridgedASTContext_getDollarIdentifier(BridgedASTContext cContext, size_t idx);
 
 SWIFT_NAME("getter:BridgedASTContext.langOpts(self:)")
 BridgedLangOptions BridgedASTContext_langOpts(BridgedASTContext cContext);
+
+/// Whether the effective language mode is at least `major.minor`, which must
+/// name a supported language mode (e.g. 4.2 or 5.0).
+SWIFT_NAME("BridgedLangOptions.isLanguageModeAtLeast(self:major:minor:)")
+bool BridgedLangOptions_isLanguageModeAtLeast(BridgedLangOptions cLangOpts,
+                                              SwiftInt major, SwiftInt minor);
 
 SWIFT_NAME("BridgedLangOptions.hasAttributeNamed(self:_:)")
 bool BridgedLangOptions_hasAttributeNamed(BridgedLangOptions cLangOpts,
@@ -286,6 +314,18 @@ bool BridgedASTContext_canImport(BridgedASTContext cContext,
                                  BridgedCanImportVersion versionKind,
                                  const SwiftInt *_Nullable versionComponents,
                                  SwiftInt numVersionComponents);
+
+/// Like `canImport`, but does not emit any diagnostics or update the
+/// `CanImportModuleVersions` cache. Use this from analysis paths that
+/// re-evaluate `#if canImport(...)` after the compiler's primary
+/// `EvaluateIfConditionRequest` has already done so, to avoid duplicate
+/// diagnostics.
+SWIFT_NAME("BridgedASTContext.testCanImport(self:importPath:versionKind:versionComponents:numVersionComponents:)")
+bool BridgedASTContext_testCanImport(BridgedASTContext cContext,
+                                     BridgedStringRef importPath,
+                                     BridgedCanImportVersion versionKind,
+                                     const SwiftInt *_Nullable versionComponents,
+                                     SwiftInt numVersionComponents);
 
 SWIFT_NAME("getter:BridgedASTContext.staticBuildConfigurationPtr(self:)")
 void * _Nonnull BridgedASTContext_staticBuildConfiguration(BridgedASTContext cContext);
@@ -336,25 +376,46 @@ struct BridgedDeclObj {
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedStringRef Type_getName() const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedStringRef Value_getUserFacingName() const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE swift::SourceLoc Value_getNameLoc() const;
+  BRIDGED_INLINE BridgedDiagnosticArgument Value_asDiagnosticArgument() const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE swift::Identifier
   Value_getBaseIdentifier() const;
   BRIDGED_INLINE bool hasClangNode() const;
   BRIDGED_INLINE bool Value_isObjC() const;
   BRIDGED_INLINE bool AbstractStorage_isConst() const;
+  BRIDGED_INLINE bool Var_isLet() const;
+  BRIDGED_INLINE bool Var_hasInitialValue() const;
+  BRIDGED_INLINE void Var_emitLetToVarNoteIfSimple() const;
   BRIDGED_INLINE bool GenericType_isGenericAtAnyLevel() const;
   BRIDGED_INLINE bool NominalType_isGlobalActor() const;
+  BRIDGED_INLINE bool NominalType_hasNonUniqueDefinition() const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedASTType
   NominalType_getDeclaredInterfaceType() const;
+  SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedASTType NominalType_getSelfInterfaceType() const;
+  BRIDGED_INLINE void NominalType_getAllProtocols(
+          void * _Nonnull resultArray,
+          void (* _Nonnull appendFn)(void * _Nonnull resultArray, BridgedDeclObj protocol)) const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE OptionalBridgedDeclObj NominalType_getValueTypeDestructor() const;
-  BRIDGED_INLINE bool Enum_hasRawType() const;
+  BRIDGED_INLINE SwiftInt NominalType_getNumStoredProperties() const;
+  SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedDeclObj NominalType_getStoredProperty(SwiftInt index) const;
+  SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedASTType Enum_getRawType() const;
   BRIDGED_INLINE bool Struct_hasUnreferenceableStorage() const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedASTType Class_getSuperclass() const;
+  SWIFT_IMPORT_UNSAFE BRIDGED_INLINE OptionalBridgedDeclObj Class_getSuperclassDecl() const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedDeclObj Class_getDestructor() const;
+  SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedDeclObj Accessor_getStorage() const;
   BRIDGED_INLINE bool Class_isForeign() const;
   BRIDGED_INLINE bool ProtocolDecl_requiresClass() const;
   BRIDGED_INLINE bool ProtocolDecl_isMarkerProtocol() const;
+  BRIDGED_INLINE bool ProtocolDecl_isEligibleForFastCasting() const;
+  SWIFT_IMPORT_UNSAFE BRIDGED_INLINE OptionalBridgedDeclObj ProtocolDecl_getSuperClassDecl() const;
+  BRIDGED_INLINE SwiftInt ProtocolDecl_getNumInheritedProtocols() const;
+  SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedDeclObj ProtocolDecl_getInheritedProtocols(SwiftInt index) const;
   BRIDGED_INLINE bool AbstractFunction_isOverridden() const;
+  BRIDGED_INLINE bool AbstractFunction_isDistributedWitnessWithAdHocSerializationRequirement() const;
+  SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedParameterList
+  AbstractFunction_getParameterList() const;
   BRIDGED_INLINE bool Constructor_isInheritable() const;
+  BRIDGED_INLINE bool Constructor_isFailable() const;
   BRIDGED_INLINE bool Destructor_isIsolated() const;
   BRIDGED_INLINE bool EnumElementDecl_hasAssociatedValues() const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedParameterList
@@ -364,6 +425,8 @@ struct BridgedDeclObj {
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedStringRef AccessorDecl_getKindName() const;
   BRIDGED_INLINE void GenericContext_setGenericSignature(BridgedGenericSignature genericSignature) const;
   BRIDGED_INLINE void ValueDecl_setAccess(swift::AccessLevel accessLevel) const;
+  BRIDGED_INLINE bool ValueDecl_hasOpenAccess(BridgedDeclContext useDC) const;
+  BRIDGED_INLINE bool ValueDecl_hasOpenAccess() const;
   BRIDGED_INLINE void NominalTypeDecl_addMember(BridgedDeclObj member) const;
 };
 
@@ -505,12 +568,29 @@ public:
 
   BridgedDiagnosticArgument(SwiftInt i);
   BridgedDiagnosticArgument(BridgedStringRef s);
+  BridgedDiagnosticArgument(swift::Identifier identifier);
 };
+
+/// Create an argument holding an unsigned value.
+///
+/// This is a factory rather than a constructor because the diagnostic engine
+/// formats signed and unsigned arguments differently, so a diagnostic declared
+/// as taking `unsigned` must be given an unsigned argument, and an overload set
+/// on integer width would be ambiguous in Swift.
+SWIFT_NAME("BridgedDiagnosticArgument.unsigned(_:)")
+BridgedDiagnosticArgument
+BridgedDiagnosticArgument_createUnsigned(unsigned value);
 
 class BridgedFixIt {
 public:
   swift::CharSourceRange replacementRange;
   BridgedStringRef replacementText;
+};
+
+class BridgedDiagnosticCategoryEntry {
+public:
+  BridgedStringRef name;
+  BridgedStringRef documentationPath;
 };
 
 class BridgedDiagnosticFixIt {
@@ -536,12 +616,22 @@ public:
 };
 
 // FIXME: Can we bridge InFlightDiagnostic?
+/// If \p warnUntilLanguageMode is not \c BridgedLanguageMode_none, the
+/// diagnostic is limited to a warning in earlier language modes, as with
+/// \c InFlightDiagnostic::warnUntilLanguageMode.
 SWIFT_NAME("BridgedDiagnosticEngine.diagnose(self:at:_:_:highlightAt:"
-           "highlightLength:fixIts:)")
+           "highlightLength:fixIts:warnUntilLanguageMode:)")
 void BridgedDiagnosticEngine_diagnose(
     BridgedDiagnosticEngine, swift::SourceLoc loc, swift::DiagID diagID,
     BridgedArrayRef arguments, swift::SourceLoc highlightStart,
-    uint32_t hightlightLength, BridgedArrayRef fixIts);
+    uint32_t hightlightLength, BridgedArrayRef fixIts,
+    BridgedLanguageMode warnUntilLanguageMode);
+
+/// Whether \p diagID is declared `PointsToFirstBadToken`: when reported at a
+/// token that starts a line, it is reported at the end of the previous token.
+SWIFT_NAME("BridgedDiagnosticEngine.pointsToFirstBadToken(self:_:)")
+bool BridgedDiagnosticEngine_pointsToFirstBadToken(BridgedDiagnosticEngine,
+                                                   swift::DiagID diagID);
 
 SWIFT_NAME("BridgedDiagnosticEngine.getLocationFromExternalSource(self:path:line:column:)")
 swift::SourceLoc BridgedDiagnostic_getLocationFromExternalSource(
@@ -594,6 +684,24 @@ SWIFT_NAME("getter:BridgedDeclContext.isModuleScopeContext(self:)")
 BRIDGED_INLINE bool
 BridgedDeclContext_isModuleScopeContext(BridgedDeclContext dc);
 
+/// Whether a 'deinit' may be declared directly in this context: a struct, enum,
+/// or class, or an `@_objcImplementation` extension.
+SWIFT_NAME("getter:BridgedDeclContext.allowsDestructorDecl(self:)")
+bool BridgedDeclContext_allowsDestructorDecl(BridgedDeclContext dc);
+
+/// Whether this context is a protocol, where an 'associatedtype' is allowed.
+SWIFT_NAME("getter:BridgedDeclContext.isProtocolContext(self:)")
+bool BridgedDeclContext_isProtocolContext(BridgedDeclContext dc);
+
+/// Whether this context is an enum, where 'case' elements are allowed.
+SWIFT_NAME("getter:BridgedDeclContext.isEnumContext(self:)")
+bool BridgedDeclContext_isEnumContext(BridgedDeclContext dc);
+
+/// Whether this context is a coroutine function (a `_read`/`_modify`
+/// accessor, ...), inside which `yield` is a keyword.
+SWIFT_NAME("getter:BridgedDeclContext.isCoroutineFunction(self:)")
+bool BridgedDeclContext_isCoroutineFunction(BridgedDeclContext dc);
+
 SWIFT_NAME("getter:BridgedDeclContext.isClosureExpr(self:)")
 BRIDGED_INLINE bool BridgedDeclContext_isClosureExpr(BridgedDeclContext dc);
 
@@ -611,6 +719,11 @@ BridgedDeclContext_getParentSourceFile(BridgedDeclContext dc);
 
 SWIFT_NAME("getter:BridgedSourceFile.isScriptMode(self:)")
 BRIDGED_INLINE bool BridgedSourceFile_isScriptMode(BridgedSourceFile sf);
+
+/// Whether \p sf is a module interface (`.swiftinterface`), in which accessors
+/// need no bodies.
+SWIFT_NAME("getter:BridgedSourceFile.isInterface(self:)")
+bool BridgedSourceFile_isInterface(BridgedSourceFile sf);
 
 SWIFT_NAME("BridgedSourceFile.addTopLevelDecl(self:_:)")
 BRIDGED_INLINE void BridgedSourceFile_addTopLevelDecl(BridgedSourceFile sf,
@@ -662,6 +775,31 @@ SWIFT_NAME("BridgedOptionalPlatformKind.init(from:)")
 BridgedOptionalPlatformKind
 PlatformKind_fromIdentifier(swift::Identifier ident);
 
+/// The platform name closest to \p cStr, for a "did you mean" suggestion, or an
+/// empty string if there is no close match.
+BridgedStringRef PlatformKind_closestCorrectedString(BridgedStringRef cStr);
+
+/// The name of \p kind as it should appear in a diagnostic, e.g.
+/// "'yielding borrow'".
+BridgedStringRef AccessorKind_nameForDiagnostic(swift::AccessorKind kind);
+
+/// The name of \p kind as it should appear in a diagnostic, with control over
+/// whether it is prefixed with an article ("a 'yielding borrow' accessor") and
+/// whether the underscored spelling is used ("a '_read' accessor").
+BridgedStringRef AccessorKind_nameForDiagnosticStyled(swift::AccessorKind kind,
+                                                      bool article,
+                                                      bool underscored);
+
+/// Whether \p kind is only available with the CoroutineAccessors feature.
+bool AccessorKind_requiresCoroutineAccessorsFeature(swift::AccessorKind kind);
+
+/// The bare source spelling of \p kind, e.g. "set". Unlike
+/// `nameForDiagnostic`, this is not quoted and not composed.
+BridgedStringRef AccessorKind_name(swift::AccessorKind kind);
+
+/// Whether \p kind may carry `async`/`throws` effects specifiers.
+bool AccessorKind_allowsEffectsSpecifiers(swift::AccessorKind kind);
+
 SWIFT_NAME("BridgedAvailabilityMacroMap.has(self:name:)")
 bool BridgedAvailabilityMacroMap_hasName(BridgedAvailabilityMacroMap map,
                                          BridgedStringRef name);
@@ -701,6 +839,13 @@ BRIDGED_INLINE swift::Identifier
 BridgedAvailabilityDomainOrIdentifier_getAsIdentifier(
     BridgedAvailabilityDomainOrIdentifier cVal);
 
+/// The platform \p cVal denotes, whether it is still an identifier or has
+/// already been resolved to a domain. A domain that is not a platform, such as
+/// the wildcard domain or a custom one, yields `PlatformKind::none`.
+SWIFT_NAME("BridgedOptionalPlatformKind.init(from:)")
+BridgedOptionalPlatformKind PlatformKind_fromDomainOrIdentifier(
+    BridgedAvailabilityDomainOrIdentifier cVal);
+
 SWIFT_NAME("BridgedAvailabilitySpec.createWildcard(_:loc:)")
 BridgedAvailabilitySpec
 BridgedAvailabilitySpec_createWildcard(BridgedASTContext cContext,
@@ -721,6 +866,10 @@ BridgedAvailabilitySpec_clone(BridgedAvailabilitySpec spec,
 SWIFT_NAME("BridgedAvailabilitySpec.setMacroLoc(self:_:)")
 void BridgedAvailabilitySpec_setMacroLoc(BridgedAvailabilitySpec spec,
                                          swift::SourceLoc loc);
+
+SWIFT_NAME("getter:BridgedAvailabilitySpec.macroLoc(self:)")
+swift::SourceLoc
+BridgedAvailabilitySpec_getMacroLoc(BridgedAvailabilitySpec spec);
 
 SWIFT_NAME("getter:BridgedAvailabilitySpec.domainOrIdentifier(self:)")
 BridgedAvailabilityDomainOrIdentifier
@@ -820,9 +969,37 @@ bool BridgedDeclAttribute_shouldBeRejectedByParser(swift::DeclAttrKind kind);
 SWIFT_NAME("BridgedDeclAttribute.isDeclModifier(_:)")
 bool BridgedDeclAttribute_isDeclModifier(swift::DeclAttrKind kind);
 
+/// Whether \p name can be parsed as a (possibly qualified or compound)
+/// declaration name, as the argument of `@available(..., renamed:)` must be.
+SWIFT_NAME("isParsableDeclName(_:)")
+bool BridgedStringRef_isParsableDeclName(BridgedStringRef name);
+
 SWIFT_NAME("BridgedDeclAttributes.add(self:_:)")
 void BridgedDeclAttributes_add(BridgedDeclAttributes *_Nonnull attrs,
                                BridgedDeclAttribute add);
+
+/// The result of checking a new attribute against those already on a
+/// declaration; see `BridgedDeclAttributes_checkDuplicate`.
+struct BridgedDuplicateAttributeInfo {
+  bool isDuplicate;
+  /// Whether the attribute is a declaration modifier (affects the wording).
+  bool isModifier;
+  /// Whether both are access-level attributes that specify different levels,
+  /// which is diagnosed differently from a plain duplicate.
+  bool hasDifferentAccessLevel;
+  swift::SourceLoc newLoc;
+  swift::SourceLoc previousLoc;
+  /// The ranges of the attributes, including any '@', for highlighting.
+  swift::CharSourceRange newRange;
+  swift::CharSourceRange previousRange;
+};
+
+/// Check whether \p newAttr duplicates an attribute in \p attrs of a kind that
+/// may appear only once, as `Parser::parseNewDeclAttribute` does.
+SWIFT_NAME("BridgedDeclAttributes.checkDuplicate(_:self:_:)")
+BridgedDuplicateAttributeInfo BridgedDeclAttributes_checkDuplicate(
+    BridgedASTContext cContext, const BridgedDeclAttributes *_Nonnull attrs,
+    BridgedDeclAttribute newAttr);
 
 SWIFT_NAME("BridgedDeclAttributes.hasAttribute(self:_:)")
 bool BridgedDeclAttributes_hasAttribute(
@@ -867,6 +1044,9 @@ BridgedAvailableAttr_createUnavailableInEmbedded(BridgedASTContext cContext,
 
 SWIFT_NAME("BridgedAvailableAttr.setIsGroupMember(self:)")
 void BridgedAvailableAttr_setIsGroupMember(BridgedAvailableAttr cAttr);
+SWIFT_NAME("BridgedAvailableAttr.setMacroLoc(self:_:)")
+void BridgedAvailableAttr_setMacroLoc(BridgedAvailableAttr cAttr,
+                                      swift::SourceLoc loc);
 SWIFT_NAME("BridgedAvailableAttr.setIsGroupedWithWildcard(self:)")
 void BridgedAvailableAttr_setIsGroupedWithWildcard(BridgedAvailableAttr cAttr);
 SWIFT_NAME("BridgedAvailableAttr.setIsGroupTerminator(self:)")
@@ -894,6 +1074,27 @@ BridgedAllowFeatureSuppressionAttr_createParsed(BridgedASTContext cContext,
                                                 bool inverted,
                                                 BridgedArrayRef cFeatures);
 
+SWIFT_NAME("BridgedPreInverseGenericsAttr.createParsed(_:atLoc:range:)")
+BridgedPreInverseGenericsAttr
+BridgedPreInverseGenericsAttr_createParsed(BridgedASTContext cContext,
+                                           swift::SourceLoc atLoc,
+                                           swift::SourceRange range);
+
+SWIFT_NAME("BridgedPreInverseGenericsAttr.createParsed(_:atLoc:range:exceptType:)")
+BridgedPreInverseGenericsAttr
+BridgedPreInverseGenericsAttr_createParsedWithExcept(
+    BridgedASTContext cContext, swift::SourceLoc atLoc,
+    swift::SourceRange range, BridgedTypeRepr cExceptType);
+
+/// Create the attribute for the `@_preInverseGenericsExceptCopyable` shorthand,
+/// whose `except:` type is `~Copyable` and is already resolved rather than
+/// written in source.
+SWIFT_NAME("BridgedPreInverseGenericsAttr.createParsedExceptCopyable(_:atLoc:range:)")
+BridgedPreInverseGenericsAttr
+BridgedPreInverseGenericsAttr_createParsedExceptCopyable(
+    BridgedASTContext cContext, swift::SourceLoc atLoc,
+    swift::SourceRange range);
+
 SWIFT_NAME(
     "BridgedBackDeployedAttr.createParsed(_:atLoc:range:platform:version:)")
 BridgedBackDeployedAttr BridgedBackDeployedAttr_createParsed(
@@ -901,12 +1102,34 @@ BridgedBackDeployedAttr BridgedBackDeployedAttr_createParsed(
     swift::SourceRange range, swift::PlatformKind platform,
     BridgedVersionTuple cVersion);
 
+enum ENUM_EXTENSIBILITY_ATTR(closed) BridgedCOMThreadingModel {
+  BridgedCOMThreadingModelSingle,
+  BridgedCOMThreadingModelApartment,
+  BridgedCOMThreadingModelFree,
+  BridgedCOMThreadingModelBoth,
+  BridgedCOMThreadingModelNeutral,
+};
+
+SWIFT_NAME("BridgedCOMAttr.createParsed(_:atLoc:range:interface:implementation:threading:)")
+BridgedCOMAttr BridgedCOMAttr_createParsed(BridgedASTContext context,
+                                           swift::SourceLoc location,
+                                           swift::SourceRange range,
+                                           BridgedStringRef interface,
+                                           BridgedStringRef implementation,
+                                           BridgedCOMThreadingModel threading);
+
 SWIFT_NAME("BridgedCDeclAttr.createParsed(_:atLoc:range:name:underscored:)")
 BridgedCDeclAttr BridgedCDeclAttr_createParsed(BridgedASTContext cContext,
                                                swift::SourceLoc atLoc,
                                                swift::SourceRange range,
                                                BridgedStringRef cName,
                                                bool underscored);
+
+SWIFT_NAME("BridgedCxxDeclAttr.createParsed(_:atLoc:range:name:)")
+BridgedCxxDeclAttr BridgedCxxDeclAttr_createParsed(BridgedASTContext cContext,
+                                                   swift::SourceLoc atLoc,
+                                                   swift::SourceRange range,
+                                                   BridgedStringRef cName);
 
 SWIFT_NAME("BridgedCustomAttr.createParsed(atLoc:type:declContext:initContext:"
            "argumentList:)")
@@ -977,6 +1200,16 @@ SWIFT_NAME("BridgedExclusivityAttr.createParsed(_:atLoc:range:mode:)")
 BridgedExclusivityAttr BridgedExclusivityAttr_createParsed(
     BridgedASTContext cContext, swift::SourceLoc atLoc,
     swift::SourceRange range, BridgedExclusivityAttrMode cMode);
+
+enum ENUM_EXTENSIBILITY_ATTR(closed) BridgedNonexhaustiveMode {
+  BridgedNonexhaustiveModeError,
+  BridgedNonexhaustiveModeWarning,
+};
+
+SWIFT_NAME("BridgedNonexhaustiveAttr.createParsed(_:atLoc:range:mode:)")
+BridgedNonexhaustiveAttr BridgedNonexhaustiveAttr_createParsed(
+    BridgedASTContext cContext, swift::SourceLoc atLoc,
+    swift::SourceRange range, BridgedNonexhaustiveMode cMode);
 
 SWIFT_NAME("BridgedExposeAttr.createParsed(_:atLoc:range:name:kind:)")
 BridgedExposeAttr BridgedExposeAttr_createParsed(BridgedASTContext cContext,
@@ -1121,6 +1354,10 @@ BRIDGED_INLINE swift::MacroRole unbridge(BridgedMacroRole cRole);
 SWIFT_NAME("BridgedMacroRole.init(from:)")
 BridgedMacroRole BridgedMacroRole_fromString(BridgedStringRef str);
 
+SWIFT_NAME("BridgedMacroRole.isSupported(self:in:)")
+bool BridgedMacroRole_isSupported(BridgedMacroRole role,
+                                  BridgedASTContext cContext);
+
 SWIFT_NAME("getter:BridgedMacroRole.isAttached(self:)")
 BRIDGED_INLINE bool BridgedMacroRole_isAttached(BridgedMacroRole role);
 
@@ -1154,9 +1391,14 @@ BridgedSwiftNativeObjCRuntimeBaseAttr_createParsed(BridgedASTContext cContext,
                                                    swift::SourceRange range,
                                                    swift::Identifier name);
 
-SWIFT_NAME("BridgedWarnAttr.createParsed(_:atLoc:range:diagGroupName:behavior:reason:)")
-BridgedWarnAttr
-BridgedWarnAttr_createParsed(BridgedASTContext cContext,
+/// Whether \p diagGroupName names a known diagnostic group. An unknown group
+/// must be diagnosed and the attribute dropped before calling
+/// BridgedDiagnoseAttr_createParsed.
+bool BridgedDiagnoseAttr_isKnownGroup(swift::Identifier diagGroupName);
+
+SWIFT_NAME("BridgedDiagnoseAttr.createParsed(_:atLoc:range:diagGroupName:behavior:reason:)")
+BridgedDiagnoseAttr
+BridgedDiagnoseAttr_createParsed(BridgedASTContext cContext,
                              swift::SourceLoc atLoc,
                              swift::SourceRange range,
                              swift::Identifier diagGroupName,
@@ -1293,16 +1535,34 @@ BridgedReferenceOwnershipAttr BridgedReferenceOwnershipAttr_createParsed(
     BridgedASTContext cContext, swift::SourceLoc atLoc,
     swift::SourceRange range, BridgedReferenceOwnership cKind);
 
-SWIFT_NAME("BridgedSectionAttr.createParsed(_:atLoc:range:name:)")
+SWIFT_NAME("BridgedSectionAttr.createParsed(_:atLoc:range:isDefault:name:)")
 BridgedSectionAttr BridgedSectionAttr_createParsed(BridgedASTContext cContext,
                                                    swift::SourceLoc atLoc,
                                                    swift::SourceRange range,
+                                                   bool isDefault,
                                                    BridgedStringRef cName);
 
 SWIFT_NAME("BridgedSemanticsAttr.createParsed(_:atLoc:range:value:)")
 BridgedSemanticsAttr BridgedSemanticsAttr_createParsed(
     BridgedASTContext cContext, swift::SourceLoc atLoc,
     swift::SourceRange range, BridgedStringRef cValue);
+
+SWIFT_NAME("BridgedTailAllocatedAttr.createParsed(_:atLoc:range:countsName:"
+           "countsNameLoc:types:)")
+BridgedTailAllocatedAttr BridgedTailAllocatedAttr_createParsed(
+    BridgedASTContext cContext, swift::SourceLoc atLoc,
+    swift::SourceRange range, swift::Identifier countsName,
+    swift::SourceLoc countsNameLoc, BridgedArrayRef cTypes);
+
+SWIFT_NAME("BridgedTargetAttr.createParsed(_:atLoc:range:value:)")
+BridgedTargetAttr BridgedTargetAttr_createParsed(
+    BridgedASTContext cContext, swift::SourceLoc atLoc,
+    swift::SourceRange range, BridgedStringRef cValue);
+
+SWIFT_NAME("BridgedScopeParamsAttr.createParsed(_:atLoc:range:params:)")
+BridgedScopeParamsAttr BridgedScopeParamsAttr_createParsed(
+    BridgedASTContext cContext, swift::SourceLoc atLoc,
+    swift::SourceRange range, BridgedArrayRef cParams);
 
 SWIFT_NAME("BridgedSetterAccessAttr.createParsed(_:range:accessLevel:)")
 BridgedSetterAccessAttr
@@ -1366,14 +1626,38 @@ BridgedUnavailableFromAsyncAttr BridgedUnavailableFromAsyncAttr_createParsed(
     BridgedASTContext cContext, swift::SourceLoc atLoc,
     swift::SourceRange range, BridgedStringRef cMessage);
 
+SWIFT_NAME("BridgedUnsafeAttr.createParsed(_:atLoc:range:isAlways:)")
+BridgedUnsafeAttr
+BridgedUnsafeAttr_createParsed(BridgedASTContext cContext,
+                               swift::SourceLoc atLoc, swift::SourceRange range,
+                               bool isAlways);
+
+BRIDGED_OPTIONAL(swift::ExecutionSemantics, ExecutionSemantics)
+
+SWIFT_NAME("BridgedCallableAttr.createParsed(_:atLoc:range:)")
+BridgedCallableAttr BridgedCallableAttr_createParsed(BridgedASTContext cContext,
+                                                     swift::SourceLoc atLoc,
+                                                     swift::SourceRange range);
+
 //===----------------------------------------------------------------------===//
 // MARK: Decls
 //===----------------------------------------------------------------------===//
 
 struct BridgedFingerprint;
 
+SWIFT_NAME("BridgedDecl.setInvalid(self:)")
+void BridgedDecl_setInvalid(BridgedDecl decl);
+
 SWIFT_NAME("BridgedDecl.attachParsedAttrs(self:_:)")
 void BridgedDecl_attachParsedAttrs(BridgedDecl decl, BridgedDeclAttributes attrs);
+
+/// Record the location of the ';' that follows \p node, if any.
+SWIFT_NAME("BridgedASTNode.setTrailingSemiLoc(self:_:)")
+void BridgedASTNode_setTrailingSemiLoc(BridgedASTNode node,
+                                       swift::SourceLoc semiLoc);
+
+SWIFT_NAME("BridgedDecl.setTrailingSemiLoc(self:_:)")
+void BridgedDecl_setTrailingSemiLoc(BridgedDecl decl, swift::SourceLoc semiLoc);
 
 SWIFT_NAME("BridgedDecl.forEachDeclToHoist(self:_:)")
 void BridgedDecl_forEachDeclToHoist(BridgedDecl decl,
@@ -1384,6 +1668,18 @@ enum ENUM_EXTENSIBILITY_ATTR(closed) BridgedStaticSpelling {
   BridgedStaticSpellingStatic,
   BridgedStaticSpellingClass
 };
+
+/// Create an argument holding a static spelling, for a diagnostic declared as
+/// taking `StaticSpellingKind`.
+SWIFT_NAME("BridgedDiagnosticArgument.staticSpelling(_:)")
+BridgedDiagnosticArgument
+BridgedDiagnosticArgument_createStaticSpelling(BridgedStaticSpelling spelling);
+
+/// Create an argument holding a declaration attribute, for a diagnostic
+/// declared as taking `DeclAttribute`.
+SWIFT_NAME("BridgedDiagnosticArgument.declAttribute(_:)")
+BridgedDiagnosticArgument
+BridgedDiagnosticArgument_createDeclAttribute(BridgedDeclAttribute attribute);
 
 struct BridgedAccessorRecord {
   swift::SourceLoc lBraceLoc;
@@ -1401,6 +1697,15 @@ BridgedAccessorDecl BridgedAccessorDecl_createParsed(
     BridgedNullableParameterList cParamList, swift::SourceLoc asyncLoc,
     swift::SourceLoc throwsLoc, BridgedNullableTypeRepr cThrownType);
 
+// When the CoroutineAccessors feature is enabled, rewrite a parsed
+// `_read`/`_modify` accessor to its yielding counterpart, mirroring the C++
+// parser's ParsedAccessors::record.  A no-op for any other accessor kind.  Only
+// valid for accessors parsed from surface source (ASTGen never parses
+// .swiftinterface/.sil, where `_read`/`_modify` are ABI declarations).
+SWIFT_NAME("BridgedAccessorDecl.remapLegacyCoroutineAccessorIfEnabled(self:)")
+void BridgedAccessorDecl_remapLegacyCoroutineAccessorIfEnabled(
+    BridgedAccessorDecl cAccessor);
+
 enum ENUM_EXTENSIBILITY_ATTR(closed) BridgedVarDeclIntroducer {
   BridgedVarDeclIntroducerLet = 0,
   BridgedVarDeclIntroducerVar = 1,
@@ -1409,12 +1714,14 @@ enum ENUM_EXTENSIBILITY_ATTR(closed) BridgedVarDeclIntroducer {
 };
 
 SWIFT_NAME("BridgedPatternBindingDecl.createParsed(_:declContext:attributes:"
-           "staticLoc:staticSpelling:introducerLoc:introducer:entries:)")
+           "staticLoc:staticSpelling:introducerLoc:introducer:entries:"
+           "isTopLevelGlobal:)")
 BridgedPatternBindingDecl BridgedPatternBindingDecl_createParsed(
     BridgedASTContext cContext, BridgedDeclContext cDeclContext,
     BridgedDeclAttributes cAttrs, swift::SourceLoc staticLoc,
     BridgedStaticSpelling cStaticSpelling, swift::SourceLoc introducerLoc,
-    BridgedVarDeclIntroducer cIntorducer, BridgedArrayRef cBindingEntries);
+    BridgedVarDeclIntroducer cIntorducer, BridgedArrayRef cBindingEntries,
+    bool isTopLevelGlobal);
 
 SWIFT_NAME("BridgedParamDecl.createParsed(_:declContext:specifierLoc:argName:"
            "argNameLoc:paramName:paramNameLoc:defaultValue:"
@@ -1451,6 +1758,11 @@ enum ENUM_EXTENSIBILITY_ATTR(closed) BridgedParamSpecifier {
 
 BRIDGED_INLINE swift::ParamSpecifier unbridge(BridgedParamSpecifier kind);
 
+/// The location of an explicit `specifier` on the parameter, or an invalid location.
+SWIFT_NAME("BridgedParamDecl.getSpecifierLoc(self:_:)")
+swift::SourceLoc BridgedParamDecl_getSpecifierLoc(BridgedParamDecl cDecl,
+                                                  BridgedParamSpecifier cSpecifier);
+
 SWIFT_NAME("BridgedParamDecl.setSpecifier(self:_:)")
 BRIDGED_INLINE void
 BridgedParamDecl_setSpecifier(BridgedParamDecl cDecl,
@@ -1459,12 +1771,72 @@ BridgedParamDecl_setSpecifier(BridgedParamDecl cDecl,
 SWIFT_NAME("BridgedParamDecl.setImplicit(self:)")
 BRIDGED_INLINE void BridgedParamDecl_setImplicit(BridgedParamDecl cDecl);
 
+/// Whether this parameter has a name that can be written in source, so that a
+/// diagnostic can suggest it.
+SWIFT_NAME("getter:BridgedParamDecl.hasName(self:)")
+BRIDGED_INLINE bool BridgedParamDecl_hasName(BridgedParamDecl cDecl);
+
+/// The parameter's name as it appears in source. The returned string is owned by
+/// the identifier table, so it outlives the call.
+SWIFT_NAME("getter:BridgedParamDecl.nameStr(self:)")
+BRIDGED_INLINE BridgedStringRef
+BridgedParamDecl_getNameStr(BridgedParamDecl cDecl);
+
 SWIFT_NAME("BridgedConstructorDecl.setParsedBody(self:_:)")
 void BridgedConstructorDecl_setParsedBody(BridgedConstructorDecl decl,
                                           BridgedBraceStmt body);
 
 SWIFT_NAME("BridgedFuncDecl.setParsedBody(self:_:)")
 void BridgedFuncDecl_setParsedBody(BridgedFuncDecl decl, BridgedBraceStmt body);
+
+/// Record that the body of the function-like declaration \p decl spans
+/// \p range ('{' through '}') and will be built on demand.
+SWIFT_NAME("BridgedDecl.setBodyDelayed(self:range:hasNestedTypeDeclarations:)")
+void BridgedDecl_setBodyDelayed(BridgedDecl decl, swift::SourceRange range,
+                                bool hasNestedTypeDeclarations);
+
+/// Count the parse of a function body, as `Parser::parseAbstractFunctionBodyImpl`
+/// does.
+SWIFT_NAME("BridgedASTContext.recordFunctionBodyParsed(self:)")
+void BridgedASTContext_recordFunctionBodyParsed(BridgedASTContext cContext);
+
+/// Count the parse of the members of a nominal type or extension, as the C++
+/// parser does in `Parser::parseDeclList`.
+SWIFT_NAME("BridgedASTContext.recordIterableDeclContextParsed(self:)")
+void BridgedASTContext_recordIterableDeclContextParsed(BridgedASTContext cContext);
+
+/// Record that the members of the nominal type or extension \p decl will be
+/// built on demand, and what its body is known to contain.
+SWIFT_NAME("BridgedDecl.setMembersDelayed(self:hasOperatorDeclarations:hasNestedClassDeclarations:hasDerivativeDeclarations:)")
+void BridgedDecl_setMembersDelayed(BridgedDecl decl,
+                                   bool hasOperatorDeclarations,
+                                   bool hasNestedClassDeclarations,
+                                   bool hasDerivativeDeclarations);
+
+/// Record the fingerprint of the tokens of the body of a function-like
+/// declaration whose body was built eagerly. Incremental recompilation compares
+/// these to find the bodies that changed.
+SWIFT_NAME("BridgedDecl.setBodyFingerprint(self:_:)")
+void BridgedDecl_setBodyFingerprint(BridgedDecl decl,
+                                    BridgedFingerprint fingerprint);
+
+SWIFT_NAME("BridgedDecl.setHasNestedTypeDeclarations(self:_:)")
+void BridgedDecl_setHasNestedTypeDeclarations(BridgedDecl decl, bool value);
+
+/// Provide the body built for a function-like declaration whose body was
+/// delayed with \c BridgedDecl_setBodyDelayed. \p fingerprint hashes the
+/// tokens of the body, which incremental recompilation compares to find the
+/// bodies that changed.
+SWIFT_NAME("BridgedDecl.setDelayedBodyParsed(self:_:fingerprint:)")
+void BridgedDecl_setDelayedBodyParsed(BridgedDecl decl, BridgedBraceStmt body,
+                                      BridgedFingerprint fingerprint);
+
+/// Mark \p decl as possibly capturing bindings introduced by a top-level 'guard'
+/// statement, so that SILGen computes its capture list even though the function
+/// is not itself in a local context. Applies to any function that follows such a
+/// 'guard' at file scope.
+SWIFT_NAME("BridgedDecl.setHasTopLevelLocalContextCaptures(self:)")
+void BridgedDecl_setHasTopLevelLocalContextCaptures(BridgedDecl decl);
 
 SWIFT_NAME("BridgedDestructorDecl.setParsedBody(self:_:)")
 void BridgedDestructorDecl_setParsedBody(BridgedDestructorDecl decl,
@@ -1473,7 +1845,8 @@ void BridgedDestructorDecl_setParsedBody(BridgedDestructorDecl decl,
 SWIFT_NAME("BridgedFuncDecl.createParsed(_:declContext:staticLoc:"
            "staticSpelling:funcKeywordLoc:"
            "name:nameLoc:genericParamList:parameterList:asyncSpecifierLoc:"
-           "throwsSpecifierLoc:thrownType:returnType:genericWhereClause:)")
+           "throwsSpecifierLoc:thrownType:yieldList:"
+           "returnType:genericWhereClause:)")
 BridgedFuncDecl BridgedFuncDecl_createParsed(
     BridgedASTContext cContext, BridgedDeclContext cDeclContext,
     swift::SourceLoc staticLoc, BridgedStaticSpelling cStaticSpelling,
@@ -1481,7 +1854,7 @@ BridgedFuncDecl BridgedFuncDecl_createParsed(
     swift::SourceLoc nameLoc, BridgedNullableGenericParamList genericParamList,
     BridgedParameterList parameterList, swift::SourceLoc asyncLoc,
     swift::SourceLoc throwsLoc, BridgedNullableTypeRepr thrownType,
-    BridgedNullableTypeRepr returnType,
+    BridgedNullableYieldList yieldList, BridgedNullableTypeRepr returnType,
     BridgedNullableTrailingWhereClause opaqueGenericWhereClause);
 
 SWIFT_NAME(
@@ -1672,18 +2045,13 @@ BridgedImportDecl BridgedImportDecl_createParsed(
     swift::SourceLoc importKeywordLoc, BridgedImportKind cImportKind,
     swift::SourceLoc importKindLoc, BridgedArrayRef cImportPathElements);
 
-enum ENUM_EXTENSIBILITY_ATTR(open) BridgedUsingSpecifier {
-  BridgedUsingSpecifierMainActor,
-  BridgedUsingSpecifierNonisolated,
-};
-
-SWIFT_NAME("BridgedUsingDecl.createParsed(_:declContext:usingKeywordLoc:"
-           "specifierLoc:specifier:)")
-BridgedUsingDecl BridgedUsingDecl_createParsed(BridgedASTContext cContext,
-                                               BridgedDeclContext cDeclContext,
-                                               swift::SourceLoc usingKeywordLoc,
-                                               swift::SourceLoc specifierLoc,
-                                               BridgedUsingSpecifier specifier);
+SWIFT_NAME("BridgedFileDefaultDecl.createParsed(_:declContext:"
+           "defaultKeywordLoc:specifiedAttributes:)")
+BridgedFileDefaultDecl
+BridgedFileDefaultDecl_createParsed(BridgedASTContext cContext,
+                                    BridgedDeclContext cDeclContext,
+                                    swift::SourceLoc defaultKeywordLoc,
+                                    BridgedDeclAttributes cSpecifiedAttributes);
 
 SWIFT_NAME("BridgedSubscriptDecl.createParsed(_:declContext:staticLoc:"
            "staticSpelling:subscriptKeywordLoc:genericParamList:parameterList:"
@@ -1723,6 +2091,13 @@ void BridgedAbstractStorageDecl_setAccessors(
 //===----------------------------------------------------------------------===//
 // MARK: AccessorDecl
 //===----------------------------------------------------------------------===//
+
+/// The location of the accessor of the given kind that \p storage already has,
+/// or an invalid location if it has none.
+SWIFT_NAME("BridgedAbstractStorageDecl.accessorLoc(self:_:)")
+swift::SourceLoc
+BridgedAbstractStorageDecl_getAccessorLoc(BridgedAbstractStorageDecl storage,
+                                          swift::AccessorKind kind);
 
 SWIFT_NAME("BridgedAccessorDecl.setParsedBody(self:_:)")
 void BridgedAccessorDecl_setParsedBody(BridgedAccessorDecl decl,
@@ -1866,12 +2241,12 @@ public:
 };
 
 SWIFT_NAME("BridgedCaptureListEntry.createParsed(_:declContext:ownership:"
-           "ownershipRange:name:nameLoc:equalLoc:initializer:)")
+           "ownershipRange:sending:name:nameLoc:equalLoc:initializer:)")
 BridgedCaptureListEntry BridegedCaptureListEntry_createParsed(
     BridgedASTContext cContext, BridgedDeclContext cDeclContext,
     BridgedReferenceOwnership cOwnershipKind, swift::SourceRange ownershipRange,
-    swift::Identifier name, swift::SourceLoc nameLoc, swift::SourceLoc equalLoc,
-    BridgedExpr cInitializer);
+    bool isSending, swift::Identifier name, swift::SourceLoc nameLoc,
+    swift::SourceLoc equalLoc, BridgedExpr cInitializer);
 
 SWIFT_NAME("BridgedCaptureListExpr.createParsed(_:captureList:closure:)")
 BridgedCaptureListExpr BridgedCaptureListExpr_createParsed(BridgedASTContext cContext,
@@ -2345,6 +2720,9 @@ BridgedPoundAvailableInfo BridgedPoundAvailableInfo_createParsed(
     swift::SourceLoc lParenLoc, BridgedArrayRef cSpecs,
     swift::SourceLoc rParenLoc, bool isUnavailability);
 
+SWIFT_NAME("BridgedPoundAvailableInfo.setInvalid(self:)")
+void BridgedPoundAvailableInfo_setInvalid(BridgedPoundAvailableInfo info);
+
 SWIFT_NAME("BridgedStmtConditionElement.createHasSymbol(_:poundLoc:lParenLoc:"
            "symbol:rParenLoc:)")
 BridgedStmtConditionElement BridgedStmtConditionElement_createHasSymbol(
@@ -2374,6 +2752,22 @@ BridgedBraceStmt BridgedBraceStmt_createImplicit(BridgedASTContext cContext,
                                                  swift::SourceLoc lBLoc,
                                                  BridgedASTNode element,
                                                  swift::SourceLoc rBLoc);
+
+/// Create an implicit brace statement with brace locations.
+///
+/// Distinct from `createParsed`, which infers implicitness from whether the left
+/// brace location is valid. A brace that is implicit but still has locations --
+/// a switch case body, say, whose extent is known but which has no braces in the
+/// source -- has to say so explicitly.
+SWIFT_NAME("BridgedBraceStmt.createImplicit(_:lBraceLoc:elements:rBraceLoc:)")
+BridgedBraceStmt
+BridgedBraceStmt_createImplicitWithElements(BridgedASTContext cContext,
+                                            swift::SourceLoc lBLoc,
+                                            BridgedArrayRef elements,
+                                            swift::SourceLoc rBLoc);
+
+SWIFT_NAME("BridgedBraceStmt.hasAsyncNode(self:)")
+bool BridgedBraceStmt_hasAsyncNode(BridgedBraceStmt braceStmt);
 
 SWIFT_NAME("BridgedBreakStmt.createParsed(_:loc:targetName:targetLoc:)")
 BridgedBreakStmt BridgedBreakStmt_createParsed(BridgedDeclContext cDeclContext,
@@ -2406,6 +2800,10 @@ BridgedDeferStmt BridgedDeferStmt_createParsed(BridgedDeclContext cDeclContext,
 SWIFT_NAME("getter:BridgedDeferStmt.tempDecl(self:)")
 BridgedFuncDecl BridgedDeferStmt_getTempDecl(BridgedDeferStmt bridged);
 
+SWIFT_NAME("BridgedDeferStmt.makeAsync(self:_:)")
+void BridgedDeferStmt_makeAsync(BridgedDeferStmt bridged,
+                                BridgedASTContext ctx);
+
 SWIFT_NAME("BridgedDiscardStmt.createParsed(_:discardLoc:subExpr:)")
 BridgedDiscardStmt BridgedDiscardStmt_createParsed(BridgedASTContext cContext,
                                                    swift::SourceLoc discardLoc,
@@ -2431,14 +2829,16 @@ BridgedFallthroughStmt
 BridgedFallthroughStmt_createParsed(swift::SourceLoc loc,
                                     BridgedDeclContext cDC);
 
-SWIFT_NAME("BridgedForEachStmt.createParsed(_:labelInfo:forLoc:tryLoc:awaitLoc:"
-           "unsafeLoc:pattern:inLoc:sequence:whereLoc:whereExpr:body:)")
+SWIFT_NAME(
+    "BridgedForEachStmt.createParsed(_:labelInfo:forLoc:tryLoc:awaitLoc:"
+    "unsafeLoc:pattern:inLoc:sequence:whereLoc:whereExpr:body:declContext:)")
 BridgedForEachStmt BridgedForEachStmt_createParsed(
     BridgedASTContext cContext, BridgedLabeledStmtInfo cLabelInfo,
     swift::SourceLoc forLoc, swift::SourceLoc tryLoc, swift::SourceLoc awaitLoc,
     swift::SourceLoc unsafeLoc, BridgedPattern cPat, swift::SourceLoc inLoc,
     BridgedExpr cSequence, swift::SourceLoc whereLoc,
-    BridgedNullableExpr cWhereExpr, BridgedBraceStmt cBody);
+    BridgedNullableExpr cWhereExpr, BridgedBraceStmt cBody,
+    BridgedDeclContext cDeclContext);
 
 SWIFT_NAME("BridgedGuardStmt.createParsed(_:guardLoc:conds:body:)")
 BridgedGuardStmt BridgedGuardStmt_createParsed(BridgedASTContext cContext,
@@ -2572,6 +2972,13 @@ BridgedDifferentiableTypeAttr BridgedDifferentiableTypeAttr_createParsed(
     swift::SourceLoc nameLoc, swift::SourceRange parensRange,
     BridgedDifferentiabilityKind cKind, swift::SourceLoc kindLoc);
 
+SWIFT_NAME("BridgedLifetimeTypeAttr.createParsed(_:atLoc:nameLoc:"
+           "parensRange:entry:)")
+BridgedLifetimeTypeAttr BridgedLifetimeTypeAttr_createParsed(
+    BridgedASTContext cContext, swift::SourceLoc atLoc,
+    swift::SourceLoc nameLoc, swift::SourceRange parensRange,
+    BridgedLifetimeEntry entry);
+
 SWIFT_NAME("BridgedIsolatedTypeAttr.createParsed(_:atLoc:nameLoc:parensRange:"
            "isolationKind:isolationKindLoc:)")
 BridgedIsolatedTypeAttr BridgedIsolatedTypeAttr_createParsed(
@@ -2589,6 +2996,89 @@ BridgedOpaqueReturnTypeOfTypeAttr_createParsed(
     BridgedASTContext cContext, swift::SourceLoc atLoc, swift::SourceLoc kwLoc,
     swift::SourceRange parens, BridgedStringRef cMangled,
     swift::SourceLoc mangledDoc, size_t index, swift::SourceLoc indexLoc);
+
+SWIFT_NAME("BridgedCallableTypeAttr.createParsed(_:atLoc:nameLoc:parensRange:)")
+BridgedCallableTypeAttr BridgedCallableTypeAttr_createParsed(
+    BridgedASTContext cContext, swift::SourceLoc atLoc,
+    swift::SourceLoc nameLoc, swift::SourceRange parensRange);
+
+class BridgedScopeRepr {
+  enum class Kind { ScopeName, AccessedValue, Self, AccessedSelf, Immortal } kind;
+  swift::Identifier name;
+  swift::SourceLoc loc;
+
+  BridgedScopeRepr(Kind kind, swift::Identifier name, swift::SourceLoc loc)
+      : kind(kind), name(name), loc(loc) {}
+
+public:
+  SWIFT_NAME("forScopeName(_:loc:)")
+  static BridgedScopeRepr forScopeName(swift::Identifier name,
+                                       swift::SourceLoc loc) {
+    return {Kind::ScopeName, name, loc};
+  }
+
+  SWIFT_NAME("forAccessedValue(_:loc:)")
+  static BridgedScopeRepr forAccessedValue(swift::Identifier name,
+                                           swift::SourceLoc loc) {
+    return {Kind::AccessedValue, name, loc};
+  }
+
+  SWIFT_NAME("forSelf(loc:isAccess:)")
+  static BridgedScopeRepr forSelf(swift::SourceLoc loc, bool isAccess) {
+    return {isAccess ? Kind::AccessedSelf : Kind::Self, swift::Identifier(),
+            loc};
+  }
+
+  SWIFT_NAME("forImmortal(loc:)")
+  static BridgedScopeRepr forImmortal(swift::SourceLoc loc) {
+    return {Kind::Immortal, swift::Identifier(), loc};
+  }
+
+  swift::ScopeRepr unbridged() const;
+};
+
+class BridgedScopeRestrictionRepr {
+  /// Null when not specifying a scope restriction by name, e.g. `array` in
+  /// `@_scoped(array)`.
+  swift::Identifier label;
+  swift::SourceLoc labelLoc;
+  BridgedScopeRepr scope;
+
+  BridgedScopeRestrictionRepr(swift::Identifier label,
+                              swift::SourceLoc labelLoc, BridgedScopeRepr scope)
+      : label(label), labelLoc(labelLoc), scope(scope) {}
+
+public:
+  SWIFT_NAME("create(label:labelLoc:scope:)")
+  static BridgedScopeRestrictionRepr create(swift::Identifier label,
+                                            swift::SourceLoc labelLoc,
+                                            BridgedScopeRepr scope) {
+    return {label, labelLoc, scope};
+  }
+
+  swift::ScopeRestrictionRepr unbridged() const;
+};
+
+SWIFT_NAME("BridgedScopedTypeAttr.createParsed(_:atLoc:nameLoc:parensRange:"
+           "restrictions:)")
+BridgedScopedTypeAttr BridgedScopedTypeAttr_createParsed(
+    BridgedASTContext cContext, swift::SourceLoc atLoc,
+    swift::SourceLoc nameLoc, swift::SourceRange parensRange,
+    BridgedArrayRef cRestrictions);
+
+SWIFT_NAME("BridgedAccessScopeTypeAttr.createParsed(_:atLoc:nameLoc:"
+           "parensRange:scope:)")
+BridgedAccessScopeTypeAttr BridgedAccessScopeTypeAttr_createParsed(
+    BridgedASTContext cContext, swift::SourceLoc atLoc,
+    swift::SourceLoc nameLoc, swift::SourceRange parensRange,
+    BridgedScopeRepr scope);
+
+SWIFT_NAME("BridgedScopeParamsTypeAttr.createParsed(_:atLoc:nameLoc:"
+           "parensRange:params:)")
+BridgedScopeParamsTypeAttr BridgedScopeParamsTypeAttr_createParsed(
+    BridgedASTContext cContext, swift::SourceLoc atLoc,
+    swift::SourceLoc nameLoc, swift::SourceRange parensRange,
+    BridgedArrayRef cParams);
 
 //===----------------------------------------------------------------------===//
 // MARK: TypeReprs
@@ -2628,6 +3118,12 @@ BridgedCompileTimeLiteralTypeRepr_createParsed(BridgedASTContext cContext,
                                                BridgedTypeRepr base,
                                                swift::SourceLoc specifierLoc);
 
+SWIFT_NAME("BridgedConstValueTypeRepr.createParsed(_:base:atLoc:)")
+BridgedConstValueTypeRepr
+BridgedConstValueTypeRepr_createParsed(BridgedASTContext cContext,
+                                       BridgedTypeRepr base,
+                                       swift::SourceLoc atLoc);
+
 SWIFT_NAME("BridgedDeclRefTypeRepr.createParsed(_:base:name:nameLoc:"
            "genericArguments:angleRange:)")
 BridgedDeclRefTypeRepr BridgedDeclRefTypeRepr_createParsed(
@@ -2647,12 +3143,12 @@ BridgedErrorTypeRepr BridgedErrorTypeRepr_create(BridgedASTContext cContext,
                                                  swift::SourceRange range);
 
 SWIFT_NAME("BridgedFunctionTypeRepr.createParsed(_:argsType:asyncLoc:throwsLoc:"
-           "thrownType:arrowLoc:resultType:)")
+           "thrownType:yieldsType:arrowLoc:resultType:)")
 BridgedFunctionTypeRepr BridgedFunctionTypeRepr_createParsed(
     BridgedASTContext cContext, BridgedTypeRepr argsTy,
     swift::SourceLoc asyncLoc, swift::SourceLoc throwsLoc,
-    BridgedNullableTypeRepr thrownType, swift::SourceLoc arrowLoc,
-    BridgedTypeRepr resultType);
+    BridgedNullableTypeRepr thrownType, BridgedNullableTypeRepr yieldsType,
+    swift::SourceLoc arrowLoc, BridgedTypeRepr resultType);
 
 SWIFT_NAME("BridgedUnqualifiedIdentTypeRepr.createParsed(_:name:nameLoc:"
            "genericArgs:leftAngleLoc:rightAngleLoc:)")
@@ -2737,9 +3233,14 @@ BridgedSendingTypeRepr_createParsed(BridgedASTContext cContext,
                                     BridgedTypeRepr base,
                                     swift::SourceLoc specifierLoc);
 
-SWIFT_NAME("BridgedCallerIsolatedTypeRepr.createParsed(_:base:specifierLoc:)")
-BridgedCallerIsolatedTypeRepr
-BridgedCallerIsolatedTypeRepr_createParsed(BridgedASTContext cContext,
+SWIFT_NAME("BridgedYieldTypeRepr.createParsed(_:base:yieldLoc:specifier:)")
+BridgedYieldTypeRepr BridgedYieldTypeRepr_createParsed(
+    BridgedASTContext cContext, BridgedTypeRepr base, swift::SourceLoc yieldLoc,
+    BridgedParamSpecifier cSpecifier);
+
+SWIFT_NAME("BridgedNonisolatedNonsendingTypeRepr.createParsed(_:base:specifierLoc:)")
+BridgedNonisolatedNonsendingTypeRepr
+BridgedNonisolatedNonsendingTypeRepr_createParsed(BridgedASTContext cContext,
                                            BridgedTypeRepr base,
                                            swift::SourceLoc specifierLoc);
 
@@ -2748,12 +3249,6 @@ SWIFT_NAME(
 BridgedTupleTypeRepr BridgedTupleTypeRepr_createParsed(
     BridgedASTContext cContext, BridgedArrayRef elements,
     swift::SourceLoc lParenLoc, swift::SourceLoc rParenLoc);
-
-SWIFT_NAME(
-    "BridgedNamedOpaqueReturnTypeRepr.createParsed(_:base:genericParamList:)")
-BridgedNamedOpaqueReturnTypeRepr BridgedNamedOpaqueReturnTypeRepr_createParsed(
-    BridgedASTContext cContext, BridgedTypeRepr baseTy,
-    BridgedGenericParamList genericParams);
 
 SWIFT_NAME("BridgedOpaqueReturnTypeRepr.createParsed(_:someKeywordLoc:base:)")
 BridgedOpaqueReturnTypeRepr
@@ -2773,11 +3268,11 @@ BridgedVarargTypeRepr_createParsed(BridgedASTContext cContext,
                                    BridgedTypeRepr base,
                                    swift::SourceLoc ellipsisLoc);
 
-SWIFT_NAME(
-    "BridgedIntegerTypeRepr.createParsed(_:string:loc:minusLoc:)")
-BridgedIntegerTypeRepr BridgedIntegerTypeRepr_createParsed(
-    BridgedASTContext cContext, BridgedStringRef cString, swift::SourceLoc loc,
-    swift::SourceLoc minusLoc);
+SWIFT_NAME("BridgedGenericArgumentExprTypeRepr.createParsed(_:expr:loc:)")
+BridgedGenericArgumentExprTypeRepr
+BridgedGenericArgumentExprTypeRepr_createParsed(BridgedASTContext cContext,
+                                                BridgedExpr cExpr,
+                                                swift::SourceLoc loc);
 
 SWIFT_NAME("BridgedTypeRepr.dump(self:)")
 void BridgedTypeRepr_dump(BridgedTypeRepr type);
@@ -2788,6 +3283,11 @@ void BridgedTypeRepr_dump(BridgedTypeRepr type);
 
 SWIFT_NAME("getter:BridgedPattern.singleVar(self:)")
 BridgedNullableVarDecl BridgedPattern_getSingleVar(BridgedPattern cPattern);
+
+/// Mark every wildcard in \p pattern as belonging to an `async let`, as the
+/// C++ parser does for the pattern of `async let _ = ...`.
+SWIFT_NAME("BridgedPattern.markWildcardsAsAsyncLet(self:)")
+void BridgedPattern_markWildcardsAsAsyncLet(BridgedPattern cPattern);
 
 SWIFT_NAME("BridgedAnyPattern.createParsed(_:loc:)")
 BridgedAnyPattern BridgedAnyPattern_createParsed(BridgedASTContext cContext,
@@ -2801,6 +3301,11 @@ BridgedBindingPattern
 BridgedBindingPattern_createParsed(BridgedASTContext cContext,
                                    swift::SourceLoc keywordLoc, bool isLet,
                                    BridgedPattern cSubPattern);
+
+SWIFT_NAME("BridgedBindingPattern.createParsed(_:keywordLoc:introducer:subPattern:)")
+BridgedBindingPattern BridgedBindingPattern_createParsedWithIntroducer(
+    BridgedASTContext cContext, swift::SourceLoc keywordLoc,
+    BridgedVarDeclIntroducer introducer, BridgedPattern cSubPattern);
 
 SWIFT_NAME("BridgedBindingPattern.createImplicitCatch(_:loc:)")
 BridgedBindingPattern
@@ -2977,6 +3482,13 @@ SWIFT_NAME("BridgedParameterList.get(self:_:)")
 BridgedParamDecl BridgedParameterList_get(BridgedParameterList cParameterList,
                                           size_t i);
 
+SWIFT_NAME("BridgedYieldList.createParsed(_:leftParenLoc:yieldTypes:"
+           "rightParenLoc:)")
+BridgedYieldList BridgedYieldList_createParsed(BridgedASTContext cContext,
+                                               swift::SourceLoc leftParenLoc,
+                                               BridgedArrayRef cYieldTypes,
+                                               swift::SourceLoc rightParenLoc);
+
 //===----------------------------------------------------------------------===//
 // MARK: Misc
 //===----------------------------------------------------------------------===//
@@ -3004,6 +3516,8 @@ enum ENUM_EXTENSIBILITY_ATTR(open) BridgedMacroDefinitionKind : size_t {
   BridgedBuiltinIsolationMacro,
 };
 
+struct BridgedConformanceArray;
+
 struct BridgedASTType {
   enum class TraitResult {
     IsNot,
@@ -3030,7 +3544,8 @@ struct BridgedASTType {
     KeyPathAccessorGetter,
     KeyPathAccessorSetter,
     KeyPathAccessorEquals,
-    KeyPathAccessorHash
+    KeyPathAccessorHash,
+    COMMethod,
   };
 
   swift::TypeBase * _Nullable type;
@@ -3044,6 +3559,9 @@ struct BridgedASTType {
   BRIDGED_INLINE bool isGenericAtAnyLevel() const;
   BRIDGED_INLINE bool hasTypeParameter() const;
   BRIDGED_INLINE bool hasLocalArchetype() const;
+  BRIDGED_INLINE bool hasOpaqueArchetype() const;
+  BRIDGED_INLINE bool hasExistentialArchetype() const;
+  BRIDGED_INLINE bool hasPrimaryArchetype() const;
   BRIDGED_INLINE bool hasDynamicSelf() const;
   BRIDGED_INLINE bool isArchetype() const;
   BRIDGED_INLINE bool archetypeRequiresClass() const;
@@ -3057,6 +3575,7 @@ struct BridgedASTType {
   BRIDGED_INLINE bool isNoEscape() const;
   BRIDGED_INLINE bool isInteger() const;
   BRIDGED_INLINE bool isUnownedStorageType() const;
+  BRIDGED_INLINE bool isReferenceStorageType() const;
   BRIDGED_INLINE bool isMetatypeType() const;
   BRIDGED_INLINE bool isExistentialMetatypeType() const;
   BRIDGED_INLINE bool isTuple() const;
@@ -3070,8 +3589,10 @@ struct BridgedASTType {
   BRIDGED_INLINE bool isBuiltinFloat() const;
   BRIDGED_INLINE bool isBuiltinVector() const;
   BRIDGED_INLINE bool isBuiltinFixedArray() const;
+  BRIDGED_INLINE bool isBuiltinBridgeObject() const;
   BRIDGED_INLINE bool isBox() const;
   BRIDGED_INLINE bool isPack() const;
+  BRIDGED_INLINE bool isPackExpansion() const;
   BRIDGED_INLINE bool isSILPack() const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedASTType getBuiltinVectorElementType() const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedCanType getBuiltinFixedArrayElementType() const;
@@ -3085,7 +3606,7 @@ struct BridgedASTType {
   BRIDGED_INLINE bool isUnsafeMutableBufferPointerType() const;
   BRIDGED_INLINE bool isUnsafeRawBufferPointerType() const;
   BRIDGED_INLINE bool isUnsafeMutableRawBufferPointerType() const;
-  SWIFT_IMPORT_UNSAFE BRIDGED_INLINE OptionalBridgedDeclObj getNominalOrBoundGenericNominal() const;
+  SWIFT_IMPORT_UNSAFE BRIDGED_INLINE OptionalBridgedDeclObj getNominalDecl() const;
   BRIDGED_INLINE TraitResult canBeClass() const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE OptionalBridgedDeclObj getAnyNominal() const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedASTType getInstanceTypeOfMetatype() const;
@@ -3107,23 +3628,29 @@ struct BridgedASTType {
   BRIDGED_INLINE SwiftInt GenericTypeParam_getIndex() const;
   BRIDGED_INLINE swift::GenericTypeParamKind
   GenericTypeParam_getParamKind() const;
+  BRIDGED_INLINE bool Tuple_containsPackExpansionType() const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedConformance checkConformance(BridgedDeclObj proto) const;
   BRIDGED_INLINE bool containsSILPackExpansionType() const;
   BRIDGED_INLINE bool isSILPackElementAddress() const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedASTTypeArray
-  BoundGenericType_getGenericArgs() const;
+  NominalType_getGenericArgs() const;
+  SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedASTTypeArray
+  PackType_getElementTypes() const;
+  SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedASTType getTypeOfMember(BridgedDeclObj varDecl) const;
 };
 
 class BridgedCanType {
-  swift::TypeBase * _Nullable type;
-
 public:
+  swift::TypeBase * _Nullable type;
   BRIDGED_INLINE BridgedCanType();
   BRIDGED_INLINE BridgedCanType(swift::CanType ty);
   BRIDGED_INLINE swift::CanType unbridged() const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedASTType getRawType() const;
+  BRIDGED_INLINE bool hasLocalArchetypeFromEnvironment(BridgedGenericEnvironment env) const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedCanGenericSignature
   SILFunctionType_getSubstGenericSignature() const;
+  SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedConformanceArray collectExistentialConformances(
+      BridgedCanType existential) const;
 };
 
 struct BridgedASTTypeArray {
@@ -3149,6 +3676,7 @@ struct BridgedConformance {
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedASTType getType() const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedDeclObj getRequirement() const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedConformance getGenericConformance() const;
+  SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedConformance getCanonicalConformance() const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedConformance getInheritedConformance() const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedSubstitutionMap getSpecializedSubstitutions() const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedConformance getAssociatedConformance(BridgedASTType assocType,
@@ -3175,7 +3703,9 @@ struct BridgedSubstitutionMap {
   BridgedOwnedString getDebugDescription() const;
   BRIDGED_INLINE bool isEmpty() const;
   BRIDGED_INLINE bool isEqualTo(BridgedSubstitutionMap rhs) const;
-  BRIDGED_INLINE bool hasAnySubstitutableParams() const;
+  BRIDGED_INLINE bool isEffectivelyGeneric() const;
+  SWIFT_IMPORT_UNSAFE BRIDGED_INLINE
+  BridgedSubstitutionMap subst(BridgedSubstitutionMap subMap) const;
   BRIDGED_INLINE SwiftInt getNumConformances() const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedConformance getConformance(SwiftInt index) const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedASTTypeArray getReplacementTypes() const;
@@ -3189,6 +3719,8 @@ struct BridgedGenericSignature {
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedASTTypeArray getGenericParams() const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedASTType mapTypeIntoEnvironment(BridgedASTType type) const;
   BRIDGED_INLINE BridgedCanGenericSignature getCanonicalSignature() const;
+  BRIDGED_INLINE bool isEffectivelyGeneric() const;
+  BRIDGED_INLINE bool canBeEmittedInEmbeddedSwift() const;
 };
 
 struct BridgedCanGenericSignature {
@@ -3204,6 +3736,13 @@ struct BridgedFingerprint {
   uint64_t v2;
 
   BRIDGED_INLINE swift::Fingerprint unbridged() const;
+};
+
+struct BridgedGenericEnvironment {
+  swift::GenericEnvironment * _Nonnull env;
+
+  BRIDGED_INLINE swift::GenericEnvironment * _Nonnull unbridged() const;
+  BRIDGED_INLINE BridgedGenericSignature getGenericSignature() const;
 };
 
 enum ENUM_EXTENSIBILITY_ATTR(closed) BridgedPoundKeyword : uint8_t {

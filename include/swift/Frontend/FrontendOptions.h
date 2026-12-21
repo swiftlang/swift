@@ -19,10 +19,8 @@
 #include "swift/Basic/Version.h"
 #include "swift/Frontend/FrontendInputsAndOutputs.h"
 #include "swift/Frontend/InputFile.h"
-#include "clang/CAS/CASOptions.h"
 #include "llvm/ADT/Hashing.h"
 #include "llvm/ADT/StringMap.h"
-#include "llvm/MC/MCTargetOptions.h"
 #include <optional>
 
 #include <set>
@@ -49,6 +47,7 @@ struct CompilerDebuggingOptions {
   /// Indicates whether or not the Clang importer should dump lookup tables
   /// upon termination.
   bool DumpClangLookupTables = false;
+
 };
 
 /// Options for controlling the behavior of the frontend.
@@ -190,6 +189,7 @@ public:
     EmitImportedModules, ///< Emit the modules that this one imports
     EmitPCH,             ///< Emit PCH of imported bridging header
 
+    EmitSILGenOSSA, ///< SIL after SILGen's cleanup passes (complete OSSA).
     EmitSILGen, ///< Emit raw SIL
     EmitSIL,    ///< Emit canonical SIL
 
@@ -219,6 +219,8 @@ public:
     EmitPCM, ///< Emit precompiled Clang module from a module map
     DumpPCM, ///< Dump information about a precompiled Clang module
 
+    EmitPolyglotAST, ///< Emit polyglot AST as JSON
+
     ScanDependencies, ///< Scan dependencies of Swift source files
     PrintVersion,     ///< Print version information.
     PrintArguments,   ///< Print supported arguments of this compiler
@@ -245,6 +247,9 @@ public:
   /// debugger to use. When unset, the options will only be present if the
   /// module appears to not be a public module.
   std::optional<bool> SerializeOptionsForDebugging;
+  /// When true, generated .swiftsourceinfo files will apply prefix maps from
+  /// -file-prefix-map flag and use a 0 value for the last modified timestamp.
+  bool PrefixMapSourceInfo = false;
 
   /// When true the debug prefix map entries will be applied to debugging
   /// options before serialization. These can be reconstructed at debug time by
@@ -275,10 +280,9 @@ public:
   /// entity.
   bool ProfileEntities = false;
 
-  /// Emit parseable-output directly from the frontend, instead of relying
-  /// the driver to emit it. This is used in context where frontend jobs are executed by
-  /// clients other than the driver.
-  bool FrontendParseableOutput = false;
+  /// Collect only the statistics that measure incremental build performance,
+  /// as IncrementalBuildStatistics.def lists them, in StatsOutputDir.
+  bool IncrementalBuildStats = false;
 
   /// Indicates whether or not an import statement can pick up a Swift source
   /// file (as opposed to a module file).
@@ -415,6 +419,10 @@ public:
   /// to filesystem modules in parallel.
   bool ParallelDependencyScan = true;
 
+  /// Whether the dependency scanning worker should share a single Clang
+  /// compiler instance across named module dependency queries.
+  bool ShareClangCompilerInstance = true;
+
   /// When performing an incremental build, ensure that cross-module incremental
   /// build metadata is available in any swift modules emitted by this frontend
   /// job.
@@ -434,10 +442,11 @@ public:
   /// such as `-Xcc` flags, etc.
   bool StrictImplicitModuleContext = false;
 
-  /// Downgrade all errors emitted in the module interface verification phase
-  /// to warnings.
+  /// Whether to downgrade all errors emitted in the module interface
+  /// verification phase to warnings. When this has no value, the blocklists
+  /// decide whether the module's interface verification errors are downgraded.
   /// TODO: remove this after we fix all project-side warnings in the interface.
-  bool DowngradeInterfaceVerificationError = false;
+  std::optional<bool> DowngradeInterfaceVerificationError;
 
   /// True if the "-static" option is set.
   bool Static = false;
@@ -464,8 +473,8 @@ public:
   /// An enum with different modes for automatically crashing at defined times.
   enum class DebugCrashMode {
     None, ///< Don't automatically crash.
-    AssertAfterParse, ///< Automatically assert after parsing.
-    CrashAfterParse, ///< Automatically crash after parsing.
+    AssertAfterTypeChecking, ///< Automatically assert after type checking.
+    CrashAfterTypeChecking, ///< Automatically crash after type checking.
   };
 
   /// Indicates a debug crash mode for the frontend.
@@ -505,6 +514,22 @@ public:
   /// header.
   std::optional<ClangHeaderExposeBehavior> ClangHeaderExposedDecls;
 
+  /// Whether the generated clang header has C++ content.
+  bool clangHeaderHasCxxContent(bool enableCxxInterop) const {
+    // FIXME: Expose Swift with @expose by default.
+    return ClangHeaderExposedDecls.has_value() || enableCxxInterop;
+  }
+
+  /// Whether the C++ content of the generated clang header only includes
+  /// declarations that are '@_expose(Cxx)' or members of such types.
+  bool clangHeaderRequiresExposeAttr() const {
+    // FIXME: should we detect any presence of @expose and require it then?
+    return ClangHeaderExposedDecls ==
+               ClangHeaderExposeBehavior::HasExposeAttr ||
+           ClangHeaderExposedDecls ==
+               ClangHeaderExposeBehavior::HasExposeAttrOrImplicitDeps;
+  }
+
   // Include declarations that are at least as visible as the acces specified
   // by -emit-clang-header-min-access
   std::optional<AccessLevel> ClangHeaderMinAccess;
@@ -526,10 +551,14 @@ public:
   /// loaded before it is run.
   static bool doesActionRequireSwiftStandardLibrary(ActionType);
 
+  /// \return true if the given action runs full semantic analysis over the
+  /// whole module, providing a fully typechecked main module.
+  static bool doesActionTypeCheckWholeModule(ActionType);
+
   /// \return true if the given action requires input files to be provided.
   static bool doesActionRequireInputs(ActionType action);
 
-  /// \return true if the given action requires input files to be provided.
+  /// \return true if the given action performs end of pipeline actions.
   static bool doesActionPerformEndOfPipelineActions(ActionType action);
 
   /// \return true if the given action supports caching.
@@ -544,12 +573,12 @@ public:
   /// Return a hash code of any components from these options that should
   /// contribute to a Swift Dependency Scanning hash.
   llvm::hash_code getModuleScanningHashComponents() const {
-    return hash_combine(ModuleName,
-                        ModuleABIName,
-                        ModuleLinkName,
-                        ImplicitObjCHeaderPath,
-                        PrebuiltModuleCachePath,
-                        UserModuleVersion);
+    return hash_combine(
+        ModuleName, ModuleABIName, ModuleLinkName, ImplicitObjCHeaderPath,
+        PrebuiltModuleCachePath,
+        llvm::hash_combine_range(ImplicitImportModuleNames.begin(),
+                                 ImplicitImportModuleNames.end()),
+        UserModuleVersion);
   }
 
   StringRef determineFallbackModuleName() const;
@@ -617,6 +646,12 @@ public:
   /// textual imports
   bool EmitClangHeaderWithNonModularIncludes = false;
 
+  /// When non-empty, the generated Objective-C header for a mixed-source module
+  /// imports the underlying Clang module's headers using quoted includes
+  /// spelled relative to this path, instead of assuming a framework-style
+  /// umbrella header named after the module.
+  std::string GeneratedHeaderUnderlyingModuleIncludeBase;
+
   /// All block list configuration files to be honored in this compilation.
   std::vector<std::string> BlocklistConfigFilePaths;
 
@@ -627,8 +662,19 @@ public:
     llvm::SmallVector<std::string> AlwaysEnabledDomains;
     /// Domains defined with `-define-disabled-availability-domain=`.
     llvm::SmallVector<std::string> DisabledDomains;
-    /// Domains defined with `-define-dynamic-availability-domain=`.
-    llvm::SmallVector<std::string> DynamicDomains;
+
+    struct DynamicDomain {
+      std::string Name;
+      /// The name of the C function that is called to query availability, or
+      /// an empty string if there isn't one.
+      std::string PredicateSymbol;
+      /// Whether the domain was defined with
+      /// `-define-dynamic-versioned-availability-domain=`.
+      bool IsVersioned;
+    };
+    /// Domains defined with `-define-dynamic-availability-domain=` or
+    /// `-define-dynamic-versioned-availability-domain=`.
+    llvm::SmallVector<DynamicDomain> DynamicDomains;
   };
 
   /// The collection of AvailabilityDomain definitions specified as arguments.

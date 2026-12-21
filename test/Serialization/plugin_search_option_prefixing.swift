@@ -5,25 +5,25 @@
 // RUN: split-file %s %t
 
 /// Build macros.
-// RUN: %host-build-swift -swift-version 5 -emit-library -o %t/%target-library-name(MacroOne) -module-name=MacroOne %t/macro-1.swift
-// RUN: %host-build-swift -swift-version 5 -emit-library -o %t/%target-library-name(MacroTwo) -module-name=MacroTwo %t/macro-2.swift
+// RUN: %host-build-swift -emit-library -o %t/%target-library-name(MacroOne) -module-name=MacroOne %t/macro-1.swift
+// RUN: %host-build-swift -emit-library -o %t/%target-library-name(MacroTwo) -module-name=MacroTwo %t/macro-2.swift
 
 // RUN: %target-swift-frontend -emit-module %t/test.swift -module-name Test -o %t/Test.swiftmodule \
-// RUN:   -swift-version 5 -external-plugin-path %t#%swift-plugin-server -package-name Test \
+// RUN:   -external-plugin-path %t#%swift-plugin-server -package-name Test \
 // RUN:   -plugin-path %swift-plugin-dir -prefix-serialized-debugging-options \
 // RUN:   -load-plugin-library %t/%target-library-name(MacroOne) \
 // RUN:   -debug-prefix-map %t=/externalsearchpath \
 // RUN:   -debug-prefix-map %swift-plugin-server=/externalserverpath \
 // RUN:   -debug-prefix-map %swift-plugin-dir=/plugindir
-// RUN: llvm-bcanalyzer -dump %t/Test.swiftmodule | %FileCheck %s
+// RUN: %llvm-bcanalyzer -dump %t/Test.swiftmodule | %FileCheck %s
 
-// CHECK: <PLUGIN_SEARCH_OPTION abbrevid=8 op0=1/> blob data = '/externalsearchpath#/externalserverpath'
-// CHECK: <PLUGIN_SEARCH_OPTION abbrevid=8 op0=0/> blob data = '/plugindir'
-// CHECK: <PLUGIN_SEARCH_OPTION abbrevid=8 op0=2/> blob data = '/externalsearchpath/{{(lib)?}}MacroOne
+// CHECK: <PLUGIN_SEARCH_OPTION abbrevid=[[ID:[0-9]+]] op0=1/> blob data = '/externalsearchpath#/externalserverpath'
+// CHECK: <PLUGIN_SEARCH_OPTION abbrevid=[[ID]] op0=0/> blob data = '/plugindir'
+// CHECK: <PLUGIN_SEARCH_OPTION abbrevid=[[ID]] op0=2/> blob data = '/externalsearchpath/{{(lib)?}}MacroOne
 
 //--- macro-1.swift
 import SwiftSyntax
-@_spi(ExperimentalLanguageFeature) import SwiftSyntaxMacros
+@_spi(ExperimentalLanguageFeatures) import SwiftSyntaxMacros
 
 public struct AssertMacro: ExpressionMacro {
   public static func expansion(
@@ -40,7 +40,7 @@ public struct AssertMacro: ExpressionMacro {
 
 //--- macro-2.swift
 import SwiftSyntax
-@_spi(ExperimentalLanguageFeature) import SwiftSyntaxMacros
+@_spi(ExperimentalLanguageFeatures) import SwiftSyntaxMacros
 
 public struct StringifyMacro: ExpressionMacro {
   public static func expansion(

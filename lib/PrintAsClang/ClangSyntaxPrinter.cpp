@@ -20,13 +20,12 @@
 #include "swift/AST/SwiftNameTranslation.h"
 #include "swift/AST/Type.h"
 #include "swift/AST/TypeCheckRequests.h"
-#include "swift/Basic/Assertions.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/DeclTemplate.h"
 #include "clang/AST/NestedNameSpecifier.h"
+#include "clang/AST/Type.h"
 #include "llvm/ADT/StringRef.h"
-#include "llvm/Support/Casting.h"
 
 using namespace swift;
 using namespace cxx_synthesis;
@@ -107,33 +106,24 @@ void ClangSyntaxPrinter::printClangTypeReference(const clang::Decl *typeDecl) {
     os << osObjectName << "_t";
     return;
   }
-  if (cast<clang::NamedDecl>(typeDecl)->getDeclName().isEmpty() &&
-      isa<clang::TagDecl>(typeDecl)) {
-    if (auto *tnd =
-            cast<clang::TagDecl>(typeDecl)->getTypedefNameForAnonDecl()) {
+  auto *tagDecl = dyn_cast<clang::TagDecl>(typeDecl);
+  if (tagDecl && tagDecl->getDeclName().isEmpty()) {
+    if (auto *tnd = tagDecl->getTypedefNameForAnonDecl()) {
       printClangTypeReference(tnd);
       return;
     }
   }
   auto &clangCtx = typeDecl->getASTContext();
   clang::PrintingPolicy pp(clangCtx.getLangOpts());
-  const auto *NS = clang::NestedNameSpecifier::getRequiredQualification(
+  const auto NS = clang::NestedNameSpecifier::getRequiredQualification(
       clangCtx, clangCtx.getTranslationUnitDecl(),
       typeDecl->getLexicalDeclContext());
   if (NS)
-    NS->print(os, pp);
+    NS.print(os, pp);
   assert(cast<clang::NamedDecl>(typeDecl)->getDeclName().isIdentifier());
   os << cast<clang::NamedDecl>(typeDecl)->getName();
-  if (auto *ctd = dyn_cast<clang::ClassTemplateSpecializationDecl>(typeDecl)) {
-    if (ctd->getTemplateArgs().size()) {
-      os << '<';
-      llvm::interleaveComma(ctd->getTemplateArgs().asArray(), os,
-                            [&](const clang::TemplateArgument &arg) {
-                              arg.print(pp, os, /*IncludeType=*/true);
-                            });
-      os << '>';
-    }
-  }
+  if (auto *ctd = dyn_cast<clang::ClassTemplateSpecializationDecl>(typeDecl))
+    clang::printTemplateArgumentList(os, ctd->getTemplateArgs().asArray(), pp);
 }
 
 bool ClangSyntaxPrinter::printNestedTypeNamespaceQualifiers(const ValueDecl *D,
@@ -220,8 +210,8 @@ void ClangSyntaxPrinter::printNamespace(
 void ClangSyntaxPrinter::printParentNamespaceForNestedTypes(
     const ValueDecl *D, llvm::function_ref<void(raw_ostream &OS)> bodyPrinter,
     NamespaceTrivia trivia) const {
-  if ((!isa_and_nonnull<NominalTypeDecl>(D->getDeclContext()->getAsDecl()) &&
-       !isa_and_nonnull<ExtensionDecl>(D->getDeclContext()->getAsDecl())) ||
+  if (!isa_and_nonnull<NominalTypeDecl, ExtensionDecl>(
+          D->getDeclContext()->getAsDecl()) ||
       importer::isClangNamespace(D->getDeclContext())) {
     bodyPrinter(os);
     return;
@@ -312,13 +302,13 @@ void ClangSyntaxPrinter::printSwiftTypeMetadataAccessFunctionCall(
 
 void ClangSyntaxPrinter::printValueWitnessTableAccessSequenceFromTypeMetadata(
     StringRef metadataVariable, StringRef vwTableVariable, int indent) {
-  os << std::string(indent, ' ');
+  os.indent(indent);
   os << "auto *vwTableAddr = ";
   os << "reinterpret_cast<";
   printSwiftImplQualifier();
   os << "ValueWitnessTable **>(" << metadataVariable << "._0) - 1;\n";
   os << "#ifdef __arm64e__\n";
-  os << std::string(indent, ' ');
+  os.indent(indent);
   os << "auto *" << vwTableVariable << " = ";
   os << "reinterpret_cast<";
   printSwiftImplQualifier();
@@ -328,7 +318,7 @@ void ClangSyntaxPrinter::printValueWitnessTableAccessSequenceFromTypeMetadata(
   os << "ptrauth_blend_discriminator(vwTableAddr, "
      << SpecialPointerAuthDiscriminators::ValueWitnessTable << ")));\n";
   os << "#else\n";
-  os << std::string(indent, ' ');
+  os.indent(indent);
   os << "auto *" << vwTableVariable << " = *vwTableAddr;\n";
   os << "#endif\n";
 }
@@ -498,7 +488,7 @@ void ClangSyntaxPrinter::printSymbolUSRAttribute(const ValueDecl *D) const {
 void ClangSyntaxPrinter::printKnownCType(
     Type t, PrimitiveTypeMapping &typeMapping) const {
   auto info =
-      typeMapping.getKnownCTypeInfo(t->getNominalOrBoundGenericNominal());
+      typeMapping.getKnownCTypeInfo(t->getNominalDecl());
   assert(info.has_value() && "not a known type");
   os << info->name;
   if (info->canBeNullable)

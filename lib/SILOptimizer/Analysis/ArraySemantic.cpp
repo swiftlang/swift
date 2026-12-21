@@ -11,14 +11,13 @@
 //===----------------------------------------------------------------------===//
 
 #include "swift/SILOptimizer/Analysis/ArraySemantic.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/SIL/DebugUtils.h"
-#include "swift/SIL/InstructionUtils.h"
 #include "swift/SIL/NodeDatastructures.h"
 #include "swift/SIL/SILArgument.h"
 #include "swift/SIL/SILBuilder.h"
 #include "swift/SIL/SILFunction.h"
 #include "swift/SILOptimizer/Analysis/DominanceAnalysis.h"
+#include "swift/SILOptimizer/Utils/DebugOptUtils.h"
 #include "swift/SILOptimizer/Utils/InstOptUtils.h"
 #include "llvm/ADT/StringSwitch.h"
 
@@ -82,7 +81,6 @@ bool swift::ArraySemanticsCall::isValidSignature() {
   FunctionRefInst *FRI = cast<FunctionRefInst>(SemanticsCall->getCallee());
   SILFunction *F = FRI->getReferencedFunction();
   auto FnTy = F->getLoweredFunctionType();
-  auto &Mod = F->getModule();
 
   // Check whether we have a valid signature for semantic calls that we hoist.
   switch (getKind()) {
@@ -138,7 +136,7 @@ bool swift::ArraySemanticsCall::isValidSignature() {
     return true;
   }
   case ArrayCallKind::kWithUnsafeMutableBufferPointer: {
-    SILFunctionConventions origConv(SemanticsCall->getOrigCalleeType(), Mod);
+    SILFunctionConventions origConv = SemanticsCall->getOrigCalleeConv();
     if (origConv.getNumIndirectSILResults() != 1
         || SemanticsCall->getNumArguments() != 3)
       return false;
@@ -298,6 +296,19 @@ static bool canHoistArrayArgument(ApplyInst *SemanticsCall, SILValue Arr,
   if (DT->dominates(SelfBB, InsertBefore->getParent()))
     return true;
 
+  if (auto* lbi = dyn_cast<LoadBorrowInst>(SelfVal)) {
+    // Are we loading a value from an address in a struct defined at a point
+    // dominating the hoist point.
+    auto Val = lbi->getAddress();
+    bool DoesNotDominate;
+    StructElementAddrInst *SEI;
+    while ((DoesNotDominate = !DT->dominates(Val->getParentBlock(),
+                                             InsertBefore->getParent())) &&
+           (SEI = dyn_cast<StructElementAddrInst>(Val)))
+      Val = SEI->getOperand();
+    return !DoesNotDominate;
+  }
+
   // If the self value does not dominate the new insertion point,
   // we have to clone the self value as well.
   // If we have a semantics call that does not consume the self value, then
@@ -378,10 +389,19 @@ static SILValue copySelfValue(SILValue ArrayStructValue,
   auto *func = InsertBefore->getFunction();
   if (DT->dominates(ArrayStructValue->getParentBlock(),
                     InsertBefore->getParent())) {
-    assert(!func->hasOwnership() ||
-           ArrayStructValue->getOwnershipKind() == OwnershipKind::Owned ||
-           ArrayStructValue->getOwnershipKind() == OwnershipKind::Guaranteed);
     return ArrayStructValue;
+  }
+
+  if (auto *lbi = dyn_cast<LoadBorrowInst>(ArrayStructValue)) {
+    SILValue Val = lbi->getAddress();
+    auto *InsertPt = InsertBefore;
+    while (!DT->dominates(Val->getParentBlock(), InsertBefore->getParent())) {
+      auto *Inst = cast<StructElementAddrInst>(Val);
+      Inst->moveBefore(InsertPt);
+      Val = Inst->getOperand();
+      InsertPt = Inst;
+    }
+    return SILBuilderWithScope(InsertPt).createLoadBorrow(InsertPt->getLoc(), lbi->getAddress());
   }
 
   assert(!func->hasOwnership() ||
@@ -459,6 +479,18 @@ static SILValue hoistOrCopySelf(ApplyInst *SemanticsCall,
   return NewArrayStructValue;
 }
 
+static void createEndBorrows(SILValue array, ApplyInst *afterCall) {
+  auto *lbi = dyn_cast<LoadBorrowInst>(array);
+  if (!lbi)
+    return;
+  for (Operand *use : lbi->getUses()) {
+    if (use->isLifetimeEnding())
+      return;
+  }
+
+  SILBuilderWithScope(afterCall->getNextInstruction()).createEndBorrow(lbi->getLoc(), lbi);
+}
+
 ApplyInst *swift::ArraySemanticsCall::hoistOrCopy(SILInstruction *InsertBefore,
                                                   DominanceInfo *DT,
                                                   bool LeaveOriginal) {
@@ -479,6 +511,7 @@ ApplyInst *swift::ArraySemanticsCall::hoistOrCopy(SILInstruction *InsertBefore,
     auto *Call =
         hoistOrCopyCall(SemanticsCall, InsertBefore, LeaveOriginal, DT);
     Call->setSelfArgument(HoistedSelf);
+    createEndBorrows(HoistedSelf, Call);
     return Call;
   }
 
@@ -530,7 +563,7 @@ ApplyInst *swift::ArraySemanticsCall::hoistOrCopy(SILInstruction *InsertBefore,
       // Set the array.props argument.
       Call->setArgument(1, NewArrayProps);
     }
-
+    createEndBorrows(HoistedSelf, Call);
 
     return Call;
   }
@@ -623,7 +656,7 @@ bool swift::ArraySemanticsCall::mayHaveBridgedObjectElementType() const {
   assert(hasSelf() && "Need self parameter");
 
   auto Ty = getSelf()->getType();
-  if (auto BGT = Ty.getAs<BoundGenericStructType>()) {
+  if (auto BGT = Ty.getAs<StructType>()) {
     // Check the array element type parameter.
     bool isClass = true;
     for (auto EltTy : BGT->getGenericArgs()) {

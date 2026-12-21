@@ -275,10 +275,10 @@ private:
   /// pruned liveness does not consider destroy_values.
   llvm::SmallSetVector<SILBasicBlock *, 8> consumingBlocks;
 
-  /// Record all interesting debug_value instructions here rather then treating
+  /// Record all interesting debug_value operands here rather then treating
   /// them like a normal use. An interesting debug_value is one that may lie
   /// outside the pruned liveness at the time it is discovered.
-  llvm::SmallPtrSet<DebugValueInst *, 8> debugValues;
+  llvm::SmallPtrSet<Operand *, 8> debugUses;
 
   struct Def {
     enum Kind {
@@ -364,7 +364,7 @@ public:
 
   void initializeLiveness(SILValue def,
                           ArrayRef<SILInstruction *> lexicalLifetimeEnds) {
-    assert(consumingBlocks.empty() && debugValues.empty());
+    assert(consumingBlocks.empty() && debugUses.empty());
     clear();
 
     currentDef = def;
@@ -383,7 +383,7 @@ public:
     accessBlocks = nullptr;
 
     consumingBlocks.clear();
-    debugValues.clear();
+    debugUses.clear();
     discoveredBlocks.clear();
     consumes.clear();
     destroys.clear();
@@ -483,9 +483,12 @@ private:
     auto &module = currentDef->getFunction()->getModule();
 
     // The move-only checker (which runs in raw SIL) relies on ignoring deinit
-    // barriers for non-lexical lifetimes.
-    // Optimizations, on the other hand, should always respect deinit barriers.
-    if (module.getStage() == SILStage::Raw && !currentDef->isLexical())
+    // barriers for non-lexical lifetimes. Optimizations, on the other hand,
+    // should always respect deinit barriers.
+    //
+    // This reads the module floor, not the function's stage, because
+    // supportsLexicalLifetimes() below is keyed to the module stage floor.
+    if (module.getStageFloor() == SILStage::Raw && !currentDef->isLexical())
       return false;
 
     if (currentDef->getFunction()->forceEnableLexicalLifetimes())
@@ -493,7 +496,7 @@ private:
     return module.getASTContext().SILOpts.supportsLexicalLifetimes(module);
   }
 
-  void recordDebugValue(DebugValueInst *dvi) { debugValues.insert(dvi); }
+  void recordDebugUse(Operand *use) { debugUses.insert(use); }
 
   void recordConsumingUse(Operand *use) { recordConsumingUser(use->getUser()); }
   /// Record that the value is consumed at `user`.
@@ -509,6 +512,8 @@ private:
     consumes.recordUnreachableLifetimeEnd(user);
   }
   bool computeCanonicalLiveness();
+
+  void handleDeferredDebugUses(ArrayRef<Operand *> deferredDebugUses);
 
   bool endsAccessOverlappingPrunedBoundary(SILInstruction *inst);
 

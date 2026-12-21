@@ -184,9 +184,7 @@ struct ContainsEnum {
 
   func member(_ n: Possible<Int>) {
     switch n { // expected-error {{switch must be exhaustive}}
-    // expected-note@-1 {{missing case: '.Mere(_)'}}
-    // expected-note@-2 {{missing case: '.Twain(_, _)'}}
-    // expected-note@-3 {{add missing cases}}
+    // expected-note@-1 {{add missing cases: '.Mere(_)', '.Twain(_, _)'}}
     case ContainsEnum.Possible<Int>.Naught,
          ContainsEnum.Possible.Naught, // expected-warning {{case is already handled by previous patterns; consider removing it}}
          Possible<Int>.Naught, // expected-warning {{case is already handled by previous patterns; consider removing it}}
@@ -199,9 +197,7 @@ struct ContainsEnum {
 
 func nonmemberAccessesMemberType(_ n: ContainsEnum.Possible<Int>) {
   switch n { // expected-error {{switch must be exhaustive}}
-  // expected-note@-1 {{missing case: '.Mere(_)'}}
-  // expected-note@-2 {{missing case: '.Twain(_, _)'}}
-  // expected-note@-3 {{add missing cases}}
+  // expected-note@-1 {{add missing cases: '.Mere(_)', '.Twain(_, _)'}}
   case ContainsEnum.Possible<Int>.Naught,
        .Naught: // expected-warning {{case is already handled by previous patterns; consider removing it}}
     ()
@@ -386,6 +382,6 @@ case (_?)?: break // expected-warning {{case is already handled by previous patt
 
 // <rdar://problem/20365753> Bogus diagnostic "refutable pattern match can fail"
 let (responseObject: Int?) = op1
-// expected-error @-1 {{expected ',' separator}} {{25-25=,}}
-// expected-error @-2 {{expected pattern}}
+// expected-cparser-error @-1 {{expected ',' separator}} {{25-25=,}}
+// expected-cparser-error @-2 {{expected pattern}} expected-astgen-error@-2 {{unexpected code '?' in tuple pattern}}
 // expected-error @-3 {{cannot convert value of type 'Int?' to specified type '(responseObject: _)'}}

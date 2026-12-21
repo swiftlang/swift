@@ -16,8 +16,7 @@
 #include "RValue.h"
 #include "SILGenFunction.h"
 #include "SILGenFunctionBuilder.h"
-#include "SILGenTopLevel.h"
-#include "Scope.h"
+#include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/DiagnosticsSIL.h"
@@ -44,7 +43,6 @@
 #include "swift/SIL/SILProfiler.h"
 #include "swift/Serialization/SerializedModuleLoader.h"
 #include "swift/Serialization/SerializedSILLoader.h"
-#include "swift/Strings.h"
 #include "swift/Subsystems.h"
 #include "llvm/ProfileData/InstrProfReader.h"
 #include "llvm/Support/Debug.h"
@@ -64,9 +62,7 @@ SILGenModule::SILGenModule(SILModule &M, ModuleDecl *SM)
       FileIDsByFilePath(SM->computeFileIDMap(/*shouldDiagnose=*/true)) {
   const SILOptions &Opts = M.getOptions();
   if (!Opts.UseProfile.empty()) {
-    // FIXME: Create file system to read the profile. In the future, the vfs
-    // needs to come from CompilerInstance.
-    auto FS = llvm::vfs::getRealFileSystem();
+    auto FS = M.getASTContext().SourceMgr.getFileSystem();
     auto ReaderOrErr =
         llvm::IndexedInstrProfReader::create(Opts.UseProfile, *FS);
     if (auto E = ReaderOrErr.takeError()) {
@@ -147,7 +143,10 @@ static SILDeclRef getBridgingFn(std::optional<SILDeclRef> &cacheSlot,
     SILDeclRef c(fd);
     auto funcTy =
         SGM.Types.getConstantFunctionType(TypeExpansionContext::minimal(), c);
-    SILFunctionConventions fnConv(funcTy, SGM.M);
+    // No function body in scope; this only validates the bridging function's
+    // ABI shape, so use the build-mode default conventions.
+    SILFunctionConventions fnConv(
+        funcTy, SILAddressConventions::forRawSIL(SGM.M));
 
     auto toSILType = [&SGM](Type ty) {
       return SGM.Types.getLoweredType(ty, TypeExpansionContext::minimal());
@@ -417,6 +416,10 @@ FuncDecl *SILGenModule::getRunTaskForBridgedAsyncMethod() {
   return lookupConcurrencyIntrinsic(getASTContext(),
                                     "_runTaskForBridgedAsyncMethod");
 }
+FuncDecl *SILGenModule::getRunTaskImmediateForBridgedAsyncMethod() {
+  return lookupConcurrencyIntrinsic(getASTContext(),
+                                    "_runTaskImmediateForBridgedAsyncMethod");
+}
 FuncDecl *SILGenModule::getCheckExpectedExecutor() {
   return lookupConcurrencyIntrinsic(getASTContext(), "_checkExpectedExecutor");
 }
@@ -467,6 +470,22 @@ FuncDecl *SILGenModule::getCreateExecutors() {
   return lookupConcurrencyIntrinsic(getASTContext(), "_createExecutors");
 }
 
+static FuncDecl *lookupCExit(ASTContext &C, ModuleDecl *module) {
+  auto *exitFunction = evaluateOrDefault(
+      C.evaluator, LookupIntrinsicRequest{module, C.getIdentifier("exit")},
+      /*default=*/nullptr);
+  // The caller uses the foreign entry point of exit(). A Swift function named
+  // exit() is therefore not usable.
+  if (!exitFunction || !exitFunction->hasClangNode())
+    return nullptr;
+  auto *params = exitFunction->getParameters();
+  ASSERT(params->size() == 1 &&
+         params->get(0)->getInterfaceType()->isEqual(C.getInt32Type()) &&
+         exitFunction->getResultInterfaceType()->isNever() &&
+         "exit() must have type (Int32) -> Never");
+  return exitFunction;
+}
+
 FuncDecl *SILGenModule::getExit() {
   ASTContext &C = getASTContext();
 
@@ -477,19 +496,21 @@ FuncDecl *SILGenModule::getExit() {
     mostLikelyIdentifier = C.getIdentifier("Darwin");
   } else if (triple.isOSWASI()) {
     mostLikelyIdentifier = C.getIdentifier("SwiftWASILibc");
+  } else if (triple.isOSEmscripten()) {
+    mostLikelyIdentifier = C.getIdentifier("SwiftEmscriptenLibc");
   } else if (triple.isWindowsMSVCEnvironment()) {
     mostLikelyIdentifier = C.getIdentifier("ucrt");
+  } else if (triple.isAndroid()) {
+    mostLikelyIdentifier = C.getIdentifier("SwiftAndroid");
+  } else if (triple.isMusl()) {
+    mostLikelyIdentifier = C.getIdentifier("SwiftMusl");
   } else {
     mostLikelyIdentifier = C.getIdentifier("SwiftGlibc");
   }
   ModuleDecl *exitModule = C.getModuleByIdentifier(mostLikelyIdentifier);
   FuncDecl *exitFunction = nullptr;
-  if (exitModule) {
-    exitFunction = evaluateOrDefault(
-        C.evaluator,
-        LookupIntrinsicRequest{exitModule, C.getIdentifier("exit")},
-        /*default=*/nullptr);
-  }
+  if (exitModule)
+    exitFunction = lookupCExit(C, exitModule);
 
   if (!exitFunction) {
     // No go, look for it in any loaded module. Several of the internal
@@ -501,12 +522,8 @@ FuncDecl *SILGenModule::getExit() {
       }
 
       ModuleDecl *loadedModule = loadedModuleVector.second;
-      if (loadedModule) {
-        exitFunction = evaluateOrDefault(
-            C.evaluator,
-            LookupIntrinsicRequest{loadedModule, C.getIdentifier("exit")},
-            /*default=*/nullptr);
-      }
+      if (loadedModule)
+        exitFunction = lookupCExit(C, loadedModule);
       if (exitFunction) {
         break;
       }
@@ -520,30 +537,27 @@ Type SILGenModule::getConfiguredExecutorFactory() {
   auto &ctx = getASTContext();
 
   // First look in the @main struct, if any
-  NominalTypeDecl *mainType = ctx.MainModule->getMainTypeDecl();
+  ModuleDecl *mainModule = ctx.MainModule;
+  NominalTypeDecl *mainType
+    = mainModule ? mainModule->getMainTypeDecl() : nullptr;
   if (mainType) {
     SmallVector<ValueDecl *, 1> decls;
     auto identifier = ctx.getIdentifier("DefaultExecutorFactory");
     mainType->lookupQualified(mainType,
                               DeclNameRef(identifier),
                               SourceLoc(),
-                              NL_RemoveNonVisible |
-                              NL_RemoveOverridden |
-                              NL_OnlyTypes |
-                              NL_RemoveAssociatedTypes |
-                              NL_ProtocolMembers,
+                              {NLFlags::RemoveNonVisible,
+                               NLFlags::RemoveOverridden,
+                               NLFlags::OnlyTypes,
+                               NLFlags::RemoveAssociatedTypes,
+                               NLFlags::ProtocolMembers},
                               decls);
     for (auto decl : decls) {
       auto *genericDecl = cast<GenericTypeDecl>(decl);
 
       // Skip generic declarations.
-      if (genericDecl->hasGenericParamList())
+      if (genericDecl->isGenericOrUnboundTypeAlias())
         continue;
-
-      // Skip typealiases with an unbound generic type as their underlying type.
-      if (auto *typeAliasDecl = dyn_cast<TypeAliasDecl>(genericDecl))
-        if (typeAliasDecl->getDeclaredInterfaceType()->is<UnboundGenericType>())
-          continue;
 
       return genericDecl->getDeclaredInterfaceType();
     }
@@ -627,12 +641,28 @@ SILGenModule::getKeyPathProjectionCoroutine(bool isReadAccess,
   auto fn = M.lookUpFunction(functionName);
   if (fn) return fn;
 
+  // In embedded Swift the projection entry points are provided by
+  // `_read`/`_modify` accessors on `KeyPath`/`WritableKeyPath`/
+  // `ReferenceWritableKeyPath` (see KeyPath.swift).  Those accessors are
+  // class methods, so we must (a) emit our external declaration with
+  // `@convention(method)` so the SIL deserializer accepts the accessor as the
+  // body, and (b) pass `Root` as `@in_guaranteed` even for the writable
+  // modify variant since Swift subscripts cannot take `inout` parameters.
+  //
+  // In non-embedded Swift the entry points are thin coroutines implemented in
+  // the C++ runtime (see stdlib/public/runtime/KeyPaths.cpp) whose ABI is
+  // fixed, so we keep `@convention(thin)` and the original base convention.
+  bool isEmbedded = getASTContext().LangOpts.hasFeature(Feature::Embedded);
+  if (isEmbedded && typeKind == KPTK_WritableKeyPath && !isReadAccess) {
+    isBaseInout = false;
+  }
+
   auto sig = keyPathDecl->getGenericSignature().getCanonicalSignature();
   auto rootType = sig.getGenericParams()[0]->getCanonicalType();
   auto valueType = sig.getGenericParams()[1]->getCanonicalType();
 
-  auto keyPathTy = BoundGenericType::get(keyPathDecl, Type(),
-                                         { rootType, valueType })
+  auto keyPathTy = NominalType::get(keyPathDecl, Type(),
+                                    {rootType, valueType}, getASTContext())
     ->getCanonicalType();
 
   // (@in_guaranteed/@inout Root, @guaranteed KeyPath<Root, Value>)
@@ -650,7 +680,11 @@ SILGenModule::getKeyPathProjectionCoroutine(bool isReadAccess,
                     : ParameterConvention::Indirect_In_Guaranteed },
   };
 
-  auto extInfo = SILFunctionType::ExtInfo::getThin();
+  auto extInfo =
+      isEmbedded
+          ? SILFunctionType::ExtInfo::getThin().withRepresentation(
+                SILFunctionTypeRepresentation::Method)
+          : SILFunctionType::ExtInfo::getThin();
 
   auto functionTy = SILFunctionType::get(sig, extInfo,
                                          SILCoroutineKind::YieldOnce,
@@ -666,10 +700,11 @@ SILGenModule::getKeyPathProjectionCoroutine(bool isReadAccess,
   auto env = sig.getGenericEnvironment();
 
   SILGenFunctionBuilder builder(*this);
-  fn = builder.createFunction(
-      SILLinkage::PublicExternal, functionName, functionTy, env,
-      /*location*/ std::nullopt, IsNotBare, IsNotTransparent, IsNotSerialized,
-      IsNotDynamic, IsNotDistributed, IsNotRuntimeAccessible);
+  fn = builder.createFunction(SILLinkage::PublicExternal, functionName,
+                              functionTy, ActorIsolation::forUnspecified(), env,
+                              /*location*/ std::nullopt, IsNotBare,
+                              IsNotTransparent, IsNotSerialized, IsNotDynamic,
+                              IsNotDistributed, IsNotRuntimeAccessible);
 
   return fn;
 }
@@ -756,16 +791,13 @@ static bool isEmittedOnDemand(SILModule &M, SILDeclRef constant) {
   switch (constant.kind) {
   case SILDeclRef::Kind::Func: {
     auto *fd = cast<FuncDecl>(d);
-    if (!shouldEmitFunctionBody(fd))
-      return false;
-
-    if (isa<ClangModuleUnit>(dc->getModuleScopeContext()))
-      return true;
-
-    if (fd->hasForcedStaticDispatch())
-      return true;
-
-    break;
+    if (!isa<ClangModuleUnit>(dc->getModuleScopeContext()) &&
+        !fd->hasForcedStaticDispatch()) {
+      break;
+    }
+    // NOTE: This kicks function body type-checking for lazy type-checking so
+    // must be checked last.
+    return shouldEmitFunctionBody(fd);
   }
   case SILDeclRef::Kind::Allocator: {
     auto *cd = cast<ConstructorDecl>(d);
@@ -794,6 +826,34 @@ static bool isEmittedOnDemand(SILModule &M, SILDeclRef constant) {
   return false;
 }
 
+/// Whether SILGen emits \p constant as a closure (SILFunction::isClosure).
+/// Thunks never are.
+static bool isClosure(Lowering::TypeConverter &types, SILDeclRef constant) {
+  if (constant.isThunk())
+    return false;
+  if (constant.getAbstractClosureExpr())
+    return true;
+  if (!constant.hasDecl())
+    return false;
+  auto *decl = constant.getDecl();
+  switch (constant.kind) {
+  case SILDeclRef::Kind::Func:
+    // A local function or accessor, or a script's top-level function that
+    // captures a local of the top-level code, such as a `guard let` binding.
+    // (Script globals aren't lowered captures.)
+    return decl->getDeclContext()->isLocalContext() ||
+           types.hasLoweredLocalCaptures(constant);
+  case SILDeclRef::Kind::PropertyWrapperBackingInitializer:
+  case SILDeclRef::Kind::PropertyWrapperInitFromProjectedValue:
+  case SILDeclRef::Kind::PropertyWrappedFieldInitAccessor:
+    // A local wrapped variable's initializers are closures. A wrapped
+    // parameter's aren't: every caller of the function calls them.
+    return !isa<ParamDecl>(decl) && decl->getDeclContext()->isLocalContext();
+  default:
+    return false;
+  }
+}
+
 SILFunction *SILGenModule::getFunction(SILDeclRef constant,
                                        ForDefinition_t forDefinition) {
   // If we already emitted the function, return it.
@@ -819,8 +879,12 @@ SILFunction *SILGenModule::getFunction(SILDeclRef constant,
         return IGM.getFunction(constant, NotForDefinition);
       });
 
-  F->setDeclRef(constant);
-  F->setActorIsolation(constant.getActorIsolation());
+  // Note we avoid overwriting the SILDeclRef if already set, this ensures we
+  // can catch duplicate symbol clashes.
+  if (!F->getDeclRef()) {
+    F->setDeclRef(constant);
+    F->setIsClosure(isClosure(Types, constant));
+  }
 
   assert(F && "SILFunction should have been defined");
 
@@ -882,6 +946,8 @@ bool SILGenModule::shouldSkipDecl(Decl *D) {
 }
 
 void SILGenModule::visit(Decl *D) {
+  PrettyStackTraceDecl debugStack("silgen visitDecl", D);
+
   if (shouldSkipDecl(D))
     return;
 
@@ -906,12 +972,29 @@ static bool isInPrintFunctionList(AbstractFunctionDecl *fd) {
 
 void SILGenModule::visitFuncDecl(FuncDecl *fd) { emitFunction(fd); }
 
+static void diagnoseDuplicateDefinition(SILGenModule &SGM, SILFunction *f,
+                                        SILDeclRef constant) {
+  auto hasCustomName = [](SILDeclRef constant) {
+    if (!constant.isFunc() && constant.kind != SILDeclRef::Kind::Allocator)
+      return false;
+
+    auto *D = constant.getDecl();
+    return D && D->getAttrs().hasAttribute<SILGenNameAttr>();
+  };
+  // For functions, users can customize it with silgen_name, otherwise it's
+  // likely a compiler bug.
+  auto diag = diag::sil_function_redefinition_bug;
+  if (hasCustomName(constant) || hasCustomName(f->getDeclRef()))
+    diag = diag::sil_function_redefinition;
+
+  SGM.diagnose(constant.getAsRegularLocation(), diag, f->getName());
+  if (f->hasLocation())
+    SGM.diagnose(f->getLocation(), diag::sil_function_redefinition_note);
+}
+
 void SILGenModule::emitFunctionDefinition(SILDeclRef constant, SILFunction *f) {
   if (!f->empty()) {
-    diagnose(constant.getAsRegularLocation(), diag::sil_function_redefinition,
-             f->getName());
-    if (f->hasLocation())
-      diagnose(f->getLocation(), diag::sil_function_redefinition_note);
+    diagnoseDuplicateDefinition(*this, f, constant);
     return;
   }
 
@@ -994,7 +1077,8 @@ void SILGenModule::emitFunctionDefinition(SILDeclRef constant, SILFunction *f) {
   }
 
   switch (constant.kind) {
-  case SILDeclRef::Kind::Func: {
+  case SILDeclRef::Kind::Func:
+  case SILDeclRef::Kind::DistributedThunk: {
     if (auto *ce = constant.getAbstractClosureExpr()) {
       preEmitFunction(constant, f, ce);
       PrettyStackTraceSILFunction X("silgen closureexpr", f);
@@ -1224,7 +1308,6 @@ void SILGenModule::emitFunctionDefinition(SILDeclRef constant, SILFunction *f) {
       auto loc = RegularLocation::getAutoGeneratedLocation(dd);
       preEmitFunction(constant, f, loc);
       PrettyStackTraceSILFunction X("silgen emitIsolatingDestructor", f);
-      f->createProfiler(constant);
       SILGenFunction(*this, *f, dd).emitIsolatingDestructor(dd);
       postEmitFunction(constant, f);
       return;
@@ -1303,14 +1386,31 @@ void SILGenModule::emitOrDelayFunction(SILDeclRef constant) {
 
   auto emitAfter = lastEmittedFunction;
 
-  // Implicit decls may be delayed if they can't be used externally.
+  // Implicit decls may be delayed if they can't be used externally. The
+  // generated C++ header may call implicit ones, such as synthesized accessors
+  // and memberwise initializers.
   auto linkage = constant.getLinkage(ForDefinition);;
   bool mayDelay = !constant.shouldBeEmittedForDebugger() &&
                   !constant.hasUserWrittenCode() &&
                   !constant.isDynamicallyReplaceable() &&
-                  !isPossiblyUsedExternally(linkage, M.isWholeModule());
+                  !isPossiblyUsedExternally(linkage, M.isWholeModule()) &&
+                  !constant.mayBeCalledFromCxxHeader(M);
 
   if (!mayDelay) {
+    // We may visit the same function multiple times in some cases. For
+    // instance, the body of a back deployed function is emitted twice (once for
+    // the original function and once for the fallback copy emitted into the
+    // client), so any nested local functions it contains are visited twice as
+    // well. Don't re-emit a definition that we already emitted for this
+    // declaration. Note that this checks for a previously emitted function
+    // belonging to this specific SILDeclRef rather than just any existing
+    // definition of the symbol so that genuine symbol collisions (e.g. via
+    // @_silgen_name) are still diagnosed below.
+    if (auto *f = getEmittedFunction(constant, ForDefinition)) {
+      if (!f->isExternalDeclaration())
+        return;
+    }
+
     emitFunctionDefinition(constant, getFunction(constant, ForDefinition));
     return;
   }
@@ -1349,9 +1449,7 @@ void SILGenModule::preEmitFunction(SILDeclRef constant, SILFunction *F,
 
   // Initialize F with the constant we created for it.
   F->setDeclRef(constant);
-
-  // Set our actor isolation.
-  F->setActorIsolation(constant.getActorIsolation());
+  F->setIsClosure(isClosure(Types, constant));
 
   // Closures automatically infer [manual_ownership] based on outermost func.
   //
@@ -1448,6 +1546,9 @@ void SILGenModule::emitDifferentiabilityWitness(
   auto origSilFnType = originalFunction->getLoweredFunctionType();
   auto *silParamIndices =
       autodiff::getLoweredParameterIndices(config.parameterIndices, origFnType);
+  bool isDefaultDerivative =
+      isa<ProtocolDecl>(originalAFD->getDeclContext()) &&
+      !originalAFD->getAttrs().hasAttribute<DifferentiableAttr>();
 
   // NOTE(TF-893): Extending capacity is necessary when `origSilFnType` has
   // parameters corresponding to captured variables. These parameters do not
@@ -1475,14 +1576,15 @@ void SILGenModule::emitDifferentiabilityWitness(
     // we can serialize it (the original function itself might be HiddenExternal
     // in this case if we only have declaration without definition).
     auto linkage =
-        originalFunction->markedAsAlwaysEmitIntoClient()
+        originalFunction->isAlwaysEmitIntoClient()
             ? SILLinkage::PublicNonABI
             : stripExternalFromLinkage(originalFunction->getLinkage());
     diffWitness = SILDifferentiabilityWitness::createDefinition(
         M, linkage, originalFunction, diffKind, silConfig.parameterIndices,
         silConfig.resultIndices, config.derivativeGenericSignature,
         /*jvp*/ nullptr, /*vjp*/ nullptr,
-        /*isSerialized*/ hasPublicVisibility(linkage), attr);
+        /*isSerialized*/ hasPublicVisibility(linkage), isDefaultDerivative,
+        attr);
   }
 
   // Set derivative function in differentiability witness.
@@ -1523,19 +1625,33 @@ void SILGenModule::emitAbstractFuncDecl(AbstractFunctionDecl *AFD) {
   ASSERT(ABIRoleInfo(AFD).providesAPI()
             && "emitAbstractFuncDecl() on ABI-only decl?");
 
-  // If the declaration is exported as a C function, emit its native-to-foreign
-  // thunk too, if it wasn't already forced.
-  if (auto cdeclAttr = AFD->getAttrs().getAttribute<CDeclAttr>()) {
-    if (cdeclAttr->Underscored) {
-      auto thunk = SILDeclRef(AFD).asForeign();
-      if (!hasFunction(thunk))
-        emitNativeToForeignThunk(thunk);
-    }
+  // Exported to C with the thunk model (@_cdecl, or @objc on a top-level
+  // function with bridged types): emit the native-to-foreign thunk carrying
+  // the C symbol name. C-compatible @objc globals use the @c single-symbol
+  // model and need no thunk.
+  if (AFD->getCDeclKind() == ForeignLanguage::ObjectiveC &&
+      !AFD->hasOnlyCEntryPoint()) {
+    auto thunk = SILDeclRef(AFD).asForeign();
+    if (!hasFunction(thunk))
+      emitNativeToForeignThunk(thunk);
   }
 
   emitDistributedThunkForDecl(AFD);
 
-  if (AFD->isBackDeployed()) {
+  // If \p AFD has an `any P` / `some P` `@Resolvable protocol` parameter
+  // or result, also emit the recipient-side thunk that adapts between the
+  // wire-level proxy stub `$P` and the user-facing `any P` / `some P`
+  // for the call into \p AFD itself.
+  emitDistributedResolvableProxyAdapterThunkForDecl(AFD);
+
+  // A member of a back-deployed type that has no body, such as the implicit
+  // members of a derived conformance when the module is built from its
+  // textual interface, has nothing to use as a fallback.
+  if (AFD->isBackDeployed() && !isa<DestructorDecl>(AFD) &&
+      (AFD->hasBody() || AFD->getAttrs().hasAttribute<BackDeployedAttr>() ||
+       (isa<AccessorDecl>(AFD) &&
+        cast<AccessorDecl>(AFD)->getStorage()
+            ->getAttrs().hasAttribute<BackDeployedAttr>()))) {
     // Emit the fallback function that will be used when the original function
     // is unavailable at runtime.
     auto fallback = SILDeclRef(AFD).asBackDeploymentKind(
@@ -1569,26 +1685,33 @@ void SILGenModule::emitAbstractFuncDecl(AbstractFunctionDecl *AFD) {
         vjp = f;
         break;
       }
-      auto *origAFD = derivAttr->getOriginalFunction(getASTContext());
-      auto origDeclRef =
-          SILDeclRef(origAFD).asForeign(requiresForeignEntryPoint(origAFD));
-      auto *origFn = getFunction(origDeclRef, NotForDefinition);
-      auto witnessGenSig =
-          autodiff::getDifferentiabilityWitnessGenericSignature(
-              origAFD->getGenericSignature(), AFD->getGenericSignature());
-      auto *resultIndices =
-        autodiff::getFunctionSemanticResultIndices(origAFD,
-                                                   derivAttr->getParameterIndices());
-      AutoDiffConfig config(derivAttr->getParameterIndices(), resultIndices,
-                            witnessGenSig);
-      emitDifferentiabilityWitness(origAFD, origFn,
-                                   DifferentiabilityKind::Reverse, config, jvp,
-                                   vjp, derivAttr);
+
+      for (auto *origAFD : derivAttr->getOriginalFunctions(getASTContext())) {
+        auto origDeclRef =
+            SILDeclRef(origAFD).asForeign(requiresForeignEntryPoint(origAFD));
+        auto *origFn = getFunction(origDeclRef, NotForDefinition);
+        auto witnessGenSig =
+            autodiff::getDifferentiabilityWitnessGenericSignature(
+                origAFD->getGenericSignature(), AFD->getGenericSignature());
+        auto *resultIndices = autodiff::getFunctionSemanticResultIndices(
+            origAFD, derivAttr->getParameterIndices());
+        AutoDiffConfig config(derivAttr->getParameterIndices(), resultIndices,
+                              witnessGenSig);
+        emitDifferentiabilityWitness(origAFD, origFn,
+                                     DifferentiabilityKind::Reverse, config,
+                                     jvp, vjp, derivAttr);
+      }
     }
 }
 
 void SILGenModule::emitFunction(FuncDecl *fd) {
   assert(!shouldSkipDecl(fd));
+
+  // A body-less '@specialized': prepare the specialized bodies it asks for.
+  if (SpecializedAttr::isSpecializationDeclaration(fd)) {
+    prepareSpecializationDeclaration(fd);
+    return;
+  }
 
   SILDeclRef::Loc decl = fd;
 
@@ -1600,12 +1723,76 @@ void SILGenModule::emitFunction(FuncDecl *fd) {
   }
 }
 
+void SILGenModule::prepareSpecializationDeclaration(AbstractFunctionDecl *fd) {
+  for (auto *attr : fd->getAttrs().getAttributes<SpecializedAttr>()) {
+    // 1. The imported function it names, skipping non-exported attributes.
+    auto *target = dyn_cast_or_null<AbstractFunctionDecl>(
+        attr->getTargetFunctionDecl(fd));
+    if (!attr->isExported() || !target)
+      continue;
+    auto sig = attr->getSpecializedSignature(fd);
+    // 2. Its entry points.
+    SmallVector<SILDeclRef, 2> constants;
+    if (isa<ConstructorDecl>(target)) {
+      // Every initializer.
+      constants.push_back(SILDeclRef(target, SILDeclRef::Kind::Allocator));
+      // + designated class init.
+      if (target->getDeclContext()->getSelfClassDecl() &&
+          cast<ConstructorDecl>(target)->isDesignatedInit())
+        constants.push_back(SILDeclRef(target, SILDeclRef::Kind::Initializer));
+    } else {
+      // Functions.
+      constants.push_back(SILDeclRef(target));
+    }
+    // 3. Prepare each, or report once why its body can't be created.
+    for (auto constant : constants)
+      if (!prepareExportedSpecialization(constant, sig)) {
+        diagnose(fd->getLoc(), diag::specialized_declaration_body_unavailable,
+                 target->getName(),
+                 getFunction(constant, NotForDefinition)->isDefinition());
+        break;
+      }
+  }
+}
+
+bool SILGenModule::prepareExportedSpecialization(
+    SILDeclRef constant, GenericSignature specializedSig) {
+  // 1. Load the imported function's serialized body.
+  auto *f = getFunction(constant, NotForDefinition);
+  if (f->isExternalDeclaration())
+    M.loadFunction(f, SILModule::LinkingMode::LinkAll);
+  // 2. Give up if there's none, or it may not be specialized.
+  if (!f->hasBodyForImportedSpecialization())
+    return false;
+  // 3. Make sure the function carries the request as a SIL attribute.
+  if (llvm::none_of(f->getSpecializeAttrs(), [&](SILSpecializeAttr *attr) {
+        return attr->isExported() &&
+               attr->getSpecializedSignature().getCanonicalSignature() ==
+                   specializedSig.getCanonicalSignature();
+      }))
+    f->addSpecializeAttr(SILSpecializeAttr::create(
+        M, specializedSig, /*typeErasedParams=*/{}, /*exported=*/true,
+        SILSpecializeAttr::SpecializationKind::Full, /*target=*/nullptr,
+        Identifier(), M.getSwiftModule(), AvailabilityRange::alwaysAvailable(),
+        /*isSpecializedSpelling=*/true));
+  // 4. Record that this module creates it (weak, see LinkEntity).
+  M.addExportedSpecializationOfImportedFunction(constant, specializedSig,
+                                                /*createdHere=*/true);
+  return true;
+}
+
 void SILGenModule::addGlobalVariable(VarDecl *global) {
   // We create SILGlobalVariable here.
   getSILGlobalVariable(global, ForDefinition);
 }
 
 void SILGenModule::emitConstructor(ConstructorDecl *decl) {
+  // A body-less '@specialized': prepare the specialized bodies it asks for.
+  if (SpecializedAttr::isSpecializationDeclaration(decl)) {
+    prepareSpecializationDeclaration(decl);
+    return;
+  }
+
   // FIXME: Handle 'self' like any other argument here.
   // Emit any default argument getter functions.
   emitAbstractFuncDecl(decl);
@@ -1640,8 +1827,8 @@ void SILGenModule::emitConstructor(ConstructorDecl *decl) {
   }
 }
 
-SILFunction *SILGenModule::emitClosure(AbstractClosureExpr *e,
-                                       const FunctionTypeInfo &closureInfo) {
+bool SILGenModule::emitClosure(AbstractClosureExpr *e,
+                               const FunctionTypeInfo &closureInfo) {
   Types.setCaptureTypeExpansionContext(SILDeclRef(e), M);
 
   SILFunction *f = nullptr;
@@ -1655,8 +1842,14 @@ SILFunction *SILGenModule::emitClosure(AbstractClosureExpr *e,
     // for instance, when closures appear as in-line initializers of stored
     // properties. In these cases the closure will be emitted into every
     // initializer of the containing type.
-    if (!f->isExternalDeclaration())
+    if (!f->isExternalDeclaration()) {
+      // If the SILDeclRef mismatches, we have a definition conflict.
+      if (f->getDeclRef() != constant) {
+        diagnoseDuplicateDefinition(*this, f, constant);
+        f = nullptr;
+      }
       return;
+    }
 
     // Emit property wrapper argument generators.
     emitArgumentGenerators(e, e->getParameters());
@@ -1664,7 +1857,7 @@ SILFunction *SILGenModule::emitClosure(AbstractClosureExpr *e,
     emitFunctionDefinition(constant, f);
   });
 
-  return f;
+  return !f;
 }
 
 /// Determine whether the given class requires a separate instance
@@ -1827,30 +2020,21 @@ void SILGenModule::emitMoveOnlyDestructor(NominalTypeDecl *cd,
     SILDeclRef deallocator(dd, SILDeclRef::Kind::Deallocator);
     emitFunctionDefinition(deallocator,
                            getFunction(deallocator, ForDefinition));
+
+    // Clients of a back-deployed type emit their own copy of its deinit when
+    // needed.
+    if (dd->isBackDeployed()) {
+      auto fallback = deallocator.asBackDeploymentKind(
+          SILDeclRef::BackDeploymentKind::Fallback);
+      emitFunctionDefinition(fallback, getFunction(fallback, ForDefinition));
+    }
   }
 }
 
 void SILGenModule::emitDefaultArgGenerator(SILDeclRef constant,
                                            ParamDecl *param) {
-  switch (param->getDefaultArgumentKind()) {
-  case DefaultArgumentKind::None:
-    llvm_unreachable("No default argument here?");
-
-  case DefaultArgumentKind::Normal:
-  case DefaultArgumentKind::StoredProperty:
+  if (param->hasDefaultArgumentGenerator())
     emitOrDelayFunction(constant);
-    break;
-
-  case DefaultArgumentKind::Inherited:
-#define MAGIC_IDENTIFIER(NAME, STRING)                                         \
-  case DefaultArgumentKind::NAME:
-#include "swift/AST/MagicIdentifierKinds.def"
-  case DefaultArgumentKind::NilLiteral:
-  case DefaultArgumentKind::EmptyArray:
-  case DefaultArgumentKind::EmptyDictionary:
-  case DefaultArgumentKind::ExpressionMacro:
-    break;
-  }
 }
 
 void SILGenModule::
@@ -1911,7 +2095,8 @@ SILFunction *SILGenModule::emitLazyGlobalInitializer(StringRef funcName,
 
   SILGenFunctionBuilder builder(*this);
   auto *f = builder.createFunction(
-      SILLinkage::Private, funcName, initSILType, nullptr, SILLocation(binding),
+      SILLinkage::Private, funcName, initSILType,
+      ActorIsolation::forUnspecified(), nullptr, SILLocation(binding),
       IsNotBare, IsNotTransparent, IsNotSerialized, IsNotDynamic,
       IsNotDistributed, IsNotRuntimeAccessible);
   f->setSpecialPurpose(SILFunction::Purpose::GlobalInitOnceFunction);
@@ -1980,6 +2165,11 @@ void SILGenModule::emitObjCPropertyMethodThunks(AbstractStorageDecl *prop) {
 
   // FIXME: Add proper location.
   auto *setter = prop->getOpaqueAccessor(AccessorKind::Set);
+
+  // Don't emit a thunk for a setter that won't be emitted itself.
+  if (shouldSkipDecl(setter))
+    return;
+
   auto setterRef = SILDeclRef(setter, SILDeclRef::Kind::Func).asForeign();
   emitNativeToForeignThunk(setterRef);
 }
@@ -2071,6 +2261,13 @@ SILGenModule::canStorageUseStoredKeyPathComponent(AbstractStorageDecl *decl,
         decl->isStatic())
       return false;
 
+    // Use accessors, which sign and authenticate, for __ptrauth fields.
+    if (auto *var = dyn_cast<VarDecl>(decl)) {
+      if (M.getOptions().EnableImportPtrauthFieldFunctionPointers &&
+          var->getPointerAuthQualifier().isPresent())
+        return false;
+    }
+
     // If the field offset depends on the generic instantiation, we have to
     // load it from metadata when instantiating the keypath component.
     //
@@ -2155,10 +2352,6 @@ static bool canStorageUseTrivialDescriptor(SILGenModule &SGM,
 }
 
 void SILGenModule::tryEmitPropertyDescriptor(AbstractStorageDecl *decl) {
-  // TODO: Key path code emission doesn't handle opaque values properly yet.
-  if (!SILModuleConventions(M).useLoweredAddresses())
-    return;
-  
   auto descriptorContext = decl->getPropertyDescriptorGenericSignature();
   if (!descriptorContext)
     return;
@@ -2220,53 +2413,19 @@ void SILGenModule::emitSourceFile(SourceFile *sf) {
     emitEntryPoint(sf);
   }
 
-  for (auto *D : sf->getTopLevelDecls()) {
-    // Emit auxiliary decls.
-    D->visitAuxiliaryDecls([&](Decl *auxiliaryDecl) {
-      visit(auxiliaryDecl);
-    });
-
-    visit(D);
-  }
-
-  // FIXME: Visit macro-generated extensions separately.
-  //
-  // The code below that visits auxiliary decls of the top-level
-  // decls in the source file does not work for nested types with
-  // attached conformance macros:
-  // ```
-  // struct Outer {
-  //   @AddConformance struct Inner {}
-  // }
-  // ```
-  // Because the attached-to decl is not at the top-level. To fix this,
-  // visit the macro-generated conformances that are recorded in the
-  // synthesized file unit to cover all macro-generated extension decls.
-  if (auto *synthesizedFile = sf->getSynthesizedFile()) {
-    for (auto *D : synthesizedFile->getTopLevelDecls()) {
-      if (!isa<ExtensionDecl>(D))
-        continue;
-
-      auto *sf = D->getInnermostDeclContext()->getParentSourceFile();
-      if (sf->getFulfilledMacroRole() != MacroRole::Conformance &&
-          sf->getFulfilledMacroRole() != MacroRole::Extension)
-        continue;
-
+  {
+    SmallVector<Decl *, 64> decls;
+    sf->getTopLevelDeclsWithAuxiliaryDecls(decls);
+    for (auto *D : decls)
       visit(D);
-    }
   }
 
   for (Decl *D : sf->getHoistedDecls()) {
     visit(D);
   }
 
-  for (TypeDecl *TD : sf->getLocalTypeDecls()) {
-    // FIXME: Delayed parsing would prevent these types from being added to
-    //        the module in the first place.
-    if (TD->getDeclContext()->getInnermostSkippedFunctionContext())
-      continue;
+  for (TypeDecl *TD : sf->getLocalTypeDecls())
     visit(TD);
-  }
 
   // If the source file contains an artificial main, emit the implicit
   // top-level code.
@@ -2312,7 +2471,8 @@ ASTLoweringRequest::evaluate(Evaluator &evaluator,
                                              desc.opts, desc.irgenOptions);
 
   auto &ctx = silMod->getASTContext();
-  FrontendStatsTracer tracer(ctx.Stats, "SILGen");
+  FrontendStatsTracer tracer(ctx.Stats, "SILGen",
+                             /*IsIncrementalBuildEvent=*/true);
 
   // If all function bodies are being skipped there's no reason to do any
   // SIL generation.
@@ -2344,9 +2504,25 @@ ASTLoweringRequest::evaluate(Evaluator &evaluator,
         return isa<SerializedASTFile>(File);
       });
   if (shouldDeserialize) {
-    auto *primary = desc.context.dyn_cast<FileUnit *>();
-    silMod->getSILLoader()->getAllForModule(silMod->getSwiftModule()->getName(),
-                                            primary);
+    auto *primary = dyn_cast<FileUnit *>(desc.context);
+    auto recordedFloor = silMod->getSILLoader()->getAllForModule(
+        silMod->getSwiftModule()->getName(), primary);
+
+    // A SIB records the stage floor its producing compilation committed to.
+    // That floor is the module's only when SIBs are all that is being lowered:
+    // SIL generated from source above is raw, and the floor must stay Raw for
+    // the mandatory pipeline to run over it. Among several SIBs the lowest
+    // floor wins, so a raw SIB still gets the mandatory pipeline next to a
+    // canonical one. Either way, each deserialized function keeps the stage
+    // recorded for it.
+    bool generatedFromSource =
+        desc.SourcesToEmit.has_value() ||
+        llvm::any_of(desc.getFilesToEmit(), [](const FileUnit *File) -> bool {
+          return isa<SourceFile>(File);
+        });
+    if (recordedFloor && !generatedFromSource &&
+        *recordedFloor > silMod->getStageFloor())
+      silMod->commitStage(*recordedFloor);
   }
 
   // Emit any delayed definitions that were forced.
@@ -2365,6 +2541,11 @@ ASTLoweringRequest::evaluate(Evaluator &evaluator,
       SGM.pendingConformances.pop_front();
     }
   }
+
+  // SILGen can type-check code after the primary files were type-checked,
+  // e.g., function bodies with -experimental-lazy-typecheck.
+  if (auto *loader = ctx.getClangModuleLoader())
+    loader->diagnoseUnusableForeignTypes();
 
   return silMod;
 }

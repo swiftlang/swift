@@ -27,14 +27,12 @@
 #include "swift/AST/SourceFile.h"
 #include "swift/AST/Stmt.h"
 #include "swift/Basic/OptionSet.h"
-#include "swift/Config.h"
 #include "swift/Parse/Lexer.h"
 #include "swift/Parse/ParserPosition.h"
 #include "swift/Parse/ParserResult.h"
 #include "swift/Parse/PatternBindingState.h"
 #include "swift/Parse/PersistentParserState.h"
 #include "swift/Parse/Token.h"
-#include "llvm/ADT/IntrusiveRefCntPtr.h"
 
 namespace llvm {
   template <typename...  PTs> class PointerUnion;
@@ -52,7 +50,6 @@ namespace swift {
   class RequirementRepr;
   class SILParserStateBase;
   class SourceManager;
-  class UUID;
 
   struct EnumElementInfo;
 
@@ -125,6 +122,7 @@ class Parser {
   bool IsInputIncomplete = false;
   bool EnableParameterizedNonisolated = true; // HACK: for closures
   std::vector<Token> SplitTokens;
+  std::optional<DiagnosticQueue> SuppressedDiagQueue;
 
 public:
   SourceManager &SourceMgr;
@@ -586,8 +584,8 @@ public:
 
   bool isContextualYieldKeyword() {
     return (Tok.isContextualKeyword("yield") &&
-            isa<AccessorDecl>(CurDeclContext) &&
-            cast<AccessorDecl>(CurDeclContext)->isCoroutine());
+            (isa<AbstractFunctionDecl>(CurDeclContext) &&
+             cast<AbstractFunctionDecl>(CurDeclContext)->isCoroutine()));
   }
 
   /// Whether the current token is the contextual keyword for a \c then
@@ -837,7 +835,7 @@ public:
   /// emit the specified error diagnostic, and a note at the specified note
   /// location.
   bool parseUnsignedInteger(unsigned &Result, SourceLoc &Loc,
-                            DiagRef D);
+                            DiagRef D, bool justChecking = false);
 
   /// The parser expects that \p K is next token in the input.  If so,
   /// it is consumed and false is returned.
@@ -1046,11 +1044,6 @@ public:
   parseExtendedAvailabilitySpecList(SourceLoc AtLoc, SourceLoc AttrLoc,
                                     StringRef AttrName);
 
-  /// Parse a string literal whose contents can be interpreted as a UUID.
-  ///
-  /// \returns false on success, true on error.
-  bool parseUUIDString(UUID &uuid, Diag<> diag, bool justChecking = false);
-
   /// Parse the Objective-C selector inside @objc
   void parseObjCSelector(SmallVector<Identifier, 4> &Names,
                          SmallVector<SourceLoc, 4> &NameLocs,
@@ -1158,7 +1151,12 @@ public:
 
   /// Common utility to parse swift @lifetime decl attribute and SIL @lifetime
   /// type modifier.
-  ParserResult<LifetimeEntry> parseLifetimeEntry(SourceLoc loc);
+  ParserResult<LifetimeEntry> parseLifetimeEntry(SourceLoc loc,
+                                                 bool allowIndices);
+
+  /// Parse the arguments of the `@_scopeParams` decl and type attributes.
+  ParserStatus parseScopeParamsAttrArgs(SourceRange &parens,
+                                        ScopeParamListRepr *&result);
 
   /// Parse a specific attribute.
   ParserStatus parseDeclAttribute(DeclAttributes &Attributes, SourceLoc AtLoc,
@@ -1195,7 +1193,7 @@ public:
         Tok.isContextualKeyword("isolated") ||
         Tok.isContextualKeyword("_const"))
       return true;
-    if (isCallerIsolatedSpecifier())
+    if (isNonisolatedNonsendingSpecifier())
       return true;
     if (Tok.isContextualKeyword("sending"))
       return true;
@@ -1214,7 +1212,7 @@ public:
            (peekToken().isContextualKeyword("lifetime"));
   }
 
-  bool isCallerIsolatedSpecifier() {
+  bool isNonisolatedNonsendingSpecifier() {
     if (!Tok.isContextualKeyword("nonisolated"))
       return false;
     return peekToken().isFollowingLParen();
@@ -1248,8 +1246,8 @@ public:
   ParserResult<ImportDecl> parseDeclImport(ParseDeclOptions Flags,
                                            DeclAttributes &Attributes);
 
-  ParserResult<UsingDecl> parseDeclUsing(ParseDeclOptions Flags,
-                                         DeclAttributes &Attributes);
+  ParserResult<FileDefaultDecl>
+  parseDeclFileDefault(ParseDeclOptions Flags, DeclAttributes &Attributes);
 
   /// Parse an inheritance clause into a vector of InheritedEntry's.
   ///
@@ -1401,13 +1399,6 @@ public:
   parseType(Diag<> MessageID,
             ParseTypeReason reason = ParseTypeReason::Unspecified);
 
-  /// Parse a type optionally prefixed by a list of named opaque parameters. If
-  /// no params present, return 'type'. Otherwise, return 'type-named-opaque'.
-  ///
-  ///   type-named-opaque:
-  ///     generic-params type
-  ParserResult<TypeRepr> parseTypeWithOpaqueParams(Diag<> MessageID);
-
   ParserResult<TypeRepr>
     parseTypeSimpleOrComposition(Diag<> MessageID, ParseTypeReason reason);
 
@@ -1457,7 +1448,7 @@ public:
     SourceLoc IsolatedLoc;
     SourceLoc ConstLoc;
     SourceLoc SendingLoc;
-    SourceLoc CallerIsolatedLoc;
+    SourceLoc NonisolatedNonsendingLoc;
     SmallVector<TypeOrCustomAttr> Attributes;
     LifetimeEntry *lifetimeEntry = nullptr;
 
@@ -1502,6 +1493,10 @@ public:
   ///
   /// NOTE: 'isStartOfInlineArrayTypeBody' must be true.
   ParserResult<TypeRepr> parseTypeInlineArray(SourceLoc lSquare);
+
+  /// Parse a simple integer literal value specified
+  /// as a generic value argument, with an optional '-' prefix.
+  ParserResult<TypeRepr> parseGenericValueLiteral();
 
   /// Parse a collection type.
   ///   type-simple:
@@ -1652,16 +1647,11 @@ public:
                                       ParameterList *&BodyParams,
                                       ParameterContextKind paramContext,
                                       DefaultArgumentInfo &defaultArgs);
-  ParserStatus parseFunctionSignature(DeclBaseName functionName,
-                                      DeclName &fullName,
-                                      ParameterList *&bodyParams,
-                                      DefaultArgumentInfo &defaultArgs,
-                                      SourceLoc &asyncLoc,
-                                      bool &reasync,
-                                      SourceLoc &throws,
-                                      bool &rethrows,
-                                      TypeRepr *&thrownType,
-                                      TypeRepr *&retType);
+  ParserStatus parseFunctionSignature(
+      DeclBaseName functionName, DeclName &fullName, ParameterList *&bodyParams,
+      DefaultArgumentInfo &defaultArgs, SourceLoc &asyncLoc, bool &reasync,
+      SourceLoc &throws, bool &rethrows, TypeRepr *&thrownType,
+      YieldList *&bodyYields, TypeRepr *&retType);
 
   /// Parse 'async' and 'throws', if present, putting the locations of the
   /// keywords into the \c SourceLoc parameters.
@@ -1679,6 +1669,10 @@ public:
                                       SourceLoc &asyncLoc, bool *reasync,
                                       SourceLoc &throwsLoc, bool *rethrows,
                                       TypeRepr *&thrownType);
+
+  ParserStatus parseYieldTypes(TupleTypeRepr *&yieldTypes);
+
+  ParserResult<TypeRepr> parseSingleYieldResult();
 
   /// Returns 'true' if \p T is consider a throwing effect specifier.
   static bool isThrowsEffectSpecifier(const Token &T);
@@ -1754,6 +1748,7 @@ public:
   bool canParseTypeTupleBody();
   bool canParseTypeAttribute();
   bool canParseGenericArguments();
+  bool canParseGenericValueLiteral();
 
   bool canParseTypedPattern();
 
@@ -2127,14 +2122,15 @@ public:
   using PlatformAndVersion = std::pair<PlatformKind, llvm::VersionTuple>;
 
   /// Parse a platform and version tuple (e.g. "macOS 12.0") and append it to
-  /// the given vector. Wildcards ('*') parse successfully but are ignored.
+  /// the given vector. Wildcards (`*`) parse successfully but are ignored.
   /// Unrecognized platform names also parse successfully but are ignored.
   /// Assumes that the tuples are part of a comma separated list ending with a
-  /// trailing ')'.
+  /// trailing ')'. Sets `WasEmpty` to true if the parse was successful but
+  /// yielded an empty list.
   ParserStatus parsePlatformVersionInList(
       StringRef AttrName,
-      llvm::SmallVector<PlatformAndVersion, 4> & PlatformAndVersions,
-      bool &ParsedUnrecognizedPlatformName);
+      llvm::SmallVector<PlatformAndVersion, 4> &PlatformAndVersions,
+      bool &WasEmpty);
 
   //===--------------------------------------------------------------------===//
   // Code completion second pass.

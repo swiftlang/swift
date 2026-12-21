@@ -18,6 +18,7 @@
 #ifndef SWIFT_AST_SILOPTIONS_H
 #define SWIFT_AST_SILOPTIONS_H
 
+#include "swift/AST/AttrKind.h"
 #include "swift/Basic/FunctionBodySkipping.h"
 #include "swift/Basic/OptimizationMode.h"
 #include "swift/Basic/OptionSet.h"
@@ -26,6 +27,7 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Remarks/RemarkFormat.h"
 #include <climits>
+#include <optional>
 #include <string>
 
 namespace swift {
@@ -149,6 +151,9 @@ public:
   /// Enables SIL-level diagnostics for NonescapableTypes.
   bool EnableLifetimeDependenceDiagnostics = true;
 
+  /// Enables the LifetimeResolution passes and infrastructure.
+  bool EnableLifetimeResolution = false;
+
   /// Enable diagnostics requiring WMO (for @noLocks, @noAllocation
   /// annotations, Embedded Swift, and class specialization). SourceKit is the
   /// only consumer that has this disabled today (as it disables WMO
@@ -157,9 +162,6 @@ public:
 
   /// Controls whether or not paranoid verification checks are run.
   bool VerifyAll = false;
-
-  /// Verify ownership after every pass.
-  bool VerifyOwnershipAll = false;
 
   /// If true, no SIL verification is done at all.
   bool VerifyNone = false;
@@ -191,12 +193,6 @@ public:
   /// If set to true, compile with the SIL Opaque Values enabled.
   bool EnableSILOpaqueValues = false;
 
-  /// Introduce linear OSSA lifetimes after SILGen
-  bool OSSACompleteLifetimes = true;
-
-  /// Verify linear OSSA lifetimes throughout OSSA pipeline.
-  bool OSSAVerifyComplete = false;
-
   /// Enable pack metadata stack "promotion".
   ///
   /// More accurately, enable skipping mandatory heapification of pack metadata
@@ -208,6 +204,15 @@ public:
 
   /// Whether to skip declarations that are internal to the module.
   bool SkipNonExportableDecls = false;
+
+  /// The minimum access level of declarations printed into the generated C++
+  /// header, if it is set and the header has C++ content. The members that
+  /// the header references must be kept even when nothing in Swift uses them.
+  std::optional<AccessLevel> CxxHeaderMinAccess;
+
+  /// Whether the generated C++ header only prints declarations that are
+  /// '@_expose(Cxx)' or are members of such types.
+  bool CxxHeaderRequiresExposeAttr = false;
 
   /// Optimization mode being used.
   OptimizationMode OptMode = OptimizationMode::NotSet;
@@ -252,9 +257,6 @@ public:
   /// The name of the SIL outputfile if compiled with SIL debugging
   /// (-sil-based-debuginfo).
   std::string SILOutputFileNameForDebugging;
-
-  /// If set to true, compile with the SIL Ownership Model enabled.
-  bool VerifySILOwnership = true;
 
   /// Assume that code will be executed in a single-threaded environment.
   bool AssumeSingleThreaded = false;
@@ -325,16 +327,23 @@ public:
   /// optimizer.
   bool UseAggressiveReg2MemForCodeSize = true;
 
-  /// Enable enforcement of lifetime dependencies on addressable arguments.
-  /// Temporarily used to bootstrap the AddressableParameters feature.
-  bool EnableAddressDependencies = true;
-
   // Whether to allow merging traps and cond_fails.
   bool MergeableTraps = false;
 
   /// Whether the @yield_once_2 convention is used by accessors added with the
   /// CoroutineAccessors feature (i.e. yielding borrow/mutate).
   bool CoroutineAccessorsUseYieldOnce2 = false;
+
+  /// Abort if SIL region isolation detects an unknown pattern.
+  /// For compiler developers only.
+  bool AbortOnUnknownRegionIsolationPatternError = false;
+
+  /// Emit notes explaining why a disconnected value ended up in an isolated
+  /// region, for the SendNonSendable diagnostic. When true, isolation-history
+  /// is enabled for every function in the module; when false, only functions
+  /// carrying @diagnose(RegionIsolationIsolationHistory, as: <not ignored>)
+  /// participate. Defaults to false.
+  bool EmitIsolationHistory = false;
 
   SILOptions() {}
 

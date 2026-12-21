@@ -20,8 +20,11 @@
 #define DEFINE_DIAGNOSTIC_MACROS
 #include "DefineDiagnosticMacros.h"
 
+// NOTE: This must be the first diagnostic such that matches the default
+// DiagID of 0.
 ERROR(invalid_diagnostic,none,
-      "INTERNAL ERROR: this diagnostic should not be produced", ())
+      "INTERNAL ERROR: this diagnostic should not be produced; "
+      SWIFT_BUG_REPORT_MESSAGE, ())
 
 NOTE(kind_declname_declared_here,none,
      "%0 %1 declared here", (DescriptiveDeclKind, DeclName))
@@ -228,15 +231,27 @@ REMARK(warn_scanner_deserialize_failed, none,
 REMARK(remark_reuse_cache, none,
        "Incremental module scan: Re-using serialized module scanning dependency cache from: '%0'.", (StringRef))
 
-REMARK(remark_scanner_uncached_lookups, none,
-       "Module Dependency Scanner queries executed: '%0'.", (unsigned))
-
 REMARK(remark_save_cache, none,
        "Incremental module scan: Serializing module scanning dependency cache to: '%0'.", (StringRef))
+
+REMARK(remark_discard_cache, none,
+       "Incremental module scan: Removing module scanning dependency cache due to scan failure: '%0'.", (StringRef))
 
 REMARK(remark_scanner_stale_result_invalidate, none,
        "Incremental module scan: Dependency info for module '%0' invalidated due to a modified input"
        " since last scan: '%1'.", (StringRef, StringRef))
+
+REMARK(remark_scanner_invalidate_directory, none,
+       "Incremental module scan: Dependency info for module '%0' invalidated due to a"
+       " change in directory: '%1'.", (StringRef, StringRef))
+
+REMARK(remark_scanner_invalidate_module_map, none,
+       "Incremental module scan: Dependency info for module '%0' invalidated because the module"
+       " was previously defined in '%1' but is now found in '%2'.",
+       (StringRef, StringRef, StringRef))
+
+REMARK(remark_scanner_module_map_not_found, none,
+       "Incremental module scan: Module map lookup did not find module '%0'.", (StringRef))
 
 REMARK(remark_scanner_invalidate_upstream, none,
        "Incremental module scan: Dependency info for module '%0' invalidated due to an out-of-date"
@@ -250,6 +265,9 @@ REMARK(remark_scanner_invalidate_cas_error, none,
 
 REMARK(remark_scanner_invalidate_missing_cas, none,
        "Incremental module scan: Dependency info for module '%0' invalidated due to missing CAS input '%1'.", (StringRef, StringRef))
+
+REMARK(remark_scanner_invalidate_unreachable, none,
+       "Incremental module scan: Dependency info for module '%0' invalidated because it was not a dependency in the last scan.", (StringRef))
 
 //------------------------------------------------------------------------------
 // MARK: custom attribute diagnostics
@@ -281,7 +299,7 @@ ERROR(lookup_outputs_dont_match,none,
 //------------------------------------------------------------------------------
 
 ERROR(borrow_mutate_accessor_not_supported_in_decl, none,
-      "%0 is supported only on a struct", (StringRef))      
+      "%0 is unsupported here", (StringRef))
 
 //------------------------------------------------------------------------------
 // MARK: bridged diagnostics
@@ -290,7 +308,6 @@ ERROR(borrow_mutate_accessor_not_supported_in_decl, none,
 NOTE(bridged_note, none, "%0", (StringRef))
 WARNING(bridged_warning, none,"%0", (StringRef))
 ERROR(bridged_error, none, "%0", (StringRef))
-ERROR(bridged_fatal_error, Fatal, "%0", (StringRef))
 REMARK(bridged_remark, none, "%0", (StringRef))
 
 //------------------------------------------------------------------------------

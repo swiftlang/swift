@@ -2,6 +2,7 @@
 
 // RUN: %target-swift-frontend %s -enable-library-evolution -module-name Enums -clang-header-expose-decls=all-public -typecheck -verify -emit-clang-header-path %t/enums.h
 // RUN: %FileCheck --check-prefixes=CHECK,OLD_CASE %s < %t/enums.h
+// RUN: %FileCheck --check-prefix=UNINHABITED %s < %t/enums.h
 
 // RUN: %target-swift-frontend %s -enable-library-evolution -D NEW_CASE -module-name Enums -clang-header-expose-decls=all-public -typecheck -verify -emit-clang-header-path %t/enums_new_case.h
 // RUN: %FileCheck --check-prefixes=CHECK,NEW_CASE %s < %t/enums_new_case.h
@@ -35,6 +36,14 @@ public func printFoo(_ x: Foo) {
 public enum Empty {
 
 }
+
+// An uninhabited result is printed as `void`, but a resilient one is still
+// returned indirectly, which isn't supported yet.
+public func returnsEmpty() -> Empty {
+    fatalError()
+}
+
+// UNINHABITED: // Unavailable in C++: Swift global function 'returnsEmpty()'.
 
 // CHECK:         // Tags for resilient enum Empty
 // CHECK-NEXT:    extern "C" {
@@ -85,13 +94,13 @@ public enum Empty {
 // CHECK-NEXT:    }
 // CHECK:         SWIFT_INLINE_THUNK Foo Foo::_impl_a::operator()(double val) const {
 // CHECK-NEXT:      auto result = Foo::_make();
-// CHECK-NEXT:      memcpy(result._getOpaquePointer(), &val, sizeof(val));
+// CHECK-NEXT:      memcpy(::swift::_impl::ValueTypeStorage::getUninitializedStorage(result), &val, sizeof(val));
 // CHECK-NEXT:      result._destructiveInjectEnumTag(_impl::$s5Enums3FooO1ayACSdcACmFWC);
 // CHECK-NEXT:      return result;
 // CHECK-NEXT:    }
 // NEW_CASE:      SWIFT_INLINE_THUNK Foo Foo::_impl_b::operator()(swift::Int val) const {
 // NEW_CASE-NEXT:   auto result = Foo::_make();
-// NEW_CASE-NEXT:   memcpy(result._getOpaquePointer(), &val, sizeof(val));
+// NEW_CASE-NEXT:   memcpy(::swift::_impl::ValueTypeStorage::getUninitializedStorage(result), &val, sizeof(val));
 // NEW_CASE-NEXT:   result._destructiveInjectEnumTag(_impl::$s5Enums3FooO1byACSicACmFWC);
 // NEW_CASE-NEXT:   return result;
 // NEW_CASE-NEXT: }

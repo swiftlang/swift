@@ -55,11 +55,13 @@ internal func _swiftJobRunOnTaskExecutor(_ job: UnownedJob,
 /// Unless you're implementing a scheduler,
 /// you don't generally interact with jobs directly.
 ///
-/// An `UnownedJob` must be eventually run *exactly once* using ``runSynchronously(on:)``.
+/// An `UnownedJob` must be eventually run *exactly once* using `runSynchronously(on:)`.
 /// Not doing so is effectively going to leak and "hang" the work that the job represents (e.g. a ``Task``).
 @available(SwiftStdlib 5.1, *)
 @frozen
-public struct UnownedJob: Sendable {
+public struct UnownedJob: @unchecked Sendable {
+  // context is a reference to a self-owning runtime job that is handed off to an executor and
+  // run exactly once. So, sharing it across isolations is safe, even though Builtin.Job is not Sendable.
   private var context: Builtin.Job
 
   @usableFromInline
@@ -71,6 +73,7 @@ public struct UnownedJob: Sendable {
   #if !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
   /// Create an `UnownedJob` whose lifetime must be managed carefully until it is run exactly once.
   @available(StdlibDeploymentTarget 5.9, *)
+  @diagnose(DeprecatedDeclaration, as: ignored)
   public init(_ job: __owned Job) { // must remain '__owned' in order to not break ABI
     self.context = job.context
   }
@@ -86,6 +89,7 @@ public struct UnownedJob: Sendable {
 
   /// The priority of this job.
   @available(StdlibDeploymentTarget 5.9, *)
+  @diagnose(UselessAvailabilityCheck, as: ignored)
   public var priority: JobPriority {
     let raw: UInt8
     if #available(StdlibDeploymentTarget 6.3, *) {
@@ -102,8 +106,7 @@ public struct UnownedJob: Sendable {
   }
 
   /// Deprecated API to run a job on a specific executor.
-  @_alwaysEmitIntoClient
-  @inlinable
+  @export(implementation)
   @available(*, deprecated, renamed: "ExecutorJob.runSynchronously(on:)")
   public func _runSynchronously(on executor: UnownedSerialExecutor) {
     unsafe _swiftJobRun(self, executor)
@@ -119,8 +122,7 @@ public struct UnownedJob: Sendable {
   /// and should be the same executor as the one semantically calling the `runSynchronously` method.
   ///
   /// - Parameter executor: the executor this job will be semantically running on.
-  @_alwaysEmitIntoClient
-  @inlinable
+  @export(implementation)
   public func runSynchronously(on executor: UnownedSerialExecutor) {
     unsafe _swiftJobRun(self, executor)
   }
@@ -140,12 +142,9 @@ public struct UnownedJob: Sendable {
   /// as a job can only ever be run once, and must not be accessed after it has been run.
   ///
   /// - Parameter executor: the task executor this job will be run on.
-  ///
-  /// - SeeAlso: ``runSynchronously(isolatedTo:taskExecutor:)``
   @_unavailableInEmbedded
   @available(StdlibDeploymentTarget 6.0, *)
-  @_alwaysEmitIntoClient
-  @inlinable
+  @export(implementation)
   public func runSynchronously(on executor: UnownedTaskExecutor) {
     unsafe _swiftJobRunOnTaskExecutor(self, executor)
   }
@@ -169,11 +168,11 @@ public struct UnownedJob: Sendable {
   /// - Parameter serialExecutor: the executor this job will be semantically running on.
   /// - Parameter taskExecutor: the task executor this job will be run on.
   ///
-  /// - SeeAlso: ``runSynchronously(on:)``
+  /// - SeeAlso: ``runSynchronously(on:)-(UnownedSerialExecutor)``
+  /// - SeeAlso: ``runSynchronously(on:)-(UnownedTaskExecutor)``
   @_unavailableInEmbedded
   @available(StdlibDeploymentTarget 6.0, *)
-  @_alwaysEmitIntoClient
-  @inlinable
+  @export(implementation)
   public func runSynchronously(isolatedTo serialExecutor: UnownedSerialExecutor,
                                taskExecutor: UnownedTaskExecutor) {
     unsafe _swiftJobRunOnTaskExecutor(self, serialExecutor, taskExecutor)
@@ -209,7 +208,9 @@ extension UnownedJob: CustomStringConvertible {
 @available(StdlibDeploymentTarget 5.9, *)
 @available(*, deprecated, renamed: "ExecutorJob")
 @frozen
-public struct Job: Sendable, ~Copyable {
+public struct Job: @unchecked Sendable, ~Copyable {
+  // context is a reference to a self-owning runtime job that is handed off to an executor and
+  // run exactly once. So, sharing it across isolations is safe, even though Builtin.Job is not Sendable.
   internal var context: Builtin.Job
 
   @usableFromInline
@@ -225,6 +226,7 @@ public struct Job: Sendable, ~Copyable {
     self.context = job.context
   }
 
+  @diagnose(UselessAvailabilityCheck, as: ignored)
   public var priority: JobPriority {
     let raw: UInt8
     if #available(StdlibDeploymentTarget 6.3, *) {
@@ -252,6 +254,7 @@ public struct Job: Sendable, ~Copyable {
 }
 
 @available(SwiftStdlib 5.9, *)
+@diagnose(DeprecatedDeclaration, as: ignored)
 extension Job {
 
   /// Run this job on the passed in executor.
@@ -269,8 +272,7 @@ extension Job {
   /// as a job can only ever be run once, and must not be accessed after it has been run.
   ///
   /// - Parameter executor: the executor this job will be semantically running on.
-  @_alwaysEmitIntoClient
-  @inlinable
+  @export(implementation)
   __consuming public func runSynchronously(on executor: UnownedSerialExecutor) {
     unsafe _swiftJobRun(UnownedJob(self), executor)
   }
@@ -282,8 +284,17 @@ extension Job {
 /// you don't generally interact with jobs directly.
 @available(StdlibDeploymentTarget 5.9, *)
 @frozen
-public struct ExecutorJob: Sendable, ~Copyable {
+public struct ExecutorJob: @unchecked Sendable, ~Copyable {
+  // context is a reference to a self-owning runtime job that is handed off to an executor and
+  // run exactly once. So, sharing it across isolations is safe, even though Builtin.Job is not Sendable.
   internal var context: Builtin.Job
+
+  // Workaround for inability to annotate stored property with availability
+  @available(StdlibDeploymentTarget 6.5, *)
+  @usableFromInline
+  internal var _context: Builtin.Job {
+    context
+  }
 
   @usableFromInline
   internal init(context: __owned Builtin.Job) {
@@ -294,10 +305,12 @@ public struct ExecutorJob: Sendable, ~Copyable {
     self.context = job._context
   }
 
+  @diagnose(DeprecatedDeclaration, as: ignored)
   public init(_ job: __owned Job) {
     self.context = job.context
   }
 
+  @diagnose(UselessAvailabilityCheck, as: ignored)
   internal(set) public var priority: JobPriority {
     get {
       let raw: UInt8
@@ -327,8 +340,9 @@ public struct ExecutorJob: Sendable, ~Copyable {
   /// - body: The closure to execute.
   ///
   /// Returns the result of executing the closure.
+  @_spi(ExperimentalCustomExecutors)
   @available(StdlibDeploymentTarget 6.3, *)
-  public func withUnsafeExecutorPrivateData<R, E>(body: (UnsafeMutableRawBufferPointer) throws(E) -> R) throws(E) -> R {
+  @safe public func withUnsafeExecutorPrivateData<R, E>(body: (UnsafeMutableRawBufferPointer) throws(E) -> R) throws(E) -> R {
     let base = unsafe _jobGetExecutorPrivateData(self.context)
     let size = unsafe 2 * MemoryLayout<OpaquePointer>.stride
     return unsafe try body(UnsafeMutableRawBufferPointer(start: base,
@@ -336,6 +350,7 @@ public struct ExecutorJob: Sendable, ~Copyable {
   }
 
   /// Kinds of schedulable jobs
+  @_spi(ExperimentalCustomExecutors)
   @available(StdlibDeploymentTarget 6.3, *)
   @frozen
   public struct Kind: Sendable, RawRepresentable {
@@ -357,6 +372,7 @@ public struct ExecutorJob: Sendable, ~Copyable {
   }
 
   /// What kind of job this is.
+  @_spi(ExperimentalCustomExecutors)
   @available(StdlibDeploymentTarget 6.3, *)
   public var kind: Kind {
     return Kind(rawValue: _jobGetKind(self.context))!
@@ -396,8 +412,7 @@ extension ExecutorJob {
   /// as a job can only ever be run once, and must not be accessed after it has been run.
   ///
   /// - Parameter executor: the executor this job will be semantically running on.
-  @_alwaysEmitIntoClient
-  @inlinable
+  @export(implementation)
   __consuming public func runSynchronously(on executor: UnownedSerialExecutor) {
     unsafe _swiftJobRun(UnownedJob(self), executor)
   }
@@ -421,8 +436,7 @@ extension ExecutorJob {
   /// - SeeAlso: ``runSynchronously(isolatedTo:taskExecutor:)``
   @_unavailableInEmbedded
   @available(StdlibDeploymentTarget 6.0, *)
-  @_alwaysEmitIntoClient
-  @inlinable
+  @export(implementation)
   __consuming public func runSynchronously(on executor: UnownedTaskExecutor) {
     unsafe _swiftJobRunOnTaskExecutor(UnownedJob(self), executor)
   }
@@ -441,11 +455,11 @@ extension ExecutorJob {
   /// - Parameter serialExecutor: the executor this job will be semantically running on.
   /// - Parameter taskExecutor: the task executor this job will be run on.
   ///
-  /// - SeeAlso: ``runSynchronously(on:)``
+  /// - SeeAlso: ``runSynchronously(on:)-(UnownedSerialExecutor)``
+  /// - SeeAlso: ``runSynchronously(on:)-(UnownedTaskExecutor)``
   @_unavailableInEmbedded
   @available(StdlibDeploymentTarget 6.0, *)
-  @_alwaysEmitIntoClient
-  @inlinable
+  @export(implementation)
   __consuming public func runSynchronously(isolatedTo serialExecutor: UnownedSerialExecutor,
                                taskExecutor: UnownedTaskExecutor) {
     unsafe _swiftJobRunOnTaskExecutor(UnownedJob(self), serialExecutor, taskExecutor)
@@ -454,6 +468,7 @@ extension ExecutorJob {
 
 // Helper to create a trampoline job to execute a job on a specified
 // executor.
+@_spi(ExperimentalCustomExecutors)
 @available(StdlibDeploymentTarget 6.3, *)
 extension ExecutorJob {
 
@@ -471,6 +486,7 @@ extension ExecutorJob {
   ///
   /// A new ExecutorJob that will enqueue the specified job on the specified
   /// executor.
+  @_spi(ExperimentalCustomExecutors)
   @available(StdlibDeploymentTarget 6.3, *)
   public func createTrampoline(to executor: some Executor) -> ExecutorJob {
     let flags = taskCreateFlags(
@@ -496,6 +512,7 @@ extension ExecutorJob {
 }
 
 // Stack-disciplined job-local allocator support
+@_spi(ExperimentalCustomExecutors)
 @available(StdlibDeploymentTarget 6.3, *)
 extension ExecutorJob {
 
@@ -565,6 +582,46 @@ extension ExecutorJob {
 }
 
 
+@available(SwiftStdlib 6.5, *)
+extension ExecutorJob {
+  /// The task this job represents, or `nil` if this job is not a task
+  ///
+  /// This allows an executor to inspect the task it is about to run,
+  /// for example to log its ``UnsafeCurrentTask/name``
+  ///
+  /// The returned ``UnsafeCurrentTask`` does not retain the task, and must
+  /// not be used after the job has been run (e.g. using
+  /// ``runSynchronously(on:)-(UnownedSerialExecutor)``), as the task may
+  /// have completed and been destroyed by then
+  @export(implementation)
+  public var unsafeCurrentTask: UnsafeCurrentTask? {
+    @export(implementation)
+    get {
+      unsafe _jobGetUnsafeCurrentTask(_context)
+    }
+  }
+}
+
+@available(SwiftStdlib 6.5, *)
+extension UnownedJob {
+  /// The task this job represents, or `nil` if this job is not a task
+  ///
+  /// This allows an executor to inspect the task it is about to run,
+  /// for example to log its ``UnsafeCurrentTask/name``
+  ///
+  /// The returned ``UnsafeCurrentTask`` does not retain the task, and must
+  /// not be used after the job has been run (e.g. using
+  /// ``runSynchronously(on:)-(UnownedSerialExecutor)``), as the task may
+  /// have completed and been destroyed by then
+  @export(implementation)
+  public var unsafeCurrentTask: UnsafeCurrentTask? {
+    @export(implementation)
+    get {
+      unsafe ExecutorJob(self).unsafeCurrentTask
+    }
+  }
+}
+
 #endif // !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
 
 // ==== -----------------------------------------------------------------------
@@ -604,7 +661,7 @@ public struct JobPriority: Sendable {
 
 @available(StdlibDeploymentTarget 5.9, *)
 extension TaskPriority {
-  /// Convert this ``UnownedJob/Priority`` to a ``TaskPriority``.
+  /// Convert this ``JobPriority`` to a ``TaskPriority``.
   ///
   /// Most values are directly interchangeable, but this initializer reserves the right to fail for certain values.
   @available(StdlibDeploymentTarget 5.9, *)
@@ -688,7 +745,7 @@ extension JobPriority: Comparable {
 public struct UnsafeContinuation<T, E: Error>: Sendable {
   @usableFromInline internal var context: Builtin.RawUnsafeContinuation
 
-  @_alwaysEmitIntoClient
+  @export(implementation)
   internal init(_ context: Builtin.RawUnsafeContinuation) {
     unsafe self.context = context
   }
@@ -706,7 +763,7 @@ public struct UnsafeContinuation<T, E: Error>: Sendable {
   /// control immediately returns to the caller.
   /// The task continues executing
   /// when its executor schedules it.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public func resume(returning value: sending T) where E == Never {
     #if compiler(>=5.5) && $BuiltinContinuation
     unsafe Builtin.resumeNonThrowingContinuationReturning(context, value)
@@ -728,7 +785,7 @@ public struct UnsafeContinuation<T, E: Error>: Sendable {
   /// control immediately returns to the caller.
   /// The task continues executing
   /// when its executor schedules it.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public func resume(returning value: sending T) {
     #if compiler(>=5.5) && $BuiltinContinuation
     unsafe Builtin.resumeThrowingContinuationReturning(context, value)
@@ -750,10 +807,10 @@ public struct UnsafeContinuation<T, E: Error>: Sendable {
   /// control immediately returns to the caller.
   /// The task continues executing
   /// when its executor schedules it.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public func resume(throwing error: consuming E) {
     #if compiler(>=5.5) && $BuiltinContinuation
-    unsafe Builtin.resumeThrowingContinuationThrowing(context, error)
+    unsafe _continuationResumeThrowing(context, error)
     #else
     fatalError("Swift compiler is incompatible with this SDK version")
     #endif
@@ -778,7 +835,7 @@ extension UnsafeContinuation {
   /// control immediately returns to the caller.
   /// The task continues executing
   /// when its executor schedules it.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public func resume<Er: Error>(with result: __shared sending Result<T, Er>) where E == Error {
     switch result {
       case .success(let val):
@@ -804,7 +861,7 @@ extension UnsafeContinuation {
   /// control immediately returns to the caller.
   /// The task continues executing
   /// when its executor schedules it.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public func resume(with result: __shared sending Result<T, E>) {
     switch result {
       case .success(let val):
@@ -824,9 +881,235 @@ extension UnsafeContinuation {
   /// control immediately returns to the caller.
   /// The task continues executing
   /// when its executor schedules it.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public func resume() where T == Void {
     unsafe self.resume(returning: ())
+  }
+}
+
+@available(SwiftStdlib 6.5, *)
+extension UnsafeContinuation {
+  /// Resume the task awaiting the continuation by having it return normally
+  /// from its suspension point, offering the current execution context to run
+  /// the resumed task.
+  ///
+  /// The offered execution context is used only if it belongs to the executors
+  /// the awaiting task resumes on. If the context doesn't match, the task is
+  /// enqueued on its expected execution context instead.
+  ///
+  /// If the offer is taken, the resumed task runs synchronously, nested inside
+  /// this call, just like a job run with
+  /// ``ExecutorJob/runSynchronously(isolatedTo:taskExecutor:)``. This method
+  /// must therefore only be called from the context of the offered executors,
+  /// at a point where they could run one of their own jobs; typically from
+  /// within the executor's implementation, between running jobs.
+  ///
+  /// Don't offer an executor that the calling code merely happens to be
+  /// isolated to, such as `#isolation` in an actor method. Running the resumed
+  /// task from there re-enters the actor outside of a suspension point, which
+  /// breaks the guarantee that actors are only re-entered at suspension
+  /// points, and can cause exclusivity violations.
+  ///
+  /// A continuation must be resumed exactly once.
+  /// If the continuation has already resumed,
+  /// then calling this method results in undefined behavior.
+  ///
+  /// - Parameters:
+  ///   - value: The value to return from the continuation.
+  ///   - serialExecutor: The serial executor the resuming thread is running on.
+  ///   - taskExecutor: The task executor the resuming thread is running on.
+  @export(implementation)
+  public func resumeSynchronously(
+    returning value: sending T,
+    isolatedTo serialExecutor: UnownedSerialExecutor,
+    taskExecutor: UnownedTaskExecutor
+  ) {
+    unsafe _continuationInitializeResult(context, value)
+    unsafe _continuationResumeOnExecutors(
+      context, serialExecutor._executor, taskExecutor._executor)
+  }
+
+  /// Resume the task awaiting the continuation by having it throw the given
+  /// error from its suspension point, offering the current execution context
+  /// to run the resumed task.
+  ///
+  /// This must only be called from the context of the offered executor. See
+  /// ``resumeSynchronously(returning:isolatedTo:taskExecutor:)`` for when the
+  /// offered execution context is used to run the resumed task.
+  ///
+  /// - Parameters:
+  ///   - error: The error to throw from the continuation.
+  ///   - serialExecutor: The serial executor the resuming thread is running on.
+  ///   - taskExecutor: The task executor the resuming thread is running on.
+  @export(implementation)
+  public func resumeSynchronously(
+    throwing error: consuming E,
+    isolatedTo serialExecutor: UnownedSerialExecutor,
+    taskExecutor: UnownedTaskExecutor
+  ) {
+    unsafe _continuationInitializeError(context, error)
+    unsafe _continuationResumeOnExecutors(
+      context, serialExecutor._executor, taskExecutor._executor)
+  }
+
+  /// Resume the task awaiting the continuation by having it either return or
+  /// throw based on the given `Result`, offering the current execution context
+  /// to run the resumed task.
+  ///
+  /// This must only be called from the context of the offered executor. See
+  /// ``resumeSynchronously(returning:isolatedTo:taskExecutor:)`` for when the
+  /// offered execution context is used to run the resumed task.
+  ///
+  /// - Parameters:
+  ///   - result: A value to either return or throw from the continuation.
+  ///   - serialExecutor: The serial executor the resuming thread is running on.
+  ///   - taskExecutor: The task executor the resuming thread is running on.
+  @export(implementation)
+  public func resumeSynchronously(
+    with result: sending Result<T, E>,
+    isolatedTo serialExecutor: UnownedSerialExecutor,
+    taskExecutor: UnownedTaskExecutor
+  ) {
+    switch result {
+      case .success(let val):
+        unsafe self.resumeSynchronously(
+          returning: val, isolatedTo: serialExecutor, taskExecutor: taskExecutor)
+      case .failure(let err):
+        unsafe self.resumeSynchronously(
+          throwing: err, isolatedTo: serialExecutor, taskExecutor: taskExecutor)
+    }
+  }
+
+  /// Resume the task awaiting the continuation by having it return normally
+  /// from its suspension point, offering the current execution context to run
+  /// the resumed task.
+  ///
+  /// This must only be called from the context of the offered executor. See
+  /// ``resumeSynchronously(returning:isolatedTo:taskExecutor:)`` for when the
+  /// offered execution context is used to run the resumed task.
+  ///
+  /// - Parameters:
+  ///   - value: The value to return from the continuation.
+  ///   - serialExecutor: The serial executor the resuming thread is running on.
+  @export(implementation)
+  public func resumeSynchronously(
+    returning value: sending T,
+    isolatedTo serialExecutor: UnownedSerialExecutor
+  ) {
+    unsafe _continuationInitializeResult(context, value)
+    unsafe _continuationResumeOnExecutors(
+      context, serialExecutor._executor, _getUndefinedTaskExecutor())
+  }
+
+  /// Resume the task awaiting the continuation by having it throw the given
+  /// error from its suspension point, offering the current execution context
+  /// to run the resumed task.
+  ///
+  /// This must only be called from the context of the offered executor. See
+  /// ``resumeSynchronously(returning:isolatedTo:taskExecutor:)`` for when the
+  /// offered execution context is used to run the resumed task.
+  ///
+  /// - Parameters:
+  ///   - error: The error to throw from the continuation.
+  ///   - serialExecutor: The serial executor the resuming thread is running on.
+  @export(implementation)
+  public func resumeSynchronously(
+    throwing error: consuming E,
+    isolatedTo serialExecutor: UnownedSerialExecutor
+  ) {
+    unsafe _continuationInitializeError(context, error)
+    unsafe _continuationResumeOnExecutors(
+      context, serialExecutor._executor, _getUndefinedTaskExecutor())
+  }
+
+  /// Resume the task awaiting the continuation by having it either return or
+  /// throw based on the given `Result`, offering the current execution context
+  /// to run the resumed task.
+  ///
+  /// This must only be called from the context of the offered executor. See
+  /// ``resumeSynchronously(returning:isolatedTo:taskExecutor:)`` for when the
+  /// offered execution context is used to run the resumed task.
+  ///
+  /// - Parameters:
+  ///   - result: A value to either return or throw from the continuation.
+  ///   - serialExecutor: The serial executor the resuming thread is running on.
+  @export(implementation)
+  public func resumeSynchronously(
+    with result: sending Result<T, E>,
+    isolatedTo serialExecutor: UnownedSerialExecutor
+  ) {
+    switch result {
+      case .success(let val):
+        unsafe self.resumeSynchronously(returning: val, isolatedTo: serialExecutor)
+      case .failure(let err):
+        unsafe self.resumeSynchronously(throwing: err, isolatedTo: serialExecutor)
+    }
+  }
+
+  /// Resume the task awaiting the continuation by having it return normally
+  /// from its suspension point, offering the current execution context to run
+  /// the resumed task.
+  ///
+  /// This must only be called from the context of the offered executor. See
+  /// ``resumeSynchronously(returning:isolatedTo:taskExecutor:)`` for when the
+  /// offered execution context is used to run the resumed task.
+  ///
+  /// - Parameters:
+  ///   - value: The value to return from the continuation.
+  ///   - taskExecutor: The task executor the resuming thread is running on.
+  @export(implementation)
+  public func resumeSynchronously(
+    returning value: sending T,
+    on taskExecutor: UnownedTaskExecutor
+  ) {
+    unsafe _continuationInitializeResult(context, value)
+    unsafe _continuationResumeOnExecutors(
+      context, _getGenericSerialExecutor(), taskExecutor._executor)
+  }
+
+  /// Resume the task awaiting the continuation by having it throw the given
+  /// error from its suspension point, offering the current execution context
+  /// to run the resumed task.
+  ///
+  /// This must only be called from the context of the offered executor. See
+  /// ``resumeSynchronously(returning:isolatedTo:taskExecutor:)`` for when the
+  /// offered execution context is used to run the resumed task.
+  ///
+  /// - Parameters:
+  ///   - error: The error to throw from the continuation.
+  ///   - taskExecutor: The task executor the resuming thread is running on.
+  @export(implementation)
+  public func resumeSynchronously(
+    throwing error: consuming E,
+    on taskExecutor: UnownedTaskExecutor
+  ) {
+    unsafe _continuationInitializeError(context, error)
+    unsafe _continuationResumeOnExecutors(
+      context, _getGenericSerialExecutor(), taskExecutor._executor)
+  }
+
+  /// Resume the task awaiting the continuation by having it either return or
+  /// throw based on the given `Result`, offering the current execution context
+  /// to run the resumed task.
+  ///
+  /// This must only be called from the context of the offered executor. See
+  /// ``resumeSynchronously(returning:isolatedTo:taskExecutor:)`` for when the
+  /// offered execution context is used to run the resumed task.
+  ///
+  /// - Parameters:
+  ///   - result: A value to either return or throw from the continuation.
+  ///   - taskExecutor: The task executor the resuming thread is running on.
+  @export(implementation)
+  public func resumeSynchronously(
+    with result: sending Result<T, E>,
+    on taskExecutor: UnownedTaskExecutor
+  ) {
+    switch result {
+      case .success(let val):
+        unsafe self.resumeSynchronously(returning: val, on: taskExecutor)
+      case .failure(let err):
+        unsafe self.resumeSynchronously(throwing: err, on: taskExecutor)
+    }
   }
 }
 
@@ -834,7 +1117,7 @@ extension UnsafeContinuation {
 
 // Intrinsics used by SILGen to resume or fail continuations.
 @available(SwiftStdlib 5.1, *)
-@_alwaysEmitIntoClient
+@export(implementation)
 internal func _resumeUnsafeContinuation<T>(
   _ continuation: UnsafeContinuation<T, Never>,
   _ value: sending T
@@ -843,7 +1126,7 @@ internal func _resumeUnsafeContinuation<T>(
 }
 
 @available(SwiftStdlib 5.1, *)
-@_alwaysEmitIntoClient
+@export(implementation)
 internal func _resumeUnsafeThrowingContinuation<T>(
   _ continuation: UnsafeContinuation<T, Error>,
   _ value: sending T
@@ -852,7 +1135,7 @@ internal func _resumeUnsafeThrowingContinuation<T>(
 }
 
 @available(SwiftStdlib 5.1, *)
-@_alwaysEmitIntoClient
+@export(implementation)
 internal func _resumeUnsafeThrowingContinuationWithError<T>(
   _ continuation: UnsafeContinuation<T, Error>,
   _ error: consuming Error
@@ -887,10 +1170,25 @@ internal func _resumeUnsafeThrowingContinuationWithError<T>(
 /// - SeeAlso: `withCheckedContinuation(function:_:)`
 /// - SeeAlso: `withCheckedThrowingContinuation(function:_:)`
 @available(SwiftStdlib 5.1, *)
-@_alwaysEmitIntoClient
+@export(implementation)
 @unsafe
-public func withUnsafeContinuation<T>(
-  isolation: isolated (any Actor)? = #isolation,
+public nonisolated(nonsending) func withUnsafeContinuation<T>(
+  _ fn: (UnsafeContinuation<T, Never>) -> Void
+) async -> sending T {
+  return await Builtin.withUnsafeContinuation {
+    unsafe fn(UnsafeContinuation<T, Never>($0))
+  }
+}
+
+/// Source-compatibility overload; replaced by
+/// ``withUnsafeContinuation(_:)``.
+@available(SwiftStdlib 5.1, *)
+@export(implementation)
+@unsafe
+@_disfavoredOverload
+@available(*, deprecated, message: "Replaced by nonisolated(nonsending) overload")
+public func withUnsafeContinuation<T>( // source-compatibility overload
+  isolation: isolated (any Actor)?,
   _ fn: (UnsafeContinuation<T, Never>) -> Void
 ) async -> sending T {
   return await Builtin.withUnsafeContinuation {
@@ -924,10 +1222,40 @@ public func withUnsafeContinuation<T>(
 /// - SeeAlso: `withCheckedContinuation(function:_:)`
 /// - SeeAlso: `withCheckedThrowingContinuation(function:_:)`
 @available(SwiftStdlib 5.1, *)
-@_alwaysEmitIntoClient
+@export(implementation)
 @unsafe
-public func withUnsafeThrowingContinuation<T>(
-  isolation: isolated (any Actor)? = #isolation,
+public nonisolated(nonsending) func withUnsafeThrowingContinuation<T, E>(
+  _ fn: (UnsafeContinuation<T, E>) -> Void
+) async throws(E) -> sending T {
+  do {
+    return try await Builtin.withUnsafeThrowingContinuation {
+      unsafe fn(UnsafeContinuation<T, E>($0))
+    }
+  } catch {
+    throw error as! E
+  }
+}
+
+@available(SwiftStdlib 5.1, *)
+@export(implementation)
+@unsafe
+public nonisolated(nonsending) func withUnsafeThrowingContinuation<T>(
+  _ fn: (UnsafeContinuation<T, Error>) -> Void
+) async throws(Error) -> sending T {
+  return try await Builtin.withUnsafeThrowingContinuation {
+    unsafe fn(UnsafeContinuation<T, Error>($0))
+  }
+}
+
+/// Source-compatibility overload; replaced by
+/// ``withUnsafeThrowingContinuation(_:)-((UnsafeContinuation<T,E>)->Void)``.
+@available(SwiftStdlib 5.1, *)
+@export(implementation)
+@unsafe
+@_disfavoredOverload
+@available(*, deprecated, message: "Replaced by nonisolated(nonsending) overload")
+public func withUnsafeThrowingContinuation<T>( // source-compatibility overload
+  isolation: isolated (any Actor)?,
   _ fn: (UnsafeContinuation<T, Error>) -> Void
 ) async throws -> sending T {
   return try await Builtin.withUnsafeThrowingContinuation {
@@ -939,7 +1267,7 @@ public func withUnsafeThrowingContinuation<T>(
 // in favor of #isolation. The _unsafeInheritExecutor_ prefix is meaningful
 // to the type checker.
 @available(SwiftStdlib 5.1, *)
-@_alwaysEmitIntoClient
+@export(implementation)
 @_unsafeInheritExecutor
 public func _unsafeInheritExecutor_withUnsafeContinuation<T>(
   _ fn: (UnsafeContinuation<T, Never>) -> Void
@@ -953,7 +1281,7 @@ public func _unsafeInheritExecutor_withUnsafeContinuation<T>(
 // in favor of #isolation. The _unsafeInheritExecutor_ prefix is meaningful
 // to the type checker.
 @available(SwiftStdlib 5.1, *)
-@_alwaysEmitIntoClient
+@export(implementation)
 @_unsafeInheritExecutor
 public func _unsafeInheritExecutor_withUnsafeThrowingContinuation<T>(
   _ fn: (UnsafeContinuation<T, Error>) -> Void
@@ -965,7 +1293,7 @@ public func _unsafeInheritExecutor_withUnsafeThrowingContinuation<T>(
 
 /// A hack to mark an SDK that supports swift_continuation_await.
 @available(SwiftStdlib 5.1, *)
-@_alwaysEmitIntoClient
+@export(implementation)
 public func _abiEnableAwaitContinuation() {
   fatalError("never use this function")
 }

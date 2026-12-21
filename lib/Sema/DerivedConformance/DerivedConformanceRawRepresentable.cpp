@@ -20,16 +20,15 @@
 #include "TypeCheckAvailability.h"
 #include "TypeCheckDecl.h"
 #include "TypeChecker.h"
-#include "swift/AST/AvailabilityConstraint.h"
-#include "swift/AST/AvailabilitySpec.h"
+#include "swift/AST/AvailabilityQuery.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/Expr.h"
 #include "swift/AST/ParameterList.h"
 #include "swift/AST/Pattern.h"
+#include "swift/AST/PluginLoader.h"
 #include "swift/AST/Stmt.h"
 #include "swift/AST/Types.h"
-#include "swift/Basic/Assertions.h"
-#include "llvm/ADT/APInt.h"
+#include "swift/Basic/QuotedString.h"
 
 using namespace swift;
 
@@ -106,8 +105,7 @@ deriveBodyRawRepresentable_raw(AbstractFunctionDecl *toRawDecl, void *) {
     auto *argList = ArgumentList::forImplicitCallTo(functionRef->getName(),
                                                     {selfRef, typeExpr}, C);
     Expr *call = CallExpr::createImplicit(C, functionRef, argList);
-    if (C.LangOpts.hasFeature(Feature::StrictMemorySafety, /*allowMigration=*/true))
-      call = UnsafeExpr::createImplicit(C, SourceLoc(), call);
+    call = UnsafeExpr::createImplicit(C, SourceLoc(), call);
     auto *returnStmt = ReturnStmt::createImplicit(C, call);
     auto body = BraceStmt::create(C, SourceLoc(), ASTNode(returnStmt),
                                   SourceLoc());
@@ -185,94 +183,6 @@ static VarDecl *deriveRawRepresentable_raw(DerivedConformance &derived) {
   return propDecl;
 }
 
-/// Contains information needed to synthesize a runtime version check.
-struct RuntimeVersionCheck {
-  PlatformKind Platform;
-  llvm::VersionTuple Version;
-
-  RuntimeVersionCheck(PlatformKind Platform, llvm::VersionTuple Version)
-    : Platform(Platform), Version(Version)
-  { }
-
-  VersionRange getVersionRange() const {
-    return VersionRange::allGTE(Version);
-  }
-
-  /// Synthesizes a statement which returns nil if the runtime version check
-  /// fails, e.g. "guard #available(iOS 10, *) else { return nil }".
-  Stmt *createEarlyReturnStmt(ASTContext &C) const {
-    // platformSpec = "\(attr.platform) \(attr.introduced)"
-    auto domain = AvailabilityDomain::forPlatform(Platform);
-    auto platformSpec = AvailabilitySpec::createForDomain(
-        C, domain, SourceLoc(), Version, SourceLoc());
-
-    // wildcardSpec = "*"
-    auto wildcardSpec = AvailabilitySpec::createWildcard(C, SourceLoc());
-
-    // availableInfo = "#available(\(platformSpec), \(wildcardSpec))"
-    auto availableInfo = PoundAvailableInfo::create(
-        C, SourceLoc(), SourceLoc(), {platformSpec, wildcardSpec}, SourceLoc(),
-        false);
-
-    // This won't be filled in by TypeCheckAvailability because we have
-    // invalid SourceLocs in this area of the AST.
-    availableInfo->setAvailabilityQuery(AvailabilityQuery::dynamic(
-        domain, AvailabilityRange(getVersionRange()), std::nullopt));
-
-    // earlyReturnBody = "{ return nil }"
-    auto earlyReturn = new (C) FailStmt(SourceLoc(), SourceLoc());
-    auto earlyReturnBody = BraceStmt::create(C, SourceLoc(),
-                                             ASTNode(earlyReturn),
-                                             SourceLoc(), /*implicit=*/true);
-
-    // guardStmt = "guard \(availableInfo) else \(earlyReturnBody)"
-    StmtConditionElement conds[1] = { availableInfo };
-    auto guardStmt = new (C) GuardStmt(SourceLoc(), C.AllocateCopy(conds),
-                                       earlyReturnBody, /*implicit=*/true);
-
-    return guardStmt;
-  }
-};
-
-/// Checks if the case will be available at runtime given the current target
-/// platform. If it will never be available, returns false. If it will always
-/// be available, returns true. If it will sometimes be available, adds
-/// information about the runtime check needed to ensure it is available to
-/// \c versionCheck and returns true.
-static bool
-checkAvailability(const EnumElementDecl *elt,
-                  AvailabilityContext availabilityContext,
-                  std::optional<RuntimeVersionCheck> &versionCheck) {
-  auto &C = elt->getASTContext();
-  auto constraint = getAvailabilityConstraintsForDecl(elt, availabilityContext)
-                        .getPrimaryConstraint();
-
-  // Is it always available?
-  if (!constraint)
-    return true;
-
-  // Is it never available?
-  if (constraint->isUnavailable())
-    return false;
-
-  // Some constraints are active for type checking but can't translate to
-  // runtime restrictions.
-  if (!constraint->isActiveForRuntimeQueries(C))
-    return true;
-
-  auto domainAndRange = constraint->getDomainAndRange(C);
-
-  // Only platform version constraints are supported currently.
-  // FIXME: [availability] Support non-platform domain availability checks
-  if (!domainAndRange.getDomain().isPlatform())
-    return true;
-
-  // It's conditionally available; create a version constraint and return true.
-  versionCheck.emplace(domainAndRange.getDomain().getPlatformKind(),
-                       domainAndRange.getRange().getRawMinimumVersion());
-  return true;
-}
-
 static std::pair<BraceStmt *, bool>
 deriveBodyRawRepresentable_init(AbstractFunctionDecl *initDecl, void *) {
   // enum SomeEnum : SomeType {
@@ -296,10 +206,10 @@ deriveBodyRawRepresentable_init(AbstractFunctionDecl *initDecl, void *) {
   
   auto parentDC = initDecl->getDeclContext();
   ASTContext &C = parentDC->getASTContext();
-  auto availabilityContext = AvailabilityContext::forDeploymentTarget(C);
 
   auto nominalTypeDecl = parentDC->getSelfNominalTypeDecl();
   auto enumDecl = cast<EnumDecl>(nominalTypeDecl);
+  auto availabilityContext = availabilityContextForDerivedMembers(parentDC);
 
   Type rawTy = enumDecl->getRawType();
   assert(rawTy);
@@ -316,11 +226,11 @@ deriveBodyRawRepresentable_init(AbstractFunctionDecl *initDecl, void *) {
   unsigned Idx = 0;
   for (auto elt : enumDecl->getAllElements()) {
     // First, check case availability. If the case will definitely be
-    // unavailable, skip it. If it might be unavailable at runtime, save
-    // information about that check in versionCheck and keep processing this
-    // element.
-    std::optional<RuntimeVersionCheck> versionCheck(std::nullopt);
-    if (!checkAvailability(elt, availabilityContext, versionCheck))
+    // unavailable, skip it. If it might be unavailable at runtime, save the
+    // queries it needs in availabilityQueries and keep processing this element.
+    SmallVector<AvailabilityQuery, 1> availabilityQueries;
+    if (!checkAvailabilityForElement(elt, availabilityContext,
+                                     availabilityQueries))
       continue;
 
     // litPat = elt.rawValueExpr as a pattern
@@ -336,10 +246,12 @@ deriveBodyRawRepresentable_init(AbstractFunctionDecl *initDecl, void *) {
     /// Statements in the body of this case.
     SmallVector<ASTNode, 2> stmts;
 
-    // If checkAvailability() discovered we need a runtime version check,
-    // add it now.
-    if (versionCheck.has_value())
-      stmts.push_back(ASTNode(versionCheck->createEarlyReturnStmt(C)));
+    // If checkAvailability() discovered we need runtime availability queries,
+    // add them now.
+    for (auto const &query : availabilityQueries)
+      stmts.push_back(
+          ASTNode(DerivedConformance::returnNilIfAvailabilityQueryFailsGuard(
+              C, query)));
 
     // Create a statement which assigns the case to self.
 
@@ -446,6 +358,27 @@ deriveRawRepresentable_init(DerivedConformance &derived) {
   return initDecl;
 }
 
+static ValueDecl *deriveRawRepresentableViaMacros(DerivedConformance &derived,
+                                                  ValueDecl *requirement) {
+  auto &C = requirement->getASTContext();
+
+  std::string macro = "#_deriveRawRepresentable(";
+  auto os = llvm::raw_string_ostream(macro);
+  os << QuotedString(getNominalTypeInfoString(derived)) << ", ";
+
+  if (requirement->getBaseName() == C.Id_rawValue) {
+    os << QuotedString("varDef");
+  } else {
+    ASSERT(requirement->getBaseName().isConstructor());
+    os << QuotedString("initializer");
+  }
+  os << ")";
+  os.flush();
+  return deriveRequirementViaMacro(
+      derived, requirement, macro,
+      BuiltinDerivedConformanceMacroKind::DeriveRawRepresentable);
+}
+
 bool DerivedConformance::canDeriveRawRepresentable(DeclContext *DC,
                                                    NominalTypeDecl *type) {
   auto enumDecl = dyn_cast<EnumDecl>(type);
@@ -514,11 +447,31 @@ ValueDecl *DerivedConformance::deriveRawRepresentable(ValueDecl *requirement) {
   if (!canDeriveRawRepresentable(cast<DeclContext>(ConformanceDecl), Nominal))
     return nullptr;
 
-  if (requirement->getBaseName() == Context.Id_rawValue)
-    return deriveRawRepresentable_raw(*this);
+  bool viaMacros =
+      Context.LangOpts.hasFeature(Feature::DeriveConformancesViaMacros);
 
-  if (requirement->getBaseName().isConstructor())
-    return deriveRawRepresentable_init(*this);
+  if (requirement->getBaseName() == Context.Id_rawValue) {
+    if (!viaMacros)
+      return deriveRawRepresentable_raw(*this);
+
+    auto *witness = deriveRawRepresentableViaMacros(*this, requirement);
+    if (!witness)
+      return nullptr;
+    maybeMarkAsInlinable(
+        *this, cast<VarDecl>(witness)->getAccessor(AccessorKind::Get));
+    return witness;
+  }
+
+  if (requirement->getBaseName().isConstructor()) {
+    if (!viaMacros)
+      return deriveRawRepresentable_init(*this);
+
+    auto *witness = deriveRawRepresentableViaMacros(*this, requirement);
+    if (!witness)
+      return nullptr;
+    maybeMarkAsInlinable(*this, cast<AbstractFunctionDecl>(witness));
+    return witness;
+  }
 
   Context.Diags.diagnose(requirement->getLoc(),
                          diag::broken_raw_representable_requirement);

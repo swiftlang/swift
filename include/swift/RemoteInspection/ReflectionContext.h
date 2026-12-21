@@ -89,6 +89,7 @@ template <> struct MachOTraits<4> {
   using SegmentCmd = const struct llvm::MachO::segment_command;
   using Section = const struct llvm::MachO::section;
   static constexpr size_t MagicNumber = llvm::MachO::MH_MAGIC;
+  static constexpr uint32_t SegmentLoadCommand = llvm::MachO::LC_SEGMENT;
 };
 
 template <> struct MachOTraits<8> {
@@ -96,24 +97,19 @@ template <> struct MachOTraits<8> {
   using SegmentCmd = const struct llvm::MachO::segment_command_64;
   using Section = const struct llvm::MachO::section_64;
   static constexpr size_t MagicNumber = llvm::MachO::MH_MAGIC_64;
+  static constexpr uint32_t SegmentLoadCommand = llvm::MachO::LC_SEGMENT_64;
 };
 
 template <unsigned char ELFClass> struct ELFTraits;
 
 template <> struct ELFTraits<llvm::ELF::ELFCLASS32> {
-  using Header = const struct llvm::ELF::Elf32_Ehdr;
-  using Section = const struct llvm::ELF::Elf32_Shdr;
-  using Offset = llvm::ELF::Elf32_Off;
-  using Size = llvm::ELF::Elf32_Word;
-  static constexpr unsigned char ELFClass = llvm::ELF::ELFCLASS32;
+  using Pointer = uint32_t;
+  static constexpr size_t PointerSize = sizeof(Pointer);
 };
 
 template <> struct ELFTraits<llvm::ELF::ELFCLASS64> {
-  using Header = const struct llvm::ELF::Elf64_Ehdr;
-  using Section = const struct llvm::ELF::Elf64_Shdr;
-  using Offset = llvm::ELF::Elf64_Off;
-  using Size = llvm::ELF::Elf64_Xword;
-  static constexpr unsigned char ELFClass = llvm::ELF::ELFCLASS64;
+  using Pointer = uint64_t;
+  static constexpr size_t PointerSize = sizeof(Pointer);
 };
 
 } // namespace
@@ -147,6 +143,7 @@ class ReflectionContext
   typename super::StoredPointer target_future_adapter = 0;
   typename super::StoredPointer target_task_wait_throwing_resume_adapter = 0;
   typename super::StoredPointer target_task_future_wait_resume_adapter = 0;
+  typename super::StoredPointer target_synchronous_operation_adapter = 0;
   bool supportsPriorityEscalation = false;
   typename super::StoredSize asyncTaskSize = 0;
 
@@ -195,6 +192,7 @@ public:
     bool IsGroupChildTask;
     bool IsAsyncLetTask;
     bool IsSynchronousStartTask;
+    bool HasSynchronousOperation;
 
     // Task flags.
     unsigned MaxPriority;
@@ -213,9 +211,14 @@ public:
     uint64_t Id;
     StoredPointer RunJob;
     StoredPointer AllocatorSlabPtr;
+    StoredPointer ParentTask;
     std::vector<StoredPointer> ChildTasks;
+    std::vector<StoredPointer> WaitingTasks;
     std::vector<StoredPointer> AsyncBacktraceFrames;
     StoredPointer ResumeAsyncContext;
+    StoredPointer RegistryNext;
+
+    std::string Name;
   };
 
   struct ActorInfo {
@@ -233,8 +236,10 @@ public:
   explicit ReflectionContext(
       std::shared_ptr<MemoryReader> reader,
       remote::ExternalTypeRefCache *externalCache = nullptr,
-      reflection::DescriptorFinder *descriptorFinder = nullptr)
-      : super(std::move(reader), *this, externalCache, descriptorFinder) {}
+      reflection::DescriptorFinder *descriptorFinder = nullptr,
+      Mangle::ManglingFlavor flavor = Mangle::ManglingFlavor::Default)
+      : super(std::move(reader), *this, externalCache, descriptorFinder,
+              flavor) {}
 
   ReflectionContext(const ReflectionContext &other) = delete;
   ReflectionContext &operator=(const ReflectionContext &other) = delete;
@@ -260,54 +265,71 @@ public:
     auto Header = reinterpret_cast<typename T::Header *>(Buf.get());
     assert(Header->magic == T::MagicNumber && "invalid MachO file");
 
-    auto NumCommands = Header->sizeofcmds;
+    auto NumCommands = Header->ncmds;
+    auto SizeOfCommands = Header->sizeofcmds;
 
     // The layout of the executable is such that the commands immediately follow
     // the header.
     auto CmdStartAddress = ImageStart + sizeof(typename T::Header);
-    uint32_t SegmentCmdHdrSize = sizeof(typename T::SegmentCmd);
-    uint64_t Offset = 0;
+
+    // Read all of the load commands.
+    auto LoadCmdsBuf =
+        this->getReader().readBytes(CmdStartAddress, SizeOfCommands);
+    if (!LoadCmdsBuf)
+      return {};
+    auto LoadCmds = reinterpret_cast<const char *>(LoadCmdsBuf.get());
+
+    // Invoke `visitor(CmdHdr, Offset)` for each segment load command. Return
+    // false to stop iteration.
+    auto forEachSegment = [&](auto &&visitor) {
+      uint64_t Offset = 0;
+      for (unsigned I = 0; I < NumCommands; ++I) {
+        // Guard against malformed input; if the load command goes past the end
+        // of what we've read, bail out.
+        if (Offset + sizeof(llvm::MachO::load_command) > SizeOfCommands)
+          return;
+
+        auto Cmd = reinterpret_cast<const llvm::MachO::load_command *>(
+            LoadCmds + Offset);
+        auto CmdSize = Cmd->cmdsize;
+        if (Cmd->cmd == T::SegmentLoadCommand) {
+          // Check that the full segment command lies within the buffer too.
+          if (Offset + sizeof(typename T::SegmentCmd) > SizeOfCommands)
+            return;
+
+          auto CmdHdr =
+              reinterpret_cast<typename T::SegmentCmd *>(LoadCmds + Offset);
+          if (!visitor(CmdHdr, Offset))
+            return;
+        }
+        Offset += CmdSize;
+      }
+    };
 
     // Find the __TEXT segment.
     typename T::SegmentCmd *TextCommand = nullptr;
-    for (unsigned I = 0; I < NumCommands; ++I) {
-      auto CmdBuf = this->getReader().readBytes(CmdStartAddress + Offset,
-                                                SegmentCmdHdrSize);
-      if (!CmdBuf)
-        return {};
-      auto CmdHdr = reinterpret_cast<typename T::SegmentCmd *>(CmdBuf.get());
-      if (strncmp(CmdHdr->segname, "__TEXT", sizeof(CmdHdr->segname)) == 0) {
-        TextCommand = CmdHdr;
-        savedBuffers.push_back(std::move(CmdBuf));
-        break;
-      }
-      Offset += CmdHdr->cmdsize;
-    }
+    uint64_t TextOffset = 0;
+    forEachSegment([&](auto *CmdHdr, uint64_t Offset) {
+      if (strncmp(CmdHdr->segname, "__TEXT", sizeof(CmdHdr->segname)) != 0)
+        return true;
+      TextCommand = CmdHdr;
+      TextOffset = Offset;
+      return false;
+    });
 
     // No __TEXT segment, bail out.
     if (!TextCommand)
       return {};
 
-   // Find the load command offset.
-    auto loadCmdOffset = ImageStart + Offset + sizeof(typename T::Header);
+    // The sections start immediately after the __TEXT segment's load command.
+    unsigned NumSect = TextCommand->nsects;
+    auto SectionsBuf = reinterpret_cast<const char *>(TextCommand + 1);
 
-    // Read the load command.
-    auto LoadCmdBuf = this->getReader().readBytes(
-        loadCmdOffset, sizeof(typename T::SegmentCmd));
-    if (!LoadCmdBuf)
-      return {};
-    auto LoadCmd = reinterpret_cast<typename T::SegmentCmd *>(LoadCmdBuf.get());
-
-    // The sections start immediately after the load command.
-    unsigned NumSect = LoadCmd->nsects;
-    auto SectAddress = loadCmdOffset + sizeof(typename T::SegmentCmd);
-    auto Sections = this->getReader().readBytes(
-        SectAddress, NumSect * sizeof(typename T::Section));
-    if (!Sections)
+    // Make sure they all lie within the buffer we've read.
+    if (TextOffset + NumSect * sizeof(typename T::Section) > SizeOfCommands)
       return {};
 
     auto Slide = ImageStart - TextCommand->vmaddr;
-    auto SectionsBuf = reinterpret_cast<const char *>(Sections.get());
 
     auto findMachOSectionByName = [&](llvm::StringRef Name)
         -> std::pair<RemoteRef<void>, uint64_t> {
@@ -345,8 +367,6 @@ public:
         ObjectFileFormat.getSectionName(ReflectionSectionKind::reflstr));
     auto ConformMdSec = findMachOSectionByName(
         ObjectFileFormat.getSectionName(ReflectionSectionKind::conform));
-    auto MPEnumMdSec = findMachOSectionByName(
-        ObjectFileFormat.getSectionName(ReflectionSectionKind::mpenum));
 
     if (FieldMdSec.first == nullptr &&
         AssocTySec.first == nullptr &&
@@ -354,8 +374,7 @@ public:
         CaptureSec.first == nullptr &&
         TypeRefMdSec.first == nullptr &&
         ReflStrMdSec.first == nullptr &&
-        ConformMdSec.first == nullptr &&
-        MPEnumMdSec.first == nullptr)
+        ConformMdSec.first == nullptr)
       return {};
 
     ReflectionInfo info = {{FieldMdSec.first, FieldMdSec.second},
@@ -365,7 +384,6 @@ public:
                            {TypeRefMdSec.first, TypeRefMdSec.second},
                            {ReflStrMdSec.first, ReflStrMdSec.second},
                            {ConformMdSec.first, ConformMdSec.second},
-                           {MPEnumMdSec.first, MPEnumMdSec.second},
                            PotentialModuleNames};
 
     auto InfoID = this->addReflectionInfo(info);
@@ -374,14 +392,8 @@ public:
     auto TextSegmentEnd = TextSegmentStart + TextCommand->vmsize;
     textRanges.push_back(std::make_tuple(TextSegmentStart, TextSegmentEnd));
 
-    // Find the __DATA segments.
-    for (unsigned I = 0; I < NumCommands; ++I) {
-      auto CmdBuf = this->getReader().readBytes(CmdStartAddress + Offset,
-                                                SegmentCmdHdrSize);
-      if (!CmdBuf)
-        return {};
-      auto CmdHdr = reinterpret_cast<typename T::SegmentCmd *>(CmdBuf.get());
-      // Look for any segment name starting with __DATA or __AUTH.
+    // Find the __DATA and __AUTH segments.
+    forEachSegment([&](auto *CmdHdr, uint64_t Offset) {
       if (strncmp(CmdHdr->segname, "__DATA", 6) == 0 ||
           strncmp(CmdHdr->segname, "__AUTH", 6) == 0) {
         auto DataSegmentStart = Slide + CmdHdr->vmaddr;
@@ -390,11 +402,9 @@ public:
                "invalid range for __DATA/__AUTH");
         dataRanges.push_back(std::make_tuple(DataSegmentStart, DataSegmentEnd));
       }
-      Offset += CmdHdr->cmdsize;
-    }
+      return true;
+    });
 
-    savedBuffers.push_back(std::move(Buf));
-    savedBuffers.push_back(std::move(Sections));
     return InfoID;
   }
 
@@ -448,10 +458,16 @@ public:
         savedBuffers.push_back(std::move(Buf));
 
         auto Begin = RemoteRef<void>(Addr, BufStart);
-        auto Size = COFFSec->VirtualSize;
+        uint64_t Size = COFFSec->VirtualSize;
 
         // FIXME: This code needs to be cleaned up and updated
         // to make it work for 32 bit platforms.
+        //
+        // The section is bracketed by 8-byte sentinel words at each end, so we
+        // skip the leading sentinel and drop both. If VirtualSize is too small
+        // to contain the sentinels, skip the section.
+        if (Size < 16)
+          return {nullptr, 0};
         Begin = Begin.atByteOffset(8);
         Size -= 16;
 
@@ -475,8 +491,6 @@ public:
         ObjectFileFormat.getSectionName(ReflectionSectionKind::reflstr));
     auto ConformMdSec = findCOFFSectionByName(
         ObjectFileFormat.getSectionName(ReflectionSectionKind::conform));
-    auto MPEnumMdSec = findCOFFSectionByName(
-        ObjectFileFormat.getSectionName(ReflectionSectionKind::mpenum));
 
     if (FieldMdSec.first == nullptr &&
         AssocTySec.first == nullptr &&
@@ -484,8 +498,7 @@ public:
         CaptureSec.first == nullptr &&
         TypeRefMdSec.first == nullptr &&
         ReflStrMdSec.first == nullptr &&
-        ConformMdSec.first == nullptr &&
-        MPEnumMdSec.first == nullptr)
+        ConformMdSec.first == nullptr)
       return {};
 
     ReflectionInfo Info = {{FieldMdSec.first, FieldMdSec.second},
@@ -495,7 +508,6 @@ public:
                            {TypeRefMdSec.first, TypeRefMdSec.second},
                            {ReflStrMdSec.first, ReflStrMdSec.second},
                            {ConformMdSec.first, ConformMdSec.second},
-                           {MPEnumMdSec.first, MPEnumMdSec.second},
                            PotentialModuleNames};
     return this->addReflectionInfo(Info);
   }
@@ -528,257 +540,87 @@ public:
   template <typename T>
   std::optional<uint32_t> readELFSections(
       RemoteAddress ImageStart,
-      std::optional<llvm::sys::MemoryBlock> FileBuffer,
       llvm::SmallVector<llvm::StringRef, 1> PotentialModuleNames = {}) {
-    // When reading from the FileBuffer we can simply return a pointer to
-    // the underlying data.
-    // When reading from the process, we need to keep the memory around
-    // until the end of the function, so we store it inside ReadDataBuffer.
-    // We do this so in both cases we can return a simple pointer.
-    std::vector<MemoryReader::ReadBytesResult> ReadDataBuffer;
-    auto readData = [&](uint64_t Offset, uint64_t Size) -> const void * {
-      if (FileBuffer.has_value()) {
-        auto Buffer = FileBuffer.value();
-        if (Offset + Size > Buffer.allocatedSize())
-          return nullptr;
-        return (const void *)((uint64_t)Buffer.base() + Offset);
-      } else {
-        MemoryReader::ReadBytesResult Buf =
-            this->getReader().readBytes(ImageStart + Offset, Size);
-        if (!Buf)
-          return nullptr;
-        ReadDataBuffer.push_back(std::move(Buf));
-        return ReadDataBuffer.back().get();
-      }
+
+    // Must match SwiftRT-ELF.cpp
+    constexpr llvm::StringRef ELFReflectionSectionSymbol =
+        "__swift5_reflection_sections";
+    constexpr uint64_t ELFReflectionSectionsVersion = 1u;
+
+    // Locate reflection section table
+    RemoteAddress tableAddr = getReader().getSymbolAddress(
+        ImageStart, ELFReflectionSectionSymbol.str());
+
+    if (!tableAddr)
+      return std::nullopt;
+
+    typename T::Pointer version = 0;
+    if (!getReader().readInteger(tableAddr, T::PointerSize, &version))
+      return std::nullopt;
+    if (version != ELFReflectionSectionsVersion)
+      return std::nullopt;
+
+    struct ReflectionSection {
+      RemoteRef<void> contents;
+      uint64_t size;
+      explicit operator bool() const { return contents != nullptr; }
     };
 
-    const void *Buf = readData(0, sizeof(typename T::Header));
-    if (!Buf)
-      return {};
-    auto Hdr = reinterpret_cast<const typename T::Header *>(Buf);
-    assert(Hdr->getFileClass() == T::ELFClass && "invalid ELF file class");
+    auto readTableSection = [&](unsigned index) -> ReflectionSection {
+      RemoteAddress startFieldAddr =
+          tableAddr + (1 + 2 * index) * T::PointerSize;
+      RemoteAddress stopFieldAddr =
+          tableAddr + (2 + 2 * index) * T::PointerSize;
 
-    // From the header, grab information about the section header table.
-    uint64_t SectionHdrAddress = Hdr->e_shoff;
-    uint16_t SectionHdrNumEntries = Hdr->e_shnum;
-    uint16_t SectionEntrySize = Hdr->e_shentsize;
+      auto start = getReader().readPointer(startFieldAddr, T::PointerSize);
+      auto stop = getReader().readPointer(stopFieldAddr, T::PointerSize);
 
-    if (sizeof(typename T::Section) > SectionEntrySize)
-      return {};
+      if (!start || !stop)
+        return {nullptr, 0};
+      RemoteAddress sectionStart = start->getResolvedAddress();
+      RemoteAddress sectionStop = stop->getResolvedAddress();
 
-    // Special handling for large amount of sections.
-    // From the elf man page, describing e_shnum:
-    //
-    // If the number of entries in the section header table is
-    // larger than or equal to SHN_LORESERVE (0xff00), e_shnum
-    // holds the value zero and the real number of entries in the
-    // section header table is held in the sh_size member of the
-    // initial entry in section header table.  Otherwise, the
-    // sh_size member of the initial entry in the section header
-    // table holds the value zero.
-    if (SectionHdrNumEntries == 0 && SectionEntrySize > 0) {
-      auto SecBuf = readData(SectionHdrAddress, sizeof(typename T::Section));
-      if (!SecBuf)
-        return {};
-      const typename T::Section *FirstSectHdr =
-          reinterpret_cast<const typename T::Section *>(SecBuf);
-      SectionHdrNumEntries = FirstSectHdr->sh_size;
-    }
+      if (!sectionStart || !sectionStop || sectionStart >= sectionStop)
+        return {nullptr, 0};
 
-    if (SectionHdrNumEntries == 0)
-      return {};
+      const uint64_t secSize =
+          sectionStop.getRawAddress() - sectionStart.getRawAddress();
+      if (secSize == 0)
+        return {nullptr, 0};
 
-    // Collect all the section headers, we need them to look up the
-    // reflection sections (by name) and the string table.
-    // We read the section headers from the FileBuffer, since they are
-    // not mapped in the child process.
-    std::vector<const typename T::Section *> SecHdrVec;
-    for (unsigned I = 0; I < SectionHdrNumEntries; ++I) {
-      uint64_t Offset = SectionHdrAddress + (I * SectionEntrySize);
-      auto SecBuf = readData(Offset, sizeof(typename T::Section));
-      if (!SecBuf)
-        return {};
-      const typename T::Section *SecHdr =
-          reinterpret_cast<const typename T::Section *>(SecBuf);
+      auto sectionBuffer = this->getReader().readBytes(sectionStart, secSize);
+      if (!sectionBuffer)
+        return {nullptr, 0};
+      auto secContents = RemoteRef<void>(sectionStart, sectionBuffer.get());
+      savedBuffers.push_back(std::move(sectionBuffer));
+      return {secContents, secSize};
+    };
 
-      SecHdrVec.push_back(SecHdr);
-    }
+    enum : unsigned {
+#define SWIFT_REFLECTION_SECTION(Name, Field) idx_##Name,
+#include "ELFReflectionSections.def"
+      kELFReflectionSectionCount
+    };
 
-    // This provides quick access to the section header string table index.
-    // We also here handle the unlikely even where the section index overflows
-    // and it's just a pointer to secondary storage (SHN_XINDEX).
-    uint32_t SecIdx = Hdr->e_shstrndx;
-    if (SecIdx == llvm::ELF::SHN_XINDEX) {
-      assert(!SecHdrVec.empty() && "malformed ELF object");
-      SecIdx = SecHdrVec[0]->sh_link;
-    }
+    ReflectionSection sections[kELFReflectionSectionCount];
+    bool populated = false;
 
-    assert(SecIdx < SecHdrVec.size() && "malformed ELF object");
+#define SWIFT_REFLECTION_SECTION(Name, Field)                                  \
+  sections[idx_##Name] = readTableSection(idx_##Name);                         \
+  populated |= bool(sections[idx_##Name]);
+#include "ELFReflectionSections.def"
 
-    const typename T::Section *SecHdrStrTab = SecHdrVec[SecIdx];
-    typename T::Offset StrTabOffset = SecHdrStrTab->sh_offset;
-    typename T::Size StrTabSize = SecHdrStrTab->sh_size;
+    if (!populated)
+      return std::nullopt;
 
-    auto StrTabBuf = readData(StrTabOffset, StrTabSize);
-    if (!StrTabBuf)
-      return {};
-    auto StrTab = reinterpret_cast<const char *>(StrTabBuf);
-    bool Error = false;
+    ReflectionInfo info{
+#define SWIFT_REFLECTION_SECTION(Name, Field)                                  \
+  {sections[idx_##Name].contents, sections[idx_##Name].size},
+#include "ELFReflectionSections.def"
+        PotentialModuleNames,
+    };
 
-    // GNU ld and lld both merge sections regardless of the
-    // `SHF_GNU_RETAIN` flag.  gold, presently, does not.  The Swift
-    // compiler has a couple of switches that control whether or not
-    // the reflection sections are stripped; when these are enabled,
-    // it will _not_ set `SHF_GNU_RETAIN` on the reflection metadata
-    // sections.  However, `swiftrt.o` contains declarations of the
-    // sections _with_ the `SHF_GNU_RETAIN` flag set, which makes
-    // sense since at runtime we will only expect to be able to access
-    // reflection metadata that we said we wanted to exist at runtime.
-    //
-    // The upshot is that when linking with gold, we can end up with
-    // two sets of reflection metadata sections.  In a normal build
-    // where the compiler flags are the same for every linked object,
-    // we'll have *either* all retained *or* all un-retained sections
-    // (the retained sections will still exist because of `swiftrt.o`,
-    // but will be empty).  The only time we'd expect to have a mix is
-    // where some code was compiled with a different setting of the
-    // metadata stripping flags.  If that happens, the code below will
-    // simply add both sets of reflection sections, with the retained
-    // ones added first.
-    //
-    // See also https://sourceware.org/bugzilla/show_bug.cgi?id=31415.
-    auto findELFSectionByName =
-        [&](llvm::StringRef Name, bool Retained) -> std::pair<RemoteRef<void>, uint64_t> {
-          if (Error)
-            return {nullptr, 0};
-          // Now for all the sections, find their name.
-          for (const typename T::Section *Hdr : SecHdrVec) {
-            // Skip unused headers
-            if (Hdr->sh_type == llvm::ELF::SHT_NULL)
-              continue;
-            uint32_t Offset = Hdr->sh_name;
-            const char *Start = (const char *)StrTab + Offset;
-            uint64_t StringSize = strnlen(Start, StrTabSize - Offset);
-            if (StringSize > StrTabSize - Offset) {
-              Error = true;
-              break;
-            }
-            std::string SecName(Start, StringSize);
-            if (SecName != Name)
-              continue;
-            if (Retained != bool(Hdr->sh_flags & llvm::ELF::SHF_GNU_RETAIN))
-              continue;
-            RemoteAddress SecStart = ImageStart + Hdr->sh_addr;
-            auto SecSize = Hdr->sh_size;
-            MemoryReader::ReadBytesResult SecBuf;
-            if (FileBuffer.has_value()) {
-              // sh_offset gives us the offset to the section in the file,
-              // while sh_addr gives us the offset in the process.
-              auto Offset = Hdr->sh_offset;
-              if (FileBuffer->allocatedSize() < Offset + SecSize) {
-                Error = true;
-                break;
-              }
-              auto *Buf = malloc(SecSize);
-              SecBuf = MemoryReader::ReadBytesResult(
-                  Buf, [](const void *ptr) { free(const_cast<void *>(ptr)); });
-              memcpy((void *)Buf,
-                     (const void *)((uint64_t)FileBuffer->base() + Offset),
-                     SecSize);
-            } else {
-              SecBuf = this->getReader().readBytes(SecStart, SecSize);
-            }
-            if (!SecBuf)
-              return {nullptr, 0};
-            auto SecContents = RemoteRef<void>(SecStart, SecBuf.get());
-            savedBuffers.push_back(std::move(SecBuf));
-            return {SecContents, SecSize};
-          }
-          return {nullptr, 0};
-        };
-
-    SwiftObjectFileFormatELF ObjectFileFormat;
-    auto FieldMdSec = findELFSectionByName(
-        ObjectFileFormat.getSectionName(ReflectionSectionKind::fieldmd), true);
-    auto AssocTySec = findELFSectionByName(
-        ObjectFileFormat.getSectionName(ReflectionSectionKind::assocty), true);
-    auto BuiltinTySec = findELFSectionByName(
-        ObjectFileFormat.getSectionName(ReflectionSectionKind::builtin), true);
-    auto CaptureSec = findELFSectionByName(
-        ObjectFileFormat.getSectionName(ReflectionSectionKind::capture), true);
-    auto TypeRefMdSec = findELFSectionByName(
-        ObjectFileFormat.getSectionName(ReflectionSectionKind::typeref), true);
-    auto ReflStrMdSec = findELFSectionByName(
-        ObjectFileFormat.getSectionName(ReflectionSectionKind::reflstr), true);
-    auto ConformMdSec = findELFSectionByName(
-        ObjectFileFormat.getSectionName(ReflectionSectionKind::conform), true);
-    auto MPEnumMdSec = findELFSectionByName(
-        ObjectFileFormat.getSectionName(ReflectionSectionKind::mpenum), true);
-
-    if (Error)
-      return {};
-
-    std::optional<uint32_t> result = {};
-
-    // We succeed if at least one of the sections is present in the
-    // ELF executable.
-    if (FieldMdSec.first || AssocTySec.first || BuiltinTySec.first ||
-        CaptureSec.first || TypeRefMdSec.first || ReflStrMdSec.first ||
-        ConformMdSec.first || MPEnumMdSec.first) {
-      ReflectionInfo info = {{FieldMdSec.first, FieldMdSec.second},
-                             {AssocTySec.first, AssocTySec.second},
-                             {BuiltinTySec.first, BuiltinTySec.second},
-                             {CaptureSec.first, CaptureSec.second},
-                             {TypeRefMdSec.first, TypeRefMdSec.second},
-                             {ReflStrMdSec.first, ReflStrMdSec.second},
-                             {ConformMdSec.first, ConformMdSec.second},
-                             {MPEnumMdSec.first, MPEnumMdSec.second},
-                             PotentialModuleNames};
-      result = this->addReflectionInfo(info);
-    }
-
-    // Also check for the non-retained versions of the sections; we'll
-    // only return a single reflection info ID if both are found (and it'll
-    // be the one for the retained sections if we have them), but we'll
-    // still add all the reflection information.
-    FieldMdSec = findELFSectionByName(
-        ObjectFileFormat.getSectionName(ReflectionSectionKind::fieldmd), false);
-    AssocTySec = findELFSectionByName(
-        ObjectFileFormat.getSectionName(ReflectionSectionKind::assocty), false);
-    BuiltinTySec = findELFSectionByName(
-        ObjectFileFormat.getSectionName(ReflectionSectionKind::builtin), false);
-    CaptureSec = findELFSectionByName(
-        ObjectFileFormat.getSectionName(ReflectionSectionKind::capture), false);
-    TypeRefMdSec = findELFSectionByName(
-        ObjectFileFormat.getSectionName(ReflectionSectionKind::typeref), false);
-    ReflStrMdSec = findELFSectionByName(
-        ObjectFileFormat.getSectionName(ReflectionSectionKind::reflstr), false);
-    ConformMdSec = findELFSectionByName(
-        ObjectFileFormat.getSectionName(ReflectionSectionKind::conform), false);
-    MPEnumMdSec = findELFSectionByName(
-        ObjectFileFormat.getSectionName(ReflectionSectionKind::mpenum), false);
-
-    if (Error)
-      return {};
-
-    if (FieldMdSec.first || AssocTySec.first || BuiltinTySec.first ||
-        CaptureSec.first || TypeRefMdSec.first || ReflStrMdSec.first ||
-        ConformMdSec.first || MPEnumMdSec.first) {
-      ReflectionInfo info = {{FieldMdSec.first, FieldMdSec.second},
-                             {AssocTySec.first, AssocTySec.second},
-                             {BuiltinTySec.first, BuiltinTySec.second},
-                             {CaptureSec.first, CaptureSec.second},
-                             {TypeRefMdSec.first, TypeRefMdSec.second},
-                             {ReflStrMdSec.first, ReflStrMdSec.second},
-                             {ConformMdSec.first, ConformMdSec.second},
-                             {MPEnumMdSec.first, MPEnumMdSec.second},
-                             PotentialModuleNames};
-      auto rid = this->addReflectionInfo(info);
-      if (!result)
-        result = rid;
-    }
-
-    return result;
+    return this->addReflectionInfo(info);
   }
 
   /// Parses metadata information from an ELF image. Because the Section
@@ -801,7 +643,6 @@ public:
   ///     \b std::nullopt otherwise.
   std::optional<uint32_t>
   readELF(RemoteAddress ImageStart,
-          std::optional<llvm::sys::MemoryBlock> FileBuffer,
           llvm::SmallVector<llvm::StringRef, 1> PotentialModuleNames = {}) {
     auto Buf =
         this->getReader().readBytes(ImageStart, sizeof(llvm::ELF::Elf64_Ehdr));
@@ -818,10 +659,10 @@ public:
     unsigned char FileClass = Hdr->getFileClass();
     if (FileClass == llvm::ELF::ELFCLASS64) {
       return readELFSections<ELFTraits<llvm::ELF::ELFCLASS64>>(
-          ImageStart, FileBuffer, PotentialModuleNames);
+          ImageStart, PotentialModuleNames);
     } else if (FileClass == llvm::ELF::ELFCLASS32) {
       return readELFSections<ELFTraits<llvm::ELF::ELFCLASS32>>(
-          ImageStart, FileBuffer, PotentialModuleNames);
+          ImageStart, PotentialModuleNames);
     } else {
       return std::nullopt;
     }
@@ -1104,7 +945,6 @@ public:
     auto TypeRefMdSec = lookup("swift5_typeref");
     auto ReflStrMdSec = lookup("swift5_reflstr");
     auto ConformMdSec = lookup("swift5_protocol_conformances");
-    auto MPEnumMdSec = lookup("swift5_mpenum");
 
     ReflectionInfo info = {{FieldMdSec.first, FieldMdSec.second},
                            {AssocTySec.first, AssocTySec.second},
@@ -1113,7 +953,6 @@ public:
                            {TypeRefMdSec.first, TypeRefMdSec.second},
                            {ReflStrMdSec.first, ReflStrMdSec.second},
                            {ConformMdSec.first, ConformMdSec.second},
-                           {MPEnumMdSec.first, MPEnumMdSec.second},
                            PotentialModuleNames};
     return addReflectionInfo(info);
   }
@@ -1151,8 +990,7 @@ public:
         && MagicBytes[1] == llvm::ELF::ElfMagic[1]
         && MagicBytes[2] == llvm::ELF::ElfMagic[2]
         && MagicBytes[3] == llvm::ELF::ElfMagic[3]) {
-      return readELF(ImageStart, std::optional<llvm::sys::MemoryBlock>(),
-                     PotentialModuleNames);
+      return readELF(ImageStart, PotentialModuleNames);
     }
 
     // WASM.
@@ -1184,7 +1022,8 @@ public:
         ReflectionSectionKind::fieldmd, ReflectionSectionKind::assocty,
         ReflectionSectionKind::builtin, ReflectionSectionKind::capture,
         ReflectionSectionKind::typeref, ReflectionSectionKind::reflstr,
-        ReflectionSectionKind::conform, ReflectionSectionKind::mpenum};
+        ReflectionSectionKind::conform
+    };
 
     llvm::SmallVector<std::pair<RemoteRef<void>, uint64_t>, 6> Pairs;
     for (auto Section : Sections) {
@@ -1210,7 +1049,6 @@ public:
                            {Pairs[4].first, Pairs[4].second},
                            {Pairs[5].first, Pairs[5].second},
                            {Pairs[6].first, Pairs[6].second},
-                           {Pairs[7].first, Pairs[7].second},
                            PotentialModuleNames};
     return addReflectionInfo(Info);
   }
@@ -1670,6 +1508,10 @@ public:
     return Descriptor->getTypeContextDescriptorFlags().class_isActor();
   }
 
+  size_t metadataSize(RemoteAddress MetadataAddress) {
+    return this->readMetadataAndSize(MetadataAddress).second;
+  }
+
   /// Iterate the protocol conformance cache tree rooted at NodePtr, calling
   /// Call with the type and protocol in each node.
   void iterateConformanceTree(
@@ -1743,9 +1585,14 @@ public:
   StoredPointer allocationMetadataPointer(
     MetadataAllocation<Runtime> Allocation) {
     if (Allocation.Tag == GenericMetadataCacheTag) {
+      // Allocation.Size comes from the inspected process and may be smaller
+      // than the entry we're about to overlay. Reject undersized allocations
+      // and read exactly the entry size rather than the reported size.
+      if (Allocation.Size < sizeof(GenericMetadataCacheEntry<StoredPointer>))
+        return 0;
       auto AllocationBytes = getReader().readBytes(
           RemoteAddress(Allocation.Ptr, RemoteAddress::DefaultAddressSpace),
-          Allocation.Size);
+          sizeof(GenericMetadataCacheEntry<StoredPointer>));
       if (!AllocationBytes)
         return 0;
       auto Entry =
@@ -1804,6 +1651,60 @@ public:
   /// Iterate the metadata allocations in the target process, calling Call with
   /// each allocation found. Returns None on success, and a string describing
   /// the error on failure.
+  std::optional<std::string> iterateTaskRegistry(
+      std::function<void(StoredPointer)> Call) {
+    auto RegistryAddr = getReader().getSymbolAddress("_swift_concurrency_task_registry");
+    if (!RegistryAddr) {
+      return "could not find _swift_concurrency_task_registry symbol";
+    }
+
+    auto EnabledAddr = getReader().getSymbolAddress("_swift_concurrency_task_registry_enabled");
+    if (EnabledAddr) {
+      uint8_t Enabled = 0;
+      if (getReader().readInteger(EnabledAddr, 1, &Enabled) && !Enabled) {
+        return "task registry disabled by environment variable";
+      }
+    }
+
+    auto ShardSizeAddr = getReader().getSymbolAddress("_swift_concurrency_task_registry_shard_size");
+    if (!ShardSizeAddr) {
+      return "could not find _swift_concurrency_task_registry_shard_size symbol";
+    }
+    
+    uint8_t PointerSize = getReader().getPointerSize().value_or(sizeof(void*));
+    uint32_t ShardSize = 0;
+    if (!getReader().readInteger(ShardSizeAddr, PointerSize, &ShardSize)) {
+      return "could not read _swift_concurrency_task_registry_shard_size";
+    }
+
+    for (uint32_t i = 0; i < 64; ++i) {
+      // Each shard head is a pointer to the head of a linked list.
+      auto ShardAddr = RegistryAddr + (i * ShardSize);
+      
+      uint64_t TaskAddr = 0;
+      if (!getReader().readInteger(ShardAddr, PointerSize, &TaskAddr)) {
+         return "could not read TaskRegistryShard head";
+      }
+
+      int32_t nodes = 0;
+      int32_t max_registry_nodes = 10000;
+      while (TaskAddr && nodes++ < max_registry_nodes) {
+        Call(TaskAddr);
+        
+        // Find the next task using ReflectionContext's AsyncTaskObj out of process.
+        auto [Error, TaskInfo] = asyncTaskInfo(RemoteAddress(TaskAddr, RegistryAddr.getAddressSpace()), 0, 0);
+        if (Error) {
+          // If we can't read the task info (e.g. memory is corrupted), stop traversing this shard.
+          break;
+        }
+        
+        TaskAddr = TaskInfo.RegistryNext;
+      }
+    }
+
+    return std::nullopt;
+  }
+
   std::optional<std::string> iterateMetadataAllocations(
       std::function<void(MetadataAllocation<Runtime>)> Call) {
     std::string IterationEnabledName =
@@ -1832,11 +1733,11 @@ public:
       return "failed to read value of " + AllocationPoolPointerName;
 
     struct PoolRange {
-      RemoteAddress Begin;
+      StoredPointer Begin;
       StoredSize Remaining;
     };
     struct PoolTrailer {
-      RemoteAddress PrevTrailer;
+      StoredPointer PrevTrailer;
       StoredSize PoolSize;
     };
     struct alignas(RemoteAddress) AllocationHeader {
@@ -1857,7 +1758,9 @@ public:
     unsigned LoopCount = 0;
     unsigned LoopLimit = 1000000;
 
-    auto TrailerPtr = Pool->Begin + Pool->Remaining;
+    auto PoolAddressSpace = AllocationPoolAddr->getResolvedAddress().getAddressSpace();
+
+    auto TrailerPtr = RemoteAddress(Pool->Begin + Pool->Remaining, PoolAddressSpace);
     while (TrailerPtr && LoopCount++ < LoopLimit) {
       auto TrailerBytes =
           getReader().readBytes(TrailerPtr, sizeof(PoolTrailer));
@@ -1871,7 +1774,7 @@ public:
       auto PoolPtr = (const char *)PoolBytes.get();
 
       uintptr_t Offset = 0;
-      while (Offset < Trailer->PoolSize) {
+      while (Offset + sizeof(AllocationHeader) <= Trailer->PoolSize) {
         auto AllocationPtr = PoolPtr + Offset;
         auto Header = (const AllocationHeader *)AllocationPtr;
         if (Header->Size == 0)
@@ -1889,7 +1792,7 @@ public:
         Offset += sizeof(AllocationHeader) + Header->Size;
       }
 
-      TrailerPtr = Trailer->PrevTrailer;
+      TrailerPtr = RemoteAddress(Trailer->PrevTrailer, PoolAddressSpace);
     }
     return std::nullopt;
   }
@@ -1935,12 +1838,24 @@ public:
       auto BacktraceAddrPtr =
           BacktraceListNext +
           sizeof(MetadataAllocationBacktraceHeader<Runtime>);
-      auto BacktraceBytes = getReader().readBytes(
-          BacktraceAddrPtr, HeaderPtr->Count * sizeof(StoredPointer));
+
+      // Limit how many frames we'll read from one backtrace, to avoid an
+      // enormous read when the count is bad data.
+      uint32_t FrameLimit = 1024;
+
+      uint32_t Count = HeaderPtr->Count;
+      MemoryReader::ReadBytesResult BacktraceBytes;
+      if (Count > 0 && Count <= FrameLimit)
+        BacktraceBytes = getReader().readBytes(BacktraceAddrPtr,
+                                               Count * sizeof(StoredPointer));
       auto BacktracePtr =
           reinterpret_cast<const StoredPointer *>(BacktraceBytes.get());
 
-      Call(HeaderPtr->Allocation, HeaderPtr->Count, BacktracePtr);
+      // Don't hand the callback a count that the pointer doesn't back.
+      if (!BacktracePtr)
+        Count = 0;
+
+      Call(HeaderPtr->Allocation, Count, BacktracePtr);
 
       BacktraceListNext =
           RemoteAddress(HeaderPtr->Next, RemoteAddress::DefaultAddressSpace);
@@ -2018,8 +1933,12 @@ public:
     if (!JobObj)
       return 0;
 
-    // This is a JobRef which stores flags in the low bits.
-    return JobObj->SchedulerPrivate[0] & ~StoredPointer(0x3);
+    // This is a JobRef which stores flags in the low bits. The pointer is
+    // signed.
+    return stripSignedPointer(
+               RemoteAddress(JobObj->SchedulerPrivate[0] & ~StoredPointer(0x3),
+                             RemoteAddress::DefaultAddressSpace))
+        .getRawAddress();
   }
 
 private:
@@ -2086,6 +2005,63 @@ private:
     return {false, 0};
   }
 
+  /// Warning: Does not validate if the fragment is actually present.
+  size_t nameFragmentOffset() const {
+    return asyncTaskSize;
+  }
+
+  /// Warning: Does not validate if the fragment is actually present.
+  size_t childFragmentOffset(swift::JobFlags flags) const {
+    size_t offset = nameFragmentOffset();
+    if (flags.task_hasInitialTaskName())
+      offset += sizeof(NameFragment<Runtime>);
+    return offset;
+  }
+
+  /// Warning: Does not validate if the fragment is actually present.
+  size_t groupChildFragmentOffset(swift::JobFlags flags) const {
+    size_t offset = childFragmentOffset(flags);
+    if (flags.task_isChildTask())
+      offset += sizeof(ChildFragment<Runtime>);
+    return offset;
+  }
+
+  /// Warning: Does not validate if the fragment is actually present.
+  size_t futureFragmentOffset(swift::JobFlags flags) const {
+    size_t offset = groupChildFragmentOffset(flags);
+    if (flags.task_isGroupChildTask())
+      offset += sizeof(GroupChildFragment<Runtime>);
+    return offset;
+  }
+
+  /// Address of `NameFragment` for `task`.
+  RemoteAddress nameFragmentAddr(RemoteAddress task,
+                                 swift::JobFlags flags) const {
+    assert(asyncTaskSize != 0 && flags.task_hasInitialTaskName());
+    return task + nameFragmentOffset();
+  }
+
+  /// Address of `ChildFragment` for `task`.
+  RemoteAddress childFragmentAddr(RemoteAddress task,
+                                  swift::JobFlags flags) const {
+    assert(asyncTaskSize != 0 && flags.task_isChildTask());
+    return task + childFragmentOffset(flags);
+  }
+
+  /// Address of `GroupChildFragment` for `task`.
+  RemoteAddress groupChildFragmentAddr(RemoteAddress task,
+                                       swift::JobFlags flags) const {
+    assert(asyncTaskSize != 0 && flags.task_isGroupChildTask());
+    return task + groupChildFragmentOffset(flags);
+  }
+
+  /// Address of `FutureFragment` for `task`.
+  RemoteAddress futureFragmentAddr(RemoteAddress task,
+                                   swift::JobFlags flags) const {
+    assert(asyncTaskSize != 0 && flags.task_isFuture());
+    return task + futureFragmentOffset(flags);
+  }
+
   template <typename AsyncTaskType>
   std::pair<std::optional<std::string>, AsyncTaskInfo>
   asyncTaskInfo(RemoteAddress AsyncTaskPtr, unsigned ChildTaskLimit,
@@ -2103,6 +2079,7 @@ private:
     Info.IsFuture = JobFlags.task_isFuture();
     Info.IsGroupChildTask = JobFlags.task_isGroupChildTask();
     Info.IsAsyncLetTask = JobFlags.task_isAsyncLetTask();
+    Info.HasSynchronousOperation = JobFlags.task_hasSynchronousOperation();
 
     uint32_t TaskStatusFlags = AsyncTaskObj->PrivateStorage.Status.Flags[0];
     Info.IsCancelled = TaskStatusFlags & ActiveTaskStatusFlags::IsCancelled;
@@ -2122,6 +2099,29 @@ private:
         AsyncTaskObj->Id | ((uint64_t)AsyncTaskObj->PrivateStorage.Id << 32);
     Info.AllocatorSlabPtr = AsyncTaskObj->PrivateStorage.Allocator.FirstSlab;
     Info.RunJob = getRunJob(AsyncTaskObj.get());
+    Info.RegistryNext = AsyncTaskObj->PrivateStorage.RegistryNext;
+
+    Info.ParentTask = 0;
+    if (Info.IsChildTask && asyncTaskSize != 0) {
+      RemoteAddress ChildFragmentAddr = childFragmentAddr(AsyncTaskPtr, JobFlags);
+      auto ChildFragmentObj =
+          readObj<ChildFragment<Runtime>>(ChildFragmentAddr);
+      if (ChildFragmentObj)
+        Info.ParentTask = ChildFragmentObj->Parent;
+    }
+
+    // Read the task's name, if any
+    if (JobFlags.task_hasInitialTaskName() && asyncTaskSize != 0) {
+      RemoteAddress NameFragmentAddr = nameFragmentAddr(AsyncTaskPtr, JobFlags);
+      auto NameFragmentObj = readObj<NameFragment<Runtime>>(NameFragmentAddr);
+      if (NameFragmentObj && NameFragmentObj->Name != 0) {
+        RemoteAddress NameAddr(NameFragmentObj->Name,
+                               RemoteAddress::DefaultAddressSpace);
+        std::string NameStr;
+        if (this->getReader().readString(NameAddr, NameStr))
+          Info.Name = std::move(NameStr);
+      }
+    }
 
     // Find all child tasks.
     unsigned ChildTaskLoopCount = 0;
@@ -2159,14 +2159,14 @@ private:
 
         Info.ChildTasks.push_back(ChildTask);
 
-        swift::JobFlags ChildJobFlags(AsyncTaskObj->Flags);
+        swift::JobFlags ChildJobFlags(ChildTaskObj->Flags);
         if (ChildJobFlags.task_isChildTask()) {
           if (asyncTaskSize == 0)
             return {std::string("target async task size unknown, unable to "
                                 "iterate child tasks"),
                     Info};
 
-          RemoteAddress ChildFragmentAddr = ChildTaskAddress + asyncTaskSize;
+          RemoteAddress ChildFragmentAddr = childFragmentAddr(ChildTaskAddress, ChildJobFlags);
           auto ChildFragmentObj =
               readObj<ChildFragment<Runtime>>(ChildFragmentAddr);
           if (ChildFragmentObj)
@@ -2183,6 +2183,50 @@ private:
           RemoteAddress(RecordObj->Parent, RemoteAddress::DefaultAddressSpace);
     }
 
+    // Read the wait queue from the FutureFragment, if this is a future task.
+    if (Info.IsFuture && asyncTaskSize != 0) {
+      RemoteAddress FutureFragmentAddr = futureFragmentAddr(AsyncTaskPtr, JobFlags);
+      auto FutureFragmentObj =
+          readObj<FutureFragment<Runtime>>(FutureFragmentAddr);
+      if (FutureFragmentObj) {
+        // The low 2 bits of WaitQueue are the status; the rest is the first
+        // waiting task pointer.
+        // See FutureFragment::WaitQueueItem in include/swift/ABI/Task.h.
+        const StoredPointer statusMask = 0x03;
+        StoredPointer WaitingTaskPtr =
+            stripSignedPointer(
+                RemoteAddress(FutureFragmentObj->WaitQueue & ~statusMask,
+                              RemoteAddress::DefaultAddressSpace))
+                .getRawAddress();
+
+        // Walk the singly linked list of waiting tasks.
+        unsigned WaitQueueLoopCount = 0;
+        while (WaitingTaskPtr && WaitQueueLoopCount++ < ChildTaskLimit) {
+          Info.WaitingTasks.push_back(WaitingTaskPtr);
+          // The next waiting task is linked from the waiting task's dependency
+          // record. See AsyncTask::getNextWaitingTask() in
+          // stdlib/public/Concurrency/Task.cpp.
+          RemoteAddress WaitingTaskAddress =
+              RemoteAddress(WaitingTaskPtr, RemoteAddress::DefaultAddressSpace);
+          auto WaitingTaskObj = readObj<AsyncTaskType>(WaitingTaskAddress);
+          if (!WaitingTaskObj)
+            break;
+          auto DependencyObj = readObj<TaskDependencyStatusRecord<Runtime>>(
+              RemoteAddress(WaitingTaskObj->PrivateStorage.DependencyRecord,
+                            RemoteAddress::DefaultAddressSpace));
+          if (!DependencyObj ||
+              DependencyObj->DependencyKind !=
+                  TaskDependencyStatusRecord<Runtime>::WaitingOnTask)
+            break;
+          WaitingTaskPtr =
+              stripSignedPointer(
+                  RemoteAddress(DependencyObj->NextWaitingTask,
+                                RemoteAddress::DefaultAddressSpace))
+                  .getRawAddress();
+        }
+      }
+    }
+
     const auto TaskResumeContext = stripSignedPointer(
       RemoteAddress(AsyncTaskObj->ResumeContextAndReserved[0],
                     RemoteAddress::DefaultAddressSpace)
@@ -2190,7 +2234,17 @@ private:
     Info.ResumeAsyncContext = TaskResumeContext;
 
     // Walk the async backtrace.
-    if (Info.HasIsRunning && !Info.IsRunning) {
+    if (Info.HasSynchronousOperation) {
+      // The resume context of a synchronous operation task is its
+      // bare initial context, and the operation never suspends, so there is
+      // no async context chain to walk. Its only frame is the operation,
+      // which a task that is not running did not start yet
+      if (Info.HasIsRunning && !Info.IsRunning && AsyncBacktraceLimit > 0) {
+        if (auto Operation =
+                getSynchronousOperation(AsyncTaskObj.get(), TaskResumeContext))
+          Info.AsyncBacktraceFrames.push_back(Operation);
+      }
+    } else if (Info.HasIsRunning && !Info.IsRunning) {
       auto ResumeContext = TaskResumeContext;
       unsigned AsyncBacktraceLoopCount = 0;
       while (ResumeContext && AsyncBacktraceLoopCount++ < AsyncBacktraceLimit) {
@@ -2228,14 +2282,49 @@ private:
 
     // Don't read FirstJob when idle.
     if (Info.State != concurrency::ActorFlagConstants::Idle) {
-      // This is a JobRef which stores flags in the low bits.
-      Info.FirstJob = ActorObj->Status.FirstJob & ~0x3;
+      // This is a JobRef which stores flags in the low bits. The pointer is
+      // signed.
+      Info.FirstJob =
+          stripSignedPointer(
+              RemoteAddress(ActorObj->Status.FirstJob & ~StoredPointer(0x3),
+                            RemoteAddress::DefaultAddressSpace))
+              .getRawAddress();
     }
 
     std::tie(Info.HasThreadPort, Info.ThreadPort) =
         getThreadPort(ActorObj.get());
 
     return {std::nullopt, Info};
+  }
+
+  /// The synchronous operation function of a synchronous operation task,
+  /// read from the `SynchronousDiscardingContextPrefix` before its
+  /// initial context \p ResumeContextPtr, or 0 if it cannot be read
+  template <typename AsyncTaskType>
+  StoredPointer getSynchronousOperation(const AsyncTaskType *AsyncTaskObj,
+                                        StoredPointer ResumeContextPtr) {
+    swift::JobFlags JobFlags(AsyncTaskObj->Flags);
+    if (!JobFlags.task_hasSynchronousOperation() || !ResumeContextPtr)
+      return 0;
+
+    // The task runs 'synchronous_operation_adapter' for its whole lifetime,
+    // since the operation never suspends. Check that when the target tells
+    // us where the adapter is, to not read a stale or bogus prefix
+    loadTargetPointers();
+    auto Fptr = stripSignedPointer(AsyncTaskObj->RunJob).getRawAddress();
+    if (target_synchronous_operation_adapter &&
+        Fptr != target_synchronous_operation_adapter)
+      return 0;
+
+    using Prefix = SynchronousDiscardingContextPrefix<Runtime>;
+    auto PrefixAddr = ResumeContextPtr - sizeof(Prefix);
+    auto PrefixBytes = getReader().readBytes(
+        RemoteAddress(PrefixAddr, RemoteAddress::DefaultAddressSpace),
+        sizeof(Prefix));
+    if (!PrefixBytes)
+      return 0;
+    auto PrefixPtr = reinterpret_cast<const Prefix *>(PrefixBytes.get());
+    return stripSignedPointer(PrefixPtr->Function).getRawAddress();
   }
 
   // Get the most human meaningful "run job" function pointer from the task,
@@ -2246,6 +2335,19 @@ private:
 
     loadTargetPointers();
     auto ResumeContextPtr = AsyncTaskObj->ResumeContextAndReserved[0];
+
+    // A synchronous operation task runs its operation from
+    // 'synchronous_operation_adapter', report the operation instead
+    if (swift::JobFlags(AsyncTaskObj->Flags).task_hasSynchronousOperation()) {
+      auto ResumeContext =
+          stripSignedPointer(RemoteAddress(ResumeContextPtr,
+                                           RemoteAddress::DefaultAddressSpace))
+              .getRawAddress();
+      if (auto Operation = getSynchronousOperation(AsyncTaskObj, ResumeContext))
+        return Operation;
+      return Fptr;
+    }
+
     if (target_non_future_adapter && Fptr == target_non_future_adapter) {
       using Prefix = AsyncContextPrefix<Runtime>;
       auto PrefixAddr = ResumeContextPtr - sizeof(Prefix);
@@ -2292,25 +2394,37 @@ private:
     if (setupTargetPointers)
       return;
 
-    auto getPointer = [&](const std::string &name) -> StoredPointer {
+    auto getPointerInProcessAddressSpace =
+        [&](const std::string &name) -> StoredPointer {
       auto Symbol = getReader().getSymbolAddress(name);
       if (!Symbol)
         return 0;
       auto Pointer = getReader().readPointer(Symbol, sizeof(StoredPointer));
       if (!Pointer)
         return 0;
-      return Pointer->getResolvedAddress().getRawAddress();
+      RemoteAddress Address = Pointer->getResolvedAddress();
+      if (Address.getAddressSpace() != RemoteAddress::DefaultAddressSpace) {
+        auto ProcessAddress = getReader().resolveRemoteAddress(Address);
+        if (!ProcessAddress)
+          return 0;
+        Address = *ProcessAddress;
+      }
+      return stripSignedPointer(Address).getRawAddress();
     };
-    target_asyncTaskMetadata =
-        getPointer("_swift_concurrency_debug_asyncTaskMetadata");
-    target_non_future_adapter =
-        getPointer("_swift_concurrency_debug_non_future_adapter");
-    target_future_adapter =
-        getPointer("_swift_concurrency_debug_future_adapter");
-    target_task_wait_throwing_resume_adapter = getPointer(
+    // These are compared against pointers in the address space of the process.
+    target_asyncTaskMetadata = getPointerInProcessAddressSpace(
+        "_swift_concurrency_debug_asyncTaskMetadata");
+    target_non_future_adapter = getPointerInProcessAddressSpace(
+        "_swift_concurrency_debug_non_future_adapter");
+    target_future_adapter = getPointerInProcessAddressSpace(
+        "_swift_concurrency_debug_future_adapter");
+    target_task_wait_throwing_resume_adapter = getPointerInProcessAddressSpace(
         "_swift_concurrency_debug_task_wait_throwing_resume_adapter");
-    target_task_future_wait_resume_adapter =
-        getPointer("_swift_concurrency_debug_task_future_wait_resume_adapter");
+    target_task_future_wait_resume_adapter = getPointerInProcessAddressSpace(
+        "_swift_concurrency_debug_task_future_wait_resume_adapter");
+    // Only present in runtimes that can create synchronous operation tasks (Swift 6.5)
+    target_synchronous_operation_adapter = getPointerInProcessAddressSpace(
+        "_swift_concurrency_debug_synchronous_operation_adapter");
     auto supportsPriorityEscalationAddr = getReader().getSymbolAddress(
         "_swift_concurrency_debug_supportsPriorityEscalation");
     if (supportsPriorityEscalationAddr) {
@@ -2347,14 +2461,16 @@ private:
     Builder.addField(*OffsetToFirstCapture,
                      /*alignment=*/sizeof(StoredPointer),
                      /*numExtraInhabitants=*/0,
-                     /*bitwiseTakable=*/true);
+                     /*borrowability=*/BitwiseBorrowability::TakableAndBorrowable,
+                     /*afd*/ false);
 
     // Skip the closure's necessary bindings struct, if it's present.
     auto SizeOfNecessaryBindings = Info.NumBindings * sizeof(StoredPointer);
     Builder.addField(/*size=*/SizeOfNecessaryBindings,
                      /*alignment=*/sizeof(StoredPointer),
                      /*numExtraInhabitants=*/0,
-                     /*bitwiseTakable=*/true);
+                     /*borrowability=*/BitwiseBorrowability::TakableAndBorrowable,
+                     /*afd*/ false);
 
     // FIXME: should be unordered_set but I'm too lazy to write a hash
     // functor
@@ -2401,6 +2517,10 @@ private:
       // substitutions.
       bool Progress = false;
       for (auto Source : Info.MetadataSources) {
+        // If either component of the source is NULL, something went wrong.
+        if (!Source.first || !Source.second)
+          return nullptr;
+
         // Don't read a source more than once.
         if (Done.count(Source))
           continue;
@@ -2479,6 +2599,9 @@ private:
   std::optional<RemoteAddress>
   readMetadataSource(RemoteAddress Context, const MetadataSource *MS,
                      const RecordTypeInfoBuilder &Builder) {
+    if (!MS)
+      return std::nullopt;
+
     switch (MS->getKind()) {
     case MetadataSourceKind::ClosureBinding: {
       unsigned Index = cast<ClosureBindingMetadataSource>(MS)->getIndex();

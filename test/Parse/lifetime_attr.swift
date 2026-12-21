@@ -1,4 +1,4 @@
-// RUN: %target-typecheck-verify-swift -disable-availability-checking -enable-experimental-feature Lifetimes 
+// RUN: %target-typecheck-verify-swift -enable-experimental-feature Lifetimes
 
 // REQUIRES: swift_feature_Lifetimes
 
@@ -19,12 +19,12 @@ func derive(_ ne1: NE, _ ne2: NE) -> NE {
   return ne2
 }
 
-@_lifetime // expected-error{{expected '(' after lifetime dependence specifier}}
+@_lifetime // expected-cparser-error{{expected '(' after lifetime dependence specifier}} expected-astgen-error{{expected '(' in '_lifetime' attribute}}
 func testMissingLParenError(_ ne: NE) -> NE {
   ne
 }
 
-@_lifetime() // expected-error{{expected 'copy', 'borrow', or '&' followed by an identifier, index or 'self' in lifetime dependence specifier}}
+@_lifetime() // expected-error{{expected 'copy', 'borrow', or '&' followed by an identifier or 'self' in lifetime dependence specifier}}
 func testMissingDependence(_ ne: NE) -> NE {
   ne
 }

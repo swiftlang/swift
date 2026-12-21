@@ -14,17 +14,23 @@ import SIL
 
 extension DestructureTupleInst : OnoneSimplifiable, SILCombineSimplifiable {
   func simplify(_ context: SimplifyContext) {
+    if replaceWithUndefs(context) {
+      return
+    }
     foldWithAggregateConstruction(context)
   }
 }
 
 extension DestructureStructInst : OnoneSimplifiable, SILCombineSimplifiable {
   func simplify(_ context: SimplifyContext) {
+    if replaceWithUndefs(context) {
+      return
+    }
     foldWithAggregateConstruction(context)
   }
 }
 
-private protocol DestructureInstruction : MultipleValueInstruction {
+private protocol DestructureInstruction : MultipleValueInstruction, UnaryInstruction {
   func createExtract(of aggregate: Value, elementIndex: Int, using builder: Builder) -> Value
 }
 
@@ -40,13 +46,45 @@ extension DestructureStructInst: DestructureInstruction {
   }
 }
 
-private protocol ConstructureInstruction : SingleValueInstruction {}
+private protocol ConstructureInstruction : SingleValueInstruction {
+  func clone(_ builder: Builder) -> ConstructureInstruction
+}
 
-extension TupleInst: ConstructureInstruction {}
-extension StructInst: ConstructureInstruction {}
+extension TupleInst: ConstructureInstruction {
+  fileprivate func clone(_ builder: Builder) -> ConstructureInstruction {
+    return builder.createTuple(type: type, elements: Array(operands.values))
+  }
+}
+
+extension StructInst: ConstructureInstruction {
+  fileprivate func clone(_ builder: Builder) -> ConstructureInstruction {
+    return builder.createStruct(type: type, elements: Array(operands.values))
+  }
+}
 
 private extension DestructureInstruction {
   var aggregate: Value { operands[0].value }
+
+  // Replaces a destructure of an undef operand with per-element undefs.
+  //
+  // ```
+  //   (%0, %1) = destructure_tuple undef : $(Int, String)
+  // ```
+  // ->
+  // ```
+  //   // uses of %0 replaced with undef : $Int
+  //   // uses of %1 replaced with undef : $String
+  // ```
+  func replaceWithUndefs(_ context: SimplifyContext) -> Bool {
+    guard operand.value is Undef else {
+      return false
+    }
+    for result in results {
+      result.uses.replaceAll(with: Undef.get(type: result.type, context), context)
+    }
+    context.erase(instruction: self)
+    return true
+  }
 
   func foldWithAggregateConstruction(_ context: SimplifyContext) {
 
@@ -113,21 +151,34 @@ private extension DestructureInstruction {
   }
 
   private func tryFoldWithConstructure(constructure: ConstructureInstruction, _ context: SimplifyContext) {
-    let singleConstructureUse = context.preserveDebugInfo ? constructure.uses.singleUse : constructure.uses.ignoreDebugUses.singleUse
-    let canEraseConstructure = singleConstructureUse?.instruction == self
-
-    if !canEraseConstructure && constructure.ownership == .owned {
-      // We cannot add more uses to this tuple/struct without inserting a copy.
-      return
+    if constructure.ownership == .owned {
+      // An owned tuple/struct is erased, so all its non-lifetime-ending uses would be left with an
+      // erased value. `debug_value` uses will be salvaged in `erase(constructure)`.
+      for use in constructure.uses where !use.endsLifetime {
+        if !context.preserveDebugInfo && use.instruction is DebugValueInst {
+          continue
+        }
+        return
+      }
     }
 
     for (result, operand) in zip(self.results, constructure.operands) {
       result.uses.replaceAll(with: operand.value, context)
     }
 
-    context.erase(instruction: self)
-    if canEraseConstructure {
-      context.erase(instructionIncludingDebugUses: constructure)
+    if constructure.ownership == .owned {
+      // All lifetime-ending uses of an owned value are on mutually exclusive paths. Therefore we can
+      // re-create the tuple/struct before each of the other lifetime-ending uses: the operands are
+      // still consumed exactly once on every path, just at a later point.
+      for use in constructure.uses where use.endsLifetime && use.instruction != self {
+        let builder = Builder(before: use.instruction, context)
+        let clonedConstructure = constructure.clone(builder)
+        use.set(to: clonedConstructure, context)
+      }
+      context.erase(instruction: self)
+      context.erase(instruction: constructure)
+    } else {
+      context.erase(instruction: self)
     }
   }
 

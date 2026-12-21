@@ -21,7 +21,6 @@
 //===----------------------------------------------------------------------===//
 
 #include "swift/FrontendTool/FrontendTool.h"
-#include "Dependencies.h"
 #include "TBD.h"
 #include "swift/AST/ASTBridging.h"
 #include "swift/AST/ASTDumper.h"
@@ -44,13 +43,13 @@
 #include "swift/Basic/Edit.h"
 #include "swift/Basic/FileSystem.h"
 #include "swift/Basic/LLVMInitialize.h"
+#include "swift/Basic/OutputFileMap.h"
 #include "swift/Basic/Platform.h"
 #include "swift/Basic/PrettyStackTrace.h"
 #include "swift/Basic/SourceManager.h"
 #include "swift/Basic/Statistic.h"
 #include "swift/Basic/SupportedFeatures.h"
 #include "swift/Basic/TargetInfo.h"
-#include "swift/Basic/UUID.h"
 #include "swift/Basic/Version.h"
 #include "swift/Bridging/ASTGen.h"
 #include "swift/ConstExtract/ConstExtract.h"
@@ -63,8 +62,11 @@
 #include "swift/Frontend/MakeStyleDependencies.h"
 #include "swift/Frontend/ModuleInterfaceLoader.h"
 #include "swift/Frontend/ModuleInterfaceSupport.h"
+#include "swift/FrontendTool/Dependencies.h"
 #include "swift/IRGen/TBDGen.h"
+#if SWIFT_BUILD_IMMEDIATE_MODE
 #include "swift/Immediate/Immediate.h"
+#endif
 #include "swift/Index/IndexRecord.h"
 #include "swift/Migrator/FixitFilter.h"
 #include "swift/Migrator/Migrator.h"
@@ -74,6 +76,7 @@
 #include "swift/Serialization/SerializationOptions.h"
 #include "swift/Serialization/SerializedModuleLoader.h"
 #include "swift/Subsystems.h"
+#include "swift/SymbolGraphGen/SymbolGraphGen.h"
 #include "swift/SymbolGraphGen/SymbolGraphOptions.h"
 
 #include "clang/Lex/Preprocessor.h"
@@ -87,14 +90,19 @@
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IRReader/IRReader.h"
+#include "llvm/Option/ArgList.h"
 #include "llvm/Option/OptTable.h"
 #include "llvm/Option/Option.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Compression.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/IOSandbox.h"
 #include "llvm/Support/JSON.h"
+#include "llvm/Support/LineIterator.h"
 #include "llvm/Support/Path.h"
+#include "llvm/Support/Process.h"
 #include "llvm/Support/VirtualOutputBackend.h"
 #include "llvm/Support/VirtualOutputBackends.h"
 #include "llvm/Support/raw_ostream.h"
@@ -110,6 +118,10 @@
 #include <utility>
 
 using namespace swift;
+
+static llvm::cl::opt<std::string> SaveSIL(
+    "save-sil", llvm::cl::Hidden,
+    llvm::cl::desc("Save SIL to a file after SIL optimizations"));
 
 static std::vector<std::string>
 collectSupplementaryOutputPaths(ArrayRef<const char *> Args,
@@ -199,11 +211,11 @@ printModuleInterfaceIfNeeded(llvm::vfs::OutputBackend &outputBackend,
     return false;
 
   DiagnosticEngine &diags = M->getDiags();
-  if (!LangOpts.isLanguageModeAtLeast(5)) {
-    assert(LangOpts.isLanguageModeAtLeast(4));
-    diags.diagnose(SourceLoc(),
-                   diag::warn_unsupported_module_interface_swift_version,
-                   LangOpts.isLanguageModeAtLeast(4, 2) ? "4.2" : "4");
+  if (!LangOpts.isLanguageModeAtLeast(LanguageMode::v5)) {
+    assert(LangOpts.isLanguageModeAtLeast(LanguageMode::v4));
+    diags.diagnose(
+        SourceLoc(), diag::warn_unsupported_module_interface_swift_version,
+        LangOpts.isLanguageModeAtLeast(LanguageMode::v4_2) ? "4.2" : "4");
   }
   if (M->getResilienceStrategy() != ResilienceStrategy::Resilient) {
     diags.diagnose(SourceLoc(),
@@ -254,6 +266,54 @@ static void countStatsOfSourceFile(UnifiedStatsReporter &Stats,
     SM.getEntireTextForBuffer(SF->getBufferID()).count('\n');
 }
 
+/// Emit the per-module Clang memory breakdown as a dedicated JSON file in the
+/// stats output directory. The fixed FRONTEND_STATISTIC schema can only hold
+/// aggregate scalars, so the variable-length per-module data goes here. This is
+/// best-effort: a failure to write must not fail the compilation.
+///
+/// The driver forwards a single -stats-output-dir to every frontend job, so the
+/// filename is made unique per job (module name + pid) to avoid clobbering in
+/// multi-file / batch builds. The name deliberately does not match the
+/// `stats-*.json` pattern that process-stats-dir.py loads, so it is ignored
+/// there.
+static void writeClangModuleMemoryJSON(
+    StringRef statsDir, StringRef moduleName,
+    const ClangImporter::ClangMemoryStats &stats) {
+  SmallString<256> fileName;
+  llvm::raw_svector_ostream(fileName)
+      << "clang-module-memory-" << moduleName << "-"
+      << llvm::sys::Process::getProcessId() << ".json";
+  SmallString<256> path(statsDir);
+  llvm::sys::path::append(path, fileName);
+  std::error_code EC;
+  llvm::raw_fd_ostream out(path, EC, llvm::sys::fs::OF_Text);
+  if (EC)
+    return;
+
+  llvm::json::OStream J(out, /*IndentSize=*/2);
+  J.object([&] {
+    J.attribute("clangASTContextBytes", stats.astContextBytes);
+    J.attribute("moduleBufferBytesMMap", stats.moduleBufferMMapBytes);
+    J.attribute("moduleBufferBytesMalloc", stats.moduleBufferMallocBytes);
+    J.attribute("numLoadedModules", stats.numLoadedModules);
+    J.attribute("numMaterializedDecls", stats.numMaterializedDecls);
+    J.attributeArray("modules", [&] {
+      for (const auto &m : stats.perModule) {
+        J.object([&] {
+          J.attribute("module", m.moduleName);
+          J.attribute("inMemoryBufferBytes", m.inMemoryBufferBytes);
+          J.attribute("bufferKind", m.bufferIsMMapped ? "mmap" : "malloc");
+          J.attribute("onDiskDecls", m.onDiskDecls);
+          J.attribute("onDiskTypes", m.onDiskTypes);
+          J.attribute("onDiskIdentifiers", m.onDiskIdentifiers);
+          J.attribute("onDiskMacros", m.onDiskMacros);
+          J.attribute("materializedDecls", m.materializedDecls);
+        });
+      }
+    });
+  });
+}
+
 static void countASTStats(UnifiedStatsReporter &Stats,
                           CompilerInstance& Instance) {
   auto &C = Stats.getFrontendCounters();
@@ -264,11 +324,42 @@ static void countASTStats(UnifiedStatsReporter &Stats,
   auto const &AST = Instance.getASTContext();
   C.NumLoadedModules = AST.getNumLoadedModules();
 
+  // Memory metrics. Swift ASTContext bytes (all arenas), and the Clang
+  // importer's aggregate + per-module memory. Snapshots taken here at
+  // end-of-pipeline while both ASTContexts and the importer are still alive.
+  C.SwiftASTContextBytes = AST.getTotalMemory();
+  auto *clangImporter =
+      static_cast<ClangImporter *>(AST.getClangModuleLoader());
+  if (clangImporter && Stats.isCollectingSubsystem("ClangImporter")) {
+    auto clangStats = clangImporter->getClangMemoryStats();
+    C.ClangASTContextBytes = clangStats.astContextBytes;
+    C.ClangModuleBufferBytesMMap = clangStats.moduleBufferMMapBytes;
+    C.ClangModuleBufferBytesMalloc = clangStats.moduleBufferMallocBytes;
+    C.NumLoadedClangModules = clangStats.numLoadedModules;
+    C.NumMaterializedClangDecls = clangStats.numMaterializedDecls;
+    // Convenience sum; mmap buffers excluded (file-backed, not necessarily
+    // resident).
+    C.ClangTotalBytes =
+        clangStats.astContextBytes + clangStats.moduleBufferMallocBytes;
+
+    // The incremental build statistics are all in the stats file, so they
+    // don't add a file of their own.
+    const auto &FEOpts = Instance.getInvocation().getFrontendOptions();
+    if (!FEOpts.StatsOutputDir.empty() && !FEOpts.IncrementalBuildStats)
+      writeClangModuleMemoryJSON(FEOpts.StatsOutputDir, FEOpts.ModuleName,
+                                 clangStats);
+  }
+
   if (auto *D = Instance.getDependencyTracker()) {
     C.NumDependencies = D->getDependencies().size();
     C.NumIncrementalDependencies = D->getIncrementalDependencies().size();
     C.NumMacroPluginDependencies = D->getMacroPluginDependencies().size();
   }
+
+  // The rest walks every primary file's references and declarations, so skip
+  // it when no AST counter is collected.
+  if (!Stats.isCollectingSubsystem("AST"))
+    return;
 
   for (auto SF : Instance.getPrimarySourceFiles()) {
     auto &Ctx = SF->getASTContext();
@@ -291,6 +382,10 @@ static void countASTStats(UnifiedStatsReporter &Stats,
       }
     });
   }
+
+  // The incremental build statistics need only the referenced names.
+  if (Stats.isCollectingIncrementalBuildStatsOnly())
+    return;
 
   if (!Instance.getPrimarySourceFiles().empty()) {
     for (auto SF : Instance.getPrimarySourceFiles())
@@ -323,7 +418,6 @@ static bool precompileBridgingHeader(const CompilerInstance &Instance) {
       Instance.getASTContext().getClangModuleLoader());
   auto &ImporterOpts = Invocation.getClangImporterOptions();
   auto &PCHOutDir = ImporterOpts.PrecompiledHeaderOutputDir;
-  auto OutputBackend = Instance.getOutputBackend().clone();
   if (!PCHOutDir.empty()) {
     // Create or validate a persistent PCH.
     auto SwiftPCHHash = Invocation.getPCHHash();
@@ -352,6 +446,37 @@ static bool dumpPrecompiledClangModule(const CompilerInstance &Instance) {
   return clangImporter->dumpPrecompiledModule(
       opts.InputsAndOutputs.getFilenameOfFirstInput(),
       opts.InputsAndOutputs.getSingleOutputFilename());
+}
+
+static bool printPolyglotAST(CompilerInstance &Instance) {
+  const auto &Invocation = Instance.getInvocation();
+  const auto &opts = Invocation.getFrontendOptions();
+  auto &Context = Instance.getASTContext();
+  auto *clangImporter = static_cast<ClangImporter *>(
+      Context.getClangModuleLoader());
+  for (auto unloadedImport :
+       Instance.getMainModule()->getImplicitImportInfo().AdditionalUnloadedImports) {
+    (void)Context.getModule(unloadedImport.module.getModulePath());
+  }
+
+  // The first input file is the target header or implementation file.
+  StringRef headerPath = opts.InputsAndOutputs.getFilenameOfFirstInput();
+  clangImporter->importBridgingHeader(headerPath, Instance.getMainModule(),
+                                      /*diagLoc=*/{},
+                                      /*trackParsedSymbols=*/true);
+
+  std::string outputPath = opts.InputsAndOutputs.getSingleOutputFilename();
+  std::error_code EC;
+  llvm::raw_fd_ostream out(outputPath, EC, llvm::sys::fs::OF_None);
+  if (out.has_error() || EC) {
+    Context.Diags.diagnose(SourceLoc(), diag::error_opening_output, outputPath,
+                           EC.message());
+    out.clear_error();
+    return true;
+  }
+
+  clangImporter->printPolyglotAST(headerPath, out);
+  return Context.hadError();
 }
 
 static bool buildModuleFromInterface(CompilerInstance &Instance) {
@@ -393,6 +518,7 @@ static bool buildModuleFromInterface(CompilerInstance &Instance) {
       Instance.getSourceMgr(), Instance.getDiags(),
       Invocation.getSearchPathOptions(), Invocation.getLangOptions(),
       Invocation.getClangImporterOptions(), Invocation.getCASOptions(),
+      Invocation.getSILOptions(),
       Invocation.getClangModuleCachePath(), PrebuiltCachePath,
       FEOpts.BackupModuleInterfaceDir, Invocation.getModuleName(), InputPath,
       Invocation.getOutputFilename(), ABIPath, FEOpts.CacheReplayPrefixMap,
@@ -541,7 +667,9 @@ static bool emitReferenceDependencies(CompilerInstance &Instance,
                 g);
 
         // If path is stdout, cannot read it back, so check for "-"
-        DEBUG_ASSERT(outputPath == "-" || g.verifyReadsWhatIsWritten(outputPath));
+        DEBUG_ASSERT(outputPath == "-" ||
+                     g.verifyReadsWhatIsWritten(outputPath,
+                                                Instance.getBaseFileSystem()));
 
         if (alsoEmitDotFile)
           g.emitDotFile(Instance.getOutputBackend(), outputPath,
@@ -591,6 +719,41 @@ static void emitSwiftdepsForAllPrimaryInputsIfNeeded(
   }
 }
 
+/// Write const values JSON to disk (and store into CAS when caching is
+/// enabled). When CAS is active, compact JSON is stored to CAS and
+/// prefix-remapped pretty-printed JSON is written to disk. Without CAS,
+/// pretty-printed JSON is written directly.
+/// Returns true on error.
+static bool writeConstValues(CompilerInstance &Instance,
+                             const std::vector<ConstValueTypeInfo> &ConstValues,
+                             StringRef ConstValuesFilePath) {
+  return withOutputPath(
+      Instance.getDiags(), Instance.getOutputBackend(), ConstValuesFilePath,
+      [&](llvm::raw_ostream &OS) {
+        if (!Instance.supportCaching()) {
+          // Caching not enabled, write output directly.
+          writeAsJSONToFile(ConstValues, OS);
+          return false;
+        }
+        // Using CAS, the path need to be remapped.
+        std::string Buffer;
+        llvm::raw_string_ostream BufferOS(Buffer);
+        writeAsJSONToFile(ConstValues, BufferOS, /*Compact=*/true);
+        if (auto err =
+                Instance.getCASOutputBackend().storeSupplementaryOutputFile(
+                    ConstValuesFilePath, Buffer)) {
+          Instance.getDiags().diagnose(SourceLoc(), diag::error_cas,
+                                       "storing const values file",
+                                       toString(std::move(err)));
+          return true;
+        }
+        remapConstValuesJSON(
+            Buffer, OS,
+            Instance.getInvocation().getFrontendOptions().CacheReplayPrefixMap);
+        return false;
+      });
+}
+
 static bool emitConstValuesForWholeModuleIfNeeded(
     CompilerInstance &Instance) {
   const auto &Invocation = Instance.getInvocation();
@@ -610,18 +773,15 @@ static bool emitConstValuesForWholeModuleIfNeeded(
   // List of protocols whose conforming nominal types
   // we should extract compile-time-known values from
   std::unordered_set<std::string> Protocols;
-  bool inputParseSuccess = parseProtocolListFromFile(constExtractProtocolListPath,
-                                                     Instance.getDiags(), Protocols);
+  bool inputParseSuccess = parseProtocolListFromFile(
+      constExtractProtocolListPath, Instance.getDiags(),
+      Instance.getFileSystem(), Protocols);
   if (!inputParseSuccess)
     return true;
-  auto ConstValues = gatherConstValuesForModule(Protocols,
-                                                Instance.getMainModule());
 
-  return withOutputPath(Instance.getDiags(), Instance.getOutputBackend(),
-                        ConstValuesFilePath, [&](llvm::raw_ostream &OS) {
-                          writeAsJSONToFile(ConstValues, OS);
-                          return false;
-                        });
+  return writeConstValues(
+      Instance, gatherConstValuesForModule(Protocols, Instance.getMainModule()),
+      ConstValuesFilePath);
 }
 
 static void emitConstValuesForAllPrimaryInputsIfNeeded(
@@ -635,8 +795,9 @@ static void emitConstValuesForAllPrimaryInputsIfNeeded(
   // List of protocols whose conforming nominal types
   // we should extract compile-time-known values from
   std::unordered_set<std::string> Protocols;
-  bool inputParseSuccess = parseProtocolListFromFile(constExtractProtocolListPath,
-                                                     Instance.getDiags(), Protocols);
+  bool inputParseSuccess = parseProtocolListFromFile(
+      constExtractProtocolListPath, Instance.getDiags(),
+      Instance.getFileSystem(), Protocols);
   if (!inputParseSuccess)
     return;
   for (auto *SF : Instance.getPrimarySourceFiles()) {
@@ -646,12 +807,8 @@ static void emitConstValuesForAllPrimaryInputsIfNeeded(
     if (ConstValuesFilePath.empty())
       continue;
 
-    auto ConstValues = gatherConstValuesForPrimary(Protocols, SF);
-    withOutputPath(Instance.getDiags(), Instance.getOutputBackend(),
-                   ConstValuesFilePath, [&](llvm::raw_ostream &OS) {
-                     writeAsJSONToFile(ConstValues, OS);
-                     return false;
-                   });
+    writeConstValues(Instance, gatherConstValuesForPrimary(Protocols, SF),
+                     ConstValuesFilePath);
   }
 }
 
@@ -687,6 +844,22 @@ static bool writeTBDIfNeeded(CompilerInstance &Instance) {
     return false;
   }
 
+  // In Embedded Swift, the SIL optimizer decides which symbols the module
+  // defines, so the TBD file is written from the SIL once it has run
+  // cross-module optimization. See performCompileStepsPostSILGenImpl.
+  if (Invocation.getLangOptions().hasFeature(Feature::Embedded)) {
+    auto action = frontendOpts.RequestedAction;
+    if (!FrontendOptions::doesActionGenerateSIL(action) ||
+        action == FrontendOptions::ActionType::EmitSILGen ||
+        action == FrontendOptions::ActionType::EmitSILGenOSSA ||
+        action == FrontendOptions::ActionType::EmitSIBGen) {
+      Instance.getDiags().diagnose(
+          SourceLoc(), diag::tbd_embedded_requires_sil_optimization);
+      return true;
+    }
+    return false;
+  }
+
   if (Invocation.getSILOptions().CMOMode ==
       CrossModuleOptimizationMode::Aggressive) {
     Instance.getDiags().diagnose(SourceLoc(),
@@ -701,12 +874,13 @@ static bool writeTBDIfNeeded(CompilerInstance &Instance) {
 }
 
 static bool writeAPIDescriptor(ModuleDecl *M, StringRef OutputPath,
-                               llvm::vfs::OutputBackend &Backend) {
-  return withOutputPath(M->getDiags(), Backend, OutputPath,
-                        [&](raw_ostream &OS) -> bool {
-                          writeAPIJSONFile(M, OS, /*PrettyPrinted=*/false);
-                          return false;
-                        });
+                               llvm::vfs::OutputBackend &Backend,
+                               const TBDGenOptions &TBDOpts) {
+  return withOutputPath(
+      M->getDiags(), Backend, OutputPath, [&](raw_ostream &OS) -> bool {
+        writeAPIJSONFile(M, OS, TBDOpts, /*PrettyPrinted=*/false);
+        return false;
+      });
 }
 
 static bool writeAPIDescriptorIfNeeded(CompilerInstance &Instance) {
@@ -724,8 +898,10 @@ static bool writeAPIDescriptorIfNeeded(CompilerInstance &Instance) {
   const std::string &APIDescriptorPath =
       Invocation.getAPIDescriptorPathForWholeModule();
 
+  const auto &TBDOpts = Invocation.getTBDGenOptions();
+
   return writeAPIDescriptor(Instance.getMainModule(), APIDescriptorPath,
-                            Instance.getOutputBackend());
+                            Instance.getOutputBackend(), TBDOpts);
 }
 
 static bool performCompileStepsPostSILGen(
@@ -1055,6 +1231,27 @@ static bool shouldEmitIndexData(const CompilerInvocation &Invocation) {
   return FrontendOptions::doesActionRequireSwiftStandardLibrary(action);
 }
 
+static void emitSymbolGraph(const CompilerInstance &Instance) {
+  llvm::PrettyStackTraceFormat trace("While emitting symbol graph");
+  symbolgraphgen::emitSymbolGraphForModule(
+      Instance.getMainModule(),
+      Instance.getInvocation().getSymbolGraphOptions());
+}
+
+static bool shouldEmitSymbolGraph(const CompilerInvocation &Invocation) {
+  const auto &opts = Invocation.getFrontendOptions();
+  if (Invocation.getSymbolGraphOptions().OutputDir.empty())
+    return false;
+  // Only actions that typecheck the whole module can produce a symbol graph.
+  if (!FrontendOptions::doesActionTypeCheckWholeModule(opts.RequestedAction))
+    return false;
+  // For module-emitting actions, the symbol graph is produced as part of
+  // serialization instead.
+  if (opts.InputsAndOutputs.hasModuleOutputPath())
+    return false;
+  return opts.InputsAndOutputs.isWholeModule();
+}
+
 /// Perform any actions that must have access to the ASTContext, and need to be
 /// delayed until the Swift compile pipeline has finished. This may be called
 /// before or after LLVM depending on when the ASTContext gets freed.
@@ -1146,6 +1343,10 @@ static void performEndOfPipelineActions(CompilerInstance &Instance) {
 
   if (shouldEmitIndexData(Invocation)) {
     emitIndexData(Instance);
+  }
+
+  if (!ctx.hadError() && shouldEmitSymbolGraph(Invocation)) {
+    emitSymbolGraph(Instance);
   }
 
   // Emit Swiftdeps for every file in the batch.
@@ -1240,10 +1441,10 @@ withSemanticAnalysis(CompilerInstance &Instance, FrontendObserver *observer,
     observer->performedSemanticAnalysis(Instance);
 
   switch (opts.CrashMode) {
-  case FrontendOptions::DebugCrashMode::AssertAfterParse:
+  case FrontendOptions::DebugCrashMode::AssertAfterTypeChecking:
     debugFailWithAssertion();
     return true;
-  case FrontendOptions::DebugCrashMode::CrashAfterParse:
+  case FrontendOptions::DebugCrashMode::CrashAfterTypeChecking:
     debugFailWithCrash();
     return true;
   case FrontendOptions::DebugCrashMode::None:
@@ -1300,6 +1501,8 @@ static bool performAction(CompilerInstance &Instance, int &ReturnValue,
     return precompileClangModule(Instance);
   case FrontendOptions::ActionType::DumpPCM:
     return dumpPrecompiledClangModule(Instance);
+  case FrontendOptions::ActionType::EmitPolyglotAST:
+    return printPolyglotAST(Instance);
 
   // MARK: Module Interface Actions
   case FrontendOptions::ActionType::CompileModuleFromInterface:
@@ -1360,11 +1563,13 @@ static bool performAction(CompilerInstance &Instance, int &ReturnValue,
                                   return Instance.getASTContext().hadError();
                                 });
   case FrontendOptions::ActionType::Immediate: {
+#if SWIFT_BUILD_IMMEDIATE_MODE
     const auto &Ctx = Instance.getASTContext();
     if (Ctx.LangOpts.hasFeature(Feature::LazyImmediate)) {
       ReturnValue = RunImmediatelyFromAST(Instance);
       return Ctx.hadError();
     }
+#endif
     return withSemanticAnalysis(
         Instance, observer, [&](CompilerInstance &Instance) {
           assert(FrontendOptions::doesActionGenerateSIL(opts.RequestedAction) &&
@@ -1374,6 +1579,7 @@ static bool performAction(CompilerInstance &Instance, int &ReturnValue,
         });
   }
   case FrontendOptions::ActionType::EmitSILGen:
+  case FrontendOptions::ActionType::EmitSILGenOSSA:
   case FrontendOptions::ActionType::EmitSIBGen:
   case FrontendOptions::ActionType::EmitSIL:
   case FrontendOptions::ActionType::EmitLoweredSIL:
@@ -1422,13 +1628,89 @@ static bool tryReplayCompilerResults(CompilerInstance &Instance) {
       *Instance.getCompilerBaseKey(), Instance.getDiags(),
       Instance.getInvocation().getFrontendOptions(), *CDP,
       Instance.getInvocation().getCASOptions().EnableCachingRemarks,
-      Instance.getInvocation().getIRGenOptions().UseCASBackend);
+      Instance.getInvocation().getIRGenOptions().UseCASBackend,
+      Instance.getInvocation().getCASOptions().WriteOutputHashXAttr);
 
   // If we didn't replay successfully, re-start capture.
   if (!replayed)
     CDP->startDiagnosticCapture();
 
   return replayed;
+}
+
+/// Compute the location, relative to the reproducer directory, that is used to
+/// store \p path inside \p subDir. The original directory structure is
+/// preserved so files that share a base name don't collide. The root name, if
+/// any, becomes a directory of its own, e.g. `C:\dir\file` is stored as
+/// `<subDir>\C\dir\file`, since it cannot appear as-is inside a path.
+static std::string getReproducerRelativePath(StringRef subDir, StringRef path) {
+  llvm::SmallString<256> absolute(path);
+  llvm::sys::fs::make_absolute(absolute);
+  llvm::sys::path::remove_dots(absolute, /*remove_dot_dot=*/true);
+
+  llvm::SmallString<8> rootName;
+  for (char c : llvm::sys::path::root_name(absolute))
+    if (c != ':' && !llvm::sys::path::is_separator(c))
+      rootName.push_back(c);
+
+  llvm::SmallString<256> relative(subDir);
+  if (!rootName.empty())
+    llvm::sys::path::append(relative, StringRef(rootName));
+  llvm::sys::path::append(relative, llvm::sys::path::relative_path(absolute));
+  return std::string(relative);
+}
+
+/// Whether an input of \p type is a source file that is worth capturing as a
+/// regular file inside the reproducer, so it can be edited while reducing.
+static bool isCapturableReproducerInput(file_types::ID type) {
+  switch (type) {
+  case file_types::TY_Swift:
+  case file_types::TY_SIL:
+  case file_types::TY_SIB:
+  case file_types::TY_SwiftModuleInterfaceFile:
+  case file_types::TY_PrivateSwiftModuleInterfaceFile:
+  case file_types::TY_PackageSwiftModuleInterfaceFile:
+    return true;
+  default:
+    return false;
+  }
+}
+
+/// Whether \p opt names an output that the reproducer should redirect into its
+/// own directory, so running the reproducer doesn't overwrite the outputs of
+/// the original invocation.
+///
+/// Note this doesn't cover `-index-unit-output-path`, which names the output
+/// path recorded in the index data rather than a file that gets written.
+static bool isReproducerOutputOption(const llvm::opt::Option &opt) {
+  switch (opt.getID()) {
+  case options::OPT_o:
+  case options::OPT_index_store_path:
+  // The supplementary outputs that are only known to the frontend don't carry
+  // the `SupplementaryOutput` flag.
+  case options::OPT_dump_api_path:
+  case options::OPT_emit_abi_descriptor_path:
+  case options::OPT_emit_dependencies_path:
+  case options::OPT_emit_fixits_path:
+  case options::OPT_emit_module_doc_path:
+  case options::OPT_emit_module_semantic_info_path:
+  case options::OPT_emit_reference_dependencies_path:
+  case options::OPT_emit_variant_abi_descriptor_path:
+  case options::OPT_emit_variant_module_doc_path:
+    return true;
+  default:
+    return opt.hasFlag(options::SupplementaryOutput) &&
+           opt.hasFlag(options::ArgumentIsPath);
+  }
+}
+
+/// Whether the value of \p opt is a directory rather than a file.
+static bool isReproducerOutputDirOption(const llvm::opt::Option &opt) {
+  return opt.matches(options::OPT_index_store_path) ||
+         opt.matches(options::OPT_dump_api_path) ||
+         opt.matches(options::OPT_emit_symbol_graph_dir) ||
+         opt.matches(options::OPT_sil_output_dir) ||
+         opt.matches(options::OPT_ir_output_dir);
 }
 
 /// Generate reproducer.
@@ -1441,6 +1723,10 @@ static bool generateReproducer(CompilerInstance &Instance,
                                  diag::error_gen_reproducer_not_caching);
     return true;
   }
+
+  // The reproducer is written to its own directory, outside of the outputs of
+  // the compilation.
+  auto BypassSandbox = llvm::sys::sandbox::scopedDisable();
 
   auto &upstream = Instance.getObjectStore();
   auto &diags = Instance.getDiags();
@@ -1474,19 +1760,128 @@ static bool generateReproducer(CompilerInstance &Instance,
   llvm::sys::path::append(casPath, "cas");
   clang::CASOptions newCAS;
   newCAS.CASPath = casPath.str();
-  newCAS.PluginPath = casOpts.CASOpts.PluginPath;
-  newCAS.PluginOptions = casOpts.CASOpts.PluginOptions;
-  auto db = newCAS.getOrCreateDatabases();
+  newCAS.PluginPath = casOpts.Config.PluginPath;
+  newCAS.PluginOptions = casOpts.Config.PluginOptions;
+  auto db = newCAS.CASConfiguration::createDatabases();
   if (!db) {
     diags.diagnose(SourceLoc(), diag::error_cas_initialization,
                    toString(db.takeError()));
-    return false;
+    return true;
   }
 
-  llvm::StringMap<const char *> idsToUpdate;
+  llvm::StringMap<const char *> argsToUpdate;
   llvm::BumpPtrAllocator alloc;
   llvm::StringSaver argSaver(alloc);
   auto newArgs = Args.vec();
+  bool hadError = false;
+
+  // Everything the reproducer owns lives inside the reproducer directory and is
+  // addressed relative to it, so the directory as a whole can be relocated. The
+  // reproducer is meant to be run with that directory as working directory.
+  auto writeReproducerFile = [&](StringRef relativePath,
+                                 StringRef content) -> bool {
+    llvm::SmallString<256> destPath(reproDir);
+    llvm::sys::path::append(destPath, relativePath);
+    auto destDir = llvm::sys::path::parent_path(destPath);
+    if (auto errCode = llvm::sys::fs::create_directories(destDir)) {
+      diags.diagnose(SourceLoc(), diag::error_cannot_create_reproducer_dir,
+                     destDir, errCode.message());
+      hadError = true;
+      return true;
+    }
+    std::error_code errCode;
+    llvm::raw_fd_ostream os(destPath, errCode, llvm::sys::fs::OF_None);
+    if (errCode) {
+      diags.diagnose(SourceLoc(), diag::error_cannot_write_reproducer_file,
+                     destPath, errCode.message());
+      hadError = true;
+      return true;
+    }
+    os << content;
+    return false;
+  };
+
+  // Input files can be provided by the CAS file system, while file lists and
+  // output file maps are always read from disk.
+  auto readInputFile =
+      [&](StringRef path) -> std::unique_ptr<llvm::MemoryBuffer> {
+    if (auto buffer =
+            Instance.getSourceMgr().getFileSystem()->getBufferForFile(path))
+      return std::move(*buffer);
+    if (auto buffer = llvm::MemoryBuffer::getFile(path))
+      return std::move(*buffer);
+    return nullptr;
+  };
+
+  // Capture an input file as a regular file inside the reproducer directory so
+  // it can be edited when reducing the reproducer. Returns the new path, or
+  // nullptr if the file couldn't be captured.
+  llvm::StringMap<const char *> capturedInputs;
+  auto captureInput = [&](StringRef path) -> const char * {
+    if (path.empty() || path == "-")
+      return nullptr;
+
+    auto captured = capturedInputs.find(path);
+    if (captured != capturedInputs.end())
+      return captured->second;
+
+    auto buffer = readInputFile(path);
+    if (!buffer) {
+      diags.diagnose(SourceLoc(), diag::warn_cannot_capture_reproducer_file,
+                     path, "cannot read file");
+      return nullptr;
+    }
+    auto relativePath = getReproducerRelativePath("inputs", path);
+    if (writeReproducerFile(relativePath, buffer->getBuffer()))
+      return nullptr;
+
+    auto *newPath = argSaver.save(relativePath).data();
+    capturedInputs[path] = newPath;
+    return newPath;
+  };
+
+  // Compute a path inside the reproducer directory for an output file and
+  // create the directory it lives in.
+  llvm::StringMap<std::string> redirectedOutputs;
+  auto redirectOutput = [&](StringRef path, bool isDirectory) -> std::string {
+    if (path.empty() || path == "-")
+      return path.str();
+
+    auto redirected = redirectedOutputs.find(path);
+    if (redirected != redirectedOutputs.end())
+      return redirected->second;
+
+    auto relativePath = getReproducerRelativePath("outputs", path);
+    llvm::SmallString<256> outputDir(reproDir);
+    llvm::sys::path::append(
+        outputDir, isDirectory ? StringRef(relativePath)
+                               : llvm::sys::path::parent_path(relativePath));
+    if (auto errCode = llvm::sys::fs::create_directories(outputDir)) {
+      diags.diagnose(SourceLoc(), diag::error_cannot_create_reproducer_dir,
+                     outputDir, errCode.message());
+      hadError = true;
+      return path.str();
+    }
+    redirectedOutputs[path] = relativePath;
+    return relativePath;
+  };
+
+  // Capture all the source inputs on disk and rewrite the paths that refer to
+  // them. Note the file lists that carry input paths are rewritten below.
+  const auto &inputsAndOutputs =
+      Instance.getInvocation().getFrontendOptions().InputsAndOutputs;
+  bool capturedAllInputs = inputsAndOutputs.hasInputs();
+  for (const auto &input : inputsAndOutputs.getAllInputs()) {
+    const char *newPath = isCapturableReproducerInput(input.getType())
+                              ? captureInput(input.getFileName())
+                              : nullptr;
+    if (!newPath) {
+      capturedAllInputs = false;
+      continue;
+    }
+    argsToUpdate[input.getFileName()] = newPath;
+  }
+
   // Import all dependencies.
   auto importID = [&](StringRef str) {
     if (str.empty())
@@ -1513,7 +1908,7 @@ static bool generateReproducer(CompilerInstance &Instance,
 
     auto newID = db->first->getID(*imported).toString();
     if (newID != str)
-      idsToUpdate[str] = argSaver.save(newID).data();
+      argsToUpdate[str] = argSaver.save(newID).data();
 
     return false;
   };
@@ -1533,35 +1928,13 @@ static bool generateReproducer(CompilerInstance &Instance,
       diags.diagnose(SourceLoc(), diag::error_load_input_from_cas, key);
       return std::nullopt;
     }
-    // Import the entire key.
+    // Import the entire key. This also imports all the CAS objects referenced
+    // by the key, e.g. the include tree for the dependency.
     auto imported = db->first->importObject(upstream, *ref);
     if (!imported) {
       diags.diagnose(SourceLoc(), diag::error_cas, "import input dependency",
                      toString(imported.takeError()));
       return std::nullopt;
-    }
-    auto importedProxy = db->first->getProxy(*imported);
-    if (!importedProxy) {
-      diags.diagnose(SourceLoc(), diag::error_cas, "load imported dependency",
-                     toString(importedProxy.takeError()));
-      return std::nullopt;
-    }
-    // If not a binary module, check command-line and import some of its inputs.
-    // The command-line entries are stored in the format specified in
-    // Frontend/CompileJobCacheKey.cpp, where each command-line entry is
-    // space-separated option and its argument (if applicable).
-    if (importedProxy->getNumReferences() > 0) {
-      if (auto err = iterateCommandLine(
-              upstream, *ref, [&](StringRef arg) -> llvm::Error {
-                if (arg.consume_front("-clang-include-tree-root ") ||
-                    arg.consume_front("-clang-include-tree-filelist "))
-                  importID(arg);
-                return llvm::Error::success();
-              })) {
-        diags.diagnose(SourceLoc(), diag::error_cas, "import dependency cmd",
-                       toString(std::move(err)));
-        return std::nullopt;
-      }
     }
     // Import the value.
     auto result = Instance.getActionCache().get(*id);
@@ -1603,7 +1976,7 @@ static bool generateReproducer(CompilerInstance &Instance,
       return true;
 
     if (*imported != key)
-      idsToUpdate[key] = argSaver.save(*imported).data();
+      argsToUpdate[key] = argSaver.save(*imported).data();
 
     return false;
   };
@@ -1611,7 +1984,13 @@ static bool generateReproducer(CompilerInstance &Instance,
   importID(casOpts.ClangIncludeTree);
   importID(casOpts.ClangIncludeTreeFileList);
 
-  mapKey(casOpts.InputFileKey);
+  // The input file is captured on disk instead, so the cache key that carries
+  // its content is no longer needed. Only drop it when an include tree keeps
+  // providing a CAS file system, which caching requires.
+  bool dropInputFileKey = !casOpts.InputFileKey.empty() && capturedAllInputs &&
+                          casOpts.HasImmutableFileSystem;
+  if (!dropInputFileKey)
+    mapKey(casOpts.InputFileKey);
   mapKey(casOpts.BridgingHeaderPCHCacheKey);
 
   // Import module dependencies.
@@ -1687,35 +2066,165 @@ static bool generateReproducer(CompilerInstance &Instance,
     }
     auto newMapArg = db->first->getID(*newMapRef).toString();
     if (newMapArg != mapOpts)
-      idsToUpdate[mapOpts] = argSaver.save(newMapArg).data();
+      argsToUpdate[mapOpts] = argSaver.save(newMapArg).data();
   }
+
+  // Parse the command-line so the options carrying a file list or an output
+  // path can be found and rewritten. This has to happen before any option is
+  // dropped below, since the rewriting is done by argument index.
+  unsigned missingIndex, missingCount;
+  std::unique_ptr<llvm::opt::OptTable> optTable = createSwiftOptTable();
+  llvm::opt::InputArgList parsedArgs = optTable->ParseArgs(
+      Args, missingIndex, missingCount, options::FrontendOption);
+
+  auto setArgValue = [&](const llvm::opt::Arg *arg, StringRef value) {
+    unsigned index = arg->getIndex();
+    if (StringRef(newArgs[index]) == arg->getSpelling()) {
+      // Separate spelling, e.g. `-o file`.
+      ASSERT(index + 1 < newArgs.size());
+      newArgs[index + 1] = argSaver.save(value).data();
+    } else {
+      // Joined spelling, e.g. `-ofile`.
+      newArgs[index] = argSaver.save(arg->getSpelling() + value).data();
+    }
+  };
+
+  // Copy a file list into the reproducer directory, remapping each of its
+  // entries, and point the command-line at the copy.
+  auto captureFileList =
+      [&](const llvm::opt::Arg *arg,
+          llvm::function_ref<std::string(StringRef)> remapEntry) {
+        StringRef path = arg->getValue();
+        auto buffer = llvm::MemoryBuffer::getFile(path);
+        if (!buffer) {
+          diags.diagnose(SourceLoc(), diag::warn_cannot_capture_reproducer_file,
+                         path, buffer.getError().message());
+          return;
+        }
+        std::string content;
+        llvm::raw_string_ostream contentOS(content);
+        for (StringRef entry :
+             llvm::make_range(llvm::line_iterator(**buffer), {}))
+          contentOS << remapEntry(entry) << "\n";
+
+        auto relativePath = getReproducerRelativePath("inputs", path);
+        if (!writeReproducerFile(relativePath, content))
+          setArgValue(arg, relativePath);
+      };
+
+  for (const auto *arg : parsedArgs.filtered(options::OPT_filelist,
+                                             options::OPT_primary_filelist))
+    captureFileList(arg, [&](StringRef entry) {
+      auto captured = capturedInputs.find(entry);
+      return captured == capturedInputs.end() ? entry.str()
+                                              : std::string(captured->second);
+    });
+
+  for (const auto *arg : parsedArgs.filtered(options::OPT_output_filelist))
+    captureFileList(arg, [&](StringRef entry) {
+      return redirectOutput(entry, /*isDirectory=*/false);
+    });
+
+  // The index unit output paths only name the outputs in the index data, so
+  // they are copied over as they are.
+  for (const auto *arg :
+       parsedArgs.filtered(options::OPT_index_unit_output_path_filelist))
+    captureFileList(arg, [](StringRef entry) { return entry.str(); });
+
+  // Redirect the outputs that are named directly on the command-line.
+  for (const auto *arg : parsedArgs) {
+    const auto &opt = arg->getOption();
+    if (!isReproducerOutputOption(opt) || arg->getNumValues() != 1)
+      continue;
+    setArgValue(
+        arg, redirectOutput(arg->getValue(), isReproducerOutputDirOption(opt)));
+  }
+
+  // The supplementary output file map is keyed by the input files and points at
+  // the outputs, so it needs both halves of the rewriting.
+  if (const auto *arg =
+          parsedArgs.getLastArg(options::OPT_supplementary_output_file_map)) {
+    StringRef path = arg->getValue();
+    auto outputFileMap =
+        OutputFileMap::loadFromPath(path, /*workingDirectory=*/"");
+    if (!outputFileMap) {
+      diags.diagnose(SourceLoc(), diag::warn_cannot_capture_reproducer_file,
+                     path, toString(outputFileMap.takeError()));
+    } else {
+      OutputFileMap newOutputFileMap;
+      std::vector<std::string> newInputs;
+      auto addEntry = [&](StringRef input) {
+        auto captured = capturedInputs.find(input);
+        newInputs.push_back(captured == capturedInputs.end()
+                                ? input.str()
+                                : std::string(captured->second));
+        const auto *outputs = outputFileMap->getOutputMapForInput(input);
+        // Leave inputs without any output out of the new map; they are written
+        // back as an empty entry.
+        if (!outputs || outputs->empty())
+          return;
+        auto &newOutputs =
+            newOutputFileMap.getOrCreateOutputMapForInput(newInputs.back());
+        for (const auto &output : *outputs)
+          newOutputs[output.first] =
+              redirectOutput(output.second, /*isDirectory=*/false);
+      };
+      for (const auto &input : inputsAndOutputs.getAllInputs())
+        addEntry(input.getFileName());
+      // A map can also carry a single entry for the entire compilation.
+      if (outputFileMap->getOutputMapForSingleOutput())
+        addEntry(StringRef());
+
+      std::vector<StringRef> newInputRefs(newInputs.begin(), newInputs.end());
+      std::string content;
+      llvm::raw_string_ostream contentOS(content);
+      newOutputFileMap.write(contentOS, newInputRefs);
+
+      auto relativePath = getReproducerRelativePath("inputs", path);
+      if (!writeReproducerFile(relativePath, content))
+        setArgValue(arg, relativePath);
+    }
+  }
+
+  // Finish capturing inputs. If there are errors, error out before handling
+  // command-line arguments.
+  if (hadError)
+    return true;
 
   // Drop all the options that no longer applies.
   auto dropArg = [&newArgs](StringRef arg, bool hasArg = true) {
-    auto found =
-        llvm::find_if(newArgs, [&](const char *a) { return arg == a; });
-    if (found != newArgs.end())
-      found = newArgs.erase(found);
-    if (hasArg && found != newArgs.end())
-      found = newArgs.erase(found);
+    for (auto it = newArgs.begin(); it != newArgs.end();) {
+      if (arg != *it) {
+        ++it;
+        continue;
+      }
+      it = newArgs.erase(it);
+      if (hasArg && it != newArgs.end())
+        it = newArgs.erase(it);
+    }
   };
   dropArg("-cas-path");
   dropArg("-cas-plugin-path");
   dropArg("-cas-plugin-option");
   dropArg("-gen-reproducer", false);
   dropArg("-gen-reproducer-dir");
+  if (dropInputFileKey)
+    dropArg("-input-file-key");
+  // The input files are read from disk, so their content no longer contributes
+  // to the cache key and the compilation can't be cached.
+  dropArg("-cache-compile-job", false);
 
   // Now upgrade the entire command-line.
   for (auto &arg : newArgs) {
-    if (idsToUpdate.count(arg))
-      arg = idsToUpdate[arg];
+    if (argsToUpdate.count(arg))
+      arg = argsToUpdate[arg];
   }
 
-  // Add the configuration for the new CAS options. Note those options and only
-  // these options will need to be adjusted if the reproducer is copied into a
-  // different location.
+  // Add the configuration for the new CAS options. The CAS lives inside the
+  // reproducer directory, like everything else the reproducer owns, so the
+  // reproducer needs to run with that directory as working directory.
   newArgs.push_back("-cas-path");
-  newArgs.push_back(casPath.c_str());
+  newArgs.push_back("cas");
   if (!newCAS.PluginPath.empty()) {
     newArgs.push_back("-cas-plugin-path");
     newArgs.push_back(newCAS.PluginPath.c_str());
@@ -1725,6 +2234,11 @@ static bool generateReproducer(CompilerInstance &Instance,
           argSaver.save(llvm::Twine(Opt.first) + "=" + Opt.second).data());
     }
   }
+  // The captured inputs are regular files on disk, which the CAS file system
+  // built from the include tree doesn't know about. The module dependencies
+  // are still loaded from the CAS, which caching used to take care of.
+  newArgs.push_back("-cas-fs-input-overlay");
+  newArgs.push_back("-module-import-from-cas");
 
   // Write shell script.
   llvm::SmallString<256> scriptPath(reproDir);
@@ -1735,7 +2249,7 @@ static bool generateReproducer(CompilerInstance &Instance,
                                 llvm::sys::fs::FA_Write,
                                 llvm::sys::fs::OF_Text);
   if (ec) {
-    diags.diagnose(SourceLoc(), diag::error_cannot_create_reproducer_dir,
+    diags.diagnose(SourceLoc(), diag::error_cannot_write_reproducer_file,
                    scriptPath, ec.message());
     return true;
   }
@@ -1833,19 +2347,21 @@ generateIR(const IRGenOptions &IRGenOpts, const TBDGenOptions &TBDOpts,
            StringRef OutputFilename, ModuleOrSourceFile MSF,
            llvm::GlobalVariable *&HashGlobal,
            ArrayRef<std::string> parallelOutputFilenames,
-           ArrayRef<std::string> parallelIROutputFilenames) {
-  if (auto *SF = MSF.dyn_cast<SourceFile *>())
+           ArrayRef<std::string> parallelIROutputFilenames,
+           std::optional<llvm::cas::ObjectRef> cacheKeyForJob) {
+  if (auto *SF = dyn_cast<SourceFile *>(MSF))
     return performIRGeneration(SF, IRGenOpts, TBDOpts, std::move(SM),
                                OutputFilename, PSPs, std::move(CAS),
                                SF->getPrivateDiscriminator().str(), &HashGlobal,
-                               casBackend);
+                               casBackend, cacheKeyForJob);
 
   return performIRGeneration(
       cast<ModuleDecl *>(MSF), IRGenOpts, TBDOpts, std::move(SM),
       OutputFilename, PSPs, std::move(CAS), parallelOutputFilenames,
-      parallelIROutputFilenames, &HashGlobal, casBackend);
+      parallelIROutputFilenames, &HashGlobal, casBackend, cacheKeyForJob);
 }
 
+#if SWIFT_BUILD_IMMEDIATE_MODE
 static bool processCommandLineAndRunImmediately(CompilerInstance &Instance,
                                                 std::unique_ptr<SILModule> &&SM,
                                                 ModuleOrSourceFile MSF,
@@ -1868,10 +2384,11 @@ static bool processCommandLineAndRunImmediately(CompilerInstance &Instance,
                      std::move(SM));
   return Instance.getASTContext().hadError();
 }
+#endif
 
-static bool validateTBDIfNeeded(const CompilerInvocation &Invocation,
-                                ModuleOrSourceFile MSF,
-                                const llvm::Module &IRModule) {
+/// Whether the TBD file of the module should be validated against its IR.
+static bool shouldValidateTBD(const CompilerInvocation &Invocation,
+                              ModuleOrSourceFile MSF) {
   const auto mode = Invocation.getFrontendOptions().ValidateTBDAgainstIR;
   const bool canPerformTBDValidation = [&]() {
     // If the user has requested we skip validation, honor it.
@@ -1879,14 +2396,16 @@ static bool validateTBDIfNeeded(const CompilerInvocation &Invocation,
       return false;
     }
 
-    // Embedded Swift does not support TBD.
-    if (Invocation.getLangOptions().hasFeature(Feature::Embedded)) {
+    // Embedded Swift computes the TBD file from the SIL of the whole module.
+    bool isEmbedded = Invocation.getLangOptions().hasFeature(Feature::Embedded);
+    if (isEmbedded && !isa<ModuleDecl *>(MSF))
       return false;
-    }
 
     // Cross-module optimization does not support TBD.
-    if (Invocation.getSILOptions().CMOMode == CrossModuleOptimizationMode::Aggressive ||
-        Invocation.getSILOptions().CMOMode == CrossModuleOptimizationMode::Everything) {
+    if (!isEmbedded && (Invocation.getSILOptions().CMOMode ==
+                            CrossModuleOptimizationMode::Aggressive ||
+                        Invocation.getSILOptions().CMOMode ==
+                            CrossModuleOptimizationMode::Everything)) {
       return false;
     }
 
@@ -1902,7 +2421,7 @@ static bool validateTBDIfNeeded(const CompilerInvocation &Invocation,
     // Modules with SIB files cannot be validated. This is because SIB files
     // may have serialized hand-crafted SIL definitions that are invisible to
     // TBDGen as it is an AST-only traversal.
-    if (auto *mod = MSF.dyn_cast<ModuleDecl *>()) {
+    if (auto *mod = dyn_cast<ModuleDecl *>(MSF)) {
       bool hasSIB = llvm::any_of(mod->getFiles(), [](const FileUnit *File) -> bool {
         auto SASTF = dyn_cast<SerializedASTFile>(File);
         return SASTF && SASTF->isSIB();
@@ -1928,10 +2447,22 @@ static bool validateTBDIfNeeded(const CompilerInvocation &Invocation,
     return true;
   }();
 
-  if (!canPerformTBDValidation) {
-    return false;
-  }
+  return canPerformTBDValidation;
+}
 
+/// Validates the TBD file of the module against its IR, if requested.
+///
+/// \param embeddedSymbols In Embedded Swift, the symbols of the TBD file,
+/// which were computed from the SIL of the module.
+static bool
+validateTBDIfNeeded(const CompilerInvocation &Invocation,
+                    ModuleOrSourceFile MSF, const llvm::Module &IRModule,
+                    const std::optional<std::vector<std::string>>
+                        &embeddedSymbols) {
+  if (!shouldValidateTBD(Invocation, MSF))
+    return false;
+
+  const auto mode = Invocation.getFrontendOptions().ValidateTBDAgainstIR;
   const bool diagnoseExtraSymbolsInTBD = [mode]() {
     switch (mode) {
     case FrontendOptions::TBDValidationMode::None:
@@ -1945,11 +2476,19 @@ static bool validateTBDIfNeeded(const CompilerInvocation &Invocation,
     llvm_unreachable("invalid mode");
   }();
 
+  if (Invocation.getLangOptions().hasFeature(Feature::Embedded)) {
+    if (!embeddedSymbols)
+      return false;
+
+    return validateTBDSymbols(cast<ModuleDecl *>(MSF), *embeddedSymbols,
+                              IRModule, diagnoseExtraSymbolsInTBD);
+  }
+
   TBDGenOptions Opts = Invocation.getTBDGenOptions();
   // Ignore embedded symbols from external modules for validation to remove
   // noise from e.g. statically-linked libraries.
   Opts.embedSymbolsFromModules.clear();
-  if (auto *SF = MSF.dyn_cast<SourceFile *>()) {
+  if (auto *SF = dyn_cast<SourceFile *>(MSF)) {
     return validateTBD(SF, IRModule, Opts, diagnoseExtraSymbolsInTBD);
   } else {
     return validateTBD(cast<ModuleDecl *>(MSF), IRModule, Opts,
@@ -1980,6 +2519,13 @@ static void freeASTContextIfPossible(CompilerInstance &Instance) {
   // unlikely to reduce the peak heap size. So, only optimize the
   // single-primary-case (or WMO).
   if (opts.InputsAndOutputs.hasMultiplePrimaryInputs()) {
+    return;
+  }
+
+  // DiagnosticVerifier hasn't run yet. Freeing the AST context will free the
+  // source buffers.
+  if (Instance.getInvocation().getDiagnosticOptions().VerifyMode !=
+      DiagnosticOptions::NoVerify) {
     return;
   }
 
@@ -2017,16 +2563,29 @@ static bool generateCode(CompilerInstance &Instance, StringRef OutputFilename,
 
   // Now that we have a single IR Module, hand it over to performLLVM.
   return performLLVM(opts, Instance.getDiags(), nullptr, HashGlobal, IRModule,
-                     TargetMachine.get(), OutputFilename,
-                     Instance.getOutputBackend(),
-                     Instance.getStatsReporter());
+                     TargetMachine.get(),
+                     Instance.getSourceMgr().getFileSystem(), OutputFilename,
+                     Instance.getOutputBackend(), Instance.getStatsReporter());
 }
 
-static bool performCompileStepsPostSILGen(
+/// \param OptRecordStreams The streams of the optimization records, if any:
+/// the record of \p SM, followed by the records of the other LLVM modules in
+/// multi-threaded WMO (SILOptions::AuxOptRecordFiles).
+static bool performCompileStepsPostSILGenImpl(
     CompilerInstance &Instance, std::unique_ptr<SILModule> SM,
     ModuleOrSourceFile MSF, const PrimarySpecificPaths &PSPs, int &ReturnValue,
     FrontendObserver *observer, ArrayRef<const char *> CommandLineArgs,
-    ArrayRef<PrimarySpecificPaths> auxPSPs) {
+    ArrayRef<PrimarySpecificPaths> auxPSPs,
+    ArrayRef<llvm::raw_ostream *> OptRecordStreams) {
+
+  auto *Stats = Instance.getASTContext().Stats;
+  SWIFT_DEFER {
+    if (Stats)
+      Stats->flushTracesAndProfiles();
+  };
+  FrontendStatsTracer tracer(Stats, "SIL-and-LLVM-processing",
+                             /*IsIncrementalBuildEvent=*/true);
+
   const auto &Invocation = Instance.getInvocation();
   const auto &opts = Invocation.getFrontendOptions();
   FrontendOptions::ActionType Action = opts.RequestedAction;
@@ -2034,7 +2593,7 @@ static bool performCompileStepsPostSILGen(
   const IRGenOptions &IRGenOpts = Invocation.getIRGenOptions();
 
   std::optional<BufferIndirectlyCausingDiagnosticRAII> ricd;
-  if (auto *SF = MSF.dyn_cast<SourceFile *>())
+  if (auto *SF = dyn_cast<SourceFile *>(MSF))
     ricd.emplace(*SF);
 
   if (observer)
@@ -2044,8 +2603,7 @@ static bool performCompileStepsPostSILGen(
   if (Instance.isCancellationRequested())
     return true;
 
-  auto *Stats = Instance.getASTContext().Stats;
-  if (Stats)
+  if (Stats && Stats->isCollectingSubsystem("SILModule"))
     countStatsPostSILGen(*Stats, *SM);
 
   // We've been told to emit SIL after SILGen, so write it now.
@@ -2053,11 +2611,11 @@ static bool performCompileStepsPostSILGen(
     return writeSIL(*SM, PSPs, Instance, Invocation.getSILOptions());
   }
 
-  // In lazy typechecking mode, SILGen may have triggered requests which
-  // resulted in errors. We don't want to proceed with optimization or
-  // serialization if there were errors since the SIL may be incomplete or
-  // invalid.
-  if (Context.TypeCheckerOpts.EnableLazyTypecheck && Context.hadError())
+  // SILGen emits certain diagnostics of its own, and it can also trigger
+  // requests which result in errors. We don't want to proceed with
+  // optimization or serialization if there were errors since the SIL
+  // may be incomplete or invalid.
+  if (!Context.LangOpts.AllowModuleWithCompilerErrors && Context.hadError())
     return true;
 
   if (Action == FrontendOptions::ActionType::EmitSIBGen) {
@@ -2065,7 +2623,9 @@ static bool performCompileStepsPostSILGen(
     return Context.hadError();
   }
 
-  SM->installSILRemarkStreamer();
+  if (!OptRecordStreams.empty())
+    SM->installSILRemarkStreamer(*OptRecordStreams.front(),
+                                 OptRecordStreams.drop_front());
 
   // This is the action to be used to serialize SILModule.
   // It may be invoked multiple times, but it will perform
@@ -2073,13 +2633,46 @@ static bool performCompileStepsPostSILGen(
   // after high-level optimizations or after all optimizations are
   // done, depending on the compiler setting.
 
+  // In Embedded Swift, the symbols of the module are determined from the SIL
+  // after cross-module optimization.
+  std::optional<std::vector<std::string>> EmbeddedTBDSymbols;
+  auto ComputeEmbeddedTBDSymbols = [&]() {
+    if (!Context.LangOpts.hasFeature(Feature::Embedded))
+      return;
+
+    const bool emitTBD = opts.InputsAndOutputs.hasTBDPath() &&
+                         opts.InputsAndOutputs.isWholeModule();
+    if (!emitTBD && !shouldValidateTBD(Invocation, MSF))
+      return;
+
+    const auto &TBDOpts = Invocation.getTBDGenOptions();
+    if (!emitTBD) {
+      EmbeddedTBDSymbols = writeTBDFileFromSIL(*SM, /*os=*/nullptr, TBDOpts);
+      return;
+    }
+
+    withOutputPath(Instance.getDiags(), Instance.getOutputBackend(),
+                   Invocation.getTBDPathForWholeModule(),
+                   [&](raw_ostream &out) -> bool {
+                     EmbeddedTBDSymbols =
+                         writeTBDFileFromSIL(*SM, &out, TBDOpts);
+                     return false;
+                   });
+  };
+
   auto SerializeSILModuleAction = [&]() {
+    // Serialization happens right after cross-module optimization, which is
+    // when the symbols of an Embedded Swift module are known.
+    ComputeEmbeddedTBDSymbols();
+
     const SupplementaryOutputPaths &outs = PSPs.SupplementaryOutputs;
     if (outs.ModuleOutputPath.empty())
       return;
 
     SerializationOptions serializationOpts =
-        Invocation.computeSerializationOptions(outs, Instance.getMainModule());
+        Invocation.computeSerializationOptions(
+            outs, Instance.getMainModule(),
+            *Instance.getSourceMgr().getFileSystem());
 
     // Infer if this is an emit-module job part of an incremental build,
     // vs a partial emit-module job (with primary files) or other kinds.
@@ -2118,8 +2711,17 @@ static bool performCompileStepsPostSILGen(
   SM->setSerializeSILAction(SerializeSILModuleAction);
 
   // Perform optimizations and mandatory/diagnostic passes.
-  if (Instance.performSILProcessing(SM.get()))
+  if (Instance.performSILProcessing(SM.get())) {
+
+    // If requested, the performSILProcessing stopped at the first point
+    // it reached OSSA SIL, so emit that.
+    if (Action == FrontendOptions::ActionType::EmitSILGenOSSA) {
+      return writeSIL(*SM, PSPs, Instance, Invocation.getSILOptions());
+    }
+
+    // Some other error occurred.
     return true;
+  }
 
   if (observer)
     observer->performedSILProcessing(*SM);
@@ -2159,6 +2761,12 @@ static bool performCompileStepsPostSILGen(
       return true;
   }
 
+  if (!SaveSIL.empty()) {
+    if (writeSIL(*SM, Instance.getMainModule(), Invocation.getSILOptions(),
+                 SaveSIL, Instance.getOutputBackend()))
+      return true;
+  }
+
   assert(Action >= FrontendOptions::ActionType::Immediate &&
          "All actions not requiring IRGen must have been handled!");
   assert(Action != FrontendOptions::ActionType::REPL &&
@@ -2178,22 +2786,26 @@ static bool performCompileStepsPostSILGen(
   if (Instance.isCancellationRequested())
     return true;
 
-  // TODO: at this point we need to flush any the _tracing and profiling_
-  // in the UnifiedStatsReporter, because the those subsystems of the USR
-  // retain _pointers into_ the SILModule, and the SILModule's lifecycle is
-  // not presently such that it will outlive the USR (indeed, as it's
-  // destroyed on a separate thread, this fact isn't even _deterministic_
-  // after this point). If future plans require the USR tracing or
-  // profiling entities after this point, more rearranging will be required.
-  if (Stats)
-    Stats->flushTracesAndProfiles();
-
   if (Action == FrontendOptions::ActionType::DumpTypeInfo)
     return performDumpTypeInfo(IRGenOpts, *SM);
 
-  if (Action == FrontendOptions::ActionType::Immediate)
+#if SWIFT_BUILD_IMMEDIATE_MODE
+  if (Action == FrontendOptions::ActionType::Immediate) {
+    // processCommandLineAndRunImmediately may free SM without providing
+    // another chance to retain it by other means for tracing, flush now.
+    if (Stats)
+      Stats->flushTracesAndProfiles();
+
     return processCommandLineAndRunImmediately(
         Instance, std::move(SM), MSF, observer, ReturnValue);
+  }
+#else
+  if (Action == FrontendOptions::ActionType::Immediate) {
+    Instance.getASTContext().Diags.diagnose(
+        SourceLoc(), diag::error_immediate_mode_unsupported_build);
+    return true;
+  }
+#endif
 
   StringRef OutputFilename = PSPs.OutputFilename;
   std::vector<std::string> ParallelOutputFilenames =
@@ -2240,7 +2852,9 @@ static bool performCompileStepsPostSILGen(
   auto IRModule = generateIR(
       IRGenOpts, Invocation.getTBDGenOptions(), std::move(SM), PSPs,
       Instance.getSharedCASInstance(), casBackend, OutputFilename, MSF,
-      HashGlobal, ParallelOutputFilenames, ParallelIROutputFilenames);
+      HashGlobal, ParallelOutputFilenames, ParallelIROutputFilenames,
+      IRGenOpts.DebugModuleSelfKey ? Instance.getCompilerBaseKey()
+                                   : std::nullopt);
 
   // Write extra LLVM IR output if requested
   if (IRModule && !PSPs.SupplementaryOutputs.LLVMIROutputPath.empty()) {
@@ -2263,7 +2877,8 @@ static bool performCompileStepsPostSILGen(
   if (!IRModule)
     return Instance.getDiags().hadAnyError();
 
-  if (validateTBDIfNeeded(Invocation, MSF, *IRModule.getModule()))
+  if (validateTBDIfNeeded(Invocation, MSF, *IRModule.getModule(),
+                          EmbeddedTBDSymbols))
     return true;
 
   if (IRGenOpts.UseSingleModuleLLVMEmission) {
@@ -2275,6 +2890,60 @@ static bool performCompileStepsPostSILGen(
 
   return generateCode(Instance, OutputFilename, IRModule.getModule(),
                       HashGlobal);
+}
+
+/// Runs the compilation steps after SILGen, writing the optimization records
+/// requested by the options of \p SM.
+///
+/// The SIL optimizer, IRGen and LLVM write to the records until the remarks
+/// are finalized at the end of these steps, so the records are opened before
+/// and closed after them. They are only kept if the steps succeed.
+static bool performCompileStepsPostSILGen(
+    CompilerInstance &Instance, std::unique_ptr<SILModule> SM,
+    ModuleOrSourceFile MSF, const PrimarySpecificPaths &PSPs, int &ReturnValue,
+    FrontendObserver *observer, ArrayRef<const char *> CommandLineArgs,
+    ArrayRef<PrimarySpecificPaths> auxPSPs) {
+  auto &Diags = Instance.getDiags();
+  const auto &SILOpts = SM->getOptions();
+
+  // Open the records through the output backend, so that compilation caching
+  // stores and replays them like the other outputs.
+  SmallVector<llvm::vfs::OutputFile, 1> OptRecords;
+  SmallVector<llvm::raw_ostream *, 1> OptRecordStreams;
+  if (!SILOpts.OptRecordFile.empty()) {
+    SmallVector<StringRef, 1> Paths = {SILOpts.OptRecordFile};
+    Paths.append(SILOpts.AuxOptRecordFiles.begin(),
+                 SILOpts.AuxOptRecordFiles.end());
+    for (StringRef Path : Paths) {
+      auto File = Instance.getOutputBackend().createFile(Path);
+      if (!File) {
+        Diags.diagnose(SourceLoc(), diag::cannot_open_file, Path,
+                       toString(File.takeError()));
+        return true;
+      }
+      OptRecords.push_back(std::move(*File));
+    }
+    for (auto &File : OptRecords)
+      OptRecordStreams.push_back(&File.getOS());
+  }
+
+  bool HadError = performCompileStepsPostSILGenImpl(
+      Instance, std::move(SM), MSF, PSPs, ReturnValue, observer,
+      CommandLineArgs, auxPSPs, OptRecordStreams);
+
+  // The remarks are finalized now, so close the records.
+  for (auto &File : OptRecords) {
+    if (HadError) {
+      consumeError(File.discard());
+      continue;
+    }
+    if (auto Err = File.keep()) {
+      Diags.diagnose(SourceLoc(), diag::error_closing_output, File.getPath(),
+                     toString(std::move(Err)));
+      HadError = true;
+    }
+  }
+  return HadError;
 }
 
 static void emitIndexDataForSourceFile(SourceFile *PrimarySourceFile,
@@ -2407,12 +3076,20 @@ int swift::performFrontend(ArrayRef<const char *> Args,
   INITIALIZE_LLVM();
   llvm::EnablePrettyStackTraceOnSigInfoForThisThread();
 
+  // Create the file system that all other file system accesses go through.
+  llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> RealFS =
+      llvm::vfs::createPhysicalFileSystem();
+
+  // All file system accesses must go through the virtual file system or the
+  // output backend. Diagnose any that don't.
+  auto EnableSandbox = llvm::sys::sandbox::scopedEnable();
+
   std::unique_ptr<CompilerInstance> Instance =
-    std::make_unique<CompilerInstance>();
+      std::make_unique<CompilerInstance>(RealFS);
 
   CompilerInvocation Invocation;
 
-  DiagnosticHelper DH = DiagnosticHelper::create(*Instance, Invocation, Args);
+  DiagnosticHelper DH = DiagnosticHelper::create(*Instance, Invocation);
 
   // Hopefully we won't trigger any LLVM-level fatal errors, but if we do try
   // to route them through our usual textual diagnostics before crashing.
@@ -2458,7 +3135,8 @@ int swift::performFrontend(ArrayRef<const char *> Args,
   }
 
   SmallString<128> workingDirectory;
-  llvm::sys::fs::current_path(workingDirectory);
+  if (auto CWD = RealFS->getCurrentWorkingDirectory())
+    workingDirectory = *CWD;
 
   std::string MainExecutablePath =
       llvm::sys::fs::getMainExecutable(Argv0, MainAddr);
@@ -2467,9 +3145,19 @@ int swift::performFrontend(ArrayRef<const char *> Args,
   SmallVector<std::unique_ptr<llvm::MemoryBuffer>, 4> configurationFileBuffers;
   if (Invocation.parseArgs(Args, Instance->getDiags(),
                            &configurationFileBuffers, workingDirectory,
-                           MainExecutablePath)) {
+                           MainExecutablePath, RealFS)) {
     return finishDiagProcessing(1, /*verifierEnabled*/ false);
   }
+
+  // Only the actions that support compilation caching are sandboxed for now.
+  // In particular, dependency scanning is not sandboxed: it discovers the
+  // inputs of the compilation on the real file system, and the Clang
+  // dependency scanner runs the Clang driver, which accesses the real file
+  // system directly.
+  auto SandboxForAction = FrontendOptions::supportCompilationCaching(
+                              Invocation.getFrontendOptions().RequestedAction)
+                              ? llvm::sys::sandbox::scopedEnable()
+                              : llvm::sys::sandbox::scopedDisable();
 
   // Don't ask clients to report bugs when running a script in immediate mode.
   // When a script asserts the compiler reports the error with the same
@@ -2557,17 +3245,14 @@ int swift::performFrontend(ArrayRef<const char *> Args,
     llvm::EnableStatistics();
   }
 
-  DH.beginMessage();
+  DH.initDiagnosticConsumers();
 
   const DiagnosticOptions &diagOpts = Invocation.getDiagnosticOptions();
   bool verifierEnabled = diagOpts.VerifyMode != DiagnosticOptions::NoVerify;
 
   std::string InstanceSetupError;
   if (Instance->setup(Invocation, InstanceSetupError, Args)) {
-    int ReturnCode = 1;
-    DH.endMessage(ReturnCode);
-
-    return finishDiagProcessing(ReturnCode, /*verifierEnabled*/ false);
+    return finishDiagProcessing(1, /*verifierEnabled*/ false);
   }
 
   // The compiler instance has been configured; notify our observer.
@@ -2577,7 +3262,6 @@ int swift::performFrontend(ArrayRef<const char *> Args,
 
   if (Invocation.getFrontendOptions().GenReproducer) {
     int ReturnCode = generateReproducer(*Instance, Args) ? 1 : 0;
-    DH.endMessage(ReturnCode);
     return finishDiagProcessing(ReturnCode, /*verifierEnabled*/ false);
   }
 
@@ -2591,7 +3275,7 @@ int swift::performFrontend(ArrayRef<const char *> Args,
   if (Invocation.getFrontendOptions().DeterministicCheck) {
     // Setup a verfication instance to run.
     std::unique_ptr<CompilerInstance> VerifyInstance =
-        std::make_unique<CompilerInstance>();
+        std::make_unique<CompilerInstance>(RealFS);
     // Add a null diagnostic consumer to the diagnostic engine so the
     // compilation will exercise all the diagnose code path but not emitting
     // anything.
@@ -2665,7 +3349,6 @@ int swift::performFrontend(ArrayRef<const char *> Args,
   if (auto *StatsReporter = Instance->getStatsReporter())
     StatsReporter->noteCurrentProcessExitStatus(r);
 
-  DH.endMessage(r);
   return r;
 }
 

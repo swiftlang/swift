@@ -1,66 +1,75 @@
-// RUN: %target-swift-ide-test -print-module -module-to-print=CustomSequence -source-filename=x -I %S/Inputs -enable-experimental-cxx-interop -module-cache-path %t | %FileCheck %s
-// RUN: %target-swift-ide-test -print-module -module-to-print=CustomSequence -source-filename=x -I %S/Inputs -cxx-interoperability-mode=swift-6 -module-cache-path %t | %FileCheck %s
-// RUN: %target-swift-ide-test -print-module -module-to-print=CustomSequence -source-filename=x -I %S/Inputs -cxx-interoperability-mode=upcoming-swift -module-cache-path %t | %FileCheck %s
+// RUN: %target-swift-ide-test -print-module -module-to-print=CustomSequence -source-filename=x -I %S/Inputs -cxx-interoperability-mode=default -module-cache-path %t | %FileCheck %s
 
-// CHECK: struct SimpleSequence : CxxConvertibleToCollection {
+// CHECK: struct SimpleSequence : CxxConvertibleToCollection, CxxIterable {
 // CHECK:   typealias Element = ConstIterator.Pointee
-// CHECK:   typealias Iterator = CxxIterator<SimpleSequence>
 // CHECK:   typealias RawIterator = ConstIterator
+// CHECK:   typealias BorrowingIterator = CxxBorrowingIterator<SimpleSequence>
+// CHECK:   typealias Iterator = CxxIterator<SimpleSequence>
 // CHECK: }
 
-// CHECK: struct SimpleSequenceWithOutOfLineEqualEqual : CxxConvertibleToCollection {
+// CHECK: struct SimpleSequenceWithOutOfLineEqualEqual : CxxConvertibleToCollection, CxxIterable {
 // CHECK:   typealias Element = ConstIteratorOutOfLineEq.Pointee
-// CHECK:   typealias Iterator = CxxIterator<SimpleSequenceWithOutOfLineEqualEqual>
 // CHECK:   typealias RawIterator = ConstIteratorOutOfLineEq
+// CHECK:   typealias BorrowingIterator = CxxBorrowingIterator<SimpleSequenceWithOutOfLineEqualEqual>
+// CHECK:   typealias Iterator = CxxIterator<SimpleSequenceWithOutOfLineEqualEqual>
 // CHECK: }
 
-// CHECK: struct SimpleArrayWrapperNullableIterators : CxxConvertibleToCollection {
-// CHECK:   typealias Element = Optional<UnsafePointer<Int32>>.Pointee
+// CHECK: struct SimpleArrayWrapperNullableIterators : CxxConvertibleToCollection, CxxIterable {
+// CHECK:   typealias Element = Optional<UnsafePointer<CInt>>.Pointee
+// CHECK:   typealias RawIterator = UnsafePointer<CInt>?
+// CHECK:   typealias BorrowingIterator = CxxBorrowingIterator<SimpleArrayWrapperNullableIterators>
 // CHECK:   typealias Iterator = CxxIterator<SimpleArrayWrapperNullableIterators>
-// CHECK:   typealias RawIterator = UnsafePointer<Int32>?
 // CHECK: }
 
-// CHECK: struct SimpleEmptySequence : CxxConvertibleToCollection {
-// CHECK:   typealias Element = Optional<UnsafePointer<Int32>>.Pointee
+// CHECK: struct SimpleEmptySequence : CxxConvertibleToCollection, CxxIterable {
+// CHECK:   typealias Element = Optional<UnsafePointer<CInt>>.Pointee
+// CHECK:   typealias RawIterator = UnsafePointer<CInt>?
+// CHECK:   typealias BorrowingIterator = CxxBorrowingIterator<SimpleEmptySequence>
 // CHECK:   typealias Iterator = CxxIterator<SimpleEmptySequence>
-// CHECK:   typealias RawIterator = UnsafePointer<Int32>?
 // CHECK: }
 
 // CHECK: struct HasMutatingBeginEnd {
 // CHECK-NOT:   typealias Element = ConstIterator.Pointee
-// CHECK-NOT:   typealias Iterator = CxxIterator<HasMutatingBeginEnd>
 // CHECK-NOT:   typealias RawIterator = ConstIterator
+// CHECK-NOT:   typealias BorrowingIterator
+// CHECK-NOT:   typealias Iterator = CxxIterator<HasMutatingBeginEnd>
 // CHECK: }
 
 // CHECK: struct HasNoBeginMethod {
 // CHECK-NOT:   typealias Element
-// CHECK-NOT:   typealias Iterator
 // CHECK-NOT:   typealias RawIterator
+// CHECK-NOT:   typealias BorrowingIterator
+// CHECK-NOT:   typealias Iterator
 // CHECK: }
 // CHECK: struct HasNoEndMethod {
 // CHECK-NOT:   typealias Element
-// CHECK-NOT:   typealias Iterator
 // CHECK-NOT:   typealias RawIterator
+// CHECK-NOT:   typealias BorrowingIterator
+// CHECK-NOT:   typealias Iterator
 // CHECK: }
 // CHECK: struct HasBeginEndTypeMismatch {
 // CHECK-NOT:   typealias Element
-// CHECK-NOT:   typealias Iterator
 // CHECK-NOT:   typealias RawIterator
+// CHECK-NOT:   typealias BorrowingIterator
+// CHECK-NOT:   typealias Iterator
 // CHECK: }
 // CHECK: struct HasBeginEndReturnNonIterators {
 // CHECK-NOT:   typealias Element
-// CHECK-NOT:   typealias Iterator
 // CHECK-NOT:   typealias RawIterator
+// CHECK-NOT:   typealias BorrowingIterator
+// CHECK-NOT:   typealias Iterator
 // CHECK: }
 // CHECK: struct HasTemplatedIterator<CInt, NoDefinition<CInt>> {
 // CHECK-NOT:   typealias Element
-// CHECK-NOT:   typealias Iterator
 // CHECK-NOT:   typealias RawIterator
+// CHECK-NOT:   typealias BorrowingIterator
+// CHECK-NOT:   typealias Iterator
 // CHECK: }
 // CHECK: typealias HasUninstantiatableIterator = HasTemplatedIterator<CInt, NoDefinition<CInt>>
 
-// CHECK: struct HasInputOutputConstIterator : CxxConvertibleToCollection {
+// CHECK: struct HasInputOutputConstIterator : CxxConvertibleToCollection, CxxIterable {
 // CHECK:   typealias Element = InputOutputConstIterator.Pointee
-// CHECK:   typealias Iterator = CxxIterator<HasInputOutputConstIterator>
 // CHECK:   typealias RawIterator = HasInputOutputConstIterator.iterator
+// CHECK:   typealias BorrowingIterator = CxxBorrowingIterator<HasInputOutputConstIterator>
+// CHECK:   typealias Iterator = CxxIterator<HasInputOutputConstIterator>
 // CHECK: }

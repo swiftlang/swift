@@ -33,9 +33,7 @@
 #include "ForeignClassMetadataVisitor.h"
 #include "TupleMetadataVisitor.h"
 
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/LLVM.h"
-#include "swift/SIL/SILModule.h"
 #include <optional>
 
 using namespace swift;
@@ -115,7 +113,7 @@ MetadataLayout &IRGenModule::getMetadataLayout(NominalTypeDecl *decl) {
   if (!entry) {
     if (auto theClass = dyn_cast<ClassDecl>(decl)) {
       if (theClass->getForeignClassKind() == ClassDecl::ForeignKind::CFType ||
-          theClass->isForeignReferenceType())
+          theClass->getForeignReferenceSuperclassOrSelf())
         entry = new ForeignClassMetadataLayout(*this, theClass);
       else
         entry = new ClassMetadataLayout(*this, theClass);
@@ -248,8 +246,8 @@ llvm::Value *irgen::emitArgumentWitnessTableRef(IRGenFunction &IGF,
                                                 llvm::Value *metadata) {
   assert(reqts.getRequirements()[reqtIndex].getKind()
            == GenericRequirement::Kind::WitnessTable);
-  return emitLoadOfGenericRequirement(IGF, metadata, decl, reqtIndex,
-                                      IGF.IGM.WitnessTablePtrTy);
+  auto Ty = reqts.getRequirements()[reqtIndex].getType(IGF.IGM);
+  return emitLoadOfGenericRequirement(IGF, metadata, decl, reqtIndex, Ty);
 }
 
 /// Given a reference to nominal type metadata of the given type,
@@ -542,7 +540,7 @@ ClassMetadataLayout::getFieldOffsetVectorOffset(IRGenFunction &IGF) const {
 Size irgen::getClassFieldOffsetOffset(IRGenModule &IGM, ClassDecl *theClass,
                                       VarDecl *field) {
   if (theClass->getForeignClassKind() == ClassDecl::ForeignKind::CFType ||
-      theClass->isForeignReferenceType())
+      theClass->getForeignReferenceSuperclassOrSelf())
     return Size();
 
   return IGM.getClassMetadataLayout(theClass).getStaticFieldOffset(field);
@@ -743,7 +741,7 @@ ForeignClassMetadataLayout::ForeignClassMetadataLayout(IRGenModule &IGM,
                                                        ClassDecl *theClass)
     : MetadataLayout(Kind::ForeignClass), Class(theClass) {
   assert(theClass->getForeignClassKind() == ClassDecl::ForeignKind::CFType ||
-         theClass->isForeignReferenceType() &&
+         theClass->getForeignReferenceSuperclassOrSelf() &&
          "Not a foreign class");
 
   struct Scanner : LayoutScanner<Scanner, ForeignClassMetadataScanner> {

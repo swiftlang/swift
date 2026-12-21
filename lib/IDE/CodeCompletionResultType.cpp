@@ -31,7 +31,7 @@ using TypeRelation = CodeCompletionResultTypeRelation;
 /// Returns the kind of attributes \c Ty can be used as.
 static OptionSet<CustomAttributeKind> getCustomAttributeKinds(Type Ty) {
   OptionSet<CustomAttributeKind> Result;
-  if (auto NominalTy = Ty->getAs<NominalOrBoundGenericNominalType>()) {
+  if (auto NominalTy = Ty->getAs<NominalType>()) {
     auto NominalDecl = NominalTy->getDecl();
     if (NominalDecl->getAttrs().hasAttribute<PropertyWrapperAttr>()) {
       Result |= CustomAttributeKind::PropertyWrapper;
@@ -477,7 +477,7 @@ CodeCompletionResultType::getUSRBasedResultTypes(
   auto ResultTypes = getResultTypes();
   USRBasedTypes.reserve(ResultTypes.size());
   for (auto ResultType : ResultTypes) {
-    if (auto USRType = ResultType.dyn_cast<const USRBasedType *>()) {
+    if (auto USRType = dyn_cast<const USRBasedType *>(ResultType)) {
       USRBasedTypes.push_back(USRType);
     } else {
       USRBasedTypes.push_back(
@@ -505,7 +505,7 @@ TypeRelation CodeCompletionResultType::calculateTypeRelation(
 
   TypeRelation Res = TypeRelation::Unknown;
   for (auto Ty : getResultTypes()) {
-    if (auto USRType = Ty.dyn_cast<const USRBasedType *>()) {
+    if (auto USRType = dyn_cast<const USRBasedType *>(Ty)) {
       if (!USRTypeContext) {
         assert(false && "calculateTypeRelation must have a USRBasedTypeContext "
                         "passed if it contains a USR-based result type");

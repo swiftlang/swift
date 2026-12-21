@@ -546,8 +546,8 @@
       key.accessibility: source.lang.swift.accessibility.internal,
       key.setter_accessibility: source.lang.swift.accessibility.internal,
       key.offset: 1079,
-      key.length: 3,
-      key.nameoffset: 1079,
+      key.length: 5,
+      key.nameoffset: 1083,
       key.namelength: 0
     },
     {
@@ -1738,7 +1738,7 @@
       key.filepath: "-foobar",
       key.severity: source.diagnostic.severity.error,
       key.id: "destructor_decl_outside_class_or_noncopyable",
-      key.description: "deinitializers may only be declared within a class, actor, or noncopyable type",
+      key.description: "deinitializers may only be declared within a class, actor, or non-'Copyable' type",
       key.diagnostic_stage: source.diagnostic.stage.swift.parse
     }
   ]

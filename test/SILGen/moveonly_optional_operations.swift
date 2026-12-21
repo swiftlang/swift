@@ -1,3 +1,5 @@
+// FIXME: crashes under opaque values
+// RUN: not --crash %target-swift-frontend -sil-verify-all -o /dev/null -enable-sil-opaque-values -emit-sil -parse-stdlib -module-name Swift -verify %s
 // RUN: %target-swift-frontend -emit-sil -parse-stdlib -module-name Swift -verify %s
 
 @_marker protocol Copyable {}
@@ -24,8 +26,8 @@ struct NC: ~Copyable {
     mutating func m() {}
     consuming func c() {}
 
-    consuming func c2() -> NC { c2() } // expected-warning{{}}
-    consuming func c3() -> NCAO { c3() } // expected-warning{{}}
+    consuming func c2() -> NC { c2() } // expected-warning{{function call causes an infinite recursion}}
+    consuming func c3() -> NCAO { c3() } // expected-warning{{function call causes an infinite recursion}}
 }
 
 struct NCAO: ~Copyable {
@@ -35,8 +37,8 @@ struct NCAO: ~Copyable {
     mutating func m() {}
     consuming func c() {}
 
-    consuming func c2() -> NC { c2() } // expected-warning{{}}
-    consuming func c3() -> NCAO { c3() } // expected-warning{{}}
+    consuming func c2() -> NC { c2() } // expected-warning{{function call causes an infinite recursion}}
+    consuming func c3() -> NCAO { c3() } // expected-warning{{function call causes an infinite recursion}}
 }
 
 func borrowingChains(nc: borrowing NC?, // expected-error{{'nc' is borrowed and cannot be consumed}}

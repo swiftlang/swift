@@ -1,4 +1,5 @@
 // REQUIRES: executable_test
+// UNSUPPORTED: OS=emscripten
 // RUN: %empty-directory(%t)
 
 // RUN: %target-build-swift-dylib(%t/%target-library-name(MultiModuleStruct1)) %S/Inputs/MultiModuleStruct/file1.swift \
@@ -16,6 +17,9 @@
 // RUN: %target-run %t/a.out %t/%target-library-name(MultiModuleStruct1) %t/%target-library-name(MultiModuleStruct2NoJVP)
 
 // RUN: %target-build-swift -I%t %s -emit-ir | %FileCheck %s
+
+// Unsupported due to expectCrash() not working
+// UNSUPPORTED: OS=wasip1
 
 import MultiModuleStruct1
 import MultiModuleStruct2NoJVP

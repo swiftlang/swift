@@ -62,20 +62,26 @@
 ///       Symbol is e.g. the name of a function.
 ///       StageName and TransformName are the names of the current optimizer
 ///       pipeline stage and current transform.
+///       TransformPassNumber is the number of the pass run, followed by the
+///       number of the subpass when the counter is attributed to one.
 ///       Duration is the duration of the transformation.
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Process.h"
-#include "swift/Basic/Assertions.h"
+#include "swift/Basic/SourceLoc.h"
 #include "swift/Basic/SourceManager.h"
 #include "swift/SIL/DebugUtils.h"
 #include "swift/SIL/SILVisitor.h"
 #include "swift/SILOptimizer/Analysis/Analysis.h"
 #include "swift/SILOptimizer/PassManager/PassManager.h"
 #include "swift/SILOptimizer/PassManager/Transforms.h"
+#include "swift/SILOptimizer/Utils/DebugOptUtils.h"
 #include "swift/SILOptimizer/Utils/OptimizerStatsUtils.h"
+
+#define DEBUG_TYPE "optimizer-stats"
+
 using namespace swift;
 
 namespace {
@@ -193,10 +199,25 @@ llvm::cl::opt<bool> SILStatsLostVariables(
     "sil-stats-lost-variables", llvm::cl::init(false),
     llvm::cl::desc("Dump lost debug variables stats"));
 
+/// Dump statistics about degraded debug variables: the lost, killed and
+/// partially killed ones.
+llvm::cl::opt<bool> SILStatsDegradedVariables(
+    "sil-stats-degraded-variables", llvm::cl::init(false),
+    llvm::cl::desc("Dump lost, killed and degraded debug variables stats"));
+
 /// The name of the output file for optimizer counters.
 llvm::cl::opt<std::string> SILStatsOutputFile(
     "sil-stats-output-file", llvm::cl::init(""),
     llvm::cl::desc("The name of the output file for optimizer counters"));
+
+/// When set, append the process PID to the output file name so that
+/// concurrent compiler processes each write to their own file instead of
+/// clobbering a shared one.  Combine with a glob when post-processing, e.g.:
+///   process-stats-lost-variables stats.csv.*
+llvm::cl::opt<bool> SILStatsPerProcessOutput(
+    "sil-stats-per-process-output", llvm::cl::init(false),
+    llvm::cl::desc("Append the PID to the stats output file name to avoid "
+                   "concurrent processes overwriting each other's output"));
 
 /// A threshold in percents for the SIL basic block counters.
 llvm::cl::opt<double> BlockCountDeltaThreshold(
@@ -272,29 +293,71 @@ llvm::cl::opt<std::string> StatsOnlyFunctionsNamePattern(
     llvm::cl::desc(
         "Pattern of a function name, whose stats should be tracked"));
 
+/// How well a debug variable is described at a given point of the pipeline,
+/// ordered from the least to the most described: a variable was dropped by a
+/// transformation if its state went down.
+enum class DebugVarState : uint8_t {
+  /// The function does not describe the variable at all anymore. Must stay
+  /// first: this is what `DebugVariables.lookup` returns for a variable which
+  /// is not in the map.
+  Lost,
+  /// Everything describing the variable is `undef`. The debugger reports it as
+  /// optimized out.
+  Killed,
+  /// Some of the variable is described by `undef`: it is either reconstructed
+  /// from an `undef`, or some of its fragments are `undef` while others are
+  /// not. The debugger shows what is left of it.
+  Partial,
+  /// Nothing about the variable is described by `undef`.
+  Live,
+};
+
+/// The states a variable can fall to, in the order they are reported.
+constexpr DebugVarState DroppedStates[] = {
+    DebugVarState::Lost, DebugVarState::Killed, DebugVarState::Partial};
+
+/// The name of the counter reporting the variables which fell to \p state.
+StringRef getDroppedCounterName(DebugVarState state) {
+  switch (state) {
+  case DebugVarState::Lost:
+    return "lostvars";
+  case DebugVarState::Killed:
+    return "killedvars";
+  case DebugVarState::Partial:
+    return "degradedvars";
+  case DebugVarState::Live:
+    llvm_unreachable("a live variable was not dropped");
+  }
+  llvm_unreachable("covered switch");
+}
+
+/// Combines the states of two instructions describing the same variable.
+/// A variable is only as good as the best description of it, but it is only
+/// fully live when nothing about it was lost. Neither state can be Lost: an
+/// instruction describing the variable is what puts it in the map.
+DebugVarState mergeDebugVarStates(DebugVarState lhs, DebugVarState rhs) {
+  if (lhs == rhs)
+    return lhs;
+  // One is Partial, or one is Live and the other Killed: either way, only part
+  // of the variable is described.
+  return DebugVarState::Partial;
+}
+
 /// Stats for a SIL function.
 struct FunctionStat {
   int BlockCount = 0;
   int InstCount = 0;
-  /// True when the FunctionStat is created for a SIL Function after a SIL
-  /// Optimization pass has been run on it. When it is a post optimization SIL
-  /// Function, we do not want to store anything in the InlinedAts Map in
-  /// InstCountVisitor.
-  bool NewFunc = false;
   /// Instruction counts per SILInstruction kind.
   InstructionCounts InstCounts;
 
-  using VarID = std::tuple<const SILDebugScope *, llvm::StringRef,
-                           unsigned, unsigned>;
+  using VarID = std::tuple<const SILDebugScope *, llvm::StringRef, SourceLoc>;
   llvm::StringSet<> VarNames;
-  llvm::DenseSet<FunctionStat::VarID> DebugVariables;
-  llvm::DenseSet<const SILDebugScope *> VisitedScope;
-  llvm::DenseMap<VarID, const SILDebugScope *> InlinedAts;
+  llvm::DenseMap<FunctionStat::VarID, DebugVarState> DebugVariables;
 
-  FunctionStat(SILFunction *F, bool NewFunc = false);
+  FunctionStat(SILFunction *F);
   FunctionStat() {}
 
-  // The DebugVariables set contains pointers to VarNames. Disallow copy.
+  // The DebugVariables map contains pointers to VarNames. Disallow copy.
   FunctionStat(const FunctionStat &) = delete;
   FunctionStat(FunctionStat &&) = default;
   FunctionStat &operator=(const FunctionStat &) = delete;
@@ -386,29 +449,61 @@ struct ModuleStat {
   bool operator!=(const ModuleStat &rhs) const { return !(*this == rhs); }
 };
 
+/// True if the debug variables of a function have to be collected, which is
+/// needed to report the ones a transformation loses or kills.
+bool shouldTrackDebugVariables() {
+  return SILStatsLostVariables || SILStatsDegradedVariables;
+}
+
+/// Returns how well \p inst describes its debug variable.
+///
+/// The debug reconstruction blocks must have been simplified (see
+/// `simplifyDebugReconstructionBlocks`): this reads the state off the IR rather
+/// than folding `undef` itself.
+DebugVarState computeDebugVarState(SILInstruction *inst) {
+  auto *debugValue = dyn_cast<DebugValueInst>(inst);
+  // An allocation always locates its variable.
+  if (!debugValue)
+    return DebugVarState::Live;
+
+  SILBasicBlock *debugBB = debugValue->getDebugReconstructionBlock();
+  if (!debugBB)
+    return isa<SILUndef>(debugValue->getSingleOperand()) ? DebugVarState::Killed
+                                                         : DebugVarState::Live;
+
+  // The variable is whatever the reconstruction block returns.
+  auto *ret = cast<ReturnInst>(debugBB->getTerminator());
+  if (isa<SILUndef>(ret->getOperand()))
+    return DebugVarState::Killed;
+
+  // The reconstruction is only dead code away from what the debugger shows, so
+  // any remaining `undef` is a part of the variable which was lost. An `undef`
+  // operand of the debug value itself does not count: its block argument is
+  // unused, as killing an operand propagates the `undef` into the block.
+  for (SILInstruction &debugInst : *debugBB) {
+    for (Operand &op : debugInst.getAllOperands()) {
+      if (isa<SILUndef>(op.get()))
+        return DebugVarState::Partial;
+    }
+  }
+  return DebugVarState::Live;
+}
+
 /// A helper type to collect the stats about a function (instructions, blocks,
 /// debug variables).
 struct InstCountVisitor : SILInstructionVisitor<InstCountVisitor> {
   int BlockCount = 0;
   int InstCount = 0;
-  /// True when the InstCountVisitor is created for a SIL Function after a SIL
-  /// Optimization pass has been run on it. When it is a post optimization SIL
-  /// Function, we do not want to store anything in the InlinedAts Map in
-  /// InstCountVisitor.
-  const bool &NewFunc;
   InstructionCounts &InstCounts;
 
   llvm::StringSet<> &VarNames;
-  llvm::DenseSet<FunctionStat::VarID> &DebugVariables;
-  llvm::DenseMap<FunctionStat::VarID, const SILDebugScope *> &InlinedAts;
+  llvm::DenseMap<FunctionStat::VarID, DebugVarState> &DebugVariables;
 
   InstCountVisitor(
       InstructionCounts &InstCounts, llvm::StringSet<> &VarNames,
-      llvm::DenseSet<FunctionStat::VarID> &DebugVariables,
-      llvm::DenseMap<FunctionStat::VarID, const SILDebugScope *> &InlinedAts,
-      bool &NewFunc)
-      : NewFunc(NewFunc), InstCounts(InstCounts), VarNames(VarNames),
-        DebugVariables(DebugVariables), InlinedAts(InlinedAts) {}
+      llvm::DenseMap<FunctionStat::VarID, DebugVarState> &DebugVariables)
+      : InstCounts(InstCounts), VarNames(VarNames),
+        DebugVariables(DebugVariables) {}
 
   int getBlockCount() const {
     return BlockCount;
@@ -427,7 +522,7 @@ struct InstCountVisitor : SILInstructionVisitor<InstCountVisitor> {
     ++InstCount;
     ++InstCounts[I->getKind()];
 
-    if (!SILStatsLostVariables)
+    if (!shouldTrackDebugVariables())
       return;
     // Check the debug variable.
     DebugVarCarryingInst inst(I);
@@ -438,17 +533,19 @@ struct InstCountVisitor : SILInstructionVisitor<InstCountVisitor> {
       return;
 
     llvm::StringRef UniqueName = VarNames.insert(varInfo->Name).first->getKey();
-    unsigned line = 0, col = 0;
-    if (varInfo->Loc && varInfo->Loc->getSourceLoc().isValid()) {
-      std::tie(line, col) = inst->getModule().getSourceManager()
-        .getPresumedLineAndColumnForLoc(varInfo->Loc->getSourceLoc(), 0);
-    }
+    SourceLoc loc;
+    if (varInfo->Loc)
+      loc = varInfo->Loc->getSourceLoc();
     FunctionStat::VarID key(
               varInfo->Scope ? varInfo->Scope : inst->getDebugScope(),
-              UniqueName, line, col);
-    DebugVariables.insert(key);
-    if (!NewFunc)
-      InlinedAts.try_emplace(key, varInfo->Scope->InlinedCallSite);
+              UniqueName, loc);
+    // Several instructions can describe the same variable, each of them a
+    // fragment of it or a new value for it.
+    DebugVarState state = computeDebugVarState(I);
+    auto inserted = DebugVariables.try_emplace(key, state);
+    if (!inserted.second)
+      inserted.first->second =
+          mergeDebugVarStates(inserted.first->second, state);
   }
 };
 
@@ -464,6 +561,11 @@ class TransformationContext {
   int Duration;
   /// The pass number in the optimizer pipeline.
   int PassNumber;
+  /// The subpass of the transformation the statistics are attributed to, or
+  /// nothing if they are attributed to the transformation itself.
+  StringRef SubpassLabel;
+  /// The number of subpasses the transformation ran before that subpass.
+  unsigned SubpassNumber = 0;
 
 public:
   TransformationContext(SILModule &M, SILPassManager &PM,
@@ -481,6 +583,23 @@ public:
 
   StringRef getTransformId() const {
     return Transform->getID();
+  }
+
+  /// Attributes the statistics reported with this context to the subpass
+  /// identified by \p Label and \p Number.
+  void setSubpass(StringRef Label, unsigned Number) {
+    SubpassLabel = Label;
+    SubpassNumber = Number;
+  }
+
+  /// Printed right after the name of the transformation, so that a subpass has
+  /// its own statistics.
+  StringRef getSubpassLabel() const {
+    return SubpassLabel;
+  }
+
+  unsigned getSubpassNumber() const {
+    return SubpassNumber;
   }
 
   StringRef getStageName() const {
@@ -520,12 +639,53 @@ public:
   }
 };
 
+/// A counter which increases every time an instruction is created or removed
+/// from its basic block, anywhere in \p M.
+///
+/// This is used for subpasses, when deleted instructions haven't been flushed
+/// yet, so instructions scheduled for deletion are counted too.
+size_t getInstructionChangeCount(SILModule &M) {
+  return (size_t)SILInstruction::getNumCreatedInstructions() +
+         (size_t)SILInstruction::getNumDeletedInstructions() +
+         M.getNumInstructionsScheduledForDeletion();
+}
+
+} // end anonymous namespace
+
+namespace swift {
+
 /// A helper class to represent the module stats as an analysis,
 /// so that it is preserved across multiple passes.
 class OptimizerStatsAnalysis : public SILAnalysis {
   SILModule &M;
   /// The actual cache holding all the statistics.
   std::unique_ptr<AccumulatedOptimizerStats> Cache;
+
+  /// The subpass which is currently running, if any. The debug variables which
+  /// are dropped while it runs are attributed to it instead of to its whole
+  /// pass.
+  struct {
+    /// The function the running subpass is transforming, or null if no subpass
+    /// is running.
+    SILFunction *F = nullptr;
+    /// Identifies the running subpass within its transformation. It is printed
+    /// as a suffix of the transformation name, and has a space prefixed.
+    std::string Label;
+    /// The number of subpasses the transformation ran before this one.
+    unsigned Number = 0;
+    /// The instruction change count (from `getInstructionChangeCount`), for
+    /// the last time the FunctionStats for `F` were changed.
+    size_t ChangeCount = 0;
+  } CurrentSubpass;
+
+  /// Reports the debug variables which \p F lost or which were killed in it
+  /// since its debug variables were last refreshed, attributing them to the
+  /// running subpass.
+  ///
+  /// Debug variables are the only counter tracked per subpass: the other ones
+  /// are aggregated in the module stats, which are only consistent at the
+  /// boundaries of a pass run.
+  void reportSubpassStats(SILFunction *F, TransformationContext &Ctx);
 
   /// Sets of functions changed, deleted or added since the last
   /// computation of statistics. These sets are used to avoid complete
@@ -538,11 +698,7 @@ class OptimizerStatsAnalysis : public SILAnalysis {
 
 public:
   OptimizerStatsAnalysis(SILModule *M)
-      : SILAnalysis(SILAnalysisKind::OptimizerStats), M(*M), Cache(nullptr) {}
-
-  static bool classof(const SILAnalysis *S) {
-    return S->getKind() == SILAnalysisKind::OptimizerStats;
-  }
+      : M(*M), Cache(nullptr) {}
 
   /// Invalidate all information in this analysis.
   virtual void invalidate() override {
@@ -591,9 +747,24 @@ public:
     return Cache->getModuleStat();
   }
 
+  /// Ends the running subpass, if any, and starts a new one, which transforms
+  /// \p F and is identified by \p Label and \p SubpassNumber.
+  void startSubpass(SILFunction *F, StringRef Label, unsigned SubpassNumber,
+                    TransformationContext &Ctx);
+
+  /// Ends the running subpass, if any.
+  ///
+  /// Must be called before the end of a pass run: afterwards the function the
+  /// subpass was running on may be deleted.
+  void endSubpass(TransformationContext &Ctx);
+
   /// Update module stats after running the Transform.
   void updateModuleStats(TransformationContext &Ctx);
 };
+
+} // end namespace swift
+
+namespace {
 
 class NewLineInserter {
   bool isNewline = true;
@@ -601,7 +772,7 @@ class NewLineInserter {
 public:
   NewLineInserter() {}
   StringRef get() {
-    StringRef result =  isNewline ? "\n" : "";
+    StringRef result = isNewline ? "\n" : "";
     isNewline = false;
     return result;
   }
@@ -620,9 +791,12 @@ llvm::raw_ostream &stats_os() {
     // If there is user-defined output file name, use it.
     if (!SILStatsOutputFile.empty()) {
       // Try to open the file.
+      std::string OutputPath = SILStatsOutputFile;
+      if (SILStatsPerProcessOutput)
+        OutputPath += "." + std::to_string(llvm::sys::Process::getProcessId());
       std::error_code EC;
       auto fd_stream = std::make_unique<llvm::raw_fd_ostream>(
-          SILStatsOutputFile, EC, llvm::sys::fs::OpenFlags::OF_Text);
+          OutputPath, EC, llvm::sys::fs::OpenFlags::OF_Text);
       if (!fd_stream->has_error() && !EC) {
         stats_output_stream = {fd_stream.release(),
                                [](llvm::raw_ostream *d) { delete d; }};
@@ -635,6 +809,13 @@ llvm::raw_ostream &stats_os() {
     stats_output_stream = {&llvm::errs(), [](llvm::raw_ostream *d) {}};
   }
   return *stats_output_stream.get();
+}
+
+/// Prints the pass number with the subpass number, if applicable.
+void printPassNumber(TransformationContext &Ctx) {
+  stats_os() << Ctx.getPassNumber();
+  if (!Ctx.getSubpassLabel().empty())
+    stats_os() << "." << Ctx.getSubpassNumber();
 }
 
 /// A helper function to dump the counter value.
@@ -650,9 +831,10 @@ void printCounterValue(StringRef Kind, StringRef CounterName, int CounterValue,
   stats_os() << ", ";
 
   stats_os() << Ctx.getTransformId();
+  stats_os() << Ctx.getSubpassLabel();
   stats_os() << ", ";
 
-  stats_os() << Ctx.getPassNumber();
+  printPassNumber(Ctx);
   stats_os() << ", ";
 
   stats_os() << CounterValue;
@@ -679,9 +861,10 @@ void printCounterChange(StringRef Kind, StringRef CounterName, double Delta,
   stats_os() << ", ";
 
   stats_os() << Ctx.getTransformId();
+  stats_os() << Ctx.getSubpassLabel();
   stats_os() << ", ";
 
-  stats_os() << Ctx.getPassNumber();
+  printPassNumber(Ctx);
   stats_os() << ", ";
 
   llvm::format_provider<double>::format(Delta, stats_os(), "f8");
@@ -732,81 +915,113 @@ bool isFirstTimeData(int Old, int New) {
 /// \p DbgValScope, return false otherwise.
 bool isScopeChildOfOrEqualTo(const SILDebugScope *Scope,
                              const SILDebugScope *DbgValScope) {
-  llvm::DenseSet<const SILDebugScope *> VisitedScope;
   while (Scope != nullptr) {
-    if (VisitedScope.find(Scope) == VisitedScope.end()) {
-      VisitedScope.insert(Scope);
-      if (Scope == DbgValScope) {
-        return true;
-      }
-      if (auto *S = dyn_cast<const SILDebugScope *>(Scope->Parent))
-        Scope = S;
-    } else
-      return false;
-  }
-  return false;
-}
-
-/// Return true if \p InlinedAt is the same as \p DbgValInlinedAt or part of
-/// the InlinedAt chain, return false otherwise.
-bool isInlinedAtChildOfOrEqualTo(const SILDebugScope *InlinedAt,
-                                 const SILDebugScope *DbgValInlinedAt) {
-  if (DbgValInlinedAt == InlinedAt)
-    return true;
-  if (!DbgValInlinedAt)
-    return false;
-  if (!InlinedAt)
-    return false;
-  auto *IA = InlinedAt;
-  while (IA) {
-    if (IA == DbgValInlinedAt)
+    if (Scope == DbgValScope)
       return true;
-    IA = IA->InlinedCallSite;
+    Scope = dyn_cast<const SILDebugScope *>(Scope->Parent);
   }
   return false;
 }
 
-int computeLostVariables(SILFunction *F, FunctionStat &Old, FunctionStat &New) {
-  unsigned LostCount = 0;
-  unsigned PrevLostCount = 0;
-  auto &OldSet = Old.DebugVariables;
-  auto &NewSet = New.DebugVariables;
-  // Find an Instruction that shares the same scope as the dropped debug_value
-  // or has a scope that is the child of the scope of the debug_value, and has
-  // an inlinedAt equal to the inlinedAt of the debug_value or it's inlinedAt
-  // chain contains the inlinedAt of the debug_value, if such an Instruction is
-  // found, debug information is dropped.
-  for (auto &Var : OldSet) {
-    if (NewSet.contains(Var))
-      continue;
-    auto &DbgValScope = std::get<0>(Var);
-    for (auto &BB : *F) {
-      for (auto &I : BB) {
-        if (!I.isDebugInstruction()) {
-          auto DbgLoc = I.getDebugLocation();
-          auto Scope = DbgLoc.getScope();
-          // If the Scope is a child of, or equal to the DbgValScope and is
-          // inlined at the Var's InlinedAt location, return true to signify
-          // that the Var has been dropped.
-          if (isScopeChildOfOrEqualTo(Scope, DbgValScope)) {
-            if (isInlinedAtChildOfOrEqualTo(Scope->InlinedCallSite,
-                                            Old.InlinedAts[Var])) {
-              // Found another instruction in the variable's scope, so there
-              // exists a break point at which the variable could be observed.
-              // Count it as dropped.
-              LostCount++;
-              break;
-            }
-          }
-        }
-      }
-      if (PrevLostCount != LostCount) {
-        PrevLostCount = LostCount;
-        break;
-      }
+/// Return true if the debugger, when stopped at an instruction with scope
+/// \p InstrScope, could observe a variable declared in \p VarScope.
+///
+/// The debugger can see a variable if its scope is in the lexical parent chain
+/// of the current scope, or in the lexical parent chain of any caller frame
+/// in the InlinedCallSite chain. This accounts for the user navigating up
+/// through inlined frames.
+bool isScopeVisibleFromScope(const SILDebugScope *InstrScope,
+                             const SILDebugScope *VarScope) {
+  auto *FrameScope = InstrScope;
+  while (FrameScope) {
+    if (isScopeChildOfOrEqualTo(FrameScope, VarScope))
+      return true;
+    FrameScope = FrameScope->InlinedCallSite;
+  }
+  return false;
+}
+
+/// Return true if an instruction from which \p VarScope is visible
+/// exists in the function. If not, \p VarScope is dead, which means
+/// any variable associated with it can safely be dropped.
+bool functionHasInstructionInScope(SILFunction *F,
+                                   const SILDebugScope *VarScope) {
+  for (auto &BB : *F) {
+    for (auto &I : BB) {
+      if (I.isMetaInstruction() || isa<UnreachableInst>(I))
+        continue;
+      if (isScopeVisibleFromScope(I.getDebugLocation().getScope(), VarScope))
+        return true;
     }
   }
-  return LostCount;
+  return false;
+}
+
+/// The number of debug variables a transformation dropped, per state they fell
+/// to.
+struct DroppedVariables {
+  int Counts[std::size(DroppedStates)] = {};
+
+  int &operator[](DebugVarState state) {
+    ASSERT(state != DebugVarState::Live && "a live variable was not dropped");
+    return Counts[(unsigned)state];
+  }
+};
+
+DroppedVariables computeDroppedVariables(SILFunction *F, FunctionStat &Old,
+                                         FunctionStat &New,
+                                         TransformationContext &Ctx) {
+  // Transparent functions cannot be debugged. By definition, they are
+  // skipped by the debugger, and you cannot place a breakpoint in one.
+  // Dropping variables in those functions is acceptable.
+  if (F->isTransparent())
+    return {};
+
+  // Lost variables are reported whenever variables are tracked.
+  // Degraded variables are only reported if requested.
+  bool ReportDegraded = SILStatsDegradedVariables || SILStatsDumpAll;
+
+  DroppedVariables Dropped;
+  for (auto &[Var, OldState] : Old.DebugVariables) {
+    // A variable is dropped when it describes less than it used to, and is
+    // reported against the state it fell to. One which was already partial is
+    // not reported again, as there is no telling how much more of it was lost.
+    DebugVarState NewState = New.DebugVariables.lookup(Var);
+    if (NewState >= OldState)
+      continue;
+    if (NewState != DebugVarState::Lost && !ReportDegraded)
+      continue;
+    if (!functionHasInstructionInScope(F, std::get<0>(Var)))
+      continue;
+    // Found another instruction in the variable's scope, so there exists a
+    // break point at which the variable could be observed. Count it as
+    // dropped.
+    ++Dropped[NewState];
+    LLVM_DEBUG(
+        unsigned line = 0, col = 0;
+        if (std::get<2>(Var).isValid())
+          std::tie(line, col) =
+              F->getASTContext().SourceMgr.getPresumedLineAndColumnForLoc(
+                  std::get<2>(Var), 0);
+        llvm::dbgs() << Ctx.getStageName() << ": " << Ctx.getTransformId()
+                     << Ctx.getSubpassLabel() << ": "
+                     << getDroppedCounterName(NewState) << ": "
+                     << std::get<1>(Var) << " line " << line << " col " << col
+                     << " in function " << F->getName() << " in scope ";
+        std::get<0>(Var)->print(F->getASTContext().SourceMgr, llvm::dbgs()));
+  }
+  return Dropped;
+}
+
+/// Gathers the statistics of \p F.
+///
+/// The debug reconstruction blocks are canonicalized first: the state of a
+/// debug variable is read off the IR, so an `undef` must have been folded
+/// through the reconstruction before it can be told apart from a value.
+FunctionStat computeFunctionStat(SILFunction *F, TransformationContext &Ctx) {
+  if (SILStatsDegradedVariables)
+    simplifyDebugReconstructionBlocks(&Ctx.getPassManager(), F);
+  return FunctionStat(F);
 }
 
 /// Dump statistics for a SILFunction. It is only used if a user asked to
@@ -855,7 +1070,7 @@ void processFuncStatsChanges(SILFunction *F, FunctionStat &OldStat,
                              TransformationContext &Ctx) {
   processFuncStatHistory(F, NewStat, Ctx);
 
-  if (!SILStatsFunctions && !SILStatsLostVariables && !SILStatsDumpAll)
+  if (!SILStatsFunctions && !shouldTrackDebugVariables() && !SILStatsDumpAll)
     return;
 
   if (OldStat == NewStat)
@@ -869,7 +1084,7 @@ void processFuncStatsChanges(SILFunction *F, FunctionStat &OldStat,
   // Compute deltas.
   double DeltaBlockCount = computeDelta(OldStat.BlockCount, NewStat.BlockCount);
   double DeltaInstCount = computeDelta(OldStat.InstCount, NewStat.InstCount);
-  int LostVariables = computeLostVariables(F, OldStat, NewStat);
+  DroppedVariables Dropped = computeDroppedVariables(F, OldStat, NewStat, Ctx);
 
   NewLineInserter nl;
 
@@ -891,9 +1106,12 @@ void processFuncStatsChanges(SILFunction *F, FunctionStat &OldStat,
                        NewStat.InstCount, Ctx, F->getName());
   }
 
-  if ((SILStatsDumpAll || SILStatsLostVariables) && LostVariables) {
-    stats_os() << nl.get();
-    printCounterValue("function", "lostvars", LostVariables, F->getName(), Ctx);
+  for (DebugVarState State : DroppedStates) {
+    if (int Count = Dropped[State]) {
+      stats_os() << nl.get();
+      printCounterValue("function", getDroppedCounterName(State), Count,
+                        F->getName(), Ctx);
+    }
   }
 }
 
@@ -1002,6 +1220,8 @@ void processModuleStatsChanges(ModuleStat &OldStat, ModuleStat &NewStat,
   }
 }
 
+} // end anonymous namespace
+
 /// Update the stats for a module after a SIL transform has been performed.
 void OptimizerStatsAnalysis::updateModuleStats(TransformationContext &Ctx) {
   assert(&getModule() == &Ctx.getModule());
@@ -1016,7 +1236,7 @@ void OptimizerStatsAnalysis::updateModuleStats(TransformationContext &Ctx) {
     // Iterate over all functions in the module and compute the stats.
     for (auto &F : M) {
       auto &FuncStat = getFunctionStat(&F);
-      FunctionStat NewFuncStat(&F);
+      FunctionStat NewFuncStat = computeFunctionStat(&F, Ctx);
       processFuncStatHistory(&F, NewFuncStat, Ctx);
       // Update module stats.
       NewModStat.addFunctionStat(NewFuncStat);
@@ -1045,7 +1265,7 @@ void OptimizerStatsAnalysis::updateModuleStats(TransformationContext &Ctx) {
       InvalidatedFuncs.pop_back();
       auto &FuncStat = getFunctionStat(F);
       auto &OldFuncStat = FuncStat;
-      FunctionStat NewFuncStat(F, true);
+      FunctionStat NewFuncStat = computeFunctionStat(F, Ctx);
       processFuncStatsChanges(F, OldFuncStat, NewFuncStat, Ctx);
       NewModStat.subFunctionStat(OldFuncStat);
       NewModStat.addFunctionStat(NewFuncStat);
@@ -1070,7 +1290,7 @@ void OptimizerStatsAnalysis::updateModuleStats(TransformationContext &Ctx) {
       AddedFuncs.pop_back();
       auto &FuncStat = getFunctionStat(F);
       FunctionStat OldFuncStat;
-      FunctionStat NewFuncStat(F, true);
+      FunctionStat NewFuncStat = computeFunctionStat(F, Ctx);
       processFuncStatsChanges(F, OldFuncStat, NewFuncStat, Ctx);
       NewModStat.addFunctionStat(NewFuncStat);
       FuncStat = std::move(NewFuncStat);
@@ -1079,7 +1299,10 @@ void OptimizerStatsAnalysis::updateModuleStats(TransformationContext &Ctx) {
 
   // Then collect some more general statistics, which do not require
   // any scanning of SILFunctions or the like.
-  NewModStat.addMemoryStat();
+  if (SILStatsModules || SILStatsDumpAll) {
+    // This is a slow operation, so only compute it when requested.
+    NewModStat.addMemoryStat();
+  }
   NewModStat.addCreatedAndDeletedInstructionsStat();
 
   // Process updates.
@@ -1089,14 +1312,72 @@ void OptimizerStatsAnalysis::updateModuleStats(TransformationContext &Ctx) {
   ModStat = NewModStat;
 }
 
-FunctionStat::FunctionStat(SILFunction *F, bool NewFunc) : NewFunc(NewFunc) {
-  InstCountVisitor V(InstCounts, VarNames, DebugVariables, InlinedAts, NewFunc);
+namespace {
+
+FunctionStat::FunctionStat(SILFunction *F) {
+  InstCountVisitor V(InstCounts, VarNames, DebugVariables);
   V.visitSILFunction(F);
   BlockCount = V.getBlockCount();
   InstCount = V.getInstCount();
 }
 
 } // end anonymous namespace
+
+void OptimizerStatsAnalysis::reportSubpassStats(SILFunction *F,
+                                                TransformationContext &Ctx) {
+  FunctionStat &Stat = getFunctionStat(F);
+  // Transparent functions cannot be debugged, so dropping their variables is
+  // acceptable.
+  if (F->isTransparent())
+    return;
+  // Skip all computations if nothing changed during the subpass. Analyses are
+  // only invalidated once a pass ends, so invalidation cannot be used to
+  // detect this.
+  size_t ChangeCount = getInstructionChangeCount(F->getModule());
+  if (CurrentSubpass.ChangeCount == ChangeCount)
+    return;
+
+  FunctionStat NewStat = computeFunctionStat(F, Ctx);
+  // Report the statistics against the current subpass, not the new one.
+  TransformationContext SubpassCtx = Ctx;
+  SubpassCtx.setSubpass(CurrentSubpass.Label, CurrentSubpass.Number);
+  DroppedVariables Dropped =
+      computeDroppedVariables(F, Stat, NewStat, SubpassCtx);
+  for (DebugVarState State : DroppedStates) {
+    if (int Count = Dropped[State])
+      printCounterValue("function", getDroppedCounterName(State), Count,
+                        F->getName(), SubpassCtx);
+  }
+
+  // Only update the debug variables statistics.
+  Stat.VarNames = std::move(NewStat.VarNames);
+  Stat.DebugVariables = std::move(NewStat.DebugVariables);
+  // Re-read the count, as canonicalizing the debug reconstruction blocks
+  // changes instructions too.
+  CurrentSubpass.ChangeCount = getInstructionChangeCount(F->getModule());
+}
+
+void OptimizerStatsAnalysis::startSubpass(SILFunction *F, StringRef Label,
+                                          unsigned SubpassNumber,
+                                          TransformationContext &Ctx) {
+  // If the new subpass is on a different function, end the old subpass.
+  if (CurrentSubpass.F != F)
+    endSubpass(Ctx);
+  // Then, report on the new function, attributing any change to the previous
+  // subpass, or to the pass itself when there was none or if it was ended.
+  reportSubpassStats(F, Ctx);
+  // Keeping the change count allows us to not recompute statistics if nothing
+  // changes between subpasses.
+  CurrentSubpass = {F, " " + Label.str(), SubpassNumber,
+                    CurrentSubpass.ChangeCount};
+}
+
+void OptimizerStatsAnalysis::endSubpass(TransformationContext &Ctx) {
+  if (!CurrentSubpass.F)
+    return;
+  reportSubpassStats(CurrentSubpass.F, Ctx);
+  CurrentSubpass = {};
+}
 
 /// Updates SILModule stats after finishing executing the
 /// transform \p Transform.
@@ -1108,12 +1389,27 @@ void swift::updateSILModuleStatsAfterTransform(SILModule &M,
                                                SILTransform *Transform,
                                                SILPassManager &PM,
                                                int PassNumber, int Duration) {
-  if (!SILStatsModules && !SILStatsFunctions && !SILStatsLostVariables
+  if (!SILStatsModules && !SILStatsFunctions && !shouldTrackDebugVariables()
       && !SILStatsDumpAll)
     return;
   TransformationContext Ctx(M, PM, Transform, PassNumber, Duration);
   OptimizerStatsAnalysis *Stats = PM.getAnalysis<OptimizerStatsAnalysis>();
+  Stats->endSubpass(Ctx);
   Stats->updateModuleStats(Ctx);
+}
+
+void swift::updateSILModuleStatsBeforeSubpass(SILFunction *F, StringRef Label,
+                                              SILTransform *Transform,
+                                              SILPassManager &PM,
+                                              int PassNumber,
+                                              unsigned SubpassNumber) {
+  // Debug variables are the only statistics supported for subpasses.
+  if (!shouldTrackDebugVariables() || !F || Label.empty())
+    return;
+  TransformationContext Ctx(F->getModule(), PM, Transform, PassNumber,
+                            /*Duration=*/0);
+  OptimizerStatsAnalysis *Stats = PM.getAnalysis<OptimizerStatsAnalysis>();
+  Stats->startSubpass(F, Label, SubpassNumber, Ctx);
 }
 
 // This is just a hook for possible extensions in the future.

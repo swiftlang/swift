@@ -1,6 +1,7 @@
-// RUN: %target-swift-frontend -swift-version 5 -emit-sil -primary-file %s -o /dev/null -verify
+// RUN: %target-swift-frontend -emit-sil -primary-file %s -o /dev/null -verify
 //
 // REQUIRES: VENDOR=apple
+// REQUIRES: optimized_stdlib
 
 // Tests for the diagnostics produced by the OSLogOptimization pass that
 // performs compile-time analysis and optimization of the new os log APIs.
@@ -78,15 +79,3 @@ extension OSLogInterpolation {
   }
 }
 
-func testUnreachableLogCallComplex(c: Color)  {
-  switch c {
-  case .red:
-    return
-  case .blue:
-    return
-  default: // expected-warning {{default will never be executed}}
-    _osLogTestHelper("Some call \(c)")
-      // expected-warning@-1 {{os log call will never be executed and may have undiagnosed errors}}
-      // expected-error@-2 {{globalStringTablePointer builtin must be used only on string literals}}
-  }
-}

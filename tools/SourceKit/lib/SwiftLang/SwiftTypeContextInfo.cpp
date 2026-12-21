@@ -12,9 +12,6 @@
 
 #include "SwiftASTManager.h"
 #include "SwiftLangSupport.h"
-#include "SwiftEditorDiagConsumer.h"
-#include "swift/Frontend/Frontend.h"
-#include "swift/Frontend/PrintingDiagnosticConsumer.h"
 #include "swift/IDE/TypeContextInfo.h"
 #include "swift/IDETool/IDEInspectionInstance.h"
 #include "clang/AST/ASTContext.h"
@@ -147,8 +144,7 @@ void SwiftLangSupport::getExpressionContextInfo(
   }
 
   performWithParamsToCompletionLikeOperation(
-      UnresolvedInputFile, Offset, /*InsertCodeCompletionToken=*/true, Args,
-      fileSystem, CancellationToken,
+      UnresolvedInputFile, Offset, Args, fileSystem, CancellationToken,
       [&](CancellableResult<CompletionLikeOperationParams> ParamsResult) {
         ParamsResult.mapAsync<TypeContextInfoResult>(
             [&](auto &CIParams, auto DeliverTransformed) {

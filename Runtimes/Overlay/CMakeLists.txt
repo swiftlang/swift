@@ -14,14 +14,18 @@ list(APPEND CMAKE_MODULE_PATH
   "${CMAKE_SOURCE_DIR}/cmake/modules"
   "${CMAKE_SOURCE_DIR}/../cmake/modules")
 
-if(POLICY CMP0157 AND CMAKE_Swift_COMPILER_USE_OLD_DRIVER)
-  cmake_policy(SET CMP0157 OLD)
-endif()
-
 include(SwiftProjectVersion)
 project(SwiftOverlay
   LANGUAGES C CXX Swift
   VERSION ${SWIFT_RUNTIME_VERSION})
+
+# FIXME(compnerd) add a compatibility shim for WASI on older CMake releases.
+if(CMAKE_VERSION VERSION_LESS 3.31)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Generic" AND CMAKE_SYSTEM_PROCESSOR MATCHES "wasm32")
+    set(CMAKE_SYSTEM_NAME WASI)
+    set(WASI 1)
+  endif()
+endif()
 
 set(CMAKE_Swift_LANGUAGE_VERSION 5)
 
@@ -45,6 +49,7 @@ include(EmitSwiftInterface)
 include(InstallSwiftInterface)
 include(PlatformInfo)
 include(ResourceEmbedding)
+include(FramePointers)
 
 include("${${PROJECT_NAME}_VENDOR_MODULE_DIR}/Settings.cmake" OPTIONAL)
 
@@ -59,11 +64,20 @@ option(SwiftOverlay_ENABLE_LIBRARY_EVOLUTION "Generate ABI resilient runtime lib
   ${SwiftCore_ENABLE_LIBRARY_EVOLUTION})
 option(SwiftOverlay_ENABLE_BACKDEPLOYMENT_SUPPORT "Add symbols for runtime backdeployment"
   ${SwiftCore_ENABLE_BACKDEPLOYMENT_SUPPORT})
-option(${PROJECT_NAME}_ENABLE_DIRECT_RETAIN_RELEASE "Use direct retain release in overlays"
-  ${SwiftCore_ENABLE_DIRECT_RETAIN_RELEASE})
 
 add_compile_definitions(
   $<$<BOOL:${SwiftOverlay_ENABLE_BACKDEPLOYMENT_SUPPORT}>:SWIFT_STDLIB_SUPPORT_BACK_DEPLOYMENT>)
+
+if(WASI)
+  add_compile_definitions(
+    $<$<COMPILE_LANGUAGE:C,CXX>:_WASI_EMULATED_MMAN>
+    $<$<COMPILE_LANGUAGE:C,CXX>:_WASI_EMULATED_PROCESS_CLOCKS>
+    $<$<COMPILE_LANGUAGE:C,CXX>:_WASI_EMULATED_SIGNAL>)
+  add_compile_options(
+    "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xcc -D_WASI_EMULATED_MMAN>"
+    "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xcc -D_WASI_EMULATED_PROCESS_CLOCKS>"
+    "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xcc -D_WASI_EMULATED_SIGNAL>")
+endif()
 
 add_compile_options(
   $<$<COMPILE_LANGUAGE:Swift>:-nostdlibimport>
@@ -76,10 +90,7 @@ add_compile_options(
   "$<$<AND:$<BOOL:${${PROJECT_NAME}_ENABLE_LIBRARY_EVOLUTION}>,$<COMPILE_LANGUAGE:Swift>>:-enable-library-evolution>"
   "$<$<AND:$<BOOL:${${PROJECT_NAME}_ENABLE_PRESPECIALIZATION}>,$<COMPILE_LANGUAGE:Swift>>:SHELL:-Xfrontend -prespecialize-generic-metadata>")
 
-if(${PROJECT_NAME}_ENABLE_DIRECT_RETAIN_RELEASE)
-  find_package(SwiftSwiftDirectRuntime REQUIRED)
-  add_compile_options("$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xfrontend -enable-direct-retain-release>")
-endif()
+find_package(SwiftSwiftDirectRuntime)
 
 include(ExperimentalFeatures)
 
@@ -107,9 +118,10 @@ if(ANDROID)
   add_subdirectory(Android)
 elseif(WIN32)
   add_subdirectory(Windows)
+elseif(WASI)
+  add_subdirectory(WASI)
 elseif(LINUX)
-  defaulted_set(SwiftOverlay_LINUX_LIBC STRING "Select Linux libc flavor. Options are: glibc")
-  add_subdirectory("Linux/${SwiftOverlay_LINUX_LIBC}")
+  add_subdirectory(Linux)
 endif()
 
 if(SwiftOverlay_ENABLE_CXX_INTEROP)

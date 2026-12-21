@@ -1,6 +1,7 @@
 // RUN: %empty-directory(%t/cache)
-// RUN: %target-run-simple-swift(-module-cache-path %t/cache)
+// RUN: %target-run-simple-swift(-module-cache-path %t/cache) | %FileCheck %s
 // REQUIRES: executable_test
+// REQUIRES: OS=macosx || OS=ios
 
 // NSButtonType (from AppKit) and UIViewAnimationCurve (from UIKit) both have
 // private enumerators, so we preserve their values through raw value
@@ -18,7 +19,7 @@ print(NSButton.ButtonType(rawValue: 20721)!.rawValue)
 #if os(iOS)
 import UIKit
 
-print(UIViewAnimationCurve(rawValue: 20721)!.rawValue)
+print(UIView.AnimationCurve(rawValue: 20721)!.rawValue)
 #endif
 
 // CHECK: 20721

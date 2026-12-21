@@ -10,7 +10,7 @@
 //
 //===----------------------------------------------------------------------===//
 
-#if !$Embedded && !os(WASI)
+#if !$Embedded && !os(WASI) && !os(Emscripten)
 
 import Swift
 
@@ -44,10 +44,6 @@ class DispatchMainExecutor: RunLoopExecutor, SchedulingExecutor,
     fatalError("DispatchMainExecutor cannot be stopped")
   }
 
-  var asScheduling: (any SchedulingExecutor)? {
-    return self
-  }
-
   public func enqueue<C: Clock>(_ job: consuming ExecutorJob,
                                 at instant: C.Instant,
                                 tolerance: C.Duration? = nil,
@@ -63,8 +59,6 @@ extension DispatchMainExecutor: SerialExecutor {
   public func enqueue(_ job: consuming ExecutorJob) {
     _dispatchEnqueueMain(UnownedJob(job))
   }
-
-  public var isMainExecutor: Bool { true }
 
   public func checkIsolated() {
     _dispatchAssertMainQueue()
@@ -86,12 +80,6 @@ class DispatchGlobalTaskExecutor: TaskExecutor, SchedulingExecutor,
     _dispatchEnqueueGlobal(UnownedJob(job))
   }
 
-  public var isMainExecutor: Bool { false }
-
-  var asScheduling: (any SchedulingExecutor)? {
-    return self
-  }
-
   public func enqueue<C: Clock>(_ job: consuming ExecutorJob,
                                 at instant: C.Instant,
                                 tolerance: C.Duration? = nil,
@@ -110,20 +98,13 @@ enum DispatchClockID: CInt {
   case walltime = 3
 }
 
-fileprivate func clamp(_ components: (seconds: Int64, attoseconds: Int64))
-  -> (seconds: Int64, attoseconds: Int64) {
-  if components.seconds < 0
-       || components.seconds == 0 && components.attoseconds < 0 {
-    return (seconds: 0, attoseconds: 0)
-  }
-  return (seconds: components.seconds, attoseconds: components.attoseconds)
-}
-
 fileprivate func delay(from duration: Swift.Duration) -> (
   seconds: Int64, nanoseconds: Int64
 ) {
-  let (seconds, attoseconds) = clamp(duration.components)
-  let nanoseconds = attoseconds / 1_000_000_000
+  let (seconds, nanoseconds) = duration._saturatedSecondsAndNanoseconds
+  if seconds < 0 || seconds == 0 && nanoseconds < 0 {
+    return (seconds: 0, nanoseconds: 0)
+  }
   return (seconds: seconds, nanoseconds: nanoseconds)
 }
 
@@ -139,10 +120,8 @@ fileprivate func timestamp<C: Clock>(for instant: C.Instant, clock: C)
 
 fileprivate func durationComponents<C: Clock>(for duration: C.Duration, clock: C)
   -> (seconds: Int64, nanoseconds: Int64) {
-  if let continuousClock = clock as? ContinuousClock {
-    return continuousClock.durationComponents(for: duration as! ContinuousClock.Duration)
-  } else if let suspendingClock = clock as? SuspendingClock {
-    return suspendingClock.durationComponents(for: duration as! SuspendingClock.Duration)
+  if clock is ContinuousClock || clock is SuspendingClock {
+    return (duration as! Swift.Duration)._saturatedSecondsAndNanoseconds
   }
   // This shouldn't be reachable
   fatalError("unknown clock in Dispatch Executor")
@@ -162,8 +141,7 @@ fileprivate func _dispatchEnqueue<C: Clock, E: Executor>(
 
   guard let (clockID, seconds, nanoseconds) = timestamp(for: instant,
                                                         clock: clock) else {
-    clock.enqueue(job, on: executor, at: instant, tolerance: tolerance)
-    return
+    fatalError("Sorry, cannot schedule on an unknown clock")
   }
 
   let tolSec: Int64, tolNanosec: Int64
@@ -182,4 +160,4 @@ fileprivate func _dispatchEnqueue<C: Clock, E: Executor>(
                                UnownedJob(job))
 }
 
-#endif // !$Embedded && !os(WASI)
+#endif // !$Embedded && !os(WASI) && !os(Emscripten)

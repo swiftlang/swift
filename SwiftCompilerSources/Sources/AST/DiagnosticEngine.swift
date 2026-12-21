@@ -33,6 +33,16 @@ extension Int: DiagnosticArgument {
     fn(BridgedDiagnosticArgument(self))
   }
 }
+extension Identifier: DiagnosticArgument {
+  public func _withBridgedDiagnosticArgument(_ fn: (BridgedDiagnosticArgument) -> Void) {
+    fn(BridgedDiagnosticArgument(self))
+  }
+}
+extension ValueDecl: DiagnosticArgument {
+  public func _withBridgedDiagnosticArgument(_ fn: (BridgedDiagnosticArgument) -> Void) {
+    fn(bridged.Value_asDiagnosticArgument())
+  }
+}
 extension Type: DiagnosticArgument {
   public func _withBridgedDiagnosticArgument(_ fn: (BridgedDiagnosticArgument) -> Void) {
     fn(bridged.asDiagnosticArgument())
@@ -44,7 +54,7 @@ public struct DiagnosticFixIt {
   let byteLength: Int
   let text: String
 
-  init(start: SourceLoc, byteLength: Int, replacement text: String) {
+  public init(start: SourceLoc, byteLength: Int, replacement text: String) {
     self.start = start
     self.byteLength = byteLength
     self.text = text
@@ -73,11 +83,16 @@ public struct DiagnosticEngine {
     self.bridged = BridgedDiagnosticEngine(raw: raw)
   }
 
+  /// Emits a diagnostic.
+  ///
+  /// If `warnUntilLanguageMode` is not `.none`, the diagnostic is limited to a warning in language
+  /// modes before it, like `InFlightDiagnostic::warnUntilLanguageMode` in C++.
   public func diagnose(_ id: DiagID,
                        _ args: [DiagnosticArgument],
                        at position: SourceLoc?,
                        highlight: CharSourceRange? = nil,
-                       fixIts: [DiagnosticFixIt] = []) {
+                       fixIts: [DiagnosticFixIt] = [],
+                       warnUntilLanguageMode: BridgedLanguageMode = .none) {
     let bridgedSourceLoc = position.bridgedLocation
     let highlightStart: swift.SourceLoc
     let highlightLength: UInt32
@@ -102,7 +117,8 @@ public struct DiagnosticEngine {
           bridged.diagnose(at: bridgedSourceLoc, id, bridgedArgsRef,
                            highlightAt: highlightStart,
                            highlightLength: highlightLength,
-                           fixIts: bridgedFixItsRef)
+                           fixIts: bridgedFixItsRef,
+                           warnUntilLanguageMode: warnUntilLanguageMode)
         }
       }
     }
@@ -134,22 +150,27 @@ public struct DiagnosticEngine {
     arguments args: [DiagnosticArgument],
     at position: SourceLoc?,
     highlight: CharSourceRange? = nil,
-    fixIts: [DiagnosticFixIt] = []
+    fixIts: [DiagnosticFixIt] = [],
+    warnUntilLanguageMode: BridgedLanguageMode = .none
   ) {
-    diagnose(id, args, at: position, highlight: highlight, fixIts: fixIts)
+    diagnose(id, args, at: position, highlight: highlight, fixIts: fixIts,
+             warnUntilLanguageMode: warnUntilLanguageMode)
   }
 
   public func diagnose(_ id: DiagID,
                        _ args: DiagnosticArgument...,
                        at position: SourceLoc?,
                        highlight: CharSourceRange? = nil,
-                       fixIts: DiagnosticFixIt...) {
-    diagnose(id, args, at: position, highlight: highlight, fixIts: fixIts)
+                       fixIts: DiagnosticFixIt...,
+                       warnUntilLanguageMode: BridgedLanguageMode = .none) {
+    diagnose(id, args, at: position, highlight: highlight, fixIts: fixIts,
+             warnUntilLanguageMode: warnUntilLanguageMode)
   }
 
   public func diagnose<SourceLocation: ProvidingSourceLocation>(_ diagnostic: Diagnostic<SourceLocation>) {
     let loc = diagnostic.location.getSourceLocation(diagnosticEngine: self)
-    diagnose(diagnostic.id, diagnostic.arguments, at: loc)
+    diagnose(diagnostic.id, diagnostic.arguments, at: loc,
+             warnUntilLanguageMode: diagnostic.warnUntilLanguageMode)
   }
 
   /// Loads the file at `path` and returns a `SourceLoc` pointing to `line` and `column` in the file.
@@ -173,14 +194,18 @@ public struct Diagnostic<SourceLocation: ProvidingSourceLocation> : Error {
   public let id: DiagID
   public let arguments: [DiagnosticArgument]
   public let location: SourceLocation
+  public let warnUntilLanguageMode: BridgedLanguageMode
 
-  public init(_ id: DiagID, _ arguments: DiagnosticArgument..., at location: SourceLocation) {
-    self.init(id, arguments, at: location)
+  public init(_ id: DiagID, _ arguments: DiagnosticArgument..., at location: SourceLocation,
+              warnUntilLanguageMode: BridgedLanguageMode = .none) {
+    self.init(id, arguments, at: location, warnUntilLanguageMode: warnUntilLanguageMode)
   }
 
-  public init(_ id: DiagID, _ arguments: [DiagnosticArgument], at location: SourceLocation) {
+  public init(_ id: DiagID, _ arguments: [DiagnosticArgument], at location: SourceLocation,
+              warnUntilLanguageMode: BridgedLanguageMode = .none) {
     self.id = id
     self.arguments = arguments
     self.location = location
+    self.warnUntilLanguageMode = warnUntilLanguageMode
   }
 }

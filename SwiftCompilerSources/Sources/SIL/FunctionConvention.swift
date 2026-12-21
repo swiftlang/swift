@@ -36,9 +36,17 @@ public struct FunctionConvention : CustomStringConvertible {
     self.hasLoweredAddresses = hasLoweredAddresses
   }
 
-  /// All results including the error.
-  public var results: Results {
+  /// All results including the error. Most callers want `formalResults`;
+  /// reach for this only when the error result should be processed alongside
+  /// the formal ones.
+  public var resultsWithError: Results {
     Results(bridged: SILFunctionType_getResultsWithError(functionType.bridged),
+      hasLoweredAddresses: hasLoweredAddresses)
+  }
+
+  /// The formal results, excluding the error result.
+  public var formalResults: Results {
+    Results(bridged: SILFunctionType_getResults(functionType.bridged),
       hasLoweredAddresses: hasLoweredAddresses)
   }
 
@@ -46,6 +54,16 @@ public struct FunctionConvention : CustomStringConvertible {
     return ResultInfo(
       bridged: SILFunctionType_getErrorResult(functionType.bridged),
       hasLoweredAddresses: hasLoweredAddresses)
+  }
+
+  /// True if there is an error result which can never hold a value, e.g. `Never`, so that the
+  /// function cannot actually throw.
+  public func hasUninhabitedErrorResult(in function: Function) -> Bool {
+    guard let errorResult else {
+      return false
+    }
+    let errorType = errorResult.getReturnValueType(ofFunctionType: functionType, in: function)
+    return errorType.isStructurallyUninhabited(in: function)
   }
 
   /// Number of indirect results including the error.
@@ -57,9 +75,17 @@ public struct FunctionConvention : CustomStringConvertible {
     : SILFunctionType_getNumPackResults(functionType.bridged)
   }
 
+  /// Number of results returned directly, excluding the error.
+  /// Matches SILFunctionConventions::getNumDirectSILResults.
+  public var directSILResultCount: Int {
+    return hasLoweredAddresses
+    ? SILFunctionType_getNumDirectFormalResults(functionType.bridged)
+    : formalResults.count - SILFunctionType_getNumPackResults(functionType.bridged)
+  }
+
   /// Returns the indirect result - including the error - at `index`.
   public func indirectSILResult(at index: Int) -> ResultInfo {
-    let indirectResults = results.lazy.filter {
+    let indirectResults = resultsWithError.lazy.filter {
       hasLoweredAddresses ? $0.isSILIndirect : $0.convention == .pack
     }
     // Note that subscripting a LazyFilterCollection (with the base index, e.g. `Int`) does not work
@@ -99,23 +125,33 @@ public struct FunctionConvention : CustomStringConvertible {
   }
 
   public var hasGuaranteedResult: Bool {
-    if results.count != 1 {
+    if resultsWithError.count != 1 {
       return false
     }
     if hasLoweredAddresses {
-      return results[0].convention == .guaranteed
+      return resultsWithError[0].convention == .guaranteed
     }
-    return results[0].convention == .guaranteed || results[0].convention == .guaranteedAddress
+    return resultsWithError[0].convention == .guaranteed || resultsWithError[0].convention == .guaranteedAddress
+  }
+
+  public var hasGuaranteedAddressResult: Bool {
+    if resultsWithError.count != 1 {
+      return false
+    }
+    if hasLoweredAddresses {
+      return resultsWithError[0].convention == .guaranteedAddress
+    }
+    return false
   }
 
   public var hasAddressResult: Bool {
-    if results.count != 1 {
+    if resultsWithError.count != 1 {
       return false
     }
     if hasLoweredAddresses {
-      return results[0].convention == .guaranteedAddress || results[0].convention == .inout
+      return resultsWithError[0].convention == .guaranteedAddress || resultsWithError[0].convention == .inout
     }
-    return results[0].convention == .inout
+    return resultsWithError[0].convention == .inout
   }
 
   public var description: String {
@@ -126,7 +162,7 @@ public struct FunctionConvention : CustomStringConvertible {
         str += "\n lifetime: \(deps)"
       }
     }
-    results.forEach { str += "\n   result: " + $0.description }
+    resultsWithError.forEach { str += "\n   result: " + $0.description }
     if let deps = resultDependencies {
       str += "\n lifetime: \(deps)"
     }
@@ -176,8 +212,19 @@ public struct ResultInfo : CustomStringConvertible {
     convention.description + ": " + type.description
   }
 
-  public func getReturnValueType(function: Function) -> CanonicalType {
-    CanonicalType(bridged: self._bridged.getReturnValueType(function.bridged))
+  /// The type of the value returned for this result. Unlike `type`, which is the unsubstituted
+  /// interface type, this has the pattern substitutions of `functionType` applied. For example, for
+  ///   `@substituted <τ_0_0, τ_0_1> () -> (@out τ_0_0, @error_indirect τ_0_1) for <Int, Never>`
+  /// the error result's `type` is `τ_0_1` whereas its return value type is `Never`.
+  ///
+  /// `functionType` must be the function type this result belongs to.
+  public func getReturnValueType(ofFunctionType functionType: CanonicalType,
+                                 in function: Function) -> CanonicalType {
+    CanonicalType(bridged: self._bridged.getReturnValueType(functionType.bridged, function.bridged))
+  }
+
+  public func getReturnValueType(of function: Function) -> CanonicalType {
+    return getReturnValueType(ofFunctionType: function.convention.functionType, in: function)
   }
 }
 
@@ -349,6 +396,7 @@ extension FunctionConvention {
     let bridged: BridgedLifetimeDependenceInfo
     let paramCount: Int
     let hasSelfParam: Bool
+    let hasCaptures: Bool
 
     init(bridged: BridgedLifetimeDependenceInfo, parameterCount: Int,
          hasSelfParameter: Bool) {
@@ -356,6 +404,7 @@ extension FunctionConvention {
       self.bridged = bridged
       self.paramCount = parameterCount
       self.hasSelfParam = hasSelfParameter
+      self.hasCaptures = bridged.hasCaptures
     }
 
     public var startIndex: Int { 0 }
@@ -386,8 +435,10 @@ extension FunctionConvention {
     }
 
     public var description: String {
-      String(taking: bridged.getDebugDescription()) +
-        "\nparamCount: \(paramCount) self: \(hasSelfParam)"
+      String(taking: bridged.getDebugDescription()) + """
+        paramCount: \(paramCount) self: \(hasSelfParam) \
+        hasCaptures: \(hasCaptures)
+        """
     }
   }
 }

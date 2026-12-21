@@ -4,7 +4,7 @@
 
 import has_ambiguities
 
-maybeTrans(0) // expected-error{{ambiguous use of 'maybeTrans'}}
+maybeTrans(0)
 // CHECK: ambiguous use of 'maybeTrans'
 // CHECK: maybeTrans(0)
 // CHECK: found this candidate

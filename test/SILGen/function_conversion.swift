@@ -1,4 +1,4 @@
-
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values -module-name function_conversion -primary-file %s
 // RUN: %target-swift-emit-silgen -Xllvm -sil-print-types -module-name function_conversion -primary-file %s | %FileCheck %s
 // RUN: %target-swift-emit-ir -module-name function_conversion -primary-file %s
 
@@ -424,6 +424,7 @@ func convTupleScalarOpaque<T>(_ f: @escaping (T...) -> ()) -> ((_ args: T...) ->
 // CHECK:           [[FN:%.*]] = copy_value [[ARG]]
 // CHECK:           [[THUNK_FN:%.*]] = function_ref @$sS3iIegydd_S2i_SitSgIegyd_TR
 // CHECK-NEXT:      [[THUNK:%.*]] = partial_apply [callee_guaranteed] [[THUNK_FN]]([[FN]])
+// CHECK-NEXT: end_formal_scope
 // CHECK-NEXT:      return [[THUNK]]
 // CHECK-NEXT: } // end sil function '$s19function_conversion25convTupleToOptionalDirectySi_SitSgSicSi_SitSicF'
 
@@ -447,6 +448,7 @@ func convTupleToOptionalDirect(_ f: @escaping (Int) -> (Int, Int)) -> (Int) -> (
 // CHECK:          [[THUNK_FN:%.*]] = function_ref @$sxxxIegnrr_xx_xtSgIegnr_lTR
 // CHECK-NEXT:     [[THUNK:%.*]] = partial_apply [callee_guaranteed] [[THUNK_FN]]<T>([[FN_CONV]])
 // CHECK-NEXT:     [[THUNK_CONV:%.*]] = convert_function [[THUNK]]
+// CHECK-NEXT: end_formal_scope
 // CHECK-NEXT:     return [[THUNK_CONV]]
 // CHECK-NEXT: } // end sil function '$s19function_conversion27convTupleToOptionalIndirectyx_xtSgxcx_xtxclF'
 
@@ -466,23 +468,34 @@ func convTupleToOptionalIndirect<T>(_ f: @escaping (T) -> (T, T)) -> (T) -> (T, 
 
 // ==== Make sure we support AnyHashable erasure
 
-// CHECK-LABEL: sil hidden [ossa] @$s19function_conversion15convAnyHashable1tyx_tSHRzlF
-// CHECK:         function_ref @$s19function_conversion15convAnyHashable1tyx_tSHRzlFSbs0dE0V_AEtcfU_
-// CHECK:         function_ref @$ss11AnyHashableVABSbIegnnd_xxSbIegnnd_SHRzlTR
-
-// CHECK-LABEL: sil shared [transparent] [serialized] [reabstraction_thunk] [ossa] @$ss11AnyHashableVABSbIegnnd_xxSbIegnnd_SHRzlTR : $@convention(thin) <T where T : Hashable> (@in_guaranteed T, @in_guaranteed T, @guaranteed @callee_guaranteed (@in_guaranteed AnyHashable, @in_guaranteed AnyHashable) -> Bool) -> Bool
-// CHECK:         alloc_stack $AnyHashable
-// CHECK:         function_ref @$ss21_convertToAnyHashableys0cD0VxSHRzlF
-// CHECK:         apply {{.*}}<T>
-// CHECK:         alloc_stack $AnyHashable
-// CHECK:         function_ref @$ss21_convertToAnyHashableys0cD0VxSHRzlF
-// CHECK:         apply {{.*}}<T>
+// CHECK-LABEL: sil hidden [ossa] @$s19function_conversion15convAnyHashable2fnyxyc_tSHRzlF : $@convention(thin) <T where T : Hashable> (@guaranteed @callee_guaranteed @substituted <τ_0_0> () -> @out τ_0_0 for <T>) -> () {
+// CHECK:         function_ref @$sxIegr_s11AnyHashableVIegr_SHRzlTR : $@convention(thin) <τ_0_0 where τ_0_0 : Hashable> (@guaranteed @callee_guaranteed () -> @out τ_0_0) -> @out AnyHashable
 // CHECK:         return
 
-func convAnyHashable<T : Hashable>(t: T) {
-  let fn: (T, T) -> Bool = {
-    (x: AnyHashable, y: AnyHashable) in x == y
-  }
+// CHECK-LABEL: sil shared [transparent] [serialized] [reabstraction_thunk] [ossa] @$sxIegr_s11AnyHashableVIegr_SHRzlTR : $@convention(thin) <T where T : Hashable> (@guaranteed @callee_guaranteed () -> @out T) -> @out AnyHashable
+// CHECK:         function_ref @$ss21_convertToAnyHashableys0cD0VxSHRzlF : $@convention(thin) <τ_0_0 where τ_0_0 : Hashable> (@in_guaranteed τ_0_0) -> @out AnyHashable
+// CHECK:         return
+
+func convAnyHashable<T : Hashable>(fn: @escaping () -> T) {
+  let fn: () -> AnyHashable = fn
+}
+
+func convAnyHashableLoadable(fn: @escaping () -> Int) {
+  let fn: () -> AnyHashable = fn
+}
+
+// CHECK-LABEL: sil hidden [ossa] @$s19function_conversion23convAnyHashableOptional2fnyxSgyc_tSHRzlF : $@convention(thin) <T where T : Hashable> (@guaranteed @callee_guaranteed @substituted <τ_0_0> () -> @out Optional<τ_0_0> for <T>) -> () {
+// CHECK:         function_ref @$sxSgIegr_s11AnyHashableVIegr_SHRzlTR : $@convention(thin) <τ_0_0 where τ_0_0 : Hashable> (@guaranteed @callee_guaranteed () -> @out Optional<τ_0_0>) -> @out AnyHashable
+// CHECK:         return
+
+// CHECK-LABEL: sil shared [transparent] [serialized] [reabstraction_thunk] [ossa] @$sxSgIegr_s11AnyHashableVIegr_SHRzlTR : $@convention(thin) <T where T : Hashable> (@guaranteed @callee_guaranteed () -> @out Optional<T>) -> @out AnyHashable {
+// CHECK:         [[BOX:%.*]] = alloc_stack $Optional<T>
+// CHECK:         [[FN:%.*]] = function_ref @$ss21_convertToAnyHashableys0cD0VxSHRzlF : $@convention(thin) <τ_0_0 where τ_0_0 : Hashable> (@in_guaranteed τ_0_0) -> @out AnyHashable
+// CHECK:         apply [[FN]]<Optional<T>>(%0, [[BOX]]) : $@convention(thin) <τ_0_0 where τ_0_0 : Hashable> (@in_guaranteed τ_0_0) -> @out AnyHashable
+// CHECK:         return
+
+func convAnyHashableOptional<T: Hashable>(fn: @escaping () -> T?) {
+  let fn2: () -> AnyHashable = fn
 }
 
 // ==== Convert exploded tuples to Any or Optional<Any>
@@ -661,26 +674,13 @@ struct FunctionConversionParameterSubstToOrigReabstractionTest {
 }
 
 
-//   TODO: we really ought to be able to fully peephole this into the
-//   emission of the closure.
-// CHECK-LABEL: sil {{.*}} [ossa] @$sS4SIgggoo_SS3key_SS5valuets11AnyHashableV_ypts5NeverOIegnrzr_TR
-// CHECK: bb0(%0 : $*(AnyHashable, Any), %1 : $*Never, %2 : $*(key: String, value: String), %3 : @guaranteed $@noescape @callee_guaranteed (@guaranteed String, @guaranteed String) -> (@owned String, @owned String)):
-// CHECK:  [[KEY_ADDR:%.*]] = tuple_element_addr %2 : $*(key: String, value: String), 0
-// CHECK:  [[KEY:%.*]] = load_borrow [[KEY_ADDR]] :
-// CHECK:  [[VALUE_ADDR:%.*]] = tuple_element_addr %2 : $*(key: String, value: String), 1
-// CHECK:  [[VALUE:%.*]] = load_borrow [[VALUE_ADDR]] :
-// CHECK:  [[OUT_KEY_ADDR:%.*]] = tuple_element_addr %0 : $*(AnyHashable, Any), 0
-// CHECK:  [[OUT_VALUE_ADDR:%.*]] = tuple_element_addr %0 : $*(AnyHashable, Any), 1
-// CHECK:  [[TUPLE:%.*]] = apply %3([[KEY]], [[VALUE]]) : $@noescape @callee_guaranteed (@guaranteed String, @guaranteed String) -> (@owned String, @owned String)
-// CHECK:  ([[LHS:%.*]], [[RHS:%.*]]) = destructure_tuple [[TUPLE]]
-// CHECK:  [[ADDR:%.*]] = alloc_stack $String
-// CHECK:  store [[LHS]] to [init] [[ADDR]] : $*String
-// CHECK:  [[CVT:%.*]] = function_ref @$ss21_convertToAnyHashableys0cD0VxSHRzlF : $@convention(thin) <τ_0_0 where τ_0_0 : Hashable> (@in_guaranteed τ_0_0) -> @out AnyHashable
-// CHECK:  apply [[CVT]]<String>([[OUT_KEY_ADDR]], [[ADDR]])
-// CHECK:  [[OUT_VALUE_BUF:%.*]] = init_existential_addr [[OUT_VALUE_ADDR]] : $*Any, $String
-// CHECK:  store [[RHS]] to [init] [[OUT_VALUE_BUF]]
-// CHECK: } // end sil function '$sS4SIgggoo_SS3key_SS5valuets11AnyHashableV_ypts5NeverOIegnrzr_TR'
+// CHECK-LABEL: sil hidden [ossa] @$s19function_conversion9dontCrashyyF : $@convention(thin) () -> () {
+// CHECK: function_ref @$s19function_conversion9dontCrashyyFs11AnyHashableV_yptSS3key_SS5valuet_tXEfU_ : $@convention(thin) @substituted <τ_0_0, τ_0_1, τ_0_2> (@in_guaranteed τ_0_0) -> (@out τ_0_2, @error_indirect τ_0_1) for <(key: String, value: String), Never, (AnyHashable, Any)>
+// CHECK: return
 
+// CHECK-LABEL: sil private [closure] [ossa] @$s19function_conversion9dontCrashyyFs11AnyHashableV_yptSS3key_SS5valuet_tXEfU_ : $@convention(thin) @substituted <τ_0_0, τ_0_1, τ_0_2> (@in_guaranteed τ_0_0) -> (@out τ_0_2, @error_indirect τ_0_1) for <(key: String, value: String), Never, (AnyHashable, Any)> {
+// CHECK: function_ref @$ss21_convertToAnyHashableys0cD0VxSHRzlF : $@convention(thin) <τ_0_0 where τ_0_0 : Hashable> (@in_guaranteed τ_0_0) -> @out AnyHashable
+// CHECK: return
 func dontCrash() {
   let userInfo = ["hello": "world"]
   let d = [AnyHashable: Any](uniqueKeysWithValues: userInfo.map { ($0.key, $0.value) })

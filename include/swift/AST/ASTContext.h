@@ -23,18 +23,12 @@
 #include "swift/AST/Identifier.h"
 #include "swift/AST/Import.h"
 #include "swift/AST/ProtocolConformanceOptions.h"
-#include "swift/AST/SILOptions.h"
-#include "swift/AST/SearchPathOptions.h"
 #include "swift/AST/Type.h"
 #include "swift/AST/TypeAlignments.h"
 #include "swift/AST/Types.h"
 #include "swift/Basic/BlockList.h"
-#include "swift/Basic/CASOptions.h"
-#include "swift/Basic/LangOptions.h"
 #include "swift/Basic/Located.h"
 #include "swift/Basic/Malloc.h"
-#include "swift/Serialization/SerializationOptions.h"
-#include "swift/SymbolGraphGen/SymbolGraphOptions.h"
 #include "clang/AST/DeclTemplate.h"
 #include "clang/Basic/DarwinSDKInfo.h"
 #include "llvm/ADT/ArrayRef.h"
@@ -75,8 +69,8 @@ namespace swift {
   class AvailabilityDomain;
   class AvailabilityMacroMap;
   class AvailabilityRange;
-  class BoundGenericType;
   class BuiltinTupleDecl;
+  class CASOptions;
   class ClangModuleLoader;
   class ClangNode;
   class ClangTypeConverter;
@@ -88,6 +82,8 @@ namespace swift {
   class DerivativeAttr;
   class DifferentiableAttr;
   class ExtensionDecl;
+  struct ExplicitSwiftModuleMap;
+  struct ExplicitClangModuleMap;
   struct ExternalSourceLocs;
   class ForeignRepresentationInfo;
   class FuncDecl;
@@ -98,6 +94,7 @@ namespace swift {
   class LazyContextData;
   class LazyIterableDeclContextData;
   class LazyMemberLoader;
+  class LangOptions;
   struct MacroDiscriminatorContext;
   class ModuleInterfaceChecker;
   class PatternBindingDecl;
@@ -105,13 +102,14 @@ namespace swift {
   class PluginLoader;
   class SourceFile;
   class SourceLoc;
+  class SerializationOptions;
+  class SILOptions;
   struct TemplateInstantiationError;
   class Type;
   class TypeVariableType;
   class TupleType;
   class FunctionType;
   class ArchetypeType;
-  class Identifier;
   class InheritedNameSet;
   class ModuleDecl;
   class PackageUnit;
@@ -133,6 +131,7 @@ namespace swift {
   struct RequirementMatch;
   class TupleTypeElt;
   class EnumElementDecl;
+  class MacroDecl;
   class ProtocolDecl;
   class SubstitutableType;
   class SourceManager;
@@ -140,8 +139,10 @@ namespace swift {
   class DiagnosticEngine;
   struct RawComment;
   class DocComment;
+  class SearchPathOptions;
   class SILBoxType;
   class SILTransform;
+  class StructDecl;
   class TypeAliasDecl;
   class VarDecl;
   class UnifiedStatsReporter;
@@ -161,6 +162,10 @@ namespace rewriting {
 
 namespace ide {
   class TypeCheckCompletionCallback;
+}
+
+namespace symbolgraphgen {
+  struct SymbolGraphOptions;
 }
 
 /// Lists the set of "known" Foundation entities that are used in the
@@ -183,6 +188,16 @@ std::optional<KnownFoundationEntity> getKnownFoundationEntity(StringRef name);
 /// "NS" prefix stripping will apply under omit-needless-words.
 StringRef getSwiftName(KnownFoundationEntity kind);
 
+// We explicitly define the BumpPtrAllocator template parameters here since the
+// solver memory limit is based on the total number of bytes allocated for the
+// slabs, so can be affected by the values chosen. Currently these values match
+// what is used in LLVM for stable/23.x.
+struct ConstraintSolverAllocator
+    : public llvm::BumpPtrAllocatorImpl<llvm::MallocAllocator,
+                                        /*SlabSize*/ 4096,
+                                        /*SizeThreshold*/ 4096,
+                                        /*GrowthDelay*/ 128> {};
+
 /// Introduces a new constraint checker arena, whose lifetime is
 /// tied to the lifetime of this RAII object.
 class ConstraintCheckerArenaRAII {
@@ -199,7 +214,7 @@ public:
   /// \param allocator The allocator used for allocating any data that
   /// goes into the constraint checker arena.
   ConstraintCheckerArenaRAII(ASTContext &self,
-                             llvm::BumpPtrAllocator &allocator);
+                             ConstraintSolverAllocator &allocator);
 
   ConstraintCheckerArenaRAII(const ConstraintCheckerArenaRAII &) = delete;
   ConstraintCheckerArenaRAII(ConstraintCheckerArenaRAII &&) = delete;
@@ -249,6 +264,21 @@ struct OpenedExistentialSignature {
   CanType SelfType;
 };
 
+/// Identifies one of the builtin macros used to derive conformances \c
+/// MacroDecl is synthesized by the compiler.
+enum class BuiltinDerivedConformanceMacroKind : uint8_t {
+  DeriveEquatable,
+  DeriveHashable,
+  DeriveError,
+  DeriveComparable,
+  DeriveCaseIterable,
+  DeriveEncodable,
+  DeriveDecodable,
+  DeriveRawRepresentable,
+
+  NumKinds,
+};
+
 /// ASTContext - This object creates and owns the AST objects.
 /// However, this class does more than just maintain context within an AST.
 /// It is the closest thing to thread-local or compile-local storage in this
@@ -272,7 +302,6 @@ class ASTContext final {
       symbolgraphgen::SymbolGraphOptions &SymbolGraphOpts, CASOptions &casOpts,
       SerializationOptions &serializationOpts, SourceManager &SourceMgr,
       DiagnosticEngine &Diags,
-      std::optional<clang::DarwinSDKInfo> &DarwinSDKInfo,
       llvm::IntrusiveRefCntPtr<llvm::vfs::OutputBackend> OutBackend = nullptr);
 
 public:
@@ -288,6 +317,14 @@ public:
   /// "swift/AST/ASTContextGlobalCache.h"
   GlobalCache &getGlobalCache() const;
 
+  /// Discard the static build configuration derived from LangOpts, so that
+  /// it is formed again from the current LangOpts on next use.
+  ///
+  /// The static build configuration is used for '#if' evaluation and is sent
+  /// to macro plugins. Clients that modify LangOpts after the ASTContext is
+  /// created, e.g. to change the language version, must call this.
+  void invalidateStaticBuildConfiguration();
+
   friend ConstraintCheckerArenaRAII;
 
   void operator delete(void *Data) throw();
@@ -299,7 +336,6 @@ public:
       symbolgraphgen::SymbolGraphOptions &SymbolGraphOpts, CASOptions &casOpts,
       SerializationOptions &serializationOpts, SourceManager &SourceMgr,
       DiagnosticEngine &Diags,
-      std::optional<clang::DarwinSDKInfo> &DarwinSDKInfo,
       llvm::IntrusiveRefCntPtr<llvm::vfs::OutputBackend> OutBackend = nullptr);
   ~ASTContext();
 
@@ -695,6 +731,12 @@ public:
   /// Retrieve the type Swift.AnyObject as an existential type.
   CanType getAnyObjectType() const;
 
+  /// Retrieve the type Swift.AnyReference as a constraint.
+  CanType getAnyReferenceConstraint() const;
+
+  /// Retrieve the type Swift.AnyReference as an existential type.
+  CanType getAnyReferenceType() const;
+
 #define KNOWN_SDK_TYPE_DECL(MODULE, NAME, DECL_CLASS, NUM_GENERIC_PARAMS) \
   /** Retrieve the declaration of MODULE.NAME. */ \
   DECL_CLASS *get##NAME##Decl() const; \
@@ -722,11 +764,17 @@ public:
   /// Get Sequence.makeIterator().
   FuncDecl *getSequenceMakeIterator() const;
 
+  /// Get Iterable.makeBorrowingIterator().
+  FuncDecl *getIterableMakeBorrowingIterator() const;
+
   /// Get AsyncSequence.makeAsyncIterator().
   FuncDecl *getAsyncSequenceMakeAsyncIterator() const;
 
   /// Get IteratorProtocol.next().
   FuncDecl *getIteratorNext() const;
+
+  /// Get BorrowingIteratorProtocol.nextSpan(maxCount:).
+  FuncDecl *getBorrowingIteratorNextSpan() const;
 
   /// Get AsyncIteratorProtocol.next().
   FuncDecl *getAsyncIteratorNext() const;
@@ -754,6 +802,18 @@ public:
   /// If this is true, the method getAllocateUninitializedArray
   /// promises to return non-null.
   bool hasArrayLiteralIntrinsics() const;
+
+  /// Retrieve the declaration of the CGFloat struct.
+  StructDecl *getCGFloatDecl() const;
+
+  /// Retrieve the type of the CGFloat struct.
+  Type getCGFloatType() const;
+
+  /// Retrieve the declaration of CGFloat.init(_: Double).
+  ConcreteDeclRef getCGFloatInitDecl() const;
+
+  /// Retrieve the declaration of Swift.Double.init(_: CGFloat).
+  ConcreteDeclRef getDoubleInitDecl() const;
 
   /// Retrieve the declaration of Swift.Bool.init(_builtinBooleanLiteral:)
   ConcreteDeclRef getBoolBuiltinInitDecl() const;
@@ -796,6 +856,9 @@ public:
   // Retrieve the declaration of Swift._stdlib_isOSVersionAtLeast.
   FuncDecl *getIsOSVersionAtLeastDecl() const;
 
+  // Retrieve the declaration of Swift._stdlib_isOSVersionAtLeast_AEIC.
+  FuncDecl *getIsOSVersionAtLeastAEICDecl() const;
+
   // Retrieve the declaration of Swift._stdlib_isVariantOSVersionAtLeast.
   FuncDecl *getIsVariantOSVersionAtLeastDecl() const;
 
@@ -825,7 +888,12 @@ public:
   /// Does *not* perform any name lookup to check whether, the module already
   /// contains a decl with the same name, only does synthesis.
   ProtocolDecl *synthesizeInvertibleProtocolDecl(InvertibleProtocolKind ip) const;
-  
+
+  /// Retrieve the builtin \c MacroDecl used to derive conformances via \c
+  /// SwiftMacros, synthesizing it into the stdlib on first use.
+  MacroDecl *getBuiltinDerivedConformanceMacroDecl(
+      BuiltinDerivedConformanceMacroKind kind) const;
+
   /// Determine whether the given nominal type is one of the standard
   /// library or Cocoa framework types that is known to be bridged by another
   /// module's overlay, for layering or implementation detail reasons.
@@ -911,15 +979,26 @@ public:
 
   /// Get the availability of features introduced in the specified version
   /// of the Swift compiler for the target platform.
-  AvailabilityRange getSwiftAvailability(unsigned major, unsigned minor) const;
+  ///
+  /// Some targets have a minimum supported OS version that postdates the
+  /// introduction of an older Swift runtime, and features from that runtime are
+  /// therefore reported as being always available. Pass \p ignoreMinOS to get
+  /// the OS version in which the features actually appeared instead.
+  AvailabilityRange getSwiftAvailability(unsigned major, unsigned minor,
+                                         bool ignoreMinOS = false) const;
 
   // For each feature defined in FeatureAvailability, define two functions;
   // the latter, with the suffix RuntimeAvailability, is for use with
   // AvailabilityRange::forRuntimeTarget(), and only looks at the Swift
   // runtime version.
 #define FEATURE(N, V)                                                          \
-  inline AvailabilityRange get##N##Availability() const {                      \
-    return getSwiftAvailability V;                                             \
+  inline AvailabilityRange get##N##Availability(bool ignoreMinOS = false)      \
+      const {                                                                  \
+    if (LangOpts.hasFeature(Feature::Embedded))                                \
+      return AvailabilityRange::alwaysAvailable();                             \
+    auto version = llvm::VersionTuple V;                                       \
+    return getSwiftAvailability(version.getMajor(), *version.getMinor(),       \
+                                ignoreMinOS);                                  \
   }                                                                            \
   inline AvailabilityRange get##N##RuntimeAvailability() const {               \
     return AvailabilityRange(VersionRange::allGTE(llvm::VersionTuple V));      \
@@ -1070,8 +1149,14 @@ public:
   /// Does any proper bookkeeping to keep all module loaders up to date as well.
   void addSearchPath(StringRef searchPath, bool isFramework, bool isSystem);
 
-  /// Adds the path to the explicitly built module \c name.
-  void addExplicitModulePath(StringRef name, std::string path);
+  ExplicitSwiftModuleMap *getExplicitSwiftModuleMap();
+  ExplicitClangModuleMap *getExplicitClangModuleMap();
+
+  /// Look up the library level for a module from the explicit module map.
+  /// \param isClang Whether to look in the Clang module map (true) or the
+  ///                Swift module map (false).
+  std::optional<LibraryLevel>
+  getExplicitModuleLibraryLevel(StringRef moduleName, bool isClang);
 
   /// Adds a module loader to this AST context.
   ///
@@ -1170,6 +1255,12 @@ public:
   void setMaxAssignedDiscriminator(
       const DeclContext *dc, unsigned discriminator);
 
+  /// Returns an integer, guaranteed to be unique from every other integer
+  /// previously returned by this function within the current AST context.
+  /// This identifies existential and pack element generic environments,
+  /// which are unique per call site.
+  uint64_t getNextGenericEnvironmentID();
+
   /// Retrieve the Clang module loader for this ASTContext.
   ///
   /// If there is no Clang module loader, returns a null pointer.
@@ -1209,6 +1300,12 @@ public:
   /// with this context.
   iterator_range<llvm::MapVector<Identifier, ModuleDecl *>::const_iterator>
   getLoadedModules() const;
+
+  /// Record a type whose declaration was recovered from serialized abstract
+  /// layout information after its cross-reference could not be resolved.
+  void recordRecoveredHiddenType(CanType type);
+
+  ArrayRef<CanType> getRecoveredHiddenTypes() const;
 
   /// Returns the number of loaded modules known by this context to be loaded.
   unsigned getNumLoadedModules() const {
@@ -1282,6 +1379,12 @@ public:
   /// is no efficient way to lazily load a module by ABI name.
   llvm::ArrayRef<ModuleDecl *> getModulesByRealOrABIName(StringRef ModuleName);
 
+  /// Looks up all loaded modules that contain decls with an
+  /// `@_originallyDefinedIn` attribute naming ModuleName as the module they
+  /// were originally defined in.
+  llvm::ArrayRef<ModuleDecl *>
+  getModulesByOriginalModuleName(Identifier ModuleName);
+
   /// Notifies the AST context that a loaded module's ABI name will change.
   void moduleABINameWillChange(ModuleDecl *module, Identifier newName);
 
@@ -1350,7 +1453,8 @@ public:
   /// Produce the builtin conformance for some structural type to some protocol.
   BuiltinProtocolConformance *
   getBuiltinConformance(Type type, ProtocolDecl *protocol,
-                        BuiltinConformanceKind kind);
+                        BuiltinConformanceKind kind,
+                        ArrayRef<Requirement> condReqs);
 
   /// A callback used to produce a diagnostic for an ill-formed protocol
   /// conformance that was type-checked before we're actually walking the
@@ -1404,6 +1508,18 @@ public:
   /// conformance.
   std::vector<MissingWitness>
   takeDelayedMissingWitnesses(NormalProtocolConformance *conformance);
+
+  /// Record that a witness of a conformance of \p nominal could not be fully
+  /// deserialized because \p moduleName was never loaded. Used to add an
+  /// actionable note ("add 'import <module>'") to the later requirement-failure
+  /// diagnostic at the use site.
+  void recordUnloadedModuleForConformingType(const NominalTypeDecl *nominal,
+                                              Identifier moduleName);
+
+  /// Retrieve the modules that were not loaded while deserializing conformances
+  /// of \p nominal, or an empty list if there were none.
+  ArrayRef<Identifier>
+  getUnloadedModulesForConformingType(const NominalTypeDecl *nominal) const;
 
   /// Produce a specialized conformance, which takes a generic
   /// conformance and substitutions written in terms of the generic
@@ -1546,13 +1662,14 @@ public:
       const ValueDecl *base, const ValueDecl *derived,
       const OverrideGenericSignatureReqCheck direction);
 
-  /// Whether our effective Swift version is at least 'major'.
+  /// Returns a boolean value indicating whether the language mode is at least
+  /// `mode`.
   ///
-  /// This is usually the check you want; for example, when introducing
+  /// This is very likely the check you want; for example, when introducing
   /// a new language feature which is only visible in Swift 5, you would
-  /// check for isLanguageModeAtLeast(5).
-  bool isLanguageModeAtLeast(unsigned major, unsigned minor = 0) const {
-    return LangOpts.isLanguageModeAtLeast(major, minor);
+  /// check for `isLanguageModeAtLeast(LanguageMode::v5)`.
+  bool isLanguageModeAtLeast(LanguageMode mode) const {
+    return LangOpts.isLanguageModeAtLeast(mode);
   }
 
   /// Check whether it's important to respect access control restrictions

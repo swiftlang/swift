@@ -4,6 +4,8 @@
 // RUN:     -o /dev/null \
 // RUN: 2>&1 | %FileCheck %s
 
+import Builtin
+
 sil_stage canonical
 
 class C {}
@@ -37,4 +39,72 @@ entry(%c: @owned $C):
   destroy_value %c
   %retval = tuple ()
   return %retval
+}
+
+sil @useClosure : $@convention(thin) (@noescape @callee_guaranteed () -> ()) -> Builtin.Int1
+
+// Ensure SIL verification does not hang.
+// CHECK-LABEL: begin running test {{.*}} on phi_cycle_partial_apply
+// CHECK-LABEL: end running test {{.*}} on phi_cycle_partial_apply
+sil [ossa] @phi_cycle_partial_apply : $@convention(thin) (@owned C) -> () {
+entry(%c : @owned $C):
+  specify_test "partial_apply_print_on_stack_lifetime_ends %pa"
+
+  %callee = function_ref @borrowC : $@convention(thin) (@guaranteed C) -> ()
+  %pa = partial_apply [callee_guaranteed] [on_stack] %callee(%c) : $@convention(thin) (@guaranteed C) -> ()
+  %use_fn = function_ref @useClosure : $@convention(thin) (@noescape @callee_guaranteed () -> ()) -> Builtin.Int1
+  br loop(%pa : $@noescape @callee_guaranteed () -> ())
+
+loop(%phi : @owned $@noescape @callee_guaranteed () -> ()):
+  %cond = apply %use_fn(%phi) : $@convention(thin) (@noescape @callee_guaranteed () -> ()) -> Builtin.Int1
+  cond_br %cond, loop_back, exit
+
+loop_back:
+  br loop(%phi : $@noescape @callee_guaranteed () -> ())
+
+exit:
+  destroy_value %phi : $@noescape @callee_guaranteed () -> ()
+  destroy_value %c : $C
+  %retval = tuple ()
+  return %retval : $()
+}
+
+sil @closure : $@convention(thin) (Builtin.Int64) -> Builtin.Int64
+
+sil @thunk : $@convention(thin) (@owned @noescape @callable(once) @callee_owned () -> Builtin.Int64) -> Builtin.Int64
+
+// A thunk that captures the closure ends its lifetime when it's called.
+// CHECK-LABEL: begin running test {{.*}} on at_most_once_captured_by_thunk
+// CHECK:       Owner:   %{{.*}} = apply %{{.*}}() : $@noescape @callable(once) @callee_owned () -> Builtin.Int64
+// CHECK:       returned: true
+// CHECK-LABEL: end running test {{.*}} on at_most_once_captured_by_thunk
+sil [ossa] @at_most_once_captured_by_thunk : $@convention(thin) (Builtin.Int64) -> Builtin.Int64 {
+bb0(%0 : $Builtin.Int64):
+  specify_test "partial_apply_print_on_stack_lifetime_ends %pa"
+  %f = function_ref @closure : $@convention(thin) (Builtin.Int64) -> Builtin.Int64
+  %pa = partial_apply [on_stack] [called_at_most_once] %f(%0) : $@convention(thin) (Builtin.Int64) -> Builtin.Int64
+  %t = function_ref @thunk : $@convention(thin) (@owned @noescape @callable(once) @callee_owned () -> Builtin.Int64) -> Builtin.Int64
+  %outer = partial_apply [on_stack] [called_at_most_once] %t(%pa) : $@convention(thin) (@owned @noescape @callable(once) @callee_owned () -> Builtin.Int64) -> Builtin.Int64
+  %r = apply %outer() : $@noescape @callable(once) @callee_owned () -> Builtin.Int64
+  return %r : $Builtin.Int64
+}
+
+sil @plainClosure : $@convention(thin) (Builtin.Int64) -> Builtin.Int64
+sil @atMostOnceThunk : $@convention(thin) (@owned @noescape @callee_guaranteed () -> Builtin.Int64) -> Builtin.Int64
+
+// A closure without execution semantics that's captured by an at-most-once
+// thunk ends its lifetime when the thunk is called.
+// CHECK-LABEL: begin running test {{.*}} on plain_closure_captured_by_at_most_once_thunk
+// CHECK:       Owner:   %{{.*}} = apply %{{.*}}() : $@noescape @callable(once) @callee_owned () -> Builtin.Int64
+// CHECK:       returned: true
+// CHECK-LABEL: end running test {{.*}} on plain_closure_captured_by_at_most_once_thunk
+sil [ossa] @plain_closure_captured_by_at_most_once_thunk : $@convention(thin) (Builtin.Int64) -> Builtin.Int64 {
+bb0(%0 : $Builtin.Int64):
+  specify_test "partial_apply_print_on_stack_lifetime_ends %pa"
+  %f = function_ref @plainClosure : $@convention(thin) (Builtin.Int64) -> Builtin.Int64
+  %pa = partial_apply [callee_guaranteed] [on_stack] %f(%0) : $@convention(thin) (Builtin.Int64) -> Builtin.Int64
+  %t = function_ref @atMostOnceThunk : $@convention(thin) (@owned @noescape @callee_guaranteed () -> Builtin.Int64) -> Builtin.Int64
+  %outer = partial_apply [on_stack] [called_at_most_once] %t(%pa) : $@convention(thin) (@owned @noescape @callee_guaranteed () -> Builtin.Int64) -> Builtin.Int64
+  %r = apply %outer() : $@noescape @callable(once) @callee_owned () -> Builtin.Int64
+  return %r : $Builtin.Int64
 }

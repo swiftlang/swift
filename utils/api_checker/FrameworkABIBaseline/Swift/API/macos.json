@@ -31664,9 +31664,9 @@
       "children": [
         {
           "kind": "TypeNominal",
-          "name": "Scalar",
-          "printedName": "Swift.Unicode.Scalar",
-          "usr": "s:s7UnicodeO6ScalarV"
+          "name": "UInt32",
+          "printedName": "Swift.UInt32",
+          "usr": "s:s6UInt32V"
         }
       ],
       "declKind": "TypeAlias",
@@ -130737,7 +130737,6 @@
           "declKind": "Constructor",
           "usr": "s:SfySfSgSscfc",
           "moduleName": "Swift",
-          "isABIPlaceholder": true,
           "intro_Macosx": "9999",
           "intro_iOS": "9999",
           "intro_tvOS": "9999",
@@ -134956,7 +134955,6 @@
           "declKind": "Constructor",
           "usr": "s:SdySdSgSscfc",
           "moduleName": "Swift",
-          "isABIPlaceholder": true,
           "intro_Macosx": "9999",
           "intro_iOS": "9999",
           "intro_tvOS": "9999",
@@ -139089,7 +139087,6 @@
           "declKind": "Constructor",
           "usr": "s:s7Float80VyABSgSscfc",
           "moduleName": "Swift",
-          "isABIPlaceholder": true,
           "intro_Macosx": "9999",
           "intro_iOS": "9999",
           "intro_tvOS": "9999",

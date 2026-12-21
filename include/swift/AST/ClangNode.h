@@ -64,16 +64,16 @@ public:
   explicit operator bool() const { return !isNull(); }
 
   const clang::Decl *getAsDecl() const {
-    return Ptr.dyn_cast<Box<clang::Decl>>().value;
+    return dyn_cast_if_present<Box<clang::Decl>>(Ptr).value;
   }
   const clang::MacroInfo *getAsMacroInfo() const {
-    return Ptr.dyn_cast<Box<clang::MacroInfo>>().value;
+    return dyn_cast_if_present<Box<clang::MacroInfo>>(Ptr).value;
   }
   const clang::ModuleMacro *getAsModuleMacro() const {
-    return Ptr.dyn_cast<Box<clang::ModuleMacro>>().value;
+    return dyn_cast_if_present<Box<clang::ModuleMacro>>(Ptr).value;
   }
   const clang::Module *getAsModule() const {
-    return Ptr.dyn_cast<Box<clang::Module>>().value;
+    return dyn_cast_if_present<Box<clang::Module>>(Ptr).value;
   }
 
   const clang::Decl *castAsDecl() const {

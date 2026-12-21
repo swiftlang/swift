@@ -3,7 +3,7 @@
 
 # TODO: Once the migration is completed, we can delete this file
 
-cmake_minimum_required(VERSION 3.21)
+cmake_minimum_required(VERSION 3.24)
 
 # Where the standard library lives today
 set(StdlibSources "${CMAKE_CURRENT_LIST_DIR}/../stdlib")
@@ -96,6 +96,11 @@ foreach(library ${CoreLibs})
   copy_library_sources(${library} "public" "Core")
 endforeach()
 
+# ExecutorImpl.h includes SwiftPlatform/ExecutorTypes.h relative to its
+# own directory.
+copy_files("public/EmbeddedPlatform/include" "Core/Concurrency"
+  FILES "SwiftPlatform/ExecutorTypes.h")
+
 # copying Core/core separately, so we can specify the case of the target folder
 # correctly on case sensitive file systems
 copy_library_sources("" "public/core" "Core/Core")
@@ -126,6 +131,9 @@ copy_files("" "Supplemental/Runtime" FILES "Info.plist.in")
 
 # Platform Overlays
 
+# Copy the shared static standard library linker argument template.
+copy_files(public/Resources Overlay FILES static-stdlib-args.lnk.in)
+
 # Copy magic linker symbols
 copy_library_sources("linker-support" "public/ClangOverlays" "Overlay")
 
@@ -139,6 +147,7 @@ message(STATUS "Android modulemaps[${StdlibSources}/Platform] -> ${CMAKE_CURRENT
 copy_files(public/Platform Overlay/Android/clang
   FILES
     android.modulemap
+    _stdio.apinotes
     posix_filesystem.apinotes
     spawn.apinotes
     SwiftAndroidNDK.h
@@ -174,6 +183,32 @@ copy_files(public/Platform Overlay/Linux/glibc
     TiocConstants.swift
     tgmath.swift.gyb)
 
+message(STATUS "Linux resources[${StdlibSources}/public/Resources/linux] -> ${CMAKE_CURRENT_LIST_DIR}/Overlay/Linux/Resources")
+copy_files(public/Resources/linux Overlay/Linux/Resources
+  FILES
+    static-executable-args.lnk)
+
+# WASI Overlay
+message(STATUS "WASI resources[${StdlibSources}/public/Resources/wasi] -> ${CMAKE_CURRENT_LIST_DIR}/Overlay/WASI/Resources")
+copy_files(public/Resources/wasi Overlay/WASI/Resources
+  FILES
+    static-executable-args.lnk)
+
+message(STATUS "WASI[${StdlibSources}/Platform] -> ${CMAKE_CURRENT_LIST_DIR}/Overlay/WASI/WASILibc")
+copy_files(public/Platform Overlay/WASI/WASILibc
+  FILES
+    Platform.swift
+    POSIXError.swift
+    tgmath.swift.gyb
+    TiocConstants.swift
+    WASILibc.swift.gyb)
+
+message(STATUS "WASI modulemaps[${StdlibSources}/Platform] -> ${CMAKE_CURRENT_LIST_DIR}/Overlay/WASI/clang")
+copy_files(public/Platform Overlay/WASI/clang
+  FILES
+    SwiftWASILibc.apinotes
+    wasi-libc.modulemap)
+
 # Windows Overlay
 message(STATUS "WinSDK[${StdlibSources}/public/Windows] -> ${CMAKE_CURRENT_LIST_DIR}/Overlay/Windows/WinSDK")
 copy_files(public/Windows Overlay/Windows/WinSDK FILES WinSDK.swift)
@@ -182,8 +217,13 @@ message(STATUS "Windows modulemaps[${StdlibSources}/Platform] -> ${CMAKE_CURRENT
 copy_files(public/Platform Overlay/Windows/clang
   FILES
     ucrt.modulemap
-    winsdk_um.modulemap
-    winsdk_shared.modulemap
+    SwiftUCRT.h
+    SwiftWinRT.h
+    WinSDK.apinotes
+    winrt.modulemap
+    winsdk.modulemap
+    um.modulemap
+    shared.modulemap
     vcruntime.modulemap
     vcruntime.apinotes)
 
@@ -209,7 +249,9 @@ copy_library_sources(Distributed "public" "Supplemental")
 copy_library_sources(Observation "public" "Supplemental")
 copy_library_sources(Synchronization "public" "Supplemental")
 copy_library_sources(Volatile "public" "Supplemental")
+
 copy_library_sources("" "public/RuntimeModule" "Supplemental/Runtime")
+copy_library_sources("" "public/libexec/swift-backtrace" "Supplemental/StackWalker")
 
 copy_library_sources(_RegexParser "Sources" "Supplemental/StringProcessing"
   ROOT "${StringProcessing_ROOT_DIR}/swift-experimental-string-processing")
@@ -222,3 +264,4 @@ copy_library_sources(RegexBuilder "Sources" "Supplemental/StringProcessing"
 
 copy_library_sources("linker-support" "" "Supplemental/Differentiation")
 copy_library_sources(include "" "Supplemental/Distributed")
+copy_library_sources(include "" "Supplemental/Observation")

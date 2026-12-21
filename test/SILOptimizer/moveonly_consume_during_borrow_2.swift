@@ -13,10 +13,10 @@ extension Tree.Node {
     consuming func balance() -> Self { // expected-error 2 {{'self' used after consume}}
         switch left {
         case nil:
-          return self // expected-note{{}}
-        case .some(let box): // expected-warning{{}}
-          return self // expected-note{{}}
+          return self // expected-note{{consumed here}}
+        case .some(let box): // expected-warning{{immutable value 'box' was never used; consider replacing with '_' or removing it}}
+          return self // expected-note{{consumed here}}
         }
-    } // expected-note 2 {{}}
+    } // expected-note 2 {{used here}}
 }
 

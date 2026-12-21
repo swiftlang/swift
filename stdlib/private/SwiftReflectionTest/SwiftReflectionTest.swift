@@ -28,7 +28,7 @@ let RequestDone = "d"
 let RequestPointerSize = "p"
 
 
-#if os(macOS) || os(iOS) || os(watchOS) || os(tvOS) || os(visionOS)
+#if os(anyAppleOS)
 internal import MachO
 internal import Darwin
 internal import var Darwin.errno
@@ -139,7 +139,12 @@ import Musl
 import Android
 #endif
 
+#if os(FreeBSD)
+// FreeBSD's RTLD_DEFAULT is -2.
+let rtldDefault = UnsafeMutableRawPointer(bitPattern: Int(-2))
+#else
 let rtldDefault: UnsafeMutableRawPointer? = nil
+#endif
 
 #if INTERNAL_CHECKS_ENABLED
 @_silgen_name("swift_getMetadataSection")

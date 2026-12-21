@@ -92,7 +92,7 @@ reversePathSortedFilenames(const Container &elts) {
   return tmp;
 }
 
-static void emitMakeDependenciesFile(std::vector<std::string> &dependencies,
+static void emitMakeDependenciesFile(std::vector<std::string> dependencies,
                                      const FrontendOptions &opts,
                                      const InputFile &input,
                                      const std::vector<std::pair<std::string, std::string>> &prefixMap,
@@ -218,8 +218,8 @@ bool swift::emitMakeDependenciesIfNeeded(CompilerInstance &instance,
   if (instance.supportCaching()) {
     auto &CASBackend = instance.getCASOutputBackend();
     auto buffer = serializeDependencies(dependencies);
-    if (auto err = CASBackend.storeMakeDependenciesFile(dependenciesFilePath,
-                                                        buffer)) {
+    if (auto err = CASBackend.storeSupplementaryOutputFile(dependenciesFilePath,
+                                                           buffer)) {
       instance.getDiags().diagnose(SourceLoc(), diag::error_cas,
                                    "storing make-style dependency file",
                                    toString(std::move(err)));

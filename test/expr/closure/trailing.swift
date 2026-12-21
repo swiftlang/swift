@@ -49,18 +49,17 @@ func notLiterals() {
   }
 
   var x: Int? = nil { get { } } // expected-error {{variable with getter/setter cannot have an initial value}}
-  _ = 1 {}
-  // expected-error@-1 {{consecutive statements on a line must be separated by ';'}}
+  _ = 1 {} // expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
+  // expected-cparser-error@-1 {{consecutive statements on a line must be separated by ';'}} expected-astgen-error@-1 {{consecutive statements on a line must be separated by newline or ';'}}
   // expected-error@-2 {{closure expression is unused}} expected-note@-2 {{did you mean to use a 'do' statement?}} {{9-9=do }}
-  _ = "hello" {}
-  // expected-error@-1 {{consecutive statements on a line must be separated by ';'}}
+  _ = "hello" {} // expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
+  // expected-cparser-error@-1 {{consecutive statements on a line must be separated by ';'}} expected-astgen-error@-1 {{consecutive statements on a line must be separated by newline or ';'}}
   // expected-error@-2 {{closure expression is unused}} expected-note@-2 {{did you mean to use a 'do' statement?}} {{15-15=do }}
   _ = [42] {}
-  // expected-error@-1 {{consecutive statements on a line must be separated by ';'}}
-  // expected-error@-2 {{closure expression is unused}} expected-note@-2 {{did you mean to use a 'do' statement?}} {{12-12=do }}
+  // expected-error@-1 {{cannot call value of non-function type '[Int]'}}
   _ = (6765, 10946, 17711) {}
-  // expected-error@-1 {{consecutive statements on a line must be separated by ';'}}
-  // expected-error@-2 {{closure expression is unused}} expected-note@-2 {{did you mean to use a 'do' statement?}} {{28-28=do }}
+  // expected-cparser-error@-1 {{consecutive statements on a line must be separated by ';'}}
+  // expected-cparser-error@-2 {{closure expression is unused}} expected-astgen-error@-2 {{cannot call value of non-function type '(Int, Int, Int)'}} expected-cparser-note@-2 {{did you mean to use a 'do' statement?}} {{28-28=do }}
 }
 
 class C {
@@ -78,15 +77,15 @@ var c = C().map
   $0 + 1
 }
 
-var c2 = C().map // expected-note{{callee is here}}
+var c2 = C().map // expected-note {{callee is here}}
 
-{ // expected-warning{{braces here form a trailing closure separated from its callee by multiple newlines}}
+{ // expected-warning {{braces here form a trailing closure separated from its callee by multiple newlines}}
   $0 + 1
 }
 
-var c3 = C().map // expected-note{{callee is here}}
+var c3 = C().map // expected-note {{callee is here}}
 // blah blah blah
-{ // expected-warning{{braces here form a trailing closure separated from its callee by multiple newlines}}
+{ // expected-warning {{braces here form a trailing closure separated from its callee by multiple newlines}}
   $0 + 1
 }
 
@@ -95,7 +94,7 @@ var c3 = C().map // expected-note{{callee is here}}
 // <rdar://problem/16835718> Ban multiple trailing closures
 func multiTrailingClosure(_ a : () -> (), b : () -> ()) {  // expected-note {{'multiTrailingClosure(_:b:)' declared here}}
   multiTrailingClosure({}) {} // ok
-  multiTrailingClosure {} {}   // expected-error {{missing argument for parameter 'b' in call}} expected-error {{consecutive statements on a line must be separated by ';'}} {{26-26=;}} expected-error {{closure expression is unused}} expected-note{{did you mean to use a 'do' statement?}} {{27-27=do }}
+  multiTrailingClosure {} {}   // expected-error {{missing argument for parameter 'b' in call}} expected-cparser-error {{consecutive statements on a line must be separated by ';'}} {{26-26=;}} expected-astgen-error {{consecutive statements on a line must be separated by newline or ';'}} expected-error {{closure expression is unused}} expected-note{{did you mean to use a 'do' statement?}} {{27-27=do }} expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
 }
 
 func labeledArgumentAndTrailingClosure() {
@@ -523,4 +522,82 @@ do {
     let _ = defaulted { return () }
     // expected-error@-1:23 {{contextual type for closure argument list expects 1 argument, which cannot be implicitly ignored}}{{24-24= _ in}}
   }
+}
+
+extension Array {
+  init(_ makeElement: () -> Element) {
+    self = [makeElement()]
+  }
+}
+
+extension Dictionary {
+  init?(_ makeElement: () -> (key: Key, value: Value)?) {
+    guard let (key, value) = makeElement() else { return nil }
+    self = [key: value]
+  }
+}
+
+extension Dictionary {
+  func callAsFunction(_ closure: (Self) -> Void) -> Self {
+    closure(self)
+    return self
+  }
+}
+
+func testTrailingClosureCollectionInits() {
+  _ = [String] { "foo" }
+  _ = [String].init { "foo" }
+  
+  _ = [String: Int] { (key: "foo", value: 42) }
+  _ = [String: Int].init { (key: "foo", value: 42) }
+  
+  _ = [String]
+  { "foo" }
+  
+  var foo = "foo"
+  _ = [foo] // expected-error {{cannot call value of non-function type '[String]'}}
+  { "bar" }
+  
+  if let bar = [String: Int] { (key: "foo", value: 42) } { // expected-warning {{trailing closure in this context is confusable with the body of the statement; pass as a parenthesized argument to silence this warning}}
+    print(bar)
+  }
+  
+  if let bar = [String: Int]({ (key: "foo", value: 42) }) {
+    print(bar)
+  }
+  
+  var myArray: Array? = [100]
+  _ = if let myArray: [Int] { "foo" } else { "var" }
+  
+  let myDict = ["foo": 42]
+  _ = if myDict == ["foo": 42] {
+    (key: "foo", value: 42)
+  } else {
+    (key: "bar", value: 43)
+  }
+
+  // Array doesn't has a `callAsFunction` defined in this file.
+  _ = [1] { return [1] } // expected-error {{cannot call value of non-function type '[Int]'}}
+
+  _ = [1] // expected-error {{cannot call value of non-function type '[Int]'}}
+  { return [1] }
+  
+  var didSetAfterArrayLiteral = [42] {
+    didSet {
+      print(didSetAfterArrayLiteral)
+    }
+  }
+
+  didSetAfterArrayLiteral[0] += 1
+  
+  // Dictionary does has a `callAsFunction` defined in this file.
+  let dictionaryCallAsFunction = [41: 0] { print($0) }
+
+  var didSetAfterDictionaryLiteral = [42: 0] {
+    didSet {
+      print(didSetAfterDictionaryLiteral)
+    }
+  }
+
+  didSetAfterDictionaryLiteral[42] = 1
 }

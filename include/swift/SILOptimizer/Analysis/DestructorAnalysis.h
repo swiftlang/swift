@@ -12,7 +12,6 @@
 #ifndef SWIFT_SILOPTIMIZER_ANALYSIS_DESTRUCTORANALYSIS_H
 #define SWIFT_SILOPTIMIZER_ANALYSIS_DESTRUCTORANALYSIS_H
 
-#include "swift/SIL/SILValue.h"
 #include "swift/SILOptimizer/Analysis/Analysis.h"
 #include "llvm/ADT/DenseMap.h"
 
@@ -24,11 +23,7 @@ class DestructorAnalysis : public SILAnalysis {
   llvm::DenseMap<CanType, bool> Cached;
 public:
   DestructorAnalysis(SILModule *M)
-      : SILAnalysis(SILAnalysisKind::Destructor), Mod(M) {}
-
-  static bool classof(const SILAnalysis *S) {
-    return S->getKind() == SILAnalysisKind::Destructor;
-  }
+      : Mod(M) {}
 
   /// Returns true if destruction of T may store to memory.
   bool mayStoreToMemoryOnDestruction(SILType T);

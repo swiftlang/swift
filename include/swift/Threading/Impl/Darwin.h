@@ -17,6 +17,9 @@
 #ifndef SWIFT_THREADING_IMPL_DARWIN_H
 #define SWIFT_THREADING_IMPL_DARWIN_H
 
+#define SWIFT_THREADING_HAS_LAZY_MUTEX 1
+#define SWIFT_THREADING_HAS_CONDITION_VARIABLE 1
+
 #include <dispatch/dispatch.h>
 #include <os/lock.h>
 #include <pthread.h>
@@ -285,6 +288,8 @@ inline tls_key_t tls_get_key(tls_key k) {
     return __PTK_FRAMEWORK_SWIFT_KEY5;
   case tls_key::observation_transaction:
     return __PTK_FRAMEWORK_SWIFT_KEY6;
+  case tls_key::exclusivity:
+    return __PTK_FRAMEWORK_SWIFT_KEY7;
   }
 }
 

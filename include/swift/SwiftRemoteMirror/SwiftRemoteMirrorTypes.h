@@ -145,6 +145,9 @@ typedef enum swift_layout_kind {
   SWIFT_CLOSURE_CONTEXT,
 
   // A contiguous list of N Ts, typically for Builtin.FixedArray<N, T>.
+  // NumFields will report the array count. All children are the same type, so
+  // users can make a single call to swift_reflection_childOfTypeRef regardless
+  // of the count.
   SWIFT_ARRAY,
 } swift_layout_kind_t;
 
@@ -261,10 +264,24 @@ typedef struct swift_async_task_info {
   swift_reflection_ptr_t AllocatorSlabPtr;
 
   unsigned ChildTaskCount;
+  /// This pointer remains valid until the next
+  /// swift_reflection call on the given context.
   swift_reflection_ptr_t *ChildTasks;
 
   unsigned AsyncBacktraceFramesCount;
+  /// This pointer remains valid until the next
+  /// swift_reflection call on the given context.
   swift_reflection_ptr_t *AsyncBacktraceFrames;
+
+  /// The task's name, or NULL if it has none. This pointer remains valid until
+  /// the next swift_reflection call on the given context.
+  const char *Name;
+  swift_reflection_ptr_t RegistryNext;
+
+  /// The task's operation is a synchronous function.
+  ///
+  /// Introduced in Swift 6.5
+  bool HasSynchronousOperation;
 } swift_async_task_info_t;
 
 typedef struct swift_actor_info {

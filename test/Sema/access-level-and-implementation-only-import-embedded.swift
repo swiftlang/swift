@@ -3,22 +3,22 @@
 // RUN: %empty-directory(%t)
 // RUN: %target-swift-frontend -emit-module -o %t/indirects.swiftmodule \
 // RUN:   %S/Inputs/implementation-only-imports/indirects.swift \
-// RUN:   -swift-version 5 -target arm64-apple-none-macho \
+// RUN:   -target arm64-apple-none-macho \
 // RUN:   -enable-experimental-feature Embedded
 // RUN: %target-swift-frontend -emit-module -o %t/directs.swiftmodule -I %t \
 // RUN:   %S/Inputs/implementation-only-imports/directs.swift \
-// RUN:   -swift-version 5 -target arm64-apple-none-macho \
+// RUN:   -target arm64-apple-none-macho \
 // RUN:   -enable-experimental-feature Embedded
 
 // RUN: %target-swift-frontend -typecheck -verify -verify-ignore-unrelated %s -I %t \
-// RUN:   -swift-version 5 -target arm64-apple-none-macho \
+// RUN:   -target arm64-apple-none-macho \
 // RUN:   -enable-experimental-feature Embedded
 
 // REQUIRES: swift_feature_Embedded
 // REQUIRES: embedded_stdlib_cross_compiling
 
 @_implementationOnly internal import directs
-// expected-warning @-1 {{using '@_implementationOnly' without enabling library evolution for 'main' may lead to instability during execution}}
+// expected-warning @-1 {{safely use '@_implementationOnly' without library evolution by setting '-enable-experimental-feature CheckImplementationOnly' for 'main'}}
 // expected-note @-2 11 {{struct 'StructFromDirect' imported as 'internal' from 'directs' here}}
 // expected-note @-3 6 {{initializer 'init()' imported as 'internal' from 'directs' here}}
 import indirects
@@ -85,6 +85,8 @@ public func implicitlyInlinablePublic(arg: StructFromDirect = StructFromDirect()
 private func implicitlyInlinablePrivate(arg: StructFromDirect = StructFromDirect()) {
 // expected-error @-1 {{struct 'StructFromDirect' cannot be used in an embedded function not marked '@export(interface)' because 'directs' was imported implementation-only}}
 // expected-note @-2 {{global function 'implicitlyInlinablePrivate(arg:)' is not '@usableFromInline' or public}}
+// expected-error @-3 {{struct 'StructFromDirect' cannot be used in an embedded function not marked '@export(interface)' because 'directs' was imported implementation-only}}
+// expected-error @-4 {{nitializer 'init()' cannot be used in an embedded function not marked '@export(interface)' because 'directs' was imported implementation-only}}
   _ = StructFromDirect() // expected-error {{initializer 'init()' cannot be used in an embedded function not marked '@export(interface)' because 'directs' was imported implementation-only}}
   // expected-error@-1 {{struct 'StructFromDirect' cannot be used in an embedded function not marked '@export(interface)' because 'directs' was imported implementation-only}}
 
@@ -174,9 +176,9 @@ public struct ExposedLayoutPublic {
   // expected-error @-1 {{cannot use struct 'StructFromDirect' in a property declaration marked public or in a '@frozen' or '@usableFromInline' context; 'directs' has been imported as implementation-only}}
   // expected-note @-2 {{struct 'StructFromDirect' is imported by this file as 'internal' from 'directs'}}
 
-  private var privateField: StructFromDirect
+  private var privateField: StructFromDirect // expected-warning {{cannot use struct 'StructFromDirect' in a property declaration member of a type not marked '@_implementationOnly'; 'directs' has been imported as implementation-only}}
 }
 
 private struct ExposedLayoutPrivate {
-  private var privateField: StructFromDirect
+  private var privateField: StructFromDirect // expected-warning {{cannot use struct 'StructFromDirect' in a property declaration member of a type not marked '@_implementationOnly'; 'directs' has been imported as implementation-only}}
 }

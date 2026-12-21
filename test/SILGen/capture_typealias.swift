@@ -1,3 +1,4 @@
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values -parse-stdlib %s
 // RUN: %target-swift-emit-silgen -parse-stdlib %s | %FileCheck %s
 
 typealias Int = Builtin.Int64
@@ -19,4 +20,4 @@ func foo() {
   }
 }
 
-// CHECK: sil private [ossa] @$s17capture_typealias3fooyyFBi64_yXEfU_ : $@convention(thin) () -> Builtin.Int64 {
+// CHECK: sil private [closure] [ossa] @$s17capture_typealias3fooyyFBi64_yXEfU_ : $@convention(thin) () -> Builtin.Int64 {

@@ -121,7 +121,7 @@ do {
 
   ({ $0(42) } { consume($0) }) // expected-error {{cannot call value of non-function type '()'}} expected-note {{callee is here}}
 
-  { print(42) }  // expected-warning {{braces here form a trailing closure separated from its callee by multiple newlines}} expected-note {{did you mean to use a 'do' statement?}} {{3-3=do }}
+  { print(42) }  // expected-warning {{braces here form a trailing closure separated from its callee by multiple newlines}} expected-cparser-note {{did you mean to use a 'do' statement?}} {{3-3=do }} expected-astgen-note {{did you mean to use a 'do' statement?}}
   ;
 
   ({ $0(42) } { consume($0) }) // expected-error {{cannot call value of non-function type '()'}} expected-note {{callee is here}}
@@ -164,12 +164,12 @@ do {
   { $0(3) }  // expected-error {{cannot call value of non-function type '()'}} expected-note {{callee is here}}
 
   { consume($0) }(42)
-  // expected-warning@-1 {{braces here form a trailing closure separated from its callee by multiple newlines}}
+  // expected-warning @-1 {{braces here form a trailing closure separated from its callee by multiple newlines}}
 
   ({ $0(3) })  // expected-error {{cannot call value of non-function type '()'}} expected-note {{callee is here}}
 
   { consume($0) }(42)
-  // expected-warning@-1 {{braces here form a trailing closure separated from its callee by multiple newlines}}
+  // expected-warning @-1 {{braces here form a trailing closure separated from its callee by multiple newlines}}
   ;
 
   // Also a valid call (!!)
@@ -187,7 +187,8 @@ func r22162441(_ lines: [String]) {
 
 func testMap() {
   let a = 42
-  [1,a].map { $0 + 1.0 } // expected-error {{cannot convert value of type 'Int' to expected element type 'Double'}}
+  [1,a].map { $0 + 1.0 } // expected-error {{binary operator '+' cannot be applied to operands of type 'Int' and 'Double'}}
+  // expected-note@-1 {{overloads for '+' exist with these partially matching parameter lists: (Double, Double), (Int, Int)}}
 }
 
 // <rdar://problem/22414757> "UnresolvedDot" "in wrong phase" assertion from verifier
@@ -304,10 +305,10 @@ do {
   class C {}
   struct S {
     func genericallyNonOptional<T: AnyObject>(_ a: T, _ b: T, _ c: T) { }
-    // expected-note@-1 {{where 'T' = 'Optional<C>'}}
+    // expected-note@-1 {{where 'T' = 'C?'}}
 
     func f(_ a: C?, _ b: C?, _ c: C) {
-      genericallyNonOptional(a, b, c) // expected-error {{instance method 'genericallyNonOptional' requires that 'Optional<C>' be a class type}}
+      genericallyNonOptional(a, b, c) // expected-error {{instance method 'genericallyNonOptional' requires that 'C?' be a class type}}
       // expected-note @-1 {{wrapped type 'C' satisfies this requirement}}
     }
   }
@@ -382,7 +383,7 @@ let _ = [0].map {
 func rdar21078316() {
   var foo : [String : String]?
   var bar : [(String, String)]?
-  bar = foo.map { ($0, $1) }  // expected-error {{contextual closure type '([String : String]) -> [(String, String)]' expects 1 argument, but 2 were used in closure body}}
+  bar = foo.map { ($0, $1) }  // expected-error {{contextual closure type '(consuming [String : String]) -> [(String, String)]' expects 1 argument, but 2 were used in closure body}}
   // expected-error@-1{{cannot convert value of type '(Dictionary<String, String>, _)' to closure result type '[(String, String)]'}}
 }
 
@@ -574,9 +575,6 @@ returnsArray().compactMap { $0 }.compactMap { }
 // expected-warning@-1 {{expression of type 'Int' is unused}}
 // expected-warning@-2 {{result of call to 'compactMap' is unused}}
 
-// rdar://problem/30271695
-_ = ["hi"].compactMap { $0.isEmpty ? nil : $0 }
-
 // rdar://problem/32432145 - compiler should emit fixit to remove "_ in" in closures if 0 parameters is expected
 
 func r32432145(_ a: () -> ()) {}
@@ -696,7 +694,7 @@ extension Int {
 
 func rdar33429010_2() {
   let iter = I_33429010()
-  var acc: Int = 0 // expected-warning {{}}
+  var acc: Int = 0 // expected-warning {{variable 'acc' was never mutated; consider changing to 'let' constant}}
   let _: Int = AnySequence { iter }.rdar33429010(into: acc, { $0 + $1 })
   // expected-warning@-1 {{result of operator '+' is unused}}
   let _: Int = AnySequence { iter }.rdar33429010(into: acc, { $0.rdar33429010_incr($1) })
@@ -802,7 +800,7 @@ overloaded { print("hi") } // single-expression closure => typechecked with body
 overloaded { print("hi"); print("bye") } // multiple expression closure without explicit returns; can default to any return type
 // expected-error@-1 {{ambiguous use of 'overloaded'}}
 
-func not_overloaded(_ handler: () -> Int) {}
+func not_overloaded(_ handler: () -> Int) {} //
 
 not_overloaded { } // empty body
 // expected-error@-1 {{cannot convert value of type '()' to closure result type 'Int'}}
@@ -1028,7 +1026,10 @@ func rdar_59741308() {
 func r60074136() {
   func takesClosure(_ closure: ((Int) -> Void) -> Void) {}
 
-  takesClosure { ((Int) -> Void) -> Void in // expected-warning {{unnamed parameters must be written with the empty name '_'; this is an error in the Swift 6 language mode}}
+  // In Swift 5 the C++ parser only warns about an unnamed closure parameter
+  // written as a bare type; ASTGen rejects it in every language mode. This
+  // difference is intentional.
+  takesClosure { ((Int) -> Void) -> Void in // expected-cparser-warning {{unnamed parameters must be written with the empty name '_'; this is an error in the Swift 6 language mode}} expected-astgen-error {{expected identifier and ':' in parameter}}
   }
 }
 
@@ -1081,11 +1082,9 @@ let explicitUnboundResult1 = { () -> Array in [0] }
 let explicitUnboundResult2: (Array<Bool>) -> Array<Int> = {
   (arr: Array) -> Array in [0]
 }
-// FIXME: Should we prioritize the contextual result type and infer Array<Int>
-// rather than using a type variable in these cases?
-// expected-error@+1 {{unable to infer closure type without a type annotation}}
+
 let explicitUnboundResult3: (Array<Bool>) -> Array<Int> = {
-  (arr: Array) -> Array in [true]
+  (arr: Array) -> Array in [true]  // expected-error {{declared closure result 'Array<Bool>' is incompatible with contextual type 'Array<Int>'}}
 }
 
 // rdar://problem/71525503 - Assertion failed: (!shouldHaveDirectCalleeOverload(call) && "Should we have resolved a callee for this?")
@@ -1152,15 +1151,15 @@ struct R_76250381<Result, Failure: Error> {
 // expected-error@-1 {{contextual closure type '(Range<Int>.Element) -> ()' (aka '(Int) -> ()') expects 1 argument, but 4 were used in closure body}}
 
 // rdar://77022842 - crash due to a missing argument to a ternary operator
-func rdar77022842(argA: Bool? = nil, argB: Bool? = nil) {
+func rdar77022842(argA: Bool? = nil, argB: Bool? = nil) { //
   if let a = argA ?? false, if let b = argB ?? {
-    // expected-error@-1 {{initializer for conditional binding must have Optional type, not 'Bool'}}
+    // expected-warning@-1 {{initializer for conditional binding has non-optional type 'Bool'}}
     // expected-error@-2 {{cannot convert value of type 'Bool?' to expected argument type '(() -> ())?'}}
     // expected-error@-3 {{cannot convert value of type 'Void' to expected condition type 'Bool'}}
     // expected-error@-4 {{'if' may only be used as expression in return, throw, or as the source of an assignment}}
     // expected-error@-5 {{'if' must have an unconditional 'else' to be used as expression}}
-  } // expected-error {{expected '{' after 'if' condition}}
-}
+  } // expected-cparser-error {{expected '{' after 'if' condition}} expected-astgen-error {{expected body in 'if' statement}} expected-astgen-error {{expected body in 'if' statement}}
+} //
 
 // rdar://76058892 - spurious ambiguity diagnostic
 func rdar76058892() {
@@ -1174,8 +1173,7 @@ func rdar76058892() {
   func experiment(arr: [S]?) {
     test { // expected-error {{contextual closure type '() -> String' expects 0 arguments, but 1 was used in closure body}}
       if let arr = arr {
-        arr.map($0.test) // expected-note {{anonymous closure parameter '$0' is used here}} // expected-error {{generic parameter 'T' could not be inferred}}
-        // expected-error@-1 {{generic parameter 'E' could not be inferred}}
+        arr.map($0.test) // expected-note {{anonymous closure parameter '$0' is used here}}
       }
     }
   }
@@ -1429,3 +1427,18 @@ do {
       .reduce([:], { x, y in x.merging(y, uniquingKeysWith: +) })
       .mapValues { Set($0) }
 }
+
+// rdar://33204573 (The closure failed to infer the type of the parameter if it is passed in with inout)
+do {
+  func withInoutValue<T, Result>(_ value: inout T, _ execute: (inout T) -> Result) -> Result {}
+
+  struct InoutNamedPerson {
+    var name: String
+  }
+
+  var inoutNamedPerson = InoutNamedPerson(name: "a")
+
+  withInoutValue(&inoutNamedPerson) { (v) in
+    v.name = "1"
+  }
+} //

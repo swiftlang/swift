@@ -45,18 +45,98 @@ extension Context {
   func canMakeStaticObjectReadOnly(objectType: Type) -> Bool {
     bridgedPassContext.canMakeStaticObjectReadOnly(objectType.bridged)
   }
+
+  /// True if the current compilation is in whole-module mode, i.e. the SIL of all source files
+  /// of the module is available.
+  var isWholeModule: Bool {
+    bridgedPassContext.isWholeModule()
+  }
+
+  /// The ModuleDecl of the currently compiled module.
+  var moduleDecl: ModuleDecl {
+    bridgedPassContext.getModuleDecl().getAs(ModuleDecl.self)
+  }
+
+  func mangle(withSignatureSpecializedArguments: [ArgumentSpecialization],
+              resultOwnedToGuaranteed: Bool = false,
+              from function: Function) -> String {
+    let bridgedArgSpecs = withSignatureSpecializedArguments.map {
+      let bridgedKind: BridgedPassContext.SignatureSpecializedArgMangling.Kind
+      switch $0.kind {
+        case .ownedToGuaranteed: bridgedKind = .ownedToGuaranteed
+        case .guaranteedToOwned: bridgedKind = .guaranteedToOwned
+        case .dead:              bridgedKind = .dead
+        case .explode:           bridgedKind = .explode
+      }
+      return BridgedPassContext.SignatureSpecializedArgMangling(argIdx: $0.argumentIndex, kind: bridgedKind)
+    }
+    return bridgedArgSpecs.withBridgedArrayRef { bridgedArgIndices in
+      String(taking: bridgedPassContext.mangleWithSignatureSpecializedArgs(bridgedArgIndices,
+                                                                          resultOwnedToGuaranteed,
+                                                                          function.bridged))
+    }
+  }
+
+  func createSpecializedFunctionDeclaration(
+    from original: Function, withName specializedFunctionName: String,
+    withParams specializedParameters: [ParameterInfo],
+    withResults specializedResults: [ResultInfo]? = nil,
+    withRepresentation: FunctionTypeRepresentation? = nil,
+    makeBare: Bool = false,
+    preserveGenericSignature: Bool = true
+  ) -> Function {
+    return specializedFunctionName._withBridgedStringRef { nameRef in
+      let bridgedParamInfos = specializedParameters.map { $0._bridged }
+      let repr = withRepresentation ?? original.loweredFunctionType.functionTypeRepresentation
+
+      return bridgedParamInfos.withUnsafeBufferPointer { paramBuf in
+
+        if let bridgedResultInfos = specializedResults?.map({ $0._bridged }) {
+
+          return bridgedResultInfos.withUnsafeBufferPointer { resultBuf in
+            return bridgedPassContext.createSpecializedFunctionDeclaration(
+              nameRef, paramBuf.baseAddress, paramBuf.count,
+              resultBuf.baseAddress, resultBuf.count,
+              original.bridged, repr.bridged, makeBare,
+              preserveGenericSignature
+            ).function
+          }
+        } else {
+          return bridgedPassContext.createSpecializedFunctionDeclaration(
+            nameRef, paramBuf.baseAddress, paramBuf.count,
+            nil, 0,
+            original.bridged, repr.bridged, makeBare,
+            preserveGenericSignature
+          ).function
+        }
+      }
+    }
+  }
+
+  func buildSpecializedFunction<T>(specializedFunction: Function, buildFn: (Function, FunctionPassContext) -> T) -> T {
+    let nestedBridgedContext = bridgedPassContext.initializeNestedPassContext(specializedFunction.bridged)
+    let nestedContext = FunctionPassContext(_bridged: nestedBridgedContext)
+    defer { bridgedPassContext.deinitializedNestedPassContext() }
+
+    return buildFn(specializedFunction, nestedContext)
+  }
+
+  func notifyNewFunction(function: Function, derivedFrom: Function) {
+    bridgedPassContext.addFunctionToPassManagerWorklist(function.bridged, derivedFrom.bridged)
+  }
 }
 
 extension MutatingContext {
   func notifyInvalidatedStackNesting() { bridgedPassContext.notifyInvalidatedStackNesting() }
-  var needFixStackNesting: Bool { bridgedPassContext.getNeedFixStackNesting() }
 
   func tryOptimizeApplyOfPartialApply(closure: PartialApplyInst) -> Bool {
+    // The closure may be deleted.
+    let callee = closure.callee
     if bridgedPassContext.tryOptimizeApplyOfPartialApply(closure.bridged) {
       notifyInstructionsChanged()
       notifyCallsChanged()
 
-      for use in closure.callee.uses {
+      for use in callee.uses {
         if use.instruction is FullApplySite {
           notifyInstructionChanged(use.instruction)
         }
@@ -90,10 +170,17 @@ extension MutatingContext {
   }
   
   func tryOptimizeKeypath(apply: FullApplySite) -> Bool {
-    return bridgedPassContext.tryOptimizeKeypath(apply.bridged)
+    if bridgedPassContext.tryOptimizeKeypath(apply.bridged) {
+      notifyBranchesChanged()
+      notifyInstructionsChanged()
+      return true
+    }
+    return false
   }
 
-  func inlineFunction(apply: FullApplySite, mandatoryInline: Bool) {
+  /// Returns false if the apply isn't inlined.
+  @discardableResult
+  func inlineFunction(apply: FullApplySite, mandatoryInline: Bool) -> Bool {
     // This is only a best-effort attempt to notify the new cloned instructions as changed.
     // TODO: get a list of cloned instructions from the `inlineFunction`
     let instBeforeInlining = apply.previous
@@ -110,13 +197,18 @@ extension MutatingContext {
       instAfterInlining = nil
     }
 
-    bridgedPassContext.inlineFunction(apply.bridged, mandatoryInline)
+    if !bridgedPassContext.inlineFunction(apply.bridged, mandatoryInline) {
+      return false
+    }
 
     if let instBeforeInlining = instBeforeInlining?.next,
        let instAfterInlining = instAfterInlining,
        !instAfterInlining.isDeleted {
       notifyNewInstructions(from: instBeforeInlining, to: instAfterInlining)
     }
+    notifyInstructionsChanged()
+    notifyBranchesChanged()
+    return true
   }
 
   func loadFunction(function: Function, loadCalleesRecursively: Bool) -> Bool {
@@ -149,6 +241,15 @@ extension MutatingContext {
   /// on the body (i.e. SIL instructions) of another function than the currently optimized one.
   func notifyDependency(onBodyOf otherFunction: Function) {
     bridgedPassContext.notifyDependencyOnBodyOf(otherFunction.bridged)
+  }
+}
+
+extension PartialApplyInst {
+  /// The convert_escape_to_noescape that ClosureLifetimeFixup would use to promote this closure to
+  /// partial_apply [on_stack] given the current SIL, or nil. Prior to ClosureLifetimeFixup, this identifies a
+  /// non-escaping closure.
+  var nonEscapingClosureConversion: ConvertEscapeToNoEscapeInst? {
+    BridgedPassContext.getNonEscapingClosureConversion(bridged).instruction as! ConvertEscapeToNoEscapeInst?
   }
 }
 

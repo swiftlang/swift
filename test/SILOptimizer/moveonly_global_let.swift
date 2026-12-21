@@ -44,7 +44,7 @@ func consume(_: consuming Butt) {}
 
 func tryConsume() {
     // FIXME: gives different diagnostics for parse-as-library vs script global
-    consume(global) // expected-error{{}} expected-note *{{}}
+    consume(global) // expected-error{{}} expected-note *{{consumed here}}
     consume(StaticHolder.staticMember) // expected-error{{cannot be consumed}} expected-note{{consumed here}}
 }
 

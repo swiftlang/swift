@@ -15,19 +15,17 @@
 //===----------------------------------------------------------------------===//
 
 #include "TypeCheckMacros.h"
-#include "../AST/InlinableText.h"
 #include "TypeCheckType.h"
 #include "TypeChecker.h"
-#include "swift/ABI/MetadataValues.h"
 #include "swift/AST/ASTBridging.h"
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/ASTMangler.h"
 #include "swift/AST/ASTNode.h"
 #include "swift/AST/ASTPrinter.h"
-#include "swift/AST/DiagnosticsFrontend.h"
 #include "swift/AST/DiagnosticsParse.h"
 #include "swift/AST/Expr.h"
 #include "swift/AST/FreestandingMacroExpansion.h"
+#include "swift/AST/InternalMacro.h"
 #include "swift/AST/MacroDefinition.h"
 #include "swift/AST/NameLookupRequests.h"
 #include "swift/AST/PluginLoader.h"
@@ -35,6 +33,7 @@
 #include "swift/AST/PrettyStackTrace.h"
 #include "swift/AST/SourceFile.h"
 #include "swift/AST/TypeCheckRequests.h"
+#include "swift/AST/InlinableText.h"
 #include "swift/Basic/Assertions.h"
 #include "swift/Basic/BasicBridging.h"
 #include "swift/Basic/Defer.h"
@@ -50,7 +49,6 @@
 #include "swift/Sema/ConstraintSystem.h"
 #include "swift/Sema/IDETypeChecking.h"
 #include "swift/Subsystems.h"
-#include "llvm/Config/config.h"
 
 #define DEBUG_TYPE "macros"
 
@@ -284,9 +282,7 @@ initializePlugin(ASTContext &ctx, CompilerPlugin *plugin, StringRef libraryPath,
   if (!libraryPath.empty()) {
 #if SWIFT_BUILD_SWIFT_SYNTAX
     llvm::SmallString<128> resolvedLibraryPath;
-    auto fs = ctx.CASOpts.HasImmutableFileSystem
-                  ? llvm::vfs::getRealFileSystem()
-                  : ctx.SourceMgr.getFileSystem();
+    auto fs = ctx.getPluginLoader().getPluginLoadingFS();
     if (auto err = fs->getRealPath(libraryPath, resolvedLibraryPath)) {
       return llvm::createStringError(err, err.message());
     }
@@ -527,6 +523,12 @@ ArrayRef<unsigned> ExpandSynthesizedMemberMacroRequest::evaluate(
 
 ArrayRef<unsigned>
 ExpandPeerMacroRequest::evaluate(Evaluator &evaluator, Decl *decl) const {
+  // `@c @implementation` synthesizes an `@_AddSafeFFImplPeer` peer macro
+  // attribute lazily. This request is the single, cached entry point for that
+  // work, so it runs exactly once per decl; do it before walking the attached
+  // macros below so the synthesized macro is present.
+  attachSafeFFImplPeerMacroIfNeeded(decl);
+
   SmallVector<unsigned, 2> bufferIDs;
   decl->forEachAttachedMacro(MacroRole::Peer,
       [&](CustomAttr *attr, MacroDecl *macro) {
@@ -585,9 +587,20 @@ bool swift::isInvalidAttachedMacro(MacroRole role,
 
   case MacroRole::Preamble:
   case MacroRole::Body:
-    // Only function declarations.
+    // Only function declarations or computed variables with an implicit getter
+    // (no explicit getter, no setter).
     if (isa<AbstractFunctionDecl>(attachedTo))
       return false;
+
+    if (auto *var = dyn_cast<VarDecl>(attachedTo)) {
+      if (!var->hasStorage() && !var->isSettable(/*useDC=*/nullptr)) {
+        // Disallow body macros on vars with an explicit getter — the macro
+        // should be attached directly to the getter accessor instead.
+        auto *getter = var->getParsedAccessor(AccessorKind::Get);
+        if (!getter || getter->isImplicitGetter())
+          return false;
+      }
+    }
 
     break;
   }
@@ -598,6 +611,9 @@ bool swift::isInvalidAttachedMacro(MacroRole role,
 static void diagnoseInvalidDecl(Decl *decl,
                                 MacroDecl *macro,
                                 llvm::function_ref<bool(DeclName)> coversName) {
+  if (decl->getASTContext().TypeCheckerOpts.TypeCheckMacrosEagerly)
+    TypeChecker::typeCheckDecl(decl);
+
   auto &ctx = decl->getASTContext();
 
   // Diagnose invalid declaration kinds.
@@ -606,7 +622,7 @@ static void diagnoseInvalidDecl(Decl *decl,
       isa<PrecedenceGroupDecl>(decl) ||
       isa<MacroDecl>(decl) ||
       isa<ExtensionDecl>(decl) ||
-      isa<UsingDecl>(decl)) {
+      isa<FileDefaultDecl>(decl)) {
     decl->diagnose(diag::invalid_decl_in_macro_expansion, decl);
     decl->setInvalid();
 
@@ -683,7 +699,7 @@ static void validateMacroExpansion(SourceFile *expansionBuffer,
 
   for (auto item : expansionBuffer->getTopLevelItems()) {
     auto &ctx = expansionBuffer->getASTContext();
-    auto *decl = item.dyn_cast<Decl *>();
+    auto *decl = dyn_cast<Decl *>(item);
     if (!decl) {
       if (role != MacroRole::CodeItem &&
           role != MacroRole::Preamble &&
@@ -700,7 +716,7 @@ static void validateMacroExpansion(SourceFile *expansionBuffer,
       auto *var = dyn_cast<VarDecl>(attachedTo);
       if (var && var->isLet()) {
         ctx.Diags.diagnose(var->getLoc(), diag::let_accessor_expansion)
-            .warnUntilLanguageMode(6);
+            .warnUntilLanguageMode(LanguageMode::v6);
       }
 
       continue;
@@ -733,12 +749,12 @@ static bool isFromExpansionOfMacro(SourceFile *sourceFile, MacroDecl *macro,
     if (!expansion)
       return false;
 
-    if (auto expansionExpr = dyn_cast_or_null<MacroExpansionExpr>(
-            expansion.dyn_cast<Expr *>())) {
+    if (auto expansionExpr =
+            dyn_cast_or_null<MacroExpansionExpr>(dyn_cast<Expr *>(expansion))) {
       if (expansionExpr->getMacroRef().getDecl() == macro)
         return true;
     } else if (auto expansionDecl = dyn_cast_or_null<MacroExpansionDecl>(
-            expansion.dyn_cast<Decl *>())) {
+                   dyn_cast<Decl *>(expansion))) {
       if (expansionDecl->getMacroRef().getDecl() == macro)
         return true;
     } else if (auto *macroAttr = sourceFile->getAttachedMacroAttribute()) {
@@ -841,6 +857,7 @@ static GeneratedSourceInfo::Kind getGeneratedSourceInfoKind(MacroRole role) {
     return GeneratedSourceInfo::Name##MacroExpansion;
 #include "swift/Basic/MacroRoles.def"
   }
+  llvm_unreachable("covered switch");
 }
 
 // If this storage declaration is a variable with an explicit initializer,
@@ -972,7 +989,7 @@ static CharSourceRange getExpansionInsertionRange(MacroRole role,
   }
 
   case MacroRole::Body: {
-    if (auto *expr = target.dyn_cast<Expr *>()) {
+    if (auto *expr = dyn_cast<Expr *>(target)) {
       ASSERT(isa<ClosureExpr>(expr));
 
       // A closure body macro expansion replaces the full source
@@ -1049,7 +1066,7 @@ createMacroSourceFile(std::unique_ptr<llvm::MemoryBuffer> buffer,
         .getFullName()
         .getString(macroName);
   else if (auto expansionExpr =
-               dyn_cast_or_null<MacroExpansionExpr>(target.dyn_cast<Expr *>()))
+               dyn_cast_or_null<MacroExpansionExpr>(dyn_cast<Expr *>(target)))
     expansionExpr->getMacroName().getFullName().getString(macroName);
   else if (auto expansionDecl =
                dyn_cast_or_null<MacroExpansionDecl>(cast<Decl *>(target)))
@@ -1079,7 +1096,7 @@ createMacroSourceFile(std::unique_ptr<llvm::MemoryBuffer> buffer,
     ModuleDecl *originModule = nullptr;
     // FIXME: remove this workaround once namespace contents are imported into
     // their corresponding modules
-    if (macroSourceFile->getParentModule()->isClangHeaderImportModule())
+    if (macroSourceFile->getParentModule()->isClangBridgingHeaderImportModule())
       originModule = cast<Decl *>(target)->getModuleContextForNameLookup();
     performImportResolutionForClangMacroBuffer(*macroSourceFile, originModule);
   }
@@ -1107,6 +1124,7 @@ static uint8_t getRawMacroRole(MacroRole role) {
   case MacroRole::Preamble: return 9;
   case MacroRole::Body: return 10;
   }
+  llvm_unreachable("covered switch");
 }
 #endif // SWIFT_BUILD_SWIFT_SYNTAX
 
@@ -1157,6 +1175,9 @@ evaluateFreestandingMacro(FreestandingMacroExpansion *expansion,
   case MacroDefinition::Kind::Invalid:
     // Already diagnosed as an error elsewhere.
     return nullptr;
+
+  case MacroDefinition::Kind::Internal:
+    llvm_unreachable("internal macro is never freestanding");
 
   case MacroDefinition::Kind::Builtin: {
     switch (macroDef.getBuiltinKind()) {
@@ -1287,6 +1308,9 @@ std::optional<unsigned> swift::expandMacroExpr(MacroExpansionExpr *mee) {
   case MacroDefinition::Kind::Undefined:
     break;
 
+  case MacroDefinition::Kind::Internal:
+    llvm_unreachable("internal macro is never freestanding");
+
   case MacroDefinition::Kind::Builtin:
     switch (definition.getBuiltinKind()) {
     case BuiltinMacroKind::ExternalMacro:
@@ -1310,7 +1334,7 @@ std::optional<unsigned> swift::expandMacroExpr(MacroExpansionExpr *mee) {
     }
 
     auto codeItem = topLevelItems.front();
-    if (auto *expr = codeItem.dyn_cast<Expr *>())
+    if (auto *expr = dyn_cast<Expr *>(codeItem))
       expandedExpr = expr;
   } else {
     // We produced the expanded expression via a builtin macro above,
@@ -1372,7 +1396,7 @@ swift::expandFreestandingMacro(MacroExpansionDecl *med) {
 
   auto topLevelItems = macroSourceFile->getTopLevelItems();
   for (auto item : topLevelItems) {
-    if (auto *decl = item.dyn_cast<Decl *>())
+    if (auto *decl = dyn_cast<Decl *>(item))
       decl->setDeclContext(dc);
   }
   return macroSourceFile->getBufferID();
@@ -1388,10 +1412,10 @@ static SourceFile *evaluateAttachedMacro(MacroDecl *macro, Decl *attachedTo,
   if (role == MacroRole::Peer) {
     dc = attachedTo->getDeclContext();
   } else if (role == MacroRole::Conformance || role == MacroRole::Extension) {
-    // Conformance macros always expand to extensions at file-scope.
+    // Conformance macros always expand to extensions at top-level file-scope.
     dc = attachedTo->getDeclContext();
     if (!isa<ClangModuleUnit>(dc->getModuleScopeContext()))
-      dc = dc->getParentSourceFile();
+      dc = dc->getOutermostParentSourceFile();
     else
       ASSERT(isa<FileUnit>(dc) && !isa<SourceFile>(dc) && "decls imported from Clang should not have a SourceFile");
   } else {
@@ -1522,6 +1546,17 @@ static SourceFile *evaluateAttachedMacro(MacroDecl *macro, Decl *attachedTo,
       // FIXME: Error here.
       return nullptr;
     }
+  }
+
+  case MacroDefinition::Kind::Internal: {
+    // Internal macros are implemented directly in the compiler and have
+    // direct access to the AST. They still produce source text that we parse
+    // into a macro-expansion buffer below.
+    std::string result =
+        macroDef.getInternalMacro()->expandAttached(ctx, attachedTo);
+    evaluatedSource = llvm::MemoryBuffer::getMemBufferCopy(
+        result, adjustMacroExpansionBufferName(*discriminator));
+    break;
   }
 
   case MacroDefinition::Kind::Expanded: {
@@ -1677,6 +1712,10 @@ static SourceFile *evaluateAttachedMacro(MacroDecl *macro,
   case MacroDefinition::Kind::Undefined:
   case MacroDefinition::Kind::Invalid:
     // Already diagnosed as an error elsewhere.
+    return nullptr;
+
+  case MacroDefinition::Kind::Internal:
+    // Internal macros attach to declarations, not closures.
     return nullptr;
 
   case MacroDefinition::Kind::Builtin: {
@@ -1945,28 +1984,43 @@ std::optional<unsigned>
 ExpandBodyMacroRequest::evaluate(Evaluator &evaluator,
                                  AnyFunctionRef fn) const {
   std::optional<unsigned> bufferID;
-  fn.forEachAttachedMacro(
-      MacroRole::Body,
-      [&](CustomAttr *customAttr, MacroDecl *macro) {
-        // FIXME: Should we complain if we already expanded a body macro?
-        if (bufferID)
-          return;
 
-        SourceFile * macroSourceFile = nullptr;
-        if (auto *fnDecl = fn.getAbstractFunctionDecl()) {
-          macroSourceFile = ::evaluateAttachedMacro(
-              macro, fnDecl, customAttr, false, MacroRole::Body);
-        } else if (auto *closure =
-            dyn_cast_or_null<ClosureExpr>(fn.getAbstractClosureExpr())) {
-          macroSourceFile = ::evaluateAttachedMacro(
-              macro, closure, customAttr, MacroRole::Body);
+  auto expandMacro = [&](CustomAttr *customAttr, MacroDecl *macro) {
+    // FIXME: Should we complain if we already expanded a body macro?
+    if (bufferID)
+      return;
+
+    SourceFile *macroSourceFile = nullptr;
+    if (auto *fnDecl = fn.getAbstractFunctionDecl()) {
+      macroSourceFile = ::evaluateAttachedMacro(macro, fnDecl, customAttr,
+                                                false, MacroRole::Body);
+    } else if (auto *closure =
+                   dyn_cast_or_null<ClosureExpr>(fn.getAbstractClosureExpr())) {
+      macroSourceFile =
+          ::evaluateAttachedMacro(macro, closure, customAttr, MacroRole::Body);
+    }
+
+    if (!macroSourceFile)
+      return;
+
+    bufferID = macroSourceFile->getBufferID();
+  };
+
+  // Body macros on a computed getter-only var are attached to the VarDecl,
+  // not to the implicit getter accessor.
+  if (auto *functionDecl = fn.getAbstractFunctionDecl()) {
+    if (auto *accessor = dyn_cast<AccessorDecl>(functionDecl)) {
+      if (auto *var = dyn_cast<VarDecl>(accessor->getStorage())) {
+        var->forEachAttachedMacro(MacroRole::Body, expandMacro);
+
+        if (bufferID) {
+          return bufferID;
         }
+      }
+    }
+  }
 
-        if (!macroSourceFile)
-          return;
-
-        bufferID = macroSourceFile->getBufferID();
-      });
+  fn.forEachAttachedMacro(MacroRole::Body, expandMacro);
 
   return bufferID;
 }
@@ -2008,6 +2062,16 @@ static TinyPtrVector<ProtocolDecl *> getIntroducedConformances(
 
   TinyPtrVector<ProtocolDecl *> introducedConformances;
   for (auto protocol : *potentialConformances) {
+    // An extension macro attached to a protocol cannot add new conformances.
+    // Instead, treat the protocols this protocol already inherits from as
+    // already present, so the macro is not asked to add them. Protocols have
+    // no conformance table, so don't use 'lookupConformance' for them.
+    if (auto *proto = dyn_cast<ProtocolDecl>(nominal)) {
+      if (!proto->inheritsFrom(protocol))
+        introducedConformances.push_back(protocol);
+      continue;
+    }
+
     SmallVector<ProtocolConformance *, 2> existingConformances;
     nominal->lookupConformance(protocol, existingConformances);
 
@@ -2151,17 +2215,6 @@ std::optional<unsigned> swift::expandExtensions(CustomAttr *attr,
     // Bind the extension to the original nominal type.
     extension->setExtendedNominal(nominal);
     nominal->addExtension(extension);
-
-    // Most other macro-generated declarations are visited through calling
-    // 'visitAuxiliaryDecls' on the original declaration the macro is attached
-    // to. We don't do this for macro-generated extensions, because the
-    // extension is not a peer of the original declaration. Instead of
-    // requiring all callers of 'visitAuxiliaryDecls' to understand the
-    // hoisting behavior of macro-generated extensions, we make the
-    // extension accessible through 'getTopLevelDecls()'.
-    if (auto file = dyn_cast<FileUnit>(
-            decl->getDeclContext()->getModuleScopeContext()))
-      file->getOrCreateSynthesizedFile().addTopLevelDecl(extension);
 
     // Don't validate documented conformances for the 'conformance' role.
     if (role == MacroRole::Conformance)
@@ -2343,6 +2396,22 @@ ResolveMacroRequest::evaluate(Evaluator &evaluator,
   if (!macroExpansion->getMacroRef() && macroRef.getAttr())
     macroRef.getAttr()->setInvalid();
 
+  // The standard library's `@Pimpl` is experimental. Leaving the attribute
+  // unresolved keeps it from expanding.
+  if (auto *attr = macroRef.getAttr()) {
+    auto *macro =
+        dyn_cast_or_null<MacroDecl>(macroExpansion->getMacroRef().getDecl());
+    if (macro && macro->getModuleContext()->isStdlibModule() &&
+        macro->getBaseIdentifier().is("Pimpl") &&
+        !ctx.LangOpts.hasFeature(Feature::PimplMacro)) {
+      ctx.Diags.diagnose(attr->getLocation(),
+                         diag::attribute_requires_experimental_feature, attr,
+                         "PimplMacro");
+      attr->setInvalid();
+      return ConcreteDeclRef();
+    }
+  }
+
   // Macro expressions and declarations have their own stored macro
   // reference. If we got a reference, store it there, too.
   // FIXME: This duplication of state is really unfortunate.
@@ -2365,8 +2434,7 @@ ResolveMacroConformances::evaluate(Evaluator &evaluator,
   SmallVector<Type, 2> protocols;
   for (Expr *&expr : const_cast<MacroRoleAttr *>(attr)->getConformances()) {
     using namespace constraints;
-    auto target = SyntacticElementTarget(expr, dc, CTP_Unused, Type(),
-                                         /*isDiscarded=*/true);
+    auto target = SyntacticElementTarget(expr, dc, CTP_Unused, Type());
     if (ConstraintSystem::preCheckTarget(target))
       continue;
     auto *typeExpr = dyn_cast<TypeExpr>(target.getAsExpr());

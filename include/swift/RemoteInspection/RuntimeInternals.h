@@ -125,6 +125,8 @@ struct AsyncTaskPrivateStorage {
   uint32_t Id;
   typename Runtime::StoredSize BasePriority;
   typename Runtime::StoredPointer DependencyRecord;
+  typename Runtime::StoredPointer RegistryNext;
+  typename Runtime::StoredPointer RegistryPrev;
 };
 
 template <typename Runtime, typename ActiveTaskStatus>
@@ -154,6 +156,13 @@ struct FutureAsyncContextPrefix {
   typename Runtime::StoredSignedPointer AsyncEntryPoint;
   typename Runtime::StoredPointer ClosureContext;
   typename Runtime::StoredPointer ErrorResult;
+};
+
+/// Precedes the bare initial `AsyncContext` of a synchronous operation task.
+template <typename Runtime>
+struct SynchronousDiscardingContextPrefix {
+  typename Runtime::StoredSignedPointer Function;
+  typename Runtime::StoredPointer ClosureContext;
 };
 
 template <typename Runtime>
@@ -194,10 +203,44 @@ struct TaskGroupTaskStatusRecord : TaskStatusRecord<Runtime> {
   typename Runtime::StoredPointer FirstChild;
 };
 
+/// Mirror of `TaskDependencyStatusRecord` in include/swift/ABI/TaskStatus.h.
+template <typename Runtime>
+struct TaskDependencyStatusRecord : TaskStatusRecord<Runtime> {
+  // A union whose largest member is a SerialExecutorRef.
+  typename Runtime::StoredPointer DependentOn[2];
+  uint32_t DependencyKind;
+  typename Runtime::StoredPointer NextWaitingTask;
+
+  static const uint32_t WaitingOnTask = 1;
+};
+
 template <typename Runtime>
 struct ChildFragment {
   typename Runtime::StoredPointer Parent;
   typename Runtime::StoredPointer NextChild;
+  typename Runtime::StoredPointer PrevChild;
+};
+
+template <typename Runtime>
+struct GroupChildFragment {
+  typename Runtime::StoredPointer Group;
+  typename Runtime::StoredPointer NextReadyTaskAndErrorFlag;
+};
+
+/// Mirror of `AsyncTask::NameFragment` in include/swift/ABI/Task.h.
+/// Tail-allocated immediately after `AsyncTask` iff
+/// `JobFlags::task_hasInitialTaskName()` is set.
+template <typename Runtime>
+struct NameFragment {
+  typename Runtime::StoredPointer Name;
+  typename Runtime::StoredSize NameLength;
+};
+
+template <typename Runtime>
+struct FutureFragment {
+  // The low 2 bits are the status, the rest is a pointer to the first
+  // waiting AsyncTask.
+  typename Runtime::StoredPointer WaitQueue;
 };
 
 } // end namespace reflection

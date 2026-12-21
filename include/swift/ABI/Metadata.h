@@ -19,11 +19,12 @@
 
 #include <atomic>
 #include <iterator>
-#include <string>
+#include <limits>
 #include <type_traits>
 #include <utility>
 #include <string.h>
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/Support/MathExtras.h"
 #include "swift/Strings.h"
 #include "swift/Runtime/Config.h"
 #include "swift/Runtime/Once.h"
@@ -34,12 +35,20 @@
 #include "swift/ABI/TargetLayout.h"
 #include "swift/ABI/TrailingObjects.h"
 #include "swift/ABI/ValueWitnessTable.h"
+// Malloc.h (AlignedAlloc/AlignedFree) is not used by anything in this file;
+// it's included here only for the benefit of clients that don't include it
+// themselves. Its posix_memalign/aligned_alloc usage is hosted-only, and all
+// real callers of AlignedAlloc/AlignedFree are hosted-only compiler code
+// (lib/AST, lib/SIL, lib/SILOptimizer), so keep this hosted-only.
+#if __STDC_HOSTED__
 #include "swift/Basic/Malloc.h"
+#endif
 #include "swift/Basic/FlaggedPointer.h"
 #include "swift/Basic/RelativePointer.h"
 #include "swift/Demangling/Demangle.h"
 #include "swift/Demangling/ManglingMacros.h"
 #include "swift/Basic/Unreachable.h"
+#include "swift/shims/Metadata.h"
 #include "swift/shims/HeapObject.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/Casting.h"
@@ -195,6 +204,16 @@ static inline const FullMetadata<T> *asFullMetadata(const T *metadata) {
   return asFullMetadata(const_cast<T*>(metadata));
 }
 
+/// Given a full metadata pointer, produce the regular metadata pointer.
+template <class T>
+static inline T *asMetadata(FullMetadata<T> *metadata) {
+  return (T *) (((typename T::HeaderType*) metadata) + 1);
+}
+template <class T>
+static inline const T *asMetadata(const FullMetadata<T> *metadata) {
+  return asMetadata(const_cast<FullMetadata<T> *>(metadata));
+}
+
 // std::result_of is busted in Xcode 5. This is a simplified reimplementation
 // that isn't SFINAE-safe.
 namespace {
@@ -336,7 +355,7 @@ public:
     return getValueWitnesses()->getTypeLayout();
   }
 
-  void setValueWitnesses(const ValueWitnessTable *table) {
+  void setValueWitnesses(const TargetValueWitnessTable<Runtime> *table) {
     asFullMetadata(this)->ValueWitnesses = table;
   }
 
@@ -638,8 +657,9 @@ template<typename Runtime> struct TargetMethodDescriptor;
 
 template<typename Runtime>
 using TargetRelativeMethodDescriptorPointer =
-  RelativeIndirectablePointer<const TargetMethodDescriptor<Runtime>,
-                              /*nullable*/ true>;
+  TargetRelativeIndirectablePointer<Runtime,
+                                    const TargetMethodDescriptor<Runtime>,
+                                    /*nullable*/ true>;
 
 using RelativeMethodDescriptorPointer =
   TargetRelativeMethodDescriptorPointer<InProcess>;
@@ -648,8 +668,9 @@ template<typename Runtime> struct TargetProtocolRequirement;
 
 template<typename Runtime>
 using TargetRelativeProtocolRequirementPointer =
-  RelativeIndirectablePointer<const TargetProtocolRequirement<Runtime>,
-                              /*nullable*/ true>;
+  TargetRelativeIndirectablePointer<Runtime,
+                                    const TargetProtocolRequirement<Runtime>,
+                                    /*nullable*/ true>;
 
 using RelativeProtocolRequirementPointer =
   TargetRelativeProtocolRequirementPointer<InProcess>;
@@ -1043,6 +1064,8 @@ public:
   }
   void setInstanceSize(StoredSize size) {
     assert(isTypeMetadata());
+    assert(size <= std::numeric_limits<decltype(InstanceSize)>::max() &&
+           "class instance size does not fit in the InstanceSize field");
     InstanceSize = size;
   }
 
@@ -1052,6 +1075,9 @@ public:
   }
   void setInstanceAddressPoint(StoredSize size) {
     assert(isTypeMetadata());
+    assert(size <= std::numeric_limits<decltype(InstanceAddressPoint)>::max() &&
+           "class instance address point does not fit in the "
+           "InstanceAddressPoint field");
     InstanceAddressPoint = size;
   }
 
@@ -1740,6 +1766,17 @@ struct TargetFixedArrayTypeMetadata : public TargetMetadata<Runtime> {
 };
 using FixedArrayTypeMetadata = TargetFixedArrayTypeMetadata<InProcess>;
 
+/// The structure of `Builtin.Borrow` type metadata.
+template <typename Runtime>
+struct TargetBorrowTypeMetadata : public TargetMetadata<Runtime> {
+  ConstTargetMetadataPointer<Runtime, swift::TargetMetadata> Referent;
+
+  static bool classof(const TargetMetadata<Runtime> *metadata) {
+    return metadata->getKind() == MetadataKind::Borrow;
+  }
+};
+using BorrowTypeMetadata = TargetBorrowTypeMetadata<InProcess>;
+
 /// The structure of tuple type metadata.
 template <typename Runtime>
 struct TargetTupleTypeMetadata : public TargetMetadata<Runtime> {
@@ -1812,6 +1849,11 @@ TargetTupleTypeMetadata<Runtime>::getOffsetToNumElements() -> StoredSize {
 }
 
 template <typename Runtime>
+struct TargetCOMInterfaceID {
+  uint8_t Bytes[16];
+};
+
+template <typename Runtime>
 struct swift_ptrauth_struct_context_descriptor(ProtocolDescriptor)
     TargetProtocolDescriptor;
 
@@ -1882,8 +1924,9 @@ using AssociatedWitnessTableAccessFunction =
 
 template<typename Runtime>
 using TargetRelativeProtocolConformanceDescriptorPointer =
-  RelativeIndirectablePointer<const TargetProtocolConformanceDescriptor<Runtime>,
-                              /*nullable*/ false>;
+  TargetRelativeIndirectablePointer<
+      Runtime, const TargetProtocolConformanceDescriptor<Runtime>,
+      /*nullable*/ false>;
 
 /// A relative witness table for a protocol.
 ///
@@ -1917,6 +1960,8 @@ enum class ExistentialTypeRepresentation {
   Class,
   /// The type uses the Error boxed existential representation.
   Error,
+  /// The type is represented by a single COM interface pointer.
+  COM,
 };
 
 /// The structure of type metadata for simple existential types which
@@ -2172,7 +2217,7 @@ private:
     if (!Flags.hasTypePacks())
       return 0;
 
-    return getGenSigPackShapeHeader().NumTypePacks;
+    return getGenSigPackShapeHeader().NumPacks;
   }
 
   const TargetGenericContextDescriptorHeader<Runtime> *
@@ -2579,13 +2624,29 @@ struct TargetGenericBoxHeapMetadata : public TargetBoxHeapMetadata<Runtime> {
     return reinterpret_cast<OpaqueValue *>(bytes + Offset);
   }
 
-  /// Get the allocation size of this box.
-  unsigned getAllocSize() const {
-    return Offset + BoxedType->getValueWitnesses()->getSize();
+  typename Runtime::StoredSize getAllocSize() const {
+    using StoredSize = typename Runtime::StoredSize;
+    return (StoredSize)Offset +
+           (StoredSize)BoxedType->getValueWitnesses()->getSize();
+  }
+
+  /// Get the allocation size of this box, writing it into \p result. Returns
+  /// false if the calculation overflowed and the size is not representable.
+  bool
+  getAllocSizeCheckingOverflow(typename Runtime::StoredSize &result) const {
+    using StoredSize = typename Runtime::StoredSize;
+    bool overflowed = false;
+    StoredSize size = llvm::SaturatingAdd(
+        (StoredSize)Offset,
+        (StoredSize)BoxedType->getValueWitnesses()->getSize(), &overflowed);
+    if (overflowed)
+      return false;
+    result = size;
+    return true;
   }
 
   /// Get the allocation alignment of this box.
-  unsigned getAllocAlignMask() const {
+  typename Runtime::StoredSize getAllocAlignMask() const {
     // Heap allocations are at least pointer aligned.
     return BoxedType->getValueWitnesses()->getAlignmentMask()
       | (alignof(void*) - 1);
@@ -2698,7 +2759,7 @@ struct TargetGenericWitnessTable {
   /// Private data for the instantiator.  Out-of-line so that the rest
   /// of this structure can be constant. Might be null when building with
   /// -disable-preallocated-instantiation-caches.
-  RelativeDirectPointer<PrivateDataType> PrivateData;
+  TargetRelativeDirectPointer<Runtime, PrivateDataType> PrivateData;
 
   uint16_t getWitnessTablePrivateSizeInWords() const {
     return WitnessTablePrivateSizeInWordsAndRequiresInstantiation >> 1;
@@ -2721,14 +2782,17 @@ struct TargetTypeMetadataRecord {
 private:
   union {
     /// A direct reference to a nominal type descriptor.
-    RelativeDirectPointerIntPair<TargetContextDescriptor<Runtime>,
-                                 TypeReferenceKind>
-      DirectNominalTypeDescriptor;
+    TargetRelativeDirectPointerIntPair<
+        Runtime, TargetContextDescriptor<Runtime>, TypeReferenceKind>
+        DirectNominalTypeDescriptor;
 
     /// An indirect reference to a nominal type descriptor.
-    RelativeDirectPointerIntPair<TargetSignedPointer<Runtime, TargetContextDescriptor<Runtime> * __ptrauth_swift_type_descriptor>,
-                                 TypeReferenceKind>
-      IndirectNominalTypeDescriptor;
+    TargetRelativeDirectPointerIntPair<
+        Runtime,
+        TargetSignedPointer<Runtime, TargetContextDescriptor<Runtime> *
+                                         __ptrauth_swift_type_descriptor>,
+        TypeReferenceKind>
+        IndirectNominalTypeDescriptor;
 
     // We only allow a subset of the TypeReferenceKinds here.
     // Should we just acknowledge that this is a different enum?
@@ -2794,11 +2858,11 @@ private:
 
 public:
   /// The type of the global actor.
-  RelativeDirectPointer<const char, /*nullable*/ false> type;
+  TargetRelativeDirectPointer<Runtime, const char, /*nullable*/ false> type;
 
   /// The conformance of the global actor to the GlobalActor protocol.
-  RelativeIndirectablePointer<
-      const TargetProtocolConformanceDescriptor<Runtime>,
+  TargetRelativeIndirectablePointer<
+      Runtime, const TargetProtocolConformanceDescriptor<Runtime>,
       /*nullable*/ false,
       /*offset*/ int32_t,
       /*indirect type*/ SignedDescriptorPointer>
@@ -2855,7 +2919,8 @@ private:
   TargetTypeReference<Runtime> TypeRef;
 
   /// The witness table pattern, which may also serve as the witness table.
-  RelativeDirectPointer<const TargetWitnessTable<Runtime>> WitnessTablePattern;
+  TargetRelativeDirectPointer<Runtime, const TargetWitnessTable<Runtime>>
+      WitnessTablePattern;
 
   /// Various flags, including the kind of conformance.
   ConformanceFlags Flags;
@@ -2966,8 +3031,7 @@ public:
         numTrailingObjects(OverloadToken<ResilientWitness>()));
   }
 
-  ConstTargetPointer<Runtime, GenericWitnessTable>
-  getGenericWitnessTable() const {
+  const GenericWitnessTable *getGenericWitnessTable() const {
     if (!Flags.hasGenericWitnessTable())
       return nullptr;
 
@@ -3099,6 +3163,22 @@ struct swift_ptrauth_struct_context_descriptor(ContextDescriptor)
   /// conditional inverted protocols of the corresponding `GenericContext`.
   const InvertibleProtocolSet *
   getInvertedProtocols() const;
+
+  /// Whether this type's primary definition is `~Protocol` and has no
+  /// conditional conformance to the protocol.
+  bool isUnconditionallySuppressing(InvertibleProtocolKind kind) const {
+    auto *inverted = getInvertedProtocols();
+    if (!inverted || !inverted->contains(kind))
+      return false;
+
+    if (auto *genericContext = getGenericContext()) {
+      if (genericContext->hasConditionalInvertedProtocols() &&
+          genericContext->getConditionalInvertedProtocols().contains(kind))
+        return false;
+    }
+
+    return true;
+  }
 
   /// Is this context part of a C-imported module?
   bool isCImportedContext() const;
@@ -3308,15 +3388,18 @@ struct swift_ptrauth_struct_context_descriptor(ProtocolDescriptor)
     : TargetContextDescriptor<Runtime>,
       swift::ABI::TrailingObjects<
         TargetProtocolDescriptor<Runtime>,
+        TargetCOMInterfaceID<Runtime>,
         TargetGenericRequirementDescriptor<Runtime>,
         TargetProtocolRequirement<Runtime>>
 {
 private:
-  using TrailingObjects
-    = swift::ABI::TrailingObjects<
-        TargetProtocolDescriptor<Runtime>,
-        TargetGenericRequirementDescriptor<Runtime>,
-        TargetProtocolRequirement<Runtime>>;
+  using COMInterfaceID = TargetCOMInterfaceID<Runtime>;
+
+  using TrailingObjects =
+      swift::ABI::TrailingObjects<TargetProtocolDescriptor<Runtime>,
+                                  COMInterfaceID,
+                                  TargetGenericRequirementDescriptor<Runtime>,
+                                  TargetProtocolRequirement<Runtime>>;
 
   friend TrailingObjects;
 
@@ -3324,6 +3407,12 @@ private:
   using OverloadToken = typename TrailingObjects::template OverloadToken<T>;
 
 public:
+  size_t numTrailingObjects(OverloadToken<COMInterfaceID>) const {
+    SpecialProtocol protocol =
+        getProtocolContextDescriptorFlags().getSpecialProtocol();
+    return protocol == SpecialProtocol::COM ? 1 : 0;
+  }
+
   size_t numTrailingObjects(
             OverloadToken<TargetGenericRequirementDescriptor<Runtime>>) const {
     return NumRequirementsInSignature;
@@ -3350,10 +3439,25 @@ public:
 
   /// Associated type names, as a space-separated list in the same order
   /// as the requirements.
-  RelativeDirectPointer<const char, /*Nullable=*/true> AssociatedTypeNames;
+  TargetRelativeDirectPointer<Runtime, const char, /*Nullable=*/true>
+      AssociatedTypeNames;
 
   ProtocolContextDescriptorFlags getProtocolContextDescriptorFlags() const {
     return ProtocolContextDescriptorFlags(this->Flags.getKindSpecificFlags());
+  }
+
+  /// Retrieve the target-native 16-byte interface identifier for this COM
+  /// interface protocol.
+  ///
+  /// A COM protocol descriptor carries the bytes inline immediately after its
+  /// fixed header. Other protocol descriptors have no such trailing field,
+  /// preserving their existing layout.
+  const uint8_t *getCOMInterfaceID() const {
+    SpecialProtocol protocol =
+        getProtocolContextDescriptorFlags().getSpecialProtocol();
+    if (protocol == SpecialProtocol::COM)
+      return this->template getTrailingObjects<COMInterfaceID>()->Bytes;
+    return nullptr;
   }
 
   /// Retrieve the requirements that make up the requirement signature of
@@ -3393,22 +3497,26 @@ public:
   }
 };
 
+static_assert(sizeof(_SwiftProtocolDescriptorHeader) == sizeof(TargetProtocolDescriptor<InProcess>),
+              "_SwiftProtocolDescriptorHeader does not match TargetProtocolDescriptor");
+
 /// The descriptor for an opaque type.
 template <typename Runtime>
 struct swift_ptrauth_struct_context_descriptor(OpaqueTypeDescriptor)
     TargetOpaqueTypeDescriptor final
     : TargetContextDescriptor<Runtime>,
-    TrailingGenericContextObjects<TargetOpaqueTypeDescriptor<Runtime>,
-                                  TargetGenericContextDescriptorHeader,
-                                  RelativeDirectPointer<const char>,
-                                  InvertibleProtocolSet>
-{
+      TrailingGenericContextObjects<
+          TargetOpaqueTypeDescriptor<Runtime>,
+          TargetGenericContextDescriptorHeader,
+          TargetRelativeDirectPointer<Runtime, const char>,
+          InvertibleProtocolSet> {
 private:
   using TrailingGenericContextObjects =
-      swift::TrailingGenericContextObjects<TargetOpaqueTypeDescriptor<Runtime>,
-                                           TargetGenericContextDescriptorHeader,
-                                           RelativeDirectPointer<const char>,
-                                           InvertibleProtocolSet>;
+      swift::TrailingGenericContextObjects<
+            TargetOpaqueTypeDescriptor<Runtime>,
+            TargetGenericContextDescriptorHeader,
+            TargetRelativeDirectPointer<Runtime, const char>,
+            InvertibleProtocolSet>;
   using TrailingObjects =
     typename TrailingGenericContextObjects::TrailingObjects;
   friend TrailingObjects;
@@ -3429,15 +3537,16 @@ public:
   }
   
   using TrailingGenericContextObjects::numTrailingObjects;
-  size_t numTrailingObjects(OverloadToken<RelativeDirectPointer<const char>>) const {
+  size_t numTrailingObjects(
+      OverloadToken<TargetRelativeDirectPointer<Runtime, const char>>) const {
     return getNumUnderlyingTypeArguments();
   }
-  
-  const RelativeDirectPointer<const char> &
+
+  const TargetRelativeDirectPointer<Runtime, const char> &
   getUnderlyingTypeArgumentMangledName(unsigned i) const {
     assert(i < getNumUnderlyingTypeArguments());
-    return (this
-         ->template getTrailingObjects<RelativeDirectPointer<const char>>())[i];
+    return (this->template getTrailingObjects<
+            TargetRelativeDirectPointer<Runtime, const char>>())[i];
   }
 
   llvm::StringRef getUnderlyingTypeArgument(unsigned i) const {
@@ -3652,6 +3761,8 @@ struct TargetGenericClassMetadataPattern final :
   friend TrailingObjects;
 
   using TargetGenericMetadataPattern<Runtime>::PatternFlags;
+  using GenericMetadataPartialPattern =
+      TargetGenericMetadataPartialPattern<Runtime>;
 
   /// The heap-destructor function.
   TargetCompactFunctionPointer<Runtime, HeapObjectDestroyer> Destroy;
@@ -3677,7 +3788,10 @@ struct TargetGenericClassMetadataPattern final :
   /// in words.
   uint16_t MetaclassRODataOffset;
 
-  uint16_t Reserved;
+  /// The size in pointer words of the native instance-prefix template.
+  /// Generic metadata layout rounds this up to the instance alignment to
+  /// produce the final HeapObject address point.
+  uint16_t InstancePrefixSizeInWords;
 
   bool hasImmediateMembersPattern() const {
     return PatternFlags.class_hasImmediateMembersPattern();
@@ -3983,7 +4097,10 @@ struct TargetCanonicalSpecializedMetadatasListEntry {
 
 template <typename Runtime>
 struct TargetCanonicalSpecializedMetadataAccessorsListEntry {
-  TargetCompactFunctionPointer<Runtime, MetadataResponse(MetadataRequest), /*Nullable*/ false> accessor;
+  TargetCompactFunctionPointer<
+      Runtime, SWIFT_CC(swift) MetadataResponse(MetadataRequest),
+      /*Nullable*/ false>
+      accessor;
 };
 
 template <typename Runtime>
@@ -4231,49 +4348,85 @@ struct TargetObjCResilientClassStubInfo {
   TargetRelativeDirectPointer<Runtime, const void> Stub;
 };
 
+/// Describes bytes copied ahead of a native class instance's address point.
+///
+/// This is an optional trailing record in a class context descriptor, selected
+/// by TypeContextDescriptorFlags::class_hasInstancePrefix(). It is deliberately
+/// independent of any particular foreign object model.
+///
+/// The prefix template contains exactly PrefixSizeInWords pointer words. The
+/// allocator copies it immediately before the HeapObject address point.
+/// InstanceAddressPoint can be larger than the template when leading padding
+/// is needed to preserve the native instance alignment.
+///
+/// A descriptor always references the complete template for that dynamic
+/// class, including inherited prefix words. Consequently the allocator needs
+/// no static knowledge of the allocation's class declaration.
+///
+/// The record is last among the class descriptor's trailing records so a
+/// future version can append data without changing the locations of existing
+/// trailing records. Runtimes must reject versions they do not understand.
+template <typename Runtime>
+struct TargetClassInstancePrefixDescriptor {
+  using PrefixTemplatePointerType =
+      TargetRelativeDirectPointer<Runtime, const void, /*nullable*/ false>;
+  static constexpr uint16_t CurrentVersion =
+      ClassInstancePrefixDescriptorVersion;
+
+  uint16_t Version;
+  uint16_t PrefixSizeInWords;
+  PrefixTemplatePointerType PrefixTemplate;
+};
+
+using ClassInstancePrefixDescriptor =
+    TargetClassInstancePrefixDescriptor<InProcess>;
+
 template <typename Runtime>
 class swift_ptrauth_struct_context_descriptor(ClassDescriptor)
     TargetClassDescriptor final
     : public TargetTypeContextDescriptor<Runtime>,
-      public TrailingGenericContextObjects<TargetClassDescriptor<Runtime>,
-                              TargetTypeGenericContextDescriptorHeader,
-                              /*additional trailing objects:*/
-                              TargetResilientSuperclass<Runtime>,
-                              TargetForeignMetadataInitialization<Runtime>,
-                              TargetSingletonMetadataInitialization<Runtime>,
-                              TargetVTableDescriptorHeader<Runtime>,
-                              TargetMethodDescriptor<Runtime>,
-                              TargetOverrideTableHeader<Runtime>,
-                              TargetMethodOverrideDescriptor<Runtime>,
-                              TargetObjCResilientClassStubInfo<Runtime>,
-                              TargetCanonicalSpecializedMetadatasListCount<Runtime>,
-                              TargetCanonicalSpecializedMetadatasListEntry<Runtime>,
-                              TargetCanonicalSpecializedMetadataAccessorsListEntry<Runtime>,
-                              TargetCanonicalSpecializedMetadatasCachingOnceToken<Runtime>,
-                              InvertibleProtocolSet,
-                              TargetSingletonMetadataPointer<Runtime>,
-                              TargetMethodDefaultOverrideTableHeader<Runtime>,
-                              TargetMethodDefaultOverrideDescriptor<Runtime>> {
+      public TrailingGenericContextObjects<
+          TargetClassDescriptor<Runtime>,
+          TargetTypeGenericContextDescriptorHeader,
+          /*additional trailing objects:*/
+          TargetResilientSuperclass<Runtime>,
+          TargetForeignMetadataInitialization<Runtime>,
+          TargetSingletonMetadataInitialization<Runtime>,
+          TargetVTableDescriptorHeader<Runtime>,
+          TargetMethodDescriptor<Runtime>,
+          TargetOverrideTableHeader<Runtime>,
+          TargetMethodOverrideDescriptor<Runtime>,
+          TargetObjCResilientClassStubInfo<Runtime>,
+          TargetCanonicalSpecializedMetadatasListCount<Runtime>,
+          TargetCanonicalSpecializedMetadatasListEntry<Runtime>,
+          TargetCanonicalSpecializedMetadataAccessorsListEntry<Runtime>,
+          TargetCanonicalSpecializedMetadatasCachingOnceToken<Runtime>,
+          InvertibleProtocolSet,
+          TargetSingletonMetadataPointer<Runtime>,
+          TargetMethodDefaultOverrideTableHeader<Runtime>,
+          TargetMethodDefaultOverrideDescriptor<Runtime>,
+          TargetClassInstancePrefixDescriptor<Runtime>> {
 private:
-  using TrailingGenericContextObjects = 
-    swift::TrailingGenericContextObjects<TargetClassDescriptor<Runtime>,
-                                         TargetTypeGenericContextDescriptorHeader,
-                                         TargetResilientSuperclass<Runtime>,
-                                         TargetForeignMetadataInitialization<Runtime>,
-                                         TargetSingletonMetadataInitialization<Runtime>,
-                                         TargetVTableDescriptorHeader<Runtime>,
-                                         TargetMethodDescriptor<Runtime>,
-                                         TargetOverrideTableHeader<Runtime>,
-                                         TargetMethodOverrideDescriptor<Runtime>,
-                                         TargetObjCResilientClassStubInfo<Runtime>,
-                                         TargetCanonicalSpecializedMetadatasListCount<Runtime>,
-                                         TargetCanonicalSpecializedMetadatasListEntry<Runtime>,
-                                         TargetCanonicalSpecializedMetadataAccessorsListEntry<Runtime>,
-                                         TargetCanonicalSpecializedMetadatasCachingOnceToken<Runtime>,
-                                         InvertibleProtocolSet,
-                                         TargetSingletonMetadataPointer<Runtime>,
-                                         TargetMethodDefaultOverrideTableHeader<Runtime>,
-                                         TargetMethodDefaultOverrideDescriptor<Runtime>>;
+  using TrailingGenericContextObjects = swift::TrailingGenericContextObjects<
+      TargetClassDescriptor<Runtime>,
+      TargetTypeGenericContextDescriptorHeader,
+      TargetResilientSuperclass<Runtime>,
+      TargetForeignMetadataInitialization<Runtime>,
+      TargetSingletonMetadataInitialization<Runtime>,
+      TargetVTableDescriptorHeader<Runtime>,
+      TargetMethodDescriptor<Runtime>,
+      TargetOverrideTableHeader<Runtime>,
+      TargetMethodOverrideDescriptor<Runtime>,
+      TargetObjCResilientClassStubInfo<Runtime>,
+      TargetCanonicalSpecializedMetadatasListCount<Runtime>,
+      TargetCanonicalSpecializedMetadatasListEntry<Runtime>,
+      TargetCanonicalSpecializedMetadataAccessorsListEntry<Runtime>,
+      TargetCanonicalSpecializedMetadatasCachingOnceToken<Runtime>,
+      InvertibleProtocolSet,
+      TargetSingletonMetadataPointer<Runtime>,
+      TargetMethodDefaultOverrideTableHeader<Runtime>,
+      TargetMethodDefaultOverrideDescriptor<Runtime>,
+      TargetClassInstancePrefixDescriptor<Runtime>>;
 
   using TrailingObjects =
     typename TrailingGenericContextObjects::TrailingObjects;
@@ -4297,8 +4450,9 @@ public:
     TargetCanonicalSpecializedMetadatasListCount<Runtime>;
   using MetadataListEntry = 
     TargetCanonicalSpecializedMetadatasListEntry<Runtime>;
-  using MetadataAccessor = 
-    TargetCompactFunctionPointer<Runtime, MetadataResponse(MetadataRequest), /*Nullable*/ false>;
+  using MetadataAccessor = TargetCompactFunctionPointer<
+      Runtime, SWIFT_CC(swift) MetadataResponse(MetadataRequest),
+      /*Nullable*/ false>;
   using MetadataAccessorListEntry =
       TargetCanonicalSpecializedMetadataAccessorsListEntry<Runtime>;
   using MetadataCachingOnceToken =
@@ -4308,6 +4462,7 @@ public:
       TargetMethodDefaultOverrideTableHeader<Runtime>;
   using DefaultOverrideDescriptor =
       TargetMethodDefaultOverrideDescriptor<Runtime>;
+  using InstancePrefixDescriptor = TargetClassInstancePrefixDescriptor<Runtime>;
 
   using StoredPointer = typename Runtime::StoredPointer;
   using StoredPointerDifference = typename Runtime::StoredPointerDifference;
@@ -4463,6 +4618,10 @@ private:
     return getDefaultOverrideTable()->NumEntries;
   }
 
+  size_t numTrailingObjects(OverloadToken<InstancePrefixDescriptor>) const {
+    return hasInstancePrefix() ? 1 : 0;
+  }
+
 public:
   const TargetRelativeDirectPointer<Runtime, const void, /*nullable*/true> &
   getResilientSuperclass() const {
@@ -4496,6 +4655,16 @@ public:
 
   bool hasDefaultOverrideTable() const {
     return getTypeContextDescriptorFlags().class_hasDefaultOverrideTable();
+  }
+
+  bool hasInstancePrefix() const {
+    return getTypeContextDescriptorFlags().class_hasInstancePrefix();
+  }
+
+  const InstancePrefixDescriptor *getInstancePrefixDescriptor() const {
+    if (!hasInstancePrefix())
+      return nullptr;
+    return this->template getTrailingObjects<InstancePrefixDescriptor>();
   }
 
   bool isActor() const {
@@ -4661,11 +4830,11 @@ public:
   }
 
   TargetMetadata<Runtime> *getSingletonMetadata() const {
-    if (!this->hasSingletonMetadataInitialization())
+    if (!this->hasSingletonMetadataPointer())
       return nullptr;
 
     auto box = this->template getTrailingObjects<SingletonMetadataPointer>();
-    return box->token.get();
+    return box->metadata.get();
   }
 
   /// Retrieve the set of protocols that are inverted by this type's
@@ -4834,11 +5003,11 @@ public:
   }
 
   TargetMetadata<Runtime> *getSingletonMetadata() const {
-    if (!this->hasSingletonMetadataInitialization())
+    if (!this->hasSingletonMetadataPointer())
       return nullptr;
 
     auto box = this->template getTrailingObjects<SingletonMetadataPointer>();
-    return box->token.get();
+    return box->metadata.get();
   }
 
   /// Retrieve the set of protocols that are inverted by this type's
@@ -5010,11 +5179,11 @@ public:
   }
 
   TargetMetadata<Runtime> *getSingletonMetadata() const {
-    if (!this->hasSingletonMetadataInitialization())
+    if (!this->hasSingletonMetadataPointer())
       return nullptr;
 
     auto box = this->template getTrailingObjects<SingletonMetadataPointer>();
-    return box->token.get();
+    return box->metadata.get();
   }
 
   /// Retrieve the set of protocols that are inverted by this type's
@@ -5337,19 +5506,21 @@ struct TargetAccessibleFunctionRecord {
 public:
   /// The name of the function, which is a unique string assigned to the
   /// function so it can be looked up later.
-  RelativeDirectPointer<const char, /*nullable*/ false> Name;
+  TargetRelativeDirectPointer<Runtime, const char, /*nullable*/ false> Name;
 
   /// The generic environment associated with this accessor function.
-  RelativeDirectPointer<GenericEnvironmentDescriptor, /*nullable*/ true>
+  TargetRelativeDirectPointer<Runtime, GenericEnvironmentDescriptor,
+                              /*nullable*/ true>
       GenericEnvironment;
 
   /// The Swift function type, encoded as a mangled name.
-  RelativeDirectPointer<const char, /*nullable*/ false> FunctionType;
+  TargetRelativeDirectPointer<Runtime, const char, /*nullable*/ false>
+      FunctionType;
 
   /// The fully-abstracted function to call.
   ///
   /// Could be a sync or async function pointer depending on flags.
-  RelativeDirectPointer<void *, /*nullable*/ false> Function;
+  TargetRelativeDirectPointer<Runtime, void *, /*nullable*/ false> Function;
 
   /// Flags providing more information about the function.
   AccessibleFunctionFlags Flags;

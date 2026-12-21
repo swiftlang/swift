@@ -7,8 +7,8 @@
 // REQUIRES: objc_interop
 
 func test_raw_ptr(ptr: UnsafeRawPointer) {
-  char_ptr_func(ptr) // expected-error {{}}
-  unsigned_char_ptr_func(ptr) // expected-error {{}}
+  char_ptr_func(ptr) // expected-error {{cannot convert value of type 'UnsafeRawPointer' to expected argument type 'UnsafeMutablePointer<CChar>' (aka 'UnsafeMutablePointer<Int8>')}}
+  unsigned_char_ptr_func(ptr) // expected-error {{cannot convert value of type 'UnsafeRawPointer' to expected argument type 'UnsafeMutablePointer<CUnsignedChar>' (aka 'UnsafeMutablePointer<UInt8>')}}
 
   const_char_ptr_func(ptr) // Ok
   const_unsigned_char_ptr_func(ptr) // Ok
@@ -17,8 +17,8 @@ func test_raw_ptr(ptr: UnsafeRawPointer) {
     int_${Size}_ptr_func(ptr) // expected-error {{}}
     uint_${Size}_ptr_func(ptr) // expected-error {{}}
 
-    const_int_${Size}_ptr_func(ptr) // expected-error {{}}
-    const_uint_${Size}_ptr_func(ptr) // expected-error {{}}
+    const_int_${Size}_ptr_func(ptr) // expected-error {{failed to produce diagnostic for expression; please submit a bug report (https://swift.org/contributing/#reporting-bugs)}}
+    const_uint_${Size}_ptr_func(ptr) // expected-error {{failed to produce diagnostic for expression; please submit a bug report (https://swift.org/contributing/#reporting-bugs)}}
   % end
 }
 
@@ -30,11 +30,11 @@ func test_mutable_raw_pointer(ptr: UnsafeMutableRawPointer) {
   const_unsigned_char_ptr_func(ptr) // Ok
 
   % for Size in ['16', '32', '64']:
-    int_${Size}_ptr_func(ptr) // expected-error {{}}
-    uint_${Size}_ptr_func(ptr) // expected-error {{}}
+    int_${Size}_ptr_func(ptr) // expected-error {{failed to produce diagnostic for expression; please submit a bug report (https://swift.org/contributing/#reporting-bugs)}}
+    uint_${Size}_ptr_func(ptr) // expected-error {{failed to produce diagnostic for expression; please submit a bug report (https://swift.org/contributing/#reporting-bugs)}}
 
-    const_int_${Size}_ptr_func(ptr) // expected-error {{}}
-    const_uint_${Size}_ptr_func(ptr) // expected-error {{}}
+    const_int_${Size}_ptr_func(ptr) // expected-error {{failed to produce diagnostic for expression; please submit a bug report (https://swift.org/contributing/#reporting-bugs)}}
+    const_uint_${Size}_ptr_func(ptr) // expected-error {{failed to produce diagnostic for expression; please submit a bug report (https://swift.org/contributing/#reporting-bugs)}}
   % end
 }
 
@@ -189,13 +189,13 @@ func test_mutable_${TestPtrSize}_bit_ptrs(sptr: UnsafeMutablePointer<Int${TestPt
 func test_raw_ptr_value_to_optional_promotion(
   riptr: UnsafeRawPointer,
   rmptr: UnsafeMutableRawPointer) {
-  opt_char_ptr_func(riptr) // expected-error {{}}
+  opt_char_ptr_func(riptr) // expected-error {{cannot convert value of type 'UnsafeRawPointer' to expected argument type 'UnsafeMutablePointer<CChar>' (aka 'UnsafeMutablePointer<Int8>')}}
   const_opt_char_ptr_func(riptr) // Ok
 
   opt_char_ptr_func(rmptr) // Ok
   const_opt_char_ptr_func(rmptr) // Ok
 
-  opt_unsigned_char_ptr_func(riptr) // expected-error {{}}
+  opt_unsigned_char_ptr_func(riptr) // expected-error {{cannot convert value of type 'UnsafeRawPointer' to expected argument type 'UnsafeMutablePointer<CChar>' (aka 'UnsafeMutablePointer<Int8>')}}
   const_opt_unsigned_char_ptr_func(riptr) // Ok
 
   opt_unsigned_char_ptr_func(rmptr) // Ok
@@ -215,7 +215,7 @@ func test_raw_ptr_value_to_optional_promotion(
 func test_raw_ptr_optional_to_optional_conversion(
   riptr: UnsafeRawPointer?,
   rmptr: UnsafeMutableRawPointer?) {
-  opt_char_ptr_func(riptr) // expected-error {{}} expected-note {{arguments to generic parameter 'Wrapped'}}
+  opt_char_ptr_func(riptr) // expected-error {{cannot convert value of type 'UnsafeRawPointer?' to expected argument type 'UnsafeMutablePointer<CChar>?' (aka 'Optional<UnsafeMutablePointer<Int8>>')}} expected-note {{arguments to generic parameter 'Wrapped'}}
   const_opt_char_ptr_func(riptr) // Ok
 
   opt_char_ptr_func(rmptr) // Ok

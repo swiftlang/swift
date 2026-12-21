@@ -36,13 +36,7 @@
 #include "swift/SILOptimizer/Analysis/Analysis.h"
 #include "swift/SILOptimizer/Analysis/DominanceAnalysis.h"
 #include "swift/SILOptimizer/Utils/CFGOptUtils.h"
-#include "swift/SILOptimizer/Utils/InstOptUtils.h"
 #include "swift/SILOptimizer/Utils/SILOptFunctionBuilder.h"
-#include "llvm/ADT/SmallPtrSet.h"
-#include "llvm/ADT/StringSwitch.h"
-#include "llvm/IR/Intrinsics.h"
-#include "llvm/Support/CommandLine.h"
-#include "llvm/Support/Compiler.h"
 #include <optional>
 
 using namespace swift;
@@ -106,10 +100,10 @@ convertObjectToLoadableBridgeableType(SILBuilderWithScope &builder,
 
     // Otherwise, just perform an unconditional checked cast to the sil bridged
     // ty. We return the cast as our value and as our new cast instruction.
-    auto *cast =
-        builder.createUnconditionalCheckedCast(
-          loc, dynamicCast.getCheckedCastOptions(), load, silBridgedTy,
-          dynamicCast.getBridgedTargetType());
+    auto *cast = builder.createUnconditionalCheckedCast(
+        loc, dynamicCast.getCheckedCastOptions(), load,
+        load->getType().getASTType(), silBridgedTy,
+        dynamicCast.getBridgedTargetType());
     return {cast, cast};
   }
 
@@ -184,6 +178,8 @@ convertObjectToLoadableBridgeableType(SILBuilderWithScope &builder,
       break;
     case CastConsumptionKind::BorrowAlways:
       llvm_unreachable("this should never occur here");
+    case CastConsumptionKind::TestOnly:
+      llvm_unreachable("test_only is rejected on entry");
     }
   }
 
@@ -254,6 +250,11 @@ convertObjectToLoadableBridgeableType(SILBuilderWithScope &builder,
 ///
 SILInstruction *
 CastOptimizer::optimizeBridgedObjCToSwiftCast(SILDynamicCastInst dynamicCast) {
+  // Every rewrite below produces a value in the cast's destination. A
+  // test_only cast has no destination at all, so leave it alone.
+  if (!producesDestinationValue(dynamicCast.getBridgedConsumptionKind()))
+    return nullptr;
+
   auto kind = dynamicCast.getKind();
   (void)kind;
   assert(((kind == SILDynamicCastKind::CheckedCastAddrBranchInst) ||
@@ -390,6 +391,8 @@ CastOptimizer::optimizeBridgedObjCToSwiftCast(SILDynamicCastInst dynamicCast) {
   }
   case CastConsumptionKind::BorrowAlways:
     llvm_unreachable("checked_cast_addr_br never has BorrowAlways");
+  case CastConsumptionKind::TestOnly:
+    llvm_unreachable("test_only is rejected on entry");
   case CastConsumptionKind::CopyOnSuccess:
     // If we are performing copy_on_success, store the value back into memory
     // here since we loaded it. We may need to cast back to the actual
@@ -425,7 +428,7 @@ CastOptimizer::optimizeBridgedObjCToSwiftCast(SILDynamicCastInst dynamicCast) {
     Builder.createDeallocStack(Loc, Tmp);
 
     Builder.setInsertionPoint(BridgeSuccessBB);
-    auto Addr = Builder.createUncheckedTakeEnumDataAddr(Loc, outOptionalParam,
+    auto Addr = Builder.createUncheckedInPlaceEnumDataAddr(Loc, outOptionalParam,
                                                         SomeDecl);
 
     Builder.createCopyAddr(Loc, Addr, Dest, IsTake, IsInitialization);
@@ -499,13 +502,13 @@ findBridgeToObjCFunc(SILOptFunctionBuilder &functionBuilder,
     return std::nullopt;
   SmallVector<ValueDecl *, 2> results;
   modDecl->lookupMember(results,
-                        sourceFormalType.getNominalOrBoundGenericNominal(),
+                        sourceFormalType.getNominalDecl(),
                         ctx.Id_bridgeToObjectiveC,
                         Identifier());
   ArrayRef<ValueDecl *> resultsRef(results);
   if (resultsRef.empty()) {
     mod->lookupMember(
-        results, sourceFormalType.getNominalOrBoundGenericNominal(),
+        results, sourceFormalType.getNominalDecl(),
         ctx.Id_bridgeToObjectiveC, Identifier());
     resultsRef = results;
   }
@@ -568,7 +571,7 @@ static SILValue computeFinalCastedValue(SILBuilderWithScope &builder,
     if (!isConditional) {
       return builder.createUnconditionalCheckedCast(
           loc, dynamicCast.getCheckedCastOptions(), newAI,
-          destLoweredTy, destFormalTy);
+          newAI->getType().getASTType(), destLoweredTy, destFormalTy);
     }
 
     // Otherwise if we /are/ emitting a conditional cast, make sure that we
@@ -619,6 +622,11 @@ static SILValue computeFinalCastedValue(SILBuilderWithScope &builder,
 /// instance into a bridged ObjC type.
 SILInstruction *
 CastOptimizer::optimizeBridgedSwiftToObjCCast(SILDynamicCastInst dynamicCast) {
+  // Every rewrite below produces a value in the cast's destination. A
+  // test_only cast has no destination at all, so leave it alone.
+  if (!producesDestinationValue(dynamicCast.getBridgedConsumptionKind()))
+    return nullptr;
+
   SILInstruction *Inst = dynamicCast.getInstruction();
   const SILFunction *F = Inst->getFunction();
   CastConsumptionKind ConsumptionKind = dynamicCast.getBridgedConsumptionKind();
@@ -648,7 +656,8 @@ CastOptimizer::optimizeBridgedSwiftToObjCCast(SILDynamicCastInst dynamicCast) {
 
   SILType SubstFnTy = bridgedFunc->getLoweredType().substGenericArgs(
       M, subMap, TypeExpansionContext(*F));
-  SILFunctionConventions substConv(SubstFnTy.castTo<SILFunctionType>(), M);
+  SILFunctionConventions substConv(SubstFnTy.castTo<SILFunctionType>(),
+                                   SILAddressConventions::forFunction(*F));
 
   // Check that this is a case that the authors of this code thought it could
   // handle.
@@ -683,6 +692,8 @@ CastOptimizer::optimizeBridgedSwiftToObjCCast(SILDynamicCastInst dynamicCast) {
       break;
     case CastConsumptionKind::BorrowAlways:
       llvm_unreachable("Should never hit this");
+    case CastConsumptionKind::TestOnly:
+      llvm_unreachable("test_only is rejected on entry");
     case CastConsumptionKind::CopyOnSuccess:
       // We assume that our caller is correct and will treat our argument as
       // being immutable, so we do not need to do anything here.
@@ -789,6 +800,14 @@ CastOptimizer::optimizeBridgedSwiftToObjCCast(SILDynamicCastInst dynamicCast) {
 /// to a required _ObjectiveCType may fail.
 SILInstruction *
 CastOptimizer::optimizeBridgedCasts(SILDynamicCastInst dynamicCast) {
+  // These rewrites temporarily take the source while calling the bridge.
+  // A copying unconditional cast must leave borrowed source storage intact.
+  auto *inst = dynamicCast.getInstruction();
+  if (auto *cast = dyn_cast<UnconditionalCheckedCastAddrInst>(inst)) {
+    if (cast->isCopy())
+      return nullptr;
+  }
+
   CanType source = dynamicCast.getSourceFormalType();
   CanType target = dynamicCast.getTargetFormalType();
   auto &M = dynamicCast.getModule();
@@ -798,10 +817,10 @@ CastOptimizer::optimizeBridgedCasts(SILDynamicCastInst dynamicCast) {
   // and that one of the types is a class and another one is a struct.
   if (source.isAnyExistentialType() || target.isAnyExistentialType() ||
       source->is<ArchetypeType>() || target->is<ArchetypeType>() ||
-      (source.getClassOrBoundGenericClass() &&
-       !target.getStructOrBoundGenericStruct()) ||
-      (target.getClassOrBoundGenericClass() &&
-       !source.getStructOrBoundGenericStruct()))
+      (source.getClassDecl() &&
+       !target.getStructDecl()) ||
+      (target.getClassDecl() &&
+       !source.getStructDecl()))
     return nullptr;
 
   // Casts involving non-bound generic types cannot be optimized.
@@ -846,6 +865,22 @@ CastOptimizer::optimizeBridgedCasts(SILDynamicCastInst dynamicCast) {
   llvm_unreachable("Unknown kind of bridging");
 }
 
+/// Whether \p dest must be preserved in mandatory passes.
+static bool isVariableStorage(SILValue dest) {
+  auto *ASI = dyn_cast<AllocStackInst>(dest);
+  return ASI && ASI->getVarInfo();
+}
+
+/// Marks the variable stored in \p dest as optimized out, for when the cast
+/// that initializes \p dest is removed.
+static void killDestVariable(SILBuilder &B, SILValue dest) {
+  auto *ASI = dyn_cast<AllocStackInst>(dest);
+  if (!ASI)
+    return;
+  if (auto varInfo = ASI->getVarInfo())
+    B.createDebugValue(ASI->getLoc(), SILUndef::get(ASI), *varInfo);
+}
+
 //===----------------------------------------------------------------------===//
 //                         Cast Optimizer Public API
 //===----------------------------------------------------------------------===//
@@ -882,8 +917,11 @@ SILInstruction *CastOptimizer::simplifyCheckedCastAddrBranchInst(
     return NewI;
   }
 
-  bool ResultNotUsed = isa<AllocStackInst>(Dest);
-  if (ResultNotUsed) {
+  bool ResultNotUsed = !Dest || isa<AllocStackInst>(Dest);
+  // When preserving debug info, a variable counts as a use.
+  if (Dest && preserveDebugInfo && isVariableStorage(Dest))
+    ResultNotUsed = false;
+  if (ResultNotUsed && Dest) {
     for (auto Use : Dest->getUses()) {
       auto *User = Use->getUser();
       if (isa<DeallocStackInst>(User) || isa<DestroyAddrInst>(User) ||
@@ -920,10 +958,15 @@ SILInstruction *CastOptimizer::simplifyCheckedCastAddrBranchInst(
         auto &srcTL = Builder.getTypeLowering(Src->getType());
         srcTL.emitDestroyAddress(Builder, Loc, Src);
       }
-      for (auto iter = Dest->use_begin(); iter != Dest->use_end();) {
-        SILInstruction *user = (*iter++)->getUser();
-        if (isa<DestroyAddrInst>(user))
-          eraseInstAction(user);
+      // A test_only cast has no destination, and so no destroys of one to
+      // clean up.
+      if (Dest) {
+        killDestVariable(Builder, Dest);
+        for (auto iter = Dest->use_begin(); iter != Dest->use_end();) {
+          SILInstruction *user = (*iter++)->getUser();
+          if (isa<DestroyAddrInst>(user))
+            eraseInstAction(user);
+        }
       }
       eraseInstAction(Inst);
       Builder.setInsertionPoint(BB);
@@ -943,6 +986,9 @@ SILInstruction *CastOptimizer::simplifyCheckedCastAddrBranchInst(
     switch (Inst->getConsumptionKind()) {
     case CastConsumptionKind::BorrowAlways:
       llvm_unreachable("checked_cast_addr_br never has BorrowAlways");
+    case CastConsumptionKind::TestOnly:
+      llvm_unreachable("test_only has no destination, so ResultNotUsed above "
+                       "is always true and has already returned");
     case CastConsumptionKind::CopyOnSuccess:
       if (!Src->getType().isTrivial(*BB->getParent())) {
         copiedSrc = Builder.createAllocStack(Loc, Src->getType());
@@ -1071,10 +1117,10 @@ CastOptimizer::simplifyCheckedCastBranchInst(CheckedCastBranchInst *Inst) {
         CastedValue = SILUndef::get(F, TargetLoweredType);
       }
       if (!CastedValue)
-        CastedValue =
-            Builder.createUnconditionalCheckedCast(
-              Loc, Inst->getCheckedCastOptions(), Op, TargetLoweredType,
-              TargetFormalType);
+        CastedValue = Builder.createUnconditionalCheckedCast(
+            Loc, Inst->getCheckedCastOptions(), Op,
+            dynamicCast.getSourceFormalType(), TargetLoweredType,
+            TargetFormalType);
     }
 
   } else {
@@ -1102,6 +1148,11 @@ CastOptimizer::simplifyCheckedCastBranchInst(CheckedCastBranchInst *Inst) {
 
 SILInstruction *CastOptimizer::optimizeCheckedCastAddrBranchInst(
     CheckedCastAddrBranchInst *Inst) {
+  // The rewrite below leaves the cast result in the destination. A test_only
+  // cast has no destination, so there is nothing to rewrite.
+  if (!Inst->hasDest())
+    return nullptr;
+
   auto Loc = Inst->getLoc();
   auto Src = Inst->getSrc();
   auto Dest = Inst->getDest();
@@ -1223,7 +1274,7 @@ CastOptimizer::optimizeCheckedCastBranchInst(CheckedCastBranchInst *Inst) {
 
   SILDynamicCastInst dynamicCast(Inst);
 
-  auto Op = dynamicCast.getSource();
+  auto Op = lookThroughOwnershipInsts(dynamicCast.getSource());
 
   // Try to simplify checked_cond_br instructions using existential
   // metatypes by propagating a concrete type whenever it can be
@@ -1246,7 +1297,7 @@ CastOptimizer::optimizeCheckedCastBranchInst(CheckedCastBranchInst *Inst) {
 
   if (auto *EMI = dyn_cast<ExistentialMetatypeInst>(Op)) {
     // Operand of the existential_metatype instruction.
-    auto Op = EMI->getOperand();
+    auto Op = lookThroughOwnershipInsts(EMI->getOperand());
     auto EmiTy = EMI->getType();
 
     // %0 = alloc_stack $T
@@ -1314,10 +1365,10 @@ CastOptimizer::optimizeCheckedCastBranchInst(CheckedCastBranchInst *Inst) {
     // %1 = metatype $A.Type
     // checked_cast_br %1, ....
     if (auto *FoundIERI = dyn_cast<InitExistentialRefInst>(Op)) {
-      SILValue op = FoundIERI->getOperand();
+      SILValue op = lookThroughOwnershipInsts(FoundIERI->getOperand());
       if (auto *eir = dyn_cast<EndInitLetRefInst>(op))
         op = eir->getOperand();
-      if (!isa<AllocRefInst>(op))
+      if (!isa<AllocRefInst>(lookThroughOwnershipInsts(op)))
         return nullptr;
 
       // Get the type used to initialize the existential.
@@ -1343,6 +1394,23 @@ CastOptimizer::optimizeCheckedCastBranchInst(CheckedCastBranchInst *Inst) {
   return nullptr;
 }
 
+static bool isPrecededByUnconditionalFail(SILInstruction *inst) {
+  // It's fine to just check the previous instruction (and not all preceding
+  // instructions in the block), because - even if another SILCombine optimization
+  // inserts an instruction between the `cond_fail` and the cast - it will not
+  // end in an infinite optimization loop. In worst case two cond_fail instructions
+  // will be generated.
+  if (SILInstruction *pred = inst->getPreviousInstruction()) {
+    if (auto *cf = dyn_cast<CondFailInst>(pred)) {
+      if (auto *literal = dyn_cast<IntegerLiteralInst>(cf->getOperand())) {
+        if (!literal->getValue().isZero())
+          return true;
+      }
+    }
+  }
+  return false;
+}
+
 ValueBase *CastOptimizer::optimizeUnconditionalCheckedCastInst(
     UnconditionalCheckedCastInst *Inst) {
   SILDynamicCastInst dynamicCast(Inst);
@@ -1353,20 +1421,16 @@ ValueBase *CastOptimizer::optimizeUnconditionalCheckedCastInst(
       dynamicCast.classifyFeasibility(false /*allowWholeModule*/);
 
   if (Feasibility == DynamicCastFeasibility::WillFail) {
+    // Check if the cast was already optimized.
+    if (isPrecededByUnconditionalFail(Inst))
+      return nullptr;
+
     // Remove the cast and insert a trap, followed by an
     // unreachable instruction.
     SILBuilderWithScope Builder(Inst, builderContext);
-    auto *Trap = Builder.createUnconditionalFail(Loc, "failed cast");
-    Inst->replaceAllUsesWithUndef();
-    eraseInstAction(Inst);
-    Builder.setInsertionPoint(std::next(SILBasicBlock::iterator(Trap)));
-    auto *UnreachableInst =
-        Builder.createUnreachable(ArtificialUnreachableLocation());
-
-    // Delete everything after the unreachable except for dealloc_stack which we
-    // move before the trap.
-    deleteInstructionsAfterUnreachable(UnreachableInst, Trap);
-
+    // The CondFailOptimization will eventually insert an `unreachable` here
+    // and remove the following dead code (including the cast instruction).
+    Builder.createUnconditionalFail(Loc, "failed cast");
     willFailAction();
     return nullptr;
   }
@@ -1456,6 +1520,7 @@ static bool optimizeStaticallyKnownProtocolConformance(
   auto SourceType = Inst->getSourceFormalType();
   auto TargetType = Inst->getTargetFormalType();
   auto &Mod = Inst->getModule();
+  auto take = IsTake_t(!Inst->isCopy());
 
   if (TargetType->isAnyExistentialType() &&
       !SourceType->canBeExistential()) {
@@ -1501,13 +1566,14 @@ static bool optimizeStaticallyKnownProtocolConformance(
     case ExistentialRepresentation::Opaque: {
       auto ExistentialAddr = B.createInitExistentialAddr(
           Loc, Dest, SourceType, Src->getType().getObjectType(), Conformances);
-      B.createCopyAddr(Loc, Src, ExistentialAddr, IsTake_t::IsTake,
+      B.createCopyAddr(Loc, Src, ExistentialAddr, take,
                        IsInitialization_t::IsInitialization);
       break;
     }
     case ExistentialRepresentation::Class: {
-      auto Value =
-          B.emitLoadValueOperation(Loc, Src, LoadOwnershipQualifier::Take);
+      auto ownership =
+          take ? LoadOwnershipQualifier::Take : LoadOwnershipQualifier::Copy;
+      auto Value = B.emitLoadValueOperation(Loc, Src, ownership);
       auto Existential =
           B.createInitExistentialRef(Loc, Dest->getType().getObjectType(),
                                      SourceType, Value, Conformances);
@@ -1522,7 +1588,7 @@ static bool optimizeStaticallyKnownProtocolConformance(
           B.createProjectExistentialBox(Loc, Src->getType(), AllocBox);
       // This needs to be a copy_addr (for now) because we must handle
       // address-only types.
-      B.createCopyAddr(Loc, Src, Projection, IsTake, IsInitialization);
+      B.createCopyAddr(Loc, Src, Projection, take, IsInitialization);
       B.emitStoreValueOperation(Loc, AllocBox, Dest,
                                 StoreOwnershipQualifier::Init);
       break;
@@ -1551,19 +1617,16 @@ SILInstruction *CastOptimizer::optimizeUnconditionalCheckedCastAddrInst(
   }
 
   if (Feasibility == DynamicCastFeasibility::WillFail) {
+    // Check if the cast was already optimized.
+    if (isPrecededByUnconditionalFail(Inst))
+      return nullptr;
+
     // Remove the cast and insert a trap, followed by an
     // unreachable instruction.
     SILBuilderWithScope Builder(Inst, builderContext);
-    auto *TrapI = Builder.createUnconditionalFail(Loc, "failed cast");
-    eraseInstAction(Inst);
-    Builder.setInsertionPoint(std::next(TrapI->getIterator()));
-    auto *UnreachableInst =
-        Builder.createUnreachable(ArtificialUnreachableLocation());
-
-    // Delete everything after the unreachable except for dealloc_stack which we
-    // move before the trap.
-    deleteInstructionsAfterUnreachable(UnreachableInst, TrapI);
-
+    // The CondFailOptimization will eventually insert an `unreachable` here
+    // and remove the following dead code (including the cast instruction).
+    Builder.createUnconditionalFail(Loc, "failed cast");
     willFailAction();
   }
 
@@ -1576,6 +1639,9 @@ SILInstruction *CastOptimizer::optimizeUnconditionalCheckedCastAddrInst(
     SILValue dest = dynamicCast.getDest();
     bool ResultNotUsed = isa<AllocStackInst>(dest);
     DestroyAddrInst *DestroyDestInst = nullptr;
+    // When preserving debug info, a variable counts as a use.
+    if (preserveDebugInfo && isVariableStorage(dest))
+      ResultNotUsed = false;
     if (ResultNotUsed) {
       for (auto Use : dest->getUses()) {
         auto *User = Use->getUser();
@@ -1593,7 +1659,9 @@ SILInstruction *CastOptimizer::optimizeUnconditionalCheckedCastAddrInst(
 
     if (ResultNotUsed) {
       SILBuilderWithScope B(Inst, builderContext);
-      B.createDestroyAddr(Loc, dynamicCast.getSource());
+      if (!Inst->isCopy())
+        B.createDestroyAddr(Loc, dynamicCast.getSource());
+      killDestVariable(B, dest);
       if (DestroyDestInst)
         eraseInstAction(DestroyDestInst);
       eraseInstAction(Inst);

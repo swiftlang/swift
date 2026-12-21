@@ -16,12 +16,9 @@
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/DiagnosticEngine.h"
 #include "swift/AST/DiagnosticsClangImporter.h"
-#include "swift/Basic/Assertions.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/Frontend/DiagnosticRenderer.h"
 #include "clang/Frontend/FrontendDiagnostic.h"
-#include "clang/Lex/LexDiagnostic.h"
-#include "llvm/ADT/STLExtras.h"
 
 using namespace swift;
 using namespace swift::importer;
@@ -46,7 +43,7 @@ namespace {
         return false;
 
       unsigned ID;
-      if (auto *activeDiag = info.dyn_cast<const clang::Diagnostic *>())
+      if (auto *activeDiag = dyn_cast<const clang::Diagnostic *>(info))
         ID = activeDiag->getID();
       else
         ID = cast<const clang::StoredDiagnostic *>(info)->getID();

@@ -15,15 +15,12 @@
 
 #include "swift/Basic/Debug.h"
 #include "swift/Basic/LLVM.h"
-#include "swift/Basic/NoDiscard.h"
 #include "swift/SIL/AddressWalker.h"
 #include "swift/SIL/MemAccessUtils.h"
 #include "swift/SIL/SILArgument.h"
 #include "swift/SIL/SILBasicBlock.h"
 #include "swift/SIL/SILInstruction.h"
 #include "swift/SIL/SILValue.h"
-#include "swift/SIL/StackList.h"
-#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 
 namespace swift {
@@ -195,6 +192,10 @@ bool findUsesOfSimpleValue(SILValue value,
 bool visitGuaranteedForwardingPhisForSSAValue(
     SILValue value, function_ref<bool(Operand *)> func);
 
+/// Visit all GuaranteedForwardingPhis of \p value, following phi uses.
+bool visitExtendedGuaranteedForwardingPhis(
+    SILValue value, function_ref<bool(Operand *)> visitor);
+
 //===----------------------------------------------------------------------===//
 //                                Abstractions
 //===----------------------------------------------------------------------===//
@@ -260,6 +261,7 @@ public:
     PartialApplyStack,
     MarkDependenceNonEscaping,
     BeginAsyncLet,
+    BorrowAccessor,
   };
 
 private:
@@ -281,10 +283,14 @@ public:
     case SILInstructionKind::StoreBorrowInst:
       return Kind::StoreBorrow;
     case SILInstructionKind::BeginApplyInst:
+    case SILInstructionKind::TryBeginApplyInst:
       return Kind::BeginApply;
     case SILInstructionKind::BranchInst:
       return Kind::Branch;
     case SILInstructionKind::ApplyInst:
+      if (cast<ApplyInst>(i)->hasGuaranteedResult()) {
+        return Kind::BorrowAccessor;
+      }
       return Kind::Apply;
     case SILInstructionKind::TryApplyInst:
       return Kind::TryApply;
@@ -415,6 +421,7 @@ struct BorrowingOperand {
     case BorrowingOperandKind::PartialApplyStack:
     case BorrowingOperandKind::MarkDependenceNonEscaping:
     case BorrowingOperandKind::BeginAsyncLet:
+    case BorrowingOperandKind::BorrowAccessor:
       return false;
     case BorrowingOperandKind::Branch:
       return true;
@@ -482,6 +489,8 @@ public:
     SILFunctionArgument,
     Phi,
     BeginApplyToken,
+    DereferenceBorrow,
+    BorrowAccessor,
   };
 
 private:
@@ -501,6 +510,9 @@ public:
     case ValueKind::SILFunctionArgument:
       return Kind::SILFunctionArgument;
     case ValueKind::SILPhiArgument: {
+      if (value->isBeginApplyToken()) {
+        return Kind::BeginApplyToken;
+      }
       if (llvm::any_of(value->getParentBlock()->getPredecessorBlocks(),
                        [](SILBasicBlock *block) {
                          return !isa<BranchInst>(block->getTerminator());
@@ -519,7 +531,12 @@ public:
         return Kind::BeginApplyToken;
       }
       return Kind::Invalid;
+    case ValueKind::DereferenceBorrowInst:
+      return Kind::DereferenceBorrow;
+    case ValueKind::ApplyInst:
+      return Kind::BorrowAccessor;
     }
+       
   }
 
   BorrowedValueKind(Kind newValue) : value(newValue) {}
@@ -538,8 +555,10 @@ public:
       llvm_unreachable("Using invalid case?!");
     case BorrowedValueKind::BeginBorrow:
     case BorrowedValueKind::LoadBorrow:
+    case BorrowedValueKind::DereferenceBorrow:
     case BorrowedValueKind::Phi:
     case BorrowedValueKind::BeginApplyToken:
+    case BorrowedValueKind::BorrowAccessor:
       return true;
     case BorrowedValueKind::SILFunctionArgument:
       return false;
@@ -564,7 +583,8 @@ struct InteriorPointerOperand;
 /// introducers.
 ///
 /// Some examples of borrow introducers: guaranteed SILFunctionArgument,
-/// LoadBorrow, BeginBorrow, guaranteed BeginApply results.
+/// LoadBorrow, BeginBorrow, guaranteed BeginApply results, guaranteed borrow
+/// accessor results.
 ///
 /// NOTE: It is assumed that if a borrow introducer is a value of a
 /// SILInstruction with multiple results, that the all of the SILInstruction's
@@ -642,8 +662,7 @@ struct BorrowedValue {
   /// \p deadEndBlocks is optional during transition. It will be completely
   /// removed in an upcoming commit.
   template <typename Instructions>
-  bool areWithinExtendedScope(Instructions insts,
-                              DeadEndBlocks *deadEndBlocks) const;
+  bool areWithinExtendedScope(Instructions insts) const;
 
   /// Returns true if \p uses are completely within this borrow introducer's
   /// local scope.
@@ -656,8 +675,7 @@ struct BorrowedValue {
   ///
   /// \p deadEndBlocks is optional during transition. It will be completely
   /// removed in an upcoming commit.
-  bool areUsesWithinExtendedScope(ArrayRef<Operand *> uses,
-                                  DeadEndBlocks *deadEndBlocks) const;
+  bool areUsesWithinExtendedScope(ArrayRef<Operand *> uses) const;
 
   /// Given a local borrow scope introducer, visit all non-forwarding consuming
   /// users. This means that this looks through guaranteed block arguments. \p
@@ -803,12 +821,24 @@ inline AddressUseKind findTransitiveUsesForAddress(
         return true;
       }
 
-      // If we have a begin_apply, we want to use the token results if we have
-      // any. If it doesn't have any token results, we just make our use the
-      // begin_apply use itself below.
-      if (auto *bai = dyn_cast<BeginApplyInst>(use->getUser())) {
-        if (!bai->getTokenResult()->use_empty()) {
-          for (auto *use : bai->getTokenResult()->getUses()) {
+      // Like a load_borrow, a borrow accessor borrows the memory location of
+      // an @in_guaranteed self over the scope of its result.
+      if (auto *ai = dyn_cast<ApplyInst>(use->getUser())) {
+        if (use == ai->getSelfAddressOfGuaranteedBorrowAccessorResult()) {
+          foundUses->push_back(use);
+          if (!findInnerTransitiveGuaranteedUses(ai, foundUses)) {
+            meet(AddressUseKind::PointerEscape);
+          }
+          return true;
+        }
+      }
+
+      // If we have a begin_apply or try_begin_apply, we want to use the token
+      // uses if we have any. If the token doesn't have any uses, we just make
+      // our use the apply itself below.
+      if (auto coroutine = CoroutineApplySite::isa(use->getUser())) {
+        if (!coroutine.getToken()->use_empty()) {
+          for (auto *use : coroutine.getToken()->getUses()) {
             foundUses->push_back(use);
           }
           return true;
@@ -838,6 +868,9 @@ public:
     OpenExistentialBox,
     ProjectBox,
     MarkDependenceNonEscaping,
+    // The object self of a borrow or mutate accessor with an address result.
+    BorrowMutateAccessor,
+    ValueToAddress,
   };
 
 private:
@@ -866,10 +899,18 @@ public:
       return Kind::OpenExistentialBox;
     case SILInstructionKind::ProjectBoxInst:
       return Kind::ProjectBox;
+    case SILInstructionKind::ValueToAddressInst:
+      return Kind::ValueToAddress;
     case SILInstructionKind::MarkDependenceInst: {
       auto *mdi = cast<MarkDependenceInst>(use->getUser());
       return mdi->isNonEscaping() && mdi->getType().isAddress()
                  ? Kind::MarkDependenceNonEscaping
+                 : Kind::Invalid;
+    }
+    case SILInstructionKind::ApplyInst: {
+      auto *ai = cast<ApplyInst>(use->getUser());
+      return ai->getSelfObjectOfAddressBorrowMutateAccessorResult() == use
+                 ? Kind::BorrowMutateAccessor
                  : Kind::Invalid;
     }
     }
@@ -890,10 +931,18 @@ public:
       return Kind::OpenExistentialBox;
     case ValueKind::ProjectBoxInst:
       return Kind::ProjectBox;
+    case ValueKind::ValueToAddressInst:
+      return Kind::ValueToAddress;
     case ValueKind::MarkDependenceInst: {
       auto *mdi = cast<MarkDependenceInst>(value->getDefiningInstruction());
       return mdi->isNonEscaping() && mdi->getType().isAddress()
                  ? Kind::MarkDependenceNonEscaping
+                 : Kind::Invalid;
+    }
+    case ValueKind::ApplyInst: {
+      auto *ai = cast<ApplyInst>(value);
+      return ai->getSelfObjectOfAddressBorrowMutateAccessorResult()
+                 ? Kind::BorrowMutateAccessor
                  : Kind::Invalid;
     }
     }
@@ -949,7 +998,8 @@ struct InteriorPointerOperand {
     case InteriorPointerOperandKind::RefElementAddr:
     case InteriorPointerOperandKind::RefTailAddr:
     case InteriorPointerOperandKind::OpenExistentialBox:
-    case InteriorPointerOperandKind::ProjectBox: {
+    case InteriorPointerOperandKind::ProjectBox:
+    case InteriorPointerOperandKind::ValueToAddress: {
       // Ok, we have a valid instruction. Return the relevant operand.
       auto *op =
           &cast<SingleValueInstruction>(resultValue)->getAllOperands()[0];
@@ -961,6 +1011,11 @@ struct InteriorPointerOperand {
       assert(mdi->isNonEscaping() && mdi->getType().isAddress());
       return InteriorPointerOperand(
           &mdi->getAllOperands()[MarkDependenceInst::Base], kind);
+    }
+    case InteriorPointerOperandKind::BorrowMutateAccessor: {
+      auto *ai = cast<ApplyInst>(resultValue);
+      return InteriorPointerOperand(
+          ai->getSelfObjectOfAddressBorrowMutateAccessorResult(), kind);
     }
     }
     llvm_unreachable("covered switch");
@@ -999,8 +1054,12 @@ struct InteriorPointerOperand {
       return cast<OpenExistentialBoxInst>(operand->getUser());
     case InteriorPointerOperandKind::ProjectBox:
       return cast<ProjectBoxInst>(operand->getUser());
+    case InteriorPointerOperandKind::ValueToAddress:
+      return cast<ValueToAddressInst>(operand->getUser());
     case InteriorPointerOperandKind::MarkDependenceNonEscaping:
       return cast<MarkDependenceInst>(operand->getUser());
+    case InteriorPointerOperandKind::BorrowMutateAccessor:
+      return cast<ApplyInst>(operand->getUser());
     }
     llvm_unreachable("Covered switch isn't covered?!");
   }
@@ -1098,8 +1157,7 @@ struct AddressOwnership {
   ///
   /// Precondition: all \p uses are dominated by the beginning of the address'
   /// lifetime or borrow scope.
-  bool areUsesWithinLifetime(ArrayRef<Operand *> uses,
-                             DeadEndBlocks &deadEndBlocks) const;
+  bool areUsesWithinLifetime(ArrayRef<Operand *> uses) const;
 };
 
 class OwnedValueIntroducerKind {
@@ -1187,6 +1245,9 @@ public:
       auto *phiArg = cast<SILPhiArgument>(value);
       if (dyn_cast_or_null<TryApplyInst>(phiArg->getSingleTerminator())) {
         return Kind::TryApply;
+      }
+      if (CoroutineApplySite::forYieldedValue(phiArg)) {
+        return Kind::BeginApply;
       }
       if (llvm::all_of(phiArg->getParent()->getPredecessorBlocks(),
                        [](SILBasicBlock *block) {
@@ -1352,13 +1413,6 @@ bool getAllOwnedValueIntroducers(SILValue value,
 OwnedValueIntroducer getSingleOwnedValueIntroducer(SILValue value);
 
 using BaseValueSet = SmallPtrSet<SILValue, 8>;
-
-/// Starting from \p borrowInst, find all reborrows along with their base
-/// values, and run the visitor function \p visitReborrowPhiBaseValuePair on
-/// them.
-void visitExtendedReborrowPhiBaseValuePairs(
-    BeginBorrowInst *borrowInst, function_ref<void(SILPhiArgument *, SILValue)>
-                                     visitReborrowPhiBaseValuePair);
 
 /// Starting from \p borrow, find all GuaranteedForwardingPhi uses along with
 /// their base values, and run the visitor function \p

@@ -15,6 +15,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "TypeCheckEmbedded.h"
+#include "OpenedExistentials.h"
+#include "TypeChecker.h"
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/DiagnosticGroups.h"
@@ -22,10 +24,12 @@
 #include "swift/AST/Effects.h"
 #include "swift/AST/Expr.h"
 #include "swift/AST/ExistentialLayout.h"
+#include "swift/AST/OperatorNameLookup.h"
 #include "swift/AST/SourceFile.h"
 #include "swift/AST/Types.h"
 #include "swift/Basic/SourceLoc.h"
 #include "swift/Bridging/ASTGen.h"
+#include "swift/Sema/ConstraintSystem.h"
 
 using namespace swift;
 
@@ -37,9 +41,27 @@ defaultEmbeddedLimitationForError(const DeclContext *dc, SourceLoc loc) {
   return DiagnosticBehavior::Warning;
 }
 
+/// Determine whether the code in this declaration context will never be
+/// emitted when compiling for Embedded Swift, in which case there is no point
+/// in diagnosing Embedded Swift limitations within it.
+static bool isNeverEmittedForEmbedded(const DeclContext *dc) {
+  auto decl = dc->getInnermostDeclarationDeclContext();
+  if (!decl)
+    return false;
+
+  // A declaration that is not available during lowering never reaches SILGen,
+  // so its restrictions can never be hit.
+  return !decl->isAvailableDuringLowering();
+}
+
 std::optional<DiagnosticBehavior>
 swift::shouldDiagnoseEmbeddedLimitations(const DeclContext *dc, SourceLoc loc,
                                          bool wasAlwaysEmbeddedError) {
+  // Code that is never emitted for Embedded Swift is free to use constructs
+  // Embedded Swift cannot support.
+  if (isNeverEmittedForEmbedded(dc))
+    return std::nullopt;
+
   // In Embedded Swift, things that were always errors will still be emitted
   // as errors. Use "unspecified" so we don't change anything.
   if (dc->getASTContext().LangOpts.hasFeature(Feature::Embedded) &&
@@ -78,42 +100,6 @@ swift::shouldDiagnoseEmbeddedLimitations(const DeclContext *dc, SourceLoc loc,
   return DiagnosticBehavior::Unspecified;
 }
 
-/// Determine whether the inner signature is more generic than the outer
-/// signature, ignoring differences that
-static bool isABIMoreGenericThan(GenericSignature innerSig, GenericSignature outerSig) {
-  auto canInnerSig = innerSig.getCanonicalSignature();
-  auto canOuterSig = outerSig.getCanonicalSignature();
-  if (canInnerSig == canOuterSig)
-    return false;
-
-  // The inner signature added generic parameters.
-  if (canOuterSig.getGenericParams().size() !=
-        canInnerSig.getGenericParams().size())
-    return true;
-
-  // Look at the requirements of the inner signature that aren't satisfied
-  // by the outer signature, to see if there are any requirements that aren't
-  // just marker protocols.
-  auto requirements = canInnerSig.requirementsNotSatisfiedBy(canOuterSig);
-  for (const auto &req : requirements) {
-    switch (req.getKind()) {
-    case RequirementKind::Conformance:
-      if (req.getProtocolDecl()->isMarkerProtocol())
-        continue;
-
-      return true;
-
-    case RequirementKind::Superclass:
-    case RequirementKind::Layout:
-    case RequirementKind::SameShape:
-    case RequirementKind::SameType:
-      return true;
-    }
-  }
-
-  return false;
-}
-
 /// Check embedded restrictions in the signature of the given function.
 void swift::checkEmbeddedRestrictionsInSignature(
     const AbstractFunctionDecl *func) {
@@ -122,39 +108,46 @@ void swift::checkEmbeddedRestrictionsInSignature(
   if (!behavior)
     return;
 
-  // Untyped throws is not permitted.
-  SourceLoc throwsLoc = func->getThrowsLoc();
-  if (throwsLoc.isValid() && !func->getThrownTypeRepr() &&
-      !func->hasPolymorphicEffect(EffectKind::Throws)) {
-    diagnoseUntypedThrowsInEmbedded(func, throwsLoc);
-  }
-
-  // If we're in a class, one cannot have a non-final generic function.
-  if (auto classDecl = dyn_cast<ClassDecl>(func->getDeclContext())) {
-    if (!classDecl->isSemanticallyFinal() &&
-        ((isa<FuncDecl>(func) && !func->isSemanticallyFinal()) ||
-         (isa<ConstructorDecl>(func) &&
-          cast<ConstructorDecl>(func)->isRequired())) &&
-        isABIMoreGenericThan(func->getGenericSignature(),
-                             classDecl->getGenericSignature())) {
-      func->diagnose(diag::generic_nonfinal_in_embedded_swift, func,
-                     isa<ConstructorDecl>(func))
-        .limitBehavior(defaultEmbeddedLimitationForError(func, func->getLoc()));
-    }
-  }
-}
-
-void swift::diagnoseUntypedThrowsInEmbedded(
-    const DeclContext *dc, SourceLoc throwsLoc) {
-  // If we are not supposed to diagnose Embedded Swift limitations, do nothing.
-  auto behavior = shouldDiagnoseEmbeddedLimitations(dc, throwsLoc);
-  if (!behavior)
+  auto classDecl = dyn_cast<ClassDecl>(func->getDeclContext());
+  if (!classDecl)
     return;
 
-  dc->getASTContext().Diags.diagnose(
-      throwsLoc, diag::untyped_throws_in_embedded_swift)
-    .limitBehavior(*behavior)
-    .fixItInsertAfter(throwsLoc, "(<#thrown error type#>)");
+  // A `required` generic initializer is reached through the metatype of a
+  // dynamic type, so there is no way to dispatch it statically.
+  if (auto ctor = dyn_cast<ConstructorDecl>(func)) {
+    if (ctor->isRequired() && !classDecl->isSemanticallyFinal() &&
+        func->getGenericSignature().isABIMoreGenericThan(
+            classDecl->getGenericSignature())) {
+      func->diagnose(diag::generic_nonfinal_in_embedded_swift, func,
+                     /*isRequiredInit=*/true)
+        .limitBehavior(defaultEmbeddedLimitationForError(func, func->getLoc()));
+    }
+    return;
+  }
+
+  // A generic method of a class is dispatched statically and kept out of the
+  // vtable. That is only sound if nothing can override it, so reject the two
+  // ways an override could arise.
+  if (classDecl->isSemanticallyFinal() ||
+      !func->getGenericSignature().isABIMoreGenericThan(
+          classDecl->getGenericSignature()))
+    return;
+
+  // An override needs the overridden method to have a vtable entry to dispatch
+  // through, which a generic method does not get. Diagnose this before `open`,
+  // since an `open` override should be described as the override problem.
+  if (func->getOverriddenDecl()) {
+    func->diagnose(diag::generic_override_in_embedded_swift, func)
+      .limitBehavior(defaultEmbeddedLimitationForError(func, func->getLoc()));
+    return;
+  }
+
+  // An `open` method can be overridden from another module, which we would
+  // never see -- so this has to be rejected at the declaration.
+  if (func->getFormalAccess() == AccessLevel::Open) {
+    func->diagnose(diag::generic_open_in_embedded_swift, func)
+      .limitBehavior(defaultEmbeddedLimitationForError(func, func->getLoc()));
+  }
 }
 
 void swift::diagnoseGenericMemberOfExistentialInEmbedded(
@@ -165,19 +158,72 @@ void swift::diagnoseGenericMemberOfExistentialInEmbedded(
   if (!behavior)
     return;
 
-  if (isABIMoreGenericThan(
-          member->getInnermostDeclContext()->getGenericSignatureOfContext(),
-          member->getDeclContext()->getGenericSignatureOfContext())) {
+  if (member->getInnermostDeclContext()
+          ->getGenericSignatureOfContext()
+          .isABIMoreGenericThan(
+              member->getDeclContext()->getGenericSignatureOfContext())) {
     dc->getASTContext().Diags.diagnose(loc, diag::use_generic_member_of_existential_in_embedded_swift, member,
         baseType)
       .limitBehavior(*behavior);
   }
 }
 
+void swift::diagnoseOpenedExistentialArgumentInEmbedded(
+    const DeclContext *dc, Expr *argExpr, Type existentialType,
+    ValueDecl *callee, unsigned paramIdx) {
+  // If we are not supposed to diagnose Embedded Swift limitations, do nothing.
+  auto behavior = shouldDiagnoseEmbeddedLimitations(dc, argExpr->getLoc());
+  if (!behavior)
+    return;
+
+  auto &ctx = dc->getASTContext();
+  ctx.Diags
+      .diagnose(argExpr->getLoc(),
+                diag::open_existential_argument_in_embedded_swift,
+                existentialType, callee)
+      .limitBehavior(*behavior);
+
+  // Coercing the argument to its own existential type suppresses the implicit
+  // opening, but only helps when the existential satisfies the requirements on
+  // the generic parameter in the first place. When it does not, opening is the
+  // only way the call type checks, so there is nothing to suggest.
+  if (!canPassExistentialArgumentWithoutOpening(callee, paramIdx,
+                                                existentialType))
+    return;
+
+  // The coercion has to bind to the whole argument, which takes parentheses
+  // when the argument binds more loosely than 'as'.
+  auto *mutableDC = const_cast<DeclContext *>(dc);
+  auto *castingPG = TypeChecker::lookupPrecedenceGroup(
+                        mutableDC, ctx.Id_CastingPrecedence, SourceLoc())
+                        .getSingle();
+  bool needsParens =
+      !castingPG ||
+      exprNeedsParensInsideFollowingOperator(mutableDC, argExpr, castingPG);
+
+  SmallString<32> insertAfter;
+  if (needsParens)
+    insertAfter += ")";
+  insertAfter += " as ";
+  insertAfter += existentialType->getString();
+
+  auto note = ctx.Diags.diagnose(
+      argExpr->getLoc(),
+      diag::open_existential_argument_coerce_in_embedded_swift,
+      existentialType);
+  if (needsParens)
+    note.fixItInsert(argExpr->getStartLoc(), "(");
+  note.fixItInsertAfter(argExpr->getEndLoc(), insertAfter);
+}
+
 void swift::diagnoseDynamicCastInEmbedded(
     const DeclContext *dc, const CheckedCastExpr *cast) {
-  // If we are not supposed to diagnose Embedded Swift limitations, do nothing.
-  auto behavior = shouldDiagnoseEmbeddedLimitations(dc, cast->getLoc());
+  // A cast to a type involving a protocol needs a runtime conformance lookup,
+  // which the embedded runtime cannot do. This has always been unsupported --
+  // for the address-only forms SILGen produces, the optimizer rejects it
+  // outright -- so it is an error in Embedded Swift rather than a warning.
+  auto behavior = shouldDiagnoseEmbeddedLimitations(dc, cast->getLoc(),
+                                                   /*wasAlwaysEmbeddedError=*/true);
   if (!behavior)
     return;
 
@@ -195,6 +241,52 @@ void swift::diagnoseDynamicCastInEmbedded(
         cast->getLoc(),
         diag::dynamic_cast_involving_protocol_in_embedded_swift, proto)
       .limitBehaviorIf(behavior);
+    return;
+  }
+}
+
+void swift::diagnoseKeyPathProtocolMembersInEmbedded(
+    const DeclContext *dc, const KeyPathExpr *keyPath) {
+  // Complain about key paths that can't be statically instantiated for
+  // Embedded Swift.
+  auto behavior = shouldDiagnoseEmbeddedLimitations(
+      dc, keyPath->getLoc(), /*wasAlwaysEmbeddedError=*/true);
+  if (!behavior)
+    return;
+
+  Type baseTy = keyPath->getRootType();
+  for (const auto &component : keyPath->getComponents()) {
+    Type componentBaseTy = baseTy;
+    baseTy = component.getComponentType();
+    if (!component.hasDeclRef())
+      continue;
+
+    auto *member = component.getDeclRef().getDecl();
+    auto *memberDC = member->getDeclContext();
+
+    // Embedded Swift can't form a key path through a protocol member:
+    // - A requirement is identified by its witness table entry, which can't
+    //   be emitted as a constant. This applies to any base, including a type
+    //   parameter (`\T.x`) or an intermediate existential (`\Outer.p.x`).
+    // - A protocol extension member accessed through an existential needs a
+    //   specialization for the opened existential, and when the existential
+    //   is the root, `KeyPath<any P, ...>` needs a dynamic cast to `any P`.
+    bool isRequirement = isa<ProtocolDecl>(memberDC);
+    bool isExtensionMemberOfExistential =
+        memberDC->getExtendedProtocolDecl() && componentBaseTy &&
+        componentBaseTy->getWithoutSpecifierType()
+            ->lookThroughAllOptionalTypes()
+            ->isAnyExistentialType();
+    if (!isRequirement && !isExtensionMemberOfExistential)
+      continue;
+
+    SourceLoc loc = component.getLoc();
+    if (loc.isInvalid())
+      loc = keyPath->getLoc();
+    dc->getASTContext()
+        .Diags
+        .diagnose(loc, diag::keypath_protocol_member_in_embedded_swift, member)
+        .limitBehaviorIf(behavior);
     return;
   }
 }

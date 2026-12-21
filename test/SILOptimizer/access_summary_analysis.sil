@@ -120,6 +120,39 @@ bb0(%0 : $*StructWithStructWithStoredProperties):
 }
 
 
+// rdar://170348611 - look through the move-only wrapper cast of a copyable
+// 'consuming' value to find the accessed stored property.
+// CHECK-LABEL: @accessSeparateStoredPropertiesThroughMoveOnlyWrapper
+// CHECK-NEXT: ([.f modify, .g read])
+sil private [ossa] @accessSeparateStoredPropertiesThroughMoveOnlyWrapper : $@convention(thin) (@inout_aliasable @moveOnly StructWithStoredProperties) -> () {
+bb0(%0 : $*@moveOnly StructWithStoredProperties):
+  %1 = begin_access [modify] [unknown] %0 : $*@moveOnly StructWithStoredProperties
+  %2 = moveonlywrapper_to_copyable_addr %1 : $*@moveOnly StructWithStoredProperties
+  %3 = struct_element_addr %2 : $*StructWithStoredProperties, #StructWithStoredProperties.f
+  end_access %1 : $*@moveOnly StructWithStoredProperties
+  %5 = begin_access [read] [unknown] %0 : $*@moveOnly StructWithStoredProperties
+  %6 = moveonlywrapper_to_copyable_addr %5 : $*@moveOnly StructWithStoredProperties
+  %7 = struct_element_addr %6 : $*StructWithStoredProperties, #StructWithStoredProperties.g
+  end_access %5 : $*@moveOnly StructWithStoredProperties
+  %9 = tuple ()
+  return %9 : $()
+}
+
+// The cast has more than one projection user, so the whole value is accessed.
+// CHECK-LABEL: @accessMultipleStoredPropertiesThroughMoveOnlyWrapper
+// CHECK-NEXT: ([modify])
+sil private [ossa] @accessMultipleStoredPropertiesThroughMoveOnlyWrapper : $@convention(thin) (@inout_aliasable @moveOnly StructWithStoredProperties) -> () {
+bb0(%0 : $*@moveOnly StructWithStoredProperties):
+  %1 = begin_access [modify] [unknown] %0 : $*@moveOnly StructWithStoredProperties
+  %2 = moveonlywrapper_to_copyable_addr %1 : $*@moveOnly StructWithStoredProperties
+  %3 = struct_element_addr %2 : $*StructWithStoredProperties, #StructWithStoredProperties.f
+  %4 = struct_element_addr %2 : $*StructWithStoredProperties, #StructWithStoredProperties.g
+  end_access %1 : $*@moveOnly StructWithStoredProperties
+  %6 = tuple ()
+  return %6 : $()
+}
+
+
 // CHECK-LABEL: @accessSeparateStoredPropertiesOfSameCaptureOppositeOfDeclarationOrder
 // CHECK-NEXT: ([.f read, .g modify])
 sil private [ossa] @accessSeparateStoredPropertiesOfSameCaptureOppositeOfDeclarationOrder : $@convention(thin) (@inout_aliasable StructWithStoredProperties) -> () {
@@ -265,6 +298,7 @@ bb1(%3 : $()):
   return %4 : $()
 bb2(%5: @owned $Error):
   %6 = builtin "unexpectedError"(%5 : $Error) : $()
+  destroy_value [dead_end] %5
   unreachable
 }
 
@@ -552,4 +586,25 @@ bb0(%0 : $*Builtin.Int64):
   dealloc_stack %i : $*Builtin.Int64
   %t = tuple ()
   return %t : $()
+}
+
+sil @takesNoEscapeClosureThrowingCoroutine : $@yield_once_2 @convention(thin) (@owned @callee_owned () -> ()) -> (@yields Int, @error any Error)
+
+// CHECK-LABEL: @partialApplyPassedOffToTryBeginApply
+// CHECK-NEXT: ([modify], [])
+sil private [ossa] @partialApplyPassedOffToTryBeginApply : $@convention(thin) (@inout_aliasable Int, Int) -> @error any Error {
+bb0(%0 : $*Int, %1: $Int):
+  %2 = function_ref @assignsToCapture : $@convention(thin) (@inout_aliasable Int, Int) -> ()
+  %3 = partial_apply %2(%0, %1) : $@convention(thin) (@inout_aliasable Int, Int) -> ()
+  %4 = function_ref @takesNoEscapeClosureThrowingCoroutine : $@yield_once_2 @convention(thin) (@owned @callee_owned () -> ()) -> (@yields Int, @error any Error)
+  try_begin_apply %4(%3) : $@yield_once_2 @convention(thin) (@owned @callee_owned () -> ()) -> (@yields Int, @error any Error), normal bb1, error bb2
+
+bb1(%5 : $Int, %6 : @guaranteed $Builtin.SILToken, %7 : $*Builtin.SILToken):
+  end_apply %6 as $()
+  dealloc_stack %7 : $*Builtin.SILToken
+  %8 = tuple ()
+  return %8 : $()
+
+bb2(%9 : @owned $any Error):
+  throw %9 : $any Error
 }

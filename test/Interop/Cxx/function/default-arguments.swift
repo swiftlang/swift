@@ -83,17 +83,15 @@ DefaultArgTestSuite.test("method with integer parameter") {
   expectTrue(z1)
 }
 
-// TODO: support default args of constructors
-// (https://github.com/apple/swift/issues/70124)
 DefaultArgTestSuite.test("constructor with integer parameter") {
   let a = HasCtorWithDefaultArg(1, 2, 3)
   expectEqual(a.value, 6)
 
-//  let b = HasCtorWithDefaultArg(1, 2)
-//  expectEqual(b.value, 126)
+  let b = HasCtorWithDefaultArg(1, 2)
+  expectEqual(b.value, 126)
 
-//  let c = HasCtorWithDefaultArg(1)
-//  expectEqual(c.value, 580)
+  let c = HasCtorWithDefaultArg(1)
+  expectEqual(c.value, 580)
 }
 
 DefaultArgTestSuite.test("method in a templated class") {
@@ -122,6 +120,43 @@ DefaultArgTestSuite.test("derived method with integer parameter") {
 
   let z3 = s1.isZero(0)
   expectTrue(z3)
+}
+
+DefaultArgTestSuite.test("virtual method of a foreign reference type") {
+  let s = getFRTWithVirtualMethod()!
+  expectEqual(105, s.sum(1))
+  expectEqual(102, s.sum(1, 2))
+  expectEqual(123, s.sumOfThree())
+  expectEqual(523, s.sumOfThree(5))
+  expectEqual(563, s.sumOfThree(5, 6))
+  expectEqual(567, s.sumOfThree(5, 6, 7))
+  expectEqual(42, s.getValue())
+  expectNil(s.getStr())
+  expectEqual(105, s.nonVirtualSum(1))
+  expectEqual(1, s.overridden())
+}
+
+DefaultArgTestSuite.test("derived virtual method of a foreign reference type") {
+  let s = getDerivedFromFRTWithVirtualMethod()!
+  expectEqual(105, s.sum(1))
+  expectEqual(123, s.sumOfThree())
+  expectEqual(563, s.sumOfThree(5, 6))
+  expectEqual(42, s.getValue())
+  expectEqual(1002, s.overridden())
+
+  let b = getDerivedFromFRTWithVirtualMethodAsBase()!
+  expectEqual(1001, b.overridden())
+}
+
+DefaultArgTestSuite.test("virtual method of a templated foreign reference type") {
+  let s = getTemplatedFRTWithVirtualMethod()!
+  expectEqual(5, s.dependent())
+  expectEqual(3, s.dependent(3))
+  expectEqual(7, s.nonDependent())
+
+  let d = getDerivedFromTemplatedFRTWithVirtualMethod()!
+  expectEqual(5, d.dependent())
+  expectEqual(7, d.nonDependent())
 }
 
 DefaultArgTestSuite.test("derived method from a templated class") {
@@ -196,6 +231,17 @@ DefaultArgTestSuite.test("static method with parameter referring to field") {
   expectFalse(z2)
   let z3 = HasStaticMethodWithDefaultArg.isNonZeroCounter()
   expectTrue(z3)
+}
+
+DefaultArgTestSuite.test("static call operator") {
+  let s = HasStaticCallOperatorWithDefaultArgs()
+  expectEqual(523, s(5))
+  expectEqual(563, s(5, 6))
+  expectEqual(567, s(5, 6, 7))
+
+  let d = DerivedFromHasStaticCallOperatorWithDefaultArgs()
+  expectEqual(523, d(5))
+  expectEqual(563, d(5, 6))
 }
 
 runAllTests()

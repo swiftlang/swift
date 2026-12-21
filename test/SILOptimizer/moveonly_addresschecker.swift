@@ -5,6 +5,14 @@
 // RUN: -enable-experimental-feature BuiltinModule \
 // RUN: -Xllvm -sil-print-final-ossa-module %s | %FileCheck %s
 
+// RUN: %target-swift-emit-sil -sil-verify-all -verify \
+// RUN: -enable-experimental-feature NoImplicitCopy \
+// RUN: -enable-experimental-feature MoveOnlyClasses \
+// RUN: -enable-experimental-feature Lifetimes \
+// RUN: -enable-experimental-feature BuiltinModule \
+// RUN: -enable-sil-opaque-values \
+// RUN: -Xllvm -sil-print-final-ossa-module %s | %FileCheck %s
+
 // RUN: %target-swift-emit-sil -O -sil-verify-all -verify \
 // RUN: -enable-experimental-feature NoImplicitCopy \
 // RUN: -enable-experimental-feature MoveOnlyClasses \
@@ -39,6 +47,35 @@ struct TestTrivialReturnValue : ~Copyable {
 // MARK: Misc Tests //
 //////////////////////
 
+// rdar://161636828
+@inline(never)
+public func opaque() -> Bool {
+  true
+}
+
+public struct PostconditionGuard: ~Copyable {
+  // CHECK-LABEL: sil hidden @$s23moveonly_addresschecker18PostconditionGuardV9terminateyyF : $@convention(method) (@inout PostconditionGuard) -> () {
+  // CHECK:       bb0(%0 : $*PostconditionGuard):
+  // CHECK:         cond_br {{.*}}, bb1, bb2
+  // CHECK:       bb1:
+  // CHECK-NOT:     destroy_addr %0
+  // CHECK:         unreachable
+  // CHECK:       bb2:
+  // CHECK-NEXT:    [[RESULT:%[0-9]+]] = tuple ()
+  // CHECK-NEXT:    return [[RESULT]]
+  // CHECK-LABEL: } // end sil function '$s23moveonly_addresschecker18PostconditionGuardV9terminateyyF'
+  mutating func terminate() {
+    if opaque() {
+      foo()
+      fatalError()
+    }
+  }
+
+  @inline(never)
+  mutating func foo() {}
+}
+
+// assert like use different bits
 func testAssertLikeUseDifferentBits() {
     struct S : ~Copyable {
         var s: [Int] = []
@@ -81,6 +118,8 @@ struct TestCoroAccessorOfCoroAccessor<T : ~Escapable> : ~Copyable & ~Escapable {
     }
   }
 }
+
+extension TestCoroAccessorOfCoroAccessor: Escapable where T: Escapable {}
 
 @usableFromInline
 internal func unsafeBitCast<T: ~Escapable & ~Copyable, U>(

@@ -24,6 +24,7 @@ fileprivate let pageMask = pageSize - 1
 fileprivate let maxCachedSize = pageSize * 8
 
 @_spi(MemoryReaders)
+@available(BacktracingDT 6.2, *)
 public class CachingMemoryReader<Reader: MemoryReader>: MemoryReader {
   private var reader: Reader
   private var cache: [Address:UnsafeRawBufferPointer]
@@ -84,7 +85,7 @@ public class CachingMemoryReader<Reader: MemoryReader>: MemoryReader {
   }
 }
 
-#if os(Linux)
+#if os(Linux) || os(Android)
 @_spi(MemoryReaders)
 public typealias MemserverMemoryReader
   = CachingMemoryReader<UncachedMemserverMemoryReader>
@@ -96,28 +97,43 @@ extension CachingMemoryReader where Reader == UncachedMemserverMemoryReader {
 }
 #endif
 
-#if os(Linux) || os(macOS)
+// The Uncached{Remote,Local}MemoryReader types have versions for
+// Linux/Android, macOS and Windows.
+// This breaks when building on Mac Catalyst, so we need this check still.
+// Note: RemoteMemoryReader is only really used by swift-backtrace.
+// In the future we will probably get the Runtime module building on other
+// platforms, such as iOS, but we will not use crash backtracing there, so this
+// check will become more important.
+#if os(Linux) || os(Android) || os(macOS) || os(Windows)
 @_spi(MemoryReaders)
+@available(BacktracingDT 6.2, *)
 public typealias RemoteMemoryReader = CachingMemoryReader<UncachedRemoteMemoryReader>
 
+@available(BacktracingDT 6.2, *)
 extension CachingMemoryReader where Reader == UncachedRemoteMemoryReader {
   #if os(macOS)
   convenience public init(task: Any) {
     self.init(for: UncachedRemoteMemoryReader(task: task))
   }
-  #elseif os(Linux)
+  #elseif os(Linux) || os(Android)
   convenience public init(pid: Any) {
     self.init(for: UncachedRemoteMemoryReader(pid: pid))
+  }
+  #elseif os(Windows)
+  convenience public init(hProcess: UInt) {
+    self.init(for: UncachedRemoteMemoryReader(hProcess: hProcess))
   }
   #endif
 }
 
 @_spi(MemoryReaders)
+@available(BacktracingDT 6.2, *)
 public typealias LocalMemoryReader = CachingMemoryReader<UncachedLocalMemoryReader>
 
+@available(BacktracingDT 6.2, *)
 extension CachingMemoryReader where Reader == UncachedLocalMemoryReader {
   convenience public init() {
     self.init(for: UncachedLocalMemoryReader())
   }
 }
-#endif // os(Linux) || os(macOS)
+#endif // os(Linux) || os(Android) || os(macOS) || os(Windows)

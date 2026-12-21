@@ -17,13 +17,10 @@
 #include "swift/AST/ExistentialLayout.h"
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/IRGenOptions.h"
-#include "swift/AST/ProtocolAssociations.h"
 #include "swift/AST/ProtocolConformance.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/Platform.h"
 #include "swift/Demangling/ManglingMacros.h"
 #include "swift/Demangling/Demangle.h"
-#include "swift/ABI/MetadataValues.h"
 #include "swift/ClangImporter/ClangModule.h"
 #include "llvm/Support/SaveAndRestore.h"
 
@@ -129,7 +126,7 @@ IRGenMangler::withSymbolicReferences(IRGenModule &IGM,
 
         // Foreign class types can be symbolically referenced.
         if (clazz->getForeignClassKind() == ClassDecl::ForeignKind::CFType ||
-            const_cast<ClassDecl *>(clazz)->isForeignReferenceType())
+            clazz->getForeignReferenceSuperclassOrSelf())
           return true;
 
         // Otherwise no.
@@ -172,8 +169,8 @@ IRGenMangler::mangleTypeForReflection(IRGenModule &IGM,
     if (*runtimeCompatVersion < llvm::VersionTuple(5, 5))
       AllowConcurrencyStandardSubstitutions = false;
 
-    // Suppress @isolated(any) and typed throws if we're mangling for pre-6.0
-    // runtimes.
+    // Suppress nonisolated(nonsending), @isolated(any) and typed throws
+    // if we're mangling for pre-6.0 runtimes.
     // This is unprincipled but, because of the restrictions in e.g.
     // mangledNameIsUnknownToDeployTarget, should only happen when
     // mangling for certain reflective uses where we have to hope that
@@ -193,6 +190,30 @@ IRGenMangler::mangleTypeForReflection(IRGenModule &IGM,
       AllowMarkerProtocols, false);
   return withSymbolicReferences(IGM, [&]{
     appendType(Ty, Sig);
+  });
+}
+
+/// Mangle a protocol name for reflection records built with
+/// addNominalRef(), the protocol's own field descriptor, and the
+/// protocol of an associated type
+/// descriptor. EmptyStructMetadataBuilder also uses addNominalRef(),
+/// but only for structs and enums, never protocols.
+SymbolicMangling
+IRGenMangler::mangleBareProtocol(IRGenModule &IGM,
+                                 const ProtocolDecl *Decl) {
+  // Keep @objc protocols textual: references to them match this name
+  // or skip it.
+  if (Decl->isObjC()) {
+    beginMangling();
+    appendAnyGenericType(Decl);
+    return {finalize(), {}};
+  }
+
+  // Refer to Swift protocols symbolically. The textual name of a private
+  // protocol contains a private discriminator, which reflection cannot
+  // recover from the protocol descriptor, so the names would never match.
+  return withSymbolicReferences(IGM, [&]{
+    appendAnyGenericType(Decl);
   });
 }
 
@@ -218,7 +239,7 @@ IRGenMangler::mangleTypeForFlatUniqueTypeRef(CanGenericSignature sig,
 
 std::string IRGenMangler::mangleProtocolConformanceDescriptor(
                                  const RootProtocolConformance *conformance) {
-  llvm::SaveAndRestore X(AllowInverses,
+  llvm::SaveAndRestore X(AllowedInverses,
                          inversesAllowedIn(conformance->getDeclContext()));
 
   beginMangling();
@@ -235,7 +256,7 @@ std::string IRGenMangler::mangleProtocolConformanceDescriptor(
 
 std::string IRGenMangler::mangleProtocolConformanceDescriptorRecord(
                                  const RootProtocolConformance *conformance) {
-  llvm::SaveAndRestore X(AllowInverses,
+  llvm::SaveAndRestore X(AllowedInverses,
                          inversesAllowedIn(conformance->getDeclContext()));
 
   beginMangling();
@@ -246,7 +267,7 @@ std::string IRGenMangler::mangleProtocolConformanceDescriptorRecord(
 
 std::string IRGenMangler::mangleProtocolConformanceInstantiationCache(
                                  const RootProtocolConformance *conformance) {
-  llvm::SaveAndRestore X(AllowInverses,
+  llvm::SaveAndRestore X(AllowedInverses,
                          inversesAllowedIn(conformance->getDeclContext()));
 
   beginMangling();
@@ -317,7 +338,7 @@ mangleProtocolForLLVMTypeName(ProtocolCompositionType *type) {
       // archetypes, and the mangling does not have to be unique, so we just
       // mangle the unbound generic form of the type.
       if (superclass->hasArchetype()) {
-        superclass = superclass->getClassOrBoundGenericClass()
+        superclass = superclass->getClassDecl()
           ->getDeclaredType();
       }
 
@@ -556,7 +577,7 @@ IRGenMangler::appendExtendedExistentialTypeShape(CanGenericSignature genSig,
   // Append the generalization signature.
   if (genSig) {
     // Generalization signature never mangles inverses.
-    llvm::SaveAndRestore X(AllowInverses, false);
+    llvm::SaveAndRestore X(AllowedInverses, InvertibleProtocolSet());
     appendGenericSignature(genSig);
   }
 
@@ -571,7 +592,7 @@ std::string
 IRGenMangler::mangleConformanceSymbol(Type type,
                                       const ProtocolConformance *Conformance,
                                       const char *Op) {
-  llvm::SaveAndRestore X(AllowInverses,
+  llvm::SaveAndRestore X(AllowedInverses,
                          inversesAllowedIn(Conformance->getDeclContext()));
 
   beginMangling();

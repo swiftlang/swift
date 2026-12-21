@@ -92,7 +92,7 @@ extension RangeExpression {
   ///
   /// - Parameters:
   ///   - pattern: A range.
-  ///   - bound: A value to match against `pattern`.
+  ///   - value: A value to match against `pattern`.
   @inlinable
   @inline(__always)
   public static func ~= (pattern: Self, value: Bound) -> Bool {
@@ -161,7 +161,7 @@ public struct Range<Bound: Comparable> {
   // This works around _debugPrecondition() impacting the performance of
   // optimized code. (rdar://72246338)
   @unsafe
-  @_alwaysEmitIntoClient @inline(__always)
+  @export(implementation) @inline(__always)
   internal init(_uncheckedBounds bounds: (lower: Bound, upper: Bound)) {
     self.lowerBound = bounds.lower
     self.upperBound = bounds.upper
@@ -249,6 +249,13 @@ where Bound: Strideable, Bound.Stride: SignedInteger
     return i.advanced(by: -1)
   }
 
+  /// Returns an index that is the specified distance from the given index.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
+  /// - Returns: An index offset by `n` from the index `i`.
   @inlinable
   public func index(_ i: Index, offsetBy n: Int) -> Index {
     let r = i.advanced(by: numericCast(n))
@@ -944,7 +951,7 @@ extension Collection {
   ///     print(streetsSlice[0])
   ///     // error: Index out of bounds
   ///
-  /// - Parameter bounds: A range of the collection's indices. The bounds of
+  /// - Parameter r: A range of the collection's indices. The bounds of
   ///   the range must be valid indices of the collection.
   ///
   /// - Complexity: O(1)
@@ -954,6 +961,9 @@ extension Collection {
     return self[r.relative(to: self)]
   }
   
+  /// Accesses all of the collection's elements as a slice.
+  ///
+  /// - Parameter x: The unbounded range operator (`...`).
   @inlinable
   public subscript(x: UnboundedRange) -> SubSequence {
     return self[startIndex...]
@@ -961,6 +971,10 @@ extension Collection {
 }
 
 extension MutableCollection {
+  /// Accesses a contiguous subrange of the collection's elements.
+  ///
+  /// - Parameter r: A range of the collection's indices. The bounds of the
+  ///   range must be valid indices of the collection.
   @inlinable
   public subscript<R: RangeExpression>(r: R) -> SubSequence
   where R.Bound == Index {
@@ -972,6 +986,9 @@ extension MutableCollection {
     }
   }
 
+  /// Accesses all of the collection's elements as a slice.
+  ///
+  /// - Parameter x: The unbounded range operator (`...`).
   @inlinable
   public subscript(x: UnboundedRange) -> SubSequence {
     get {
@@ -1074,7 +1091,7 @@ extension Range {
   ///   range; otherwise, `false`.
   ///
   /// - Complexity: O(1)
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @_transparent
   public func contains(_ other: Range<Bound>) -> Bool {
     other.isEmpty ||
@@ -1102,7 +1119,7 @@ extension Range {
   ///   otherwise, `false`.
   ///
   /// - Complexity: O(1)
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @_transparent
   public func contains(_ other: ClosedRange<Bound>) -> Bool {
     lowerBound <= other.lowerBound && upperBound > other.upperBound
@@ -1126,7 +1143,7 @@ extension PartialRangeFrom: Sendable where Bound: Sendable { }
 extension PartialRangeFrom.Iterator: Sendable where Bound: Sendable { }
 
 extension Range where Bound == String.Index {
-  @_alwaysEmitIntoClient // Swift 5.7
+  @export(implementation) // Swift 5.7
   internal var _encodedOffsetRange: Range<Int> {
     _internalInvariant(
       (lowerBound._canBeUTF8 && upperBound._canBeUTF8)
@@ -1135,3 +1152,23 @@ extension Range where Bound == String.Index {
       _uncheckedBounds: (lowerBound._encodedOffset, upperBound._encodedOffset))
   }
 }
+
+extension Range: ConvertibleToBytes
+  where Bound: ConvertibleToBytes {}
+
+extension PartialRangeFrom: ConvertibleToBytes
+  where Bound: ConvertibleToBytes {}
+extension PartialRangeFrom: ConvertibleFromBytes
+  where Bound: ConvertibleFromBytes {}
+extension PartialRangeFrom.Iterator: ConvertibleToBytes
+  where Bound: ConvertibleToBytes {}
+extension PartialRangeFrom.Iterator: ConvertibleFromBytes
+  where Bound: ConvertibleFromBytes {}
+extension PartialRangeThrough: ConvertibleToBytes
+  where Bound: ConvertibleToBytes {}
+extension PartialRangeThrough: ConvertibleFromBytes
+  where Bound: ConvertibleFromBytes {}
+extension PartialRangeUpTo: ConvertibleToBytes
+  where Bound: ConvertibleToBytes {}
+extension PartialRangeUpTo: ConvertibleFromBytes
+  where Bound: ConvertibleFromBytes {}

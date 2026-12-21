@@ -40,11 +40,10 @@ extension Task {
   /// This method can be called from any task or thread.
   ///
   /// - Parameters:
-  ///   - task: the task which to escalate the priority of
   ///   - newPriority: the new priority the task should continue executing on
   @available(SwiftStdlib 6.2, *)
   public func escalatePriority(to newPriority: TaskPriority) {
-    _taskEscalate(self._task, newPriority: newPriority.rawValue)
+    unsafe _taskEscalate(_AsyncTask(self._task), newPriority: newPriority.rawValue)
   }
 }
 
@@ -73,11 +72,10 @@ extension UnsafeCurrentTask {
   /// This method can be called from any task or thread.
   ///
   /// - Parameters:
-  ///   - task: the task which to escalate the priority of
   ///   - newPriority: the new priority the task should continue executing on
   @available(SwiftStdlib 6.2, *)
   public func escalatePriority(to newPriority: TaskPriority) {
-    unsafe _taskEscalate(self._task, newPriority: newPriority.rawValue)
+    unsafe _taskEscalate(self._rawTask, newPriority: newPriority.rawValue)
   }
 }
 
@@ -91,8 +89,29 @@ extension UnsafeCurrentTask {
 /// but cannot influence how the escalation influences the task, i.e. the task's
 /// priority will be escalated regardless of actions performed in the handler.
 ///
-/// The handler will only trigger if a priority escalation occurs while the
-/// operation is in progress.
+/// The handler is called once when it is installed, before `operation` runs,
+/// with the task's current priority as both arguments. This ensures that an
+/// escalation that happened before the handler was installed, for example
+/// after the caller last read `Task.currentPriority`, is not missed. After
+/// that, the handler is triggered each time a priority escalation occurs while
+/// the operation is in progress. The handler may therefore be called with a
+/// priority it has already seen. Calls to the handler are never concurrent
+/// with each other. Compare against the priority the work was enqueued with,
+/// and only act if it's higher:
+///
+/// ```swift
+/// let priority = Task.currentPriority
+/// let job = queue.enqueue(request, priority: priority)
+/// return try await withTaskPriorityEscalationHandler {
+///   try await job.value
+/// } onPriorityEscalated: { _, newPriority in
+///   guard newPriority > priority else { return }
+///   queue.escalate(job, to: newPriority)
+/// }
+/// ```
+///
+/// - Note: Runtimes older than Swift 6.5 don't call the handler when it is
+///   installed, only on escalation.
 ///
 /// If multiple task escalation handlers are nested they will all be triggered.
 ///
@@ -141,7 +160,7 @@ public func _isolatedParameter_withTaskPriorityEscalationHandler<T, E>(
 
 // Method necessary in order to avoid the handler0 to be destroyed too eagerly.
 @available(SwiftStdlib 6.2, *)
-@_alwaysEmitIntoClient
+@export(implementation)
 nonisolated(nonsending) func __withTaskPriorityEscalationHandler0<T, E>(
   operation: nonisolated(nonsending) () async throws(E) -> T,
   onPriorityEscalated handler0: @Sendable (UInt8, UInt8) -> Void

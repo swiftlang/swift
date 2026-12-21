@@ -22,11 +22,17 @@
 import AST
 import SIL
 
-private let verbose = false
+private func log(_ message: @autoclosure () -> String) {
+  llvmDebug("lifetime-dependence-diagnostics", message())
+}
 
-private func log(prefix: Bool = true, _ message: @autoclosure () -> String) {
-  if verbose {
-    debugLog(prefix: prefix, message())
+// @noescape functions cannot yet compose other types, but they can be wrapped in an arbitrary number of Optionals.
+extension AST.`Type` {
+  var fullyUnwrappedType: AST.`Type` {
+    if !self.isOptional {
+      return self
+    }
+    return self.genericArgumentsOfNominalType[0].fullyUnwrappedType
   }
 }
 
@@ -39,13 +45,11 @@ private func log(prefix: Bool = true, _ message: @autoclosure () -> String) {
 let lifetimeDependenceDiagnosticsPass = FunctionPass(
   name: "lifetime-dependence-diagnostics")
 { (function: Function, context: FunctionPassContext) in
-  log(prefix: false, "\n--- Diagnosing lifetime dependence in \(function.name)")
+  log("\n--- Diagnosing lifetime dependence in \(function.name)")
   log("\(function)")
   log("\(function.convention)")
 
-  for argument in function.arguments
-      where !argument.type.isEscapable(in: function)
-  {
+  for argument in function.arguments where !argument.type.isEscapable(in: function) {
     // Indirect results are not checked here. Type checking ensures
     // that they have a lifetime dependence.
     if let lifetimeDep = LifetimeDependence(argument, context) {
@@ -56,10 +60,21 @@ let lifetimeDependenceDiagnosticsPass = FunctionPass(
     if let markDep = instruction as? MarkDependenceInstruction, markDep.isUnresolved {
       if let lifetimeDep = LifetimeDependence(markDep, context) {
         if analyze(dependence: lifetimeDep, context) {
+          // A mark_dependence that forwards an escapable value currently must be marked "escaping". Marking it
+          // nonescaping requires proving that all of the dependent uses including projections are discoverable (it
+          // cannot have any "pointer-escape" uses), and all those uses are within the base lifetime. The
+          // LifetimeDependenceDefUseWalker, however, simply ignores escapable values and reports success. Until we have
+          // a separate analysis for escapable values, conservatively mark them as "escaping" even when lifetime
+          // dependence analysis succeeded.
+          let objectType = markDep.valueOrAddress.type.objectType
+          if (objectType.mayEscape(in: function) && !objectType.isTrivial(in: function)) {
+            markDep.settleToEscaping(context)
+            continue
+          }
           // Note: This promotes the mark_dependence flag but does not invalidate analyses; preserving analyses is good,
           // although the change won't appear in -sil-print-function. Ideally, we could notify context of a flag change
           // without invalidating analyses.
-          lifetimeDep.resolve(context)
+          markDep.resolveToNonEscaping(context)
           continue
         }
       }
@@ -70,21 +85,6 @@ let lifetimeDependenceDiagnosticsPass = FunctionPass(
       // need to set this flag during diagnostics because, for escapable types, mark_dependence [unresolved] will all be
       // settled during an early LifetimeNormalization pass.
       markDep.settleToEscaping(context)
-      continue
-    }
-    if let apply = instruction as? FullApplySite, !apply.hasResultDependence {
-      // Handle ~Escapable results that do not have a lifetime dependence. This includes implicit initializers, calls to
-      // closures, and @_unsafeNonescapableResult.
-      apply.resultOrYields.forEach {
-        if let lifetimeDep = LifetimeDependence(unsafeApplyResult: $0, apply: apply, context) {
-          _ = analyze(dependence: lifetimeDep, context)
-        }
-      }
-      apply.indirectResultOperands.forEach {
-        if let lifetimeDep = LifetimeDependence(unsafeApplyResult: $0.value, apply: apply, context) {
-          _ = analyze(dependence: lifetimeDep, context)
-        }
-      }
       continue
     }
   }
@@ -409,7 +409,8 @@ private struct LifetimeVariable {
 
   private func getFirstVariableIntroducer(of value: Value, _ context: some Context) -> Value? {
     var introducer: Value?
-    var useDefVisitor = VariableIntroducerUseDefWalker(context, scopedValue: value, ignoreTrivialCopies: false) {
+    var useDefVisitor = VariableIntroducerUseDefWalker(context, scopedValue: value, needsAccessScope: false,
+                                                       isInoutAccess: false) {
       introducer = $0
       return .abortWalk
     }
@@ -459,13 +460,17 @@ private struct LifetimeVariable {
       self = .init(introducer: refTail.instance, context)
     case .argument(let arg):
       self = .init(introducer: arg, context)
+    case .valueToAddress(let vta):
+      self = .init(introducer: vta.operand.value, context)
     case .yield(let result):
       // TODO: bridge VarDecl for FunctionConvention.Yields
-      self = .init(introducer: result, context)
+      self = .init(introducer: result.value, context)
     case .storeBorrow(let sb):
       self = .init(dependent: sb.source, context)
     case .pointer(let ptrToAddr):
       self = .init(introducer: ptrToAddr, context)
+    case .borrowMutateAccessor(let apply):
+      self = .init(dependent: apply.selfArgument!, context)
     case .index, .unidentified:
       break
     }

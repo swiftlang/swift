@@ -18,7 +18,6 @@
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/Requirement.h"
 #include "swift/AST/Decl.h"
-#include "swift/AST/GenericParamList.h"
 #include "swift/AST/GenericSignature.h"
 #include "swift/AST/Module.h"
 #include "swift/AST/Types.h"
@@ -147,10 +146,11 @@ CheckRequirementResult Requirement::checkRequirement(
     }
 
     if (auto *archetypeType = firstType->getAs<ArchetypeType>()) {
-      auto layout = archetypeType->getLayoutConstraint();
-      if (layout && layout.merge(getLayoutConstraint()))
-        return CheckRequirementResult::Success;
-
+      if (auto layout = archetypeType->getLayoutConstraint()) {
+        auto merged = layout.merge(getLayoutConstraint());
+        if (merged->isKnownLayout() && merged == layout)
+          return CheckRequirementResult::Success;
+      }
       return CheckRequirementResult::RequirementFailure;
     }
 
@@ -160,6 +160,11 @@ CheckRequirementResult Requirement::checkRequirement(
 
       return CheckRequirementResult::RequirementFailure;
     }
+
+    if (getLayoutConstraint()->isObjectReference())
+      return firstType->satisfiesObjectReferenceConstraint()
+                 ? CheckRequirementResult::Success
+                 : CheckRequirementResult::RequirementFailure;
 
     // TODO: Statically check other layout constraints, once they can
     // be spelled in Swift.
@@ -222,12 +227,6 @@ bool Requirement::canBeSatisfied() const {
   llvm_unreachable("Bad requirement kind");
 }
 
-bool Requirement::isInvertibleProtocolRequirement() const {
-  return getKind() == RequirementKind::Conformance
-      && getFirstType()->is<GenericTypeParamType>()
-      && getProtocolDecl()->getInvertibleProtocolKind();
-}
-
 /// Determine the canonical ordering of requirements.
 static unsigned getRequirementKindOrder(RequirementKind kind) {
   switch (kind) {
@@ -265,7 +264,7 @@ int Requirement::compare(const Requirement &other) const {
 
   int compareProtos =
     TypeDecl::compare(getProtocolDecl(), other.getProtocolDecl());
-  assert(compareProtos != 0 && "Duplicate conformance requirements");
+  ASSERT(compareProtos != 0 && "Duplicate conformance requirements");
 
   return compareProtos;
 }
@@ -282,21 +281,26 @@ checkRequirementsImpl(ArrayRef<Requirement> requirements,
 
     // Check preconditions.
     auto firstType = req.getFirstType();
-    ASSERT((allowTypeParameters || !firstType->hasTypeParameter())
-           && "must take a contextual type. if you really are ok with an "
-            "indefinite answer (and usually YOU ARE NOT), then consider whether "
-            "you really, definitely are ok with an indefinite answer, and "
-            "use `checkRequirementsWithoutContext` instead");
-    ASSERT(!firstType->hasTypeVariable());
-
-    if (req.getKind() != RequirementKind::Layout) {
-      auto secondType = req.getSecondType();
-      ASSERT((allowTypeParameters || !secondType->hasTypeParameter())
+    bool firstTypeDependent = (firstType->hasTypeParameter() ||
+                               firstType->hasTypeVariable());
+    bool secondTypeDependent = false;
+    if (!allowTypeParameters) {
+      ASSERT(!firstTypeDependent
              && "must take a contextual type. if you really are ok with an "
               "indefinite answer (and usually YOU ARE NOT), then consider whether "
               "you really, definitely are ok with an indefinite answer, and "
               "use `checkRequirementsWithoutContext` instead");
-      ASSERT(!secondType->hasTypeVariable());
+
+      if (req.getKind() != RequirementKind::Layout) {
+        auto secondType = req.getSecondType();
+        secondTypeDependent = (secondType->hasTypeParameter() ||
+                               secondType->hasTypeVariable());
+        ASSERT(!secondTypeDependent
+               && "must take a contextual type. if you really are ok with an "
+                "indefinite answer (and usually YOU ARE NOT), then consider whether "
+                "you really, definitely are ok with an indefinite answer, and "
+                "use `checkRequirementsWithoutContext` instead");
+      }
     }
 
     switch (req.checkRequirement(worklist, /*allowMissing=*/true)) {
@@ -306,11 +310,26 @@ checkRequirementsImpl(ArrayRef<Requirement> requirements,
       break;
 
     case CheckRequirementResult::RequirementFailure:
-      // If a requirement failure was caused by a context-free type parameter,
-      // then we can't definitely know whether it would have satisfied the
-      // requirement without context.
-      if (req.getFirstType()->isTypeParameter()) {
-        return std::nullopt;
+      // Handle failure by possibly downgrading to "maybe".
+      switch (req.getKind()) {
+      case RequirementKind::Conformance:
+      case RequirementKind::Layout:
+        // Conformance and layout requirements only look at the outermost type
+        // constructor, so only downgrade failure to "maybe" if the subject
+        // type was itself a type parameter.
+        if (req.getFirstType()->isTypeParameter() ||
+            req.getFirstType()->is<TypeVariableType>()) {
+          return std::nullopt;
+        }
+        break;
+
+      case RequirementKind::SameType:
+      case RequirementKind::Superclass:
+      case RequirementKind::SameShape:
+        // Otherwise, report "maybe" if either type was dependent.
+        if (firstTypeDependent || secondTypeDependent) {
+          return std::nullopt;
+        }
       }
       return CheckRequirementsResult::RequirementFailure;
 
@@ -379,6 +398,12 @@ bool arrayrefs_overlap(ArrayRef<T> A, ArrayRef<T> B) {
   return ABegin < BEnd && BBegin < AEnd;
 }
 
+bool InverseRequirement::copyableImpliesDeinitable(ASTContext &ctx) {
+  auto *copyable = ctx.getProtocol(KnownProtocolKind::Copyable);
+  auto *deinitable = ctx.getProtocol(KnownProtocolKind::Deinitable);
+  return copyable && deinitable && copyable->inheritsFrom(deinitable);
+}
+
 void InverseRequirement::expandDefaults(
     ASTContext &ctx,
     ArrayRef<Type> gps,
@@ -396,9 +421,15 @@ void InverseRequirement::expandDefaults(
   ASSERT(!arrayrefs_overlap(gps, {expandedGPs.data(), expandedGPs.size()}) &&
          "types are aliasing!");
 
+  bool skipDeinitable = copyableImpliesDeinitable(ctx);
   auto expandFor = [&](Type gp) {
     expandedGPs.push_back(gp);
     for (auto ip : InvertibleProtocolSet::allKnown()) {
+      // Copyable implies Deinitable, so applyInverses() adds the Deinitable
+      // default only for subjects that suppress Copyable.
+      if (ip == InvertibleProtocolKind::Deinitable && skipDeinitable)
+        continue;
+
       auto proto = ctx.getProtocol(getKnownProtocolKind(ip));
 
       result.push_back({{RequirementKind::Conformance, gp,

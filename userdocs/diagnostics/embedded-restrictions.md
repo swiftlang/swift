@@ -6,12 +6,6 @@ The Embedded Swift compilation model can produce extremely small binaries withou
 
 Diagnostics in the `EmbeddedRestrictions` group describe those language features that cannot be used in Embedded Swift. These include:
 
-* `weak` and `unowned` references, because Embedded Swift uses a simplified reference-counting model that cannot support them. For example:
-
-      class Node {
-        weak var parent: Node?    // error: attribute 'weak' cannot be used in Embedded Swift
-      }
-
 * Dynamic casts to a type involving a protocol are not supported, because Embedded Swift does not include runtime metadata about protocol conformances. For example:
 
       protocol P: AnyObject { }
@@ -21,14 +15,18 @@ Diagnostics in the `EmbeddedRestrictions` group describe those language features
         }
       }
 
-* Non-final generic methods in a class, which are prohibited because they cannot be specialized for every possible call site. For example:
+* Overriding and `open` generic methods in a class, which are prohibited because they cannot be specialized for every possible call site. For example:
 
-      class MyGenericClass<T> {
-        func f<U>(value: U) { } // warning: generic instance method 'f(value:)' in a class must be 'final' in Embedded Swift
+      open class MyGenericClass<T> {
+        open func f<U>(value: U) { }  // warning: generic instance method 'f(value:)' in a class cannot be 'open' in Embedded Swift
 
         func g() { } // okay, not generic relative to the class itself
 
-        class func h() where T: P { } // warning: generic class method 'h()' in a class must be 'final' in Embedded Swift
+        class func h() where T: P { }
+      }
+
+      class MyGenericSubclass<T>: MyGenericClass<T> {
+        override class func h() where T: P { } // warning: generic class method 'h' in a class cannot override another method in Embedded Swift
       }
 
 * Generic methods used on values of protocol type, which are prohibited because they cannot be specialized for every possible call site. For example:
@@ -48,10 +46,59 @@ Diagnostics in the `EmbeddedRestrictions` group describe those language features
         value.doSomething(on: i) // warning: cannot use generic instance method 'doSomething(on:)' on a value of type 'any P' in Embedded Swift
       }
 
-* Use of untyped throws, which depends on `any Error` and is not available in Embedded Swift. Use typed throws instead:
+* Passing a value of protocol type to a generic function that opens the existential, which requires unspecialized generics because the function cannot be specialized for a dynamically-provided type. For example:
 
-      func mayFail() throws { } // error: untyped throws is not available in Embedded Swift; add a thrown error type with '(type)'
-      func mayFail() throws(MyError) // okay
+      func acceptAny<T>(_ value: T) { }
+
+      func testPassingValueOfProtocolType(value: any P) {
+        acceptAny(value)              // warning: cannot open existential type 'any P' when passing it as an argument to global function 'acceptAny' in Embedded Swift
+        acceptAny(value as any P)     // okay, passes the existential itself
+      }
+
+* Key paths to protocol members, such as `\P.x` or `\(any P).x`, because Embedded Swift has no runtime metadata with which to identify a protocol requirement or to cast a value to a protocol type. Key paths to members of concrete types, and to protocol extension members accessed on a generic type, are fine. Where a key path is used as a function, a closure can be used instead. For example:
+
+      protocol P { var x: Int { get } }
+      struct S: P { var x: Int }
+
+      func apply(_ fn: (any P) -> Int) { }
+
+      func testKeyPaths<T: P>(_: T) {
+        _ = \S.x               // okay, a member of a concrete type
+        _ = \T.x               // error: cannot form a key path to protocol member 'x' in Embedded Swift
+        apply(\.x)             // error: cannot form a key path to protocol member 'x' in Embedded Swift
+        apply { $0.x }         // okay
+      }
+
+* `dynamic` declarations and `@_dynamicReplacement`, because Embedded Swift does not include the runtime support for replacing the implementation of a declaration. Both are ignored, so calls always use the original implementation, and a replacement is an ordinary declaration. For example:
+
+      dynamic func greet() { }        // warning: global function 'greet()' cannot be 'dynamic' in Embedded Swift; 'dynamic' will be ignored
+
+      @_dynamicReplacement(for: greet())
+      func greetDifferently() { }     // warning: global function 'greetDifferently()' cannot be a dynamic replacement in Embedded Swift; '@_dynamicReplacement' will be ignored
+
+* Variadic generic functions have limited support. Pack expansion expressions and `for-in repeat` loops must be unrolled, so the body can be specialized for each element of the pack individually. If this unrolling fails, the variadic generic cannot be specialized. Currently, this can happen due to an early exit (e.g. `break`, `throw`) or branch (e.g. `if`) inside the loop. For example:
+
+      func mayThrow<T: BinaryInteger>(_ n: T) -> T throws {}
+
+      func testPackExpansion<each T: BinaryInteger>(_ ts: repeat each T) {
+        _ = (repeat 1 + each ts) // okay
+        _ = try (repeat mayThrow(each ts)) // error: cannot specialize pack expression or statement in Embedded Swift.
+      }
+
+      func sink<T: BinaryInteger>(_ n: T) { }
+
+      func testPackLoop<each T: BinaryInteger>(_ ts: repeat each T) {
+        for t in repeat each ts { // okay
+          sink(0)
+        }
+        for t in repeat each ts { // error: cannot specialize pack expression or statement in Embedded Swift.
+          if t.bitWidth == 16 {
+            sink(0)
+          } else {
+            sink(t)
+          }
+        }
+      }
 
 ## See Also
 

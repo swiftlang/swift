@@ -24,6 +24,7 @@
 #include "swift/ABI/System.h"
 #include "swift/Runtime/Error.h"
 #include "swift/Runtime/HeapObject.h"
+#include "swift/Runtime/InstrumentsSupport.h"
 #include "llvm/Support/SwapByteOrder.h"
 #include <cstdint>
 #include <functional>
@@ -41,6 +42,214 @@
 #include "../CompatibilityOverride/CompatibilityOverride.h"
 
 using namespace swift;
+
+// memcpy for the copies of dynamic size in the value witnesses, which are
+// mostly small (the bytes between ref-counted fields, or whole small values).
+// For those, this was measured to be faster than calling memcpy; copies over
+// 128 bytes tail call memcpy. src and dest must not overlap.
+//
+//   0..15     scalar loads/stores from both ends
+//   16..32    one 16-byte load/store from each end
+//   33..128   32 bytes from each end, plus 32 more from each end over 64 bytes
+//
+// Excluded on arm64_32, where size_t is 32 bits and the upper half of x2 is
+// undefined.
+#if defined(__aarch64__) && defined(__LP64__) && defined(__APPLE__)
+#define SWIFT_LAYOUT_STRING_ARM64_MEMCPY 1
+
+__attribute__((naked, aligned(64))) static void
+layoutStringMemcpyArm64(void *dest, const void *src, size_t size) {
+  asm volatile(R"(
+    add     x4, x1, x2              // src end
+    add     x5, x0, x2              // dst end
+    cmp     x2, #128
+    b.hi    7f
+    cmp     x2, #32
+    b.hi    5f
+    cmp     x2, #16
+    b.lo    1f
+
+    // 16..32 bytes
+    ldr     q0, [x1]
+    ldr     q1, [x4, #-16]
+    str     q0, [x0]
+    str     q1, [x5, #-16]
+    ret
+
+1:  // 0..15 bytes
+    tbz     x2, #3, 2f
+    // 8..15 bytes
+    ldr     x6, [x1]
+    ldr     x7, [x4, #-8]
+    str     x6, [x0]
+    str     x7, [x5, #-8]
+    ret
+
+2:  // 0..7 bytes
+    tbz     x2, #2, 3f
+    // 4..7 bytes
+    ldr     w6, [x1]
+    ldr     w7, [x4, #-4]
+    str     w6, [x0]
+    str     w7, [x5, #-4]
+    ret
+
+3:  // 0..3 bytes
+    // 0..3 bytes: copy first, middle and last byte
+    cbz     x2, 4f
+    lsr     x8, x2, #1
+    ldrb    w6, [x1]
+    ldrb    w7, [x4, #-1]
+    ldrb    w9, [x1, x8]
+    strb    w6, [x0]
+    strb    w9, [x0, x8]
+    strb    w7, [x5, #-1]
+4:  // return
+    ret
+
+    .p2align 4
+5:  // 33..128 bytes
+    ldp     q0, q1, [x1]
+    ldp     q2, q3, [x4, #-32]
+    cmp     x2, #64
+    b.hi    6f
+    // 33..64 bytes
+    stp     q0, q1, [x0]
+    stp     q2, q3, [x5, #-32]
+    ret
+
+6:  // 65..128 bytes
+    ldp     q4, q5, [x1, #32]
+    ldp     q6, q7, [x4, #-64]
+    stp     q0, q1, [x0]
+    stp     q4, q5, [x0, #32]
+    stp     q6, q7, [x5, #-64]
+    stp     q2, q3, [x5, #-32]
+    ret
+
+7:  // > 128 bytes
+    b       _memcpy
+)");
+}
+#endif
+
+/// memcpy for copies whose size is only known at runtime.
+SWIFT_ALWAYS_INLINE
+static inline void layoutStringMemcpy(void *dest, const void *src,
+                                      size_t size) {
+#ifdef SWIFT_LAYOUT_STRING_ARM64_MEMCPY
+  layoutStringMemcpyArm64(dest, src, size);
+#else
+  memcpy(dest, src, size);
+#endif
+}
+
+// Retain and release with the fast path inlined into the handlers, like the
+// swift_*Direct entry points of SwiftDirectRuntime. This uses the same inline
+// fast paths as swift_retain/swift_release, so side tables, overflow and deinit
+// still go to the out-of-line slow paths. When Instruments has swizzled the
+// ref counting functions, or for ObjC objects, the runtime entry points are
+// called instead.
+#if defined(__APPLE__) && defined(__arm64__) && defined(__LP64__) &&           \
+    defined(SWIFT_STDLIB_OVERRIDABLE_RETAIN_RELEASE) &&                        \
+    !defined(SWIFT_THREADING_NONE) &&                                          \
+    !defined(SWIFT_ENABLE_RUNTIME_FUNCTION_COUNTERS)
+#define SWIFT_LAYOUT_STRING_INLINE_RETAIN_RELEASE 1
+#endif
+
+#if SWIFT_LAYOUT_STRING_INLINE_RETAIN_RELEASE
+SWIFT_ALWAYS_INLINE
+static inline bool refCountingIsSwizzled() {
+  return _swift_enableSwizzlingOfAllocationAndRefCountingFunctions_forInstrumentsOnly
+      .load(std::memory_order_relaxed);
+}
+
+/// Is the given BridgeObject a tagged value, or an ObjC object? (The same
+/// tests as swift_bridgeObjectRetain/Release.)
+SWIFT_ALWAYS_INLINE
+static inline bool isTaggedOrNonNativeBridgeObject(void *object) {
+  constexpr uintptr_t objectPointerIsObjCBit = 0x4000000000000000ULL;
+  static_assert((heap_object_abi::SwiftSpareBitsMask &
+                 objectPointerIsObjCBit) == objectPointerIsObjCBit,
+                "isObjC bit not within spare bits");
+  return (uintptr_t(object) & (heap_object_abi::ObjCReservedBitsMask |
+                               heap_object_abi::BridgeObjectTagBitsMask |
+                               objectPointerIsObjCBit)) != 0;
+}
+
+/// Is the given BridgeObject a tagged value, such as a small string? Tagged
+/// values aren't reference counted: swift_bridgeObjectRetain/Release return
+/// right away for them.
+SWIFT_ALWAYS_INLINE
+static inline bool isTaggedBridgeObject(void *object) {
+  return (uintptr_t(object) & (heap_object_abi::ObjCReservedBitsMask |
+                               heap_object_abi::BridgeObjectTagBitsMask)) != 0;
+}
+#endif
+
+SWIFT_ALWAYS_INLINE
+static inline void layoutStringRetain(HeapObject *object) {
+#if SWIFT_LAYOUT_STRING_INLINE_RETAIN_RELEASE
+  if (SWIFT_UNLIKELY(refCountingIsSwizzled())) {
+    swift_retain(object);
+    return;
+  }
+  // No branch hint here: the null edge leads straight to the code after the
+  // retain, and hot/cold splitting would treat that as cold and outline the
+  // whole fast path.
+  if ((intptr_t)object > 0)
+    object->refCounts.increment(object, 1);
+#else
+  swift_retain(object);
+#endif
+}
+
+SWIFT_ALWAYS_INLINE
+static inline void layoutStringRelease(HeapObject *object) {
+#if SWIFT_LAYOUT_STRING_INLINE_RETAIN_RELEASE
+  if (SWIFT_UNLIKELY(refCountingIsSwizzled())) {
+    swift_release(object);
+    return;
+  }
+  // No branch hint, see layoutStringRetain.
+  if ((intptr_t)object > 0)
+    object->refCounts.decrementAndMaybeDeinit(1, nullptr);
+#else
+  swift_release(object);
+#endif
+}
+
+SWIFT_ALWAYS_INLINE
+static inline void layoutStringBridgeRetain(void *object) {
+#if SWIFT_LAYOUT_STRING_INLINE_RETAIN_RELEASE
+  if (SWIFT_UNLIKELY(isTaggedOrNonNativeBridgeObject(object))) {
+    // Tagged values (small strings) aren't reference counted.
+    if (!isTaggedBridgeObject(object))
+      swift_bridgeObjectRetain(object);
+    return;
+  }
+  layoutStringRetain(
+      (HeapObject *)(uintptr_t(object) & ~heap_object_abi::SwiftSpareBitsMask));
+#else
+  swift_bridgeObjectRetain(object);
+#endif
+}
+
+SWIFT_ALWAYS_INLINE
+static inline void layoutStringBridgeRelease(void *object) {
+#if SWIFT_LAYOUT_STRING_INLINE_RETAIN_RELEASE
+  if (SWIFT_UNLIKELY(isTaggedOrNonNativeBridgeObject(object))) {
+    // Tagged values (small strings) aren't reference counted.
+    if (!isTaggedBridgeObject(object))
+      swift_bridgeObjectRelease(object);
+    return;
+  }
+  layoutStringRelease(
+      (HeapObject *)(uintptr_t(object) & ~heap_object_abi::SwiftSpareBitsMask));
+#else
+  swift_bridgeObjectRelease(object);
+#endif
+}
 
 static Metadata *getExistentialTypeMetadata(OpaqueValue *object) {
   return reinterpret_cast<Metadata**>(object)[NumWords_ValueBuffer];
@@ -111,15 +320,62 @@ static constexpr bool platformSupportsTaggedPointers() {
 
 #if defined(__APPLE__) && defined(__arm64__)
 
+// Copies the bytes between two ref-counted fields, `size` > 0. Runs of 8 to 16
+// bytes, such as an Int or two between references, are copied inline with two
+// 8-byte loads and stores, which overlap for sizes under 16: through
+// layoutStringMemcpy, the two loads and stores came with a call, a size
+// dispatch and a return.
+SWIFT_ALWAYS_INLINE static inline void copyGapBytes(uint8_t *dest,
+                                                    const uint8_t *src,
+                                                    size_t size) {
+  if (SWIFT_LIKELY(size - 8 <= 8)) {
+    uint64_t first, last;
+    memcpy(&first, src, sizeof(uint64_t));
+    memcpy(&last, src + size - sizeof(uint64_t), sizeof(uint64_t));
+    memcpy(dest, &first, sizeof(uint64_t));
+    memcpy(dest + size - sizeof(uint64_t), &last, sizeof(uint64_t));
+  } else {
+    layoutStringMemcpy(dest, src, size);
+  }
+}
+
+// Marks a dispatch of handleRefCountsImpl with an empty asm statement whose
+// text differs at each dispatch, so that tail merging can't turn the copies of
+// the dispatch into jumps to a shared one: each handler keeping its own
+// indirect branch is what makes the walk's dispatch predictable. Only the
+// copying dispatches use it: tail merging left the dispatches of the destroy
+// and precopied initWithCopy walks alone, and there the marker (a side effect
+// the scheduler must keep in order) made copying values with strings slower.
+#define LS_STRINGIFY_IMPL(X) #X
+#define LS_STRINGIFY(X) LS_STRINGIFY_IMPL(X)
+#define LS_DISPATCH_MARKER()                                                   \
+  __asm__ volatile("// layout string dispatch " LS_STRINGIFY(__COUNTER__))
+
 #define CONTINUE_WITH_COPY(METADATA, READER, ADDR_OFFSET, DEST, SRC)           \
   do {                                                                         \
     TAG = READER.readBytes<uint64_t>();                                        \
     OFFSET = (TAG & ~(0xFFULL << 56));                                         \
     if (OFFSET) {                                                              \
-      memcpy(DEST + ADDR_OFFSET, SRC + ADDR_OFFSET, OFFSET);                   \
+      copyGapBytes(DEST + ADDR_OFFSET, SRC + ADDR_OFFSET, OFFSET);             \
     }                                                                          \
     ADDR_OFFSET += OFFSET;                                                     \
     TAG >>= 56;                                                                \
+    LS_DISPATCH_MARKER();                                                      \
+    goto *dispatchTable[TAG];                                                  \
+  } while (false)
+
+// CONTINUE_WITH_COPY for where there usually are no bytes to copy before the
+// next ref count.
+#define CONTINUE_WITH_COPY_RARELY(METADATA, READER, ADDR_OFFSET, DEST, SRC)    \
+  do {                                                                         \
+    TAG = READER.readBytes<uint64_t>();                                        \
+    OFFSET = (TAG & ~(0xFFULL << 56));                                         \
+    if (SWIFT_UNLIKELY(OFFSET)) {                                              \
+      layoutStringMemcpy(DEST + ADDR_OFFSET, SRC + ADDR_OFFSET, OFFSET);       \
+    }                                                                          \
+    ADDR_OFFSET += OFFSET;                                                     \
+    TAG >>= 56;                                                                \
+    LS_DISPATCH_MARKER();                                                      \
     goto *dispatchTable[TAG];                                                  \
   } while (false)
 
@@ -132,87 +388,186 @@ static constexpr bool platformSupportsTaggedPointers() {
     goto *dispatchTable[TAG];                                                  \
   } while (false)
 
-#define handleRefCounts(FN_TABLE, CONTINUE, METADATA, READER, ADDR_OFFSET,     \
-                        ...)                                                   \
+// For copying witnesses whose caller already copied all of the value's bytes,
+// so only the ref-counted fields need handling.
+#define CONTINUE_PRECOPIED(METADATA, READER, ADDR_OFFSET, DEST, SRC)           \
+  CONTINUE_NO_COPY(METADATA, READER, ADDR_OFFSET, DEST)
+
+// Where a nested walk (see handleRefCountsImpl) resumes after each
+// multi-payload enum whose payload it is in, innermost last. A fixed-size array
+// on the nested walk's stack; enums nested more deeply take the call.
+struct LayoutStringResumeStack {
+  static constexpr unsigned capacity = 8;
+
+  unsigned depth;
+  LayoutStringReader1 readers[capacity];
+  uintptr_t addrOffsets[capacity];
+};
+
+// Calls handler INDEX of FN_TABLE with copies of the walk's reader and offset,
+// so that the handler taking their addresses doesn't keep them in memory for
+// the whole walk: without the copies, the assignWithCopy walks stored their
+// offset to the stack on every dispatch.
+#define LS_CALL_HANDLER(FN_TABLE, INDEX, METADATA, READER, ADDR_OFFSET, ...)   \
   do {                                                                         \
+    uintptr_t _handlerAddrOffset = ADDR_OFFSET;                                \
+    LayoutStringReader1 _handlerReader = READER;                               \
+    FN_TABLE[INDEX](METADATA, _handlerReader, _handlerAddrOffset,              \
+                    __VA_ARGS__);                                              \
+    READER = _handlerReader;                                                   \
+    ADDR_OFFSET = _handlerAddrOffset;                                          \
+  } while (false)
+
+// Walks a layout string with computed-goto dispatch. MODE says how the walk
+// handles multi-payload enums:
+//
+// 0: It calls multiPayloadEnum* through FN_TABLE.
+// 1: It walks the active payload of an enum with the same loop instead: it
+//    saves where the enum ends, continues with the payload's ref counts and
+//    resumes after the enum at the payload's End. It keeps the resume point in
+//    two locals, so that walks of values without enums, or with one level of
+//    them, are as cheap as possible. When it meets an enum inside the payload,
+//    it hands the rest of the value off to NESTED_FN, a walk in mode 2,
+//    and is done.
+// 2: Like 1, but it keeps the resume points in a LayoutStringResumeStack, so
+//    that it walks enums nested in payloads inline as well. It starts in the
+//    payload that a mode 1 walk handed off from, with the resume point
+//    `_nestedResumeReader` and `_nestedResumeAddrOffset`.
+//
+// 3: For assignWithCopy: like 1, but an enum is walked inline only if dest and
+//    src are in the same case, and an enum inside the payload takes the call.
+//    Any other enum is assigned by assignMultiPayloadEnumChangingCase.
+//
+// Modes 1 and 2 only for witnesses whose multi-payload handlers walk the
+// active payload with the same table (destroy, initWithCopy, initWithTake).
+// COPY_BYTES says whether the bytes of inline enums still need to be copied;
+// false with CONTINUE_PRECOPIED.
+#define handleRefCountsImpl(FN_TABLE, CONTINUE, MODE, COPY_BYTES, NESTED_FN,   \
+                            METADATA, READER, ADDR_OFFSET, ...)                \
+  do {                                                                         \
+    LS_RESUME_STATE_##MODE;                                                    \
     while (true) {                                                             \
       uint64_t TAG = 0;                                                        \
       uintptr_t OFFSET = 0;                                                    \
                                                                                \
-      _Pragma("clang diagnostic push") _Pragma(                                \
-          "clang diagnostic ignored \"-Wgnu-label-as-value\"")                 \
-          const void *dispatchTable[] = {                                      \
-              &&done,       &&Error,   &&NativeStrong,   &&NativeUnowned,      \
-              &&NativeWeak, &&Unknown, &&UnknownUnowned, &&UnknownWeak,        \
-              &&Bridge,     &&Block,   &&ObjC,           &&NativeSwiftObjC,    \
-              &&Metatype,   &&Generic, &&Existential,    &&Resilient,          \
-              &&Default,    &&Default, &&Default,        &&Default,            \
-              &&Default,    &&Default, &&Default,                              \
+      _Pragma("clang diagnostic push")                                         \
+          _Pragma("clang diagnostic ignored \"-Wgnu-label-as-value\"")         \
+              const void *dispatchTable[] = {                                  \
+                  &&End,                                                       \
+                  &&Error,                                                     \
+                  &&NativeStrong,                                              \
+                  &&NativeUnowned,                                             \
+                  &&NativeWeak,                                                \
+                  &&Unknown,                                                   \
+                  &&UnknownUnowned,                                            \
+                  &&UnknownWeak,                                               \
+                  &&Bridge,                                                    \
+                  &&Block,                                                     \
+                  &&ObjC,                                                      \
+                  &&NativeSwiftObjC,                                           \
+                  &&Metatype,                                                  \
+                  &&Generic,                                                   \
+                  &&Existential,                                               \
+                  &&Resilient,                                                 \
+                  &&Default,                                                   \
+                  &&Default,                                                   \
+                  &&Default,                                                   \
+                  &&Default,                                                   \
+                  &&MultiPayloadEnumFN,                                        \
+                  &&MultiPayloadEnumFNResolved,                                \
+                  &&MultiPayloadEnumGeneric,                                   \
       };                                                                       \
                                                                                \
       [[clang::nomerge]] {                                                     \
         CONTINUE(METADATA, READER, ADDR_OFFSET, __VA_ARGS__);                  \
       }                                                                        \
                                                                                \
+      LS_NOMERGE_##MODE {                                                      \
+      End:                                                                     \
+        LS_RESUME_AT_END_##MODE(CONTINUE, COPY_BYTES, METADATA, READER,        \
+                                ADDR_OFFSET, __VA_ARGS__);                     \
+        goto done;                                                             \
+      }                                                                        \
+      INLINE_MULTI_PAYLOAD_ENUM(MultiPayloadEnumFN, CONTINUE, MODE,            \
+                                COPY_BYTES, NESTED_FN, METADATA, READER,       \
+                                ADDR_OFFSET, __VA_ARGS__)                      \
+      INLINE_MULTI_PAYLOAD_ENUM(MultiPayloadEnumFNResolved, CONTINUE, MODE,    \
+                                COPY_BYTES, NESTED_FN, METADATA, READER,       \
+                                ADDR_OFFSET, __VA_ARGS__)                      \
+      INLINE_MULTI_PAYLOAD_ENUM(MultiPayloadEnumGeneric, CONTINUE, MODE,       \
+                                COPY_BYTES, NESTED_FN, METADATA, READER,       \
+                                ADDR_OFFSET, __VA_ARGS__)                      \
       [[clang::nomerge]] {                                                     \
       Error:                                                                   \
                                                                                \
-        FN_TABLE[1](METADATA, READER, ADDR_OFFSET, __VA_ARGS__);               \
+        LS_CALL_HANDLER(FN_TABLE, 1, METADATA, READER, ADDR_OFFSET,            \
+                        __VA_ARGS__);                                          \
         CONTINUE(METADATA, READER, ADDR_OFFSET, __VA_ARGS__);                  \
       }                                                                        \
       [[clang::nomerge]] {                                                     \
       NativeStrong:                                                            \
-        FN_TABLE[2](METADATA, READER, ADDR_OFFSET, __VA_ARGS__);               \
+        LS_CALL_HANDLER(FN_TABLE, 2, METADATA, READER, ADDR_OFFSET,            \
+                        __VA_ARGS__);                                          \
         CONTINUE(METADATA, READER, ADDR_OFFSET, __VA_ARGS__);                  \
       }                                                                        \
       [[clang::nomerge]] {                                                     \
       NativeUnowned:                                                           \
-        FN_TABLE[3](METADATA, READER, ADDR_OFFSET, __VA_ARGS__);               \
+        LS_CALL_HANDLER(FN_TABLE, 3, METADATA, READER, ADDR_OFFSET,            \
+                        __VA_ARGS__);                                          \
         CONTINUE(METADATA, READER, ADDR_OFFSET, __VA_ARGS__);                  \
       }                                                                        \
       [[clang::nomerge]] {                                                     \
       NativeWeak:                                                              \
-        FN_TABLE[4](METADATA, READER, ADDR_OFFSET, __VA_ARGS__);               \
+        LS_CALL_HANDLER(FN_TABLE, 4, METADATA, READER, ADDR_OFFSET,            \
+                        __VA_ARGS__);                                          \
         CONTINUE(METADATA, READER, ADDR_OFFSET, __VA_ARGS__);                  \
       }                                                                        \
       [[clang::nomerge]] {                                                     \
       Unknown:                                                                 \
-        FN_TABLE[5](METADATA, READER, ADDR_OFFSET, __VA_ARGS__);               \
+        LS_CALL_HANDLER(FN_TABLE, 5, METADATA, READER, ADDR_OFFSET,            \
+                        __VA_ARGS__);                                          \
         CONTINUE(METADATA, READER, ADDR_OFFSET, __VA_ARGS__);                  \
       }                                                                        \
       [[clang::nomerge]] {                                                     \
       UnknownUnowned:                                                          \
-        FN_TABLE[6](METADATA, READER, ADDR_OFFSET, __VA_ARGS__);               \
+        LS_CALL_HANDLER(FN_TABLE, 6, METADATA, READER, ADDR_OFFSET,            \
+                        __VA_ARGS__);                                          \
         CONTINUE(METADATA, READER, ADDR_OFFSET, __VA_ARGS__);                  \
       }                                                                        \
       [[clang::nomerge]] {                                                     \
       UnknownWeak:                                                             \
-        FN_TABLE[7](METADATA, READER, ADDR_OFFSET, __VA_ARGS__);               \
+        LS_CALL_HANDLER(FN_TABLE, 7, METADATA, READER, ADDR_OFFSET,            \
+                        __VA_ARGS__);                                          \
         CONTINUE(METADATA, READER, ADDR_OFFSET, __VA_ARGS__);                  \
       }                                                                        \
       [[clang::nomerge]] {                                                     \
       Bridge:                                                                  \
-        FN_TABLE[8](METADATA, READER, ADDR_OFFSET, __VA_ARGS__);               \
+        LS_CALL_HANDLER(FN_TABLE, 8, METADATA, READER, ADDR_OFFSET,            \
+                        __VA_ARGS__);                                          \
         CONTINUE(METADATA, READER, ADDR_OFFSET, __VA_ARGS__);                  \
       }                                                                        \
       [[clang::nomerge]] {                                                     \
       Block:                                                                   \
-        FN_TABLE[9](METADATA, READER, ADDR_OFFSET, __VA_ARGS__);               \
+        LS_CALL_HANDLER(FN_TABLE, 9, METADATA, READER, ADDR_OFFSET,            \
+                        __VA_ARGS__);                                          \
         CONTINUE(METADATA, READER, ADDR_OFFSET, __VA_ARGS__);                  \
       }                                                                        \
       [[clang::nomerge]] {                                                     \
       ObjC:                                                                    \
-        FN_TABLE[10](METADATA, READER, ADDR_OFFSET, __VA_ARGS__);              \
+        LS_CALL_HANDLER(FN_TABLE, 10, METADATA, READER, ADDR_OFFSET,           \
+                        __VA_ARGS__);                                          \
         CONTINUE(METADATA, READER, ADDR_OFFSET, __VA_ARGS__);                  \
       }                                                                        \
       [[clang::nomerge]] {                                                     \
       NativeSwiftObjC:                                                         \
-        FN_TABLE[11](METADATA, READER, ADDR_OFFSET, __VA_ARGS__);              \
+        LS_CALL_HANDLER(FN_TABLE, 11, METADATA, READER, ADDR_OFFSET,           \
+                        __VA_ARGS__);                                          \
         CONTINUE(METADATA, READER, ADDR_OFFSET, __VA_ARGS__);                  \
       }                                                                        \
       [[clang::nomerge]] {                                                     \
       Metatype:                                                                \
-        FN_TABLE[12](METADATA, READER, ADDR_OFFSET, __VA_ARGS__);              \
+        LS_CALL_HANDLER(FN_TABLE, 12, METADATA, READER, ADDR_OFFSET,           \
+                        __VA_ARGS__);                                          \
         CONTINUE(METADATA, READER, ADDR_OFFSET, __VA_ARGS__);                  \
       }                                                                        \
       [[clang::nomerge]] {                                                     \
@@ -221,34 +576,280 @@ static constexpr bool platformSupportsTaggedPointers() {
       }                                                                        \
       [[clang::nomerge]] {                                                     \
       Existential:                                                             \
-        FN_TABLE[14](METADATA, READER, ADDR_OFFSET, __VA_ARGS__);              \
+        LS_CALL_HANDLER(FN_TABLE, 14, METADATA, READER, ADDR_OFFSET,           \
+                        __VA_ARGS__);                                          \
         CONTINUE(METADATA, READER, ADDR_OFFSET, __VA_ARGS__);                  \
       }                                                                        \
       [[clang::nomerge]] {                                                     \
       Resilient:                                                               \
-        FN_TABLE[15](METADATA, READER, ADDR_OFFSET, __VA_ARGS__);              \
+        LS_CALL_HANDLER(FN_TABLE, 15, METADATA, READER, ADDR_OFFSET,           \
+                        __VA_ARGS__);                                          \
         CONTINUE(METADATA, READER, ADDR_OFFSET, __VA_ARGS__);                  \
       }                                                                        \
       [[clang::nomerge]] {                                                     \
       Default:                                                                 \
-        uintptr_t _ADDR_OFFSET = ADDR_OFFSET;                                  \
-        LayoutStringReader1 _READER = READER;                                  \
-        FN_TABLE[TAG](METADATA, _READER, _ADDR_OFFSET, __VA_ARGS__);           \
-        READER = _READER;                                                      \
-        ADDR_OFFSET = _ADDR_OFFSET;                                            \
+        LS_CALL_HANDLER(FN_TABLE, TAG, METADATA, READER, ADDR_OFFSET,          \
+                        __VA_ARGS__);                                          \
         CONTINUE(METADATA, READER, ADDR_OFFSET, __VA_ARGS__);                  \
       }                                                                        \
+      LS_HAND_OFF_##MODE(NESTED_FN, METADATA, READER, ADDR_OFFSET,             \
+                         __VA_ARGS__)                                          \
       _Pragma("clang diagnostic pop")                                          \
     }                                                                          \
   done:                                                                        \
     break;                                                                     \
   } while (false)
+
+// The label for a multi-payload enum kind in handleRefCountsImpl. If the walk
+// doesn't walk the enum inline, it takes the call through the table.
+#define INLINE_MULTI_PAYLOAD_ENUM(KIND, CONTINUE, MODE, COPY_BYTES, NESTED_FN, \
+                                  METADATA, READER, ADDR_OFFSET, ...)          \
+  LS_NOMERGE_##MODE {                                                          \
+  KIND:                                                                        \
+    LS_ENTER_ENUM_##MODE(KIND, CONTINUE, COPY_BYTES, NESTED_FN, METADATA,      \
+                         READER, ADDR_OFFSET, __VA_ARGS__);                    \
+    goto Default;                                                              \
+  }
+
+// Reads the enum at the walk's position. If its active payload has ref counts,
+// runs ENTER, with `payloadReader` at them and `enumEnd` where the walk resumes
+// after the enum; otherwise skips the enum (copying its bytes if needed).
+#define LS_READ_ENUM(KIND, CONTINUE, COPY_BYTES, METADATA, READER,             \
+                     ADDR_OFFSET, ENTER, ...)                                  \
+  {                                                                            \
+    uintptr_t enumStart = ADDR_OFFSET;                                         \
+    size_t enumSize;                                                           \
+    LayoutStringReader1 payloadReader;                                         \
+    if (readMultiPayloadEnum<RefCountingKind::KIND>(                           \
+            READER, payloadSourceAddr(__VA_ARGS__) + enumStart, enumSize,      \
+            payloadReader)) {                                                  \
+      uintptr_t enumEnd = enumStart + enumSize;                                \
+      ENTER                                                                    \
+      READER = payloadReader;                                                  \
+    } else {                                                                   \
+      if (COPY_BYTES)                                                          \
+        copyPayloadBytes(enumStart, enumSize, __VA_ARGS__);                    \
+      ADDR_OFFSET = enumStart + enumSize;                                      \
+    }                                                                          \
+    CONTINUE(METADATA, READER, ADDR_OFFSET, __VA_ARGS__);                      \
+  }
+
+// Mode 0: no state; enums take the call. Its End and enum blocks contain no
+// calls, so nomerge would be ignored on them.
+#define LS_NOMERGE_0
+#define LS_HAND_OFF_0(NESTED_FN, METADATA, READER, ADDR_OFFSET, ...)
+#define LS_RESUME_STATE_0
+#define LS_RESUME_AT_END_0(CONTINUE, COPY_BYTES, METADATA, READER,             \
+                           ADDR_OFFSET, ...)
+#define LS_ENTER_ENUM_0(KIND, CONTINUE, COPY_BYTES, NESTED_FN, METADATA,       \
+                        READER, ADDR_OFFSET, ...)
+
+// Mode 1: one resume point in two locals; nested enums hand off to NESTED_FN.
+#define LS_NOMERGE_1 [[clang::nomerge]]
+// The enum labels share this block, after the walk's other blocks, so that
+// the code they run for every enum stays short.
+#define LS_HAND_OFF_1(NESTED_FN, METADATA, READER, ADDR_OFFSET, ...)           \
+  [[clang::nomerge]] {                                                         \
+  HandOffNested:                                                               \
+    /* Rewind to the enum's tag and hand the rest of the value off. */         \
+    READER.layoutStr -= sizeof(uint64_t);                                      \
+    ADDR_OFFSET = NESTED_FN(METADATA, READER, ADDR_OFFSET - OFFSET,            \
+                            _resumeReader, _resumeAddrOffset, __VA_ARGS__);    \
+    goto done;                                                                 \
+  }
+#define LS_RESUME_STATE_1                                                      \
+  LayoutStringReader1 _resumeReader{nullptr};                                  \
+  uintptr_t _resumeAddrOffset = 0;
+#define LS_RESUME_AT_END_1(CONTINUE, COPY_BYTES, METADATA, READER,             \
+                           ADDR_OFFSET, ...)                                   \
+  if (_resumeReader.layoutStr) {                                               \
+    if (COPY_BYTES && _resumeAddrOffset != ADDR_OFFSET) {                      \
+      copyPayloadBytes(ADDR_OFFSET, _resumeAddrOffset - ADDR_OFFSET,           \
+                       __VA_ARGS__);                                           \
+    }                                                                          \
+    ADDR_OFFSET = _resumeAddrOffset;                                           \
+    READER = _resumeReader;                                                    \
+    _resumeReader.layoutStr = nullptr;                                         \
+    CONTINUE(METADATA, READER, ADDR_OFFSET, __VA_ARGS__);                      \
+  }
+#define LS_ENTER_ENUM_1(KIND, CONTINUE, COPY_BYTES, NESTED_FN, METADATA,       \
+                        READER, ADDR_OFFSET, ...)                              \
+  if (!_resumeReader.layoutStr) {                                              \
+    LS_READ_ENUM(                                                              \
+        KIND, CONTINUE, COPY_BYTES, METADATA, READER, ADDR_OFFSET,             \
+        {                                                                      \
+          _resumeReader = READER;                                              \
+          _resumeAddrOffset = enumEnd;                                         \
+        },                                                                     \
+        __VA_ARGS__)                                                           \
+  }                                                                            \
+  goto HandOffNested;
+
+// Mode 2: the resume points in a LayoutStringResumeStack, starting with the
+// one handed off from mode 1.
+#define LS_NOMERGE_2 [[clang::nomerge]]
+#define LS_HAND_OFF_2(NESTED_FN, METADATA, READER, ADDR_OFFSET, ...)
+#define LS_RESUME_STATE_2                                                      \
+  LayoutStringResumeStack _resumeStack;                                        \
+  _resumeStack.depth = 1;                                                      \
+  _resumeStack.readers[0] = _nestedResumeReader;                               \
+  _resumeStack.addrOffsets[0] = _nestedResumeAddrOffset;
+#define LS_RESUME_AT_END_2(CONTINUE, COPY_BYTES, METADATA, READER,             \
+                           ADDR_OFFSET, ...)                                   \
+  if (_resumeStack.depth) {                                                    \
+    --_resumeStack.depth;                                                      \
+    uintptr_t _resumeAt = _resumeStack.addrOffsets[_resumeStack.depth];        \
+    if (COPY_BYTES && _resumeAt != ADDR_OFFSET) {                              \
+      copyPayloadBytes(ADDR_OFFSET, _resumeAt - ADDR_OFFSET, __VA_ARGS__);     \
+    }                                                                          \
+    ADDR_OFFSET = _resumeAt;                                                   \
+    READER = _resumeStack.readers[_resumeStack.depth];                         \
+    CONTINUE(METADATA, READER, ADDR_OFFSET, __VA_ARGS__);                      \
+  }
+#define LS_ENTER_ENUM_2(KIND, CONTINUE, COPY_BYTES, NESTED_FN, METADATA,       \
+                        READER, ADDR_OFFSET, ...)                              \
+  if (_resumeStack.depth < LayoutStringResumeStack::capacity) {                \
+    LS_READ_ENUM(                                                              \
+        KIND, CONTINUE, COPY_BYTES, METADATA, READER, ADDR_OFFSET,             \
+        {                                                                      \
+          _resumeStack.readers[_resumeStack.depth] = READER;                   \
+          _resumeStack.addrOffsets[_resumeStack.depth] = enumEnd;              \
+          ++_resumeStack.depth;                                                \
+        },                                                                     \
+        __VA_ARGS__)                                                           \
+  }
+
+// Mode 3: as mode 1, with readMultiPayloadEnumForAssign. The hints in End and
+// after an enum that assignMultiPayloadEnumChangingCase assigned keep those
+// paths free of taken branches in the common case: values whose top-level
+// enum changes case were limited by instruction fetch.
+#define LS_NOMERGE_3 [[clang::nomerge]]
+#define LS_HAND_OFF_3(NESTED_FN, METADATA, READER, ADDR_OFFSET, ...)
+#define LS_RESUME_STATE_3 LS_RESUME_STATE_1
+#define LS_RESUME_AT_END_3(CONTINUE, COPY_BYTES, METADATA, READER,             \
+                           ADDR_OFFSET, ...)                                   \
+  if (SWIFT_UNLIKELY(_resumeReader.layoutStr)) {                               \
+    if (_resumeAddrOffset != ADDR_OFFSET) {                                    \
+      copyPayloadBytes(ADDR_OFFSET, _resumeAddrOffset - ADDR_OFFSET,           \
+                       __VA_ARGS__);                                           \
+    }                                                                          \
+    ADDR_OFFSET = _resumeAddrOffset;                                           \
+    READER = _resumeReader;                                                    \
+    _resumeReader.layoutStr = nullptr;                                         \
+    CONTINUE(METADATA, READER, ADDR_OFFSET, __VA_ARGS__);                      \
+  }
+#define LS_ENTER_ENUM_3(KIND, CONTINUE, COPY_BYTES, NESTED_FN, METADATA,       \
+                        READER, ADDR_OFFSET, ...)                              \
+  if (!_resumeReader.layoutStr) {                                              \
+    uintptr_t enumStart = ADDR_OFFSET;                                         \
+    size_t enumSize;                                                           \
+    LayoutStringReader1 payloadReader;                                         \
+    LayoutStringReader1 header;                                                \
+    uint64_t srcTag;                                                           \
+    uint64_t destTag;                                                          \
+    if (SWIFT_LIKELY(readMultiPayloadEnumForAssign<RefCountingKind::KIND>(     \
+            READER, enumStart, enumSize, payloadReader, header, srcTag,        \
+            destTag, __VA_ARGS__))) {                                          \
+      _resumeReader = READER;                                                  \
+      _resumeAddrOffset = enumStart + enumSize;                                \
+      READER = payloadReader;                                                  \
+      CONTINUE(METADATA, READER, ADDR_OFFSET, __VA_ARGS__);                    \
+    }                                                                          \
+    /* Called here, in the label's nomerge block, so that each kind keeps */   \
+    /* its own call and dispatch after it, instead of jumping to a shared */   \
+    /* copy. */                                                                \
+    assignMultiPayloadEnumChangingCase(METADATA, header, srcTag, destTag,      \
+                                       enumStart, __VA_ARGS__);                \
+    /* Usually the next field follows the enum directly. */                    \
+    ADDR_OFFSET = enumStart + enumSize;                                        \
+    CONTINUE_WITH_COPY_RARELY(METADATA, READER, ADDR_OFFSET, __VA_ARGS__);     \
+  }
+
+#define handleRefCounts(FN_TABLE, CONTINUE, ...)                               \
+  handleRefCountsImpl(FN_TABLE, CONTINUE, 0, false, _, __VA_ARGS__)
+#define handleRefCountsAssigningInline(...)                                    \
+  handleRefCountsImpl(assignWithCopyTable, CONTINUE_WITH_COPY, 3, true, _,     \
+                      __VA_ARGS__)
+#define handleRefCountsInliningEnums(FN_TABLE, CONTINUE, NESTED_FN, ...)       \
+  handleRefCountsImpl(FN_TABLE, CONTINUE, 1, true, NESTED_FN, __VA_ARGS__)
+#define handleRefCountsPrecopied(FN_TABLE, NESTED_FN, ...)                     \
+  handleRefCountsImpl(FN_TABLE, CONTINUE_PRECOPIED, 1, false, NESTED_FN,       \
+                      __VA_ARGS__)
+
+// Defines NAME, the mode 2 walk that a mode 1 walk with these arguments hands
+// off to. It returns the offset where it ended, the end of the value. (It takes
+// the walk's state by value, so that the mode 1 walk can keep it in
+// registers.) ADDR_PARAMS and ADDR_ARGS are the walk's address arguments:
+// (addr) for destroy, (dest, src) for the copying witnesses.
+#define DEFINE_NESTED_WALK(NAME, FN_TABLE, CONTINUE, COPY_BYTES, ADDR_PARAMS,  \
+                           ADDR_ARGS)                                          \
+  SWIFT_NOINLINE static uintptr_t NAME(                                        \
+      const Metadata *metadata, LayoutStringReader1 reader,                    \
+      uintptr_t addrOffset, LayoutStringReader1 _nestedResumeReader,           \
+      uintptr_t _nestedResumeAddrOffset, LS_UNPAREN ADDR_PARAMS) {             \
+    handleRefCountsImpl(FN_TABLE, CONTINUE, 2, COPY_BYTES, _, metadata,        \
+                        reader, addrOffset, LS_UNPAREN ADDR_ARGS);             \
+    return addrOffset;                                                         \
+  }
+#define LS_UNPAREN(...) __VA_ARGS__
 #endif
+
+typedef void (*DestrFn)(const Metadata *metadata, LayoutStringReader1 &reader,
+                        uintptr_t &addrOffset, uint8_t *addr);
+
+typedef void (*InitFn)(const Metadata *metadata, LayoutStringReader1 &reader,
+                       uintptr_t &addrOffset, uint8_t *dest, uint8_t *src);
 
 static void handleRefCountsDestroy(const Metadata *metadata,
                           LayoutStringReader1 &reader,
                           uintptr_t &addrOffset,
                           uint8_t *addr);
+
+static void handleRefCountsInitWithCopy(const Metadata *metadata,
+                                        LayoutStringReader1 &reader,
+                                        uintptr_t &addrOffset, uint8_t *dest,
+                                        uint8_t *src);
+
+static void handleRefCountsInitWithTake(const Metadata *metadata,
+                                        LayoutStringReader1 &reader,
+                                        uintptr_t &addrOffset, uint8_t *dest,
+                                        uint8_t *src);
+
+#if defined(__APPLE__) && defined(__arm64__)
+// The dispatch tables are defined after the functions they point to, so the
+// multi-payload enum handlers below reach them through these accessors.
+static const DestrFn *getDestroyTable();
+static const InitFn *getInitWithCopyTable();
+static const InitFn *getInitWithTakeTable();
+
+template <auto HandlerFn>
+static const InitFn *getInitTable() {
+  if constexpr (HandlerFn == &handleRefCountsInitWithCopy) {
+    return getInitWithCopyTable();
+  } else {
+    static_assert(HandlerFn == &handleRefCountsInitWithTake);
+    return getInitWithTakeTable();
+  }
+}
+
+// Walks the ref counts of a multi-payload enum's payload. On arm64 this uses
+// the same inlined dispatch as the top-level witnesses, rather than an indirect
+// call through the table for every ref-counted field. Payloads without
+// ref-counted fields skip the walk; the caller copies their bytes. Testing for
+// them with a conditional branch avoids an unpredictable indirect jump when
+// the enum's cases alternate.
+#define handlePayloadRefCounts(HANDLER_FN, FN_TABLE, CONTINUE, METADATA,       \
+                               READER, ...)                                    \
+  do {                                                                         \
+    if (SWIFT_LIKELY((READER.peekBytes<uint64_t>() >> 56) !=                   \
+                     (uint64_t)RefCountingKind::End)) {                        \
+      handleRefCounts(FN_TABLE, CONTINUE, METADATA, READER, __VA_ARGS__);      \
+    }                                                                          \
+  } while (false)
+#else
+#define handlePayloadRefCounts(HANDLER_FN, FN_TABLE, CONTINUE, ...)            \
+  HANDLER_FN(__VA_ARGS__)
+#endif
 
 template <typename ...Params>
 static void handleEnd(const Metadata *metadata,
@@ -272,7 +873,7 @@ static void nativeStrongDestroy(const Metadata *metadata,
                                 uintptr_t &addrOffset, uint8_t *addr) {
   HeapObject *object = (HeapObject*)((*(uintptr_t *)(addr + addrOffset)) & ~_swift_abi_SwiftSpareBitsMask);
   addrOffset += sizeof(HeapObject*);
-  swift_release(object);
+  layoutStringRelease(object);
 }
 
 static void unownedDestroy(const Metadata *metadata,
@@ -321,7 +922,7 @@ static void bridgeDestroy(const Metadata *metadata, LayoutStringReader1 &reader,
                           uintptr_t &addrOffset, uint8_t *addr) {
   auto *object = *(void **)(addr + addrOffset);
   addrOffset += sizeof(void*);
-  swift_bridgeObjectRelease(object);
+  layoutStringBridgeRelease(object);
 }
 
 static void singlePayloadEnumSimple(const Metadata *metadata,
@@ -367,6 +968,71 @@ static void singlePayloadEnumSimple(const Metadata *metadata,
 }
 
 typedef unsigned (*GetEnumTagFn)(const uint8_t *);
+
+#if defined(__APPLE__) && defined(__arm64__)
+// Reads the header of a multi-payload enum at `addr` and advances `reader`
+// past the enum. Returns true, with `payloadReader` at the active payload's
+// ref counts, if that payload has ref-counted fields.
+template <RefCountingKind Kind>
+SWIFT_ALWAYS_INLINE static inline bool
+readMultiPayloadEnum(LayoutStringReader1 &reader, const uint8_t *addr,
+                     size_t &enumSize, LayoutStringReader1 &payloadReader) {
+  size_t numPayloads;
+  size_t refCountBytes;
+  uint64_t enumTag;
+  if constexpr (Kind == RefCountingKind::MultiPayloadEnumGeneric) {
+    size_t tagBytes;
+    reader.readBytes(tagBytes, numPayloads, refCountBytes, enumSize);
+    enumTag = readTagBytes(addr + enumSize - tagBytes, tagBytes);
+  } else {
+    GetEnumTagFn getEnumTag;
+    if constexpr (Kind == RefCountingKind::MultiPayloadEnumFN) {
+      getEnumTag = readRelativeFunctionPointer<GetEnumTagFn>(reader);
+    } else {
+      static_assert(Kind == RefCountingKind::MultiPayloadEnumFNResolved);
+      getEnumTag = reader.readBytes<GetEnumTagFn>();
+    }
+    // Call before reading the rest of the header, so that less is live
+    // across the call.
+    enumTag = getEnumTag(addr);
+    reader.readBytes(numPayloads, refCountBytes, enumSize);
+  }
+
+  LayoutStringReader1 payloadOffsets = reader;
+  reader.skip(refCountBytes + (numPayloads * sizeof(size_t)));
+  if (SWIFT_UNLIKELY(enumTag >= numPayloads))
+    return false;
+
+  payloadReader = payloadOffsets;
+  size_t refCountOffset =
+      payloadOffsets.peekBytes<size_t>(enumTag * sizeof(size_t));
+  payloadReader.skip((numPayloads * sizeof(size_t)) + refCountOffset);
+  return (payloadReader.peekBytes<uint64_t>() >> 56) !=
+         (uint64_t)RefCountingKind::End;
+}
+
+// Helpers for handleRefCountsImpl, overloaded on the witness's address
+// arguments: (addr) for destroy, (dest, src) for the copying witnesses.
+SWIFT_ALWAYS_INLINE static inline const uint8_t *
+payloadSourceAddr(uint8_t *addr) {
+  return addr;
+}
+
+SWIFT_ALWAYS_INLINE static inline const uint8_t *
+payloadSourceAddr(uint8_t *dest, uint8_t *src) {
+  return src;
+}
+
+SWIFT_ALWAYS_INLINE static inline void
+copyPayloadBytes(uintptr_t addrOffset, size_t size, uint8_t *addr) {}
+
+SWIFT_ALWAYS_INLINE static inline void copyPayloadBytes(uintptr_t addrOffset,
+                                                        size_t size,
+                                                        uint8_t *dest,
+                                                        uint8_t *src) {
+  layoutStringMemcpy(dest + addrOffset, src + addrOffset, size);
+}
+#endif
 
 static void singlePayloadEnumFN(const Metadata *metadata,
                                 LayoutStringReader1 &reader,
@@ -473,7 +1139,8 @@ static void multiPayloadEnumFN(const Metadata *metadata,
     addrOffset += enumSize;
     size_t refCountOffset = nestedReader.peekBytes<size_t>(enumTag * sizeof(size_t));
     nestedReader.skip((numPayloads * sizeof(size_t)) + refCountOffset);
-    HandlerFn(metadata, nestedReader, nestedAddrOffset, addr);
+    handlePayloadRefCounts(HandlerFn, getDestroyTable(), CONTINUE_NO_COPY,
+                           metadata, nestedReader, nestedAddrOffset, addr);
   } else {
     addrOffset += enumSize;
   }
@@ -504,7 +1171,8 @@ static void multiPayloadEnumFNResolved(const Metadata *metadata,
     addrOffset += enumSize;
     size_t refCountOffset = nestedReader.peekBytes<size_t>(enumTag * sizeof(size_t));
     nestedReader.skip((numPayloads * sizeof(size_t)) + refCountOffset);
-    HandlerFn(metadata, nestedReader, nestedAddrOffset, addr);
+    handlePayloadRefCounts(HandlerFn, getDestroyTable(), CONTINUE_NO_COPY,
+                           metadata, nestedReader, nestedAddrOffset, addr);
   } else {
     addrOffset += enumSize;
   }
@@ -537,7 +1205,8 @@ static void multiPayloadEnumGeneric(const Metadata *metadata,
     addrOffset += enumSize;
     size_t refCountOffset = nestedReader.peekBytes<size_t>(enumTag * sizeof(size_t));
     nestedReader.skip((numPayloads * sizeof(size_t)) + refCountOffset);
-    HandlerFn(metadata, nestedReader, nestedAddrOffset, addr);
+    handlePayloadRefCounts(HandlerFn, getDestroyTable(), CONTINUE_NO_COPY,
+                           metadata, nestedReader, nestedAddrOffset, addr);
   } else {
     addrOffset += enumSize;
   }
@@ -581,7 +1250,7 @@ static void singlePayloadEnumSimple(const Metadata *metadata,
       }
     }
 
-    memcpy(dest + addrOffset, src + addrOffset, skip);
+    layoutStringMemcpy(dest + addrOffset, src + addrOffset, skip);
     reader.skip(refCountBytes);
     addrOffset += skip;
   });
@@ -603,7 +1272,7 @@ static void singlePayloadEnumFN(const Metadata *metadata,
       size_t skip;
       reader.readBytes(refCountBytes, skip);
       reader.skip(refCountBytes);
-      memcpy(dest + addrOffset, src + addrOffset, skip);
+      layoutStringMemcpy(dest + addrOffset, src + addrOffset, skip);
       addrOffset += skip;
     }
   });
@@ -623,7 +1292,7 @@ static void singlePayloadEnumFNResolved(const Metadata *metadata,
 
     if (SWIFT_UNLIKELY(enumTag != 0)) {
       reader.skip(refCountBytes);
-      memcpy(dest + addrOffset, src + addrOffset, skip);
+      layoutStringMemcpy(dest + addrOffset, src + addrOffset, skip);
       addrOffset += skip;
     }
   });
@@ -668,7 +1337,7 @@ static void singlePayloadEnumGeneric(const Metadata *metadata,
     }
 
     reader.skip(refCountBytes);
-    memcpy(dest + addrOffset, src + addrOffset, skip);
+    layoutStringMemcpy(dest + addrOffset, src + addrOffset, skip);
     addrOffset += skip;
   });
 }
@@ -698,12 +1367,15 @@ multiPayloadEnumFN(const Metadata *metadata, LayoutStringReader1 &reader,
     addrOffset += enumSize;
     size_t refCountOffset = nestedReader.peekBytes<size_t>(enumTag * sizeof(size_t));
     nestedReader.skip((numPayloads * sizeof(size_t)) + refCountOffset);
-    HandlerFn(metadata, nestedReader, nestedAddrOffset, dest, src);
+    handlePayloadRefCounts(HandlerFn, getInitTable<HandlerFn>(),
+                           CONTINUE_WITH_COPY, metadata, nestedReader,
+                           nestedAddrOffset, dest, src);
     auto trailingBytes = addrOffset - nestedAddrOffset;
     if (trailingBytes)
-      memcpy(dest + nestedAddrOffset, src + nestedAddrOffset, trailingBytes);
+      layoutStringMemcpy(dest + nestedAddrOffset, src + nestedAddrOffset,
+                         trailingBytes);
   } else {
-    memcpy(dest + addrOffset, src + addrOffset, enumSize);
+    layoutStringMemcpy(dest + addrOffset, src + addrOffset, enumSize);
     addrOffset += enumSize;
   }
 }
@@ -734,12 +1406,15 @@ static void multiPayloadEnumFNResolved(const Metadata *metadata,
     addrOffset += enumSize;
     size_t refCountOffset = nestedReader.peekBytes<size_t>(enumTag * sizeof(size_t));
     nestedReader.skip((numPayloads * sizeof(size_t)) + refCountOffset);
-    HandlerFn(metadata, nestedReader, nestedAddrOffset, dest, src);
+    handlePayloadRefCounts(HandlerFn, getInitTable<HandlerFn>(),
+                           CONTINUE_WITH_COPY, metadata, nestedReader,
+                           nestedAddrOffset, dest, src);
     auto trailingBytes = addrOffset - nestedAddrOffset;
     if (trailingBytes)
-      memcpy(dest + nestedAddrOffset, src + nestedAddrOffset, trailingBytes);
+      layoutStringMemcpy(dest + nestedAddrOffset, src + nestedAddrOffset,
+                         trailingBytes);
   } else {
-    memcpy(dest + addrOffset, src + addrOffset, enumSize);
+    layoutStringMemcpy(dest + addrOffset, src + addrOffset, enumSize);
     addrOffset += enumSize;
   }
 }
@@ -771,12 +1446,15 @@ multiPayloadEnumGeneric(const Metadata *metadata, LayoutStringReader1 &reader,
     addrOffset += enumSize;
     size_t refCountOffset = nestedReader.peekBytes<size_t>(enumTag * sizeof(size_t));
     nestedReader.skip((numPayloads * sizeof(size_t)) + refCountOffset);
-    HandlerFn(metadata, nestedReader, nestedAddrOffset, dest, src);
+    handlePayloadRefCounts(HandlerFn, getInitTable<HandlerFn>(),
+                           CONTINUE_WITH_COPY, metadata, nestedReader,
+                           nestedAddrOffset, dest, src);
     auto trailingBytes = addrOffset - nestedAddrOffset;
     if (trailingBytes)
-      memcpy(dest + nestedAddrOffset, src + nestedAddrOffset, trailingBytes);
+      layoutStringMemcpy(dest + nestedAddrOffset, src + nestedAddrOffset,
+                         trailingBytes);
   } else {
-    memcpy(dest + addrOffset, src + addrOffset, enumSize);
+    layoutStringMemcpy(dest + addrOffset, src + addrOffset, enumSize);
     addrOffset += enumSize;
   }
 }
@@ -841,7 +1519,7 @@ static void existentialDestroy(const Metadata *metadata,
   if (type->getValueWitnesses()->isValueInline()) {
     type->vw_destroy(object);
   } else {
-    swift_release(*(HeapObject**)object);
+    layoutStringRelease(*(HeapObject**)object);
   }
 }
 
@@ -853,9 +1531,6 @@ static void resilientDestroy(const Metadata *metadata,
   addrOffset += type->vw_size();
   type->vw_destroy(object);
 }
-
-typedef void (*DestrFn)(const Metadata *metadata, LayoutStringReader1 &reader,
-                        uintptr_t &addrOffset, uint8_t *addr);
 
 constexpr DestrFn destroyTable[] = {
     &handleEnd,
@@ -883,6 +1558,13 @@ constexpr DestrFn destroyTable[] = {
     &multiPayloadEnumGeneric<handleRefCountsDestroy>,
 };
 
+#if defined(__APPLE__) && defined(__arm64__)
+static const DestrFn *getDestroyTable() { return destroyTable; }
+
+DEFINE_NESTED_WALK(destroyNested, destroyTable, CONTINUE_NO_COPY, true,
+                   (uint8_t *addr), (addr))
+#endif
+
 static void handleRefCountsDestroy(const Metadata *metadata,
                           LayoutStringReader1 &reader,
                           uintptr_t &addrOffset,
@@ -899,18 +1581,212 @@ static void handleRefCountsDestroy(const Metadata *metadata,
   }
 }
 
+#if SWIFT_LAYOUT_STRING_INLINE_RETAIN_RELEASE
+// The general destroy walk, starting at `reader`.
+SWIFT_NOINLINE static void destroyRefCounts(const Metadata *metadata,
+                                            LayoutStringReader1 reader,
+                                            uintptr_t addrOffset,
+                                            uint8_t *addr) {
+  handleRefCountsInliningEnums(destroyTable, CONTINUE_NO_COPY, destroyNested,
+                               metadata, reader, addrOffset, addr);
+}
+
+// Continues a walk that destroyFast handed off at `reader`. If the walk was in
+// the payload of a multi-payload enum, it finishes the payload and resumes
+// after the enum.
+SWIFT_NOINLINE static void destroySlow(const Metadata *metadata,
+                                       LayoutStringReader1 reader,
+                                       uintptr_t addrOffset, uint8_t *addr,
+                                       LayoutStringReader1 resumeReader,
+                                       uintptr_t resumeAddrOffset) {
+  destroyRefCounts(metadata, reader, addrOffset, addr);
+  if (resumeReader.layoutStr)
+    destroyRefCounts(metadata, resumeReader, resumeAddrOffset, addr);
+}
+
+// Runs the destroy handler of a single-payload enum, which skips its payload's
+// ref counts if it's in an empty case, and returns where the walk continues. It
+// takes the reader and offset by value and returns them, so that destroyFast
+// can keep them in registers across the call.
+struct LayoutStringPosition {
+  LayoutStringReader1 reader;
+  uintptr_t addrOffset;
+};
+SWIFT_NOINLINE static LayoutStringPosition skipSinglePayloadEnumForDestroy(
+    const Metadata *metadata, LayoutStringReader1 reader, uintptr_t addrOffset,
+    uint8_t *addr, uint64_t kind) {
+  destroyTable[kind](metadata, reader, addrOffset, addr);
+  return {reader, addrOffset};
+}
+
+// Destroys a value with a walk that handles only the most common kinds, so that
+// it needs few registers and saves as few callee-saved registers as possible:
+// End, native strong references, native and tagged bridge objects, blocks,
+// existentials, single-payload enums and multi-payload enums one level deep. It
+// calls nothing with the standard calling convention except an enum's
+// getEnumTag, the table handlers of single-payload enums, _Block_release and
+// the destroy witness of a value inline in an existential; the ref counting
+// slow paths are preserve_most. For anything else, it hands off to destroySlow
+// at the current tag.
+//
+// It is noinline so that hot/cold splitting leaves it alone: outlined cold code
+// is called with the standard calling convention, which would force saving
+// callee-saved registers on every call.
+SWIFT_NOINLINE static void destroyFast(const Metadata *metadata,
+                                       uint8_t *addr) {
+  LayoutStringReader1 reader{metadata->getLayoutString() +
+                             layoutStringHeaderSize};
+  uintptr_t addrOffset = 0;
+  LayoutStringReader1 resumeReader{nullptr};
+  uintptr_t resumeAddrOffset = 0;
+  uint64_t tag;
+
+  _Pragma("clang diagnostic push");
+  _Pragma("clang diagnostic ignored \"-Wgnu-label-as-value\"");
+  // clang-format off
+  static const void *const dispatchTable[] = {
+      &&End,  &&Slow,                 &&NativeStrong, &&Slow,
+      &&Slow, &&Slow,                 &&Slow,         &&Slow,
+      &&Bridge, &&Block,              &&Slow,         &&Slow,
+      &&Slow, &&Slow,                 &&Existential,  &&Slow,
+      &&SinglePayloadEnum,            &&SinglePayloadEnum,
+      &&SinglePayloadEnum,            &&SinglePayloadEnum,
+      &&MultiPayloadEnumFN, &&MultiPayloadEnumFNResolved,
+      &&MultiPayloadEnumGeneric,
+  };
+  // clang-format on
+
+#define DESTROY_FAST_NEXT()                                                    \
+  do {                                                                         \
+    tag = reader.readBytes<uint64_t>();                                        \
+    addrOffset += tag & ~(0xFFULL << 56);                                      \
+    goto *dispatchTable[tag >> 56];                                            \
+  } while (false)
+
+#define DESTROY_FAST_MULTI_PAYLOAD_ENUM(KIND)                                  \
+  KIND:                                                                        \
+  {                                                                            \
+    if (resumeReader.layoutStr)                                                \
+      goto Slow;                                                               \
+    uintptr_t enumStart = addrOffset;                                          \
+    size_t enumSize;                                                           \
+    LayoutStringReader1 payloadReader;                                         \
+    if (readMultiPayloadEnum<RefCountingKind::KIND>(                           \
+            reader, addr + enumStart, enumSize, payloadReader)) {              \
+      resumeReader = reader;                                                   \
+      resumeAddrOffset = enumStart + enumSize;                                 \
+      reader = payloadReader;                                                  \
+    } else {                                                                   \
+      addrOffset = enumStart + enumSize;                                       \
+    }                                                                          \
+    DESTROY_FAST_NEXT();                                                       \
+  }
+
+  DESTROY_FAST_NEXT();
+
+End:
+  if (resumeReader.layoutStr) {
+    reader = resumeReader;
+    addrOffset = resumeAddrOffset;
+    resumeReader.layoutStr = nullptr;
+    DESTROY_FAST_NEXT();
+  }
+  return;
+
+NativeStrong:
+  {
+    auto *object = (HeapObject *)(*(uintptr_t *)(addr + addrOffset) &
+                                  ~_swift_abi_SwiftSpareBitsMask);
+    addrOffset += sizeof(HeapObject *);
+    layoutStringRelease(object);
+    DESTROY_FAST_NEXT();
+  }
+
+Bridge:
+  {
+    void *object = *(void **)(addr + addrOffset);
+    if (SWIFT_UNLIKELY(isTaggedOrNonNativeBridgeObject(object))) {
+      // Tagged values (small strings) aren't reference counted.
+      if (!isTaggedBridgeObject(object))
+        goto Slow;
+      addrOffset += sizeof(void *);
+      DESTROY_FAST_NEXT();
+    }
+    addrOffset += sizeof(void *);
+    layoutStringRelease((HeapObject *)(uintptr_t(object) &
+                                       ~heap_object_abi::SwiftSpareBitsMask));
+    DESTROY_FAST_NEXT();
+  }
+
+Block:
+#if SWIFT_OBJC_INTEROP
+  {
+    uintptr_t object = *(uintptr_t *)(addr + addrOffset) &
+                       ~_swift_abi_SwiftSpareBitsMask;
+    addrOffset += sizeof(void *);
+    _Block_release((void *)object);
+    DESTROY_FAST_NEXT();
+  }
+#else
+  goto Slow;
+#endif
+
+Existential:
+  {
+    auto *object = (OpaqueValue *)(addr + addrOffset);
+    const Metadata *type = getExistentialTypeMetadata(object);
+    addrOffset += sizeof(uintptr_t) * NumWords_ValueBuffer;
+    if (type->getValueWitnesses()->isValueInline())
+      type->vw_destroy(object);
+    else
+      layoutStringRelease(*(HeapObject **)object);
+    DESTROY_FAST_NEXT();
+  }
+
+SinglePayloadEnum:
+  {
+    // The handlers only decide whether to skip the payload's ref counts, so
+    // they don't need the general walk.
+    auto next = skipSinglePayloadEnumForDestroy(metadata, reader, addrOffset,
+                                                addr, tag >> 56);
+    reader = next.reader;
+    addrOffset = next.addrOffset;
+    DESTROY_FAST_NEXT();
+  }
+
+  DESTROY_FAST_MULTI_PAYLOAD_ENUM(MultiPayloadEnumFN)
+  DESTROY_FAST_MULTI_PAYLOAD_ENUM(MultiPayloadEnumFNResolved)
+  DESTROY_FAST_MULTI_PAYLOAD_ENUM(MultiPayloadEnumGeneric)
+
+Slow:
+  // Rewind to the current tag and let the general walk take it from there.
+  reader.layoutStr -= sizeof(uint64_t);
+  addrOffset -= tag & ~(0xFFULL << 56);
+  return destroySlow(metadata, reader, addrOffset, addr, resumeReader,
+                     resumeAddrOffset);
+  _Pragma("clang diagnostic pop");
+
+#undef DESTROY_FAST_MULTI_PAYLOAD_ENUM
+#undef DESTROY_FAST_NEXT
+}
+#endif
+
 static void swift_cvw_destroyImpl(swift::OpaqueValue *address,
                                   const Metadata *metadata) {
+#if SWIFT_LAYOUT_STRING_INLINE_RETAIN_RELEASE
+  destroyFast(metadata, (uint8_t *)address);
+#else
   const uint8_t *layoutStr = metadata->getLayoutString();
   LayoutStringReader1 reader{layoutStr + layoutStringHeaderSize};
   uintptr_t addrOffset = 0;
   uint8_t *addr = (uint8_t *)address;
 
 #if defined(__APPLE__) && defined(__arm64__)
-  handleRefCounts(destroyTable, CONTINUE_NO_COPY, metadata, reader, addrOffset,
-                  addr);
+  handleRefCountsInliningEnums(destroyTable, CONTINUE_NO_COPY, destroyNested,
+                               metadata, reader, addrOffset, addr);
 #else
   handleRefCountsDestroy(metadata, reader, addrOffset, addr);
+#endif
 #endif
 }
 
@@ -918,24 +1794,26 @@ void swift::swift_cvw_arrayDestroy(swift::OpaqueValue *address, size_t count,
                                    size_t stride, const Metadata *metadata) {
   const uint8_t *layoutStr = metadata->getLayoutString();
   uint8_t *addr = (uint8_t *)address;
+#if defined(__APPLE__) && defined(__arm64__)
+  // This doesn't use destroyFast: the loop below saves the callee-saved
+  // registers once per array instead of once per element. It iterates over
+  // element addresses, which keeps fewer values live across the walk than an
+  // index, so that the loop state stays in registers.
+  const uint8_t *body = layoutStr + layoutStringHeaderSize;
+  for (uint8_t *end = addr + count * stride; addr != end; addr += stride) {
+    LayoutStringReader1 reader{body};
+    uintptr_t addrOffset = 0;
+    handleRefCountsInliningEnums(destroyTable, CONTINUE_NO_COPY, destroyNested,
+                                 metadata, reader, addrOffset, addr);
+  }
+#else
   for (size_t i = 0; i < count; i++) {
     LayoutStringReader1 reader{layoutStr + layoutStringHeaderSize};
     uintptr_t addrOffset = i * stride;
-
-#if defined(__APPLE__) && defined(__arm64__)
-    handleRefCounts(destroyTable, CONTINUE_NO_COPY, metadata, reader,
-                    addrOffset, addr);
-#else
     handleRefCountsDestroy(metadata, reader, addrOffset, addr);
-#endif
   }
+#endif
 }
-
-static void handleRefCountsInitWithCopy(const Metadata *metadata,
-                          LayoutStringReader1 &reader,
-                          uintptr_t &addrOffset,
-                          uint8_t *dest,
-                          uint8_t *src);
 
 static void errorRetain(const Metadata *metadata, LayoutStringReader1 &reader,
                         uintptr_t &addrOffset, uint8_t *dest, uint8_t *src) {
@@ -956,7 +1834,7 @@ static void nativeStrongRetain(const Metadata *metadata,
   memcpy(dest + _addrOffset, &object, sizeof(HeapObject*));
   object &= ~_swift_abi_SwiftSpareBitsMask;
   addrOffset = _addrOffset + sizeof(HeapObject *);
-  swift_retain((HeapObject *)object);
+  layoutStringRetain((HeapObject *)object);
 }
 
 static void unownedRetain(const Metadata *metadata, LayoutStringReader1 &reader,
@@ -1018,7 +1896,7 @@ static void bridgeRetain(const Metadata *metadata, LayoutStringReader1 &reader,
   void *object = *(void **)(src + _addrOffset);
   memcpy(dest + _addrOffset, &object, sizeof(void*));
   addrOffset = _addrOffset + sizeof(void*);
-  swift_bridgeObjectRetain(object);
+  layoutStringBridgeRetain(object);
 }
 
 static void blockCopy(const Metadata *metadata, LayoutStringReader1 &reader,
@@ -1088,10 +1966,18 @@ static void existentialInitWithCopy(const Metadata *metadata,
                                     uint8_t *src) {
   uintptr_t _addrOffset = addrOffset;
   auto *type = getExistentialTypeMetadata((OpaqueValue*)(src + _addrOffset));
-  auto *destObject = (ValueBuffer *)(dest + _addrOffset);
-  auto *srcObject = (ValueBuffer *)(src + _addrOffset);
+  auto *destObject = (OpaqueValue *)(dest + _addrOffset);
+  auto *srcObject = (OpaqueValue *)(src + _addrOffset);
   addrOffset = _addrOffset + (sizeof(uintptr_t) * NumWords_ValueBuffer);
-  type->vw_initializeBufferWithCopyOfBuffer(destObject, srcObject);
+  // What initializeBufferWithCopyOfBuffer does, without calling through the
+  // type's witness table for a value in a box.
+  if (type->getValueWitnesses()->isValueInline()) {
+    type->vw_initializeWithCopy(destObject, srcObject);
+  } else {
+    HeapObject *box = *(HeapObject **)srcObject;
+    memcpy(destObject, &box, sizeof(HeapObject *));
+    layoutStringRetain(box);
+  }
 }
 
 static void resilientInitWithCopy(const Metadata *metadata,
@@ -1105,12 +1991,6 @@ static void resilientInitWithCopy(const Metadata *metadata,
   addrOffset = _addrOffset + type->vw_size();
   type->vw_initializeWithCopy(destObject, srcObject);
 }
-
-typedef void (*InitFn)(const Metadata *metadata,
-                                 LayoutStringReader1 &reader,
-                                 uintptr_t &addrOffset,
-                                 uint8_t *dest,
-                                 uint8_t *src);
 
 constexpr InitFn initWithCopyTable[] = {
     &handleEnd,
@@ -1138,6 +2018,26 @@ constexpr InitFn initWithCopyTable[] = {
     &multiPayloadEnumGeneric<handleRefCountsInitWithCopy>,
 };
 
+#if defined(__APPLE__) && defined(__arm64__)
+static const InitFn *getInitWithCopyTable() { return initWithCopyTable; }
+
+DEFINE_NESTED_WALK(initWithCopyNested, initWithCopyTable, CONTINUE_WITH_COPY,
+                   true, (uint8_t *dest, uint8_t *src), (dest, src))
+DEFINE_NESTED_WALK(initWithCopyPrecopiedNested, initWithCopyTable,
+                   CONTINUE_PRECOPIED, false, (uint8_t *dest, uint8_t *src),
+                   (dest, src))
+
+// initWithCopy of the ref counts from `reader` on, at `addrOffset`, whose bytes
+// the caller already copied: the payload of a multi-payload enum.
+SWIFT_NOINLINE static void initWithCopyPrecopied(const Metadata *metadata,
+                                                 LayoutStringReader1 reader,
+                                                 uintptr_t addrOffset,
+                                                 uint8_t *dest, uint8_t *src) {
+  handleRefCounts(initWithCopyTable, CONTINUE_PRECOPIED, metadata, reader,
+                  addrOffset, dest, src);
+}
+#endif
+
 static void handleRefCountsInitWithCopy(const Metadata *metadata,
                           LayoutStringReader1 &reader,
                           uintptr_t &addrOffset,
@@ -1148,7 +2048,7 @@ static void handleRefCountsInitWithCopy(const Metadata *metadata,
     auto tag = reader.readBytes<uint64_t>();
     auto offset = (tag & ~(0xFFULL << 56));
     if (offset) {
-      memcpy(dest + _addrOffset, src + _addrOffset, offset);
+      layoutStringMemcpy(dest + _addrOffset, src + _addrOffset, offset);
     }
     addrOffset = _addrOffset + offset;
     tag >>= 56;
@@ -1160,6 +2060,33 @@ static void handleRefCountsInitWithCopy(const Metadata *metadata,
   }
 }
 
+#if defined(__APPLE__) && defined(__arm64__)
+// arrayInitWithCopy copies elements up to this size with a single memcpy before
+// handling their ref-counted fields. Larger elements copy the bytes between
+// the ref-counted fields along the way instead: for them, copying everything up
+// front was measured to be slower for large arrays, probably because the
+// stores of several cache lines then precede the first atomic ref count
+// operation. (For single values, copying everything up front is faster at
+// all sizes.)
+static constexpr size_t maxPrecopiedArrayElementSize = 128;
+
+// arrayInitWithCopy of elements larger than maxPrecopiedArrayElementSize.
+SWIFT_NOINLINE static void
+arrayInitWithCopyPiecewise(const Metadata *metadata, uint8_t *dest,
+                           uint8_t *src, size_t count, size_t stride) {
+  // Iterates over element addresses; see swift_cvw_arrayDestroy.
+  const uint8_t *body = metadata->getLayoutString() + layoutStringHeaderSize;
+  for (uint8_t *end = dest + count * stride; dest != end;
+       dest += stride, src += stride) {
+    LayoutStringReader1 reader{body};
+    uintptr_t addrOffset = 0;
+    handleRefCountsInliningEnums(initWithCopyTable, CONTINUE_WITH_COPY,
+                                 initWithCopyNested, metadata, reader,
+                                 addrOffset, dest, src);
+  }
+}
+#endif
+
 static swift::OpaqueValue *
 swift_cvw_initWithCopyImpl(swift::OpaqueValue *_dest, swift::OpaqueValue *_src,
                            const Metadata *metadata) {
@@ -1170,8 +2097,11 @@ swift_cvw_initWithCopyImpl(swift::OpaqueValue *_dest, swift::OpaqueValue *_src,
   uint8_t *src = (uint8_t *)_src;
 
 #if defined(__APPLE__) && defined(__arm64__)
-  handleRefCounts(initWithCopyTable, CONTINUE_WITH_COPY, metadata, reader,
-                  addrOffset, dest, src);
+  // Copy all bytes at once; the walk then only handles the ref-counted fields,
+  // whose handlers initialize their own bytes of dest again.
+  layoutStringMemcpy(dest, src, metadata->vw_size());
+  handleRefCountsPrecopied(initWithCopyTable, initWithCopyPrecopiedNested,
+                           metadata, reader, addrOffset, dest, src);
 #else
   handleRefCountsInitWithCopy(metadata, reader, addrOffset, dest, src);
 #endif
@@ -1188,23 +2118,28 @@ void swift::swift_cvw_arrayInitWithCopy(swift::OpaqueValue *_dest,
   const uint8_t *layoutStr = metadata->getLayoutString();
   uint8_t *dest = (uint8_t *)_dest;
   uint8_t *src = (uint8_t *)_src;
+#if defined(__APPLE__) && defined(__arm64__)
+  size_t size = metadata->vw_size();
+  if (SWIFT_UNLIKELY(size > maxPrecopiedArrayElementSize))
+    return arrayInitWithCopyPiecewise(metadata, dest, src, count, stride);
+  // Iterates over element addresses; see swift_cvw_arrayDestroy.
+  const uint8_t *body = layoutStr + layoutStringHeaderSize;
+  for (uint8_t *end = dest + count * stride; dest != end;
+       dest += stride, src += stride) {
+    LayoutStringReader1 reader{body};
+    uintptr_t addrOffset = 0;
+    layoutStringMemcpy(dest, src, size);
+    handleRefCountsPrecopied(initWithCopyTable, initWithCopyPrecopiedNested,
+                             metadata, reader, addrOffset, dest, src);
+  }
+#else
   for (size_t i = 0; i < count; i++) {
     LayoutStringReader1 reader{layoutStr + layoutStringHeaderSize};
     uintptr_t addrOffset = i * stride;
-#if defined(__APPLE__) && defined(__arm64__)
-    handleRefCounts(initWithCopyTable, CONTINUE_WITH_COPY, metadata, reader,
-                    addrOffset, dest, src);
-#else
     handleRefCountsInitWithCopy(metadata, reader, addrOffset, dest, src);
-#endif
   }
+#endif
 }
-
-static void handleRefCountsInitWithTake(const Metadata *metadata,
-                          LayoutStringReader1 &reader,
-                          uintptr_t &addrOffset,
-                          uint8_t *dest,
-                          uint8_t *src);
 
 static void unknownWeakInitWithTake(const Metadata *metadata,
                              LayoutStringReader1 &reader,
@@ -1296,6 +2231,13 @@ constexpr InitFn initWithTakeTable[] = {
     &multiPayloadEnumGeneric<handleRefCountsInitWithTake>,
 };
 
+#if defined(__APPLE__) && defined(__arm64__)
+static const InitFn *getInitWithTakeTable() { return initWithTakeTable; }
+
+DEFINE_NESTED_WALK(initWithTakeNested, initWithTakeTable, CONTINUE_WITH_COPY,
+                   true, (uint8_t *dest, uint8_t *src), (dest, src))
+#endif
+
 static void handleRefCountsInitWithTake(const Metadata *metadata,
                           LayoutStringReader1 &reader,
                           uintptr_t &addrOffset,
@@ -1306,7 +2248,7 @@ static void handleRefCountsInitWithTake(const Metadata *metadata,
     auto tag = reader.readBytes<uint64_t>();
     auto offset = (tag & ~(0xFFULL << 56));
     if (offset) {
-      memcpy(dest + _addrOffset, src + _addrOffset, offset);
+      layoutStringMemcpy(dest + _addrOffset, src + _addrOffset, offset);
     }
     addrOffset += offset;
     tag >>= 56;
@@ -1323,7 +2265,7 @@ swift_cvw_initWithTakeImpl(swift::OpaqueValue *_dest, swift::OpaqueValue *_src,
                            const Metadata *metadata) {
   if (SWIFT_LIKELY(metadata->getValueWitnesses()->isBitwiseTakable())) {
     size_t size = metadata->vw_size();
-    memcpy(_dest, _src, size);
+    layoutStringMemcpy(_dest, _src, size);
     return _dest;
   }
 
@@ -1335,8 +2277,9 @@ swift_cvw_initWithTakeImpl(swift::OpaqueValue *_dest, swift::OpaqueValue *_src,
   uintptr_t addrOffset = 0;
 
 #if defined(__APPLE__) && defined(__arm64__)
-  handleRefCounts(initWithTakeTable, CONTINUE_WITH_COPY, metadata, reader,
-                  addrOffset, dest, src);
+  handleRefCountsInliningEnums(initWithTakeTable, CONTINUE_WITH_COPY,
+                               initWithTakeNested, metadata, reader, addrOffset,
+                               dest, src);
 #else
   handleRefCountsInitWithTake(metadata, reader, addrOffset, dest, src);
 #endif
@@ -1363,6 +2306,9 @@ static void errorAssignWithCopy(const Metadata *metadata,
   swift_errorRetain((SwiftError *)srcObject);
 }
 
+// Always inlined: left to the inliner, the assignWithCopy walk called this out
+// of line for every reference, with the walk's offset in memory.
+SWIFT_ALWAYS_INLINE
 static void nativeStrongAssignWithCopy(const Metadata *metadata,
                              LayoutStringReader1 &reader,
                              uintptr_t &addrOffset,
@@ -1375,8 +2321,8 @@ static void nativeStrongAssignWithCopy(const Metadata *metadata,
   srcObject &= ~_swift_abi_SwiftSpareBitsMask;
   destObject &= ~_swift_abi_SwiftSpareBitsMask;
   addrOffset = _addrOffset + sizeof(HeapObject *);
-  swift_release((HeapObject *)destObject);
-  swift_retain((HeapObject *)srcObject);
+  layoutStringRelease((HeapObject *)destObject);
+  layoutStringRetain((HeapObject *)srcObject);
 }
 
 static void unownedAssignWithCopy(const Metadata *metadata,
@@ -1412,6 +2358,8 @@ static void unknownAssignWithCopy(const Metadata *metadata,
   swift_unknownObjectRetain((void *)srcObject);
 }
 
+// Always inlined; see nativeStrongAssignWithCopy.
+SWIFT_ALWAYS_INLINE
 static void bridgeAssignWithCopy(const Metadata *metadata,
                                  LayoutStringReader1 &reader,
                                  uintptr_t &addrOffset, uint8_t *dest,
@@ -1421,8 +2369,8 @@ static void bridgeAssignWithCopy(const Metadata *metadata,
   void *srcObject = *(void **)(src + _addrOffset);
   memcpy(dest + _addrOffset, &srcObject, sizeof(void*));
   addrOffset = _addrOffset + sizeof(void *);
-  swift_bridgeObjectRelease(destObject);
-  swift_bridgeObjectRetain(srcObject);
+  layoutStringBridgeRelease(destObject);
+  layoutStringBridgeRetain(srcObject);
 }
 
 static void weakAssignWithCopy(const Metadata *metadata,
@@ -1541,9 +2489,12 @@ static void existentialAssignWithCopy(const Metadata *metadata,
     if (srcType->getValueWitnesses()->isValueInline()) {
       srcType->vw_assignWithCopy(destObject, srcObject);
     } else {
-      swift_release(*(HeapObject**)destObject);
-      memcpy(destObject, srcObject, sizeof(uintptr_t));
-      swift_retain(*(HeapObject**)srcObject);
+      HeapObject *destBox = *(HeapObject **)destObject;
+      HeapObject *srcBox = *(HeapObject **)srcObject;
+      memcpy(destObject, &srcBox, sizeof(HeapObject *));
+      // Retain first, in case both are the same box.
+      layoutStringRetain(srcBox);
+      layoutStringRelease(destBox);
     }
     return;
   }
@@ -1551,14 +2502,14 @@ static void existentialAssignWithCopy(const Metadata *metadata,
   if (destType->getValueWitnesses()->isValueInline()) {
       destType->vw_destroy(destObject);
   } else {
-    swift_release(*(HeapObject**)destObject);
+    layoutStringRelease(*(HeapObject**)destObject);
   }
 
   if (srcType->getValueWitnesses()->isValueInline()) {
     srcType->vw_initializeWithCopy(destObject, srcObject);
   } else {
     memcpy(destObject, srcObject, sizeof(uintptr_t));
-    swift_retain(*(HeapObject**)srcObject);
+    layoutStringRetain(*(HeapObject**)srcObject);
   }
 }
 
@@ -1609,7 +2560,7 @@ static void handleSingleRefCountInitWithCopy(const Metadata *metadata,
   auto _addrOffset = addrOffset;
   auto offset = (tag & ~(0xFFULL << 56));
   if (SWIFT_UNLIKELY(offset)) {
-    memcpy(dest + _addrOffset, src + _addrOffset, offset);
+    layoutStringMemcpy(dest + _addrOffset, src + _addrOffset, offset);
   }
   addrOffset = _addrOffset + offset;
   tag >>= 56;
@@ -1677,7 +2628,7 @@ static void singlePayloadEnumSimpleAssignWithCopy(const Metadata *metadata,
       reader.skip(refCountBytes);
     }
 
-    memcpy(dest + addrOffset, src + addrOffset, skip);
+    layoutStringMemcpy(dest + addrOffset, src + addrOffset, skip);
     addrOffset += skip;
   });
 
@@ -1716,7 +2667,7 @@ static void singlePayloadEnumFNAssignWithCopy(const Metadata *metadata,
       reader.skip(refCountBytes);
     }
 
-    memcpy(dest + addrOffset, src + addrOffset, skip);
+    layoutStringMemcpy(dest + addrOffset, src + addrOffset, skip);
     addrOffset += skip;
   });
 }
@@ -1753,7 +2704,7 @@ static void singlePayloadEnumFNResolvedAssignWithCopy(const Metadata *metadata,
       reader.skip(refCountBytes);
     }
 
-    memcpy(dest + addrOffset, src + addrOffset, skip);
+    layoutStringMemcpy(dest + addrOffset, src + addrOffset, skip);
     addrOffset += skip;
   });
 }
@@ -1815,7 +2766,7 @@ static void singlePayloadEnumGenericAssignWithCopy(const Metadata *metadata,
       reader.skip(refCountBytes);
     }
 
-    memcpy(dest + addrOffset, src + addrOffset, skip);
+    layoutStringMemcpy(dest + addrOffset, src + addrOffset, skip);
     addrOffset += skip;
   });
 }
@@ -1859,7 +2810,8 @@ static void multiPayloadEnumFNResolvedAssignWithCopy(
     handleRefCountsInitWithCopy(metadata, nestedReader, nestedAddrOffset, dest, src);
     auto trailingBytes = addrOffset - nestedAddrOffset;
     if (trailingBytes)
-      memcpy(dest + nestedAddrOffset, src + nestedAddrOffset, trailingBytes);
+      layoutStringMemcpy(dest + nestedAddrOffset, src + nestedAddrOffset,
+                         trailingBytes);
     return;
   } else if (srcTag < numPayloads) {
     addrOffset += enumSize;
@@ -1868,7 +2820,8 @@ static void multiPayloadEnumFNResolvedAssignWithCopy(
     handleRefCountsInitWithCopy(metadata, nestedReader, nestedAddrOffset, dest, src);
     auto trailingBytes = addrOffset - nestedAddrOffset;
     if (trailingBytes)
-      memcpy(dest + nestedAddrOffset, src + nestedAddrOffset, trailingBytes);
+      layoutStringMemcpy(dest + nestedAddrOffset, src + nestedAddrOffset,
+                         trailingBytes);
     return;
   } else if (destTag < numPayloads) {
     size_t refCountOffset =
@@ -1877,7 +2830,7 @@ static void multiPayloadEnumFNResolvedAssignWithCopy(
     handleRefCountsDestroy(metadata, nestedReader, nestedAddrOffset, dest);
   }
 
-  memcpy(dest + addrOffset, src + addrOffset, enumSize);
+  layoutStringMemcpy(dest + addrOffset, src + addrOffset, enumSize);
   addrOffset += enumSize;
 }
 
@@ -1918,7 +2871,8 @@ static void multiPayloadEnumGenericAssignWithCopy(const Metadata *metadata,
     handleRefCountsInitWithCopy(metadata, nestedReader, nestedAddrOffset, dest, src);
     auto trailingBytes = addrOffset - nestedAddrOffset;
     if (trailingBytes)
-      memcpy(dest + nestedAddrOffset, src + nestedAddrOffset, trailingBytes);
+      layoutStringMemcpy(dest + nestedAddrOffset, src + nestedAddrOffset,
+                         trailingBytes);
     return;
   } else if (srcTag < numPayloads) {
     addrOffset += enumSize;
@@ -1927,7 +2881,8 @@ static void multiPayloadEnumGenericAssignWithCopy(const Metadata *metadata,
     handleRefCountsInitWithCopy(metadata, nestedReader, nestedAddrOffset, dest, src);
     auto trailingBytes = addrOffset - nestedAddrOffset;
     if (trailingBytes)
-      memcpy(dest + nestedAddrOffset, src + nestedAddrOffset, trailingBytes);
+      layoutStringMemcpy(dest + nestedAddrOffset, src + nestedAddrOffset,
+                         trailingBytes);
     return;
   } else if (destTag < numPayloads) {
     size_t refCountOffset =
@@ -1936,7 +2891,7 @@ static void multiPayloadEnumGenericAssignWithCopy(const Metadata *metadata,
     handleRefCountsDestroy(metadata, nestedReader, nestedAddrOffset, dest);
   }
 
-  memcpy(dest + addrOffset, src + addrOffset, enumSize);
+  layoutStringMemcpy(dest + addrOffset, src + addrOffset, enumSize);
   addrOffset += enumSize;
 }
 
@@ -1979,7 +2934,7 @@ static void handleRefCountsAssignWithCopy(const Metadata *metadata,
     auto tag = reader.readBytes<uint64_t>();
     auto offset = (tag & ~(0xFFULL << 56));
     if (offset) {
-      memcpy(dest + _addrOffset, src + _addrOffset, offset);
+      layoutStringMemcpy(dest + _addrOffset, src + _addrOffset, offset);
     }
     addrOffset = _addrOffset + offset;
     tag >>= 56;
@@ -2046,7 +3001,8 @@ static void multiPayloadEnumFNAssignWithCopy(const Metadata *metadata,
     }
     auto trailingBytes = addrOffset - nestedAddrOffset;
     if (trailingBytes) {
-      memcpy(dest + nestedAddrOffset, src + nestedAddrOffset, trailingBytes);
+      layoutStringMemcpy(dest + nestedAddrOffset, src + nestedAddrOffset,
+                         trailingBytes);
     }
     return;
   } else if (srcTag < numPayloads) {
@@ -2056,7 +3012,8 @@ static void multiPayloadEnumFNAssignWithCopy(const Metadata *metadata,
     handleRefCountsInitWithCopy(metadata, nestedReader, nestedAddrOffset, dest, src);
     auto trailingBytes = addrOffset - nestedAddrOffset;
     if (trailingBytes) {
-      memcpy(dest + nestedAddrOffset, src + nestedAddrOffset, trailingBytes);
+      layoutStringMemcpy(dest + nestedAddrOffset, src + nestedAddrOffset,
+                         trailingBytes);
     }
     return;
   } else if (destTag < numPayloads) {
@@ -2066,9 +3023,196 @@ static void multiPayloadEnumFNAssignWithCopy(const Metadata *metadata,
     handleRefCountsDestroy(metadata, nestedReader, nestedAddrOffset, dest);
   }
 
-  memcpy(dest + addrOffset, src + addrOffset, enumSize);
+  layoutStringMemcpy(dest + addrOffset, src + addrOffset, enumSize);
   addrOffset += enumSize;
 }
+
+#if defined(__APPLE__) && defined(__arm64__)
+#if SWIFT_LAYOUT_STRING_INLINE_RETAIN_RELEASE
+// The rest of assignMultiPayloadEnumChangingCase after its loop over dest's
+// payload met a kind it doesn't handle at `destReader`: destroys the rest of
+// dest's payload, copies the enum's bytes and retains src's payload, if
+// `srcReader` isn't null.
+SWIFT_NOINLINE static void assignMultiPayloadEnumChangingCaseDestroySlow(
+    const Metadata *metadata, LayoutStringReader1 destReader,
+    uintptr_t destAddrOffset, LayoutStringReader1 srcReader,
+    uintptr_t enumStart, size_t enumSize, uint8_t *dest, uint8_t *src) {
+  destroyRefCounts(metadata, destReader, destAddrOffset, dest);
+  layoutStringMemcpy(dest + enumStart, src + enumStart, enumSize);
+  if (srcReader.layoutStr)
+    initWithCopyPrecopied(metadata, srcReader, enumStart, dest, src);
+}
+
+// The rest of assignMultiPayloadEnumChangingCase after its loop over src's
+// payload met a kind it doesn't handle at `srcReader`: copies the enum's bytes
+// and handles the rest of src's payload.
+SWIFT_NOINLINE static void assignMultiPayloadEnumChangingCaseRetainSlow(
+    const Metadata *metadata, LayoutStringReader1 srcReader,
+    uintptr_t srcAddrOffset, uintptr_t enumStart, size_t enumSize,
+    uint8_t *dest, uint8_t *src) {
+  layoutStringMemcpy(dest + enumStart, src + enumStart, enumSize);
+  initWithCopyPrecopied(metadata, srcReader, srcAddrOffset, dest, src);
+}
+#endif
+
+// assignWithCopy of a multi-payload enum at `enumStart`, unless dest and src
+// are in the same case and its payload has ref counts. `header` is at the
+// enum's number of payloads, followed by its ref count bytes, size and table
+// of payload ref count offsets. (Reading those here instead of taking them as
+// arguments keeps all arguments in registers.)
+//
+// It releases dest's payload, retains src's payload and then copies all bytes
+// of the enum at once. Its loops over the payloads handle End, native strong
+// references and native and tagged bridge objects themselves, whose slow paths
+// are preserve_most, so that it saves no callee-saved registers; for anything
+// else, they hand the rest of the assignment off to a noinline function.
+SWIFT_NOINLINE static void assignMultiPayloadEnumChangingCase(
+    const Metadata *metadata, LayoutStringReader1 header, uint64_t srcTag,
+    uint64_t destTag, uintptr_t enumStart, uint8_t *dest, uint8_t *src) {
+  size_t numPayloads;
+  size_t refCountBytes;
+  size_t enumSize;
+  header.readBytes(numPayloads, refCountBytes, enumSize);
+  LayoutStringReader1 payloadOffsets = header;
+  // The ref counts of case `tag`'s payload, or null if it has none. (Checking
+  // for End here keeps the loops below out of the way of payloads without ref
+  // counts.)
+  auto payloadRefCounts = [&](uint64_t tag) {
+    if (tag >= numPayloads)
+      return LayoutStringReader1{nullptr};
+    LayoutStringReader1 reader = payloadOffsets;
+    reader.skip(numPayloads * sizeof(size_t) +
+                payloadOffsets.peekBytes<size_t>(tag * sizeof(size_t)));
+    if ((reader.peekBytes<uint64_t>() >> 56) == (uint64_t)RefCountingKind::End)
+      return LayoutStringReader1{nullptr};
+    return reader;
+  };
+  LayoutStringReader1 destReader = payloadRefCounts(destTag);
+  LayoutStringReader1 srcReader = payloadRefCounts(srcTag);
+#if SWIFT_LAYOUT_STRING_INLINE_RETAIN_RELEASE
+  if (destReader.layoutStr) {
+    uintptr_t addrOffset = enumStart;
+    uint64_t tag = destReader.readBytes<uint64_t>();
+    do {
+      addrOffset += tag & ~(0xFFULL << 56);
+      auto kind = RefCountingKind(tag >> 56);
+      if (kind == RefCountingKind::NativeStrong) {
+        layoutStringRelease((HeapObject *)(*(uintptr_t *)(dest + addrOffset) &
+                                           ~_swift_abi_SwiftSpareBitsMask));
+      } else {
+        // Other kinds may be shorter than a pointer.
+        void *object = kind == RefCountingKind::Bridge
+                           ? *(void **)(dest + addrOffset)
+                           : nullptr;
+        if (kind != RefCountingKind::Bridge ||
+            (SWIFT_UNLIKELY(isTaggedOrNonNativeBridgeObject(object)) &&
+             !isTaggedBridgeObject(object))) {
+          destReader.layoutStr -= sizeof(uint64_t);
+          addrOffset -= tag & ~(0xFFULL << 56);
+          return assignMultiPayloadEnumChangingCaseDestroySlow(
+              metadata, destReader, addrOffset, srcReader, enumStart, enumSize,
+              dest, src);
+        }
+        if (!isTaggedOrNonNativeBridgeObject(object))
+          layoutStringRelease(
+              (HeapObject *)(uintptr_t(object) &
+                             ~heap_object_abi::SwiftSpareBitsMask));
+      }
+      addrOffset += sizeof(void *);
+      tag = destReader.readBytes<uint64_t>();
+    } while ((tag >> 56) != (uint64_t)RefCountingKind::End);
+  }
+  // Only reads src, so it can come before the copy.
+  if (srcReader.layoutStr) {
+    uintptr_t addrOffset = enumStart;
+    uint64_t tag = srcReader.readBytes<uint64_t>();
+    do {
+      addrOffset += tag & ~(0xFFULL << 56);
+      auto kind = RefCountingKind(tag >> 56);
+      if (kind == RefCountingKind::NativeStrong) {
+        layoutStringRetain((HeapObject *)(*(uintptr_t *)(src + addrOffset) &
+                                          ~_swift_abi_SwiftSpareBitsMask));
+      } else {
+        // Other kinds may be shorter than a pointer.
+        void *object = kind == RefCountingKind::Bridge
+                           ? *(void **)(src + addrOffset)
+                           : nullptr;
+        if (kind != RefCountingKind::Bridge ||
+            (SWIFT_UNLIKELY(isTaggedOrNonNativeBridgeObject(object)) &&
+             !isTaggedBridgeObject(object))) {
+          srcReader.layoutStr -= sizeof(uint64_t);
+          addrOffset -= tag & ~(0xFFULL << 56);
+          return assignMultiPayloadEnumChangingCaseRetainSlow(
+              metadata, srcReader, addrOffset, enumStart, enumSize, dest, src);
+        }
+        if (!isTaggedOrNonNativeBridgeObject(object))
+          layoutStringRetain(
+              (HeapObject *)(uintptr_t(object) &
+                             ~heap_object_abi::SwiftSpareBitsMask));
+      }
+      addrOffset += sizeof(void *);
+      tag = srcReader.readBytes<uint64_t>();
+    } while ((tag >> 56) != (uint64_t)RefCountingKind::End);
+  }
+  layoutStringMemcpy(dest + enumStart, src + enumStart, enumSize);
+#else
+  if (destReader.layoutStr) {
+    uintptr_t addrOffset = enumStart;
+    handleRefCountsDestroy(metadata, destReader, addrOffset, dest);
+  }
+  layoutStringMemcpy(dest + enumStart, src + enumStart, enumSize);
+  if (srcReader.layoutStr)
+    initWithCopyPrecopied(metadata, srcReader, enumStart, dest, src);
+#endif
+}
+
+// For mode 3 of handleRefCountsImpl: reads the header of the multi-payload
+// enum at `enumStart` in dest and src and advances `reader` past the enum.
+// Returns true, with `payloadReader` at the payload's ref counts, if dest and
+// src are in the same case and its payload has ref counts. Otherwise the
+// caller assigns the enum with assignMultiPayloadEnumChangingCase(header,
+// srcTag, destTag).
+template <RefCountingKind Kind>
+SWIFT_ALWAYS_INLINE static inline bool readMultiPayloadEnumForAssign(
+    LayoutStringReader1 &reader, uintptr_t enumStart, size_t &enumSize,
+    LayoutStringReader1 &payloadReader, LayoutStringReader1 &header,
+    uint64_t &srcTag, uint64_t &destTag, uint8_t *dest, uint8_t *src) {
+  size_t numPayloads;
+  size_t refCountBytes;
+  if constexpr (Kind == RefCountingKind::MultiPayloadEnumGeneric) {
+    size_t tagBytes = reader.readBytes<size_t>();
+    header = reader;
+    reader.readBytes(numPayloads, refCountBytes, enumSize);
+    srcTag = readTagBytes(src + enumStart + enumSize - tagBytes, tagBytes);
+    destTag = readTagBytes(dest + enumStart + enumSize - tagBytes, tagBytes);
+  } else {
+    GetEnumTagFn getEnumTag;
+    if constexpr (Kind == RefCountingKind::MultiPayloadEnumFN) {
+      getEnumTag = readRelativeFunctionPointer<GetEnumTagFn>(reader);
+    } else {
+      static_assert(Kind == RefCountingKind::MultiPayloadEnumFNResolved);
+      getEnumTag = reader.readBytes<GetEnumTagFn>();
+    }
+    srcTag = getEnumTag(src + enumStart);
+    destTag = getEnumTag(dest + enumStart);
+    header = reader;
+    reader.readBytes(numPayloads, refCountBytes, enumSize);
+  }
+
+  LayoutStringReader1 payloadOffsets = reader;
+  reader.skip(refCountBytes + (numPayloads * sizeof(size_t)));
+  if (SWIFT_LIKELY(srcTag == destTag && srcTag < numPayloads)) {
+    size_t refCountOffset =
+        payloadOffsets.peekBytes<size_t>(srcTag * sizeof(size_t));
+    payloadReader = payloadOffsets;
+    payloadReader.skip((numPayloads * sizeof(size_t)) + refCountOffset);
+    if ((payloadReader.peekBytes<uint64_t>() >> 56) !=
+        (uint64_t)RefCountingKind::End)
+      return true;
+  }
+  return false;
+}
+#endif
 
 static swift::OpaqueValue *
 swift_cvw_assignWithCopyImpl(swift::OpaqueValue *_dest,
@@ -2081,8 +3225,7 @@ swift_cvw_assignWithCopyImpl(swift::OpaqueValue *_dest,
   uintptr_t addrOffset = 0;
 
 #if defined(__APPLE__) && defined(__arm64__)
-  handleRefCounts(assignWithCopyTable, CONTINUE_WITH_COPY, metadata, reader,
-                  addrOffset, dest, src);
+  handleRefCountsAssigningInline(metadata, reader, addrOffset, dest, src);
 #else
   handleRefCountsAssignWithCopy(metadata, reader, addrOffset, dest, src);
 #endif
@@ -2104,8 +3247,7 @@ void swift::swift_cvw_arrayAssignWithCopy(swift::OpaqueValue *_dest,
     uintptr_t addrOffset = i * stride;
 
 #if defined(__APPLE__) && defined(__arm64__)
-    handleRefCounts(assignWithCopyTable, CONTINUE_WITH_COPY, metadata, reader,
-                    addrOffset, dest, src);
+    handleRefCountsAssigningInline(metadata, reader, addrOffset, dest, src);
 #else
     handleRefCountsAssignWithCopy(metadata, reader, addrOffset, dest, src);
 #endif
@@ -2667,7 +3809,7 @@ swift_cvw_initWithTakeMultiPayloadEnumFNImpl(swift::OpaqueValue *_dest,
                                              const Metadata *metadata) {
   if (SWIFT_LIKELY(metadata->getValueWitnesses()->isBitwiseTakable())) {
     size_t size = metadata->vw_size();
-    memcpy(_dest, _src, size);
+    layoutStringMemcpy(_dest, _src, size);
     return _dest;
   }
 

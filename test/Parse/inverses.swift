@@ -1,6 +1,6 @@
-// RUN: %target-typecheck-verify-swift -enable-experimental-feature SuppressedAssociatedTypes
+// RUN: %target-typecheck-verify-swift -enable-experimental-feature SuppressedAssociatedTypesWithDefaults
 
-// REQUIRES: swift_feature_SuppressedAssociatedTypes
+// REQUIRES: swift_feature_SuppressedAssociatedTypesWithDefaults
 
 protocol U {}
 
@@ -68,13 +68,13 @@ func greenBay<each T: ~Copyable>(_ r: repeat each T) {} // expected-error{{canno
 
 typealias Clone = Copyable
 func dup<D: ~Clone>(_ d: D) {}
-// expected-error@-1 {{parameter of noncopyable type 'D' must specify ownership}}
+// expected-error@-1 {{parameter of non-'Copyable' type 'D' must specify ownership}}
 // expected-note@-2 {{add 'borrowing'}}
 // expected-note@-3 {{add 'inout'}}
 // expected-note@-4 {{add 'consuming'}}
 
-// expected-error@+2 {{parameter of noncopyable type 'some ~Copyable' must specify ownership}}
-// expected-error@+1 {{parameter of noncopyable type 'some ~Clone' must specify ownership}}
+// expected-error@+2 {{parameter of non-'Copyable' type 'some ~Copyable' must specify ownership}}
+// expected-error@+1 {{parameter of non-'Copyable' type 'some ~Clone' must specify ownership}}
 func superb(_ thing: some ~Copyable, thing2: some ~Clone) {}
 // expected-note@-1 2{{add 'borrowing'}}
 // expected-note@-2 2{{add 'inout'}}
@@ -83,17 +83,23 @@ func superb(_ thing: some ~Copyable, thing2: some ~Clone) {}
 func ownership1(_ t: borrowing any ~Equatable) {} // expected-error {{type 'Equatable' cannot be suppressed}}
 
 func ownership2(_ t: ~ borrowing Int) {} // expected-error {{cannot find type 'borrowing' in scope}}
-                                         // expected-error@-1 {{unnamed parameters must be written with the empty name '_'}}
-                                         // expected-error@-2 {{expected ',' separator}}
+                                         // expected-cparser-error@-1 {{unnamed parameters must be written with the empty name '_'}} expected-astgen-error@-1 {{expected identifier and ':' in parameter}}
+                                         // expected-cparser-error@-2 {{expected ',' separator}} expected-astgen-error@-2 {{expected ',' in parameter}}
 
 func ownership3(_ t: consuming some ~Clone) {}
 
-func what(one: ~Copyable..., // expected-error {{noncopyable type '~Copyable' cannot be used within a variadic type yet}}
-          two: ~(Copyable...) // expected-error {{variadic parameter cannot appear outside of a function parameter list}}
-                              // expected-error@-1 {{parameter of noncopyable type '~Copyable' must specify ownership}}
+func what1(one: ~Copyable...,  // expected-error@:17 {{type '~Copyable' does not conform to protocol 'Copyable'}}
+                               // expected-note@-1:26 {{required because variadic parameter type must be stored inside an 'Array'}}
+           two: ~(Copyable...) // expected-error {{variadic parameter cannot appear outside of a function parameter list}}
+                               // expected-error@-1 {{parameter of non-'Copyable' type '~Copyable' must specify ownership}}
               // expected-note@-2{{add 'borrowing' for an immutable reference}}
               // expected-note@-3{{add 'inout' for a mutable reference}}
               // expected-note@-4{{add 'consuming' to take the value from the caller}}
+          ) {}
+
+func what2(one: ~Escapable...,  // expected-error@:17 {{type '~Escapable' does not conform to protocol 'Escapable'}}
+                                // expected-note@-1:27 {{required because variadic parameter type must be stored inside an 'Array'}}
+           two: ~(Escapable...) // expected-error {{variadic parameter cannot appear outside of a function parameter list}}
           ) {}
 
 struct A { struct B { struct C {} } }
@@ -123,7 +129,9 @@ func typeInExpression() {
 
   _ = X<(borrowing any ~Copyable) -> Void>()
 
-  _ = ~Copyable.self // expected-error{{unary operator '~' cannot be applied to an operand of type '(any Copyable).Type'}}
+  _ = ~Copyable.self // expected-error{{type '(any Copyable).Type' cannot conform to 'BinaryInteger'}}
+  // expected-note@-1{{required by referencing operator function '~' on 'BinaryInteger' where 'Self' = '(any Copyable).Type'}}
+  // expected-note@-2 {{only concrete types such as structs, enums and classes can conform to protocols}}
   _ = (any ~Copyable).self
 }
 

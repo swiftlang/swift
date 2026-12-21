@@ -1,3 +1,4 @@
+;; -*- lexical-binding: nil; -*-
 ;;===--- sil-mode.el ------------------------------------------------------===;;
 ;;
 ;; This source file is part of the Swift.org open source project
@@ -13,18 +14,35 @@
 (eval-when-compile
   (require 'cl))
 
+;; The body of a debug_value's `transform { ... }` block is debug-info metadata.
+(defface sil-transform-block-face
+  '((t :inherit shadow))
+  "Face for the body of a debug_value transform block in SIL mode."
+  :group 'faces)
+
+(defun sil-match-transform-block (limit)
+  "Font-lock matcher for a transform block's body, up to LIMIT.
+On success, the match data spans from after the opening brace through the
+closing brace."
+  (when (re-search-forward "\\<transform[ \t]*{[ \t]*$" limit t)
+    (let ((beg (match-end 0)))
+      (when (re-search-forward "^[ \t]+}" nil t)
+        (put-text-property beg (point) 'font-lock-multiline t)
+        (set-match-data (list beg (point)))
+        t))))
+
 ;; Create mode-specific tables.
 (defvar sil-mode-syntax-table nil
   "Syntax table used while in SIL mode.")
 
 (defvar sil-font-lock-keywords
   (list
+   ;; Transform blocks. This must come first so that later rules don't recolor it.
+   '(sil-match-transform-block (0 'sil-transform-block-face t))
    ;; Comments
    '("^#!.*" . font-lock-comment-face)
-   ;; Types
-   '("\\b[A-Z][a-zA-Z_0-9]*\\b" . font-lock-type-face)
    ;; Floating point constants
-   '("\\b[-+]?[0-9]+\.[0-9]+\\b" . font-lock-preprocessor-face)
+   '("\\b[-+]?[0-9]+\\.[0-9]+\\b" . font-lock-preprocessor-face)
    ;; Integer literals
    '("\\b[-]?[0-9]+\\b" . font-lock-preprocessor-face)
    ;; Decl and type keywords
@@ -35,7 +53,10 @@
                     "sil_witness_table" "sil_scope")
                   'words) . font-lock-keyword-face)
    ;; SIL Types
-   '("\\b[$][*]?[A-Z][z-aA-Z_[0-9]*\\b" . font-lock-type-face)
+   '("\\b[$][*]?[A-Z][a-zA-Z_0-9]*\\b" . font-lock-type-face)
+
+   ;; Types
+   '("\\b[A-Z][a-zA-Z_0-9]*\\b" . font-lock-type-face)
 
    ;; SIL Stage
    '("sil_stage" . font-lock-keyword-face)
@@ -93,9 +114,7 @@
                     "end_lifetime"
                     "is_unique"
                     "destroy_not_escaped_closure"
-                    "copy_block"
-                    "copy_block_without_escaping"
-                    "is_unique")
+                    "copy_block_without_escaping")
                   'words) . font-lock-keyword-face)
    ;; Literals
    `(,(regexp-opt '("function_ref"
@@ -116,7 +135,7 @@
                   'words) . font-lock-keyword-face)
    ;; Aggregate Types
    `(,(regexp-opt '("retain_value" "release_value_addr" "release_value"
-                    "release_value_addr" "tuple" "tuple_extract"
+                    "tuple" "tuple_extract"
                     "tuple_element_addr" "struct" "struct_extract"
                     "struct_element_addr" "ref_element_addr" "ref_tail_addr"
                     "autorelease_value" "copy_value" "destroy_value"
@@ -140,12 +159,12 @@
                     "alloc_existential_box" "project_existential_box"
                     "open_existential_box" "dealloc_existential_box"
                     "init_existential_ref" "open_existential_ref"
-                    "open_existential_metatype"
-                    "objc_protocol")
+                    "open_existential_metatype")
                   'words) . font-lock-keyword-face)
    ;; Unchecked Conversions
    `(,(regexp-opt '("upcast"
                     "address_to_pointer" "pointer_to_address"
+                    "value_to_address"
                     "unchecked_addr_cast"
                     "unchecked_ref_cast"
                     "unchecked_trivial_bit_cast"
@@ -316,7 +335,6 @@
   (interactive)
   (kill-all-local-variables)
   (use-local-map sil-mode-map)         ;; Provides the local keymap.
-  (setq major-mode 'sil-mode)
 
   (make-local-variable 'font-lock-defaults)
   (setq major-mode 'sil-mode           ;; This is how describe-mode
@@ -329,6 +347,7 @@
   (setq comment-start "//")
   (setq tab-stop-list (number-sequence 2 120 2))
   (setq tab-width 2)
+  (font-lock-mode 1)                   ;; Enable syntax highlighting
   (run-hooks 'sil-mode-hook))          ;; Finally, this permits the user to
                                        ;;   customize the mode with a hook.
 

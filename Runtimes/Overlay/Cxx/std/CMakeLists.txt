@@ -10,19 +10,19 @@ target_compile_options(swiftCxxStdlib PRIVATE
   "-cxx-interoperability-mode=default"
   "SHELL:-enable-experimental-feature AllowUnsafeAttribute"
   "SHELL:-enable-experimental-feature Lifetimes"
+  "SHELL:-enable-experimental-feature AddressableParameters"
   # This flag is unnecessary when building with newer compilers that allow using
   # C++ symbols in resilient overlays (see f4204568).
   "SHELL:-enable-experimental-feature AssumeResilientCxxTypes"
   # The varying modularization of the C++ standard library on different
   # platforms makes it difficult to enable MemberImportVisibility for this
-  # module
+  # module or qualify types with module names
   "SHELL:-disable-upcoming-feature MemberImportVisibility"
-  "SHELL:-Xfrontend -module-interface-preserve-types-as-written")
-# NOTE: We need to setup the sysroot here as we need to ensure that we pick up
-# the module.map from the C++ runtime for the `std` (spelt `CxxStdlib`) import.
-target_compile_options(swiftCxxStdlib PRIVATE
-  "$<$<PLATFORM_ID:Android>:SHELL:-Xcc --sysroot -Xcc ${CMAKE_ANDROID_NDK_TOOLCHAIN_UNIFIED}/sysroot>")
-target_link_libraries(swiftCxxStdlib PRIVATE
+  "SHELL:-Xfrontend -module-interface-preserve-types-as-written"
+  "SHELL:-Xfrontend -disable-module-selectors-in-module-interface"
+  "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xfrontend -enable-sil-opaque-values>")
+
+target_link_libraries(swiftCxxStdlib PUBLIC
   $<$<BOOL:${HAVE___GLIBCXX__}>:libstdcxx>
   $<$<NOT:$<PLATFORM_ID:Darwin>>:cxxshim>
   $<$<BOOL:${SwiftSwiftDirectRuntime_FOUND}>:swiftSwiftDirectRuntime>
@@ -32,7 +32,16 @@ target_link_libraries(swiftCxxStdlib PRIVATE
   $<$<PLATFORM_ID:Android>:SwiftAndroid>
   $<$<PLATFORM_ID:Windows>:ClangModules>)
 
-install(FILES std.apinotes
+# FIXME: Why is this not implicitly in the interface flags?
+target_include_directories(swiftCxxStdlib INTERFACE
+  "$<$<COMPILE_LANGUAGE:Swift>:$<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}>$<INSTALL_INTERFACE:$<INSTALL_PREFIX>/${SwiftCore_INSTALL_SWIFTMODULEDIR}>>")
+
+# Keep the files in sync with the apinotes list in
+# stdlib/public/Cxx/std/CMakeLists.txt.
+install(FILES
+  std.apinotes
+  std_span.apinotes
+  std_string_view.apinotes
   DESTINATION ${CMAKE_INSTALL_LIBDIR}/swift/apinotes)
 install(TARGETS swiftCxxStdlib
   EXPORT SwiftCxxOverlayTargets

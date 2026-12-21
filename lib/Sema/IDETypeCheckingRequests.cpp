@@ -15,10 +15,7 @@
 #include "swift/AST/Decl.h"
 #include "swift/AST/ExistentialLayout.h"
 #include "swift/AST/NameLookup.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/SourceManager.h"
-#include "swift/Frontend/Frontend.h"
-#include "swift/Sema/ConstraintSystem.h"
 #include "swift/Sema/IDETypeCheckingRequests.h"
 #include "swift/Subsystems.h"
 #include "TypeChecker.h"
@@ -203,9 +200,7 @@ static bool isMemberDeclAppliedInternal(const DeclContext *DC, Type BaseTy,
 
   // The context substitution map for the base type fixes the declaration's
   // outer generic parameters.
-  auto substMap = BaseTy->getContextSubstitutionMap(
-      VD->getDeclContext(),
-      VD->getDeclContext()->getGenericEnvironmentOfContext());
+  auto substMap = BaseTy->getContextSubstitutionMap(VD->getDeclContext());
 
   // The innermost generic parameters are mapped to error types.
   unsigned innerDepth = genericSig->getMaxDepth();
@@ -255,10 +250,9 @@ TypeRelationCheckRequest::evaluate(Evaluator &evaluator,
                                              *CKind, Owner.DC);
 }
 
-TypePair
-RootAndResultTypeOfKeypathDynamicMemberRequest::evaluate(Evaluator &evaluator,
-                                              SubscriptDecl *subscript) const {
-  auto keyPathType = getKeyPathTypeForDynamicMemberLookup(subscript);
+TypePair RootAndResultTypeOfKeypathDynamicMemberRequest::evaluate(
+    Evaluator &evaluator, SubscriptDecl *subscript) const {
+  auto keyPathType = subscript->getDynamicMemberLookupKeyPathType();
   if (!keyPathType)
     return TypePair();
 

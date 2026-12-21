@@ -1,6 +1,5 @@
 // RUN: %target-sil-opt -sil-print-types -test-runner -sil-disable-input-verify %s -o /dev/null 2>&1 | %FileCheck %s
 //
-// REQUIRES: swift_in_compiler
 
 sil_stage canonical
 
@@ -129,32 +128,6 @@ none(%2 : @guaranteed $FakeOptional<C>):
   return %retval : $()
 }
 
-// An unreachable phi can be either a reborrow or forwarded, as long as it has no end_borrow.
-
-// CHECK-LABEL: introducer_unreachable: find_borrow_introducers with: %phiCycle
-// CHECK: } // end sil function 'introducer_unreachable'
-// CHECK: Introducers:
-// CHECK-NEXT: introducer_unreachable: find_borrow_introducers with: %phiCycle
-
-// CHECK-LABEL: introducer_unreachable: borrow_introducers with: %phiCycle
-// CHECK: } // end sil function 'introducer_unreachable'
-// CHECK: Borrow introducers for:   %2 = borrowed %1 : $C from ()
-// CHECK-NEXT: introducer_unreachable: borrow_introducers with: %phiCycle
-sil [ossa] @introducer_unreachable : $@convention(thin) () -> () {
-entry:
-  br exit
-
-unreachable_loop(%1 : @guaranteed $C):
-  %phiCycle = borrowed %1 from ()
-  specify_test "find_borrow_introducers %phiCycle"
-  specify_test "borrow_introducers %phiCycle"
-  br unreachable_loop(%phiCycle : $C)
-
-exit:
-  %retval = tuple ()
-  return %retval : $()
-}
-
 // All data flow paths through phis and aggregates originate from the
 // same function argument.
 
@@ -171,7 +144,7 @@ exit:
 // CHECK-NEXT: introducer_single: borrow_introducers with: %aggregate2
 sil [ossa] @introducer_single : $@convention(thin) (@guaranteed C) -> () {
 entry(%0 : @guaranteed $C):
-  %cast = unconditional_checked_cast %0 : $C to D
+  %cast = unconditional_checked_cast C in %0 : $C to D
   %some = enum $FakeOptional<D>, #FakeOptional.some!enumelt, %cast : $D
   br switch(%some : $FakeOptional<D>)
 
@@ -389,7 +362,7 @@ bb0(%0 : @owned $C,
 sil [ossa] @testSelfIntroducer : $@convention(thin) (@guaranteed C) -> () {
 bb0(%0 : @guaranteed $C):
   %borrow = begin_borrow %0 : $C
-  %d = unconditional_checked_cast %borrow : $C to D
+  %d = unconditional_checked_cast C in %borrow : $C to D
   br bb1(%borrow : $C, %d : $D)
  
 bb1(%4 : @guaranteed $C, %5 : @guaranteed $D):

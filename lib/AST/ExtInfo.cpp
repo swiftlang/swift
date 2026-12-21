@@ -14,8 +14,10 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/ExtInfo.h"
+#include "swift/AST/ASTContext.h"
+#include "swift/AST/ClangModuleLoader.h"
+#include "swift/AST/Types.h"
 #include "swift/Basic/Assertions.h"
 
 #include "clang/AST/Type.h"
@@ -146,27 +148,81 @@ void UnexpectedClangTypeError::dump() {
 //    function. Since this happens during SILGen, we may see a "funny" type
 //    like @convention(c) () -> @convention(swift) () -> () at the AST level.
 
-// MARK: - ASTExtInfoBuilder
+// MARK: - ASTExtInfoStorage
 
-void ASTExtInfoBuilder::checkInvariants() const {
+void ASTExtInfoStorage::checkInvariants() const {
+  assert(isThrowing() || !thrownError);
+  assert(hasGlobalActorFromBits(bits) == !globalActor.isNull());
+
   // See [NOTE: ExtInfo-Clang-type-invariant]
   if (auto error = UnexpectedClangTypeError::checkClangType(
           getSILRepresentation(), clangTypeInfo.getType(), false, false)) {
     error.value().dump();
     llvm_unreachable("Ill-formed ASTExtInfoBuilder.");
   }
+  std::optional<TypeDependenceKind> previousKind;
+  for (auto dependentType : typeDependencies) {
+    auto kind = dependentType.getInt();
+    ASSERT((!previousKind || *previousKind < kind) &&
+           "dependent types must be ordered by kind, at most one per kind");
+    previousKind = kind;
+
+    ASSERT(dependentType.getPointer()->hasTypeVariable());
+    switch (kind) {
+    case TypeDependenceKind::Sendable:
+      ASSERT(!isSendable());
+      break;
+    case TypeDependenceKind::ExecutionSemantics:
+      ASSERT(!hasCalledAtMostOnceSemantics());
+      break;
+    }
+  }
 }
 
-// MARK: - ASTExtInfo
+// MARK: - ASTExtInfoMethods
 
-ASTExtInfo ASTExtInfoBuilder::build() const {
-  checkInvariants();
-  return ASTExtInfo(*this);
+template <typename Derived>
+Derived ASTExtInfoMethods<Derived>::withTypeDependency(TypeDependenceKind kind,
+                                                       Type type) const {
+  SmallVector<TypeDependency, NumTypeDependenceKinds> newTypeDependencies;
+  for (auto dependentType : typeDependencies) {
+    if (dependentType.getInt() != kind)
+      newTypeDependencies.push_back(dependentType);
+  }
+
+  // Keep the dependent types ordered by kind.
+  if (type) {
+    auto position =
+        llvm::find_if(newTypeDependencies, [&](TypeDependency dependentType) {
+          return dependentType.getInt() > kind;
+        });
+    newTypeDependencies.insert(position,
+                               TypeDependency(type.getPointer(), kind));
+  }
+
+  ArrayRef<TypeDependency> allocated;
+  if (!newTypeDependencies.empty()) {
+    auto *anyType = newTypeDependencies.front().getPointer();
+    // Dependent types contain type variables, so they and this array only live
+    // as long as the constraint solver.
+    ASSERT(anyType->hasTypeVariable());
+    allocated = anyType->getASTContext().AllocateCopy(
+        newTypeDependencies, AllocationArena::ConstraintSolver);
+  }
+
+  return withField<&ASTExtInfoStorage::typeDependencies>(allocated);
 }
 
-// MARK: - SILExtInfoBuilder
+template class ASTExtInfoMethods<ASTExtInfoBuilder>;
+template class ASTExtInfoMethods<ASTExtInfo>;
 
-void SILExtInfoBuilder::checkInvariants() const {
+// MARK: - ASTExtInfoBuilder
+
+ASTExtInfo ASTExtInfoBuilder::build() const { return ASTExtInfo(*this); }
+
+// MARK: - SILExtInfoStorage
+
+void SILExtInfoStorage::checkInvariants() const {
   // See [NOTE: ExtInfo-Clang-type-invariant]
   // [FIXME: Clang-type-plumbing] Strengthen check when UseClangFunctionTypes
   // is removed.
@@ -177,10 +233,9 @@ void SILExtInfoBuilder::checkInvariants() const {
   }
 }
 
-SILExtInfo SILExtInfoBuilder::build() const {
-  checkInvariants();
-  return SILExtInfo(*this);
-}
+// MARK: - SILExtInfoBuilder
+
+SILExtInfo SILExtInfoBuilder::build() const { return SILExtInfo(*this); }
 
 // MARK: - SILExtInfo
 

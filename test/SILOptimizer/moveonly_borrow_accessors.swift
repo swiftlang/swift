@@ -1,6 +1,5 @@
-// RUN: %target-swift-frontend -sil-verify-all -verify -emit-sil  -enable-experimental-feature BorrowAndMutateAccessors %s
+// RUN: %target-swift-frontend -sil-verify-all -verify -emit-sil  %s
 
-// REQUIRES: swift_feature_BorrowAndMutateAccessors
 
 public struct NC : ~Copyable {}
 
@@ -50,12 +49,6 @@ public struct GenNCWrapper<T : ~Copyable> : ~Copyable {
       return self[0]
     }
   }
-
-  var literal: Int {
-    borrow {
-      return 0
-    }
-  }
 }
 
 public struct SimpleNCWrapper: ~Copyable {
@@ -101,12 +94,6 @@ public struct NCWrapper: ~Copyable {
       return self[0]
     }
   }
-
-  var literal: Int {
-    borrow {
-      return 0
-    }
-  }
 }
 
 func nctest() {
@@ -141,4 +128,27 @@ func nctest() {
   use(k2)
   k2 = NC()
   use(k2)
+}
+
+public enum NCKind: ~Copyable {
+  case a
+  case b
+}
+
+public struct NCKindWrapper: ~Copyable {
+  let _kind: NCKind
+
+  var kind: NCKind {
+    borrow {
+      return _kind
+    }
+  }
+}
+
+// rdar://189560375
+// After the object checker diagnoses the consume of the borrow accessor
+// result, the address checker must not delete the accessor's apply and its
+// users (here, the switch_enum terminator).
+func inoutSwitchOnBorrowAccessor(_ w: inout NCKindWrapper) {
+  if case .b = w.kind { return } // expected-error{{'w.kind' is borrowed and cannot be consumed}} expected-note{{consumed here}}
 }

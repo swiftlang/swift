@@ -1,4 +1,4 @@
-// RUN: %target-typecheck-verify-swift -verify-ignore-unrelated
+// RUN: %target-typecheck-verify-swift -verify-ignore-unrelated -solver-disable-enumerate-supertypes
 
 protocol P {
   associatedtype SomeType
@@ -147,8 +147,8 @@ infix operator ***~ : Starry
 func ***~(_: Int, _: String) { }
 i ***~ i // expected-error{{cannot convert value of type 'Int' to expected argument type 'String'}}
 
-@available(*, unavailable, message: "call the 'map()' method on the sequence")
-public func myMap<C : Collection, T>( // expected-note {{'myMap' has been explicitly marked unavailable here}}
+@available(*, unavailable, message: "call the 'map()' method on the sequence") // expected-note {{'myMap' has been explicitly marked unavailable here}}
+public func myMap<C : Collection, T>(
   _ source: C, _ transform: (C.Iterator.Element) -> T
 ) -> [T] {
   fatalError("unavailable function can't be called")
@@ -170,7 +170,8 @@ func rdar20142523() {
 // <rdar://problem/21080030> Bad diagnostic for invalid method call in boolean expression: (_, ExpressibleByIntegerLiteral)' is not convertible to 'ExpressibleByIntegerLiteral
 func rdar21080030() {
   var s = "Hello"
-  if s.count() == 0 {} // expected-error {{cannot call value of non-function type 'Int'}}
+  if s.count() == 0 {} // expected-error {{missing argument for parameter 'where' in call}}
+  // expected-error@-1 {{generic parameter 'E' could not be inferred}}
 }
 
 // <rdar://problem/21248136> QoI: problem with return type inference mis-diagnosed as invalid arguments
@@ -606,8 +607,8 @@ func r22470302(_ c: r22470302Class) {
 
 // <rdar://problem/21928143> QoI: Pointfree reference to generic initializer in generic context does not compile
 extension String {
-  @available(*, unavailable, message: "calling this is unwise")
-  func unavail<T : Sequence> // expected-note {{'unavail' has been explicitly marked unavailable here}}
+  @available(*, unavailable, message: "calling this is unwise") // expected-note {{'unavail' has been explicitly marked unavailable here}}
+  func unavail<T : Sequence>
     (_ a : T) -> String where T.Iterator.Element == String {}
 }
 extension Array {
@@ -616,7 +617,7 @@ extension Array {
   }
   
   func h() -> String {
-    return "foo".unavail([0])  // expected-error {{cannot convert value of type 'Int' to expected element type 'String'}}
+    return "foo".unavail([0])  // expected-error {{conflicting arguments to generic parameter 'Element' ('String' vs. 'Int')}}
   }
 }
 
@@ -688,6 +689,9 @@ func r23641896() {
 
 }
 
+extension Array {
+  fileprivate mutating func appendLocal(_ newElement: Element) {}
+}
 
 // <rdar://problem/23718859> QoI: Incorrectly flattening ((Int,Int)) argument list to (Int,Int) when printing note
 func test17875634() {
@@ -695,7 +699,7 @@ func test17875634() {
   var row = 1
   var col = 2
   
-  match.append(row, col)  // expected-error {{instance method 'append' expects a single parameter of type '(Int, Int)'}} {{16-16=(}} {{24-24=)}}
+  match.appendLocal(row, col)  // expected-error {{instance method 'appendLocal' expects a single parameter of type '(Int, Int)'}} {{21-21=(}} {{29-29=)}}
 }
 
 // <https://github.com/apple/swift/pull/1205> Improved diagnostics for enums with associated values
@@ -1250,7 +1254,7 @@ func voidFuncWithEffects2() async throws {
 func voidFuncWithEffects3() throws async {
   return 1
   // expected-error@-1 {{unexpected non-void return value in void function}}
-  // expected-note@-2 {{did you mean to add a return type?}}{{-1:41-41= -> <#Return Type#>}}
+  // expected-cparser-note@-2 {{did you mean to add a return type?}}{{-1:41-41= -> <#Return Type#>}} expected-astgen-note@-2 {{did you mean to add a return type?}}
 }
 
 @available(SwiftStdlib 5.5, *)
@@ -1352,10 +1356,10 @@ func assignGenericMismatch() {
   var a: [Int]?
   var b: [String]
 
-  a = b // expected-error {{cannot assign value of type '[String]' to type '[Int]'}}
+  a = b // expected-error {{cannot assign value of type '[String]' to type '[Int]?'}}
   // expected-note@-1 {{arguments to generic parameter 'Element' ('String' and 'Int') are expected to be equal}}
 
-  b = a // expected-error {{cannot assign value of type '[Int]' to type '[String]'}}
+  b = a // expected-error {{cannot assign value of type '[Int]?' to type '[String]'}}
   // expected-note@-1 {{arguments to generic parameter 'Element' ('Int' and 'String') are expected to be equal}}
   // expected-error@-2 {{value of optional type '[Int]?' must be unwrapped to a value of type '[Int]'}}
   // expected-note@-3 {{coalesce using '??' to provide a default when the optional value contains 'nil'}}
@@ -1533,7 +1537,8 @@ func issue63746() {
 }
 
 func rdar86611718(list: [Int]) {
-  String(list.count()) // expected-error {{cannot call value of non-function type 'Int'}}
+  String(list.count()) // expected-error {{missing argument for parameter 'where' in call}}
+  // expected-error@-1 {{generic parameter 'E' could not be inferred}}
 }
 
 // rdar://108977234 - failed to produce diagnostic when argument to AnyHashable parameter doesn't conform to Hashable protocol
@@ -1567,6 +1572,15 @@ func testNilCoalescingOperatorRemoveFix() {
       ?? "").isEmpty {} // expected-warning {{left side of nil coalescing operator '??' has non-optional type 'String', so the right side is never used}} {{-1:9-+0:12=}}
 }
 
+func testInvalidMethodWithInvalidArg(_ x: Int) {
+  x.undefinedMethod(undefined)
+  // expected-error@-1 {{value of type 'Int' has no member 'undefinedMethod'}}
+  // expected-error@-2 {{cannot find 'undefined' in scope}}
+}
+
+// FIXME: https://github.com/swiftlang/swift/issues/89918
+let _ = type(of: Int.foo) // expected-error {{failed to produce diagnostic}}
+
 // https://github.com/apple/swift/issues/74617
 struct Foo_74617 {
   public var bar: Float { 123 }
@@ -1581,6 +1595,26 @@ func testAddMemberVsRemoveCall() {
 // Make sure we can still type-check the closure.
 do {
   _ = {
-    let x: String = 0 // expected-error {{cannot convert value of type 'Int' to specified type 'String'}}
-  }. // expected-error {{expected member name following '.'}}
+    let x: String = 0 // expected-cparser-error {{cannot convert value of type 'Int' to specified type 'String'}}
+  }. // expected-cparser-error {{expected member name following '.'}} expected-astgen-error {{expected name in member access}}
+}
+
+// rdar://169736579
+do {
+  class C {}
+
+  class D: C {
+   var bar: Int = 0
+  }
+
+  func foo<T>(_ x: T, _ fn: (T) -> Void) {}
+
+  func bar(_ x: D) {
+    foo(x) { y in
+      let x = y.bar
+      bar(0, 0)
+      // expected-error@-1 {{extra argument in call}}
+      // expected-error@-2 {{cannot convert value of type 'Int' to expected argument type 'D'}}
+    }
+  }
 }

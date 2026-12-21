@@ -21,7 +21,6 @@
 #ifndef SWIFT_EXISTENTIAL_LAYOUT_H
 #define SWIFT_EXISTENTIAL_LAYOUT_H
 
-#include "swift/Basic/ArrayRefView.h"
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/Types.h"
 
@@ -29,6 +28,30 @@ namespace swift {
   class ProtocolDecl;
   class ProtocolType;
   class ProtocolCompositionType;
+
+struct COMExistentialInterfaceResolution {
+  ProtocolDecl *interface = nullptr;
+
+  /// The first interface incomparable with \c interface in canonical order.
+  ///
+  /// Two interfaces are incomparable when neither refines the other and
+  /// therefore require distinct physical interface pointers.
+  ProtocolDecl *firstIncomparableInterface = nullptr;
+
+  /// The first non-marker Swift protocol, retained for diagnostics.
+  ProtocolDecl *firstNonMarkerProtocol = nullptr;
+
+  /// A compiler-managed COM identity protocol contained by the composition.
+  ProtocolDecl *identityProtocol = nullptr;
+
+  /// A resolution is invalid if there are incomparable interfaces, non-marker
+  /// Swift protocol conformances, or if there is an explicitly stated identity
+  /// protocol conformance.
+  bool isInvalid() const {
+    return firstIncomparableInterface || firstNonMarkerProtocol ||
+           identityProtocol;
+  }
+};
 
 struct ExistentialLayout {
   enum Kind { Class, Error, Opaque };
@@ -89,7 +112,15 @@ struct ExistentialLayout {
   /// Returns the existential's superclass, if any; this is either an explicit
   /// superclass term in a composition type, or the superclass of one of the
   /// protocols.
-  Type getSuperclass() const;
+  ///
+  /// FIXME: This is bogus if the protocol has a superclass that involves an
+  /// associated type, because the superclass type is unsubstituted in
+  /// the protocol case (it can't be substituted with anything, except
+  /// perhaps an existential archetype), but the caller has no way to tell.
+  ///
+  /// Do not introduce new uses of this function! It's awkwardly named on
+  /// purpose.
+  Type getExplicitSuperclassOrProtocolSuperclass() const;
 
   /// Does this existential contain the Error protocol?
   bool isExistentialWithError(ASTContext &ctx) const;
@@ -97,6 +128,13 @@ struct ExistentialLayout {
   /// Does this existential consist of an Error protocol only with no other
   /// constraints?
   bool isErrorExistential() const;
+
+  /// Resolve the most-dervied COM interface and any protocols that prevent this
+  /// existential layout from representing a single COM interface.
+  COMExistentialInterfaceResolution resolveCOMInterface() const;
+
+  /// Retrieve the single COM interface represented by a valid layout.
+  ProtocolDecl *getCOMInterface() const;
 
   ArrayRef<ProtocolDecl*> getProtocols() const & {
     return protocols;
@@ -126,10 +164,11 @@ struct ExistentialLayout {
   /// is relevant for the mangler to mangle as a symbolic link where possible
   /// and for IRGen directly emitting some existentials.
   ///
-  /// If 'allowInverses' is false, then regardless of if this existential layout
-  /// has inverse requirements those will not influence the need for having a
-  /// shape.
-  bool needsExtendedShape(bool allowInverses = true) const;
+  /// If 'allowedInverses' is empty, then regardless of if this existential
+  /// layout has inverse requirements those will not influence the need for
+  /// having a shape.
+  bool needsExtendedShape(InvertibleProtocolSet allowedInverses =
+                              InvertibleProtocolSet::allKnown()) const;
 
 private:
   SmallVector<ProtocolDecl *, 4> protocols;

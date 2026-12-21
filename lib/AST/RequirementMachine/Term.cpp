@@ -16,7 +16,6 @@
 #include "llvm/ADT/FoldingSet.h"
 #include "llvm/Support/raw_ostream.h"
 #include <algorithm>
-#include <vector>
 #include "RewriteContext.h"
 #include "Symbol.h"
 #include "Term.h"
@@ -64,6 +63,10 @@ std::reverse_iterator<const Symbol *> Term::rend() const {
   return Ptr->getElements().rend();
 }
 
+Symbol Term::front() const {
+  return Ptr->getElements().front();
+}
+
 Symbol Term::back() const {
   return Ptr->getElements().back();
 }
@@ -96,8 +99,8 @@ Term Term::get(const MutableTerm &mutableTerm, RewriteContext &ctx) {
   for (auto symbol : mutableTerm)
     id.AddPointer(symbol.getOpaquePointer());
 
-  void *insertPos = nullptr;
-  if (auto *term = ctx.Terms.FindNodeOrInsertPos(id, insertPos))
+  llvm::FoldingSetInsertToken insertToken;
+  if (auto *term = ctx.Terms.lookup(id, insertToken))
     return term;
 
   void *mem = ctx.Allocator.Allocate(
@@ -107,7 +110,7 @@ Term Term::get(const MutableTerm &mutableTerm, RewriteContext &ctx) {
   for (unsigned i = 0; i < size; ++i)
     term->getElements()[i] = mutableTerm[i];
 
-  ctx.Terms.InsertNode(term, insertPos);
+  ctx.Terms.insert(term, insertToken);
   ctx.TermHistogram.add(size);
 
   return term;
@@ -126,6 +129,13 @@ bool Term::containsNameSymbols() const {
       return true;
   }
 
+  return false;
+}
+
+bool Term::isParameterPack() const {
+  auto first = front();
+  if (first.getKind() == Symbol::Kind::GenericParam)
+    return first.getGenericParam()->isParameterPack();
   return false;
 }
 

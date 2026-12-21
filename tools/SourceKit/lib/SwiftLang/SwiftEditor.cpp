@@ -15,7 +15,6 @@
 #include "SwiftLangSupport.h"
 #include "SourceKit/Core/Context.h"
 #include "SourceKit/Core/NotificationCenter.h"
-#include "SourceKit/Support/FileSystemProvider.h"
 #include "SourceKit/Support/ImmutableTextBuffer.h"
 #include "SourceKit/Support/Logging.h"
 #include "SourceKit/Support/Tracing.h"
@@ -24,15 +23,10 @@
 #include "swift/AST/ASTPrinter.h"
 #include "swift/AST/ASTVisitor.h"
 #include "swift/AST/ASTWalker.h"
-#include "swift/AST/DiagnosticsClangImporter.h"
 #include "swift/AST/DiagnosticsParse.h"
-#include "swift/AST/DiagnosticsFrontend.h"
 #include "swift/AST/DiagnosticsSIL.h"
-#include "swift/Basic/Compiler.h"
 #include "swift/Basic/SourceManager.h"
-#include "swift/Demangling/ManglingUtils.h"
 #include "swift/Frontend/Frontend.h"
-#include "swift/Frontend/PrintingDiagnosticConsumer.h"
 #include "swift/IDE/CommentConversion.h"
 #include "swift/IDE/Indenting.h"
 #include "swift/IDE/SourceEntityWalker.h"
@@ -40,7 +34,6 @@
 #include "swift/Subsystems.h"
 
 #include "llvm/Support/ErrorHandling.h"
-#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Mutex.h"
 
@@ -157,10 +150,10 @@ void EditorDiagConsumer::handleDiagnostic(SourceManager &SM,
 
   SKInfo.ID = DiagnosticEngine::diagnosticIDStringFor(Info.ID).str();
 
-  if (Info.Category == "deprecation" ||
-      Info.Category.starts_with("Deprecated")) {
+  if (Info.getCategoryName() == "deprecation" ||
+      Info.getCategoryName().starts_with("Deprecated")) {
     SKInfo.Categories.push_back(DiagnosticCategory::Deprecation);
-  } else if (Info.Category == "no-usage") {
+  } else if (Info.getCategoryName() == "no-usage") {
     SKInfo.Categories.push_back(DiagnosticCategory::NoUsage);
   }
 
@@ -173,8 +166,8 @@ void EditorDiagConsumer::handleDiagnostic(SourceManager &SM,
   }
   SKInfo.Description = Text.str();
 
-  if (!Info.CategoryDocumentationURL.empty())
-    SKInfo.EducationalNotePaths.push_back(Info.CategoryDocumentationURL);
+  if (!Info.getCategoryDocumentationURL().empty())
+    SKInfo.EducationalNotePaths.push_back(Info.getCategoryDocumentationURL().str());
 
   std::optional<unsigned> BufferIDOpt;
   if (Info.Loc.isValid()) {
@@ -282,69 +275,57 @@ void EditorDiagConsumer::handleDiagnostic(SourceManager &SM,
 
 SwiftEditorDocumentRef
 SwiftEditorDocumentFileMap::getByUnresolvedName(StringRef FilePath) {
-  SwiftEditorDocumentRef EditorDoc;
+  std::lock_guard<std::mutex> lock(DocsMtx);
+  auto It = Docs.find(FilePath);
+  if (It != Docs.end())
+    return It->second.DocRef;
 
-  Queue.dispatchSync([&]{
-    auto It = Docs.find(FilePath);
-    if (It != Docs.end())
-      EditorDoc = It->second.DocRef;
-   });
-
-  return EditorDoc;
+  return nullptr;
 }
 
 SwiftEditorDocumentRef
 SwiftEditorDocumentFileMap::findByPath(StringRef FilePath, bool IsRealpath) {
-  SwiftEditorDocumentRef EditorDoc;
-
   std::string Scratch;
   if (!IsRealpath) {
     Scratch = SwiftLangSupport::resolvePathSymlinks(FilePath);
     FilePath = Scratch;
   }
-  Queue.dispatchSync([&]{
-    for (auto &Entry : Docs) {
-      if (Entry.getKey() == FilePath ||
-          Entry.getValue().ResolvedPath == FilePath) {
-        EditorDoc = Entry.getValue().DocRef;
-        break;
-      }
-    }
-  });
 
-  return EditorDoc;
+  std::lock_guard<std::mutex> lock(DocsMtx);
+  for (auto &Entry : Docs) {
+    if (Entry.getKey() == FilePath ||
+        Entry.getValue().ResolvedPath == FilePath) {
+      return Entry.getValue().DocRef;
+    }
+  }
+  return nullptr;
 }
 
 bool SwiftEditorDocumentFileMap::getOrUpdate(
     StringRef FilePath, SwiftLangSupport &LangSupport,
     SwiftEditorDocumentRef &EditorDoc) {
 
-  bool found = false;
-
   std::string ResolvedPath = SwiftLangSupport::resolvePathSymlinks(FilePath);
-  Queue.dispatchBarrierSync([&]{
-    DocInfo &Doc = Docs[FilePath];
-    if (!Doc.DocRef) {
-      Doc.DocRef = EditorDoc;
-      Doc.ResolvedPath = ResolvedPath;
-    } else {
-      EditorDoc = Doc.DocRef;
-      found = true;
-    }
-  });
 
-  return found;
+  std::lock_guard<std::mutex> lock(DocsMtx);
+  DocInfo &Doc = Docs[FilePath];
+  if (!Doc.DocRef) {
+    Doc.DocRef = EditorDoc;
+    Doc.ResolvedPath = ResolvedPath;
+    return false;
+  }
+  EditorDoc = Doc.DocRef;
+  return true;
 }
 
 SwiftEditorDocumentRef SwiftEditorDocumentFileMap::remove(StringRef FilePath) {
-  SwiftEditorDocumentRef Removed;
-  Queue.dispatchBarrierSync([&]{
-    auto I = Docs.find(FilePath);
-    if (I != Docs.end()) {
-      Removed = I->second.DocRef;
-      Docs.erase(I);
-    }
-  });
+  std::lock_guard<std::mutex> lock(DocsMtx);
+  auto I = Docs.find(FilePath);
+  if (I == Docs.end())
+    return nullptr;
+
+  auto Removed = I->second.DocRef;
+  Docs.erase(I);
   return Removed;
 }
 
@@ -968,6 +949,7 @@ public:
       case GeneratedSourceInfo::ReplacedFunctionBody:
       case GeneratedSourceInfo::PrettyPrinted:
       case GeneratedSourceInfo::AttributeFromClang:
+      case GeneratedSourceInfo::SyntheticMacro:
         break;
       }
     }
@@ -1713,9 +1695,9 @@ private:
         // If we have an outer enclosing call, update the outer nodes if needed.
         if (auto EnclosingCall = EnclosingCallAndArg.first) {
           if (!OuterExpr)
-            OuterExpr = EnclosingCall.dyn_cast<Expr *>();
+            OuterExpr = dyn_cast<Expr *>(EnclosingCall);
           if (!OuterDecl)
-            OuterDecl = EnclosingCall.dyn_cast<Decl *>();
+            OuterDecl = dyn_cast<Decl *>(EnclosingCall);
         }
 
         EnclosingCallAndArg = {Enclosing, Args};
@@ -2216,7 +2198,7 @@ llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem>
 SwiftEditorDocument::getFileSystem() const {
   llvm::sys::ScopedLock L(Impl.AccessMtx);
   return Impl.SemanticInfo ? Impl.SemanticInfo->getFileSystem()
-                           : llvm::vfs::getRealFileSystem();
+                           : llvm::vfs::createPhysicalFileSystem();
 }
 
 void SwiftEditorDocument::formatText(unsigned Line, unsigned Length,

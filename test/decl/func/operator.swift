@@ -1,4 +1,5 @@
-// RUN: %target-typecheck-verify-swift
+// RUN: %target-typecheck-verify-swift -swift-version 6 -verify-additional-prefix swift6-
+// RUN: %if swift_future %{ %target-typecheck-verify-swift -swift-version future -verify-additional-prefix future- %}
 
 infix operator %%%
 infix operator %%%%
@@ -36,24 +37,24 @@ extension X {
 // #60268: Make sure we insert at the start of the attributes.
 @discardableResult
 internal
-func ^^^ (lhs: Int, rhs: Int) -> Int {} // expected-error {{operator implementation without matching operator declaration}} {{37:1-1=infix operator ^^^ : <# Precedence Group #>\n}}
+func ^^^ (lhs: Int, rhs: Int) -> Int {} // expected-error {{operator implementation without matching operator declaration}} {{38:1-1=infix operator ^^^ : <# Precedence Group #>\n}}
 
 @discardableResult
 internal
-prefix func ^^^ (rhs: Int) -> Int {} // expected-error {{operator implementation without matching operator declaration}} {{41:1-1=prefix operator ^^^ : <# Precedence Group #>\n}}
+prefix func ^^^ (rhs: Int) -> Int {} // expected-error {{operator implementation without matching operator declaration}} {{42:1-1=prefix operator ^^^ : <# Precedence Group #>\n}}
 
 @frozen
 public
 struct Z {
   struct Y {
-    static func ^^^ (lhs: Y, rhs: Y) {} // expected-error {{operator implementation without matching operator declaration}} {{45:1-1=infix operator ^^^ : <# Precedence Group #>\n}}
+    static func ^^^ (lhs: Y, rhs: Y) {} // expected-error {{operator implementation without matching operator declaration}} {{46:1-1=infix operator ^^^ : <# Precedence Group #>\n}}
   }
 }
 
 _ = {
   func ^^^ (lhs: Int, rhs: Int) {}
   // expected-error@-1 {{operator functions can only be declared at global or in type scope}}
-  // expected-error@-2 {{operator implementation without matching operator declaration}} {{53:1-1=infix operator ^^^ : <# Precedence Group #>\n}}
+  // expected-error@-2 {{operator implementation without matching operator declaration}} {{54:1-1=infix operator ^^^ : <# Precedence Group #>\n}}
 }
 
 infix operator ++++ : ReallyHighPrecedence
@@ -105,12 +106,12 @@ prefix func +// this should be a comment, not an operator
 prefix func -/* this also should be a comment, not an operator */
 (arg: Int) -> Int { return arg }
 
-func +*/ () {}   // expected-error {{expected identifier in function declaration}} expected-error {{unexpected end of block comment}}
+func +*/ () {}   // expected-cparser-error {{expected identifier in function declaration}} expected-cparser-error {{unexpected end of block comment}} expected-astgen-error {{'+*/' is not a valid identifier}}
 func errors() {
-  */    // expected-error {{unexpected end of block comment}}
+  */    // expected-cparser-error {{unexpected end of block comment}} expected-astgen-error {{unexpected code in function}}
   
   // rdar://12962712 - reject */ in an operator as it should end a block comment.
-  */+    // expected-error {{unexpected end of block comment}}
+  */+    // expected-cparser-error {{unexpected end of block comment}}
 }
 
 prefix operator ...
@@ -155,7 +156,8 @@ var f2 : (Int) -> Int = (+-+)
 var f3 : (inout Int) -> Int = (-+-) // expected-error{{ambiguous use of operator '-+-'}}
 var f4 : (inout Int, Int) -> Int = (+-+=)
 var r5 : (a : (Int, Int) -> Int, b : (Int, Int) -> Int) = (+, -)
-var r6 : (a : (Int, Int) -> Int, b : (Int, Int) -> Int) = (b : +, a : -) // expected-warning {{implicit reordering of tuple elements from 'b:a:' to 'a:b:' is deprecated; this will be an error in a future Swift language mode}}
+var r6 : (a : (Int, Int) -> Int, b : (Int, Int) -> Int) = (b : +, a : -) // expected-swift6-warning {{implicit reordering of tuple elements from 'b:a:' to 'a:b:' is deprecated; this will be an error in a future Swift language mode}}
+// expected-future-error@-1 {{cannot implicitly reorder tuple elements from 'b:a:' to 'a:b:'}}
 
 struct f6_S {
   subscript(op : (Int, Int) -> Int) -> Int {
@@ -180,18 +182,18 @@ _ = x☃⃠y
 func test_14705150() {
   let a = 4
   var b! = a  // expected-error {{type annotation missing in pattern}}
-  // expected-error @-1 {{consecutive statements on a line must be separated by ';'}} {{8-8=;}}
-  // expected-error @-2 {{expected expression}}
+  // expected-cparser-error @-1 {{consecutive statements on a line must be separated by ';'}} {{8-8=;}}
+  // expected-cparser-error @-2 {{expected expression}} expected-astgen-error@-2 {{unexpected code '! = a' in function}}
 
 }
 
 postfix operator ++
 prefix operator ++
 
-prefix postfix func ++(x: Int) {} // expected-error {{'postfix' contradicts previous modifier 'prefix'}} {{8-16=}}
-postfix prefix func ++(x: Float) {} // expected-error {{'prefix' contradicts previous modifier 'postfix'}} {{9-16=}}
-postfix prefix infix func ++(x: Double) {} // expected-error {{'prefix' contradicts previous modifier 'postfix'}} {{9-16=}} expected-error {{'infix' contradicts previous modifier 'postfix'}} {{16-22=}}
-infix prefix func +-+(x: Double, y: Double) {} // expected-error {{'infix' modifier is not required or allowed on func declarations}} {{1-7=}} expected-error{{'prefix' contradicts previous modifier 'infix'}} {{7-14=}}
+prefix postfix func ++(x: Int) {} // expected-error {{modifier 'postfix' contradicts previous modifier 'prefix'}} {{8-16=}}
+postfix prefix func ++(x: Float) {} // expected-error {{modifier 'prefix' contradicts previous modifier 'postfix'}} {{9-16=}}
+postfix prefix infix func ++(x: Double) {} // expected-error {{modifier 'prefix' contradicts previous modifier 'postfix'}} {{9-16=}} expected-error {{modifier 'infix' contradicts previous modifier 'postfix'}} {{16-22=}}
+infix prefix func +-+(x: Double, y: Double) {} // expected-error {{'infix' modifier is not required or allowed on func declarations}} {{1-7=}} expected-error{{modifier 'prefix' contradicts previous modifier 'infix'}} {{7-14=}}
 
 // Don't allow one to define a postfix '!'; it's built into the
 // language. Also illegal to have any postfix operator starting with '!'.
@@ -254,7 +256,7 @@ protocol P0 {
 }
 
 protocol P1 {
-  func %%%(lhs: Self, rhs: Self) -> Self // expected-error{{operator '%%%' declared in protocol must be 'static'}}{{3-3=static }}
+  func %%%(lhs: Self, rhs: Self) -> Self // expected-cparser-error{{operator '%%%' declared in protocol must be 'static'}}{{3-3=static }} expected-astgen-error {{operator '%%%' declared in type 'P1' must be 'static'}}
 }
 
 struct S0 {
@@ -383,12 +385,14 @@ protocol P3 {
   // Not allowed: there's no way to infer 'Self' from this interface type
   static func %%%(lhs: P3, rhs: Unrelated) -> Unrelated
   // expected-error@-1 {{member operator '%%%' of protocol 'P3' must have at least one argument of type 'Self'}}
+  // expected-future-error@-2 {{use of protocol 'P3' as a type must be written 'any P3'}}
 }
 
 extension P3 {
   // Not allowed: there's no way to infer 'Self' from this interface type
   static func %%%%(lhs: P3, rhs: Unrelated) -> Unrelated { }
   // expected-error@-1 {{member operator '%%%%' of protocol 'P3' must have at least one argument of type 'Self'}}
+  // expected-future-error@-2 {{use of protocol 'P3' as a type must be written 'any P3'}}
 }
 
 // rdar://problem/27940842 - recovery with a non-static '=='.
@@ -417,8 +421,8 @@ func testPrefixOperatorOnTuple() {
 
   let foo = (1, 2)
   _ = ∫foo
-  _ = (∫)foo
-  // expected-error@-1 {{consecutive statements on a line must be separated by ';'}}
+  _ = (∫)foo // expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
+  // expected-cparser-error@-1 {{consecutive statements on a line must be separated by ';'}} expected-astgen-error@-1 {{consecutive statements on a line must be separated by newline or ';'}}
   // expected-warning@-2 {{expression of type '(Int, Int)' is unused}}
   (∫)(foo)
   _ = ∫(1, 2)
@@ -436,8 +440,8 @@ func testPostfixOperatorOnTuple<A, B>(a: A, b: B) {
   _ = foo§
 
   // FIX-ME: "...could not be inferred" is irrelevant
-  _ = (§)foo
-  // expected-error@-1 {{consecutive statements on a line must be separated by ';'}}
+  _ = (§)foo // expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
+  // expected-cparser-error@-1 {{consecutive statements on a line must be separated by ';'}} expected-astgen-error@-1 {{consecutive statements on a line must be separated by newline or ';'}}
   // expected-error@-2 {{generic parameter 'T' could not be inferred}}
   // expected-error@-3 {{generic parameter 'U' could not be inferred}}
   // expected-warning@-4 {{expression of type '(A, (B, B), A)' is unused}}
@@ -453,5 +457,5 @@ func testNonexistentPowerOperatorWithPowFunctionOutOfScope() {
   let x: Double = 3.0
   let y: Double = 3.0
   let z: Double = x**y // expected-error {{cannot find operator '**' in scope}}
-  let w: Double = a(x**2.0) // expected-error {{cannot find operator '**' in scope}} expected-error {{cannot convert value of type '()' to specified type 'Double'}}
+  let w: Double = a(x**2.0) // expected-error {{cannot find operator '**' in scope}}
 }

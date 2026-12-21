@@ -14,9 +14,9 @@
 
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/Attr.h"
+#include "swift/AST/Expr.h"
 #include "swift/AST/Identifier.h"
 #include "swift/AST/TypeRepr.h"
-#include "swift/Basic/Assertions.h"
 
 using namespace swift;
 
@@ -189,10 +189,17 @@ BridgedSendingTypeRepr BridgedSendingTypeRepr_createParsed(
       SendingTypeRepr(base.unbridged(), specifierLoc);
 }
 
-BridgedCallerIsolatedTypeRepr BridgedCallerIsolatedTypeRepr_createParsed(
+BridgedYieldTypeRepr BridgedYieldTypeRepr_createParsed(
+    BridgedASTContext cContext, BridgedTypeRepr base, SourceLoc yieldLoc,
+    BridgedParamSpecifier cSpecifier) {
+  return new (cContext.unbridged())
+      YieldTypeRepr(base.unbridged(), yieldLoc, unbridge(cSpecifier));
+}
+
+BridgedNonisolatedNonsendingTypeRepr BridgedNonisolatedNonsendingTypeRepr_createParsed(
     BridgedASTContext cContext, BridgedTypeRepr base, SourceLoc specifierLoc) {
   return new (cContext.unbridged())
-      CallerIsolatedTypeRepr(base.unbridged(), specifierLoc);
+      NonisolatedNonsendingTypeRepr(base.unbridged(), specifierLoc);
 }
 
 BridgedVarargTypeRepr BridgedVarargTypeRepr_createParsed(
@@ -264,22 +271,24 @@ BridgedCompileTimeLiteralTypeRepr_createParsed(BridgedASTContext cContext,
       CompileTimeLiteralTypeRepr(base.unbridged(), specifierLoc);
 }
 
-BridgedFunctionTypeRepr BridgedFunctionTypeRepr_createParsed(
-    BridgedASTContext cContext, BridgedTypeRepr argsTy, SourceLoc asyncLoc,
-    SourceLoc throwsLoc, BridgedNullableTypeRepr thrownType, SourceLoc arrowLoc,
-    BridgedTypeRepr resultType) {
-  ASTContext &context = cContext.unbridged();
-  return new (context) FunctionTypeRepr(
-      nullptr, cast<TupleTypeRepr>(argsTy.unbridged()), asyncLoc, throwsLoc,
-      thrownType.unbridged(), arrowLoc, resultType.unbridged());
+BridgedConstValueTypeRepr
+BridgedConstValueTypeRepr_createParsed(BridgedASTContext cContext,
+                                       BridgedTypeRepr base, SourceLoc atLoc) {
+  return new (cContext.unbridged())
+      ConstValueTypeRepr(base.unbridged(), atLoc);
 }
 
-BridgedNamedOpaqueReturnTypeRepr BridgedNamedOpaqueReturnTypeRepr_createParsed(
-    BridgedASTContext cContext, BridgedTypeRepr baseTy,
-    BridgedGenericParamList genericParams) {
+BridgedFunctionTypeRepr BridgedFunctionTypeRepr_createParsed(
+    BridgedASTContext cContext, BridgedTypeRepr argsTy, SourceLoc asyncLoc,
+    SourceLoc throwsLoc, BridgedNullableTypeRepr thrownType,
+    BridgedNullableTypeRepr yieldsType, SourceLoc arrowLoc,
+    BridgedTypeRepr resultType) {
   ASTContext &context = cContext.unbridged();
   return new (context)
-      NamedOpaqueReturnTypeRepr(baseTy.unbridged(), genericParams.unbridged());
+      FunctionTypeRepr(nullptr, cast<TupleTypeRepr>(argsTy.unbridged()),
+                       asyncLoc, throwsLoc, thrownType.unbridged(),
+                       cast_or_null<TupleTypeRepr>(yieldsType.unbridged()),
+                       arrowLoc, resultType.unbridged());
 }
 
 BridgedOpaqueReturnTypeRepr BridgedOpaqueReturnTypeRepr_createParsed(
@@ -294,10 +303,10 @@ BridgedExistentialTypeRepr BridgedExistentialTypeRepr_createParsed(
   return new (context) ExistentialTypeRepr(anyLoc, baseTy.unbridged());
 }
 
-BridgedIntegerTypeRepr
-BridgedIntegerTypeRepr_createParsed(BridgedASTContext cContext,
-                                    BridgedStringRef cString, SourceLoc loc,
-                                    SourceLoc minusLoc) {
+BridgedGenericArgumentExprTypeRepr
+BridgedGenericArgumentExprTypeRepr_createParsed(BridgedASTContext cContext,
+                                                BridgedExpr cExpr,
+                                                SourceLoc loc) {
   ASTContext &context = cContext.unbridged();
-  return new (context) IntegerTypeRepr(cString.unbridged(), loc, minusLoc);
+  return new (context) GenericArgumentExprTypeRepr(cExpr.unbridged(), &context);
 }

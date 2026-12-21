@@ -76,6 +76,54 @@ public:
   getSILDebugLocation(SILLocation Loc,
                       bool ForMetaInstruction = false) override;
 
+  /// Create a debug_value within SILGen. An op_deref will automatically be
+  /// added for address types. Returns null for non-argument variables with no
+  /// location.
+  DebugValueInst *emitDebugDescription(SILLocation Loc, SILValue src,
+                                       SILDebugVariable Var);
+
+  /// \{
+  /// The overloads below will drop invalid variables and add names to
+  /// anonymous arguments.
+
+  AllocStackInst *createAllocStack(
+      SILLocation Loc, SILType elementType,
+      std::optional<SILDebugVariable> Var = std::nullopt,
+      HasDynamicLifetime_t dynamic = DoesNotHaveDynamicLifetime,
+      IsLexical_t isLexical = IsNotLexical,
+      IsFromVarDecl_t isFromVarDecl = IsNotFromVarDecl,
+      UsesMoveableValueDebugInfo_t wasMoved = DoesNotUseMoveableValueDebugInfo,
+      bool skipVarDeclAssert = false);
+
+  AllocBoxInst *createAllocBox(
+      SILLocation Loc, CanSILBoxType BoxType,
+      std::optional<SILDebugVariable> Var = std::nullopt,
+      HasDynamicLifetime_t hasDynamicLifetime = DoesNotHaveDynamicLifetime,
+      bool reflection = false,
+      UsesMoveableValueDebugInfo_t usesMoveableValueDebugInfo =
+          DoesNotUseMoveableValueDebugInfo,
+      bool skipVarDeclAssert = false,
+      HasPointerEscape_t hasPointerEscape = DoesNotHavePointerEscape,
+      bool inferredImmutable = false);
+
+  /// Helper function that calls \p createAllocBox after constructing a
+  /// SILBoxType for \p fieldType.
+  AllocBoxInst *createAllocBox(
+      SILLocation loc, SILType fieldType,
+      std::optional<SILDebugVariable> Var = std::nullopt,
+      HasDynamicLifetime_t hasDynamicLifetime = DoesNotHaveDynamicLifetime,
+      bool reflection = false,
+      UsesMoveableValueDebugInfo_t usesMoveableValueDebugInfo =
+          DoesNotUseMoveableValueDebugInfo,
+      HasPointerEscape_t hasPointerEscape = DoesNotHavePointerEscape,
+      bool inferredImmutable = false) {
+    return createAllocBox(
+        loc, SILBoxType::get(fieldType.getASTType()), Var, hasDynamicLifetime,
+        reflection, usesMoveableValueDebugInfo,
+        /*skipVarDeclAssert*/ false, hasPointerEscape, inferredImmutable);
+  }
+  /// \}
+
   using SILBuilder::createInitExistentialValue;
   ManagedValue
   createInitExistentialValue(SILLocation loc, SILType existentialType,
@@ -87,21 +135,31 @@ public:
                            CanType formalConcreteType, ManagedValue concrete,
                            ArrayRef<ProtocolConformanceRef> conformances);
 
-  using SILBuilder::createPartialApply;
-  ManagedValue createPartialApply(SILLocation loc, SILValue fn,
-                                  SubstitutionMap subs,
-                                  ArrayRef<ManagedValue> args,
-                                  ParameterConvention calleeConvention,
-                                  SILFunctionTypeIsolation resultIsolation =
-                                      SILFunctionTypeIsolation::forUnknown());
-  ManagedValue createPartialApply(SILLocation loc, ManagedValue fn,
-                                  SubstitutionMap subs,
-                                  ArrayRef<ManagedValue> args,
-                                  ParameterConvention calleeConvention,
-                                  SILFunctionTypeIsolation resultIsolation =
-                                      SILFunctionTypeIsolation::forUnknown()) {
-    return createPartialApply(loc, fn.getValue(), subs, args,
-                              calleeConvention, resultIsolation);
+  PartialApplyInst *createPartialApply(
+      SILLocation Loc, SILValue Fn, SubstitutionMap Subs,
+      ArrayRef<SILValue> Args, ParameterConvention CalleeConvention,
+      SILFunctionTypeIsolation ResultIsolation =
+          SILFunctionTypeIsolation::forUnknown(),
+      PartialApplyInst::OnStackKind OnStack =
+          PartialApplyInst::OnStackKind::NotOnStack,
+      StackAllocationIsNested_t IsNested = StackAllocationIsNested,
+      const GenericSpecializationInformation *SpecializationInfo = nullptr,
+      std::optional<ExecutionSemantics> Semantics = std::nullopt);
+
+  ManagedValue createPartialApply(
+      SILLocation loc, SILValue fn, SubstitutionMap subs,
+      ArrayRef<ManagedValue> args, ParameterConvention calleeConvention,
+      SILFunctionTypeIsolation resultIsolation =
+          SILFunctionTypeIsolation::forUnknown(),
+      std::optional<ExecutionSemantics> executionSemantics = std::nullopt);
+  ManagedValue createPartialApply(
+      SILLocation loc, ManagedValue fn, SubstitutionMap subs,
+      ArrayRef<ManagedValue> args, ParameterConvention calleeConvention,
+      SILFunctionTypeIsolation resultIsolation =
+          SILFunctionTypeIsolation::forUnknown(),
+      std::optional<ExecutionSemantics> executionSemantics = std::nullopt) {
+    return createPartialApply(loc, fn.getValue(), subs, args, calleeConvention,
+                              resultIsolation, executionSemantics);
   }
 
   using SILBuilder::createStructExtract;
@@ -255,6 +313,14 @@ public:
   ManagedValue createUncheckedTakeEnumDataAddr(SILLocation loc, ManagedValue operand,
                                                EnumElementDecl *element, SILType ty);
 
+  using SILBuilder::createUncheckedInPlaceEnumDataAddr;
+  ManagedValue createUncheckedInPlaceEnumDataAddr(SILLocation loc, ManagedValue operand,
+                                               EnumElementDecl *element, SILType ty);
+
+  using SILBuilder::createUncheckedEnumDataAddrForTake;
+  ManagedValue createUncheckedEnumDataAddrForTake(SILLocation loc, ManagedValue operand,
+                                                  EnumElementDecl *element, SILType ty);
+
   /// Given the address of a value, load a scalar value from it if the type
   /// is loadable.  Most general routines in SILGen expect to work with
   /// values with the canonical scalar-ness for their type.
@@ -308,11 +374,8 @@ public:
 
   using SILBuilder::createUnconditionalCheckedCast;
   ManagedValue createUnconditionalCheckedCast(
-      SILLocation loc,
-      CheckedCastInstOptions options,
-      ManagedValue op,
-      SILType destLoweredTy,
-      CanType destFormalTy);
+      SILLocation loc, CheckedCastInstOptions options, ManagedValue op,
+      CanType srcFormalTy, SILType destLoweredTy, CanType destFormalTy);
 
   using SILBuilder::createCheckedCastBranch;
   void createCheckedCastBranch(SILLocation loc, bool isExact,
@@ -356,6 +419,10 @@ public:
   ManagedValue createOpenExistentialRef(SILLocation loc, ManagedValue arg,
                                         SILType openedType);
 
+  using SILBuilder::createOpenCOMExistential;
+  ManagedValue createOpenCOMExistential(SILLocation loc, ManagedValue arg,
+                                        SILType openedType);
+
   using SILBuilder::createOpenExistentialValue;
   ManagedValue createOpenExistentialValue(SILLocation loc,
                                           ManagedValue original, SILType type);
@@ -386,9 +453,9 @@ public:
   ManagedValue createManagedFunctionRef(SILLocation loc, SILFunction *f);
 
   using SILBuilder::createConvertFunction;
-  ManagedValue createConvertFunction(SILLocation loc, ManagedValue fn,
-                                     SILType resultTy,
-                                     bool WithoutActuallyEscaping = false);
+  ManagedValue createConvertFunction(
+      SILLocation loc, ManagedValue fn, SILType resultTy,
+      ConvertFunctionInst::Kind kind = ConvertFunctionInst::Kind::Ordinary);
 
   using SILBuilder::createConvertEscapeToNoEscape;
   ManagedValue
@@ -569,6 +636,13 @@ public:
     return ManagedValue::forBorrowedRValue(
         createImplicitActorToOpaqueIsolationCast(loc, mv.getUnmanagedValue()));
   }
+
+  using SILBuilder::createUncheckedOwnership;
+  ManagedValue createUncheckedOwnership(SILLocation loc, ManagedValue base);
+
+private:
+  // In SILGen, emitDebugDescription must be used instead.
+  using SILBuilder::createDebugValue;
 };
 
 } // namespace Lowering

@@ -35,7 +35,6 @@
 #include "swift/AST/Types.h"
 #include "swift/Basic/Assertions.h"
 #include "swift/Basic/Defer.h"
-#include "llvm/Support/Debug.h"
 
 using namespace swift;
 
@@ -90,11 +89,8 @@ bool SubstitutionMap::empty() const {
   return getGenericSignature().isNull();
 }
 
-bool SubstitutionMap::hasAnySubstitutableParams() const {
-  auto genericSig = getGenericSignature();
-  if (!genericSig) return false;
-
-  return !genericSig->areAllParamsConcrete();
+bool SubstitutionMap::isEffectivelyGeneric() const {
+  return getGenericSignature().isEffectivelyGeneric();
 }
 
 RecursiveTypeProperties SubstitutionMap::getRecursiveProperties() const {
@@ -262,6 +258,16 @@ SubstitutionMap::lookupConformance(CanType type, ProtocolDecl *proto) const {
   // from these requirements.
   if (!genericSig->requiresProtocol(type, proto)) {
     Type substType = type.subst(*this);
+
+    // A missing conformance might be satisfied by the replacement type.
+    if (ProtocolConformanceRef::canBeMissing(proto) &&
+        !substType->isTypeParameter() &&
+        !substType->isTypeVariableOrMember()) {
+      if (auto found = swift::lookupConformance(substType, proto,
+                                                /*allowMissing=*/true))
+        return found;
+    }
+
     return ProtocolConformanceRef::forMissingOrInvalid(substType, proto);
   }
 
@@ -416,8 +422,7 @@ OverrideSubsInfo::OverrideSubsInfo(const NominalTypeDecl *baseNominal,
           derivedNominalTy);
     }
 
-    BaseSubMap = derivedNominalTy->getContextSubstitutionMap(
-        baseNominal, genericEnv);
+    BaseSubMap = derivedNominalTy->getContextSubstitutionMap(baseNominal);
 
     BaseSubMap = BaseSubMap.mapReplacementTypesOutOfEnvironment();
   }
@@ -427,19 +432,32 @@ OverrideSubsInfo::OverrideSubsInfo(const NominalTypeDecl *baseNominal,
 }
 
 Type QueryOverrideSubs::operator()(SubstitutableType *type) const {
-  if (auto gp = type->getAs<GenericTypeParamType>()) {
-    if (gp->getDepth() >= info.BaseDepth) {
-      assert(gp->getDepth() == info.BaseDepth);
-      if (info.DerivedParams != nullptr) {
-        return info.DerivedParams->getParams()[gp->getIndex()]
-            ->getDeclaredInterfaceType();
-      }
+  auto *gp = type->castTo<GenericTypeParamType>();
+  if (gp->getDepth() >= info.BaseDepth) {
+    assert(gp->getDepth() == info.BaseDepth);
 
-      return gp->withDepth(gp->getDepth() + info.OrigDepth - info.BaseDepth);
+    Type resultTy;
+    if (info.DerivedParams != nullptr) {
+      resultTy = info.DerivedParams->getParams()[gp->getIndex()]
+          ->getDeclaredInterfaceType();
+    } else {
+      resultTy = gp->withDepth(gp->getDepth() +
+                               info.OrigDepth -
+                               info.BaseDepth);
     }
+
+    if (gp->isParameterPack())
+      return PackType::getSingletonPackExpansion(resultTy);
+    return resultTy;
   }
 
-  return Type(type).subst(info.BaseSubMap);
+  Type origTy;
+  if (gp->isParameterPack())
+    origTy = PackType::getSingletonPackExpansion(gp);
+  else
+    origTy = gp;
+
+  return origTy.subst(info.BaseSubMap);
 }
 
 ProtocolConformanceRef
@@ -447,7 +465,7 @@ LookUpConformanceInOverrideSubs::operator()(InFlightSubstitution &IFS,
                                             Type type,
                                             ProtocolDecl *proto) const {
   if (type->getRootGenericParam()->getDepth() >= info.BaseDepth)
-    return ProtocolConformanceRef::forAbstract(type.subst(IFS), proto);
+    return lookupConformance(type.subst(IFS), proto);
 
   if (auto conformance = info.BaseSubMap.lookupConformance(
         type->getCanonicalType(), proto)) {
@@ -520,6 +538,7 @@ void SubstitutionMap::verify(bool allowInvalid) const {
           !substType->is<ArchetypeType>() &&
           !substType->isTypeVariableOrMember() &&
           !substType->is<PlaceholderType>() &&
+          !substType->is<HoleType>() &&
           !substType->is<ErrorType>()) {
         ABORT([&](auto &out) {
           out << "Unexpected abstract conformance in substitution map:\n";

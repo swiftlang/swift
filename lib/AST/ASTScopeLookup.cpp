@@ -29,10 +29,7 @@
 #include "swift/AST/SourceFile.h"
 #include "swift/AST/Stmt.h"
 #include "swift/AST/TypeRepr.h"
-#include "swift/Basic/STLExtras.h"
 #include "swift/ClangImporter/ClangModule.h"
-#include "swift/Parse/Lexer.h"
-#include "llvm/Support/Compiler.h"
 
 using namespace swift;
 using namespace namelookup;
@@ -409,7 +406,12 @@ bool FunctionBodyScope::lookupLocalsOrMembers(
 
 bool SpecializeAttributeScope::lookupLocalsOrMembers(
     DeclConsumer consumer) const {
-  if (auto *params = whatWasSpecialized->getGenericParams())
+  // For an extension, the generic parameters of every enclosing type, not just
+  // the innermost one, e.g. 'T' and 'U' for 'extension Outer.Inner': its scope
+  // is outside the extended type, so no parent scope provides them.
+  bool isExtension = isa<ExtensionDecl>(whatWasSpecialized);
+  for (auto *params = whatWasSpecialized->getGenericParams(); params;
+       params = isExtension ? params->getOuterParameters() : nullptr)
     for (auto *param : params->getParams())
       if (consumer.consume({param}))
         return true;
@@ -525,33 +527,18 @@ GenericTypeOrExtensionScope::getLookupLimitForDecl() const {
 
 NullablePtr<const ASTScopeImpl>
 NominalTypeScope::getLookupLimitForDecl() const {
-  // If a protocol is (invalidly) nested in a generic context,
-  // do not look in to those outer generic contexts,
-  // as types found there may contain implicitly inferred generic parameters.
-  if (isa<ProtocolDecl>(decl) && decl->getDeclContext()->isGenericContext())
+  if (decl->isUnsupportedNestedProtocol() ||
+      decl->isUnsupportedNestedNominal())
     return getLookupParent();
 
   // Otherwise, nominals can be nested inside anything but a ProtocolDecl.
-  return ancestorWithDeclSatisfying(
-      [&](const Decl *const d) { return isa<ProtocolDecl>(d); });
+  return nullptr;
 }
 
 NullablePtr<const ASTScopeImpl> ExtensionScope::getLookupLimitForDecl() const {
   // Extensions can only be legally nested in a SourceFile,
   // so any other kind of Decl is illegal
   return parentIfNotChildOfTopScope();
-}
-
-NullablePtr<const ASTScopeImpl> ASTScopeImpl::ancestorWithDeclSatisfying(
-    function_ref<bool(const Decl *)> predicate) const {
-  for (NullablePtr<const ASTScopeImpl> s = getParent(); s;
-       s = s.get()->getParent()) {
-    if (Decl *d = s.get()->getDeclIfAny().getPtrOrNull()) {
-      if (predicate(d))
-        return s;
-    }
-  }
-  return nullptr;
 }
 
 #pragma mark isLabeledStmtLookupTerminator implementations
@@ -719,7 +706,7 @@ static CatchNode getCatchNode(const ASTScopeImpl *scope) {
 /// Check whether the given location precedes the start of the catch location
 /// despite being technically within the catch node's source range.
 static bool locationIsPriorToStartOfCatchScope(SourceLoc loc, CatchNode node) {
-  auto closure = node.dyn_cast<ClosureExpr *>();
+  auto closure = dyn_cast<ClosureExpr *>(node);
   if (!closure)
     return false;
 

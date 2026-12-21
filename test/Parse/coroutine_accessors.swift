@@ -4,6 +4,8 @@
 // RUN:     -debug-diagnostic-names
 // RUN: %target-typecheck-verify-swift -verify-ignore-unrelated \
 // RUN:     -verify-additional-prefix disabled- \
+// RUN:     %if parser_astgen %{ -verify-additional-prefix disabledx-astgen- %} \
+// RUN:     %else %{ -verify-additional-prefix disabledx-cparser- %} \
 // RUN:     -debug-diagnostic-names
 
 // REQUIRES: swift_feature_CoroutineAccessors
@@ -50,10 +52,11 @@ var iybr: Int {
   yielding borrow { // expected-disabled-error{{accessor_requires_coroutine_accessors}}
     fatalError()
   }
-  read { // expected-warning{{old_coroutine_accessor}}
-         // expected-error@-1{{duplicate_accessor}}
-         // expected-note@-5{{previous_accessor}}
-         // expected-disabled-error@-3{{accessor_requires_coroutine_accessors}}
+  read { // expected-enabled-warning{{old_coroutine_accessor}}
+         // expected-enabled-error@-1{{duplicate_accessor}}
+         // expected-enabled-note@-5{{previous_accessor}}
+         // expected-disabledx-cparser-error@-3{{expected_accessor_kw}}
+         // expected-disabledx-astgen-error@-4{{unexpected code in variable [bridged_error]}}
     fatalError()
   }
 }
@@ -65,11 +68,12 @@ var iryb: Int {
     // expected-disabled-error@-1{{cannot_find_in_scope}}
     fatalError()
   }
-  yielding borrow { // expected-enabled-error{{duplicate_accessor}}
+  yielding borrow { // expected-enabled-error{{duplicate_accessor}} expected-disabledx-astgen-note {{insert newline [bridged_note]}} expected-disabledx-astgen-note {{insert ';' [bridged_note]}}
       // expected-enabled-note@-5{{previous_accessor}}
       // expected-disabled-error@-2{{cannot_find_in_scope}}
       // expected-disabled-error@-3{{cannot_find_in_scope}}
-      // expected-disabled-error@-4{{statement_same_line_without_semi}}
+      // expected-disabledx-cparser-error@-4{{statement_same_line_without_semi}}
+      // expected-disabledx-astgen-error@-5{{consecutive statements on a line must be separated by newline or ';' [bridged_error]}}
     fatalError()
   }
 }
@@ -93,10 +97,11 @@ var igr: Int {
   get {
     1
   }
-  read { // expected-warning{{old_coroutine_accessor}}
-         // expected-error@-1{{variable cannot provide both a 'yielding borrow' accessor and a getter}}
-         // expected-note@-5{{previous_accessor}}
-         // expected-disabled-error@-3{{'yielding borrow' accessor is only valid when experimental feature coroutine accessors is enabled}}
+  read { // expected-enabled-warning{{old_coroutine_accessor}}
+         // expected-enabled-error@-1{{variable cannot provide both a 'yielding borrow' accessor and a getter}}
+         // expected-enabled-note@-5{{previous_accessor}}
+         // expected-disabledx-cparser-error@-3{{expected_accessor_kw}}
+         // expected-disabledx-astgen-error@-4{{unexpected code in variable [bridged_error]}}
     yield _i
   }
 }
@@ -388,18 +393,19 @@ var ir_rm_m: Int {
 
 // =============================================================================
 // Protocol Requirements
-// Note that `yielding mutate` is not allowed as a protocol requirement
 // =============================================================================
 
 protocol P {
   var goodP: Int { yielding borrow set } //expected-disabled-error{{accessor_requires_coroutine_accessors}}
 
-  var badP: Int { yielding borrow yielding mutate } //expected-disabled-error{{accessor_requires_coroutine_accessors}}
-                                                    //expected-error@-1{{expected 'get', 'yielding borrow', or 'set' in a protocol property}}
+  // enabled: ok
+  // disabled: implicit getter.
+  var alsoGoodP: Int { yielding borrow yielding mutate } //expected-disabled-error{{accessor_requires_coroutine_accessors}}
+                                                    //expected-disabled-error@-1{{accessor_requires_coroutine_accessors}}
 
   subscript(goodS goodS: Int) -> Int { yielding borrow set } //expected-disabled-error{{accessor_requires_coroutine_accessors}}
 
-  subscript(badS badS: Int) -> Int { yielding borrow yielding mutate }  //expected-disabled-error{{accessor_requires_coroutine_accessors}}
-                                                    //expected-error@-1{{expected 'get', 'yielding borrow', or 'set' in a protocol property}}
+  subscript(alsoGoodS alsoGoodS: Int) -> Int { yielding borrow yielding mutate }  //expected-disabled-error{{accessor_requires_coroutine_accessors}}
+                                                    //expected-disabled-error@-1{{accessor_requires_coroutine_accessors}}
 
 }

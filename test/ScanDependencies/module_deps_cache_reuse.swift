@@ -13,6 +13,11 @@
 // RUN: %validate-json %t/deps.json &>/dev/null
 // RUN: %FileCheck %s < %t/deps.json
 
+// Ensure dummy synthetic modules are not serialized into the cache
+// RUN: %llvm-strings %t/cache.moddepcache | %FileCheck %s -check-prefix CHECK-NO-DUMMY
+// CHECK-NO-DUMMY-NOT: -OverlayDependencies
+// CHECK-NO-DUMMY-NOT: -CrossImportOverlays
+
 // REQUIRES: executable_test
 // REQUIRES: objc_interop
 
@@ -37,6 +42,7 @@ import SubE
 
 /// --------Main module
 // CHECK-LABEL: "modulePath": "FooReuse.swiftmodule",
+// CHECK-NEXT: "libraryLevel":
 // CHECK-NEXT: sourceFiles
 // CHECK-NEXT: module_deps_cache_reuse.swift
 // CHECK-NEXT: ],
@@ -96,6 +102,7 @@ import SubE
 /// --------Clang module B
 // CHECK-LABEL: "modulePath": "{{.*}}/B-{{.*}}.pcm",
 
+// CHECK-NEXT: "libraryLevel":
 // CHECK-NEXT: sourceFiles
 // CHECK-DAG: module.modulemap
 // CHECK-DAG: B.h
@@ -107,6 +114,7 @@ import SubE
 
 /// --------Swift module F
 // CHECK-LABEL: "modulePath": "{{.*}}{{/|\\}}F-{{.*}}.swiftmodule",
+// CHECK-NEXT: "libraryLevel":
 // CHECK-NEXT: "sourceFiles": [
 // CHECK-NEXT: ],
 // CHECK-NEXT: "directDependencies": [
@@ -136,7 +144,7 @@ import SubE
 // CHECK: "-target"
 // CHECK: "-module-name"
 // CHECK: "G"
-// CHECK: "-swift-version"
+// CHECK: {{"-language-mode"|"-swift-version"}}
 // CHECK: "5"
 // CHECK: ],
 // CHECK: "contextHash": "{{.*}}",

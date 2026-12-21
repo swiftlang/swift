@@ -24,6 +24,9 @@ class UpdateArguments(RunnerArguments):
     clean: bool
     stash: bool
     cross_repos_pr: Dict[str, str]
+    skip_history: bool
+    skip_tags: bool
+    partial_clone: bool
 
 
 @dataclass

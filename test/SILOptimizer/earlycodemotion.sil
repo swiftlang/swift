@@ -344,12 +344,9 @@ bb3:
 // CHECK-NEXT: function_ref blocker
 // CHECK-NEXT: function_ref @blocker
 // CHECK-NEXT: cond_br
-// CHECK: bb1:
-// CHECK: bb2:
-// CHECK-NEXT: select_enum
+// CHECK-NOT: retain_value
+// CHECK: select_enum
 // CHECK-NEXT: cond_br
-// CHECK: bb3:
-// CHECK-NOT: unchecked_enum_data
 // CHECK-NOT: retain_value
 // CHECK-LABEL: } // end sil function 'sink_ref_count_ops_enum_over_select_enum_2'
 sil @sink_ref_count_ops_enum_over_select_enum_2 : $@convention(thin) (Optional<Builtin.Int32>) -> () {
@@ -357,12 +354,12 @@ bb0(%0 : $Optional<Builtin.Int32>):
   %t = integer_literal $Builtin.Int1, 1
   %f = integer_literal $Builtin.Int1, 0
   %1 = function_ref @blocker : $@convention(thin) () -> ()
-  cond_br undef, bb1, bb2
+  cond_br undef, bb1, bb5
 
 bb1:
   retain_value %0 : $Optional<Builtin.Int32>
   %100 = select_enum %0 : $Optional<Builtin.Int32>, case #Optional.some!enumelt: %t, case #Optional.none!enumelt: %f : $Builtin.Int1
-  cond_br %100, bb2, bb3
+  cond_br %100, bb6, bb3
 
 bb2:
   br bb4
@@ -373,6 +370,12 @@ bb3:
 bb4:
   %2 = tuple()
   return %2 : $()
+
+bb5:
+  br bb2
+
+bb6:
+  br bb2
 }
 
 // CHECK-LABEL: sil @sink_ref_count_ops_enum_over_select_enum_3 : $@convention(thin) (Optional<Builtin.Int32>) -> () {
@@ -382,11 +385,9 @@ bb4:
 // CHECK-NEXT: function_ref blocker
 // CHECK-NEXT: function_ref @blocker
 // CHECK-NEXT: cond_br
-// CHECK: bb2:
 // CHECK-NOT: retain_value
-// CHECK-NEXT: select_enum
+// CHECK: select_enum
 // CHECK-NEXT: cond_br
-// CHECK-NOT: unchecked_enum_data
 // CHECK-NOT: retain_value
 // CHECK-LABEL: } // end sil function 'sink_ref_count_ops_enum_over_select_enum_3'
 sil @sink_ref_count_ops_enum_over_select_enum_3 : $@convention(thin) (Optional<Builtin.Int32>) -> () {
@@ -394,12 +395,12 @@ bb0(%0 : $Optional<Builtin.Int32>):
   %t = integer_literal $Builtin.Int1, 1
   %f = integer_literal $Builtin.Int1, 0
   %1 = function_ref @blocker : $@convention(thin) () -> ()
-  cond_br undef, bb1, bb3
+  cond_br undef, bb1, bb5
 
 bb1:
   retain_value %0 : $Optional<Builtin.Int32>
   %100 = select_enum %0 : $Optional<Builtin.Int32>, case #Optional.some!enumelt: %t, case #Optional.none!enumelt: %f : $Builtin.Int1
-  cond_br %100, bb2, bb3
+  cond_br %100, bb2, bb6
 
 bb2:
   br bb4
@@ -410,6 +411,12 @@ bb3:
 bb4:
   %2 = tuple()
   return %2 : $()
+
+bb5:
+  br bb3
+
+bb6:
+  br bb3
 }
 
 // CHECK-LABEL: sil @sink_ref_count_ops_enum_over_select_enum_4 : $@convention(thin) (Optional<Builtin.NativeObject>, Optional<Builtin.NativeObject>) -> Optional<Builtin.NativeObject> {
@@ -814,7 +821,7 @@ bb3:
 // CHECK-LABEL: sil @enum_simplification_test8 : $@convention(thin) (Optional<Builtin.NativeObject>) -> () {
 // CHECK: bb0([[INPUT:%[0-9]+]] : $Optional<Builtin.NativeObject>):
 // CHECK-NOT: retain_value [[INPUT]]
-// CHECK: bb2:
+// CHECK: bb1:
 // CHECK-NEXT: [[PAYLOAD:%[0-9]+]] = unchecked_enum_data [[INPUT]]
 // CHECK-NOT: strong_retain
 // CHECK-NOT: retain_value
@@ -822,11 +829,11 @@ bb3:
 // CHECK: retain_value [[INPUT]]
 sil @enum_simplification_test8 : $@convention(thin) (Optional<Builtin.NativeObject>) -> () {
 bb0(%0 : $Optional<Builtin.NativeObject>):
-  cond_br undef, bb1, bb2
+  cond_br undef, bb1, bb5
 
 bb1:
   %1 = unchecked_enum_data %0 : $Optional<Builtin.NativeObject>, #Optional.some!enumelt
-  cond_br undef, bb2, bb3
+  cond_br undef, bb6, bb3
 
 bb2:
   retain_value %0 : $Optional<Builtin.NativeObject>
@@ -840,6 +847,12 @@ bb4:
   retain_value %0 : $Optional<Builtin.NativeObject>
   %9999 = tuple()
   return %9999 : $()
+
+bb5:
+  br bb2
+
+bb6:
+  br bb2
 }
 
 // CHECK-LABEL: sil @enum_simplification_test9 : $@convention(thin) (Optional<Builtin.NativeObject>) -> () {
@@ -922,7 +935,7 @@ bb1:
 // Single BB Loop
 bb2:
   retain_value %0 : $Optional<Builtin.NativeObject>
-  cond_br undef, bb2, bb9999
+  cond_br undef, bb10, bb11
 
 bb3:
   br bb4
@@ -935,12 +948,24 @@ bb4:
 
 bb5:
   retain_value %0 : $Optional<Builtin.NativeObject>
-  cond_br undef, bb4, bb9999
+  cond_br undef, bb12, bb13
 
 bb9999:
   retain_value %0 : $Optional<Builtin.NativeObject>
   %9999 = tuple()
   return %9999 : $()
+
+bb10:
+  br bb2
+
+bb11:
+  br bb9999
+
+bb12:
+  br bb4
+
+bb13:
+  br bb9999
 }
 
 // Make sure we don't propagate state out of loops.
@@ -960,7 +985,7 @@ bb2:
 
 bb3:
   retain_value %0 : $Optional<Builtin.NativeObject>
-  cond_br undef, bb3, bb4
+  cond_br undef, bb6, bb4
 
 bb4:
   br bb5
@@ -969,6 +994,9 @@ bb5:
   retain_value %0 : $Optional<Builtin.NativeObject>
   %9999 = tuple()
   return %9999 : $()
+
+bb6:
+  br bb3
 }
 
 // CHECK-LABEL: sil @enum_simplification_test14 : $@convention(thin) (Either) -> () {
@@ -1418,18 +1446,21 @@ bb2(%4 : $X):
 //CHECK-LABEL: @cond_branch0
 sil @cond_branch0: $@convention(thin) (@owned X) -> Int {
 bb0(%0 : $X):
-  cond_br undef, bb1(%0 : $X), bb2(%0 : $X)
+  cond_br undef, bb4, bb1
 
-bb1(%1 : $X):
+bb4:
+  br bb2(%0 : $X)
+
+bb1:
   //CHECK: strong_release %0
-  strong_release %1 : $X
-  br bb2(%1 : $X)
+  strong_release %0 : $X
+  br bb2(%0 : $X)
 
 bb2(%4 : $X):
   br bb3(%4 : $X)
 
 bb3(%6 : $X):
-  //CHECK: strong_release %6
+  //CHECK: strong_release %5
   strong_release %6 : $X
   br bb3(%6 : $X)
 }
@@ -1631,4 +1662,137 @@ bb8(%result : $Optional<Klass>):
 bb9:
   %9999 = tuple()
   return %9999 : $()
+}
+
+sil @mutate_int : $@convention(thin) (@inout Int) -> ()
+
+// rdar://189007197 (https://github.com/swiftlang/swift/issues/92848)
+// The apply writes %1 through its @inout argument, so it must not be sunk
+// past the loads of %1 that feed the successor's block argument.
+//
+// CHECK-LABEL: sil @dont_sink_inout_apply_past_load :
+// CHECK:         [[S:%[0-9]+]] = alloc_stack $Int
+// CHECK:         [[F:%[0-9]+]] = function_ref @mutate_int
+// CHECK:       bb1:
+// CHECK-NEXT:    apply [[F]]([[S]])
+// CHECK-NEXT:    load [[S]]
+// CHECK:       bb2:
+// CHECK-NEXT:    apply [[F]]([[S]])
+// CHECK-NEXT:    load [[S]]
+// CHECK:       bb3([[R:%[0-9]+]] : $Int):
+// CHECK-NOT:     apply
+// CHECK:         return [[R]]
+// CHECK:       } // end sil function 'dont_sink_inout_apply_past_load'
+sil @dont_sink_inout_apply_past_load : $@convention(thin) (Builtin.Int1, Int) -> Int {
+bb0(%0 : $Builtin.Int1, %v : $Int):
+  %1 = alloc_stack $Int
+  store %v to %1 : $*Int
+  %f = function_ref @mutate_int : $@convention(thin) (@inout Int) -> ()
+  cond_br %0, bb1, bb2
+
+bb1:
+  %a1 = apply %f(%1) : $@convention(thin) (@inout Int) -> ()
+  %l1 = load %1 : $*Int
+  br bb3(%l1 : $Int)
+
+bb2:
+  %a2 = apply %f(%1) : $@convention(thin) (@inout Int) -> ()
+  %l2 = load %1 : $*Int
+  br bb3(%l2 : $Int)
+
+bb3(%r : $Int):
+  dealloc_stack %1 : $*Int
+  return %r : $Int
+}
+
+enum SinkTestEnum {
+  case a
+  case b
+}
+
+sil @mutate_sink_test_enum : $@convention(thin) (@inout SinkTestEnum) -> ()
+
+// Same as dont_sink_inout_apply_past_load, but the skipped reader is not a
+// load: select_enum_addr reads the enum through its address operand.
+//
+// CHECK-LABEL: sil @dont_sink_inout_apply_past_select_enum_addr :
+// CHECK:         [[S:%[0-9]+]] = alloc_stack $SinkTestEnum
+// CHECK:         [[F:%[0-9]+]] = function_ref @mutate_sink_test_enum
+// CHECK:       bb1:
+// CHECK-NEXT:    apply [[F]]([[S]])
+// CHECK-NEXT:    select_enum_addr [[S]]
+// CHECK:       bb2:
+// CHECK-NEXT:    apply [[F]]([[S]])
+// CHECK-NEXT:    select_enum_addr [[S]]
+// CHECK:       bb3({{%[0-9]+}} : $Builtin.Int1):
+// CHECK-NOT:     apply
+// CHECK:       } // end sil function 'dont_sink_inout_apply_past_select_enum_addr'
+sil @dont_sink_inout_apply_past_select_enum_addr : $@convention(thin) (Builtin.Int1, SinkTestEnum) -> Builtin.Int1 {
+bb0(%0 : $Builtin.Int1, %v : $SinkTestEnum):
+  %1 = alloc_stack $SinkTestEnum
+  store %v to %1 : $*SinkTestEnum
+  %t = integer_literal $Builtin.Int1, -1
+  %f0 = integer_literal $Builtin.Int1, 0
+  %f = function_ref @mutate_sink_test_enum : $@convention(thin) (@inout SinkTestEnum) -> ()
+  cond_br %0, bb1, bb2
+
+bb1:
+  %a1 = apply %f(%1) : $@convention(thin) (@inout SinkTestEnum) -> ()
+  %s1 = select_enum_addr %1 : $*SinkTestEnum, case #SinkTestEnum.a!enumelt: %t, default %f0 : $Builtin.Int1
+  br bb3(%s1 : $Builtin.Int1)
+
+bb2:
+  %a2 = apply %f(%1) : $@convention(thin) (@inout SinkTestEnum) -> ()
+  %s2 = select_enum_addr %1 : $*SinkTestEnum, case #SinkTestEnum.a!enumelt: %t, default %f0 : $Builtin.Int1
+  br bb3(%s2 : $Builtin.Int1)
+
+bb3(%r : $Builtin.Int1):
+  dealloc_stack %1 : $*SinkTestEnum
+  return %r : $Builtin.Int1
+}
+
+struct Pair<let x: Int, let y: Int> {}
+
+// rdar://193164092
+// CHECK-LABEL: sil @dont_sink_different_type_values :
+// CHECK:       bb1:
+// CHECK-NEXT:    type_value $Int for x
+// CHECK:       bb2:
+// CHECK-NEXT:    type_value $Int for y
+// CHECK:       } // end sil function 'dont_sink_different_type_values'
+sil @dont_sink_different_type_values : $@convention(thin) <let x : Int, let y : Int> (Builtin.Int1, Pair<x, y>) -> Int {
+bb0(%0 : $Builtin.Int1, %1 : $Pair<x, y>):
+  cond_br %0, bb1, bb2
+
+bb1:
+  %2 = type_value $Int for x
+  br bb3(%2 : $Int)
+
+bb2:
+  %3 = type_value $Int for y
+  br bb3(%3 : $Int)
+
+bb3(%4 : $Int):
+  return %4 : $Int
+}
+
+// CHECK-LABEL: sil @sink_same_type_values :
+// CHECK:       bb3({{.*}}):
+// CHECK-NEXT:    [[V:%.*]] = type_value $Int for x
+// CHECK-NEXT:    return [[V]]
+// CHECK:       } // end sil function 'sink_same_type_values'
+sil @sink_same_type_values : $@convention(thin) <let x : Int, let y : Int> (Builtin.Int1, Pair<x, y>) -> Int {
+bb0(%0 : $Builtin.Int1, %1 : $Pair<x, y>):
+  cond_br %0, bb1, bb2
+
+bb1:
+  %2 = type_value $Int for x
+  br bb3(%2 : $Int)
+
+bb2:
+  %3 = type_value $Int for x
+  br bb3(%3 : $Int)
+
+bb3(%4 : $Int):
+  return %4 : $Int
 }

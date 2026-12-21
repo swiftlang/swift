@@ -12,6 +12,7 @@
 
 #include "ArgumentScope.h"
 #include "ArgumentSource.h"
+#include "CallEmission.h"
 #include "Callee.h"
 #include "Conversion.h"
 #include "ExecutorBreadcrumb.h"
@@ -20,15 +21,19 @@
 #include "LValue.h"
 #include "RValue.h"
 #include "ResultPlan.h"
+#include "SILGenFunction.h"
 #include "Scope.h"
 #include "SpecializedEmitter.h"
 #include "StorageRefResult.h"
 #include "Varargs.h"
 #include "swift/AST/ASTContext.h"
+#include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/ConformanceLookup.h"
+#include "swift/AST/Decl.h"
 #include "swift/AST/DiagnosticsSIL.h"
 #include "swift/AST/DistributedDecl.h"
 #include "swift/AST/Effects.h"
+#include "swift/AST/Evaluator.h"
 #include "swift/AST/Expr.h"
 #include "swift/AST/ForeignAsyncConvention.h"
 #include "swift/AST/ForeignErrorConvention.h"
@@ -37,20 +42,20 @@
 #include "swift/AST/Module.h"
 #include "swift/AST/ModuleLoader.h"
 #include "swift/AST/ParameterList.h"
+#include "swift/AST/PrettyStackTrace.h"
 #include "swift/AST/SubstitutionMap.h"
 #include "swift/Basic/Assertions.h"
 #include "swift/Basic/ExternalUnion.h"
 #include "swift/Basic/Range.h"
-#include "swift/Basic/STLExtras.h"
 #include "swift/Basic/SourceManager.h"
 #include "swift/Basic/Unicode.h"
+#include "swift/ClangImporter/ClangImporter.h"
 #include "swift/SIL/AbstractionPatternGenerators.h"
 #include "swift/SIL/InstructionUtils.h"
 #include "swift/SIL/PrettyStackTrace.h"
 #include "swift/SIL/SILArgument.h"
 #include "clang/AST/DeclCXX.h"
 #include "clang/AST/DeclObjC.h"
-#include "llvm/Support/Compiler.h"
 
 using namespace swift;
 using namespace Lowering;
@@ -161,7 +166,8 @@ getPartialApplyOfDynamicMethodFormalType(SILGenModule &SGM, SILDeclRef member,
   auto extInfo = completeMethodTy->getExtInfo()
                    .withRepresentation(FunctionTypeRepresentation::Swift);
 
-  auto fnType = CanFunctionType::get(params, resultType, extInfo);
+  auto fnType = CanFunctionType::get(params, completeMethodTy.getYields(),
+                                     resultType, extInfo);
   return fnType;
 }
 
@@ -193,7 +199,11 @@ static bool canUseStaticDispatch(SILGenFunction &SGF,
   if (constant.kind == SILDeclRef::Kind::Initializer
       && !constant.isForeign)
     return true;
-  
+
+  // So are C++ constructors that initialize a foreign reference type.
+  if (constant.isCXXForeignReferenceInitializer())
+    return true;
+
   // Extension methods currently must be statically dispatched, unless they're
   // @objc or dynamic.
   if (isa<ExtensionDecl>(funcDecl->getDeclContext()) && !constant.isForeign)
@@ -310,550 +320,182 @@ static void convertOwnershipConventionsGivenParamInfos(
                   });
 }
 
-//===----------------------------------------------------------------------===//
-//                                   Callee
-//===----------------------------------------------------------------------===//
+ManagedValue Callee::getFnValue(SILGenFunction &SGF,
+                                std::optional<ManagedValue> borrowedSelf) const & {
+  std::optional<SILDeclRef> constant = std::nullopt;
 
-namespace {
+  if (Constant)
+    constant = Constant;
 
-/// Abstractly represents a callee, which may be a constant or function value,
-/// and knows how to perform dynamic dispatch and reference the appropriate
-/// entry point at any valid uncurry level.
-class Callee {
-public:
-  enum class Kind {
-    /// An indirect function value.
-    IndirectValue,
-
-    /// A direct standalone function call, referenceable by a FunctionRefInst.
-    StandaloneFunction,
-
-    /// A direct standalone function call, referenceable by a
-    /// PreviousDynamicFunctionRefInst.
-    StandaloneFunctionDynamicallyReplaceableImpl,
-
-    /// Enum case constructor call.
-    EnumElement,
-
-    /// A method call using class method dispatch.
-    ClassMethod,
-
-    /// A method call using super method dispatch.
-    SuperMethod,
-
-    /// A method call using protocol witness table dispatch.
-    WitnessMethod,
-
-    /// A method call using dynamic lookup.
-    DynamicMethod,
-  };
-
-  Kind kind;
-
-  // Move, don't copy.
-  Callee(const Callee &) = delete;
-  Callee &operator=(const Callee &) = delete;
-
-private:
-  /// An IndirectValue callee represents something like a swift closure or a c
-  /// function pointer where we have /no/ information at all on what the callee
-  /// is. This contrasts with a class method, where we may not know the exact
-  /// method that is being called, but we have some information from the type
-  /// system that we have an actual method.
-  ///
-  /// *NOTE* This will never be non-null if Constant is non-null.
-  ManagedValue IndirectValue;
-
-  /// If we are trying to call a specific method or function, this field is set
-  /// to the decl ref information for that callee.
-  ///
-  /// *NOTE* This should never be non-null if IndirectValue is non-null.
-  SILDeclRef Constant;
-
-  /// The abstraction pattern of the callee.
-  AbstractionPattern OrigFormalInterfaceType;
-
-  /// The callee's formal type with substitutions applied.
-  CanFunctionType SubstFormalInterfaceType;
-
-  /// The substitutions applied to OrigFormalInterfaceType to produce
-  /// SubstFormalInterfaceType, substituted into the current type expansion
-  /// context.
-  SubstitutionMap Substitutions;
-
-  /// The list of values captured by our callee.
-  std::optional<SmallVector<ManagedValue, 2>> Captures;
-
-  // The pointer back to the AST node that produced the callee.
-  SILLocation Loc;
-
-  static CanFunctionType
-  getSubstFormalInterfaceType(CanAnyFunctionType substFormalType,
-                              SubstitutionMap subs) {
-    if (auto *gft = substFormalType->getAs<GenericFunctionType>()) {
-      return cast<FunctionType>(
-        gft->substGenericArgs(subs)
-          ->getCanonicalType());
-    }
-
-    return cast<FunctionType>(substFormalType);
+  switch (kind) {
+  case Kind::IndirectValue:
+    assert(Substitutions.empty());
+    return IndirectValue;
+  case Kind::EnumElement:
+  case Kind::StandaloneFunction: {
+    auto constantInfo =
+        SGF.getConstantInfo(SGF.getTypeExpansionContext(), *constant);
+    SILValue ref = SGF.emitGlobalFunctionRef(Loc, *constant, constantInfo);
+    return ManagedValue::forObjectRValueWithoutOwnership(ref);
   }
-
-  /// Constructor for Callee::forIndirect.
-  Callee(ManagedValue indirectValue,
-         AbstractionPattern origFormalType,
-         CanFunctionType substFormalType,
-         SILLocation l)
-    : kind(Kind::IndirectValue),
-      IndirectValue(indirectValue),
-      OrigFormalInterfaceType(origFormalType),
-      SubstFormalInterfaceType(substFormalType),
-      Loc(l)
-  {}
-
-  /// Constructor for Callee::forDirect.
-  Callee(SILGenFunction &SGF, SILDeclRef standaloneFunction,
-         AbstractionPattern origFormalType, CanAnyFunctionType substFormalType,
-         SubstitutionMap subs, SubstitutionMap formalSubs, SILLocation l,
-         bool callDynamicallyReplaceableImpl = false)
-      : kind(callDynamicallyReplaceableImpl
-                 ? Kind::StandaloneFunctionDynamicallyReplaceableImpl
-                 : Kind::StandaloneFunction),
-        Constant(standaloneFunction),
-        OrigFormalInterfaceType(origFormalType.withSubstitutions(subs)),
-        SubstFormalInterfaceType(
-            getSubstFormalInterfaceType(substFormalType, formalSubs)),
-        Substitutions(subs), Loc(l) {}
-
-  /// Constructor called by all for* factory methods except forDirect and
-  /// forIndirect.
-  Callee(Kind methodKind, SILGenFunction &SGF, SILDeclRef methodName,
-         AbstractionPattern origFormalType, CanAnyFunctionType substFormalType,
-         SubstitutionMap subs, SILLocation l)
-      : kind(methodKind), Constant(methodName),
-        // FIXME: use .withSubstitutions(subs) here when we figure out how
-        // to provide the right substitutions for overrides
-        OrigFormalInterfaceType(origFormalType),
-        SubstFormalInterfaceType(
-            getSubstFormalInterfaceType(substFormalType, subs)),
-        Substitutions(subs), Loc(l) {}
-
-public:
-
-  static Callee forIndirect(ManagedValue indirectValue,
-                            AbstractionPattern origFormalType,
-                            CanFunctionType substFormalType,
-                            SILLocation l) {
-    return Callee(indirectValue, origFormalType, substFormalType, l);
+  case Kind::StandaloneFunctionDynamicallyReplaceableImpl: {
+    auto constantInfo =
+        SGF.getConstantInfo(SGF.getTypeExpansionContext(), *constant);
+    SILValue ref =
+        SGF.emitGlobalFunctionRef(Loc, *constant, constantInfo, true);
+    return ManagedValue::forObjectRValueWithoutOwnership(ref);
   }
-  static Callee forDirect(SILGenFunction &SGF, SILDeclRef c,
-                          SubstitutionMap subs,
-                          SILLocation l,
-                          bool callPreviousDynamicReplaceableImpl = false) {
-    auto &ci = SGF.getConstantInfo(SGF.getTypeExpansionContext(), c);
-    return Callee(
-        SGF, c, ci.FormalPattern, ci.FormalType,
-        substOpaqueTypesWithUnderlyingTypes(subs, SGF.getTypeExpansionContext()),
-        subs,
-        l,
-        callPreviousDynamicReplaceableImpl);
-  }
+  case Kind::ClassMethod: {
+    auto methodTy = SGF.SGM.Types.getConstantOverrideType(
+        SGF.getTypeExpansionContext(), *constant);
 
-  static Callee forEnumElement(SILGenFunction &SGF, SILDeclRef c,
-                               SubstitutionMap subs,
-                               SILLocation l) {
-    assert(isa<EnumElementDecl>(c.getDecl()));
-    auto &ci = SGF.getConstantInfo(SGF.getTypeExpansionContext(), c);
-    return Callee(
-        Kind::EnumElement, SGF, c, ci.FormalPattern, ci.FormalType,
-        substOpaqueTypesWithUnderlyingTypes(subs, SGF.getTypeExpansionContext()), l);
-  }
-  static Callee forClassMethod(SILGenFunction &SGF,
-                               SILDeclRef c, SubstitutionMap subs,
-                               SILLocation l) {
-    auto base = c.getOverriddenVTableEntry();
-    auto &baseCI = SGF.getConstantInfo(SGF.getTypeExpansionContext(), base);
-    auto &derivedCI = SGF.getConstantInfo(SGF.getTypeExpansionContext(), c);
-    subs = substOpaqueTypesWithUnderlyingTypes(subs, SGF.getTypeExpansionContext());
+    // Otherwise, do the dynamic dispatch inline.
+    ArgumentScope S(SGF, Loc);
 
-    // We use an orig function type based on the overridden vtable entry, but
-    // the substitutions we have are for the current function.  To get subs
-    // that will work on the overridden entry, we need to construct the
-    // override substitutions.
-    auto origFunctionType = baseCI.FormalPattern;
-    if (base.getDecl() == c.getDecl()) {
-      origFunctionType = origFunctionType.withSubstitutions(subs);
+    SILValue methodVal;
+    if (!constant->isForeign) {
+      methodVal = SGF.emitClassMethodRef(
+          Loc, borrowedSelf->getValue(), *constant, methodTy);
     } else {
-      auto derivedCDR = ConcreteDeclRef(c.getDecl(), subs);
-      auto baseCDR = derivedCDR.getOverriddenDecl(base.getDecl());
-      origFunctionType =
-        origFunctionType.withSubstitutions(baseCDR.getSubstitutions());
-    }
-
-    return Callee(
-        Kind::ClassMethod, SGF, c, origFunctionType, derivedCI.FormalType,
-        subs, l);
-  }
-  static Callee forSuperMethod(SILGenFunction &SGF,
-                               SILDeclRef c, SubstitutionMap subs,
-                               SILLocation l) {
-    auto &ci = SGF.getConstantInfo(SGF.getTypeExpansionContext(), c);
-    subs = substOpaqueTypesWithUnderlyingTypes(subs, SGF.getTypeExpansionContext());
-    auto origFunctionType = ci.FormalPattern.withSubstitutions(subs);
-    return Callee(
-        Kind::SuperMethod, SGF, c, origFunctionType, ci.FormalType, subs, l);
-  }
-  static Callee forWitnessMethod(SILGenFunction &SGF,
-                                 CanType protocolSelfType,
-                                 SILDeclRef c,
-                                 SubstitutionMap subs,
-                                 SILLocation l) {
-    // Find a witness that has an entry in the witness table.
-    if (!c.requiresNewWitnessTableEntry()) {
-      // Retrieve the constant that has an entry in the witness table.
-      auto original = cast<AbstractFunctionDecl>(c.getDecl());
-      c = c.getOverriddenWitnessTableEntry();
-      c = c.asForeign(c.getDecl()->isObjC());
-      auto overridden = cast<AbstractFunctionDecl>(c.getDecl());
-
-      // Substitute the 'Self' type of the base protocol.
-      subs = SILGenModule::mapSubstitutionsForWitnessOverride(original,
-                                                              overridden,
-                                                              subs);
-    }
-
-    auto &ci = SGF.getConstantInfo(SGF.getTypeExpansionContext(), c);
-    return Callee(
-        Kind::WitnessMethod, SGF, c,
-        ci.FormalPattern.withSubstitutions(subs), ci.FormalType,
-        substOpaqueTypesWithUnderlyingTypes(subs, SGF.getTypeExpansionContext()), l);
-  }
-  static Callee forDynamic(SILGenFunction &SGF,
-                           SILDeclRef c, SubstitutionMap constantSubs,
-                           CanAnyFunctionType substFormalType,
-                           SubstitutionMap subs, SILLocation l) {
-    auto &ci = SGF.getConstantInfo(SGF.getTypeExpansionContext(), c);
-    AbstractionPattern origFormalType = ci.FormalPattern;
-
-    // Replace the original self type with the partially-applied subst type.
-    auto origFormalFnType = cast<AnyFunctionType>(origFormalType.getType());
-    if (auto genericFnType = dyn_cast<GenericFunctionType>(origFormalFnType)) {
-      // If we have a generic function type, substitute it.  This is normally
-      // a huge no-no, but the partial-application hacks we're doing here
-      // really kindof mandate it, and it works out because we're always using
-      // a foreign function.  If/when we support native dynamic functions,
-      // this will stop working and we will need a completely different
-      // approach.
-      origFormalFnType =
-        cast<FunctionType>(genericFnType->substGenericArgs(constantSubs)
-                                        ->getCanonicalType());
-    }
-    origFormalType.rewriteType(CanGenericSignature(), origFormalFnType);
-
-    return Callee(
-        Kind::DynamicMethod, SGF, c, origFormalType, substFormalType,
-        substOpaqueTypesWithUnderlyingTypes(subs, SGF.getTypeExpansionContext()), l);
-  }
-
-  static Callee formCallee(SILGenFunction &SGF, AbstractFunctionDecl *decl,
-                           CanType protocolSelfType, SILDeclRef declRef,
-                           SubstitutionMap subs, SILLocation loc) {
-    if (isa<ProtocolDecl>(decl->getDeclContext())) {
-      return Callee::forWitnessMethod(SGF, protocolSelfType, declRef, subs,
-                                      loc);
-    } else if (getMethodDispatch(decl) == MethodDispatch::Class) {
-      return Callee::forClassMethod(SGF, declRef, subs, loc);
-    } else {
-      return Callee::forDirect(SGF, declRef, subs, loc);
-    }
-  }
-
-  Callee(Callee &&) = default;
-  Callee &operator=(Callee &&) = default;
-
-  void setCaptures(SmallVectorImpl<ManagedValue> &&captures) {
-    Captures = std::move(captures);
-  }
-  
-  ArrayRef<ManagedValue> getCaptures() const {
-    if (Captures)
-      return *Captures;
-    return {};
-  }
-  
-  bool hasCaptures() const {
-    return Captures.has_value();
-  }
-
-  AbstractionPattern getOrigFormalType() const {
-    return OrigFormalInterfaceType;
-  }
-
-  CanFunctionType getSubstFormalType() const {
-    return SubstFormalInterfaceType;
-  }
-
-  bool requiresSelfValueForDispatch() const {
-    switch (kind) {
-    case Kind::IndirectValue:
-    case Kind::StandaloneFunction:
-    case Kind::StandaloneFunctionDynamicallyReplaceableImpl:
-    case Kind::EnumElement:
-      return false;
-    case Kind::WitnessMethod:
-      if (Constant.isForeign)
-        return true;
-      return false;
-    case Kind::ClassMethod:
-    case Kind::SuperMethod:
-    case Kind::DynamicMethod:
-      return true;
-    }
-
-    llvm_unreachable("Unhandled Kind in switch.");
-  }
-
-  EnumElementDecl *getEnumElementDecl() {
-    assert(kind == Kind::EnumElement);
-    return cast<EnumElementDecl>(Constant.getDecl());
-  }
-
-  ValueDecl *getDecl() {
-    return Constant.getDecl();
-  }
-
-  CalleeTypeInfo createCalleeTypeInfo(SILGenFunction &SGF,
-                                      std::optional<SILDeclRef> constant,
-                                      SILType formalFnType) const & {
-    CalleeTypeInfo result;
-
-    result.substFnType =
-        formalFnType.castTo<SILFunctionType>()->substGenericArgs(
-            SGF.SGM.M, Substitutions, SGF.getTypeExpansionContext());
-
-    if (!constant || !constant->isForeign)
-      return result;
-
-    auto func = cast<AbstractFunctionDecl>(constant->getDecl());
-    result.foreign = ForeignInfo{
-        func->getImportAsMemberStatus(),
-        func->getForeignErrorConvention(),
-        func->getForeignAsyncConvention(),
-    };
-
-    // Remove the metatype "self" parameter by making this a static member.
-    if (isa_and_nonnull<clang::CXXConstructorDecl>(
-            constant->getDecl()->getClangDecl()))
-      result.foreign.self.setStatic();
-
-    return result;
-  }
-
-  ManagedValue getFnValue(SILGenFunction &SGF,
-                          std::optional<ManagedValue> borrowedSelf) const & {
-    std::optional<SILDeclRef> constant = std::nullopt;
-
-    if (Constant)
-      constant = Constant;
-
-    switch (kind) {
-    case Kind::IndirectValue:
-      assert(Substitutions.empty());
-      return IndirectValue;
-    case Kind::EnumElement:
-    case Kind::StandaloneFunction: {
-      auto constantInfo =
-          SGF.getConstantInfo(SGF.getTypeExpansionContext(), *constant);
-      SILValue ref = SGF.emitGlobalFunctionRef(Loc, *constant, constantInfo);
-      return ManagedValue::forObjectRValueWithoutOwnership(ref);
-    }
-    case Kind::StandaloneFunctionDynamicallyReplaceableImpl: {
-      auto constantInfo =
-          SGF.getConstantInfo(SGF.getTypeExpansionContext(), *constant);
-      SILValue ref =
-          SGF.emitGlobalFunctionRef(Loc, *constant, constantInfo, true);
-      return ManagedValue::forObjectRValueWithoutOwnership(ref);
-    }
-    case Kind::ClassMethod: {
-      auto methodTy = SGF.SGM.Types.getConstantOverrideType(
-          SGF.getTypeExpansionContext(), *constant);
-
-      // Otherwise, do the dynamic dispatch inline.
-      ArgumentScope S(SGF, Loc);
-
-      SILValue methodVal;
-      if (!constant->isForeign) {
-        methodVal = SGF.emitClassMethodRef(
-            Loc, borrowedSelf->getValue(), *constant, methodTy);
-      } else {
-        methodVal = SGF.B.createObjCMethod(
-            Loc, borrowedSelf->getValue(), *constant,
-            SILType::getPrimitiveObjectType(methodTy));
-      }
-      S.pop();
-      return ManagedValue::forObjectRValueWithoutOwnership(methodVal);
-    }
-    case Kind::SuperMethod: {
-      ArgumentScope S(SGF, Loc);
-      ManagedValue castValue = borrowedCastToOriginalSelfType(
-        SGF, Loc, *borrowedSelf);
-
-      auto base = constant->getOverriddenVTableEntry();
-      auto constantInfo = SGF.SGM.Types.getConstantOverrideInfo(
-          SGF.getTypeExpansionContext(), *constant, base);
-
-      ManagedValue fn;
-      if (!constant->isForeign) {
-        fn = SGF.B.createSuperMethod(Loc, castValue, *constant,
-                                     constantInfo.getSILType());
-      } else {
-        fn = SGF.B.createObjCSuperMethod(Loc, castValue, *constant,
-                                         constantInfo.getSILType());
-      }
-      S.pop();
-      return fn;
-    }
-    case Kind::WitnessMethod: {
-      if (auto func = constant->getFuncDecl()) {
-        if (SGF.shouldReplaceConstantForApplyWithDistributedThunk(func)) {
-          auto thunk = func->getDistributedThunk();
-          constant = SILDeclRef(thunk).asDistributed();
-        }
-      }
-
-      auto constantInfo =
-          SGF.getConstantInfo(SGF.getTypeExpansionContext(), *constant);
-
-      // TODO:  substOpaqueTypesWithUnderlyingTypes ...
-      auto proto = cast<ProtocolDecl>(Constant.getDecl()->getDeclContext());
-      auto selfType = proto->getSelfInterfaceType()->getCanonicalType();
-      auto lookupType = selfType.subst(Substitutions)->getCanonicalType();
-      auto conformance = Substitutions.lookupConformance(selfType, proto);
-
-      ArgumentScope S(SGF, Loc);
-
-      SILValue fn;
-      if (!constant->isForeign) {
-        fn = SGF.B.createWitnessMethod(
-          Loc, lookupType, conformance, *constant,
-          constantInfo.getSILType());
-      } else {
-        fn = SGF.B.createObjCMethod(Loc, borrowedSelf->getValue(),
-                                    *constant, constantInfo.getSILType());
-      }
-      S.pop();
-      return ManagedValue::forObjectRValueWithoutOwnership(fn);
-    }
-    case Kind::DynamicMethod: {
-      auto closureType = getDynamicMethodLoweredType(
-          SGF.SGM.M, *constant, getSubstFormalType());
-
-      ArgumentScope S(SGF, Loc);
-      SILValue fn = SGF.B.createObjCMethod(
+      methodVal = SGF.B.createObjCMethod(
           Loc, borrowedSelf->getValue(), *constant,
-          closureType);
-      S.pop();
-      return ManagedValue::forObjectRValueWithoutOwnership(fn);
+          SILType::getPrimitiveObjectType(methodTy));
     }
-    }
-    llvm_unreachable("unhandled kind");
+    S.pop();
+    return ManagedValue::forObjectRValueWithoutOwnership(methodVal);
   }
+  case Kind::SuperMethod: {
+    ArgumentScope S(SGF, Loc);
+    ManagedValue castValue = borrowedCastToOriginalSelfType(
+      SGF, Loc, *borrowedSelf);
 
-  CalleeTypeInfo getTypeInfo(SILGenFunction &SGF) const & {
-    std::optional<SILDeclRef> constant = std::nullopt;
+    auto base = constant->getOverriddenVTableEntry();
+    auto constantInfo = SGF.SGM.Types.getConstantOverrideInfo(
+        SGF.getTypeExpansionContext(), *constant, base);
 
-    if (Constant)
-      constant = Constant;
-
-    switch (kind) {
-    case Kind::IndirectValue:
-      assert(Substitutions.empty());
-      return createCalleeTypeInfo(SGF, constant, IndirectValue.getType());
-
-    case Kind::StandaloneFunctionDynamicallyReplaceableImpl:
-    case Kind::StandaloneFunction: {
-      auto constantInfo =
-          SGF.getConstantInfo(SGF.getTypeExpansionContext(), *constant);
-      return createCalleeTypeInfo(SGF, constant, constantInfo.getSILType());
+    ManagedValue fn;
+    if (!constant->isForeign) {
+      fn = SGF.B.createSuperMethod(Loc, castValue, *constant,
+                                   constantInfo.getSILType());
+    } else {
+      fn = SGF.B.createObjCSuperMethod(Loc, castValue, *constant,
+                                       constantInfo.getSILType());
     }
-    case Kind::EnumElement: {
-      // Emit a direct call to the element constructor thunk.
-      auto constantInfo =
-          SGF.getConstantInfo(SGF.getTypeExpansionContext(), *constant);
-      return createCalleeTypeInfo(SGF, constant, constantInfo.getSILType());
+    S.pop();
+    return fn;
+  }
+  case Kind::WitnessMethod: {
+    if (auto func = constant->getFuncDecl()) {
+      if (SGF.shouldReplaceConstantForApplyWithDistributedThunk(func)) {
+        constant = constant->getDistributedThunkDeclRef();
+      }
     }
-    case Kind::ClassMethod: {
-      if (auto func = dyn_cast_or_null<AccessorDecl>(constant->getFuncDecl())) {
-        if (func->getStorage()->isDistributed()) {
-          // If we're calling cross-actor, we must always use a distributed thunk
-          if (!isSameActorIsolated(func, SGF.FunctionDC)) {
-            /// We must adjust the constant to use a distributed thunk.
-            constant = constant->asDistributed();
-          }
+
+    auto constantInfo =
+        SGF.getConstantInfo(SGF.getTypeExpansionContext(), *constant);
+
+    // TODO:  substOpaqueTypesWithUnderlyingTypes ...
+    auto proto = cast<ProtocolDecl>(Constant.getDecl()->getDeclContext());
+    auto selfType = proto->getSelfInterfaceType()->getCanonicalType();
+    auto lookupType = selfType.subst(Substitutions)->getCanonicalType();
+    auto conformance = Substitutions.lookupConformance(selfType, proto);
+
+    ArgumentScope S(SGF, Loc);
+
+    SILValue fn;
+    if (isCOMMethod()) {
+      auto SILTy = constantInfo.getSILType();
+      fn = SGF.B.createCOMMethod(Loc, borrowedSelf->getValue(), *constant,
+                                 getWitnessMethodType(SILTy));
+    } else if (!constant->isForeign) {
+      fn = SGF.B.createWitnessMethod(
+        Loc, lookupType, conformance, *constant,
+        constantInfo.getSILType());
+    } else {
+      fn = SGF.B.createObjCMethod(Loc, borrowedSelf->getValue(),
+                                  *constant, constantInfo.getSILType());
+    }
+    S.pop();
+    return ManagedValue::forObjectRValueWithoutOwnership(fn);
+  }
+  case Kind::DynamicMethod: {
+    auto closureType = getDynamicMethodLoweredType(
+        SGF.SGM.M, *constant, getSubstFormalType());
+
+    ArgumentScope S(SGF, Loc);
+    SILValue fn = SGF.B.createObjCMethod(
+        Loc, borrowedSelf->getValue(), *constant,
+        closureType);
+    S.pop();
+    return ManagedValue::forObjectRValueWithoutOwnership(fn);
+  }
+  }
+  llvm_unreachable("unhandled kind");
+}
+
+CalleeTypeInfo Callee::getTypeInfo(SILGenFunction &SGF) const & {
+  std::optional<SILDeclRef> constant = std::nullopt;
+
+  if (Constant)
+    constant = Constant;
+
+  switch (kind) {
+  case Kind::IndirectValue:
+    assert(Substitutions.empty());
+    return createCalleeTypeInfo(SGF, constant, IndirectValue.getType());
+
+  case Kind::StandaloneFunctionDynamicallyReplaceableImpl:
+  case Kind::StandaloneFunction: {
+    auto constantInfo =
+        SGF.getConstantInfo(SGF.getTypeExpansionContext(), *constant);
+    return createCalleeTypeInfo(SGF, constant, constantInfo.getSILType());
+  }
+  case Kind::EnumElement: {
+    // Emit a direct call to the element constructor thunk.
+    auto constantInfo =
+        SGF.getConstantInfo(SGF.getTypeExpansionContext(), *constant);
+    return createCalleeTypeInfo(SGF, constant, constantInfo.getSILType());
+  }
+  case Kind::ClassMethod: {
+    if (auto func = dyn_cast_or_null<AccessorDecl>(constant->getFuncDecl())) {
+      if (func->getStorage()->isDistributed()) {
+        // If we're calling cross-actor, we must always use a distributed thunk
+        if (!isSameActorIsolated(func, SGF.FunctionDC)) {
+          constant = constant->getDistributedThunkDeclRef();
         }
       }
+    }
 
-      auto constantInfo = SGF.SGM.Types.getConstantOverrideInfo(
-          SGF.getTypeExpansionContext(), *constant);
-      return createCalleeTypeInfo(SGF, constant, constantInfo.getSILType());
-    }
-    case Kind::SuperMethod: {
-      auto base = constant->getOverriddenVTableEntry();
-      auto constantInfo = SGF.SGM.Types.getConstantOverrideInfo(
-          SGF.getTypeExpansionContext(), *constant, base);
-      return createCalleeTypeInfo(SGF, constant, constantInfo.getSILType());
-    }
-    case Kind::WitnessMethod: {
-      if (auto func = constant->getFuncDecl()) {
-        if (SGF.shouldReplaceConstantForApplyWithDistributedThunk(func)) {
-          constant = constant->asDistributed();
-        }
+    auto constantInfo = SGF.SGM.Types.getConstantOverrideInfo(
+        SGF.getTypeExpansionContext(), *constant);
+    return createCalleeTypeInfo(SGF, constant, constantInfo.getSILType());
+  }
+  case Kind::SuperMethod: {
+    auto base = constant->getOverriddenVTableEntry();
+    auto constantInfo = SGF.SGM.Types.getConstantOverrideInfo(
+        SGF.getTypeExpansionContext(), *constant, base);
+    return createCalleeTypeInfo(SGF, constant, constantInfo.getSILType());
+  }
+  case Kind::WitnessMethod: {
+    if (auto func = constant->getFuncDecl()) {
+      if (SGF.shouldReplaceConstantForApplyWithDistributedThunk(func)) {
+        constant = constant->getDistributedThunkDeclRef();
       }
+    }
 
-      auto constantInfo =
-          SGF.getConstantInfo(SGF.getTypeExpansionContext(), *constant);
-      return createCalleeTypeInfo(SGF, constant, constantInfo.getSILType());
-    }
-    case Kind::DynamicMethod: {
-      auto formalType = getDynamicMethodLoweredType(
-          SGF.SGM.M, *constant, getSubstFormalType());
-      return createCalleeTypeInfo(SGF, constant, formalType);
-    }
-    }
-    llvm_unreachable("unhandled kind");
+    auto constantInfo =
+        SGF.getConstantInfo(SGF.getTypeExpansionContext(), *constant);
+    return createCalleeTypeInfo(
+        SGF, constant, getWitnessMethodType(constantInfo.getSILType()));
   }
-
-  SubstitutionMap getSubstitutions() const {
-    return Substitutions;
+  case Kind::DynamicMethod: {
+    auto formalType = getDynamicMethodLoweredType(
+        SGF.SGM.M, *constant, getSubstFormalType());
+    return createCalleeTypeInfo(SGF, constant, formalType);
   }
-
-  SILDeclRef getMethodName() const {
-    return Constant;
   }
-
-  /// Return a specialized emission function if this is a function with a known
-  /// lowering, such as a builtin, or return null if there is no specialized
-  /// emitter.
-  std::optional<SpecializedEmitter>
-  getSpecializedEmitter(SILGenModule &SGM) const {
-    switch (kind) {
-    case Kind::StandaloneFunction: {
-      return SpecializedEmitter::forDecl(SGM, Constant);
-    }
-    case Kind::EnumElement:
-    case Kind::IndirectValue:
-    case Kind::ClassMethod:
-    case Kind::SuperMethod:
-    case Kind::WitnessMethod:
-    case Kind::DynamicMethod:
-    case Kind::StandaloneFunctionDynamicallyReplaceableImpl:
-      return std::nullopt;
-    }
-    llvm_unreachable("bad callee kind");
-  }
-};
-
-} // end anonymous namespace
+  llvm_unreachable("unhandled kind");
+}
 
 /// Is this a call to the dynamically replaced function inside of a
 /// '@_dynamicReplacement(for:)' function.
@@ -1168,8 +810,8 @@ public:
     }
 
     SILDeclRef constant = SILDeclRef(afd);
-    if (auto distributedThunk = afd->getDistributedThunk()) {
-      constant = SILDeclRef(distributedThunk).asDistributed();
+    if (afd->getDistributedThunk()) {
+      constant = SILDeclRef(afd).getDistributedThunkDeclRef();
     } else {
       constant = constant.asForeign(requiresForeignEntryPoint(afd));
     }
@@ -1197,19 +839,17 @@ public:
 
     // A call to a `distributed` function may need to go through a thunk.
     if (callSite && callSite->shouldApplyDistributedThunk()) {
-      if (auto distributedThunk = afd->getDistributedThunk())
-        return SILDeclRef(distributedThunk).asDistributed();
+      if (afd->getDistributedThunk())
+        return SILDeclRef(afd).getDistributedThunkDeclRef();
     }
 
     // A call to `@backDeployed` function may need to go through a thunk.
+    auto declRef = SGF.SGM.getBackDeploymentEntryPoint(
+        SILDeclRef(afd), SGF.F.getResilienceExpansion());
+    if (declRef.isBackDeploymentThunk())
+      return declRef;
 
-    if (SGF.SGM.requiresBackDeploymentThunk(afd,
-                                            SGF.F.getResilienceExpansion())) {
-      return SILDeclRef(afd).asBackDeploymentKind(
-          SILDeclRef::BackDeploymentKind::Thunk);
-    }
-
-    return SILDeclRef(afd).asForeign(
+    return declRef.asForeign(
         !isConstructorWithGeneratedAllocatorThunk(afd) &&
         requiresForeignEntryPoint(afd));
   }
@@ -1324,7 +964,15 @@ public:
   void visitAbstractClosureExpr(AbstractClosureExpr *e) {
     SILDeclRef constant(e);
 
-    SGF.SGM.emitClosure(e, SGF.getClosureTypeInfo(e));
+    if (SGF.SGM.emitClosure(e, SGF.getClosureTypeInfo(e))) {
+      // If we couldn't emit the closure, emit an undef.
+      auto substType = cast<FunctionType>(e->getType()->getCanonicalType());
+      auto origType = getIndirectApplyAbstractionPattern(
+          SGF, AbstractionPattern(substType), substType);
+      ManagedValue fn = SGF.emitUndef(SGF.getLoweredType(substType));
+      setCallee(Callee::forIndirect(fn, origType, substType, e));
+      return;
+    }
 
     // If we're in top-level code, we don't need to physically capture script
     // globals, but we still need to mark them as escaping so that DI can flag
@@ -1432,8 +1080,24 @@ public:
     } else if (auto *declRef = dyn_cast<DeclRefExpr>(fn)) {
       assert(isa<FuncDecl>(declRef->getDecl()) && "non-function super call?!");
       // FIXME(backDeploy): Handle calls to back deployed methods on super?
-      constant = SILDeclRef(declRef->getDecl())
-        .asForeign(requiresForeignEntryPoint(declRef->getDecl()));
+      auto funcDecl = cast<FuncDecl>(declRef->getDecl());
+
+      // A call to a virtual method of a foreign reference type in Swift
+      // resolves to a synthesized thunk that performs dynamic dispatch.
+      // However, a `super` call should statically dispatch to the base class
+      // implementation. Substitute it so the direct call below references that
+      // symbol instead of the thunk.
+      if (auto classDecl = funcDecl->getDeclContext()->getSelfClassDecl()) {
+        if (classDecl->isForeignReferenceType()) {
+          auto clangImporter = SGF.getASTContext().getClangModuleLoader();
+          if (auto original =
+                  clangImporter->getOriginalForVirtualThunk(funcDecl))
+            funcDecl = original;
+        }
+      }
+
+      constant =
+          SILDeclRef(funcDecl).asForeign(requiresForeignEntryPoint(funcDecl));
 
       if (declRef->getDeclRef().isSpecialized())
         substitutions = declRef->getDeclRef().getSubstitutions();
@@ -1712,6 +1376,12 @@ public:
         auto globalActor = newFnTy->getGlobalActor();
         auto addedActor = oldFnTy->getExtInfo().withGlobalActor(globalActor);
 
+        // With `GlobalActorIsolatedTypesUsability` enabled `@MainActor` always
+        // implies `@Sendable`.
+        if (oldFnTy->getASTContext().LangOpts.hasFeature(
+                Feature::GlobalActorIsolatedTypesUsability))
+          addedActor = addedActor.withSendable();
+
         return oldFnTy->withExtInfo(addedActor) == newFnTy;
       }
     }
@@ -1731,17 +1401,17 @@ public:
           return false;
 
         // old type MUST NOT have nonisolated(nonsending).
-        if (oldFnTy->getIsolation().isNonIsolatedCaller())
+        if (oldFnTy->getIsolation().isNonisolatedNonsending())
           return false;
 
         // new type MUST nonisolated(nonsending)
-        if (!newFnTy->getIsolation().isNonIsolatedCaller())
+        if (!newFnTy->getIsolation().isNonisolatedNonsending())
           return false;
 
         // See if setting isolation of old type to nonisolated(nonsending)
         // yields the new type.
         auto addedNonIsolatedNonSending = oldFnTy->getExtInfo().withIsolation(
-            FunctionTypeIsolation::forNonIsolatedCaller());
+            FunctionTypeIsolation::forNonisolatedNonsending());
 
         return oldFnTy->withExtInfo(addedNonIsolatedNonSending) == newFnTy;
       }
@@ -1845,7 +1515,8 @@ public:
       // FIXME: Verify ExtInfo state is correct, not working by accident.
       CanFunctionType::ExtInfo info;
       substFormalType = CanFunctionType::get(
-          {AnyFunctionType::Param(substSelfType)}, substFormalType, info);
+          {AnyFunctionType::Param::bodyAccess(substSelfType)},
+          /* yields */ {}, substFormalType, info);
 
       setCallee(Callee::forDynamic(SGF, member,
                                    memberRef.getSubstitutions(),
@@ -1886,7 +1557,7 @@ static PreparedArguments emitStringLiteralArgs(SILGenFunction &SGF, SILLocation 
         SGF.B.createIntegerLiteral(E, Int32Ty,
                                    unicode::extractFirstUnicodeScalar(Str));
 
-    AnyFunctionType::Param param(Int32Ty.getASTType());
+    auto param = AnyFunctionType::Param::bodyAccess(Int32Ty.getASTType());
     PreparedArguments args(llvm::ArrayRef<AnyFunctionType::Param>{param});
     args.add(E, RValue(SGF, E, Int32Ty.getASTType(),
                        ManagedValue::forObjectRValueWithoutOwnership(
@@ -1912,9 +1583,9 @@ static PreparedArguments emitStringLiteralArgs(SILGenFunction &SGF, SILLocation 
       ManagedValue::forObjectRValueWithoutOwnership(isASCIIInst)};
 
   AnyFunctionType::Param TypeEltsArray[] = {
-    AnyFunctionType::Param(EltsArray[0].getType().getASTType()),
-    AnyFunctionType::Param(EltsArray[1].getType().getASTType()),
-    AnyFunctionType::Param(EltsArray[2].getType().getASTType())
+    AnyFunctionType::Param::bodyAccess(EltsArray[0].getType().getASTType()),
+    AnyFunctionType::Param::bodyAccess(EltsArray[1].getType().getASTType()),
+    AnyFunctionType::Param::bodyAccess(EltsArray[2].getType().getASTType())
   };
 
   ArrayRef<ManagedValue> Elts;
@@ -1953,11 +1624,11 @@ static void emitRawApply(SILGenFunction &SGF,
                          ExecutorBreadcrumb prevExecutor) {
   // We completely drop the generic signature if all generic parameters were
   // concrete.
-  if (subs && subs.getGenericSignature()->areAllParamsConcrete())
+  if (subs && !subs.isEffectivelyGeneric())
     subs = SubstitutionMap();
 
-  SILFunctionConventions substFnConv(substFnType, SGF.SGM.M);
-  // Get the callee value.
+  SILFunctionConventions substFnConv(
+      substFnType, SILAddressConventions::forFunction(SGF.F));
   bool isConsumed = substFnType->isCalleeConsumed();
   bool isUnowned = substFnType->isCalleeUnowned();
   SILValue fnValue =
@@ -1972,13 +1643,10 @@ static void emitRawApply(SILGenFunction &SGF,
   for (auto indResultTy : substFnConv.getIndirectSILResultTypes(SGF.getTypeExpansionContext())) {
     auto indResultAddr = indirectResultAddrs[resultIdx++];
 
-    if (indResultAddr->getType() != indResultTy) {
-      // Bitcast away differences in Sendable, global actor, etc.
-      if (indResultAddr->getType().stripConcurrency(/*recursive*/ true, /*dropGlobalActor*/ true)
-          == indResultTy.stripConcurrency(/*recursive*/ true, /*dropGlobalActor*/ true)) {
-        indResultAddr = SGF.B.createUncheckedAddrCast(loc, indResultAddr, indResultTy);
-      }
-    }
+    // Bitcast away differences in Sendable, global actor, etc.
+    if (indResultAddr->getType().differsOnlyInConcurrency(indResultTy))
+      indResultAddr =
+          SGF.B.createUncheckedAddrCast(loc, indResultAddr, indResultTy);
     assert(indResultTy == indResultAddr->getType());
 
     argValues.push_back(indResultAddr);
@@ -2056,14 +1724,88 @@ static void emitRawApply(SILGenFunction &SGF,
     argValues.push_back(argValue);
   }
 
+  // Build the per-argument SILLocation array, but ONLY for functions that
+  // have opted in to isolation-history emission. The trailing per-argument
+  // location storage on apply instructions is reserved exclusively for that
+  // feature today (see PartitionUtils.h's SequenceBoundary push, which is the
+  // sole consumer). Skipping the array entirely for everyone else keeps the
+  // per-apply storage cost out of the common path and the change cherry-pick
+  // safe.
+  SmallVector<SILLocation, 4> argLocs;
+  bool haveArgLocs = false;
+  if (swift::shouldEmitIsolationHistoryFor(&SGF.F)) {
+    // Default every slot to the apply's anchor; getArgumentLoc()'s anchor
+    // fallback uses the same value, so this is the safe baseline.
+    argLocs.assign(argValues.size(), loc);
+    haveArgLocs = true;
+
+    // Best-effort refinement: when `loc` is an ApplyExpr and the AST
+    // argument count matches the lowered call-argument count exactly, copy
+    // each AST argument's source position into the corresponding slot. The
+    // call-arg portion of `argValues` is the trailing `args.size()` entries
+    // (preceded by indirect-result buffers and possibly an indirect-error
+    // address). On any count mismatch (curried calls, captures, foreign
+    // error/async params, tuple expansion, default args) we leave every
+    // slot at the anchor — the chain walker then sees identical locations
+    // and produces the same notes it does today.
+    if (auto *applyExpr = loc.getAsASTNode<ApplyExpr>()) {
+      auto *argList = applyExpr->getArgs();
+      if (argList && argList->size() == args.size()) {
+        unsigned callArgOffset = argValues.size() - args.size();
+        for (unsigned i = 0, n = args.size(); i != n; ++i) {
+          if (Expr *argExpr = argList->getExpr(i))
+            argLocs[callArgOffset + i] = RegularLocation(argExpr);
+        }
+      }
+    }
+  }
+
+  std::optional<ArrayRef<SILLocation>> argLocsRef =
+      haveArgLocs ? std::optional<ArrayRef<SILLocation>>(argLocs)
+                  : std::nullopt;
+
   auto resultType = substFnConv.getSILResultType(SGF.getTypeExpansionContext());
 
-  // If the function is a coroutine, we need to use 'begin_apply'.
   if (substFnType->isCoroutine()) {
-    assert(!substFnType->hasErrorResult());
-    auto apply = SGF.B.createBeginApply(loc, fnValue, subs, argValues);
-    for (auto result : apply->getAllResults())
-      rawResults.push_back(result);
+    // Use 'begin_apply' for a coroutine that can't throw, or for a call to a
+    // rethrowing coroutine that is known not to throw.
+    if (!substFnType->hasErrorResult() ||
+        options.contains(ApplyFlags::DoesNotThrow)) {
+      auto apply = SGF.B.createBeginApply(
+          loc, fnValue, subs, argValues,
+          substFnType->hasErrorResult()
+              ? ApplyOptions(ApplyFlags::DoesNotThrow)
+              : ApplyOptions(),
+          /*specializationInfo=*/nullptr,
+          /*isolationCrossing=*/std::nullopt, argLocsRef);
+      for (auto result : apply->getAllResults())
+        rawResults.push_back(result);
+      return;
+    }
+
+    // Otherwise use 'try_begin_apply'. Its normal block takes the yields, the
+    // token and the allocation.
+    SILBasicBlock *normalBB = SGF.createBasicBlock();
+    SmallVector<SILType, 4> types;
+    SmallVector<ValueOwnershipKind, 4> ownerships;
+    TryBeginApplyInst::getNormalBlockArgumentTypes(SGF.F, substFnType, types,
+                                                   ownerships);
+    for (auto i : indices(types)) {
+      rawResults.push_back(normalBB->createPhiArgument(types[i], ownerships[i]));
+    }
+
+    SILBasicBlock *errorBB = SGF.getTryApplyErrorDest(
+        loc, substFnType, prevExecutor,
+        substFnConv.getSILErrorType(SGF.getTypeExpansionContext()),
+        /*suppressErrorPath=*/false);
+
+    SGF.B.createTryBeginApply(loc, fnValue, subs, argValues, normalBB, errorBB,
+                              ApplyOptions(), /*specializationInfo=*/nullptr,
+                              /*isolationCrossing=*/std::nullopt,
+                              /*normalCount=*/ProfileCounter(),
+                              /*errorCount=*/ProfileCounter(), argLocsRef);
+
+    SGF.B.emitBlock(normalBB);
     return;
   }
 
@@ -2076,11 +1818,17 @@ static void emitRawApply(SILGenFunction &SGF,
   if (substFnType->hasErrorResult() &&
       SGF.F.isDistributed() &&
       dyn_cast<ClassDecl>(fnValue->getFunction()->getDeclContext()) ) {
-    auto result = SGF.B.createApply(loc, fnValue, subs, argValues, options);
+    auto result =
+        SGF.B.createApply(loc, fnValue, subs, argValues, options,
+                          /*specializationInfo=*/nullptr,
+                          /*isolationCrossing=*/std::nullopt, argLocsRef);
     rawResults.push_back(result);
 
   } else if (!substFnType->hasErrorResult()) {
-    auto result = SGF.B.createApply(loc, fnValue, subs, argValues, options);
+    auto result =
+        SGF.B.createApply(loc, fnValue, subs, argValues, options,
+                          /*specializationInfo=*/nullptr,
+                          /*isolationCrossing=*/std::nullopt, argLocsRef);
     rawResults.push_back(result);
 
   // Otherwise, we need to create a try_apply.
@@ -2097,14 +1845,25 @@ static void emitRawApply(SILGenFunction &SGF,
     else
       errorAddrOrType = substFnConv.getSILErrorType(SGF.getTypeExpansionContext());
 
-    SILBasicBlock *errorBB =
-      SGF.getTryApplyErrorDest(loc, substFnType, prevExecutor,
-                                *errorAddrOrType,
-                               options.contains(ApplyFlags::DoesNotThrow));
+    bool suppressErrorPath = options.contains(ApplyFlags::DoesNotThrow);
+
+    // If we're constructing a no-throw function and emitting a throws(Never)
+    // try_apply, we also want to emit the error branch as unreachable.
+    if (!suppressErrorPath &&
+        !SGF.F.getLoweredFunctionType()->hasErrorResult() &&
+        substFnType->getErrorResult().getInterfaceType()->isNever()) {
+      suppressErrorPath = true;
+    }
+
+    SILBasicBlock *errorBB = SGF.getTryApplyErrorDest(
+        loc, substFnType, prevExecutor, *errorAddrOrType, suppressErrorPath);
 
     options -= ApplyFlags::DoesNotThrow;
     SGF.B.createTryApply(loc, fnValue, subs, argValues, normalBB, errorBB,
-                         options);
+                         options, /*specializationInfo=*/nullptr,
+                         /*isolationCrossing=*/std::nullopt,
+                         /*normalCount=*/ProfileCounter(),
+                         /*errorCount=*/ProfileCounter(), argLocsRef);
 
     SGF.B.emitBlock(normalBB);
   }
@@ -2133,7 +1892,7 @@ buildBuiltinLiteralArgs(SILGenFunction &SGF, SGFContext C,
                         NilLiteralExpr *nilLiteral) {
   CanType ty = SGF.getASTContext().TheEmptyTupleType;
   PreparedArguments builtinLiteralArgs;
-  builtinLiteralArgs.emplace(AnyFunctionType::Param(ty));
+  builtinLiteralArgs.emplace(AnyFunctionType::Param::bodyAccess(ty));
   builtinLiteralArgs.add(nilLiteral, RValue(SGF, {}, ty));
   return builtinLiteralArgs;
 }
@@ -2148,7 +1907,7 @@ buildBuiltinLiteralArgs(SILGenFunction &SGF, SGFContext C,
   ManagedValue boolManaged =
       ManagedValue::forObjectRValueWithoutOwnership(boolValue);
   CanType ty = boolManaged.getType().getASTType()->getCanonicalType();
-  builtinLiteralArgs.emplace(AnyFunctionType::Param(ty));
+  builtinLiteralArgs.emplace(AnyFunctionType::Param::bodyAccess(ty));
   builtinLiteralArgs.add(booleanLiteral, RValue(SGF, {boolManaged}, ty));
   return builtinLiteralArgs;
 }
@@ -2163,7 +1922,7 @@ buildBuiltinLiteralArgs(SILGenFunction &SGF, SGFContext C,
           SILType::getBuiltinIntegerLiteralType(SGF.getASTContext()),
           integerLiteral->getRawValue()));
   CanType ty = integerManaged.getType().getASTType();
-  builtinLiteralArgs.emplace(AnyFunctionType::Param(ty));
+  builtinLiteralArgs.emplace(AnyFunctionType::Param::bodyAccess(ty));
   builtinLiteralArgs.add(integerLiteral, RValue(SGF, {integerManaged}, ty));
   return builtinLiteralArgs;
 }
@@ -2180,7 +1939,7 @@ buildBuiltinLiteralArgs(SILGenFunction &SGF, SGFContext C,
           floatLiteral->getValue()));
 
   CanType ty = floatManaged.getType().getASTType();
-  builtinLiteralArgs.emplace(AnyFunctionType::Param(ty));
+  builtinLiteralArgs.emplace(AnyFunctionType::Param::bodyAccess(ty));
   builtinLiteralArgs.add(floatLiteral, RValue(SGF, {floatManaged}, ty));
   return builtinLiteralArgs;
 }
@@ -2209,7 +1968,8 @@ buildBuiltinLiteralArgs(SILGenFunction &SGF, SGFContext C,
 
   using Param = AnyFunctionType::Param;
   auto builtinIntTy = versionIntLiteral.getType().getASTType();
-  PreparedArguments versionIntBuiltinArgs(ArrayRef<Param>{Param(builtinIntTy)});
+  PreparedArguments versionIntBuiltinArgs(
+      ArrayRef<Param>{Param::bodyAccess(builtinIntTy)});
   versionIntBuiltinArgs.add(
       expr, RValue(SGF, {versionIntLiteral}, builtinIntTy));
 
@@ -2220,33 +1980,11 @@ buildBuiltinLiteralArgs(SILGenFunction &SGF, SGFContext C,
       expr, intLiteralInit, std::move(versionIntBuiltinArgs),
       /*overriddenSelfType*/ Type(), SGFContext());
 
-  PreparedArguments args(ArrayRef<Param>{Param(ctx.getStringType()),
-                                         Param(ctx.getIntType())});
+  PreparedArguments args(ArrayRef<Param>{Param::bodyAccess(ctx.getStringType()),
+                                         Param::bodyAccess(ctx.getIntType())});
   args.add(expr, std::move(string));
   args.add(expr, std::move(versionInt));
   return args;
-}
-
-/// Returns the source location in the outermost source file
-/// for the given source location.
-///
-/// If the given source loc is in a macro expansion buffer, this
-/// method walks up the macro expansion buffer tree to the outermost
-/// source file. Otherwise, the method returns the given loc.
-static SourceLoc
-getLocInOutermostSourceFile(SourceManager &sourceManager, SourceLoc loc) {
-  auto outermostLoc = loc;
-  auto bufferID = sourceManager.findBufferContainingLoc(outermostLoc);
-
-  // Walk up the macro expansion buffer tree to the outermost
-  // source file.
-  while (auto generated = sourceManager.getGeneratedSourceInfo(bufferID)) {
-    auto node = ASTNode::getFromOpaqueValue(generated->astNode);
-    outermostLoc = node.getStartLoc();
-    bufferID = sourceManager.findBufferContainingLoc(outermostLoc);
-  }
-
-  return outermostLoc;
 }
 
 static inline PreparedArguments
@@ -2280,7 +2018,7 @@ buildBuiltinLiteralArgs(SILGenFunction &SGF, SGFContext C,
   case MagicIdentifierLiteralExpr::Column: {
     unsigned Value = 0;
     if (auto Loc = magicLiteral->getStartLoc()) {
-      Loc = getLocInOutermostSourceFile(SGF.getSourceManager(), Loc);
+      Loc = getLocInOutermostSourceFile(ctx.SourceMgr, Loc);
       if (Loc.isValid()) {
         Value = magicLiteral->getKind() == MagicIdentifierLiteralExpr::Line
                     ? ctx.SourceMgr.getPresumedLineAndColumnForLoc(Loc).first
@@ -2294,7 +2032,7 @@ buildBuiltinLiteralArgs(SILGenFunction &SGF, SGFContext C,
     ManagedValue integerManaged =
         ManagedValue::forObjectRValueWithoutOwnership(integer);
     PreparedArguments builtinLiteralArgs;
-    builtinLiteralArgs.emplace(AnyFunctionType::Param(ty));
+    builtinLiteralArgs.emplace(AnyFunctionType::Param::bodyAccess(ty));
     builtinLiteralArgs.add(magicLiteral, RValue(SGF, {integerManaged}, ty));
     return builtinLiteralArgs;
   }
@@ -2357,696 +2095,6 @@ static unsigned getFlattenedValueCount(AbstractionPattern origType,
 
   return origType.getFlattenedValueCount();
 }
-
-namespace {
-
-/// The original argument expression for some sort of complex
-/// argument emission.
-class OriginalArgument {
-  llvm::PointerIntPair<Expr*, 1, bool> ExprAndIsIndirect;
-
-public:
-  OriginalArgument() = default;
-  OriginalArgument(Expr *expr, bool indirect)
-    : ExprAndIsIndirect(expr, indirect) {}
-
-  Expr *getExpr() const { return ExprAndIsIndirect.getPointer(); }
-  bool isIndirect() const { return ExprAndIsIndirect.getInt(); }
-};
-  
-/// A possibly-discontiguous slice of function parameters claimed by a
-/// function application.
-class ClaimedParamsRef {
-public:
-  static constexpr const unsigned NoSkip = (unsigned)-1;
-private:
-  ArrayRef<SILParameterInfo> Params;
-  
-  // The index of the param excluded from this range, if any, or ~0.
-  unsigned SkipParamIndex;
-  
-  void checkParams() {
-    // The parameters should already have been substituted into the caller's
-    // context, and had the SILFunctionType substitutions applied, before we
-    // queue them up to be claimed.
-#ifndef NDEBUG
-    for (auto param : Params) {
-      assert(!param.getInterfaceType()->hasTypeParameter()
-             && "params should be substituted into context");
-    }
-#endif
-  }
-  
-  friend struct ParamLowering;
-  explicit ClaimedParamsRef(ArrayRef<SILParameterInfo> params,
-                            unsigned skip)
-    : Params(params), SkipParamIndex(skip)
-  {
-    checkParams();
-    // Eagerly chop a skipped parameter off either end.
-    if (SkipParamIndex == 0) {
-      Params = Params.slice(1);
-      SkipParamIndex = NoSkip;
-    }
-    assert(!hasSkip() || SkipParamIndex < Params.size());
-  }
-  
-  bool hasSkip() const {
-    return SkipParamIndex != (unsigned)NoSkip;
-  }
-public:
-  ClaimedParamsRef() : Params({}), SkipParamIndex(-1) {}
-  explicit ClaimedParamsRef(ArrayRef<SILParameterInfo> params)
-    : Params(params), SkipParamIndex(NoSkip)
-  {
-    checkParams();
-  }
-  
-  struct iterator {
-    using iterator_category = std::random_access_iterator_tag;
-    using value_type = SILParameterInfo;
-    using difference_type = std::ptrdiff_t;
-    using pointer = value_type*;
-    using reference = value_type&;    
-
-    const SILParameterInfo *Base;
-    unsigned I, SkipParamIndex;
-    
-    iterator(const SILParameterInfo *Base,
-             unsigned I, unsigned SkipParamIndex)
-      : Base(Base), I(I), SkipParamIndex(SkipParamIndex)
-    {}
-    
-    iterator &operator++() {
-      ++I;
-      if (I == SkipParamIndex)
-        ++I;
-      return *this;
-    }
-    iterator operator++(int) {
-      iterator old(*this);
-      ++*this;
-      return old;
-    }
-    iterator &operator--() {
-      --I;
-      if (I == SkipParamIndex)
-        --I;
-      return *this;
-    }
-    iterator operator--(int) {
-      iterator old(*this);
-      --*this;
-      return old;
-    }
-    
-    const SILParameterInfo &operator*() const {
-      return Base[I];
-    }
-    const SILParameterInfo *operator->() const {
-      return Base + I;
-    }
-    
-    bool operator==(iterator other) const {
-      return Base == other.Base && I == other.I
-          && SkipParamIndex == other.SkipParamIndex;
-    }
-    
-    bool operator!=(iterator other) const {
-      return !(*this == other);
-    }
-    
-    iterator operator+(std::ptrdiff_t distance) const {
-      if (distance > 0)
-        return goForward(distance);
-      if (distance < 0)
-        return goBackward(distance);
-      return *this;
-    }
-    iterator operator-(std::ptrdiff_t distance) const {
-      if (distance > 0)
-        return goBackward(distance);
-      if (distance < 0)
-        return goForward(distance);
-      return *this;
-    }
-    std::ptrdiff_t operator-(iterator other) const {
-      assert(Base == other.Base && SkipParamIndex == other.SkipParamIndex);
-      auto baseDistance = (std::ptrdiff_t)I - (std::ptrdiff_t)other.I;
-      if (std::min(I, other.I) < SkipParamIndex &&
-          std::max(I, other.I) > SkipParamIndex)
-        return baseDistance - 1;
-      return baseDistance;
-    }
-    
-    iterator goBackward(unsigned distance) const {
-      auto result = *this;
-      if (I > SkipParamIndex && I <= SkipParamIndex + distance)
-        result.I -= (distance + 1);
-      result.I -= distance;
-      return result;
-    }
-    
-    iterator goForward(unsigned distance) const {
-      auto result = *this;
-      if (I < SkipParamIndex && I + distance >= SkipParamIndex)
-        result.I += distance + 1;
-      result.I += distance;
-      return result;
-    }
-  };
-  
-  iterator begin() const {
-    return iterator{Params.data(), 0, SkipParamIndex};
-  }
-  
-  iterator end() const {
-    return iterator{Params.data(), (unsigned)Params.size(), SkipParamIndex};
-  }
-  
-  unsigned size() const {
-    return Params.size() - (hasSkip() ? 1 : 0);
-  }
-  
-  bool empty() const { return size() == 0; }
-  
-  SILParameterInfo front() const { return *begin(); }
-  
-  ClaimedParamsRef slice(unsigned start) const {
-    if (start >= SkipParamIndex)
-      return ClaimedParamsRef(Params.slice(start + 1), NoSkip);
-    return ClaimedParamsRef(Params.slice(start),
-                            hasSkip() ? SkipParamIndex - start : NoSkip);
-  }
-  ClaimedParamsRef slice(unsigned start, unsigned count) const {
-    if (start >= SkipParamIndex)
-      return ClaimedParamsRef(Params.slice(start + 1, count), NoSkip);
-    unsigned newSkip = SkipParamIndex;
-    if (hasSkip())
-      newSkip -= start;
-    
-    if (newSkip < count)
-      return ClaimedParamsRef(Params.slice(start, count+1), newSkip);
-    return ClaimedParamsRef(Params.slice(start, count), NoSkip);
-  }
-};
-
-/// A delayed argument.  Call arguments are evaluated in two phases:
-/// a formal evaluation phase and a formal access phase.  The primary
-/// example of this is an l-value that is passed by reference, where
-/// the access to the l-value does not begin until the formal access
-/// phase, but there are other examples, generally relating to pointer
-/// conversions.
-///
-/// A DelayedArgument represents the part of evaluating an argument
-/// that's been delayed until the formal access phase.
-class DelayedArgument {
-public:
-  enum KindTy {
-    /// This is a true inout argument.
-    InOut,
-
-    LastLVKindWithoutExtra = InOut,
-
-    /// The l-value needs to be converted to a pointer type.
-    LValueToPointer,
-
-    /// An array l-value needs to be converted to a pointer type.
-    LValueArrayToPointer,
-
-    LastLVKind = LValueArrayToPointer,
-
-    /// An array r-value needs to be converted to a pointer type.
-    RValueArrayToPointer,
-
-    /// A string r-value needs to be converted to a pointer type.
-    RValueStringToPointer,
-
-    /// A function conversion needs to occur.
-    FunctionConversion,
-
-    LastRVKind = FunctionConversion,
-
-    /// This is an immutable borrow from an l-value.
-    BorrowedLValue,
-
-    /// A default argument that needs to be evaluated.
-    DefaultArgument,
-
-    /// This is a consume of an l-value. It acts like a BorrowedLValue, but we
-    /// use a deinit access scope.
-    ConsumedLValue,
-  };
-
-private:
-  KindTy Kind;
-
-  struct LValueStorage {
-    LValue LV;
-    SILLocation Loc;
-
-    LValueStorage(LValue &&lv, SILLocation loc) : LV(std::move(lv)), Loc(loc) {}
-  };
-  struct RValueStorage {
-    ManagedValue RV;
-
-    RValueStorage(ManagedValue rv) : RV(rv) {}
-  };
-  struct DefaultArgumentStorage {
-    SILLocation loc;
-    ConcreteDeclRef defaultArgsOwner;
-    unsigned destIndex;
-    CanType resultType;
-    AbstractionPattern origResultType;
-    ClaimedParamsRef paramsToEmit;
-    SILFunctionTypeRepresentation functionRepresentation;
-    bool implicitlyAsync;
-
-    DefaultArgumentStorage(SILLocation loc,
-                           ConcreteDeclRef defaultArgsOwner,
-                           unsigned destIndex,
-                           CanType resultType,
-                           AbstractionPattern origResultType,
-                           ClaimedParamsRef paramsToEmit,
-                           SILFunctionTypeRepresentation functionRepresentation,
-                           bool implicitlyAsync)
-      : loc(loc), defaultArgsOwner(defaultArgsOwner), destIndex(destIndex),
-        resultType(resultType), origResultType(origResultType),
-        paramsToEmit(paramsToEmit),
-        functionRepresentation(functionRepresentation),
-        implicitlyAsync(implicitlyAsync)
-    {}
-  };
-  struct BorrowedLValueStorage {
-    LValue LV;
-    SILLocation Loc;
-    AbstractionPattern OrigParamType;
-    ClaimedParamsRef ParamsToEmit;
-  };
-
-  struct ConsumedLValueStorage {
-    LValue LV;
-    SILLocation Loc;
-    AbstractionPattern OrigParamType;
-    ClaimedParamsRef ParamsToEmit;
-  };
-
-  using ValueMembers =
-      ExternalUnionMembers<RValueStorage, LValueStorage, DefaultArgumentStorage,
-                           BorrowedLValueStorage, ConsumedLValueStorage>;
-  static ValueMembers::Index getValueMemberIndexForKind(KindTy kind) {
-    switch (kind) {
-    case InOut:
-    case LValueToPointer:
-    case LValueArrayToPointer:
-      return ValueMembers::indexOf<LValueStorage>();
-    case RValueArrayToPointer:
-    case RValueStringToPointer:
-    case FunctionConversion:
-      return ValueMembers::indexOf<RValueStorage>();
-    case DefaultArgument:
-      return ValueMembers::indexOf<DefaultArgumentStorage>();
-    case BorrowedLValue:
-      return ValueMembers::indexOf<BorrowedLValueStorage>();
-    case ConsumedLValue:
-      return ValueMembers::indexOf<ConsumedLValueStorage>();
-    }
-    llvm_unreachable("bad kind");
-  }
-
-  /// Storage for either the l-value or the r-value.
-  ExternalUnion<KindTy, ValueMembers, getValueMemberIndexForKind> Value;
-
-  LValueStorage &LV() { return Value.get<LValueStorage>(Kind); }
-  const LValueStorage &LV() const { return Value.get<LValueStorage>(Kind); }
-  RValueStorage &RV() { return Value.get<RValueStorage>(Kind); }
-  const RValueStorage &RV() const { return Value.get<RValueStorage>(Kind); }
-
-  /// The original argument expression, which will be emitted down
-  /// to the point from which the l-value or r-value was generated.
-  OriginalArgument Original;
-
-  using PointerAccessInfo = SILGenFunction::PointerAccessInfo;
-  using ArrayAccessInfo = SILGenFunction::ArrayAccessInfo;
-  
-  using ExtraMembers =
-    ExternalUnionMembers<void,
-                         ArrayAccessInfo,
-                         PointerAccessInfo>;
-  static ExtraMembers::Index getExtraMemberIndexForKind(KindTy kind) {
-    switch (kind) {
-    case LValueToPointer:
-      return ExtraMembers::indexOf<PointerAccessInfo>();
-    case LValueArrayToPointer:
-    case RValueArrayToPointer:
-      return ExtraMembers::indexOf<ArrayAccessInfo>();
-    default:
-      return ExtraMembers::indexOf<void>();
-    }
-  }
-
-  ExternalUnion<KindTy, ExtraMembers, getExtraMemberIndexForKind> Extra;
-
-public:
-  DelayedArgument(KindTy kind, LValue &&lv, SILLocation loc)
-      : Kind(kind) {
-    assert(kind <= LastLVKindWithoutExtra &&
-           "this constructor should only be used for simple l-value kinds");
-    Value.emplace<LValueStorage>(Kind, std::move(lv), loc);
-  }
-
-  DelayedArgument(KindTy kind, ManagedValue rv, OriginalArgument original)
-      : Kind(kind), Original(original) {
-    Value.emplace<RValueStorage>(Kind, rv);
-  }
-
-  DelayedArgument(SILGenFunction::PointerAccessInfo pointerInfo,
-                  LValue &&lv, SILLocation loc, OriginalArgument original)
-      : Kind(LValueToPointer), Original(original) {
-    Value.emplace<LValueStorage>(Kind, std::move(lv), loc);
-    Extra.emplace<PointerAccessInfo>(Kind, pointerInfo);
-  }
-
-  DelayedArgument(SILGenFunction::ArrayAccessInfo arrayInfo,
-                  LValue &&lv, SILLocation loc, OriginalArgument original)
-      : Kind(LValueArrayToPointer), Original(original) {
-    Value.emplace<LValueStorage>(Kind, std::move(lv), loc);
-    Extra.emplace<ArrayAccessInfo>(Kind, arrayInfo);
-  }
-
-  DelayedArgument(KindTy kind,
-                  SILGenFunction::ArrayAccessInfo arrayInfo,
-                  ManagedValue rv, OriginalArgument original)
-      : Kind(kind), Original(original) {
-    Value.emplace<RValueStorage>(Kind, rv);
-    Extra.emplace<ArrayAccessInfo>(Kind, arrayInfo);
-  }
-
-  DelayedArgument(LValue &&lv, SILLocation loc,
-                  AbstractionPattern origResultType, ClaimedParamsRef params,
-                  bool isBorrowed = true)
-      : Kind(isBorrowed ? BorrowedLValue : ConsumedLValue) {
-    if (isBorrowed) {
-      Value.emplaceAggregate<BorrowedLValueStorage>(Kind, std::move(lv), loc,
-                                                    origResultType, params);
-    } else {
-      Value.emplaceAggregate<ConsumedLValueStorage>(Kind, std::move(lv), loc,
-                                                    origResultType, params);
-    }
-  }
-
-  DelayedArgument(DefaultArgumentExpr *defArg,
-                  AbstractionPattern origParamType,
-                  ClaimedParamsRef params,
-                  SILFunctionTypeRepresentation functionTypeRepresentation)
-    : DelayedArgument(defArg, defArg->getDefaultArgsOwner(),
-                      defArg->getParamIndex(),
-                      defArg->getType()->getCanonicalType(),
-                      origParamType, params, functionTypeRepresentation,
-                      defArg->isImplicitlyAsync()) {}
-
-  DelayedArgument(SILLocation loc,
-                  ConcreteDeclRef defaultArgsOwner,
-                  unsigned destIndex,
-                  CanType resultType,
-                  AbstractionPattern origResultType,
-                  ClaimedParamsRef params,
-                  SILFunctionTypeRepresentation functionTypeRepresentation,
-                  bool implicitlyAsync)
-    : Kind(DefaultArgument) {
-    Value.emplace<DefaultArgumentStorage>(Kind, loc, defaultArgsOwner,
-                                          destIndex,
-                                          resultType,
-                                          origResultType, params,
-                                          functionTypeRepresentation,
-                                          implicitlyAsync);
-  }
-
-  DelayedArgument(DelayedArgument &&other)
-      : Kind(other.Kind), Original(other.Original) {
-    Value.moveConstruct(Kind, std::move(other.Value));
-    Extra.moveConstruct(Kind, std::move(other.Extra));
-  }
-
-  DelayedArgument &operator=(DelayedArgument &&other) {
-    Value.moveAssign(Kind, other.Kind, std::move(other.Value));
-    Extra.moveAssign(Kind, other.Kind, std::move(other.Extra));
-    Kind = other.Kind;
-    Original = other.Original;
-    return *this;
-  }
-
-  ~DelayedArgument() {
-    Extra.destruct(Kind);
-    Value.destruct(Kind);
-  }
-
-  bool isSimpleInOut() const { return Kind == InOut; }
-  SILLocation getInOutLocation() const {
-    assert(isSimpleInOut());
-    return LV().Loc;
-  }
-
-  bool isDefaultArg() const {
-    return Kind == DefaultArgument;
-  }
-
-  SILLocation getDefaultArgLoc() const {
-    assert(isDefaultArg());
-    auto storage = Value.get<DefaultArgumentStorage>(Kind);
-    return storage.loc;
-  }
-
-  std::optional<ActorIsolation> getIsolation() const {
-    if (!isDefaultArg())
-      return std::nullopt;
-
-    auto storage = Value.get<DefaultArgumentStorage>(Kind);
-    if (!storage.implicitlyAsync)
-      return std::nullopt;
-
-    auto callee = storage.defaultArgsOwner.getDecl();
-    return getActorIsolation(callee);
-  }
-
-  void emit(SILGenFunction &SGF, SmallVectorImpl<ManagedValue> &args,
-            size_t &argIndex) {
-    switch (Kind) {
-    case InOut:
-      args[argIndex++] = emitInOut(SGF);
-      return;
-    case LValueToPointer:
-    case LValueArrayToPointer:
-    case RValueArrayToPointer:
-    case RValueStringToPointer:
-    case FunctionConversion:
-      args[argIndex++] = finishOriginalArgument(SGF);
-      return;
-    case DefaultArgument:
-      emitDefaultArgument(SGF, Value.get<DefaultArgumentStorage>(Kind),
-                          args, argIndex);
-      return;
-    case BorrowedLValue:
-      emitBorrowedLValue(SGF, Value.get<BorrowedLValueStorage>(Kind),
-                         args, argIndex);
-      return;
-    case ConsumedLValue:
-      emitConsumedLValue(SGF, Value.get<ConsumedLValueStorage>(Kind), args,
-                         argIndex);
-      return;
-    }
-    llvm_unreachable("bad kind");
-  }
-
-private:
-  ManagedValue emitInOut(SILGenFunction &SGF) {
-    return emitAddress(SGF, AccessKind::ReadWrite);
-  }
-
-  ManagedValue emitBorrowIndirect(SILGenFunction &SGF) {
-    return emitAddress(SGF, AccessKind::Read);
-  }
-
-  ManagedValue emitBorrowDirect(SILGenFunction &SGF) {
-    ManagedValue address = emitAddress(SGF, AccessKind::Read);
-    return SGF.B.createLoadBorrow(LV().Loc, address);
-  }
-
-  ManagedValue emitAddress(SILGenFunction &SGF, AccessKind accessKind) {
-    auto tsanKind =
-      (accessKind == AccessKind::Read ? TSanKind::None : TSanKind::InoutAccess);
-    return SGF.emitAddressOfLValue(LV().Loc, std::move(LV().LV), tsanKind);
-  }
-
-  /// Replay the original argument expression.
-  ManagedValue finishOriginalArgument(SILGenFunction &SGF) {
-    auto results = finishOriginalExpr(SGF, Original.getExpr());
-    auto value = results.first; // just let the owner go
-
-    if (Original.isIndirect() && !value.getType().isAddress()) {
-      value = value.materialize(SGF, Original.getExpr());
-    }
-
-    return value;
-  }
-  
-  void emitDefaultArgument(SILGenFunction &SGF,
-                           const DefaultArgumentStorage &info,
-                           SmallVectorImpl<ManagedValue> &args,
-                           size_t &argIndex);
-
-  void emitBorrowedLValue(SILGenFunction &SGF,
-                          BorrowedLValueStorage &info,
-                          SmallVectorImpl<ManagedValue> &args,
-                          size_t &argIndex);
-
-  void emitConsumedLValue(SILGenFunction &SGF, ConsumedLValueStorage &info,
-                          SmallVectorImpl<ManagedValue> &args,
-                          size_t &argIndex);
-
-  // (value, owner)
-  std::pair<ManagedValue, ManagedValue>
-  finishOriginalExpr(SILGenFunction &SGF, Expr *expr) {
-
-    // This needs to handle all of the recursive cases from
-    // ArgEmission::maybeEmitDelayed.
-
-    expr = expr->getSemanticsProvidingExpr();
-
-    // Handle injections into optionals.
-    if (auto inject = dyn_cast<InjectIntoOptionalExpr>(expr)) {
-      auto ownedValue =
-        finishOriginalExpr(SGF, inject->getSubExpr());
-      auto &optionalTL = SGF.getTypeLowering(expr->getType());
-
-      auto optValue = SGF.emitInjectOptional(inject, optionalTL, SGFContext(),
-                              [&](SGFContext ctx) { return ownedValue.first; });
-      return {optValue, ownedValue.second};
-    }
-
-    // Handle try!.
-    if (auto forceTry = dyn_cast<ForceTryExpr>(expr)) {
-      // Handle throws from the accessor?  But what if the writeback throws?
-      SILGenFunction::ForceTryEmission emission(SGF, forceTry);
-      return finishOriginalExpr(SGF, forceTry->getSubExpr());
-    }
-
-    // Handle optional evaluations.
-    if (auto optEval = dyn_cast<OptionalEvaluationExpr>(expr)) {
-      return finishOptionalEvaluation(SGF, optEval);
-    }
-
-    // Done with the recursive cases.  Make sure we handled everything.
-    assert(isa<InOutToPointerExpr>(expr) ||
-           isa<ArrayToPointerExpr>(expr) ||
-           isa<StringToPointerExpr>(expr) ||
-           isa<FunctionConversionExpr>(expr));
-
-    switch (Kind) {
-    case InOut:
-    case BorrowedLValue:
-    case ConsumedLValue:
-    case DefaultArgument:
-      llvm_unreachable("no original expr to finish in these cases");
-
-    case LValueToPointer:
-      return {SGF.emitLValueToPointer(LV().Loc, std::move(LV().LV),
-                                      Extra.get<PointerAccessInfo>(Kind)),
-              /*owner*/ ManagedValue()};
-
-    case LValueArrayToPointer:
-      return SGF.emitArrayToPointer(LV().Loc, std::move(LV().LV),
-                                    Extra.get<ArrayAccessInfo>(Kind));
-
-    case RValueArrayToPointer: {
-      auto pointerExpr = cast<ArrayToPointerExpr>(expr);
-      auto optArrayValue = RV().RV;
-      auto arrayValue = emitBindOptionals(SGF, optArrayValue,
-                                          pointerExpr->getSubExpr());
-      return SGF.emitArrayToPointer(pointerExpr, arrayValue,
-                                    Extra.get<ArrayAccessInfo>(Kind));
-    }
-
-    case RValueStringToPointer: {
-      auto pointerExpr = cast<StringToPointerExpr>(expr);
-      auto optStringValue = RV().RV;
-      auto stringValue =
-        emitBindOptionals(SGF, optStringValue, pointerExpr->getSubExpr());
-      return SGF.emitStringToPointer(pointerExpr, stringValue,
-                                     pointerExpr->getType());
-    }
-    case FunctionConversion: {
-      auto funcConv = cast<FunctionConversionExpr>(expr);
-      auto optFuncValue = RV().RV;
-      auto funcValue =
-        emitBindOptionals(SGF, optFuncValue, funcConv->getSubExpr());
-      return {SGF.emitTransformedValue(funcConv, funcValue,
-                          funcConv->getSubExpr()->getType()->getCanonicalType(),
-                          funcConv->getType()->getCanonicalType(),
-                          SGFContext()),
-              ManagedValue()};
-    }
-    }
-    llvm_unreachable("bad kind");
-  }
-
-  ManagedValue emitBindOptionals(SILGenFunction &SGF, ManagedValue optValue,
-                                 Expr *expr) {
-    expr = expr->getSemanticsProvidingExpr();
-    auto bind = dyn_cast<BindOptionalExpr>(expr);
-
-    // If we don't find a bind, the value isn't optional.
-    if (!bind) return optValue;
-
-    // Recurse.
-    optValue = emitBindOptionals(SGF, optValue, bind->getSubExpr());
-
-    // Check whether the value is non-nil and if the value is not-nil, return
-    // the unwrapped value.
-    return SGF.emitBindOptional(bind, optValue, bind->getDepth());
-  }
-
-  std::pair<ManagedValue, ManagedValue>
-  finishOptionalEvaluation(SILGenFunction &SGF, OptionalEvaluationExpr *eval) {
-    SmallVector<ManagedValue, 2> results;
-
-    SGF.emitOptionalEvaluation(eval, eval->getType(), results, SGFContext(),
-      [&](SmallVectorImpl<ManagedValue> &results, SGFContext C) {
-        // Recurse.
-        auto values = finishOriginalExpr(SGF, eval->getSubExpr());
-
-        // Our primary result is the value.
-        results.push_back(values.first);
-
-        // Our secondary result is the owner, if we have one.
-        if (auto owner = values.second) results.push_back(owner);
-      });
-
-    assert(results.size() == 1 || results.size() == 2);
-
-    ManagedValue value = results[0];
-
-    ManagedValue owner;
-    if (results.size() == 2) {
-      owner = results[1];
-
-      // Create a new value-dependence here if the primary result is
-      // trivial.
-      auto &valueTL = SGF.getTypeLowering(value.getType());
-      if (valueTL.isTrivial()) {
-        SILValue dependentValue =
-          SGF.B.createMarkDependence(eval, value.forward(SGF),
-                                     owner.getValue(),
-                                     MarkDependenceKind::Escaping);
-        value = SGF.emitManagedRValueWithCleanup(dependentValue, valueTL);
-      }
-    }
-
-    return {value, owner};
-  }
-};
-
-} // end anonymous namespace
 
 /// Perform the formal-access phase of call argument emission by emitting
 /// all of the delayed arguments.
@@ -3174,7 +2222,8 @@ done:
 
       case ActorIsolation::Unspecified:
       case ActorIsolation::Nonisolated:
-      case ActorIsolation::CallerIsolationInheriting:
+      case ActorIsolation::NonisolatedConcurrent:
+      case ActorIsolation::NonisolatedNonsending:
       case ActorIsolation::NonisolatedUnsafe:
         llvm_unreachable("Not isolated");
       }
@@ -3245,6 +2294,11 @@ done:
 
 Expr *SILGenFunction::findStorageReferenceExprForMoveOnly(Expr *argExpr,
                                            StorageReferenceOperationKind kind) {
+  if (auto *OV = dyn_cast<OpaqueValueExpr>(argExpr)) {
+    if (auto *underlying = OpaqueExprs.lookup(OV))
+      argExpr = underlying;
+  }
+
   ForceValueExpr *forceUnwrap = nullptr;
   // Check for a force unwrap. This might show up inside or outside of the
   // load.
@@ -3285,28 +2339,51 @@ Expr *SILGenFunction::findStorageReferenceExprForMoveOnly(Expr *argExpr,
         // that currently disrupts what the move checker expects. It would also
         // be valuable to borrow copyable global lets, but this is a targeted
         // fix to allow noncopyable globals to work properly.
+        // 
+        // rdar://192270068: Also proceed if the decl ref is to a mutable 
+        // variable.
+        // We end up with a non-LValueType DeclRef to a mutable variable 
+        // without a LoadExpr when a closure literal infers `consuming` from
+        // its type context, since the parameter specified is applied only after
+        // the closure body has been type checked.
         bool isGlobal = false;
+        bool isVar = false;
         if (auto vd = dyn_cast<VarDecl>(declRef->getDecl())) {
           isGlobal = vd->isGlobalStorage();
+          isVar = isa<ParamDecl>(vd)
+            && vd->getIntroducer() == VarDecl::Introducer::Var;
         }
         
-        if (!isGlobal) {
+        if (!isGlobal && !isVar) {
           return nullptr;
         }
       }
     }
   }
 
-  auto result = StorageRefResult::findStorageReferenceExprForBorrow(argExpr);
+  auto result = StorageRefResult::findStorageReferenceExprForBorrow(SGM.M,
+                                                                    argExpr);
 
   if (!result)
     return nullptr;
+
+  // If we're borrowing a noncopyable value yielded borrowed or inout by a
+  // single-yield call, use it in place while the coroutine is suspended.
+  if (auto *apply = dyn_cast<ApplyExpr>(result.getStorageRef())) {
+    if (kind == StorageReferenceOperationKind::Borrow &&
+        StorageRefResult::yieldsNoncopyableLValue(apply)) {
+      if (forceUnwrap) {
+        return forceUnwrap;
+      }
+      return result.getTransitiveRoot();
+    }
+  }
 
   // We want to perform a borrow/consume if the first piece of storage being
   // referenced is a move-only type.
 
   AbstractStorageDecl *storage = nullptr;
-  AccessSemantics accessSemantics;
+  AccessSemantics accessSemantics = AccessSemantics::Ordinary;
   Type type;
   if (auto dre = dyn_cast<DeclRefExpr>(result.getStorageRef())) {
     storage = dyn_cast<AbstractStorageDecl>(dre->getDecl());
@@ -3324,6 +2401,16 @@ Expr *SILGenFunction::findStorageReferenceExprForMoveOnly(Expr *argExpr,
 
   if (!storage)
     return nullptr;
+
+  // A capture held as a value has no memory to consume in place.
+  if (auto *vd = dyn_cast<VarDecl>(storage)) {
+    auto it = VarLocs.find(vd);
+    if (kind == StorageReferenceOperationKind::Consume &&
+        it != VarLocs.end() && vd->getDeclContext() != FunctionDC &&
+        !silConv.useLoweredAddresses() &&
+        it->second.value->getType().isObject())
+      return nullptr;
+  }
 
   // This should match the strategy computation used in
   // SILGenLValue::visit{DeclRef,Member}RefExpr.
@@ -3422,7 +2509,7 @@ SILGenFunction::findStorageReferenceExprForBorrowExpr(Expr *argExpr) {
   if (!borrowExpr)
     return nullptr;
 
-  return StorageRefResult::findStorageReferenceExprForBorrow(
+  return StorageRefResult::findStorageReferenceExprForBorrow(SGM.M,
              borrowExpr->getSubExpr())
       .getTransitiveRoot();
 }
@@ -3441,11 +2528,11 @@ ArgumentSource::findStorageReferenceExprForBorrowExpr(SILGenFunction &SGF) && {
   return lvExpr;
 }
 
-Expr *ArgumentSource::findStorageReferenceExprForBorrow() && {
+Expr *ArgumentSource::findStorageReferenceExprForBorrow(SILModule &M) && {
   if (!isExpr()) return nullptr;
 
   auto argExpr = asKnownExpr();
-  auto *lvExpr = StorageRefResult::findStorageReferenceExprForBorrow(argExpr)
+  auto *lvExpr = StorageRefResult::findStorageReferenceExprForBorrow(M, argExpr)
                      .getTransitiveRoot();
 
   // Claim the value of this argument if we found a storage reference.
@@ -3454,6 +2541,43 @@ Expr *ArgumentSource::findStorageReferenceExprForBorrow() && {
   }
 
   return lvExpr;
+}
+
+/// Whether every reference `expr` goes through is strong, so that a dependence
+/// on storage interior to the referent can be rooted in something that outlives
+/// it.
+///
+/// Weak and unowned references don't keep an instance alive, so they break
+/// the strong chain.
+static bool hasStrongReferenceChain(Expr *expr) {
+  auto isStrong = [](ConcreteDeclRef declRef) -> VarDecl * {
+    auto *vd = dyn_cast_or_null<VarDecl>(declRef.getDecl());
+    if (!vd)
+      return nullptr;
+    if (auto *attr = vd->getAttrs().getAttribute<ReferenceOwnershipAttr>()) {
+      if (attr->get() != ReferenceOwnership::Strong)
+        return nullptr;
+    }
+    return vd;
+  };
+
+  expr = expr->getSemanticsProvidingExpr();
+  if (auto *load = dyn_cast<LoadExpr>(expr))
+    return hasStrongReferenceChain(load->getSubExpr());
+  if (auto *force = dyn_cast<ForceValueExpr>(expr))
+    return hasStrongReferenceChain(force->getSubExpr());
+  if (auto *bind = dyn_cast<BindOptionalExpr>(expr))
+    return hasStrongReferenceChain(bind->getSubExpr());
+  if (auto *optEval = dyn_cast<OptionalEvaluationExpr>(expr))
+    return hasStrongReferenceChain(optEval->getSubExpr());
+  if (auto *dre = dyn_cast<DeclRefExpr>(expr))
+    return isStrong(dre->getDeclRef()) != nullptr;
+  if (auto *mre = dyn_cast<MemberRefExpr>(expr)) {
+    if (!isStrong(mre->getMember()))
+      return false;
+    return hasStrongReferenceChain(mre->getBase());
+  }
+  return false;
 }
 
 ManagedValue
@@ -3476,6 +2600,11 @@ SILGenFunction::tryEmitAddressableParameterAsAddress(ArgumentSource &&arg,
     return ManagedValue();
   };
   
+  // See through opaque value placeholders, e.g. the for-each sequence.
+  if (auto *OV = dyn_cast<OpaqueValueExpr>(expr)) {
+    if (auto *underlying = OpaqueExprs.lookup(OV))
+      expr = underlying;
+  }
   if (auto le = dyn_cast<LoadExpr>(expr)) {
     expr = le->getSubExpr();
   }
@@ -3484,6 +2613,23 @@ SILGenFunction::tryEmitAddressableParameterAsAddress(ArgumentSource &&arg,
       if (auto addr = getVariableAddressableBuffer(param, expr,
                                                    ownership)) {
         return ManagedValue::forBorrowedAddressRValue(addr);
+      }
+    }
+  }
+  if (auto ae = dyn_cast<ApplyExpr>(expr)) {
+    if (auto declRef = ae->getFn()->getReferencedDecl()) {
+      if (declRef.getDecl()->getModuleContext()->isBuiltinModule()) {
+        auto &builtinInfo
+          = SGM.M.getBuiltinInfo(declRef.getDecl()->getBaseIdentifier());
+        // TODO: Support things like Builtin.makeBorrow(Builtin.borrowAt(p)).
+        // We should call a SGF.tryEmitBuiltinAsAddres() helper here. But
+        // CallEmission does not have a way to query ahead of time whether its
+        // result will be loaded into its RValue result.
+        if (builtinInfo.ID == BuiltinValueKind::BorrowAt) {
+          SGM.diagnose(expr, diag::not_implemented,
+                       "Builtin.borrowAt must be direclty returned from a "
+                       "borrow accessor");
+        }
       }
     }
   }
@@ -3540,13 +2686,14 @@ SILGenFunction::tryEmitAddressableParameterAsAddress(ArgumentSource &&arg,
   switch (strategy.getKind()) {
   case AccessStrategy::Storage: {
     auto vd = cast<VarDecl>(memberStorage);
-    // TODO: Is it possible and/or useful for class storage to be
-    // addressable?
-    if (!vd->isInstanceMember()
-        || !isa<StructDecl>(vd->getDeclContext())) {
+    if (!vd->isInstanceMember()) {
       return notAddressable();
     }
-  
+    auto *declContext = vd->getDeclContext();
+    if (!isa<StructDecl>(declContext) && !isa<ClassDecl>(declContext)) {
+      return notAddressable();
+    }
+
     // If the storage holds the fully-abstracted representation of the
     // type, then we can use its address.
     auto absBaseTy = getLoweredType(AbstractionPattern::getOpaque(),
@@ -3554,23 +2701,42 @@ SILGenFunction::tryEmitAddressableParameterAsAddress(ArgumentSource &&arg,
     auto memberTy = absBaseTy.getFieldType(vd, &F);
     auto absMemberTy = getLoweredType(AbstractionPattern::getOpaque(),
                             lookupExpr->getType()->getWithoutSpecifierType());
-    
+
     if (memberTy.getAddressType() != absMemberTy.getAddressType()) {
       // The storage is not fully abstracted, so it can't serve as a
       // stable address.
       return notAddressable();
     }
-    
+
+    if (isa<ClassDecl>(declContext)) {
+      // A class instance holds its stored properties at a stable address for as
+      // long as the instance is alive, so unlike a struct the base does not
+      // itself have to be addressable. We only need to make sure that the
+      // instance stays alive.
+      //
+      // This only makes sense for a 'let' field, because it cannot be modified.
+      if (!vd->isLet() || accessKind != AccessKind::Read
+          || !hasStrongReferenceChain(lookupExpr->getBase())) {
+        return notAddressable();
+      }
+      // Project the field as an l-value: RefElementComponent borrows the
+      // instance using formal access, so that borrow outlives the call this
+      // address is passed to.
+      LValue lv = emitLValue(lookupExpr, SGFAccessKind::BorrowedAddressRead);
+      auto fieldAddr = emitAddressOfLValue(lookupExpr, std::move(lv));
+      return ManagedValue::forBorrowedAddressRValue(fieldAddr.getValue());
+    }
+
     // Otherwise, we can project the field address from the stable address
     // of the base, if it has one. Try to get the stable address for the
     // base.
     auto baseAddr = tryEmitAddressableParameterAsAddress(
       ArgumentSource(lookupExpr->getBase()), ownership);
-      
+
     if (!baseAddr) {
       return notAddressable();
     }
-    
+
     // Project the field's address.
     auto fieldAddr = B.createStructElementAddr(lookupExpr,
                                                baseAddr.getValue(), vd);
@@ -3715,7 +2881,8 @@ public:
   // origFormalType is a function type.
   void emitPreparedArgs(PreparedArguments &&args,
                         AbstractionPattern origFormalType,
-                        ArrayRef<LifetimeDependenceInfo> lifetimeDependencies) {
+                        ArrayRef<LifetimeDependenceInfo> lifetimeDependencies,
+                        unsigned lifetimeDependenciesBaseIndex) {
     assert(args.isValid());
     auto params = args.getParams();
     auto argSources = std::move(args).getSources();
@@ -3747,7 +2914,7 @@ public:
               continue;
             }
             
-            if (scoped->contains(i)) {
+            if (scoped->contains(lifetimeDependenciesBaseIndex + i)) {
               addressable = SGF.getTypeProperties(origFormalParamType,
                                                   origFormalParamType.getType())
                 .isAddressableForDependencies();
@@ -3779,6 +2946,12 @@ private:
   void emit(ArgumentSource &&arg, AbstractionPattern origParamType,
             bool isAddressable,
             std::optional<AnyFunctionType::Param> origParam = std::nullopt) {
+    // An @in_cxx argument is consumed, so it cannot borrow a variable's storage
+    // in place; materialize a temporary the caller destroys instead.
+    if (isAddressable && ParamInfos.front().getConvention() ==
+                             ParameterConvention::Indirect_In_CXX)
+      isAddressable = false;
+
     if (isAddressable) {
       // If the function takes an addressable parameter, and its argument is
       // a reference to an addressable declaration with compatible ownership,
@@ -3789,10 +2962,20 @@ private:
       } else if (isMutatingParameter(ParamInfos.front().getConvention())) {
         paramOwnership = ValueOwnership::InOut;
       } else {
-        paramOwnership = ValueOwnership::Owned;      
+        paramOwnership = ValueOwnership::Owned;
       }
       if (auto addr = SGF.tryEmitAddressableParameterAsAddress(std::move(arg),
                                                               paramOwnership)) {
+        // Under opaque values, an addressable parameter is still lowered as an
+        // '@in_guaranteed' parameter, but that is a by-value object rather than
+        // an address. Load the addressable buffer so the argument matches the
+        // callee's convention. AddressLowering forwards the buffer's address
+        // back into the call, which keeps the address stable.
+        if (!SGF.silConv.isSILIndirect(ParamInfos.front())) {
+          assert(paramOwnership == ValueOwnership::Shared &&
+                 "only guaranteed addressable parameters can be object typed");
+          addr = SGF.emitManagedLoadBorrow(ApplyLoc, addr.getValue());
+        }
         claimNextParameters(1);
         Args.push_back(addr);
         return;
@@ -3802,7 +2985,12 @@ private:
     if (!arg.hasLValueType()) {
       // If the unsubstituted function type has a parameter of tuple type,
       // explode the tuple value.
-      if (origParamType.isTuple()) {
+      //
+      // However, a C++ reference to an aggregate imported as a tuple is passed
+      // as a single indirect value rather than exploded into its elements.
+      bool isClangReference = origParamType.isClangType() &&
+                              origParamType.getClangType()->isReferenceType();
+      if (origParamType.isTuple() && !isClangReference) {
         emitExpanded(std::move(arg), origParamType);
         return;
       }
@@ -3909,7 +3097,8 @@ private:
     // Handle yields of storage reference expressions specially so that we
     // don't emit them as +1 r-values and then expand.
     if (Options.contains(Flag::IsYield)) {
-      if (auto result = std::move(arg).findStorageReferenceExprForBorrow()) {
+      if (auto result = std::move(arg)
+            .findStorageReferenceExprForBorrow(SGF.SGM.M)) {
         emitExpandedBorrowed(result, origParamType);
         return;
       }
@@ -3940,6 +3129,29 @@ private:
       }
       emitPackArg(packEltSources, origElt.getOrigType());
     });
+  }
+
+  static ManagedValue
+  emitNativeToCppBridgedSmartPtr(ArgumentSource &&argSrc,
+                                 const clang::CXXRecordDecl *rd,
+                                 SILType destType, SILGenFunction &SGF) {
+    auto *clangLoader = SGF.getASTContext().getClangModuleLoader();
+    auto decl = cast<StructDecl>(clangLoader->lookupImportedDecl(rd));
+
+    // The bridging constructor is always found here, since the smart pointer
+    // is validated when it is imported.
+    ConstructorDecl *selected = clangLoader->getRefCountedPtrBridgingCtor(decl);
+    ASSERT(selected && "BridgedSmartPtr should have bridging constructor");
+    SILLocation loc = argSrc.getLocation();
+    SILDeclRef c(selected, SILDeclRef::Kind::Allocator, true);
+    SILValue bridgingFn = SGF.emitGlobalFunctionRef(loc, c);
+
+    auto temporary = SGF.emitTemporary(loc, SGF.getTypeLowering(destType));
+    SGF.B.createApply(loc, bridgingFn, {},
+                      {temporary->getAddress(),
+                       std::move(argSrc).getAsSingleValue(SGF).getValue()});
+    temporary->finishInitialization(SGF);
+    return temporary->getManagedAddress();
   }
 
   void emitIndirect(ArgumentSource &&arg,
@@ -3981,13 +3193,25 @@ private:
                 loc, result);
           }
         }
-        result = result.materialize(SGF, loc);
+        // A borrowed value may itself be a formal-evaluation borrow, such as
+        // a borrowed subscript index, so the borrow of the temporary has to
+        // end with the formal access rather than with the enclosing scope.
+        result = SGF.isInFormalEvaluationScope()
+                     ? result.formallyMaterialize(SGF, loc)
+                     : result.materialize(SGF, loc);
       }
 
     // Otherwise, simultaneously emit and reabstract.
     } else {
-      result = std::move(arg).materialize(SGF, origParamType,
-                                          SGF.getSILInterfaceType(param));
+      // Try materialize via bridging conversion first.
+      auto substFormalType = arg.getSubstRValueType();
+      auto destType = SGF.getSILInterfaceType(param);
+      if (substFormalType.isForeignReferenceType())
+        if (auto rd = Lowering::getBridgedSmartPtr(origParamType))
+          result =
+              emitNativeToCppBridgedSmartPtr(std::move(arg), rd, destType, SGF);
+      if (!result)
+        result = std::move(arg).materialize(SGF, origParamType, destType);
     }
 
     Args.push_back(result);
@@ -4029,7 +3253,7 @@ private:
     assert(paramsSlice.size() == 1);
 
     // Try to find an expression we can emit as an l-value.
-    auto lvExpr = std::move(arg).findStorageReferenceExprForBorrow();
+    auto lvExpr = std::move(arg).findStorageReferenceExprForBorrow(SGF.SGM.M);
     if (!lvExpr) return false;
 
     emitBorrowed(lvExpr, loweredSubstArgType, loweredSubstParamType,
@@ -4350,7 +3574,7 @@ private:
                                 SILValue packExpansionIndex,
                                 SILValue packIndex) {
       auto partialCleanup = CleanupHandle::invalid();
-      if (!tupleTL.isTrivial()) {
+      if (!tupleTL.isTrivial(&SGF.F)) {
         partialCleanup =
           SGF.enterPartialDestroyPackCleanup(packAddr, formalPackType,
                                              packComponentIndex,
@@ -4421,7 +3645,7 @@ private:
     });
 
     // If the tuple is trivial, we don't need a cleanup.
-    if (tupleTL.isTrivial())
+    if (tupleTL.isTrivial(&SGF.F))
       return CleanupHandle::invalid();
 
     // Otherwise, push a full-tuple cleanup for it.
@@ -4454,7 +3678,7 @@ private:
     // scope, then pop the scope and recreate the cleanup.
     auto eltAddr = eltInit->getManagedAddress().forward(SGF);
     scope.pop();
-    auto cleanup = (paramTL.isTrivial()
+    auto cleanup = (paramTL.isTrivial(&SGF.F)
                       ? CleanupHandle::invalid()
                       : SGF.enterDestroyCleanup(eltAddr));
 
@@ -4693,6 +3917,8 @@ private:
   }
 };
 
+} // end anonymous namespace
+
 static ManagedValue
 emitDefaultArgument(SILGenFunction &SGF, DefaultArgumentExpr *E,
                     AbstractionPattern origType, SILType expectedTy,
@@ -4780,7 +4006,7 @@ static void emitBorrowedLValueRecursive(SILGenFunction &SGF,
   // Load if necessary.
   if (value.getType().isAddress()) {
     if (!param.isIndirectInGuaranteed() || !SGF.silConv.useLoweredAddresses()) {
-      if (value.getType().isMoveOnly()) {
+      if (value.getType().isMoveOnly() && !param.isIndirectInGuaranteed()) {
         // We use a formal access load [copy] instead of a load_borrow here
         // since in the case where we have a second parameter that is consuming,
         // we want to avoid emitting invalid SIL and instead allow for the
@@ -4792,6 +4018,12 @@ static void emitBorrowedLValueRecursive(SILGenFunction &SGF,
         // guaranteed to be within the access scope meaning that it is easy for
         // SIL passes like the move only checker to convert this to a
         // load_borrow.
+        //
+        // For @in_guaranteed destinations the callee borrows, so emit a real
+        // load_borrow — emitting load [copy] there would be a copy of a
+        // ~Copyable value that the move-only checker can't always remove
+        // (in particular under opaque values, AddressLowering reifies it as
+        // alloc_stack + copy_addr [init] before the checker runs).
         value = SGF.B.createFormalAccessLoadCopy(loc, value);
         // Strip off the cleanup from the load [copy] since we do not want the
         // cleanup to be forwarded.
@@ -4908,8 +4140,6 @@ void DelayedArgument::emitConsumedLValue(SILGenFunction &SGF,
   assert(params.empty());
 }
 
-} // end anonymous namespace
-
 namespace {
 /// Cleanup to destroy an uninitialized box.
 class DeallocateUninitializedBox : public Cleanup {
@@ -4979,7 +4209,8 @@ public:
   }
 };
 
-namespace {
+namespace swift {
+namespace Lowering {
 
 /// A structure for conveniently claiming sets of uncurried parameters.
 struct ParamLowering {
@@ -4991,7 +4222,8 @@ struct ParamLowering {
 
   ParamLowering(CanSILFunctionType fnType, SILGenFunction &SGF)
       : Params(fnType->getUnsubstitutedType(SGF.SGM.M)->getParameters()),
-        Rep(fnType->getRepresentation()), fnConv(fnType, SGF.SGM.M),
+        Rep(fnType->getRepresentation()),
+        fnConv(fnType, SILAddressConventions::forFunction(SGF.F)),
         typeExpansionContext(SGF.getTypeExpansionContext()) {}
 
   ClaimedParamsRef claimParams(AbstractionPattern origFormalType,
@@ -5079,238 +4311,80 @@ struct ParamLowering {
   }
 };
 
-} // end anonymous namespace
+} // end namespace Lowering
+} // end namespace swift
 
-//===----------------------------------------------------------------------===//
-//                                  CallSite
-//===----------------------------------------------------------------------===//
+void CallSite::emit(SILGenFunction &SGF, AbstractionPattern origFormalType,
+                    CanSILFunctionType substFnType,
+                    ArrayRef<LifetimeDependenceInfo> lifetimeDependencies,
+                    unsigned lifetimeDependenciesBaseIndex,
+                    ParamLowering &lowering,
+                    SmallVectorImpl<ManagedValue> &args,
+                    SmallVectorImpl<DelayedArgument> &delayedArgs,
+                    const ForeignInfo &foreign) && {
+  auto params = lowering.claimParams(origFormalType, getParams(), foreign);
 
-namespace {
-
-/// An application of possibly unevaluated arguments in the form of an
-/// ArgumentSource to a Callee.
-class CallSite {
-public:
-  SILLocation Loc;
-
-private:
-  PreparedArguments Args;
-  /// Is this a 'rethrows' function that is known not to throw?
-  bool NoThrows;
-  /// Is this a 'reasync' function that is known not to 'await'?
-  bool NoAsync;
-
-public:
-  CallSite(SILLocation loc, PreparedArguments &&args,
-           bool isNoThrows=false, bool isNoAsync=false)
-      : Loc(loc), Args(std::move(args)),
-        NoThrows(isNoThrows), NoAsync(isNoAsync) {
-    assert(Args.isValid());
-  }
-
-  /// Return the substituted, unlowered AST parameter types of the argument.
-  ArrayRef<AnyFunctionType::Param> getParams() const { return Args.getParams(); }
-
-  bool isNoThrows() const { return NoThrows; }
-
-  bool isNoAsync() const { return NoAsync; }
-
-  /// Evaluate arguments and begin any inout formal accesses.
-  void emit(SILGenFunction &SGF, AbstractionPattern origFormalType,
-            CanSILFunctionType substFnType,
-            ArrayRef<LifetimeDependenceInfo> lifetimeDependencies,
-            ParamLowering &lowering,
-            SmallVectorImpl<ManagedValue> &args,
-            SmallVectorImpl<DelayedArgument> &delayedArgs,
-            const ForeignInfo &foreign) && {
-    auto params = lowering.claimParams(origFormalType, getParams(), foreign);
-
-    ArgEmitter::OptionSet options;
-    if (substFnType->isCoroutine())
-      options |= ArgEmitter::IsForCoroutine;
-    ArgEmitter emitter(SGF, Loc, lowering.Rep, options, params, args,
-                       delayedArgs, foreign);
-    emitter.emitPreparedArgs(std::move(Args), origFormalType,
-                             lifetimeDependencies);
-  }
-
-  /// Take the arguments for special processing, in place of the above.
-  PreparedArguments &&forward() && {
-    return std::move(Args);
-  }
-};
-
-} // end anonymous namespace
-
-//===----------------------------------------------------------------------===//
-//                                CallEmission
-//===----------------------------------------------------------------------===//
-
-namespace {
-
-/// Once the Callee and CallSites have been prepared by SILGenApply,
-/// generate SIL for a fully-formed call.
-///
-/// The lowered function type of the callee defines an abstraction pattern
-/// for evaluating argument values of tuple type directly into explosions of
-/// scalars where possible.
-///
-/// If there are more call sites than the natural uncurry level, they are
-/// have to be applied recursively to each intermediate callee.
-///
-/// Also inout formal access and parameter and result conventions are
-/// handled here, with some special logic required for calls with +0 self.
-class CallEmission {
-  SILGenFunction &SGF;
-
-  std::optional<CallSite> selfArg;
-  std::optional<CallSite> callSite;
-
-  Callee callee;
-  FormalEvaluationScope initialWritebackScope;
-  std::optional<ActorIsolation> implicitActorHopTarget;
-  bool implicitlyThrows;
-  bool canUnwind;
-
-public:
-  /// Create an emission for a call of the given callee.
-  CallEmission(SILGenFunction &SGF, Callee &&callee,
-               FormalEvaluationScope &&writebackScope)
-      : SGF(SGF), callee(std::move(callee)),
-        initialWritebackScope(std::move(writebackScope)),
-        implicitActorHopTarget(std::nullopt), implicitlyThrows(false),
-        canUnwind(false) {}
-
-  /// A factory method for decomposing the apply expr \p e into a call
-  /// emission.
-  static CallEmission forApplyExpr(SILGenFunction &SGF, ApplyExpr *e);
-
-  /// Add a level of function application by passing in its possibly
-  /// unevaluated arguments and their formal type.
-  void addCallSite(CallSite &&site) {
-    // Append to the main argument list if we have uncurry levels remaining.
-    assert(!callSite.has_value());
-    callSite = std::move(site);
-  }
-
-  /// Add a level of function application by passing in its possibly
-  /// unevaluated arguments and their formal type
-  template<typename...T>
-  void addCallSite(T &&...args) {
-    addCallSite(CallSite{std::forward<T>(args)...});
-  }
-
-  void addSelfParam(SILLocation loc,
-                    ArgumentSource &&self,
-                    AnyFunctionType::Param selfParam) {
-    assert(!selfArg.has_value());
-
-    PreparedArguments preparedSelf(llvm::ArrayRef<AnyFunctionType::Param>{selfParam});
-    preparedSelf.addArbitrary(std::move(self));
-
-    selfArg = CallSite(loc, std::move(preparedSelf));
-  }
-
-  /// Is this a fully-applied enum element constructor call?
-  bool isEnumElementConstructor() {
-    return (callee.kind == Callee::Kind::EnumElement);
-  }
-
-  /// Sets a flag that indicates whether this call be treated as being 
-  /// implicitly async, i.e., it requires a hop_to_executor prior to 
-  /// invoking the sync callee, etc.
-  void
-  setImplicitlyAsync(std::optional<ActorIsolation> implicitActorHopTarget) {
-    this->implicitActorHopTarget = implicitActorHopTarget;
-  }
-
-  /// Sets a flag that indicates whether this call be treated as being
-  /// implicitly throws, i.e., the call may be delegating to a proxy function
-  /// which actually is throwing, regardless whether or not the actual target
-  /// function can throw or not.
-  void setImplicitlyThrows(bool flag) { implicitlyThrows = flag; }
-
-  void setCanUnwind(bool flag) { canUnwind = flag; }
-
-  CleanupHandle applyCoroutine(SmallVectorImpl<ManagedValue> &yields);
-
-  ManagedValue applyBorrowMutateAccessor();
-
-  RValue apply(SGFContext C = SGFContext()) {
-    initialWritebackScope.verify();
-
-    // Emit the first level of call.
-    auto value = applyFirstLevelCallee(C);
-
-    // End of the initial writeback scope.
-    // FIXME: Unnecessary?
-    initialWritebackScope.verify();
-    initialWritebackScope.pop();
-
-    return value;
-  }
-
-  // Movable, but not copyable.
-  CallEmission(CallEmission &&e) = default;
-
-private:
-  CallEmission(const CallEmission &) = delete;
-  CallEmission &operator=(const CallEmission &) = delete;
-
-  /// Emit all of the arguments for a normal apply. This means an apply that
-  /// is not:
-  ///
-  /// 1. A specialized emitter (e.g. an emitter for a builtin).
-  /// 2. A partially applied super method.
-  /// 3. An enum element constructor.
-  ///
-  /// It is though all other initial calls and subsequent callees that we feed
-  /// the first callee into.
-  ///
-  /// This returns whether or not any arguments were able to throw in
-  /// ApplyOptions.
-  ApplyOptions emitArgumentsForNormalApply(
-      AbstractionPattern origFormalType, CanSILFunctionType substFnType,
-      ArrayRef<LifetimeDependenceInfo> lifetimeDependencies,
-      const ForeignInfo &foreign, SmallVectorImpl<ManagedValue> &uncurriedArgs,
-      std::optional<SILLocation> &uncurriedLoc);
-
-  RValue
-  applySpecializedEmitter(SpecializedEmitter &specializedEmitter, SGFContext C);
-
-  RValue applyEnumElementConstructor(SGFContext C);
-
-  RValue applyNormalCall(SGFContext C);
-
-  RValue applyFirstLevelCallee(SGFContext C);
-};
-
-} // end anonymous namespace
+  ArgEmitter::OptionSet options;
+  if (substFnType->isCoroutine())
+    options |= ArgEmitter::IsForCoroutine;
+  ArgEmitter emitter(SGF, Loc, lowering.Rep, options, params, args,
+                     delayedArgs, foreign);
+  emitter.emitPreparedArgs(std::move(Args), origFormalType,
+                           lifetimeDependencies,
+                           lifetimeDependenciesBaseIndex);
+}
 
 namespace {
 /// Cleanup to end a coroutine application.
-class EndCoroutineApply : public Cleanup {
+///
+/// The borrows to end before the coroutine is ended live in a tail allocated
+/// after the cleanup (see CleanupManager::pushCleanupWithTail), since cleanups
+/// are memcpy'd around and never destroyed, so they cannot own memory. The
+/// tail is read relative to 'this' because the cleanup stack relocates
+/// cleanups.
+class EndCoroutineApply final
+    : public Cleanup,
+      private llvm::TrailingObjects<EndCoroutineApply, BeginBorrowInst *> {
+  friend TrailingObjects;
+
   SILValue ApplyToken;
   bool CanUnwind;
-  std::vector<BeginBorrowInst *> BorrowedMoveOnlyValues;
+  unsigned NumBorrowedMoveOnlyValues = 0;
+
+  ArrayRef<BeginBorrowInst *> getBorrowedMoveOnlyValues() {
+    return getTrailingObjects(NumBorrowedMoveOnlyValues);
+  }
+
 public:
+  /// The tail size to push this cleanup with, to hold up to \p capacity
+  /// borrows.
+  static size_t getTailSize(unsigned capacity) {
+    return additionalSizeToAlloc<BeginBorrowInst *>(capacity);
+  }
+
   EndCoroutineApply(SILValue applyToken, bool CanUnwind)
       : ApplyToken(applyToken), CanUnwind(CanUnwind) {}
 
   void setBorrowedMoveOnlyValues(ArrayRef<BeginBorrowInst *> values) {
-    BorrowedMoveOnlyValues.insert(BorrowedMoveOnlyValues.end(),
-                                  values.begin(), values.end());
+    assert(NumBorrowedMoveOnlyValues == 0 && "borrowed values already set");
+    assert(getTailSize(values.size()) <=
+               allocated_size() - sizeof(EndCoroutineApply) &&
+           "not enough tail storage for the borrowed values");
+    llvm::copy(values, getTrailingObjects());
+    NumBorrowedMoveOnlyValues = values.size();
   }
 
   void emit(SILGenFunction &SGF, CleanupLocation l, ForUnwind_t forUnwind) override {
-    for (auto i = BorrowedMoveOnlyValues.rbegin(), e = BorrowedMoveOnlyValues.rend();
-         i != e; ++i) {
+    auto borrowedValues = getBorrowedMoveOnlyValues();
+    for (auto i = borrowedValues.rbegin(), e = borrowedValues.rend(); i != e;
+         ++i) {
       SGF.B.createEndBorrow(l, *i);
       SGF.B.createDestroyValue(l, (*i)->getOperand());
     }
     if (forUnwind && CanUnwind) {
       SGF.B.createAbortApply(l, ApplyToken);
     } else {
+      // TODO: This is not correct when coroutine has a normal result
       SGF.B.createEndApply(l, ApplyToken,
                            SILType::getEmptyTupleType(SGF.getASTContext()));
     }
@@ -5328,20 +4402,29 @@ public:
 
 CleanupHandle
 CallEmission::applyCoroutine(SmallVectorImpl<ManagedValue> &yields) {
+  return applyPreparedCoroutine(prepareCoroutine(), yields);
+}
+
+EvaluatedArguments CallEmission::prepareCoroutine() {
   auto origFormalType = callee.getOrigFormalType();
 
   // Get the callee type information.
   auto calleeTypeInfo = callee.getTypeInfo(SGF);
 
-  SmallVector<ManagedValue, 4> uncurriedArgs;
-  std::optional<SILLocation> uncurriedLoc;
-
   // Evaluate the arguments.
-  ApplyOptions options = emitArgumentsForNormalApply(
-      origFormalType, calleeTypeInfo.substFnType,
-      origFormalType.getLifetimeDependencies(),
-      calleeTypeInfo.foreign, uncurriedArgs,
-      uncurriedLoc);
+  return evaluateArguments(origFormalType, calleeTypeInfo.substFnType,
+                           origFormalType.getLifetimeDependencies(),
+                           calleeTypeInfo.foreign);
+}
+
+CleanupHandle
+CallEmission::applyPreparedCoroutine(EvaluatedArguments &&arguments,
+                                     SmallVectorImpl<ManagedValue> &yields) {
+  auto calleeTypeInfo = callee.getTypeInfo(SGF);
+
+  // Begin the formal accesses of the arguments.
+  SmallVector<ManagedValue, 4> uncurriedArgs;
+  finishArguments(arguments, calleeTypeInfo.foreign, uncurriedArgs);
 
   // Now evaluate the callee.
   std::optional<ManagedValue> borrowedSelf;
@@ -5351,9 +4434,9 @@ CallEmission::applyCoroutine(SmallVectorImpl<ManagedValue> &yields) {
 
   auto fnValue = callee.getFnValue(SGF, borrowedSelf);
 
-  return SGF.emitBeginApply(uncurriedLoc.value(), fnValue, canUnwind,
-                            callee.getSubstitutions(), uncurriedArgs,
-                            calleeTypeInfo.substFnType, options, yields);
+  return SGF.emitBeginApply(
+      callSite->Loc, fnValue, canUnwind, callee.getSubstitutions(),
+      uncurriedArgs, calleeTypeInfo.substFnType, arguments.options, yields);
 }
 
 CleanupHandle SILGenFunction::emitBeginApply(
@@ -5375,7 +4458,8 @@ CleanupHandle SILGenFunction::emitBeginApply(
 
   // Push a cleanup to end the application.
   // TODO: destroy all the arguments at exactly this point?
-  Cleanups.pushCleanup<EndCoroutineApply>(token, canUnwind);
+  Cleanups.pushCleanupWithTail<EndCoroutineApply>(
+      EndCoroutineApply::getTailSize(yieldValues.size()), token, canUnwind);
   auto endApplyHandle = getTopCleanup();
 
   // Manage all the yielded values.
@@ -5440,9 +4524,6 @@ ManagedValue CallEmission::applyBorrowMutateAccessor() {
   // Get the callee type information.
   auto calleeTypeInfo = callee.getTypeInfo(SGF);
 
-  std::optional<ManagedValue> self;
-  auto fnValue = callee.getFnValue(SGF, self);
-
   // Evaluate the arguments.
   SmallVector<ManagedValue, 4> uncurriedArgs;
   std::optional<SILLocation> uncurriedLoc;
@@ -5453,12 +4534,42 @@ ManagedValue CallEmission::applyBorrowMutateAccessor() {
 
   auto selfArgMV = uncurriedArgs.back();
 
+  std::optional<ManagedValue> self;
+  if (callee.requiresSelfValueForDispatch()) {
+    self = selfArgMV;
+  }
+  auto fnValue = callee.getFnValue(SGF, self);
+
   // Strip the unnecessary copy_value + mark_unresolved_non_copyable_value +
   // begin_borrow instructions added for move-only self argument.
   if (selfArgMV.getValue()->getType().isMoveOnly() &&
       selfArgMV.getValue()->getType().isObject()) {
-    uncurriedArgs.back() = ManagedValue::forBorrowedObjectRValue(
+    selfArgMV = ManagedValue::forBorrowedObjectRValue(
         lookThroughMoveOnlyCheckerPattern(selfArgMV.getValue()));
+  }
+
+  // Under opaque values, a borrow accessor's @in_guaranteed self is lowered to a
+  // by-value object, but the base here can still be an address, e.g. the
+  // begin_access of an inout base. Load it so the argument matches the callee's
+  // self convention.
+  //
+  // This keys off the callee's lowered self type rather than the accessor kind.
+  // A mutating mutate accessor takes @inout self, and Indirect_Inout is an
+  // address in every mode: isIndirectSILParam returns true for it without
+  // consulting loweredAddresses. Such a base is passed through untouched and
+  // stays mutable at the call site. Self is loaded only when it is genuinely
+  // by-value: a borrow accessor, or a mutate accessor whose self isn't inout
+  // (on a class, or an explicit 'nonmutating mutate').
+  if (!SGF.silConv.useLoweredAddresses() && selfArgMV.getType().isAddress()) {
+    SILFunctionConventions substConv(calleeTypeInfo.substFnType,
+                                     SILAddressConventions::forFunction(SGF.F));
+    auto selfParamTy = substConv.getSILType(
+        calleeTypeInfo.substFnType->getSelfParameter(),
+        SGF.getTypeExpansionContext());
+    if (selfParamTy.isObject()) {
+      selfArgMV =
+          SGF.emitManagedLoadBorrow(uncurriedLoc.value(), selfArgMV.getValue());
+    }
   }
 
   if (fnValue.getFunction()->getConventions().hasGuaranteedResult()) {
@@ -5466,22 +4577,25 @@ ManagedValue CallEmission::applyBorrowMutateAccessor() {
       // unchecked_ownership is used to silence the ownership verifier for
       // returning a value produced within a load_borrow scope. SILGenCleanup
       // eliminates it and introduces return_borrow appropriately.
-      uncurriedArgs.back() =
+      selfArgMV =
           ManagedValue::forForwardedRValue(
               SGF, SGF.B.createUncheckedOwnership(uncurriedLoc.value(),
                                                   selfArgMV.getValue()));
     }
   }
 
+  // Write-back the self arg.
+  uncurriedArgs.back() = selfArgMV;
+
   auto value = SGF.applyBorrowMutateAccessor(
-      uncurriedLoc.value(), fnValue, canUnwind, callee.getSubstitutions(),
+      uncurriedLoc.value(), fnValue, callee.getSubstitutions(),
       uncurriedArgs, calleeTypeInfo.substFnType, options);
 
   return value;
 }
 
 ManagedValue SILGenFunction::applyBorrowMutateAccessor(
-    SILLocation loc, ManagedValue fn, bool canUnwind, SubstitutionMap subs,
+    SILLocation loc, ManagedValue fn, SubstitutionMap subs,
     ArrayRef<ManagedValue> args, CanSILFunctionType substFnType,
     ApplyOptions options) {
   // Emit the call.
@@ -5490,12 +4604,14 @@ ManagedValue SILGenFunction::applyBorrowMutateAccessor(
   emitRawApply(*this, loc, fn, subs, args, substFnType, options,
                /*indirect results*/ {}, /*indirect errors*/ {}, rawResults,
                ExecutorBreadcrumb());
+  // FIXME: Support returning tuples from borrow accessors.
   assert(rawResults.size() == 1);
   auto rawResult = rawResults[0];
 
-  if (rawResult->getType().isMoveOnly()) {
-    if (rawResult->getType().isAddress()) {
-      SILFunctionConventions substFnConv(substFnType, SGM.M);
+  if (rawResult->getType().isAddress()) {
+    if (rawResult->getType().isMoveOnly()) {
+      SILFunctionConventions substFnConv(substFnType,
+                                         SILAddressConventions::forFunction(F));
       auto result = B.createMarkUnresolvedNonCopyableValueInst(
           loc, rawResult,
           substFnConv.hasInoutResult()
@@ -5505,14 +4621,33 @@ ManagedValue SILGenFunction::applyBorrowMutateAccessor(
                     NoConsumeOrAssign);
       return ManagedValue::forRValueWithoutOwnership(result);
     }
-    auto result = emitManagedCopy(loc, rawResult);
+    return ManagedValue::forForwardedRValue(*this, rawResult);
+  }
+
+  if (rawResult->getOwnershipKind() != OwnershipKind::Guaranteed) {
+     return ManagedValue::forForwardedRValue(*this, rawResult);
+  }
+
+  // A borrow accessor with a @guaranteed result is a borrow introducer, emit
+  // with cleanup.
+  auto borrowIntroducingResult = emitFormalEvaluationManagedBorrowedRValueWithCleanup(
+        loc, rawResult, rawResult);
+
+  // If the callsite is within another borrow accessor, emit unchecked_ownership
+  // which SILGenCleanup will fixup.
+  if (getFunction().getConventions().hasGuaranteedResult()) {
+    borrowIntroducingResult = B.createUncheckedOwnership(loc, borrowIntroducingResult);
+  }
+
+  if (borrowIntroducingResult.getValue()->getType().isMoveOnly()) {
+    auto result = emitManagedCopy(loc, borrowIntroducingResult.getValue());
     result = B.createMarkUnresolvedNonCopyableValueInst(
         loc, result,
         MarkUnresolvedNonCopyableValueInst::CheckKind::NoConsumeOrAssign);
     return emitManagedBeginBorrow(loc, result.getValue());
   }
 
-  return ManagedValue::forForwardedRValue(*this, rawResult);
+  return borrowIntroducingResult;
 }
 
 RValue CallEmission::applyFirstLevelCallee(SGFContext C) {
@@ -5525,7 +4660,58 @@ RValue CallEmission::applyFirstLevelCallee(SGFContext C) {
     return applyEnumElementConstructor(C);
   }
 
+  if (auto *fn = callee.getMethodName().getFuncDecl()) {
+    if (fn->isSingleYieldFunction()) {
+      return applySingleYieldCall();
+    }
+  }
+
   return applyNormalCall(C);
+}
+
+AbstractionPattern CallEmission::getOrigSingleYieldType() const {
+  // The yield is in the type of the function that `self` is applied to.
+  auto origFormalType = callee.getOrigFormalType();
+  if (selfArg) {
+    origFormalType = origFormalType.getFunctionResultType();
+  }
+  return origFormalType.getFunctionYieldType(0);
+}
+
+CanType CallEmission::getSubstSingleYieldType() const {
+  auto substFormalType = callee.getSubstFormalType();
+  if (selfArg) {
+    substFormalType = cast<FunctionType>(substFormalType.getResult());
+  }
+  return substFormalType.getYields()[0].getType();
+}
+
+RValue CallEmission::applySingleYieldCall() {
+  auto loc = callSite->Loc;
+  auto origYieldType = getOrigSingleYieldType();
+  auto substYieldType = getSubstSingleYieldType();
+
+  SmallVector<ManagedValue, 1> yields;
+  auto endApply = applyCoroutine(yields);
+  ASSERT(yields.size() == 1);
+  ManagedValue value = yields[0];
+
+  bool isOwned = value.hasCleanup();
+  if (value.getType().isAddress()) {
+    // A value yielded at an address is in the coroutine's storage, so take an
+    // owned value out and copy any other before the coroutine resumes.
+    auto &lowering = SGF.getTypeLowering(value.getType());
+    SILValue address = isOwned ? value.forward(SGF) : value.getValue();
+    value = SGF.emitLoad(loc, address, lowering, SGFContext(),
+                         isOwned ? IsTake : IsNotTake);
+  } else if (!isOwned) {
+    // A non-owned value cannot outlive the coroutine, so copy it.
+    value = value.copy(SGF, loc);
+  }
+  value = SGF.emitOrigToSubstValue(loc, value, origYieldType, substYieldType);
+
+  SGF.Cleanups.popAndEmitCleanup(endApply, CleanupLocation(loc), NotForUnwind);
+  return RValue(SGF, loc, substYieldType, value);
 }
 
 RValue CallEmission::applyNormalCall(SGFContext C) {
@@ -5565,7 +4751,19 @@ RValue CallEmission::applyNormalCall(SGFContext C) {
       calleeTypeInfo.origResultType->getFunctionResultType();
     calleeTypeInfo.substResultType =
       cast<FunctionType>(calleeTypeInfo.substResultType).getResult();
+
+    // Static methods have their lifetime dependencies placed on the inner
+    // function type, since the outer function parameter is always an independent
+    // metatype.
+    if (lifetimeDependencies.empty()) {
+      lifetimeDependencies = calleeTypeInfo.origFormalType->getLifetimeDependencies();
+    }
   }
+
+  if (expectedResultType &&
+      expectedResultType->differsOnlyInConcurrency(
+          calleeTypeInfo.substResultType))
+    calleeTypeInfo.substResultType = expectedResultType;
 
   ResultPlanPtr resultPlan = ResultPlanBuilder::computeResultPlan(
       SGF, calleeTypeInfo, callSite->Loc, uncurriedContext);
@@ -5652,14 +4850,29 @@ RValue CallEmission::applyEnumElementConstructor(SGFContext C) {
   return RValue(SGF, uncurriedLoc, formalResultType, resultMV);
 }
 
+static void checkBuiltinOperandOwnership(SILGenFunction &SGF, BuiltinInst *bi,
+                                         ArrayRef<SILParameterInfo> params,
+                                         unsigned firstArgOperand) {
+#ifndef NDEBUG
+  if (!SGF.F.hasOwnership())
+    return;
+  for (auto param : llvm::enumerate(params)) {
+    const Operand &operand = bi->getOperandRef(firstArgOperand + param.index());
+    if (operand.get()->getOwnershipKind() == OwnershipKind::None)
+      continue;
+    assert(param.value().isConsumedInCaller() == operand.isConsuming() &&
+           "builtin's declared parameter ownership disagrees with its "
+           "OperandOwnership classification");
+  }
+#endif
+}
+
 RValue
 CallEmission::applySpecializedEmitter(SpecializedEmitter &specializedEmitter,
                                       SGFContext C) {
   // We use the context emit-into initialization only for the
   // outermost call.
   SGFContext uncurriedContext = C;
-
-  ManagedValue mv;
 
   // Get the callee type information. We want to emit the arguments as
   // fully-substituted values because that's what the specialized emitters
@@ -5693,7 +4906,8 @@ CallEmission::applySpecializedEmitter(SpecializedEmitter &specializedEmitter,
   std::optional<ArgumentScope> argScope;
   std::optional<CalleeTypeInfo> calleeTypeInfo;
   SILLocation loc = callSite->Loc;
-  SILFunctionConventions substConv(substFnType, SGF.SGM.M);
+  SILFunctionConventions substConv(
+      substFnType, SILAddressConventions::forFunction(SGF.F));
 
   // If we have a named builtin and have an indirect out parameter, compute a
   // result plan/arg scope before we prepare arguments.
@@ -5737,25 +4951,40 @@ CallEmission::applySpecializedEmitter(SpecializedEmitter &specializedEmitter,
   if (resultPlan.has_value())
     (*resultPlan)->gatherIndirectResultAddrs(SGF, loc, rawArgs);
 
-  // Then add all arguments to our array, copying them if they are not at +1
-  // yet.
-  for (auto arg : uncurriedArgs) {
-    // Nonescaping closures can't be forwarded so we pass them +0.
-    if (isTrivialNoEscapeType(arg.getType())) {
-      rawArgs.push_back(arg.getValue());
+  // Padded by the number of indirect results in the signature.
+  unsigned firstArgOperand = rawArgs.size();
+
+  // Then add all arguments to our array at the ownership their parameter
+  // declares. Forwarding a cleanup into a parameter the builtin does not
+  // consume leaks the value.
+  auto params = substFnType->getParameters();
+  assert(params.size() == uncurriedArgs.size() &&
+         "builtin argument does not correspond to a lowered parameter");
+  for (auto arg : llvm::enumerate(uncurriedArgs)) {
+    if (params[arg.index()].isConsumedInCaller()) {
+      rawArgs.push_back(arg.value().ensurePlusOne(SGF, loc).forward(SGF));
     } else {
-      // Named builtins are by default assumed to take other arguments at +1,
-      // as Owned or Trivial. Named builtins that don't follow this convention
-      // must use a specialized emitter.
-      auto maybePlusOne = arg.ensurePlusOne(SGF, loc);
-      rawArgs.push_back(maybePlusOne.forward(SGF));
+      rawArgs.push_back(arg.value().getValue());
     }
   }
 
-  SILValue rawResult = SGF.B.createBuiltin(
+  auto rawResult = SGF.B.createBuiltin(
       loc, builtinName,
       substConv.getSILResultType(SGF.getTypeExpansionContext()),
       callee.getSubstitutions(), rawArgs);
+
+  checkBuiltinOperandOwnership(SGF, rawResult, params, firstArgOperand);
+
+  // Handle some special cases for specific builtins.
+  if (builtinName.is(getBuiltinName(BuiltinValueKind::AddTaskLocalValue))) {
+    SGF.addEmissionFinalizer([rawResult](SILGenFunction &SGF) {
+      SGF.finalizeAddTaskLocalValue(rawResult);
+    });
+  } else if (builtinName.is(getBuiltinName(BuiltinValueKind::TaskPushDeadline))) {
+    SGF.addEmissionFinalizer([rawResult](SILGenFunction &SGF) {
+      SGF.finalizeTaskPushDeadline(rawResult);
+    });
+  }
 
   if (argScope.has_value())
     std::move(argScope)->pop();
@@ -5780,15 +5009,14 @@ CallEmission::applySpecializedEmitter(SpecializedEmitter &specializedEmitter,
   }
 }
 
-ApplyOptions CallEmission::emitArgumentsForNormalApply(
+EvaluatedArguments CallEmission::evaluateArguments(
     AbstractionPattern origFormalType, CanSILFunctionType substFnType,
     ArrayRef<LifetimeDependenceInfo> lifetimeDependencies,
-    const ForeignInfo &foreign, SmallVectorImpl<ManagedValue> &uncurriedArgs,
-    std::optional<SILLocation> &uncurriedLoc) {
-  ApplyOptions options;
-
-  SmallVector<SmallVector<ManagedValue, 4>, 2> args;
-  SmallVector<DelayedArgument, 2> delayedArgs;
+    const ForeignInfo &foreign) {
+  EvaluatedArguments evaluated;
+  auto &options = evaluated.options;
+  auto &args = evaluated.args;
+  auto &delayedArgs = evaluated.delayedArgs;
 
   args.reserve(selfArg.has_value() ? 2 : 1);
   {
@@ -5831,13 +5059,17 @@ ApplyOptions CallEmission::emitArgumentsForNormalApply(
       
       // Claim the foreign "self" with the self param.
       auto siteForeign = ForeignInfo{foreign.self, {}, {}};
+      auto origMethodType = origFormalType.getFunctionResultType();
+      // The lifetimeDependencies structure refers to `self` by the final
+      // index after the formal method arguments.
       std::move(*selfArg).emit(SGF, origFormalType, substFnType,
                                lifetimeDependencies,
+                               origMethodType.getNumFunctionParams(),
                                paramLowering,
                                args.back(), delayedArgs,
                                siteForeign);
 
-      origFormalType = origFormalType.getFunctionResultType();
+      origFormalType = origMethodType;
     }
 
     args.push_back({});
@@ -5847,7 +5079,7 @@ ApplyOptions CallEmission::emitArgumentsForNormalApply(
     auto siteForeignError = ForeignInfo{{}, foreign.error, foreign.async};
     // Claim the method formal params.
     std::move(*callSite).emit(SGF, origFormalType, substFnType,
-                              lifetimeDependencies, paramLowering,
+                              lifetimeDependencies, 0, paramLowering,
                               args.back(), delayedArgs, siteForeignError);
   }
 
@@ -5866,7 +5098,14 @@ ApplyOptions CallEmission::emitArgumentsForNormalApply(
         SGF.B.convertToImplicitActor(callSite->Loc, erasedActor));
   }
 
-  uncurriedLoc = callSite->Loc;
+  return evaluated;
+}
+
+void CallEmission::finishArguments(
+    EvaluatedArguments &evaluated, const ForeignInfo &foreign,
+    SmallVectorImpl<ManagedValue> &uncurriedArgs) {
+  auto &args = evaluated.args;
+  auto &delayedArgs = evaluated.delayedArgs;
 
   // Emit any delayed arguments: formal accesses to inout arguments, etc.
   if (!delayedArgs.empty()) {
@@ -5885,8 +5124,18 @@ ApplyOptions CallEmission::emitArgumentsForNormalApply(
                        uncurriedArgs.end() - 1, uncurriedArgs.end());
     uncurriedArgs[foreign.self.getSelfIndex()] = selfArg;
   }
+}
 
-  return options;
+ApplyOptions CallEmission::emitArgumentsForNormalApply(
+    AbstractionPattern origFormalType, CanSILFunctionType substFnType,
+    ArrayRef<LifetimeDependenceInfo> lifetimeDependencies,
+    const ForeignInfo &foreign, SmallVectorImpl<ManagedValue> &uncurriedArgs,
+    std::optional<SILLocation> &uncurriedLoc) {
+  auto evaluated = evaluateArguments(origFormalType, substFnType,
+                                     lifetimeDependencies, foreign);
+  finishArguments(evaluated, foreign, uncurriedArgs);
+  uncurriedLoc = callSite->Loc;
+  return evaluated.options;
 }
 
 CallEmission CallEmission::forApplyExpr(SILGenFunction &SGF, ApplyExpr *e) {
@@ -5907,6 +5156,8 @@ CallEmission CallEmission::forApplyExpr(SILGenFunction &SGF, ApplyExpr *e) {
   // nested calls.
   CallEmission emission(SGF, apply.getCallee(), std::move(writebacks));
 
+  emission.setExpectedResultType(e->getType()->getCanonicalType());
+
   // Apply 'self' if provided.
   if (apply.selfParam) {
     auto substFormalType = apply.getCallee().getSubstFormalType();
@@ -5926,8 +5177,8 @@ CallEmission CallEmission::forApplyExpr(SILGenFunction &SGF, ApplyExpr *e) {
         newFlags = newFlags.withShared(true);
     }
 
-    AnyFunctionType::Param selfParam(apply.selfParam.getSubstRValueType(),
-                                     Identifier(), newFlags);
+    auto selfParam = AnyFunctionType::Param::bodyAccess(
+        apply.selfParam.getSubstRValueType(), Identifier(), newFlags);
     emission.addSelfParam(e, std::move(apply.selfParam), selfParam);
   }
 
@@ -5939,8 +5190,45 @@ CallEmission CallEmission::forApplyExpr(SILGenFunction &SGF, ApplyExpr *e) {
                          call->isNoAsync());
 
     // For an implicitly-async call, record the target of the actor hop.
-    if (auto target = call->isImplicitlyAsync())
-      emission.setImplicitlyAsync(target);
+    if (auto target = call->isImplicitlyAsync()) {
+      // ... unless the call is dispatched through a distributed thunk.
+      //
+      // The thunk is '@concurrent' or 'nonisolated(nonsending)'
+      // and never needs to run on the target actor: its local branch calls the
+      // actor-isolated target, which hops onto 'self' in its own prologue, and
+      // its remote branch never runs on the target actor at all.
+      //
+      // For a 'nonisolated(nonsending)' thunk, hopping here would be unsound:
+      // the thunk receives the caller's isolation as its implicit argument, so
+      // it must actually be running on the caller's executor.
+      //
+      // Hopping back to the caller after the call is still handled by the
+      // executor breadcrumb emitted for async callees.
+      if (!emission.callsDistributedThunk()) {
+        emission.setImplicitlyAsync(target);
+      }
+    } else {
+      // If we are emitting a call to an `async` variant of an ObjC completion
+      // handler API, we need to hop at the call site because there is no
+      // `async` function that is going to hop in its body. Such calls are
+      // referencing a sync variant with a special completion handler
+      // synthesized the compiler and the isolation context has to be
+      // established beforehand.
+      //
+      // This is specific to global-actor isolated functions because by default
+      // async variants are `nonisolated(nonsending)` and won't switch
+      // isolation.
+      auto callee = call->getCalledValue(/*skipFunctionConversions=*/true);
+      if (auto *F = dyn_cast_or_null<FuncDecl>(callee)) {
+        if (F->getForeignAsyncConvention()) {
+          if (auto crossing = call->getIsolationCrossing()) {
+            auto calleeIsolation = crossing->getCalleeIsolation();
+            if (calleeIsolation.isGlobalActor())
+              emission.setImplicitlyAsync(calleeIsolation);
+          }
+        }
+      }
+    }
   }
 
   return emission;
@@ -6062,38 +5350,6 @@ RValue SILGenFunction::emitApply(
     }
   }
 
-  // If there's a foreign error or async parameter, fill it in.
-  ManagedValue errorTemp;
-  if (auto foreignAsync = calleeTypeInfo.foreign.async) {
-    unsigned completionIndex = foreignAsync->completionHandlerParamIndex();
-
-    // Ram the emitted completion into the argument list, over the placeholder
-    // we left during the first pass.
-    auto &completionArgSlot = const_cast<ManagedValue &>(args[completionIndex]);
-
-    // We have already lowered foreign self/moved it into position at this
-    // point, so we know that self will be back.
-    ManagedValue self;
-    if (substFnType->hasSelfParam()) {
-      self = args.back();
-    }
-
-    auto origFormalType = *calleeTypeInfo.origFormalType;
-    completionArgSlot = resultPlan->emitForeignAsyncCompletionHandler(
-        *this, origFormalType, self, loc);
-  }
-  if (auto foreignError = calleeTypeInfo.foreign.error) {
-    unsigned errorParamIndex =
-        foreignError->getErrorParameterIndex();
-
-    // Ram the emitted error into the argument list, over the placeholder
-    // we left during the first pass.
-    auto &errorArgSlot = const_cast<ManagedValue &>(args[errorParamIndex]);
-
-    std::tie(errorTemp, errorArgSlot) =
-        resultPlan->emitForeignErrorArgument(*this, loc).value();
-  }
-
   // Emit the raw application.
   GenericSignature genericSig =
     fn.getType().castTo<SILFunctionType>()->getInvocationGenericSignature();
@@ -6149,18 +5405,20 @@ RValue SILGenFunction::emitApply(
       break;
 
     case ActorIsolation::Erased:
-      executor = emitLoadErasedExecutor(loc, fn);
+      breadcrumb = emitHopToErasedIsolation(loc, fn);
       break;
 
     case ActorIsolation::Unspecified:
     case ActorIsolation::Nonisolated:
-    case ActorIsolation::CallerIsolationInheriting:
+    case ActorIsolation::NonisolatedConcurrent:
+    case ActorIsolation::NonisolatedNonsending:
     case ActorIsolation::NonisolatedUnsafe:
       llvm_unreachable("Not isolated");
       break;
     }
 
-    breadcrumb = emitHopToTargetExecutor(loc, executor);
+    if (executor)
+      breadcrumb = emitHopToTargetExecutor(loc, executor);
   } else if ((substFnType->isAsync() || calleeTypeInfo.foreign.async) &&
              ExpectedExecutor.isNecessary()) {
     assert(F.isAsync());
@@ -6170,6 +5428,38 @@ RValue SILGenFunction::emitApply(
     // own executor afterward, since the callee could have made arbitrary hops
     // out of our isolation domain.
     breadcrumb = ExecutorBreadcrumb(true);
+  }
+
+  // If there's a foreign error or async parameter, fill it in.
+  ManagedValue errorTemp;
+  if (auto foreignAsync = calleeTypeInfo.foreign.async) {
+    unsigned completionIndex = foreignAsync->completionHandlerParamIndex();
+
+    // Ram the emitted completion into the argument list, over the placeholder
+    // we left during the first pass.
+    auto &completionArgSlot = const_cast<ManagedValue &>(args[completionIndex]);
+
+    // We have already lowered foreign self/moved it into position at this
+    // point, so we know that self will be back.
+    ManagedValue self;
+    if (substFnType->hasSelfParam()) {
+      self = args.back();
+    }
+
+    auto origFormalType = *calleeTypeInfo.origFormalType;
+    completionArgSlot = resultPlan->emitForeignAsyncCompletionHandler(
+        *this, origFormalType, self, loc);
+  }
+  if (auto foreignError = calleeTypeInfo.foreign.error) {
+    unsigned errorParamIndex =
+        foreignError->getErrorParameterIndex();
+
+    // Ram the emitted error into the argument list, over the placeholder
+    // we left during the first pass.
+    auto &errorArgSlot = const_cast<ManagedValue &>(args[errorParamIndex]);
+
+    std::tie(errorTemp, errorArgSlot) =
+        resultPlan->emitForeignErrorArgument(*this, loc).value();
   }
 
   SILValue rawDirectResult;
@@ -6206,7 +5496,8 @@ RValue SILGenFunction::emitApply(
     loc.markAutoGenerated();
 
   // Explode the direct results.
-  SILFunctionConventions substFnConv(substFnType, SGM.M);
+  SILFunctionConventions substFnConv(
+      substFnType, SILAddressConventions::forFunction(F));
   SmallVector<ManagedValue, 4> directResults;
   auto addManagedDirectResult = [&](SILValue result,
                                     const SILResultInfo &resultInfo) {
@@ -6342,11 +5633,12 @@ SILValue SILGenFunction::emitApplyWithRethrow(SILLocation loc, SILValue fn,
                                               ArrayRef<SILValue> args) {
   // We completely drop the generic signature if all generic parameters were
   // concrete.
-  if (subs && subs.getGenericSignature()->areAllParamsConcrete())
+  if (subs && !subs.isEffectivelyGeneric())
     subs = SubstitutionMap();
 
   CanSILFunctionType silFnType = substFnType.castTo<SILFunctionType>();
-  SILFunctionConventions fnConv(silFnType, SGM.M);
+  SILFunctionConventions fnConv(silFnType,
+                                SILAddressConventions::forFunction(F));
   SILType resultType = fnConv.getSILResultType(getTypeExpansionContext());
   if (!silFnType->hasErrorResult()) {
     return B.createApply(loc, fn, subs, args);
@@ -6356,8 +5648,21 @@ SILValue SILGenFunction::emitApplyWithRethrow(SILLocation loc, SILValue fn,
   SILBasicBlock *normalBB = createBasicBlock();
   B.createTryApply(loc, fn, subs, args, normalBB, errorBB);
 
-  // Emit the rethrow logic.
-  {
+  if (!F.getLoweredFunctionType()->hasErrorResult()) {
+    // Thunks to convert from throws(Never) to non-throwing functions
+    // can end up here. Since the callee cannot actually throw, emit
+    // an unreachable in the error branch.
+    ASSERT(silFnType->getErrorResult().getInterfaceType()->isNever());
+    // If direct, the block still needs to have a dummy Never error arg.
+    if (!fnConv.hasIndirectSILErrorResults()) {
+      errorBB->createPhiArgument(
+          fnConv.getSILErrorType(getTypeExpansionContext()),
+          OwnershipKind::Owned);
+    }
+    B.emitBlock(errorBB);
+    B.createUnreachable(loc);
+  } else {
+    // Emit the rethrow logic.
     B.emitBlock(errorBB);
 
     Scope scope(Cleanups, CleanupLocation(loc));
@@ -6455,7 +5760,7 @@ SILGenFunction::emitBeginApplyWithRethrow(SILLocation loc, SILValue fn,
                                           SmallVectorImpl<SILValue> &yields) {
   // We completely drop the generic signature if all generic parameters were
   // concrete.
-  if (subs && subs.getGenericSignature()->areAllParamsConcrete())
+  if (subs && !subs.isEffectivelyGeneric())
     subs = SubstitutionMap();
 
   // TODO: adjust this to create try_begin_apply when appropriate.
@@ -6480,17 +5785,17 @@ SILGenFunction::emitBeginApplyWithRethrow(SILLocation loc, SILValue fn,
   return {token, abortCleanup, allocation, deallocCleanup};
 }
 
-void SILGenFunction::emitEndApplyWithRethrow(
+SILValue SILGenFunction::emitEndApplyWithRethrow(
     SILLocation loc, MultipleValueInstructionResult *token,
-    SILValue allocation) {
+    SILValue allocation, SILType resultType) {
   // TODO: adjust this to handle results of TryBeginApplyInst.
   assert(token->isBeginApplyToken());
 
-  B.createEndApply(loc, token,
-                   SILType::getEmptyTupleType(getASTContext()));
+  SILValue result = B.createEndApply(loc, token, resultType);
   if (allocation) {
     B.createDeallocStack(loc, allocation);
   }
+  return result;
 }
 
 void SILGenFunction::emitYield(SILLocation loc,
@@ -6536,11 +5841,16 @@ void SILGenFunction::emitRawYield(SILLocation loc,
                                   JumpDest unwindDest,
                                   bool isUniqueYield) {
   SmallVector<SILValue, 4> yieldValues;
-  for (auto arg : yieldArgs) {
-    auto value = arg.getValue();
+  auto yieldInfos = F.getLoweredFunctionType()->getYields();
+  for (auto i : indices(yieldArgs)) {
+    bool isOwned = yieldInfos[i].isConsumedInCallee();
+    auto value =
+        isOwned ? yieldArgs[i].forward(*this) : yieldArgs[i].getValue();
     if (value->getType().isMoveOnlyWrapped()) {
       if (value->getType().isAddress()) {
         value = B.createMoveOnlyWrapperToCopyableAddr(loc, value);
+      } else if (isOwned) {
+        value = B.createOwnedMoveOnlyWrapperToCopyableValue(loc, value);
       } else {
         value = B.createGuaranteedMoveOnlyWrapperToCopyableValue(loc, value);
       }
@@ -6699,7 +6009,7 @@ ManagedValue SILGenFunction::emitInjectEnum(SILLocation loc,
   // Easy case -- no payload
   if (!element->hasAssociatedValues()) {
     assert(payloads.empty());
-    if (enumTy.isLoadable(F) || !silConv.useLoweredAddresses()) {
+    if (enumTy.isLoadableOrOpaque(F)) {
       return emitManagedRValueWithCleanup(
           B.createEnum(loc, SILValue(), element, enumTy.getObjectType()));
     }
@@ -6751,7 +6061,7 @@ ManagedValue SILGenFunction::emitInjectEnum(SILLocation loc,
   }
 
   // Loadable with payload
-  if (enumTy.isLoadable(F) || !silConv.useLoweredAddresses()) {
+  if (enumTy.isLoadableOrOpaque(F)) {
     ManagedValue payloadMV;
     if (boxMV) {
       payloadMV = boxMV;
@@ -6805,6 +6115,7 @@ ManagedValue SILGenFunction::emitInjectEnum(SILLocation loc,
 }
 
 RValue SILGenFunction::emitApplyExpr(ApplyExpr *e, SGFContext c) {
+  PrettyStackTraceExpr trace(getASTContext(), "silgen emitApplyExpr", e);
   CallEmission emission = CallEmission::forApplyExpr(*this, e);
   return emission.apply(c);
 }
@@ -6823,6 +6134,16 @@ RValue SILGenFunction::emitApplyOfLibraryIntrinsic(SILLocation loc,
                                                    SubstitutionMap subMap,
                                                    ArrayRef<ManagedValue> args,
                                                    SGFContext ctx) {
+  for (auto conf : subMap.getConformances()) {
+    if (conf.isInvalid()) {
+      ABORT([&](llvm::raw_ostream &out) {
+        out << "Invalid conformance in substitution map for call to ";
+        out << declRef << ":\n";
+        subMap.dump(out);
+      });
+    }
+  }
+
   // Calls into library intrinsics are implicitly generated by the compiler.
   // Marking them as explicit creates a backtrace pointing back to the user code
   // that the intrinsic call was generated from.
@@ -6848,7 +6169,8 @@ RValue SILGenFunction::emitApplyOfLibraryIntrinsic(SILLocation loc,
   calleeTypeInfo.origResultType = origFormalType.getFunctionResultType();
   calleeTypeInfo.substResultType = substFormalType.getResult();
 
-  SILFunctionConventions silConv(calleeTypeInfo.substFnType, getModule());
+  SILFunctionConventions silConv(calleeTypeInfo.substFnType,
+                                 SILAddressConventions::forFunction(F));
   llvm::SmallVector<ManagedValue, 8> finalArgs;
   convertOwnershipConventionsGivenParamInfos(
       *this, silConv.getParameters(), args, loc,
@@ -6879,14 +6201,11 @@ void SILGenFunction::emitApplyOfUnavailableCodeReached() {
     return;
   }
 
-  auto declRef = SILDeclRef(fd);
-  if (SGM.requiresBackDeploymentThunk(fd, F.getResilienceExpansion())) {
-    // The standard library entry point for the diagnostic function was
-    // introduced in Swift 5.9 so we call the back deployment thunk in case this
-    // code will execute on an older runtime.
-    declRef =
-        declRef.asBackDeploymentKind(SILDeclRef::BackDeploymentKind::Thunk);
-  }
+  // The standard library entry point for the diagnostic function was
+  // introduced in Swift 5.9 so we call the back deployment thunk in case this
+  // code will execute on an older runtime.
+  auto declRef = SGM.getBackDeploymentEntryPoint(SILDeclRef(fd),
+                                                 F.getResilienceExpansion());
 
   emitApplyOfLibraryIntrinsic(loc, declRef, SubstitutionMap(), {},
                               SGFContext());
@@ -6904,8 +6223,7 @@ StringRef SILGenFunction::getMagicFunctionString() {
 
 StringRef SILGenFunction::getMagicFilePathString(SourceLoc loc) {
   assert(loc.isValid());
-  auto &sourceManager = getSourceManager();
-  auto outermostLoc = getLocInOutermostSourceFile(sourceManager, loc);
+  auto outermostLoc = getLocInOutermostSourceFile(getSourceManager(), loc);
 
   return getSourceManager().getDisplayNameForLoc(outermostLoc);
 }
@@ -7069,7 +6387,7 @@ RValue SILGenFunction::emitLiteral(LiteralExpr *literal, SGFContext C) {
 
   // Otherwise, perform the second initialization step.
   auto ty = builtinResult.getType();
-  PreparedArguments args((AnyFunctionType::Param(ty)));
+  PreparedArguments args((AnyFunctionType::Param::bodyAccess(ty)));
   args.add(literal, std::move(builtinResult));
 
   RValue result = emitApplyAllocatingInitializer(literal, init,
@@ -7372,6 +6690,17 @@ ArgumentSource AccessorBaseArgPreparer::prepareAccessorAddressBaseArg() {
     if (selfParam.isConsumedInCaller() || base.getType().isAddressOnly(SGF.F)) {
       // The load can only be a take if the base is a +1 rvalue.
       auto shouldTake = IsTake_t(base.hasCleanup());
+      
+      // If the base is move only and a +0 value, then the copy we're about to emit is invalid
+      // and will later be diagnosed by the move checker. We'll mark the base as unresolved
+      // to give the move checker a chance to salvage things if it can eliminate the copy.
+      if (selfParam.isConsumedInCaller() && !shouldTake && base.getType().isMoveOnly() &&
+          !isa<MarkUnresolvedNonCopyableValueInst>(base.getValue())) {
+          auto marked = SGF.B.createMarkUnresolvedNonCopyableValueInst(
+              loc, base.getValue(),
+              MarkUnresolvedNonCopyableValueInst::CheckKind::NoConsumeOrAssign);
+          base = ManagedValue::forBorrowedAddressRValue(marked);
+      }
 
       auto isGuaranteed = selfParam.isGuaranteedInCaller();
 
@@ -7443,7 +6772,9 @@ ArgumentSource AccessorBaseArgPreparer::prepareAccessorObjectBaseArg() {
     // as well. This isn't always true for copyable bases so be less aggressive
     // in that case.
     if (base.getType().isMoveOnly()) {
-      base = base.formalAccessBorrow(SGF, loc);
+      if (!selfParam.isConsumedInCaller()) {
+        base = base.formalAccessBorrow(SGF, loc);
+      }
     } else {
       base = base.formalAccessCopy(SGF, loc);
     }
@@ -7522,22 +6853,52 @@ ArgumentSource SILGenFunction::prepareAccessorBaseArg(SILLocation loc,
 
 static void collectFakeIndexParameters(SILGenFunction &SGF,
                                        CanType substType,
+                                       ValueOwnership ownership,
                                     SmallVectorImpl<SILParameterInfo> &params) {
-  if (auto tuple = dyn_cast<TupleType>(substType)) {
-    for (auto substEltType : tuple.getElementTypes())
-      collectFakeIndexParameters(SGF, substEltType, params);
-    return;
+  // An `inout` index is passed as a single address, even if its type is a
+  // tuple, so it must not be destructured into one parameter per element.
+  if (ownership != ValueOwnership::InOut) {
+    if (auto tuple = dyn_cast<TupleType>(substType)) {
+      for (auto substEltType : tuple.getElementTypes())
+        collectFakeIndexParameters(SGF, substEltType, ownership, params);
+      return;
+    }
   }
 
-  // Use conventions that will produce a +1 value.
   auto &tl = SGF.getTypeLowering(substType);
   ParameterConvention convention;
-  if (tl.isAddressOnly()) {
-    convention = ParameterConvention::Indirect_In;
-  } else if (tl.isTrivial()) {
-    convention = ParameterConvention::Direct_Unowned;
-  } else {
-    convention = ParameterConvention::Direct_Owned;
+
+  switch (ownership) {
+  case ValueOwnership::InOut:
+    // An `inout` index is a single exclusive access that spans the whole formal
+    // access on the storage.
+    convention = ParameterConvention::Indirect_Inout;
+    break;
+
+  case ValueOwnership::Shared:
+    // A `borrowing` index is borrowed for the whole formal access on the
+    // storage.
+    if (tl.getRecursiveProperties().isAddressOnly()) {
+      convention = ParameterConvention::Indirect_In_Guaranteed;
+    } else if (tl.isTrivial(&SGF.F)) {
+      convention = ParameterConvention::Direct_Unowned;
+    } else {
+      convention = ParameterConvention::Direct_Guaranteed;
+    }
+    break;
+
+  case ValueOwnership::Default:
+  case ValueOwnership::Owned:
+    // Use conventions that will produce a +1 value, which the storage
+    // component then copies for each accessor it runs.
+    if (tl.getRecursiveProperties().isAddressOnly()) {
+      convention = ParameterConvention::Indirect_In;
+    } else if (tl.isTrivial(&SGF.F)) {
+      convention = ParameterConvention::Direct_Unowned;
+    } else {
+      convention = ParameterConvention::Direct_Owned;
+    }
+    break;
   }
 
   params.push_back(SILParameterInfo{tl.getLoweredType().getASTType(),
@@ -7555,7 +6916,8 @@ static void emitPseudoFunctionArguments(SILGenFunction &SGF,
   SmallVector<SILParameterInfo, 4> substParamTys;
   for (auto substParam : substParams) {
     auto substParamType = substParam.getParameterType()->getCanonicalType();
-    collectFakeIndexParameters(SGF, substParamType, substParamTys);
+    collectFakeIndexParameters(SGF, substParamType,
+                               substParam.getValueOwnership(), substParamTys);
   }
 
   SmallVector<ManagedValue, 4> argValues;
@@ -7566,7 +6928,7 @@ static void emitPseudoFunctionArguments(SILGenFunction &SGF,
                      ForeignInfo{});
 
   emitter.emitPreparedArgs(std::move(args), origFnType,
-                           origFnType.getLifetimeDependencies());
+                           origFnType.getLifetimeDependencies(), 0);
 
   // TODO: do something to preserve LValues in the delayed arguments?
   if (!delayedArgs.empty())
@@ -7622,6 +6984,21 @@ PreparedArguments SILGenFunction::prepareIndices(SILLocation loc,
   ArrayRef<ManagedValue> remainingArgs = argValues;
   for (auto i : indices(substParams)) {
     auto substParamType = substParams[i].getParameterType()->getCanonicalType();
+
+    // An `inout` index is a single exclusive access on the argument, which the
+    // emission above has already opened.
+    if (substParams[i].isInOut()) {
+      auto address = remainingArgs.front();
+      remainingArgs = remainingArgs.slice(1);
+      result.addArbitrary(ArgumentSource(
+          argList->getExpr(i),
+          LValue::forAddress(SGFAccessKind::ReadWrite, address,
+                             /*enforcement=*/std::nullopt,
+                             AbstractionPattern(substParamType),
+                             substParamType)));
+      continue;
+    }
+
     auto count = RValue::getRValueSize(substParamType);
     RValue elt(*this, remainingArgs.slice(0, count), substParamType);
     result.add(argList->getExpr(i), std::move(elt));
@@ -7635,10 +7012,10 @@ PreparedArguments SILGenFunction::prepareIndices(SILLocation loc,
 
 SILDeclRef SILGenModule::getFuncDeclRef(FuncDecl *funcDecl,
                                         ResilienceExpansion expansion) {
-  auto declRef = SILDeclRef(funcDecl, SILDeclRef::Kind::Func);
-
-  if (requiresBackDeploymentThunk(funcDecl, expansion))
-    return declRef.asBackDeploymentKind(SILDeclRef::BackDeploymentKind::Thunk);
+  auto declRef = getBackDeploymentEntryPoint(
+      SILDeclRef(funcDecl, SILDeclRef::Kind::Func), expansion);
+  if (declRef.isBackDeploymentThunk())
+    return declRef;
 
   return declRef.asForeign(requiresForeignEntryPoint(funcDecl));
 }
@@ -7664,7 +7041,10 @@ RValue SILGenFunction::emitGetAccessor(
   CanAnyFunctionType accessType = getter.getSubstFormalType();
 
   CallEmission emission(*this, std::move(getter), std::move(writebackScope));
-  if (implicitActorHopTarget)
+  // A distributed thunk accessor performs its own hop onto 'self' on the local
+  // branch, so hopping to the target actor here would be redundant. See the
+  // matching comment in CallEmission::forApplyExpr
+  if (implicitActorHopTarget && !get.isDistributedThunk())
     emission.setImplicitlyAsync(implicitActorHopTarget);
 
   // Self ->
@@ -7713,6 +7093,12 @@ void SILGenFunction::emitSetAccessor(SILLocation loc, SILDeclRef set,
 
   if (!subscriptIndices.isNull()) {
     for (auto &component : std::move(subscriptIndices).getSources()) {
+      // An `inout` index is carried as an l-value referring to an access that
+      // has already been opened for the whole formal access on the storage.
+      if (component.isLValue()) {
+        values.addArbitrary(std::move(component));
+        continue;
+      }
       auto argLoc = component.getKnownRValueLocation();
       RValue &&arg = std::move(component).asKnownRValue(*this);
       values.add(argLoc, std::move(arg));
@@ -7837,7 +7223,7 @@ ManagedValue SILGenFunction::emitAddressorAccessor(
 
   // Drill down to the raw pointer using intrinsic knowledge of those types.
   auto pointerType =
-    result->getType().castTo<BoundGenericStructType>()->getDecl();
+    result->getType().castTo<StructType>()->getDecl();
   auto props = pointerType->getStoredProperties();
   assert(props.size() == 1);
   VarDecl *rawPointerField = props[0];
@@ -7869,12 +7255,13 @@ bool SILGenFunction::canUnwindAccessorDeclRef(SILDeclRef accessorRef) {
   auto kind = accessor->getAccessorKind();
   ASSERT(isYieldingAccessor(kind) && "only yielding accessors can unwind");
   if (!requiresFeatureCoroutineAccessors(kind)) {
-    // _read and _modify can unwind
+    // Legacy _read and _modify can unwind, skipping
+    // the second half of the coroutine
     return true;
   }
-  // Coroutine accessors can only unwind with the experimental feature.
-  return getASTContext().LangOpts.hasFeature(
-      Feature::CoroutineAccessorsUnwindOnCallerError);
+  // `yielding borrow` and `yielding mutate` coroutines
+  // never unwind; they always run to completion
+  return false;
 }
 
 CleanupHandle
@@ -7929,7 +7316,11 @@ ManagedValue SILGenFunction::emitBorrowMutateAccessor(
 
   CanAnyFunctionType accessType = callee.getSubstFormalType();
 
+  // Create a dead writeback scope, so that the borrow introducer of a
+  // @guaranteed result ends with the enclosing formal access just as
+  // coroutines.
   FormalEvaluationScope writebackScope(*this);
+  writebackScope.pop();
   CallEmission emission(*this, std::move(callee), std::move(writebackScope));
 
   // Self ->
@@ -7981,17 +7372,6 @@ ManagedValue SILGenFunction::emitAsyncLetStart(
       getLoweredType(ctx.TheRawPointerType), subs,
       {taskOptions, taskFunction.getValue(), resultBuf});
 
-  return ManagedValue::forObjectRValueWithoutOwnership(apply);
-}
-
-ManagedValue SILGenFunction::emitCancelAsyncTask(
-    SILLocation loc, SILValue task) {
-  ASTContext &ctx = getASTContext();
-  auto apply = B.createBuiltin(
-      loc,
-      ctx.getIdentifier(getBuiltinName(BuiltinValueKind::CancelAsyncTask)),
-      getLoweredType(ctx.TheEmptyTupleType), SubstitutionMap(),
-      { task });
   return ManagedValue::forObjectRValueWithoutOwnership(apply);
 }
 
@@ -8047,6 +7427,9 @@ ManagedValue SILGenFunction::emitReadAsyncLetBinding(SILLocation loc,
       return visit(P->getSubPattern());
     }
     void visitBindingPattern(BindingPattern *P) {
+      return visit(P->getSubPattern());
+    }
+    void visitOpaquePattern(OpaquePattern *P) {
       return visit(P->getSubPattern());
     }
     void visitTuplePattern(TuplePattern *P) {
@@ -8200,7 +7583,7 @@ RValue SILGenFunction::emitDynamicMemberRef(SILLocation loc, SILValue operand,
     if (isa<VarDecl>(memberRef.getDecl())) {
       // FIXME: Verify ExtInfo state is correct, not working by accident.
       CanFunctionType::ExtInfo info;
-      methodTy = CanFunctionType::get({}, valueTy, info);
+      methodTy = CanFunctionType::get({}, {}, valueTy, info);
     } else {
       methodTy = cast<FunctionType>(valueTy);
     }
@@ -8213,8 +7596,9 @@ RValue SILGenFunction::emitDynamicMemberRef(SILLocation loc, SILValue operand,
 
     // FIXME: Verify ExtInfo state is correct, not working by accident.
     CanFunctionType::ExtInfo info;
-    FunctionType::Param arg(operand->getType().getASTType());
-    auto memberFnTy = CanFunctionType::get({arg}, methodTy, info);
+    auto arg = FunctionType::Param::bodyAccess(operand->getType().getASTType());
+    auto memberFnTy =
+        CanFunctionType::get({arg}, /* yields */ {}, methodTy, info);
 
     auto loweredMethodTy = getDynamicMethodLoweredType(SGM.M, member,
                                                        memberFnTy);
@@ -8305,15 +7689,17 @@ SILGenFunction::emitDynamicSubscriptGetterApply(SILLocation loc,
 
     // FIXME: Verify ExtInfo state is correct, not working by accident.
     CanFunctionType::ExtInfo methodInfo;
-    const auto methodTy =
-        CanFunctionType::get(indexArgs.getParams(), valueTy, methodInfo);
+    const auto methodTy = CanFunctionType::get(
+        indexArgs.getParams(), /* yields */ {}, valueTy, methodInfo);
     auto foreignMethodTy =
         getPartialApplyOfDynamicMethodFormalType(SGM, member, subscriptRef);
 
     // FIXME: Verify ExtInfo state is correct, not working by accident.
     CanFunctionType::ExtInfo functionInfo;
-    FunctionType::Param baseArg(operand->getType().getASTType());
-    auto functionTy = CanFunctionType::get({baseArg}, methodTy, functionInfo);
+    auto baseArg =
+        FunctionType::Param::bodyAccess(operand->getType().getASTType());
+    auto functionTy = CanFunctionType::get({baseArg}, /* yields */ {}, methodTy,
+                                           functionInfo);
     auto loweredMethodTy = getDynamicMethodLoweredType(SGM.M, member,
                                                        functionTy);
     SILValue memberArg =
@@ -8386,7 +7772,7 @@ SILGenFunction::emitKeyPathOperands(SILLocation loc, ValueDecl *decl,
   auto prepared = prepareIndices(loc, substFnType,
                                  // Strategy doesn't matter
                                  AccessStrategy::getStorage(), argList);
-  emitter.emitPreparedArgs(std::move(prepared), origFnType, {});
+  emitter.emitPreparedArgs(std::move(prepared), origFnType, {}, 0);
 
   if (!delayedArgs.empty())
     emitDelayedArguments(*this, delayedArgs, argValues);

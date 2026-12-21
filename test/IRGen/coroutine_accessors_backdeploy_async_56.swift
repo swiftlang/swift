@@ -12,6 +12,8 @@
 // REQUIRES: concurrency_runtime
 // REQUIRES: swift_feature_CoroutineAccessors
 
+// REQUIRES: OS=macosx || OS=ios || OS=tvos || OS=watchos
+
 // CHECK-LABEL: %swift.back_deploy.task.pre_57 = type {
 //                  object header
 // CHECK-SAME:      %swift.refcounted
@@ -126,7 +128,7 @@ public var i: Int {
 
 // CHECK-LABEL: define{{.*}} void @increment_i_async(
 //                  ptr swiftasync %0
-// CHECK-SAME:      ptr swiftself captures(none) dereferenceable({{8|4}}) %1
+// CHECK-SAME:      ptr noalias swiftself align {{8|4}} captures(none) dereferenceable({{8|4}}) %1
 // CHECK-SAME:  )
 // CHECK-SAME:  {
 //      :         [[SIZE_32:%[^,]+]] = load i32
@@ -141,7 +143,8 @@ public var i: Int {
 // CHECK-32:      [[SIZE_1:%[^,]+]] = add [[INT]] {{%[^,]+}}, 15
 // CHECK:         [[SIZE:%[^,]+]] = and [[INT]] [[SIZE_1]], -16
 // CHECK:         [[FRAME:%[^,]+]] = call swiftcc ptr @swift_task_alloc([[INT]] [[SIZE]])
-// CHECK:         call void @llvm.lifetime.start.p0(i64 -1, ptr [[FRAME]])
+//                The frame is not a static alloca, so it carries no lifetime
+//                markers; those are only valid on static allocas.
 // CHECK:         [[RAMP:%[^,]+]] = call ptr @llvm.coro.prepare.retcon(ptr @"$s7backdep1SV1iSivx")
 // CHECK:         [[RETVAL:%[^,]+]] = call swiftcc { ptr, ptr } [[RAMP]](
 // CHECK-SAME:         [[FRAME]]
@@ -157,7 +160,6 @@ public var i: Int {
 // CHECK-SAME:        [[FRAME]],
 // CHECK-SAME:        _swift_coro_async_allocator
 // CHECK-SAME:    )
-// CHECK:         call void @llvm.lifetime.end.p0(i64 -1, ptr [[FRAME]])
 // CHECK:         call swiftcc void @_swift_task_dealloc_through(ptr [[FRAME]])
 // CHECK:       }
 @_silgen_name("increment_i_async")

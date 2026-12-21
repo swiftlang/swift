@@ -11,11 +11,12 @@
 //===----------------------------------------------------------------------===//
 
 #include "swift/AST/ASTContext.h"
+#include "swift/Basic/SourceManager.h"
 #include "swift/AST/Identifier.h"
 #include "swift/AST/ModuleDependencies.h"
 #include "swift/Frontend/ModuleInterfaceLoader.h"
 #include "swift/Serialization/ScanningLoaders.h"
-#include "clang/Tooling/DependencyScanning/DependencyScanningTool.h"
+#include "clang/Tooling/DependencyScanningTool.h"
 #include "llvm/CAS/CASReference.h"
 #include "llvm/CAS/CASFileSystem.h"
 #include "llvm/Support/ThreadPool.h"
@@ -28,8 +29,8 @@ namespace swift {
 
 /// A callback to lookup module outputs for "-fmodule-file=", "-o" etc.
 using LookupModuleOutputCallback = llvm::function_ref<std::string(
-    const clang::tooling::dependencies::ModuleDeps &,
-    clang::tooling::dependencies::ModuleOutputKind)>;
+    const clang::dependencies::ModuleDeps &,
+    clang::dependencies::ModuleOutputKind)>;
 using RemapPathCallback = llvm::function_ref<std::string(StringRef)>;
 
 /// A map from a module id to a collection of import statement infos.
@@ -44,6 +45,10 @@ using ModuleIDToModuleIDSetVectorMap =
 
 using ModuleIDImportInfoPair =
     std::pair<ModuleDependencyID, ScannerImportStatementInfo>;
+
+/// A call back to fetch the next name that clang's by-name
+/// dependency scanning API calls.
+using GetNextNameCallback = llvm::function_ref<std::optional<std::string>()>;
 
 struct ScannerMetrics {
   /// Number of performed queries for a Swift dependency with a given name
@@ -72,22 +77,15 @@ private:
           std::vector<SwiftModuleScannerQueryResult::IncompatibleCandidate>>
           foundIncompatibleCandidates = std::nullopt);
 
-  /// Upon query failure, if incompatible binary module
-  /// candidates were found, emit a failure diagnostic
-  void diagnoseFailureOnOnlyIncompatibleCandidates(
+  /// Diagnose the incompatible binary Swift module candidates found while
+  /// querying \c moduleImport, depending on whether the query resolved
+  /// the module.
+  void diagnoseIncompatibleCandidates(
       const ScannerImportStatementInfo &moduleImport,
       const std::vector<SwiftModuleScannerQueryResult::IncompatibleCandidate>
           &candidates,
-      const ModuleDependenciesCache &cache,
+      bool moduleResolved, const ModuleDependenciesCache &cache,
       std::optional<ModuleDependencyID> dependencyOf);
-
-  /// Emit warnings for each discovered binary Swift module
-  /// which was incompatible with the current compilation
-  /// when querying \c moduleName
-  void warnOnIncompatibleCandidates(
-      StringRef moduleName,
-      const std::vector<SwiftModuleScannerQueryResult::IncompatibleCandidate>
-          &candidates);
 
   /// If remark emission is enabled, increment the
   /// corresponding metric.
@@ -122,18 +120,48 @@ public:
       llvm::PrefixMapper *mapper);
 
 private:
-  /// Initialize/finalize the clang compiler scanning tool.
-  /// Behind the scenes, the clang scanning tool maintains
-  /// a single clang compiler instance to perform all by-name
-  /// dependency scans. initializeClangScanningTool() initializes
-  /// the clang compiler instance, and returns an error if the
-  /// initialization fails. Once successfully initialized,
-  /// the same clang compiler instance is reused whenever
-  /// scanFilesystemForClangModuleDependency is called,
-  /// throughout the lifetime of the ModuleDependencyScanningWorker
-  /// instance.
-  llvm::Error initializeClangScanningTool();
-  llvm::Error finalizeClangScanningTool();
+  /// Try setting up a clang compiler instance and check if the setup
+  /// is successful.
+  ///
+  ///  \param lookupModuleCallback a callback to compute a client-specific
+  ///  module-cache-relative output path for discovered Clang module
+  ///  dependencies. No module is queried, so the callback is never called, but
+  ///  the compiler instance is set up with it, as it would be for a query.
+  ///
+  ///  \returns whether the compiler instance was set up successfully
+  bool checkClangCompilerInstanceSetup(
+      LookupModuleOutputCallback lookupModuleCallback);
+
+  /// Take Clang module names from \p getNextModuleName until they run out,
+  /// query them using a single Clang compiler instance, and record the
+  /// results.
+  ///
+  ///  \param getNextModuleName a callback returning the name of the next module
+  ///  to query, or \c std::nullopt once there are none left
+  ///
+  ///  \param lookupModuleCallback a callback to compute a client-specific
+  ///  module-cache-relative output path for discovered Clang module
+  ///  dependencies.
+  ///
+  ///  \param alreadySeenModules a set of module dependencies previously seen
+  ///  by the scanner, as to avoid processing them all over again
+  ///
+  ///  \param discoveredDependencyInfos records each discovered Clang module
+  ///
+  ///  \param visibleModules records the visible modules of each found module
+  ///
+  ///  \param resultAccessLock guards \p discoveredDependencyInfos and
+  ///  \p visibleModules, which other workers may be updating concurrently
+  ///
+  ///  \returns whether every query succeeded
+  bool drainClangModuleQueries(
+      GetNextNameCallback getNextModuleName,
+      LookupModuleOutputCallback lookupModuleCallback,
+      const llvm::DenseSet<clang::dependencies::ModuleID> &alreadySeenModules,
+      llvm::StringMap<clang::dependencies::ModuleDeps>
+          &discoveredDependencyInfos,
+      llvm::StringMap<std::vector<std::string>> &visibleModules,
+      std::mutex &resultAccessLock);
 
   /// Query dependency information for a named Clang module
   ///
@@ -146,12 +174,15 @@ private:
   /// by the scanner, as to avoid processing them all over again
   ///
   /// \returns Clang dependency scanner's \c TranslationUnitDeps result
-  std::optional<clang::tooling::dependencies::TranslationUnitDeps>
+  std::optional<clang::dependencies::TranslationUnitDeps>
   scanFilesystemForClangModuleDependency(
       Identifier moduleName,
       LookupModuleOutputCallback lookupModuleCallback,
-      const llvm::DenseSet<clang::tooling::dependencies::ModuleID>
+      const llvm::DenseSet<clang::dependencies::ModuleID>
           &alreadySeenModules);
+
+  llvm::StringMap<std::string>
+  findClangModuleMapFiles(ArrayRef<StringRef> moduleNames);
 
   /// Query dependency information for header dependencies
   /// of a binary Swift module.
@@ -171,12 +202,12 @@ private:
   /// by the scanner, as to avoid processing them all over again
   ///
   /// \returns Clang dependency scanner's \c TranslationUnitDeps result
-  std::optional<clang::tooling::dependencies::TranslationUnitDeps>
+  std::optional<clang::dependencies::TranslationUnitDeps>
   scanHeaderDependenciesOfSwiftModule(
       ModuleDependencyID moduleID, std::optional<StringRef> headerPath,
       std::optional<llvm::MemoryBufferRef> sourceBuffer,
       LookupModuleOutputCallback lookupModuleCallback,
-      const llvm::DenseSet<clang::tooling::dependencies::ModuleID>
+      const llvm::DenseSet<clang::dependencies::ModuleID>
          &alreadySeenModules);
 
   /// Query dependency information for a named Swift module
@@ -197,6 +228,8 @@ private:
 
   // Worker-specific instance of CompilerInvocation
   std::unique_ptr<CompilerInvocation> workerCompilerInvocation;
+  // Worker-specific SourceManager
+  SourceManager workerSourceMgr;
   // Worker-specific diagnostic engine
   std::unique_ptr<DiagnosticEngine> workerDiagnosticEngine;
   // Worker-specific instance of ASTContext
@@ -204,7 +237,7 @@ private:
   // An AST delegate for interface scanning.
   std::unique_ptr<InterfaceSubContextDelegateImpl> scanningASTDelegate;
   // The Clang scanner tool used by this worker.
-  clang::tooling::dependencies::DependencyScanningTool clangScanningTool;
+  std::unique_ptr<clang::tooling::DependencyScanningTool> clangScanningTool;
   // Swift and Clang module loaders acting as scanners.
   std::unique_ptr<SwiftModuleScanner> swiftModuleScannerLoader;
 
@@ -224,6 +257,7 @@ private:
   std::vector<std::string> swiftModuleClangCC1CommandLineArgs;
   // Working directory for clang module lookup queries
   std::string clangScanningWorkingDirectoryPath;
+
   // Restrict access to the parent scanner class.
   friend class ModuleDependencyScanner;
 };
@@ -234,7 +268,8 @@ class SwiftDependencyTracker {
 public:
   SwiftDependencyTracker(std::shared_ptr<llvm::cas::ObjectStore> CAS,
                          llvm::PrefixMapper *Mapper,
-                         const CompilerInvocation &CI);
+                         const CompilerInvocation &CI,
+                         ArrayRef<std::string> ExtraFiles = {});
   
   void startTracking(bool includeCommonDeps = true);
 
@@ -280,14 +315,14 @@ public:
   /// How many filesystem lookups were performed by the scanner
   unsigned getNumLookups() { return NumLookups; }
 
+  /// Resolve the clang module map path for each module in \p moduleNames.
+  /// Names that are not found are omitted.
+  llvm::StringMap<std::string>
+  findClangModuleMapFiles(ArrayRef<StringRef> moduleNames);
+
   /// CAS Dependency Tracker.
   std::optional<SwiftDependencyTracker>
-  createSwiftDependencyTracker(const CompilerInvocation &CI) {
-    if (!CAS)
-      return std::nullopt;
-
-    return SwiftDependencyTracker(CAS, PrefixMapper.get(), CI);
-  }
+  createSwiftDependencyTracker(const CompilerInvocation &CI);
 
   /// PrefixMapper for scanner.
   bool hasPathMapping() const {
@@ -315,12 +350,9 @@ private:
                           const SILOptions &SILOptions,
                           ASTContext &ScanASTContext,
                           DependencyTracker &DependencyTracker,
-                          std::shared_ptr<llvm::cas::ObjectStore> CAS,
-                          std::shared_ptr<llvm::cas::ActionCache> ActionCache,
                           DiagnosticEngine &Diagnostics, bool ParallelScan,
+                          bool ShareClangCompilerInstance,
                           bool EmitScanRemarks);
-  llvm::Error initializeWorkerClangScanningTool();
-  llvm::Error finalizeWorkerClangScanningTool();
 
   /// Main routine that computes imported module dependency transitive
   /// closure for the given module.
@@ -377,17 +409,25 @@ private:
   /// to the Swift scanner's `ModuleDependencyInfo`.
   ModuleDependencyInfo
   bridgeClangModuleDependency(
-      const clang::tooling::dependencies::ModuleDeps &clangDependency);
+      const clang::dependencies::ModuleDeps &clangDependency);
 
   /// Perform an operation utilizing one of the Scanning workers
   /// available to this scanner.
-  template <typename Function, typename... Args>
+  template <bool CountLookup = true, typename Function, typename... Args>
   auto withDependencyScanningWorker(Function &&F, Args &&...ArgList);
+
+  /// Check if a clang compiler instance can be set up for this scan
+  /// using one worker. Every worker is set up with the same command line
+  /// input, so checking one is successfully set up is sufficient.
+  ///
+  /// \returns whether the compiler instance was set up. If not, the
+  /// diagnostics of the failed setup have been reported.
+  bool checkClangCompilerInstanceSetup();
 
   /// Determine cache-relative output path for a given Clang module
   std::string clangModuleOutputPathLookup(
-      const clang::tooling::dependencies::ModuleDeps &clangDep,
-      clang::tooling::dependencies::ModuleOutputKind moduleOutputKind) const;
+      const clang::dependencies::ModuleDeps &clangDep,
+      clang::dependencies::ModuleOutputKind moduleOutputKind) const;
 
   /// Use the scanner's ASTContext to construct an `Identifier`
   /// for a given module name.
@@ -395,7 +435,7 @@ private:
 
 private:
   struct BatchClangModuleLookupResult {
-    llvm::StringMap<clang::tooling::dependencies::ModuleDeps>
+    llvm::StringMap<clang::dependencies::ModuleDeps>
         discoveredDependencyInfos;
     llvm::StringMap<std::vector<std::string>> visibleModules;
   };
@@ -406,6 +446,21 @@ private:
   void performClangModuleLookup(
       const ImportStatementInfoMap &unresolvedImportsMap,
       const ImportStatementInfoMap &unresolvedOptionalImportsMap,
+      BatchClangModuleLookupResult &result);
+
+  /// Helper method that implements a clang dependency scanning algorithm
+  /// that reuses a clang compiler instance within a worker.
+  void performClangModuleLookupSharingCompilerInstances(
+      ArrayRef<StringRef> moduleNames,
+      const llvm::DenseSet<clang::dependencies::ModuleID> &seenClangModules,
+      BatchClangModuleLookupResult &result);
+
+  /// Helper method that implements a clang dependency scanning algorithm
+  /// that creates a new clang compiler instance for every module name
+  /// it scans.
+  void performClangModuleLookupPerName(
+      ArrayRef<StringRef> moduleNames,
+      const llvm::DenseSet<clang::dependencies::ModuleID> &seenClangModules,
       BatchClangModuleLookupResult &result);
 
   /// Given a result of a batch Clang module dependency lookup,
@@ -465,12 +520,26 @@ private:
   std::shared_ptr<llvm::cas::ActionCache> ActionCache;
   /// File prefix mapper.
   std::unique_ptr<llvm::PrefixMapper> PrefixMapper;
+  std::unique_ptr<llvm::PrefixMapper> ReversePrefixMapping;
   /// CAS file system for loading file content.
   llvm::IntrusiveRefCntPtr<llvm::cas::CASBackedFileSystem> CacheFS;
   /// Protect worker access.
   std::mutex WorkersLock;
-  /// Count of filesystem queries performed
+  /// Count of lookups the scanner performed on the filesystem rather than
+  /// answering from the dependency cache: one per module name looked up and
+  /// one per header scan. Reported as the NumDepScanFilesystemLookups
+  /// frontend statistic.
   std::atomic<unsigned> NumLookups = 0;
+
+  /// Whether each worker uses a single Clang compiler instance for all of
+  /// the Clang module names it queries, rather than one per name.
+  const bool ShareClangCompilerInstance = true;
 };
+
+/// Check if a module path is under one of the known SDK private framework
+/// directories, indicating the module is SPI. Returns the appropriate
+/// LibraryLevel (SPI or API) for a module at the given path.
+LibraryLevel libraryLevelFromPath(StringRef modulePath, StringRef sdkPath,
+                                  const llvm::Triple &target);
 
 } // namespace swift

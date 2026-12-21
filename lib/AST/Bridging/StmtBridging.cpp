@@ -15,15 +15,11 @@
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/ASTNode.h"
 #include "swift/AST/Expr.h"
-#include "swift/AST/GenericParamList.h"
 #include "swift/AST/Identifier.h"
-#include "swift/AST/Initializer.h"
-#include "swift/AST/ParameterList.h"
 #include "swift/AST/ParseRequests.h"
 #include "swift/AST/Pattern.h"
 #include "swift/AST/Stmt.h"
 #include "swift/AST/TypeRepr.h"
-#include "swift/Basic/Assertions.h"
 
 using namespace swift;
 
@@ -67,6 +63,10 @@ BridgedPoundAvailableInfo BridgedPoundAvailableInfo_createParsed(
                                     specs, rParenLoc, isUnavailability);
 }
 
+void BridgedPoundAvailableInfo_setInvalid(BridgedPoundAvailableInfo info) {
+  info.unbridged()->setInvalid();
+}
+
 BridgedStmtConditionElement BridgedStmtConditionElement_createHasSymbol(
     BridgedASTContext cContext, SourceLoc poundLoc, SourceLoc lParenLoc,
     BridgedNullableExpr cSymbolExpr, SourceLoc rParenLoc) {
@@ -94,6 +94,20 @@ BridgedBraceStmt BridgedBraceStmt_createImplicit(BridgedASTContext cContext,
   return BraceStmt::create(cContext.unbridged(), lBLoc, {element.unbridged()},
                            rBLoc,
                            /*Implicit=*/true);
+}
+
+BridgedBraceStmt
+BridgedBraceStmt_createImplicitWithElements(BridgedASTContext cContext,
+                                            SourceLoc lBLoc,
+                                            BridgedArrayRef elements,
+                                            SourceLoc rBLoc) {
+  return BraceStmt::create(cContext.unbridged(), lBLoc,
+                           elements.unbridged<ASTNode>(), rBLoc,
+                           /*Implicit=*/true);
+}
+
+bool BridgedBraceStmt_hasAsyncNode(BridgedBraceStmt braceStmt) {
+  return (bool)braceStmt.unbridged()->findAsyncNode();
 }
 
 BridgedBreakStmt BridgedBreakStmt_createParsed(BridgedDeclContext cDeclContext,
@@ -156,6 +170,11 @@ BridgedFuncDecl BridgedDeferStmt_getTempDecl(BridgedDeferStmt bridged) {
   return bridged.unbridged()->getTempDecl();
 }
 
+void BridgedDeferStmt_makeAsync(BridgedDeferStmt bridged,
+                                BridgedASTContext ctx) {
+  return bridged.unbridged()->makeAsync(ctx.unbridged());
+}
+
 BridgedDiscardStmt BridgedDiscardStmt_createParsed(BridgedASTContext cContext,
                                                    SourceLoc discardLoc,
                                                    BridgedExpr cSubExpr) {
@@ -190,12 +209,12 @@ BridgedForEachStmt BridgedForEachStmt_createParsed(
     BridgedASTContext cContext, BridgedLabeledStmtInfo cLabelInfo,
     SourceLoc forLoc, SourceLoc tryLoc, SourceLoc awaitLoc, SourceLoc unsafeLoc,
     BridgedPattern cPat, SourceLoc inLoc, BridgedExpr cSequence,
-    SourceLoc whereLoc, BridgedNullableExpr cWhereExpr,
-    BridgedBraceStmt cBody) {
-  return new (cContext.unbridged())
-      ForEachStmt(cLabelInfo.unbridged(), forLoc, tryLoc, awaitLoc, unsafeLoc,
-                  cPat.unbridged(), inLoc, cSequence.unbridged(), whereLoc,
-                  cWhereExpr.unbridged(), cBody.unbridged());
+    SourceLoc whereLoc, BridgedNullableExpr cWhereExpr, BridgedBraceStmt cBody,
+    BridgedDeclContext cDeclContext) {
+  return new (cContext.unbridged()) ForEachStmt(
+      cLabelInfo.unbridged(), forLoc, tryLoc, awaitLoc, unsafeLoc,
+      cPat.unbridged(), inLoc, cSequence.unbridged(), whereLoc,
+      cWhereExpr.unbridged(), cBody.unbridged(), cDeclContext.unbridged());
 }
 
 BridgedGuardStmt BridgedGuardStmt_createParsed(BridgedASTContext cContext,

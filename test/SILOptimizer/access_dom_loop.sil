@@ -24,8 +24,8 @@ sil_global hidden @globalX : $X
 // CHECK: [[A:%.*]] = begin_access [read] [dynamic] [no_nested_conflict] [[GA:%.*]] : $*X
 // CHECK: end_access [[A]]
 // CHECK: bb3:
-// CHECK: begin_access [read] [static] [no_nested_conflict] [[GA]] : $*X
-// CHECK: begin_access [modify] [dynamic] [no_nested_conflict] [[GA]] : $*X
+// CHECK-NEXT: begin_access [modify] [dynamic] [no_nested_conflict] [[GA]] : $*X
+// CHECK-NOT: begin_access
 // CHECK-LABEL: } // end sil function 'testDomLoopRDMD'
 sil @testDomLoopRDMD : $@convention(thin) () -> () {
 bb0:
@@ -44,11 +44,14 @@ bb3:
   end_access %6 : $*X
   end_access %4 : $*X
   %cond = integer_literal $Builtin.Int1, 1
-  cond_br %cond, bb2, bb4
+  cond_br %cond, bb5, bb4
 
 bb4:
   %10 = tuple ()
   return %10 : $()
+
+bb5:
+  br bb2
 }
 
 // No, do cannot optimize a nested loop access.
@@ -75,11 +78,14 @@ bb3:
   end_access %6 : $*X
   end_access %4 : $*X
   %cond = integer_literal $Builtin.Int1, 1
-  cond_br %cond, bb2, bb4
+  cond_br %cond, bb5, bb4
 
 bb4:
   %10 = tuple ()
   return %10 : $()
+
+bb5:
+  br bb2
 }
 
 // Yes, insert a preheader check for unidentifiable access (address argument).
@@ -87,7 +93,7 @@ bb4:
 // CHECK: [[A:%.*]] = begin_access [modify] [dynamic] [no_nested_conflict] [[GA:%.*]] : $*Int64
 // CHECK: end_access [[A]]
 // CHECK: bb3:
-// CHECK: begin_access [modify] [static] [no_nested_conflict] [[GA]] : $*Int64
+// CHECK-NOT: begin_access
 // CHECK-LABEL: } // end sil function 'testDomLoopUnidentified'
 sil @testDomLoopUnidentified : $@convention(thin) (@inout Int64) -> () {
 bb0(%0 : $*Int64):
@@ -103,9 +109,12 @@ bb3:
   %6 = begin_access [modify] [dynamic] [no_nested_conflict] %0 : $*Int64
   end_access %6 : $*Int64
   %cond = integer_literal $Builtin.Int1, 1
-  cond_br %cond, bb2, bb4
+  cond_br %cond, bb5, bb4
 
 bb4:
   %10 = tuple ()
   return %10 : $()
+
+bb5:
+  br bb2
 }

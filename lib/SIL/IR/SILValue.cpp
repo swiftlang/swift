@@ -10,14 +10,11 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "swift/Basic/Assertions.h"
 #include "swift/SIL/SILValue.h"
 #include "swift/SIL/OwnershipUtils.h"
 #include "swift/SIL/SILArgument.h"
-#include "swift/SIL/SILBuiltinVisitor.h"
 #include "swift/SIL/SILInstruction.h"
 #include "swift/SIL/SILModule.h"
-#include "swift/SIL/SILVisitor.h"
 #include "swift/SIL/Test.h"
 #include "llvm/ADT/StringSwitch.h"
 
@@ -195,15 +192,20 @@ bool ValueBase::isGuaranteedForwarding() const {
   if (phi && phi->isPhi()) {
     return phi->isGuaranteedForwarding();
   }
-
-  return isBorrowAccessorResult();
+  return false;
 }
 
 bool ValueBase::isBeginApplyToken() const {
-  auto *result = isaResultOf<BeginApplyInst>(this);
-  if (!result)
-    return false;
-  return result->isBeginApplyToken();
+  if (auto *result = isaResultOf<BeginApplyInst>(this)) {
+    return result->isBeginApplyToken();
+  }
+  // Only a try_begin_apply token may be a block argument of SILToken type.
+  // This doesn't look at the terminator, which the cloner creates only after
+  // the instructions in its successors.
+  if (isa<SILPhiArgument>(this)) {
+    return getType().isObject() && getType().is<SILTokenType>();
+  }
+  return false;
 }
 
 bool ValueBase::isBorrowAccessorResult() const {
@@ -217,6 +219,20 @@ bool ValueBase::isBorrowAccessorResult() const {
       apply->getSubstCalleeConv().funcTy->getSingleResult().getConvention();
   return resultConvention == ResultConvention::Guaranteed ||
          resultConvention == ResultConvention::GuaranteedAddress;
+}
+
+bool ValueBase::isGuaranteedCoroutineYield() const {
+  auto *self = const_cast<ValueBase *>(this);
+  auto coroutine = CoroutineApplySite::forYieldedValue(self);
+  if (!coroutine)
+    return false;
+
+  for (unsigned i : range(coroutine.getNumYields())) {
+    if (coroutine.getYieldedValue(i) == self) {
+      return coroutine.getSubstCalleeConv().getYields()[i].isGuaranteedInCallee();
+    }
+  }
+  return false;
 }
 
 bool ValueBase::hasDebugTrace() const {
@@ -322,12 +338,13 @@ StringRef OwnershipKind::asString() const {
 
 ValueOwnershipKind::ValueOwnershipKind(const SILFunction &F, SILType Type,
                                        SILArgumentConvention Convention)
-    : ValueOwnershipKind(F, Type, Convention,
-                         SILModuleConventions(F.getModule())) {}
+    : ValueOwnershipKind(
+          F, Type, Convention,
+          SILAddressConventions::forFunction(F)) {}
 
 ValueOwnershipKind::ValueOwnershipKind(const SILFunction &F, SILType Type,
                                        SILArgumentConvention Convention,
-                                       SILModuleConventions moduleConventions)
+                                       SILAddressConventions moduleConventions)
     : value(OwnershipKind::Any) {
   // Trivial types can be passed using a variety of conventions. They always
   // have trivial ownership.
@@ -484,7 +501,7 @@ SILFunction *Operand::getParentFunction() const {
 }
 
 bool Operand::canAcceptKind(ValueOwnershipKind kind,
-                            SILModuleConventions *silConv) const {
+                            SILAddressConventions *silConv) const {
   auto operandOwnership = getOperandOwnership(silConv);
   auto constraint = operandOwnership.getOwnershipConstraint();
   if (constraint.satisfiesConstraint(kind)) {
@@ -498,7 +515,7 @@ bool Operand::canAcceptKind(ValueOwnershipKind kind,
   return false;
 }
 
-bool Operand::satisfiesConstraints(SILModuleConventions *silConv) const {
+bool Operand::satisfiesConstraints(SILAddressConventions *silConv) const {
   return canAcceptKind(get()->getOwnershipKind(), silConv);
 }
 
@@ -563,6 +580,8 @@ StringRef OperandOwnership::asString() const {
     return "instantaneous";
   case OperandOwnership::UnownedInstantaneousUse:
     return "unowned-instantaneous";
+  case OperandOwnership::DebugUse:
+    return "debug-use";
   case OperandOwnership::ForwardingUnowned:
     return "forwarding-unowned";
   case OperandOwnership::PointerEscape:

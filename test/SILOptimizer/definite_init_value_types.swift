@@ -1,6 +1,5 @@
 // RUN: %target-swift-frontend -enable-copy-propagation=requested-passes-only -enable-lexical-lifetimes=false -Xllvm -sil-print-types -emit-sil %s | %FileCheck %s
 
-// REQUIRES: swift_in_compiler
 
 enum ValueEnum {
   case a(String)
@@ -121,7 +120,7 @@ struct ValueStruct {
 }
 
 struct AddressStruct {
-  var ivar: EmptyStruct // expected-note {{'self.ivar' not initialized}}
+  var ivar: EmptyStruct
   var any: Any?
 
   init() { ivar = EmptyStruct(); any = nil }

@@ -1,7 +1,7 @@
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t
-// RUN: %target-swift-frontend -cxx-interoperability-mode=default -typecheck -verify -I %swift_src_root/lib/ClangImporter/SwiftBridging -I %t%{fs-sep}Inputs %t%{fs-sep}test.swift -verify-additional-file %t%{fs-sep}Inputs%{fs-sep}noncopyable.h -verify-ignore-unrelated
-// RUN: %target-swift-frontend -cxx-interoperability-mode=default -Xcc -std=c++20 -verify-additional-prefix cpp20- -D CPP20 -typecheck -verify -I %swift_src_root/lib/ClangImporter/SwiftBridging -I %t%{fs-sep}Inputs %t%{fs-sep}test.swift -verify-additional-file %t%{fs-sep}Inputs%{fs-sep}noncopyable.h -verify-ignore-unrelated
+// RUN: %target-swift-frontend -cxx-interoperability-mode=default -typecheck -verify -I %t%{fs-sep}Inputs %t%{fs-sep}test.swift -verify-additional-file %t%{fs-sep}Inputs%{fs-sep}noncopyable.h -verify-ignore-unrelated
+// RUN: %target-swift-frontend -cxx-interoperability-mode=default -Xcc -std=c++20 -verify-additional-prefix cpp20- -D CPP20 -typecheck -verify -I %t%{fs-sep}Inputs %t%{fs-sep}test.swift -verify-additional-file %t%{fs-sep}Inputs%{fs-sep}noncopyable.h -verify-ignore-unrelated
 
 //--- Inputs/module.modulemap
 module Test {
@@ -199,16 +199,41 @@ struct OneField {
 };
 
 template <typename F, typename S>
-struct SWIFT_COPYABLE_IF(F, S) NoFields {};
+struct SWIFT_COPYABLE_IF(F, S) CopyableIfBoth {};
 
 struct FieldDependsOnMe { // used to trigger a request cycle
-  OneField<NoFields<FieldDependsOnMe, NonCopyable>> field;
+  OneField<CopyableIfBoth<FieldDependsOnMe, NonCopyable>> field;
 };
 
 struct HasConstSubscript {
     const NonCopyable &operator[](int idx) { return nc; }
     NonCopyable nc;
 };
+
+template<typename T>
+struct SWIFT_COPYABLE_IF() EmptyCopyableIf {};  // expected-warning {{empty SWIFT_COPYABLE_IF annotations are ignored}}
+using EmptyCopyableIfWithInt = EmptyCopyableIf<int>;
+
+#define MY_COPYABLE_IF(...) __attribute__((swift_attr("copyable_if:" __VA_ARGS__)))
+
+template<typename T>
+struct MY_COPYABLE_IF("T") EmptyMyCopyableIf {}; 
+// no warning expected
+// 'T' used to be ignored here
+using EmptyMyCopyableIfWithInt = EmptyMyCopyableIf<int>;
+
+// expected-error@+2 {{template parameter 'N' expected to be a type parameter}}
+template <int N>
+struct SWIFT_COPYABLE_IF(N) MalformedCopyableIf {};
+static_assert(sizeof(MalformedCopyableIf<0>) == 1, "");
+
+// NonCopyable is visited first and settles that this is ~Copyable before
+// MalformedCopyableIf<0> is reached, which must still be diagnosed.
+CopyableIfBoth<MalformedCopyableIf<0>, NonCopyable> r1();
+
+// Both reach MalformedCopyableIf<0>, which must be diagnosed only once.
+CopyableIfBoth<MalformedCopyableIf<0>, int> r2(); // expected-note {{'r2()' has been explicitly marked unavailable here}}
+CopyableIfBoth<MalformedCopyableIf<0>, float> r3(); // expected-note {{'r3()' has been explicitly marked unavailable here}}
 
 //--- test.swift
 import Test
@@ -306,4 +331,15 @@ func useConstSubscript() {
   var obj = HasConstSubscript(nc: NonCopyable(5))
   _ = obj[42]
   obj[42] = NonCopyable(7) // expected-error {{cannot assign through subscript: subscript is get-only}}
+}
+
+func useStructWithEmptyCopyableIf() {
+  _ = EmptyCopyableIfWithInt()
+  _ = EmptyMyCopyableIfWithInt()
+}
+
+func diagnoseMalformedCopyableIfArguments() {
+  takeCopyable(r1()) // expected-error {{global function 'takeCopyable' requires that 'CopyableIfBoth<MalformedCopyableIf<_CInt_0>, NonCopyable>' conform to 'Copyable'}}
+  _ = r2() // expected-error {{'r2()' is unavailable: return type is unavailable in Swift}}
+  _ = r3() // expected-error {{'r3()' is unavailable: return type is unavailable in Swift}}
 }

@@ -131,20 +131,31 @@ RemoteRef<char> TypeRefBuilder::ReflectionTypeDescriptorFinder::readTypeRef(
   return nullptr;
 
 found_type_ref:
-  // Make sure there's a valid mangled string within the bounds of the
-  // section.
-  for (auto i = foundTypeRef;
-       i.getRemoteAddress() < limitAddress.getRemoteAddress();) {
-    auto c = *i.getLocalBuffer();
-    if (c == '\0')
-      goto valid_type_ref;
+  // Make sure there's a valid mangled string within the bounds of the section.
+  // Count down the bytes remaining rather than comparing remote addresses: the
+  // section bounds come from the target process, and a section reaching the top
+  // of the address space makes the remote address wrap around and still compare
+  // as in bounds while the local buffer pointer runs off the end.
+  {
+    uint64_t remaining =
+        limitAddress.getRemoteAddress() - foundTypeRef.getRemoteAddress();
+    for (auto i = foundTypeRef; remaining > 0;) {
+      auto c = *i.getLocalBuffer();
+      if (c == '\0')
+        goto valid_type_ref;
 
-    if (c >= '\1' && c <= '\x17')
-      i = i.atByteOffset(5);
-    else if (c >= '\x18' && c <= '\x1F') {
-      i = i.atByteOffset(Builder.PointerSize + 1);
-    } else {
-      i = i.atByteOffset(1);
+      uint64_t step;
+      if (c >= '\1' && c <= '\x17')
+        step = 5;
+      else if (c >= '\x18' && c <= '\x1F')
+        step = Builder.PointerSize + 1;
+      else
+        step = 1;
+
+      if (step > remaining)
+        break;
+      remaining -= step;
+      i = i.atByteOffset(step);
     }
   }
 
@@ -187,7 +198,7 @@ TypeRefBuilder::ReflectionTypeDescriptorFinder::normalizeReflectionName(
           reflectionNameRemoteAddress, std::optional<std::string>()));
       return {};
     default:
-      auto mangling = mangleNode(node, Mangle::ManglingFlavor::Default);
+      auto mangling = mangleNode(node, Builder.getManglingFlavor());
       if (!mangling.isSuccess()) {
         NormalizedReflectionNameCache.insert(std::make_pair(
             reflectionNameRemoteAddress, std::optional<std::string>()));
@@ -461,7 +472,7 @@ class FieldRecordImpl : public FieldRecordBase {
 public:
   FieldRecordImpl(RemoteRef<const FieldRecord> FR, TypeRefBuilder &Builder)
       : FieldRecordBase(FR->isIndirectCase(), FR->isVar(),
-                             FR->hasMangledTypeName()),
+                        FR->hasMangledTypeName(), FR->isArtificial()),
         Field(FR), Builder(Builder) {}
 
   ~FieldRecordImpl() override {}
@@ -496,6 +507,7 @@ public:
 
   std::vector<std::unique_ptr<FieldRecordBase>> getFieldRecords() override {
     std::vector<std::unique_ptr<FieldRecordBase>> FieldRecords;
+    FieldRecords.reserve(FD->NumFields);
     for (auto &FieldRef : *FD.getLocalBuffer()) {
       FieldRecords.emplace_back(
           std::make_unique<FieldRecordImpl>(FD.getField(FieldRef), Builder));
@@ -507,7 +519,7 @@ public:
 
 std::unique_ptr<FieldDescriptorBase>
 TypeRefBuilder::ReflectionTypeDescriptorFinder::getFieldDescriptor(
-    const TypeRef *TR) {
+    const TypeRef *TR, Mangle::ManglingFlavor Flavor) {
   if (auto FDI = getFieldTypeInfo(TR))
     return std::make_unique<FieldDescriptorImpl>(FDI, Builder);
   return nullptr;
@@ -516,7 +528,7 @@ TypeRefBuilder::ReflectionTypeDescriptorFinder::getFieldDescriptor(
 std::unique_ptr<FieldDescriptorBase>
 TypeRefBuilder::getFieldDescriptor(const TypeRef *TR) {
   for (auto DF : getDescriptorFinders())
-    if (auto descriptor = DF->getFieldDescriptor(TR))
+    if (auto descriptor = DF->getFieldDescriptor(TR, getManglingFlavor()))
       return descriptor;
   return nullptr;
 }
@@ -529,8 +541,11 @@ bool TypeRefBuilder::getFieldTypeRefs(
   if (!Subs)
     return false;
 
+  auto FieldRecords = FD.getFieldRecords();
+  Fields.reserve(FieldRecords.size());
+
   int FieldValue = -1;
-  for (auto &Field : FD.getFieldRecords()) {
+  for (auto &Field : FieldRecords) {
     auto FieldName = Field->getFieldName();
     FieldValue += 1;
 
@@ -556,7 +571,7 @@ bool TypeRefBuilder::getFieldTypeRefs(
     bool IsIndirect = FD.isEnum() && Field->IsIndirectCase;
 
     auto FieldTI = FieldTypeInfo(FieldName.str(), FieldValue, Substituted,
-                                 IsIndirect, IsGeneric);
+                                 IsIndirect, IsGeneric, Field->IsArtificial);
     Fields.push_back(FieldTI);
   }
   return true;
@@ -582,6 +597,8 @@ TypeRefBuilder::ReflectionTypeDescriptorFinder::getBuiltinTypeInfo(
          ReflectionInfos[NormalizedReflectionNameCacheLastReflectionInfoCache]
              .Builtin) {
       if (BuiltinTypeDescriptor->Stride <= 0)
+        continue;
+      if (BuiltinTypeDescriptor->Size > BuiltinTypeDescriptor->Stride)
         continue;
       if (!BuiltinTypeDescriptor->hasMangledTypeName())
         continue;
@@ -623,8 +640,11 @@ public:
   BuiltinTypeDescriptorImpl(RemoteRef<BuiltinTypeDescriptor> BTD,
                             TypeRefBuilder &Builder)
       : BuiltinTypeDescriptorBase(BTD->Size, BTD->getAlignment(),
-                                       BTD->Stride, BTD->NumExtraInhabitants,
-                                       BTD->isBitwiseTakable()),
+                                  BTD->Stride, BTD->NumExtraInhabitants,
+                                  BTD->isBitwiseTakable()
+                                    ? BitwiseBorrowability::TakableAndBorrowable
+                                    : BitwiseBorrowability::None,
+                                  /*AFD*/ false),
         BTD(BTD), Builder(Builder) {}
 
   ~BuiltinTypeDescriptorImpl() override {}
@@ -637,7 +657,7 @@ public:
 
 std::unique_ptr<BuiltinTypeDescriptorBase>
 TypeRefBuilder::ReflectionTypeDescriptorFinder::getBuiltinTypeDescriptor(
-    const TypeRef *TR) {
+    const TypeRef *TR, Mangle::ManglingFlavor Flavor) {
   if (auto BTI = getBuiltinTypeInfo(TR))
     return std::make_unique<BuiltinTypeDescriptorImpl>(BTI, Builder);
   return nullptr;
@@ -646,114 +666,7 @@ TypeRefBuilder::ReflectionTypeDescriptorFinder::getBuiltinTypeDescriptor(
 std::unique_ptr<BuiltinTypeDescriptorBase>
 TypeRefBuilder::getBuiltinTypeDescriptor(const TypeRef *TR) {
   for (auto *DF : getDescriptorFinders())
-    if (auto descriptor = DF->getBuiltinTypeDescriptor(TR))
-      return descriptor;
-
-  return nullptr;
-}
-
-namespace {
-/// A builtin type descriptor implementation that wraps a reflection builtin
-/// type descriptor.
-class MultiPayloadEnumDescriptorImpl : public MultiPayloadEnumDescriptorBase {
-  RemoteRef<MultiPayloadEnumDescriptor> MPED;
-  TypeRefBuilder &Builder;
-
-public:
-  MultiPayloadEnumDescriptorImpl(RemoteRef<MultiPayloadEnumDescriptor> MPED,
-                                 TypeRefBuilder &Builder)
-      : MultiPayloadEnumDescriptorBase(), MPED(MPED), Builder(Builder) {}
-
-  ~MultiPayloadEnumDescriptorImpl() override {}
-
-  StringRef getMangledTypeName() override {
-    return Builder.getTypeRefString(Builder.readTypeRef(MPED, MPED->TypeName));
-  };
-
-  uint32_t getContentsSizeInWords() const override {
-    return MPED->getContentsSizeInWords();
-  }
-
-  size_t getSizeInBytes() const override { return MPED->getSizeInBytes(); }
-
-  uint32_t getFlags() const override { return MPED->getFlags(); }
-
-  bool usesPayloadSpareBits() const override {
-    return MPED->usesPayloadSpareBits();
-  }
-
-  uint32_t getPayloadSpareBitMaskByteOffset() const override {
-    return MPED->getPayloadSpareBitMaskByteOffset();
-  }
-
-  uint32_t getPayloadSpareBitMaskByteCount() const override {
-    return MPED->getPayloadSpareBitMaskByteCount();
-  }
-
-  const uint8_t *getPayloadSpareBits() const override {
-    return MPED->getPayloadSpareBits();
-  }
-};
-} // namespace
-  
-RemoteRef<MultiPayloadEnumDescriptor>
-TypeRefBuilder::ReflectionTypeDescriptorFinder::getMultiPayloadEnumInfo(
-    const TypeRef *TR) {
-  std::string MangledName;
-  if (auto B = dyn_cast<BuiltinTypeRef>(TR))
-    MangledName = B->getMangledName();
-  else if (auto N = dyn_cast<NominalTypeRef>(TR))
-    MangledName = N->getMangledName();
-  else if (auto B = dyn_cast<BoundGenericTypeRef>(TR))
-    MangledName = B->getMangledName();
-  else
-    return nullptr;
-
-  for (auto Info : ReflectionInfos) {
-    for (auto MultiPayloadEnumDescriptor : Info.MultiPayloadEnum) {
-
-      // Assert that descriptor size is sound...
-      assert(MultiPayloadEnumDescriptor->getContentsSizeInWords() >= 1);
-      // We're limited to 64k of spare bits mask...
-      assert(MultiPayloadEnumDescriptor->getContentsSizeInWords() < 16384);
-      assert(MultiPayloadEnumDescriptor->getSizeInBytes() ==
-             4 + MultiPayloadEnumDescriptor->getContentsSizeInWords() * 4);
-      // Must have a non-empty spare bits mask iff spare bits are used...
-      assert(
-          MultiPayloadEnumDescriptor->usesPayloadSpareBits() ==
-          (MultiPayloadEnumDescriptor->getPayloadSpareBitMaskByteCount() != 0));
-      // BitMask must fit within the advertised size...
-      if (MultiPayloadEnumDescriptor->usesPayloadSpareBits()) {
-        assert(
-            MultiPayloadEnumDescriptor->getContentsSizeInWords() >=
-            2 + (MultiPayloadEnumDescriptor->getPayloadSpareBitMaskByteCount() +
-                 3) /
-                    4);
-      }
-
-      auto CandidateMangledName = readTypeRef(
-          MultiPayloadEnumDescriptor, MultiPayloadEnumDescriptor->TypeName);
-      if (!reflectionNameMatches(CandidateMangledName, MangledName))
-        continue;
-      return MultiPayloadEnumDescriptor;
-    }
-  }
-
-  return nullptr;
-}
-
-std::unique_ptr<MultiPayloadEnumDescriptorBase>
-TypeRefBuilder::ReflectionTypeDescriptorFinder::getMultiPayloadEnumDescriptor(
-    const TypeRef *TR) {
-  if (auto BTI = getMultiPayloadEnumInfo(TR))
-    return std::make_unique<MultiPayloadEnumDescriptorImpl>(BTI, Builder);
-  return nullptr;
-}
-
-std::unique_ptr<MultiPayloadEnumDescriptorBase>
-TypeRefBuilder::getMultiPayloadEnumDescriptor(const TypeRef *TR) {
-  for (auto *DF : getDescriptorFinders())
-    if (auto descriptor = DF->getMultiPayloadEnumDescriptor(TR))
+    if (auto descriptor = DF->getBuiltinTypeDescriptor(TR, getManglingFlavor()))
       return descriptor;
 
   return nullptr;
@@ -978,41 +891,6 @@ void TypeRefBuilder::ReflectionTypeDescriptorFinder::dumpCaptureSection(
     for (const auto descriptor : sections.Capture) {
       auto info = getClosureContextInfo(descriptor);
       info.dump(stream);
-    }
-  }
-}
-
-void TypeRefBuilder::ReflectionTypeDescriptorFinder::
-    dumpMultiPayloadEnumSection(std::ostream &stream) {
-  for (const auto &sections : ReflectionInfos) {
-    for (const auto descriptor : sections.MultiPayloadEnum) {
-      TypeRefBuilder::ScopedNodeFactoryCheckpoint checkpoint(&Builder);
-      auto typeNode = Builder.demangleTypeRef(
-          readTypeRef(descriptor, descriptor->TypeName));
-      auto typeName = nodeToString(typeNode);
-
-      stream << "\n- " << typeName << ":\n";
-      stream << "  Descriptor Size: " << descriptor->getSizeInBytes() << "\n";
-      stream << "  Flags: " << std::hex << descriptor->getFlags() << std::dec;
-      if (descriptor->usesPayloadSpareBits()) {
-        stream << " usesPayloadSpareBits";
-      }
-      stream << "\n";
-      auto maskBytes = descriptor->getPayloadSpareBitMaskByteCount();
-      auto maskOffset = descriptor->getPayloadSpareBitMaskByteOffset();
-      if (maskBytes > 0) {
-        if (maskOffset > 0) {
-          stream << "  Spare bit mask: (offset " << maskOffset << " bytes) 0x";
-        } else {
-          stream << "  Spare bit mask: 0x";
-        }
-        const uint8_t *p = descriptor->getPayloadSpareBits();
-        for (unsigned i = 0; i < maskBytes; i++) {
-          stream << std::hex << std::setw(2) << std::setfill('0') << (int)p[i];
-        }
-        stream << std::dec << "\n";
-      }
-      stream << "\n";
     }
   }
 }

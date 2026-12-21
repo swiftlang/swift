@@ -14,10 +14,12 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "swift/AST/Ownership.h"
 #define DEBUG_TYPE "ast-types"
 
 #include "clang/AST/Type.h"
 #include "ForeignRepresentationInfo.h"
+#include "swift/AST/AbstractLayout.h"
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/Concurrency.h"
@@ -52,7 +54,6 @@
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/raw_ostream.h"
 #include <algorithm>
-#include <functional>
 #include <iterator>
 using namespace swift;
 
@@ -62,7 +63,7 @@ using namespace swift;
 #include "swift/AST/TypeNodes.def"
 
 void TypeLoc::setType(Type Ty) {
-  assert(!Ty || !Ty->hasTypeVariable() || !Ty->hasPlaceholder());
+  assert(!Ty || !Ty->hasTypeVariableOrHole());
   this->Ty = Ty;
 }
 
@@ -112,27 +113,64 @@ bool TypeBase::hasReferenceSemantics() {
   return getCanonicalType().hasReferenceSemantics();
 }
 
-bool TypeBase::isUninhabited() {
-  // Empty enum declarations are uninhabited
-  if (auto nominalDecl = getAnyNominal())
-    if (auto enumDecl = dyn_cast<EnumDecl>(nominalDecl))
-      // Objective-C enums may be allowed to hold any value representable by
-      // the underlying type, but only if they come from clang.
-      if (enumDecl->getAllElements().empty() &&
-          !(enumDecl->isObjC() && enumDecl->hasClangNode()))
+/// If the given type is an enum with no cases that may be uninhabited,
+/// returns the enum's declaration.
+static EnumDecl *getEnumWithNoCases(TypeBase *type) {
+  auto *enumDecl = dyn_cast_or_null<EnumDecl>(type->getAnyNominal());
+  if (!enumDecl || !enumDecl->getAllElements().empty())
+    return nullptr;
+
+  // Objective-C enums may be allowed to hold any value representable by the
+  // underlying type, but only if they come from clang.
+  if (enumDecl->isObjC() && enumDecl->hasClangNode())
+    return nullptr;
+
+  return enumDecl;
+}
+
+bool TypeBase::isUninhabited(ModuleDecl *useModule,
+                             ResilienceExpansion expansion) {
+  // Empty enum declarations are uninhabited, unless a future version of a
+  // resilient enum's module may add cases.
+  auto *enumDecl = getEnumWithNoCases(this);
+  return enumDecl && !enumDecl->isResilient(useModule, expansion);
+}
+
+bool TypeBase::isUninhabited(const DeclContext *useDC) {
+  // Avoid computing the resilience expansion for types that aren't enums.
+  if (!is<EnumType>())
+    return false;
+
+  return isUninhabited(useDC->getParentModule(),
+                       useDC->getResilienceExpansion());
+}
+
+bool TypeBase::isUninhabitedInDefiningModule() {
+  // An enum is never resilient in the module that defines it.
+  return getEnumWithNoCases(this) != nullptr;
+}
+
+bool TypeBase::isStructurallyUninhabited(ModuleDecl *useModule,
+                                         ResilienceExpansion expansion) {
+  if (isUninhabited(useModule, expansion))
+    return true;
+
+  // Tuples of uninhabited types are uninhabited
+  if (auto *TTy = getAs<TupleType>())
+    for (auto eltTy : TTy->getElementTypes())
+      if (eltTy->isStructurallyUninhabited(useModule, expansion))
         return true;
   return false;
 }
 
-bool TypeBase::isStructurallyUninhabited() {
-  if (isUninhabited()) return true;
-  
-  // Tuples of uninhabited types are uninhabited
-  if (auto *TTy = getAs<TupleType>())
-    for (auto eltTy : TTy->getElementTypes())
-      if (eltTy->isStructurallyUninhabited())
-        return true;
-  return false;
+bool TypeBase::isStructurallyUninhabited(const DeclContext *useDC) {
+  // Avoid computing the resilience expansion for types that aren't enums or
+  // tuples.
+  if (!is<EnumType, TupleType>())
+    return false;
+
+  return isStructurallyUninhabited(useDC->getParentModule(),
+                                   useDC->getResilienceExpansion());
 }
 
 bool TypeBase::isAny() {
@@ -169,18 +207,98 @@ bool TypeBase::isSendableExistential() {
   if (auto existential = constraint->getAs<ExistentialType>())
     constraint = existential->getConstraintType();
 
-  if (!constraint->isConstraintType())
-    return false;
-
   return constraint->getKnownProtocol() == KnownProtocolKind::Sendable;
-}
-
-bool TypeBase::isPlaceholder() {
-  return is<PlaceholderType>();
 }
 
 bool TypeBase::isAnyClassReferenceType() {
   return getCanonicalType().isAnyClassReferenceType();
+}
+
+Type TypeBase::findUnsafeType(
+    llvm::function_ref<bool(NominalTypeDecl *)> isUnsafeDecl) const {
+  // A type that isn't unsafe at all has nothing to acknowledge.
+  if (!isUnsafe())
+    return Type();
+
+  /// Looks for a nominal type that the predicate accepts.
+  class Walker : public TypeWalker {
+    llvm::function_ref<bool(NominalTypeDecl *)> isUnsafeDecl;
+
+  public:
+    Type found;
+
+    Walker(llvm::function_ref<bool(NominalTypeDecl *)> isUnsafeDecl)
+        : isUnsafeDecl(isUnsafeDecl) {}
+
+    Action walkToTypePre(Type type) override {
+      if (found)
+        return Action::Stop;
+
+      if (auto typeDecl = type->getAnyNominal()) {
+        if (isUnsafeDecl(typeDecl)) {
+          found = type;
+          return Action::Stop;
+        }
+      }
+
+      // Do not recurse into nominal types, because we do not want to visit
+      // their "parent" types.
+      if (isa<NominalType>(type.getPointer()) ||
+          isa<UnboundGenericType>(type.getPointer())) {
+        // Recurse into the generic arguments. This operation is recursive,
+        // because we also need to see the generic arguments of parent types.
+        walkGenericArguments(type);
+
+        return Action::SkipNode;
+      }
+
+      // Do not recurse into metatypes. The metatype itself is safe independent
+      // of whether its underlying type is safe.
+      if (isa<AnyMetatypeType>(type.getPointer()))
+        return Action::SkipNode;
+
+      return Action::Continue;
+    }
+
+  private:
+    /// Recursively walk the generic arguments of this type and its parent
+    /// types.
+    void walkGenericArguments(Type type) {
+      if (!type)
+        return;
+
+      if (auto nominal = type->getAs<NominalType>()) {
+        for (auto genericArg : nominal->getGenericArgs())
+          genericArg.walk(*this);
+
+        return walkGenericArguments(nominal->getParent());
+      }
+
+      if (auto unbound = type->getAs<UnboundGenericType>())
+        return walkGenericArguments(unbound->getParent());
+    }
+  };
+
+  Walker walker(isUnsafeDecl);
+  Type(const_cast<TypeBase *>(this)).walk(walker);
+  return walker.found;
+}
+
+Type TypeBase::findAlwaysUnsafeType() const {
+  // Walk the canonical type: sugar such as a typealias can hide an
+  // always-unsafe type from a structural walk, and we only care about which
+  // declaration is to blame, not how it was spelled.
+  return getCanonicalType()->findUnsafeType(
+      [](NominalTypeDecl *typeDecl) { return typeDecl->isAlwaysUnsafe(); });
+}
+
+
+static std::optional<ReferenceCounting>
+getHiddenTypeReferenceCounting(CanHiddenType type) {
+  auto *layoutInfoDecl = type->getLayoutInfoDecl();
+  assert(layoutInfoDecl && layoutInfoDecl->Layout &&
+         "HiddenTypeLayoutInfoDecl should have abstract layout");
+  return layoutInfoDecl->Layout->referenceCountingSystem;
 }
 
 bool CanType::isReferenceTypeImpl(CanType type, const GenericSignatureImpl *sig,
@@ -196,7 +314,6 @@ bool CanType::isReferenceTypeImpl(CanType type, const GenericSignatureImpl *sig,
   case TypeKind::BuiltinBridgeObject:
   case TypeKind::BuiltinImplicitActor:
   case TypeKind::Class:
-  case TypeKind::BoundGenericClass:
   case TypeKind::SILBox:
     return true;
 
@@ -235,6 +352,9 @@ bool CanType::isReferenceTypeImpl(CanType type, const GenericSignatureImpl *sig,
   case TypeKind::SILFunction:
     return functionsCount;
 
+  case TypeKind::Hidden:
+    return getHiddenTypeReferenceCounting(cast<HiddenType>(type)).has_value();
+
   // Nothing else is statically just a class reference.
   case TypeKind::SILBlockStorage:
   case TypeKind::Error:
@@ -260,8 +380,7 @@ bool CanType::isReferenceTypeImpl(CanType type, const GenericSignatureImpl *sig,
   case TypeKind::InOut:
   case TypeKind::TypeVariable:
   case TypeKind::Placeholder:
-  case TypeKind::BoundGenericEnum:
-  case TypeKind::BoundGenericStruct:
+  case TypeKind::Hole:
   case TypeKind::SILToken:
   case TypeKind::Pack:
   case TypeKind::PackExpansion:
@@ -272,6 +391,9 @@ bool CanType::isReferenceTypeImpl(CanType type, const GenericSignatureImpl *sig,
   case TypeKind::Integer:
   case TypeKind::BuiltinUnboundGeneric:
   case TypeKind::BuiltinFixedArray:
+  case TypeKind::BuiltinBorrow:
+  case TypeKind::Join:
+  case TypeKind::Meet:
 #define REF_STORAGE(Name, ...) \
   case TypeKind::Name##Storage:
 #include "swift/AST/ReferenceStorage.def"
@@ -286,6 +408,13 @@ bool CanType::isReferenceTypeImpl(CanType type, const GenericSignatureImpl *sig,
   llvm_unreachable("Unhandled type kind!");
 }
 
+bool CanType::allowsOwnership(const GenericSignatureImpl *sig) const {
+  if (isReferenceTypeImpl(*this, sig, /*functionsCount=*/false))
+    return true;
+
+  return isCOMExistentialType();
+}
+
 /// Are variables of this type permitted to have
 /// ownership attributes?
 ///
@@ -293,6 +422,7 @@ bool CanType::isReferenceTypeImpl(CanType type, const GenericSignatureImpl *sig,
 ///   - class types, generic or not
 ///   - archetypes with class or class protocol bounds
 ///   - existentials with class or class protocol bounds
+///   - COM interface existentials
 /// But not:
 ///   - function types
 bool TypeBase::allowsOwnership(const GenericSignatureImpl *sig) {
@@ -334,7 +464,7 @@ ExistentialLayout::ExistentialLayout(CanProtocolCompositionType type) {
 
   auto members = type.getMembers();
   if (!members.empty() &&
-      (members[0].getClassOrBoundGenericClass() ||
+      (members[0].getClassDecl() ||
        isa<UnboundGenericType>(members[0]))) {
     explicitSuperclass = members[0];
     members = members.slice(1);
@@ -422,7 +552,52 @@ bool ExistentialLayout::requiresClass() const {
   return false;
 }
 
-Type ExistentialLayout::getSuperclass() const {
+COMExistentialInterfaceResolution
+ExistentialLayout::resolveCOMInterface() const {
+  COMExistentialInterfaceResolution resolution;
+
+  for (ProtocolDecl *protocol : getProtocols()) {
+    if (protocol->isCOMIdentity()) {
+      resolution.identityProtocol = protocol;
+      continue;
+    }
+
+    if (!protocol->isCOMInterface()) {
+      if (!protocol->isMarkerProtocol())
+        if (!resolution.firstNonMarkerProtocol)
+          resolution.firstNonMarkerProtocol = protocol;
+      continue;
+    }
+
+    auto *hierarchy = protocol->getCOMInterfaceHierarchy();
+    if (!hierarchy || hierarchy->isInvalid())
+      continue;
+
+    if (!resolution.interface) {
+      resolution.interface = protocol;
+      continue;
+    }
+
+    if (resolution.interface->inheritsFrom(protocol)) {
+      resolution.interface = protocol;
+      continue;
+    }
+
+    if (!resolution.firstIncomparableInterface)
+      resolution.firstIncomparableInterface = protocol;
+  }
+
+  return resolution;
+}
+
+ProtocolDecl *ExistentialLayout::getCOMInterface() const {
+  COMExistentialInterfaceResolution result = resolveCOMInterface();
+  if (hasExplicitAnyObject || explicitSuperclass || result.isInvalid())
+    return nullptr;
+  return result.interface;
+}
+
+Type ExistentialLayout::getExplicitSuperclassOrProtocolSuperclass() const {
   if (explicitSuperclass)
     return explicitSuperclass;
 
@@ -436,14 +611,23 @@ Type ExistentialLayout::getSuperclass() const {
   return Type();
 }
 
-bool ExistentialLayout::needsExtendedShape(bool allowInverses) const {
+bool ExistentialLayout::needsExtendedShape(
+    InvertibleProtocolSet allowedInverses) const {
   if (!getParameterizedProtocols().empty())
     return true;
 
-  if (allowInverses && hasInverses())
-    return true;
+  // Would any inverses in this layout would be considered by the mangler?
+  allowedInverses.intersect(inverses);
+  return !allowedInverses.empty();
+}
 
-  return false;
+bool TypeBase::isCOMExistentialType() {
+  return getCanonicalType().isCOMExistentialType();
+}
+
+bool CanType::isCOMExistentialTypeImpl(CanType type) {
+  return type.isExistentialType() &&
+         type.getExistentialLayout().getCOMInterface();
 }
 
 bool TypeBase::isObjCExistentialType() {
@@ -491,7 +675,7 @@ NominalTypeDecl *TypeBase::getAnyActor() {
   // Existential types: check for Actor protocol.
   if (isExistentialType()) {
     auto layout = getExistentialLayout();
-    if (auto superclass = layout.getSuperclass()) {
+    if (auto superclass = layout.getExplicitSuperclassOrProtocolSuperclass()) {
       if (auto actor = superclass->getAnyActor())
         return actor;
     }
@@ -549,8 +733,10 @@ bool TypeBase::isSpecialized() {
   for (;;) {
     if (!t || !t->getAnyNominal())
       return false;
-    if (t->is<BoundGenericType>())
-      return true;
+    if (auto nominalType = t->getAs<NominalType>()) {
+      if (nominalType->hasGenericArgs())
+        return true;
+    }
     t = t->getNominalParent();
   }
 
@@ -577,33 +763,33 @@ Type TypeBase::addCurriedSelfType(const DeclContext *dc) {
   GenericSignature sig = dc->getGenericSignatureOfContext();
   if (auto *genericFn = type->getAs<GenericFunctionType>()) {
     sig = genericFn->getGenericSignature();
-    type = FunctionType::get(genericFn->getParams(),
-                             genericFn->getResult(),
-                             genericFn->getExtInfo());
+    type = FunctionType::get(genericFn->getParams(), genericFn->getYields(),
+                             genericFn->getResult(), genericFn->getExtInfo());
   }
 
   auto selfTy = dc->getSelfInterfaceType();
-  auto selfParam = AnyFunctionType::Param(selfTy);
+  auto selfParam = AnyFunctionType::Param::bodyAccess(selfTy);
   // FIXME: Verify ExtInfo state is correct, not working by accident.
   if (sig) {
     GenericFunctionType::ExtInfo info;
-    return GenericFunctionType::get(sig, {selfParam}, type, info);
+    return GenericFunctionType::get(sig, {selfParam}, /* yields */ {}, type,
+                                    info);
   }
   FunctionType::ExtInfo info;
-  return FunctionType::get({selfParam}, type, info);
+  return FunctionType::get({selfParam}, /* yields */ {}, type, info);
 }
 
 void TypeBase::getTypeVariables(
-    SmallPtrSetImpl<TypeVariableType *> &typeVariables) {
+    SmallPtrSetVector<TypeVariableType *, 4> &typeVariables) {
   // If we know we don't have any type variables, we're done.
   if (!hasTypeVariable())
     return;
 
   class Walker : public TypeWalker {
-    SmallPtrSetImpl<TypeVariableType *> &typeVariables;
+    SmallPtrSetVector<TypeVariableType *, 4> &typeVariables;
 
   public:
-    explicit Walker(SmallPtrSetImpl<TypeVariableType *> &typeVariables)
+    explicit Walker(SmallPtrSetVector<TypeVariableType *, 4> &typeVariables)
         : typeVariables(typeVariables) {}
 
     Action walkToTypePre(Type ty) override {
@@ -611,9 +797,8 @@ void TypeBase::getTypeVariables(
       if (!ty->hasTypeVariable())
         return Action::SkipNode;
 
-      if (auto tv = dyn_cast<TypeVariableType>(ty.getPointer())) {
+      if (auto tv = dyn_cast<TypeVariableType>(ty.getPointer()))
         typeVariables.insert(tv);
-      }
 
       return Action::Continue;
     }
@@ -827,14 +1012,14 @@ Type TypeBase::getRValueType() {
 }
 
 Type TypeBase::getOptionalObjectType() {
-  if (auto boundTy = getAs<BoundGenericEnumType>())
+  if (auto boundTy = getAs<EnumType>())
     if (boundTy->getDecl()->isOptionalDecl())
       return boundTy->getGenericArgs()[0];
   return Type();
 }
 
 CanType CanType::getOptionalObjectTypeImpl(CanType type) {
-  if (auto boundTy = dyn_cast<BoundGenericEnumType>(type))
+  if (auto boundTy = dyn_cast<EnumType>(type))
     if (boundTy->getDecl()->isOptionalDecl())
       return boundTy.getGenericArgs()[0];
   return CanType();
@@ -842,8 +1027,8 @@ CanType CanType::getOptionalObjectTypeImpl(CanType type) {
 
 Type TypeBase::wrapInOptionalType() const {
   auto &ctx = getASTContext();
-  auto *result = BoundGenericEnumType::get(ctx.getOptionalDecl(), Type(),
-                                           { getCanonicalType() });
+  auto *result = EnumType::get(ctx.getOptionalDecl(), Type(),
+                               { getCanonicalType() }, ctx);
   return result;
 }
 
@@ -855,24 +1040,41 @@ Type TypeBase::getArrayElementType() {
   if (!isArray())
     return Type();
 
-  if (!is<BoundGenericStructType>())
+  auto arrayType = getAs<StructType>();
+  if (!arrayType)
     return Type();
 
   // Array<T>
-  auto boundStruct = castTo<BoundGenericStructType>();
-  return boundStruct->getGenericArgs()[0];
+  return arrayType->getGenericArgs()[0];
+}
+
+std::optional<APInt> TypeBase::getInlineArrayCount() {
+  if (!isInlineArray() && !is_InlineArray())
+    return std::nullopt;
+
+  auto arrayType = getAs<StructType>();
+  if (!arrayType)
+    return std::nullopt;
+
+  // InlineArray<n, T>
+  auto countType = arrayType->getGenericArgs()[0];
+
+  if (!countType->is<IntegerType>())
+    return std::nullopt;
+
+  return countType->castTo<IntegerType>()->getValue();
 }
 
 Type TypeBase::getInlineArrayElementType() {
   if (!isInlineArray() && !is_InlineArray())
     return Type();
 
-  if (!is<BoundGenericStructType>())
+  auto arrayType = getAs<StructType>();
+  if (!arrayType)
     return Type();
 
   // InlineArray<n, T>
-  auto boundStruct = castTo<BoundGenericStructType>();
-  return boundStruct->getGenericArgs()[1];
+  return arrayType->getGenericArgs()[1];
 }
 
 Type TypeBase::getAnyPointerElementType(PointerTypeKind &PTK) {
@@ -885,7 +1087,7 @@ Type TypeBase::getAnyPointerElementType(PointerTypeKind &PTK) {
     PTK = PTK_UnsafeRawPointer;
     return C.TheEmptyTupleType;
   }
-  if (auto boundTy = getAs<BoundGenericType>()) {
+  if (auto boundTy = getAs<NominalType>()) {
     if (boundTy->isUnsafeMutablePointer()) {
       PTK = PTK_UnsafeMutablePointer;
     } else if (boundTy->isUnsafePointer()) {
@@ -923,7 +1125,7 @@ Type TypeBase::wrapInPointer(PointerTypeKind kind) {
   if (!pointerDecl) {
     return Type();
   }
-  return BoundGenericType::get(pointerDecl, /*parent*/nullptr, Type(this));
+  return NominalType::get(pointerDecl, /*parent*/nullptr, {Type(this)}, ctx);
 }
 
 Type TypeBase::getAnyBufferPointerElementType(BufferPointerTypeKind &BPTK) {
@@ -936,7 +1138,7 @@ Type TypeBase::getAnyBufferPointerElementType(BufferPointerTypeKind &BPTK) {
     BPTK = BPTK_UnsafeRawBufferPointer;
     return C.TheEmptyTupleType;
   }
-  if (auto boundTy = getAs<BoundGenericType>()) {
+  if (auto boundTy = getAs<NominalType>()) {
     if (boundTy->isUnsafeMutableBufferPointer()) {
       BPTK = BPTK_UnsafeMutableBufferPointer;
     } else if (boundTy->isUnsafeBufferPointer()) {
@@ -984,11 +1186,14 @@ unsigned int TypeBase::getOptionalityDepth() {
   return depth;
 }
 
-Type TypeBase::stripConcurrency(bool recurse, bool dropGlobalActor) {
+Type TypeBase::stripConcurrency(bool recurse, bool dropGlobalActor,
+                                bool dropIsolation) {
+  // FIXME: Can this not just be a recursive type transform?
+
   // Look through optionals.
   if (Type optionalObject = getOptionalObjectType()) {
-    Type newOptionalObject =
-        optionalObject->stripConcurrency(recurse, dropGlobalActor);
+    Type newOptionalObject = optionalObject->stripConcurrency(
+        recurse, dropGlobalActor, dropIsolation);
     if (optionalObject->isEqual(newOptionalObject))
       return Type(this);
 
@@ -1001,18 +1206,31 @@ Type TypeBase::stripConcurrency(bool recurse, bool dropGlobalActor) {
     ASTExtInfo extInfo =
         fnType->hasExtInfo() ? fnType->getExtInfo() : ASTExtInfo();
     extInfo = extInfo.withSendable(false);
-    if (dropGlobalActor)
+    if (dropGlobalActor && extInfo.getGlobalActor())
       extInfo = extInfo.withoutIsolation();
 
+    if (dropIsolation) {
+      // Special case for `isolated` parameters, because even though
+      // the isolation was dropped, the parameter itself was left with
+      // `isolated` bit set. `dropIsolation` is intended only for
+      // mangling of `@preconcurrency` declarations and isolated parameters
+      // don't contribute to the type so it's save to keep the original
+      // isolation here.
+      if (!extInfo.getIsolation().isParameter())
+        extInfo = extInfo.withoutIsolation();
+    }
+
     ArrayRef<AnyFunctionType::Param> params = fnType->getParams();
+    ArrayRef<AnyFunctionType::Yield> yields = fnType->getYields();
     Type resultType = fnType->getResult();
 
     SmallVector<AnyFunctionType::Param, 4> newParams;
+    SmallVector<AnyFunctionType::Yield, 1> newYields;
     if (recurse) {
       for (unsigned paramIdx : indices(params)) {
         const auto &param = params[paramIdx];
         Type newParamType = param.getPlainType()->stripConcurrency(
-            recurse, dropGlobalActor);
+            recurse, dropGlobalActor, dropIsolation);
 
         if (!newParams.empty()) {
           newParams.push_back(param.withType(newParamType));
@@ -1029,7 +1247,15 @@ Type TypeBase::stripConcurrency(bool recurse, bool dropGlobalActor) {
       if (!newParams.empty())
         params = newParams;
 
-      resultType = resultType->stripConcurrency(recurse, dropGlobalActor);
+      for (auto yield : fnType->getYields()) {
+        newYields.emplace_back(
+            yield.getType()->stripConcurrency(recurse, dropGlobalActor),
+            yield.getFlags());
+      }
+      yields = newYields;
+
+      resultType =
+          resultType->stripConcurrency(recurse, dropGlobalActor, dropIsolation);
     }
 
     // Drop Sendable requirements.
@@ -1058,10 +1284,10 @@ Type TypeBase::stripConcurrency(bool recurse, bool dropGlobalActor) {
 
     Type newFnType;
     if (genericSig) {
-      newFnType = GenericFunctionType::get(
-          genericSig, params, resultType, extInfo);
+      newFnType = GenericFunctionType::get(genericSig, params, yields,
+                                           resultType, extInfo);
     } else {
-      newFnType = FunctionType::get(params, resultType, extInfo);
+      newFnType = FunctionType::get(params, yields, resultType, extInfo);
     }
     if (newFnType->isEqual(this))
       return Type(this);
@@ -1070,13 +1296,14 @@ Type TypeBase::stripConcurrency(bool recurse, bool dropGlobalActor) {
   }
 
   if (auto existentialType = getAs<ExistentialType>()) {
-    auto newConstraintType = existentialType->getConstraintType()
-        ->stripConcurrency(recurse, dropGlobalActor);
+    auto newConstraintType =
+        existentialType->getConstraintType()->stripConcurrency(
+            recurse, dropGlobalActor, dropIsolation);
     if (newConstraintType.getPointer() ==
             existentialType->getConstraintType().getPointer())
       return Type(this);
 
-    if (newConstraintType->getClassOrBoundGenericClass())
+    if (newConstraintType->getClassDecl())
       return newConstraintType;
 
     return ExistentialType::get(newConstraintType);
@@ -1096,7 +1323,7 @@ Type TypeBase::stripConcurrency(bool recurse, bool dropGlobalActor) {
     for (unsigned i : indices(members)) {
       auto memberType = members[i];
       auto newMemberType =
-          memberType->stripConcurrency(recurse, dropGlobalActor);
+          memberType->stripConcurrency(recurse, dropGlobalActor, dropIsolation);
       if (!newMembers.empty()) {
         newMembers.push_back(newMemberType);
         continue;
@@ -1113,7 +1340,8 @@ Type TypeBase::stripConcurrency(bool recurse, bool dropGlobalActor) {
       return ProtocolCompositionType::get(
           getASTContext(), newMembers,
           protocolCompositionType->getInverses(),
-          protocolCompositionType->hasExplicitAnyObject());
+          protocolCompositionType->hasExplicitAnyObject(),
+          protocolCompositionType->hasExplicitAnyReference());
     }
 
     return Type(this);
@@ -1122,7 +1350,7 @@ Type TypeBase::stripConcurrency(bool recurse, bool dropGlobalActor) {
   if (auto existentialMetatype = getAs<ExistentialMetatypeType>()) {
     auto instanceType = existentialMetatype->getExistentialInstanceType();
     auto newInstanceType =
-        instanceType->stripConcurrency(recurse, dropGlobalActor);
+        instanceType->stripConcurrency(recurse, dropGlobalActor, dropIsolation);
     if (instanceType.getPointer() != newInstanceType.getPointer()) {
       std::optional<MetatypeRepresentation> repr;
       if (existentialMetatype->hasRepresentation())
@@ -1134,22 +1362,25 @@ Type TypeBase::stripConcurrency(bool recurse, bool dropGlobalActor) {
     return Type(this);
   }
 
-  if (auto *BGT = getAs<BoundGenericType>()) {
+  if (auto *NT = getAs<NominalType>();
+      NT && NT->hasGenericArgs()) {
     if (!recurse)
       return Type(this);
 
     bool anyChanged = false;
     SmallVector<Type, 2> genericArgs;
-    llvm::transform(BGT->getGenericArgs(), std::back_inserter(genericArgs),
+    llvm::transform(NT->getGenericArgs(), std::back_inserter(genericArgs),
                     [&](Type argTy) {
-                      auto newArgTy =
-                          argTy->stripConcurrency(recurse, dropGlobalActor);
+                      auto newArgTy = argTy->stripConcurrency(
+                          recurse, dropGlobalActor, dropIsolation);
                       anyChanged |= !newArgTy->isEqual(argTy);
                       return newArgTy;
                     });
 
-    return anyChanged ? BoundGenericType::get(BGT->getDecl(), BGT->getParent(),
-                                              genericArgs)
+    // FIXME: parent type
+
+    return anyChanged ? NominalType::get(NT->getDecl(), NT->getParent(),
+                                         genericArgs, NT->getASTContext())
                       : Type(this);
   }
 
@@ -1162,7 +1393,8 @@ Type TypeBase::stripConcurrency(bool recurse, bool dropGlobalActor) {
     llvm::transform(
         tuple->getElements(), std::back_inserter(elts), [&](const auto &elt) {
           auto eltTy = elt.getType();
-          auto strippedTy = eltTy->stripConcurrency(recurse, dropGlobalActor);
+          auto strippedTy =
+              eltTy->stripConcurrency(recurse, dropGlobalActor, dropIsolation);
           anyChanged |= !strippedTy->isEqual(eltTy);
           return elt.getWithType(strippedTy);
         });
@@ -1171,8 +1403,8 @@ Type TypeBase::stripConcurrency(bool recurse, bool dropGlobalActor) {
   }
 
   if (auto *arrayTy = dyn_cast<ArraySliceType>(this)) {
-    auto newBaseTy =
-        arrayTy->getBaseType()->stripConcurrency(recurse, dropGlobalActor);
+    auto newBaseTy = arrayTy->getBaseType()->stripConcurrency(
+        recurse, dropGlobalActor, dropIsolation);
     return newBaseTy->isEqual(arrayTy->getBaseType())
                ? Type(this)
                : ArraySliceType::get(newBaseTy);
@@ -1180,9 +1412,11 @@ Type TypeBase::stripConcurrency(bool recurse, bool dropGlobalActor) {
 
   if (auto *dictTy = dyn_cast<DictionaryType>(this)) {
     auto keyTy = dictTy->getKeyType();
-    auto strippedKeyTy = keyTy->stripConcurrency(recurse, dropGlobalActor);
+    auto strippedKeyTy =
+        keyTy->stripConcurrency(recurse, dropGlobalActor, dropIsolation);
     auto valueTy = dictTy->getValueType();
-    auto strippedValueTy = valueTy->stripConcurrency(recurse, dropGlobalActor);
+    auto strippedValueTy =
+        valueTy->stripConcurrency(recurse, dropGlobalActor, dropIsolation);
 
     return keyTy->isEqual(strippedKeyTy) && valueTy->isEqual(strippedValueTy)
                ? Type(this)
@@ -1190,6 +1424,17 @@ Type TypeBase::stripConcurrency(bool recurse, bool dropGlobalActor) {
   }
 
   return Type(this);
+}
+
+bool TypeBase::differsOnlyInConcurrency(Type other) {
+  auto type = getCanonicalType();
+  auto otherType = other->getCanonicalType();
+  return type != otherType &&
+         type->stripConcurrency(/*recurse*/ true, /*dropGlobalActor*/ true)
+                 ->getCanonicalType() ==
+             otherType
+                 ->stripConcurrency(/*recurse*/ true, /*dropGlobalActor*/ true)
+                 ->getCanonicalType();
 }
 
 bool TypeBase::isAnyObject() {
@@ -1284,10 +1529,21 @@ bool TypeBase::isCGFloat() {
   auto *module = DC->getParentModule();
   // On macOS `CGFloat` is part of a `CoreGraphics` module,
   // but on Linux it could be found in `Foundation`.
+  // Keep this list in sync with ASTContext::getCGFloatDecl().
   return (module->getName().is("CoreGraphics") ||
           module->getName().is("Foundation")   ||
           module->getName().is("CoreFoundation")) &&
          NTD->getName().is("CGFloat");
+}
+
+bool TypeBase::isStdlibInteger() {
+  return isInt() || isInt8() || isInt16() || isInt32() || isInt64() ||
+         isInt128() || isUInt() || isUInt8() || isUInt16() || isUInt32() ||
+         isUInt64() || isUInt128();
+}
+
+bool TypeBase::isStdlibFloat() {
+  return isFloat() || isDouble() || isFloat80();
 }
 
 bool TypeBase::isObjCBool() {
@@ -1372,11 +1628,12 @@ Type TypeBase::removeArgumentLabels(unsigned numArgumentLabels) {
 
   if (auto *genericFnType = dyn_cast<GenericFunctionType>(fnType)) {
     return GenericFunctionType::get(genericFnType->getGenericSignature(),
-                                    unlabeledParams, result,
-                                    fnType->getExtInfo());
+                                    unlabeledParams, fnType->getYields(),
+                                    result, fnType->getExtInfo());
   }
 
-  return FunctionType::get(unlabeledParams, result, fnType->getExtInfo());
+  return FunctionType::get(unlabeledParams, fnType->getYields(), result,
+                           fnType->getExtInfo());
 }
 
 Type TypeBase::eraseDynamicSelfType() {
@@ -1424,25 +1681,52 @@ Type TypeBase::withCovariantResultType() {
     resultType = objectType;
   }
 
-  ASSERT(resultType->getClassOrBoundGenericClass());
+  ASSERT(resultType->getClassDecl());
   resultType = DynamicSelfType::get(resultType, getASTContext());
 
   // Rebuild the inner function type.
   if (wasOptional)
     resultType = OptionalType::get(resultType);
 
-  resultFnType = FunctionType::get(resultFnType->getParams(), resultType,
-                                   resultFnType->getExtInfo());
+  resultFnType =
+      FunctionType::get(resultFnType->getParams(), resultFnType->getYields(),
+                        resultType, resultFnType->getExtInfo());
 
   // Rebuild the outer function type.
   if (auto genericFn = dyn_cast<GenericFunctionType>(fnType)) {
     return GenericFunctionType::get(genericFn->getGenericSignature(),
-                                    fnType->getParams(), resultFnType,
-                                    fnType->getExtInfo());
+                                    fnType->getParams(), fnType->getYields(),
+                                    resultFnType, fnType->getExtInfo());
   }
-  
-  return FunctionType::get(fnType->getParams(), resultFnType,
-                           fnType->getExtInfo());
+
+  return FunctionType::get(fnType->getParams(), fnType->getYields(),
+                           resultFnType, fnType->getExtInfo());
+}
+
+Type TypeBase::replaceTypeVariablesAndHolesWithErrors() {
+  if (!hasTypeVariableOrHole())
+    return Type(this);
+
+  struct Transform : public TypeTransform<Transform> {
+    Transform(ASTContext &ctx) : TypeTransform(ctx) {}
+
+    std::optional<Type> transform(TypeBase *ty, TypePosition) {
+      if (!ty->hasTypeVariableOrHole())
+        return ty;
+
+      if (isa<TypeVariableType>(ty) || isa<HoleType>(ty))
+        return ErrorType::get(ctx);
+
+      return std::nullopt;
+    }
+    Type transformTypeDependency(TypeDependenceKind kind, Type ty,
+                                 ASTExtInfoBuilder &extInfo) {
+      // Fold away the dependence, leaving the property it determines at its
+      // default, e.g. non-Sendable.
+      return Type();
+    }
+  };
+  return Transform(getASTContext()).doIt(this, TypePosition::Invariant);
 }
 
 /// Whether this parameter accepts an unlabeled trailing closure argument
@@ -1471,10 +1755,7 @@ static bool allowsUnlabeledTrailingClosureParameter(const ParamDecl *param) {
   return paramType->is<AnyFunctionType>();
 }
 
-ParameterListInfo::ParameterListInfo(
-    ArrayRef<AnyFunctionType::Param> params,
-    const ValueDecl *paramOwner,
-    bool skipCurriedSelf) {
+ParameterListInfo::ParameterListInfo(ArrayRef<AnyFunctionType::Param> params) {
   defaultArguments.resize(params.size());
   propertyWrappers.resize(params.size());
   implicitSelfCapture.resize(params.size());
@@ -1482,7 +1763,13 @@ ParameterListInfo::ParameterListInfo(
   alwaysInheritActorContext.resize(params.size());
   variadicGenerics.resize(params.size());
   sendingParameters.resize(params.size());
+  acceptsUnlabeledTrailingClosures.resize(params.size());
+}
 
+ParameterListInfo::ParameterListInfo(ArrayRef<AnyFunctionType::Param> params,
+                                     const ValueDecl *paramOwner,
+                                     bool skipCurriedSelf)
+    : ParameterListInfo(params) {
   // No parameter owner means no parameter list means no default arguments
   // - hand back the zeroed bitvector.
   //
@@ -1512,46 +1799,67 @@ ParameterListInfo::ParameterListInfo(
   if (params.size() != paramList->size())
     return;
 
-  // Now we have enough information to determine which parameters accept
-  // unlabeled trailing closures.
-  acceptsUnlabeledTrailingClosures.resize(params.size());
-
   // Note which parameters have default arguments and/or accept unlabeled
   // trailing closure arguments with the forward-scan rule.
   for (auto i : range(0, params.size())) {
-    auto param = paramList->get(i);
-    if (param->isDefaultArgument()) {
-      defaultArguments.set(i);
-    }
+    setFlagsFor(paramList->get(i), i);
+  }
+}
 
-    if (allowsUnlabeledTrailingClosureParameter(param)) {
-      acceptsUnlabeledTrailingClosures.set(i);
-    }
+ParameterListInfo::ParameterListInfo(ArrayRef<AnyFunctionType::Param> params,
+                                     bool skipCurriedSelf,
+                                     ConcreteDeclRef declRef)
+  : ParameterListInfo(params) {
+  if (!declRef || params.empty())
+    return;
 
-    if (param->hasExternalPropertyWrapper()) {
-      propertyWrappers.set(i);
-    }
+  auto *decl = declRef.getDecl();
+  if (decl->hasCurriedSelf() && !skipCurriedSelf)
+    return;
 
-    if (param->getAttrs().hasAttribute<ImplicitSelfCaptureAttr>()) {
-      implicitSelfCapture.set(i);
-    }
+  auto *paramList = decl->getParameterList();
+  if (!paramList)
+    return;
 
-    if (auto *attr =
-            param->getAttrs().getAttribute<InheritActorContextAttr>()) {
-      if (attr->isAlways()) {
-        alwaysInheritActorContext.set(i);
-      } else {
-        inheritActorContext.set(i);
-      }
+  auto subs = declRef.getSubstitutions();
+  for (auto i : indices(params)) {
+    if (auto *param = subs ? getParameterAt(declRef, i) : paramList->get(i)) {
+      setFlagsFor(param, i);
     }
+  }
+}
 
-    if (param->getInterfaceType()->is<PackExpansionType>()) {
-      variadicGenerics.set(i);
-    }
+void ParameterListInfo::setFlagsFor(const ParamDecl *param, unsigned index) {
+  if (param->isDefaultArgument()) {
+    defaultArguments.set(index);
+  }
 
-    if (param->isSending()) {
-      sendingParameters.set(i);
+  if (allowsUnlabeledTrailingClosureParameter(param)) {
+    acceptsUnlabeledTrailingClosures.set(index);
+  }
+
+  if (param->hasExternalPropertyWrapper()) {
+    propertyWrappers.set(index);
+  }
+
+  if (param->getAttrs().hasAttribute<ImplicitSelfCaptureAttr>()) {
+    implicitSelfCapture.set(index);
+  }
+
+  if (auto *attr = param->getAttrs().getAttribute<InheritActorContextAttr>()) {
+    if (attr->isAlways()) {
+      alwaysInheritActorContext.set(index);
+    } else {
+      inheritActorContext.set(index);
     }
+  }
+
+  if (param->getInterfaceType()->is<PackExpansionType>()) {
+    variadicGenerics.set(index);
+  }
+
+  if (param->isSending()) {
+    sendingParameters.set(index);
   }
 }
 
@@ -1642,13 +1950,11 @@ Type TypeBase::replaceSelfParameterType(Type newSelf) {
 
   if (auto genericFnTy = getAs<GenericFunctionType>()) {
     return GenericFunctionType::get(genericFnTy->getGenericSignature(),
-                                    {selfParam},
-                                    fnTy->getResult(),
-                                    fnTy->getExtInfo());
+                                    {selfParam}, fnTy->getYields(),
+                                    fnTy->getResult(), fnTy->getExtInfo());
   }
 
-  return FunctionType::get({selfParam},
-                           fnTy->getResult(),
+  return FunctionType::get({selfParam}, fnTy->getYields(), fnTy->getResult(),
                            fnTy->getExtInfo());
 }
 
@@ -1657,8 +1963,7 @@ Type TypeBase::replaceSelfParameterType(Type newSelf) {
 Type TypeBase::getMetatypeInstanceType() {
   if (auto existentialMetaType = getAs<ExistentialMetatypeType>())
     return existentialMetaType->getExistentialInstanceType();
-
-  if (auto metaTy = getAs<AnyMetatypeType>())
+  else if (auto metaTy = getAs<MetatypeType>())
     return metaTy->getInstanceType();
 
   return this;
@@ -1669,12 +1974,11 @@ using ParameterizedProtocolMap =
 
 /// Collect the protocols in the existential type T into the given
 /// vector.
-static void addProtocols(Type T,
-                         SmallVectorImpl<ProtocolDecl *> &Protocols,
+static void addProtocols(Type T, SmallVectorImpl<ProtocolDecl *> &Protocols,
                          ParameterizedProtocolMap &Parameterized,
-                         Type &Superclass,
-                         InvertibleProtocolSet &Inverses,
-                         bool &HasExplicitAnyObject) {
+                         Type &Superclass, InvertibleProtocolSet &Inverses,
+                         bool &HasExplicitAnyObject,
+                         bool &HasExplicitAnyReference) {
   if (auto Proto = T->getAs<ProtocolType>()) {
     Protocols.push_back(Proto->getDecl());
     return;
@@ -1683,9 +1987,10 @@ static void addProtocols(Type T,
   if (auto PC = T->getAs<ProtocolCompositionType>()) {
     Inverses.insertAll(PC->getInverses());
     HasExplicitAnyObject |= PC->hasExplicitAnyObject();
+    HasExplicitAnyReference |= PC->hasExplicitAnyReference();
     for (auto P : PC->getMembers()) {
       addProtocols(P, Protocols, Parameterized, Superclass, Inverses,
-                   HasExplicitAnyObject);
+                   HasExplicitAnyObject, HasExplicitAnyReference);
     }
     return;
   }
@@ -1778,13 +2083,22 @@ getCanonicalParams(AnyFunctionType *funcType,
   }
 }
 
+static void
+getCanonicalYields(AnyFunctionType *funcType,
+                   SmallVectorImpl<AnyFunctionType::Yield> &canYields) {
+  auto origYields = funcType->getYields();
+  for (auto yield : origYields) {
+    canYields.emplace_back(yield.getCanonical());
+  }
+}
+
 AnyFunctionType::Param
 AnyFunctionType::Param::getCanonical(CanGenericSignature genericSig) const {
   // Canonicalize the type and drop the internal label to canonicalize the
   // Param.
   return Param(getPlainType()->getReducedType(genericSig),
                getLabel(), getParameterFlags(),
-               /*InternalLabel=*/Identifier());
+               /*InternalLabel=*/Identifier(), getAccessScope());
 }
 
 CanType TypeBase::computeCanonicalType() {
@@ -1797,8 +2111,19 @@ CanType TypeBase::computeCanonicalType() {
 #include "swift/AST/TypeNodes.def"
   case TypeKind::TypeVariable:
   case TypeKind::Placeholder:
+  case TypeKind::Hole:
   case TypeKind::BuiltinTuple:
-    llvm_unreachable("these types are always canonical");
+  case TypeKind::SILBlockStorage:
+  case TypeKind::SILBox:
+  case TypeKind::SILFunction:
+  case TypeKind::SILToken:
+  case TypeKind::SILMoveOnlyWrapped:
+  case TypeKind::Join:
+  case TypeKind::Meet:
+    ABORT([&](llvm::raw_ostream &out) {
+      out << "Should be already canonical:\n";
+      dump(out);
+    });
 
 #define SUGARED_TYPE(id, parent) \
   case TypeKind::id: \
@@ -1821,9 +2146,16 @@ CanType TypeBase::computeCanonicalType() {
   case TypeKind::Class:
   case TypeKind::Protocol: {
     auto nominalTy = cast<NominalType>(this);
-    auto parentTy = nominalTy->getParent()->getCanonicalType();
-    Result = NominalType::get(nominalTy->getDecl(), parentTy,
-                              parentTy->getASTContext());
+    auto parentTy = nominalTy->getParent();
+    if (parentTy) parentTy = parentTy->getCanonicalType();
+    SmallVector<Type, 4> args;
+    for (Type arg : nominalTy->getGenericArgs())
+      args.push_back(arg->getCanonicalType());
+
+    Result = NominalType::get(nominalTy->getDecl(), parentTy, args,
+                              parentTy ? parentTy->getASTContext()
+                                       : args[0]->getASTContext(),
+                              nominalTy->getScopeArgs());
     break;
   }
 
@@ -1926,31 +2258,25 @@ CanType TypeBase::computeCanonicalType() {
     if (auto *genericFnTy = dyn_cast<GenericFunctionType>(this))
       genericSig = genericFnTy->getGenericSignature().getCanonicalSignature();
 
-    // Transform the parameter and result types.
+    // Transform the parameter, yield and result types.
     SmallVector<AnyFunctionType::Param, 8> canParams;
     getCanonicalParams(funcTy, genericSig, canParams);
+    SmallVector<AnyFunctionType::Yield, 8> canYields;
+    getCanonicalYields(funcTy, canYields);
     auto resultTy = funcTy->getResult()->getReducedType(genericSig);
 
     std::optional<ASTExtInfo> extInfo = std::nullopt;
     if (funcTy->hasExtInfo())
       extInfo = funcTy->getCanonicalExtInfo(useClangTypes(resultTy));
     if (genericSig) {
-      Result = GenericFunctionType::get(genericSig, canParams, resultTy,
-                                        extInfo);
+      Result = GenericFunctionType::get(genericSig, canParams, canYields,
+                                        resultTy, extInfo);
     } else {
-      Result = FunctionType::get(canParams, resultTy, extInfo);
+      Result = FunctionType::get(canParams, canYields, resultTy, extInfo);
     }
     assert(Result->isCanonical());
     break;
   }
-
-  case TypeKind::SILBlockStorage:
-  case TypeKind::SILBox:
-  case TypeKind::SILFunction:
-  case TypeKind::SILToken:
-  case TypeKind::SILMoveOnlyWrapped:
-    llvm_unreachable("SIL-only types are always canonical!");
-
   case TypeKind::ProtocolComposition: {
     auto *PCT = cast<ProtocolCompositionType>(this);
     SmallVector<Type, 4> CanProtos;
@@ -1958,9 +2284,9 @@ CanType TypeBase::computeCanonicalType() {
       CanProtos.push_back(t->getCanonicalType());
     assert(!CanProtos.empty() && "Non-canonical empty composition?");
     const ASTContext &C = CanProtos[0]->getASTContext();
-    Type Composition = ProtocolCompositionType::get(C, CanProtos,
-                                                    PCT->getInverses(),
-                                                    PCT->hasExplicitAnyObject());
+    Type Composition = ProtocolCompositionType::get(
+        C, CanProtos, PCT->getInverses(), PCT->hasExplicitAnyObject(),
+        PCT->hasExplicitAnyReference());
     Result = Composition.getPointer();
     break;
   }
@@ -2010,19 +2336,6 @@ CanType TypeBase::computeCanonicalType() {
     Type parentTy = unbound->getParent()->getCanonicalType();
     Result = UnboundGenericType::get(unbound->getDecl(), parentTy,
                                      parentTy->getASTContext());
-    break;
-  }
-  case TypeKind::BoundGenericClass:
-  case TypeKind::BoundGenericEnum:
-  case TypeKind::BoundGenericStruct: {
-    BoundGenericType *BGT = cast<BoundGenericType>(this);
-    Type parentTy;
-    if (BGT->getParent())
-      parentTy = BGT->getParent()->getCanonicalType();
-    SmallVector<Type, 4> CanGenericArgs;
-    for (Type Arg : BGT->getGenericArgs())
-      CanGenericArgs.push_back(Arg->getCanonicalType());
-    Result = BoundGenericType::get(BGT->getDecl(), parentTy, CanGenericArgs);
     break;
   }
   case TypeKind::ErrorUnion: {
@@ -2078,7 +2391,7 @@ CanType TypeBase::getMinimalCanonicalType() const {
       }
 
       const auto MinimalTy = PCT->getMinimalCanonicalType();
-      if (MinimalTy->getClassOrBoundGenericClass()) {
+      if (MinimalTy->getClassDecl()) {
         return MinimalTy;
       }
 
@@ -2092,7 +2405,7 @@ CanType TypeBase::getMinimalCanonicalType() const {
       }
 
       const auto MinimalTy = PCT->getMinimalCanonicalType();
-      if (MinimalTy->getClassOrBoundGenericClass()) {
+      if (MinimalTy->getClassDecl()) {
         return MetatypeType::get(MinimalTy);
       }
 
@@ -2111,20 +2424,22 @@ CanType TypeBase::getMinimalCanonicalType() const {
 
 TypeBase *TypeBase::reconstituteSugar(bool Recursive) {
   auto Func = [Recursive](TypeBase *Ty) -> std::optional<Type> {
-    if (auto boundGeneric = dyn_cast<BoundGenericType>(Ty)) {
+    if (auto nominal = dyn_cast<NominalType>(Ty)) {
+      if (!nominal->hasGenericArgs())
+        return std::nullopt;
 
       auto getGenericArg = [&](unsigned i) -> Type {
-        auto arg = boundGeneric->getGenericArgs()[i];
+        auto arg = nominal->getGenericArgs()[i];
         if (Recursive)
           arg = arg->reconstituteSugar(Recursive);
         return arg;
       };
 
-      if (boundGeneric->isArray())
+      if (nominal->isArray())
         return Type(ArraySliceType::get(getGenericArg(0)));
-      if (boundGeneric->isDictionary())
+      if (nominal->isDictionary())
         return Type(DictionaryType::get(getGenericArg(0), getGenericArg(1)));
-      if (boundGeneric->isOptional())
+      if (nominal->isOptional())
         return Type(OptionalType::get(getGenericArg(0)));
     }
     return std::nullopt;
@@ -2187,13 +2502,16 @@ Type SugarType::getSinglyDesugaredTypeSlow() {
 
   Bits.SugarType.HasCachedType = true;
   if (auto Ty = dyn_cast<UnarySyntaxSugarType>(this)) {
-    UnderlyingType = BoundGenericType::get(implDecl, Type(), Ty->getBaseType());
+    UnderlyingType = NominalType::get(
+        implDecl, Type(), {Ty->getBaseType()}, *Context);
   } else if (auto Ty = dyn_cast<DictionaryType>(this)) {
-    UnderlyingType = BoundGenericType::get(
-        implDecl, Type(), {Ty->getKeyType(), Ty->getValueType()});
+    UnderlyingType = NominalType::get(
+        implDecl, Type(), {Ty->getKeyType(), Ty->getValueType()},
+        *Context);
   } else if (auto Ty = dyn_cast<InlineArrayType>(this)) {
-    UnderlyingType = BoundGenericType::get(
-        implDecl, Type(), {Ty->getCountType(), Ty->getElementType()});
+    UnderlyingType = NominalType::get(
+        implDecl, Type(), {Ty->getCountType(), Ty->getElementType()},
+        *Context);
   } else {
     llvm_unreachable("Not UnarySyntaxSugarType or DictionaryType?");
   }
@@ -2363,7 +2681,7 @@ bool TypeBase::mayBeCallable(DeclContext *dc) {
     return true;
 
   // Unresolved types that could potentially be callable.
-  if (isPlaceholder() || isTypeParameter() || isTypeVariableOrMember())
+  if (is<PlaceholderType>() || isTypeParameter() || isTypeVariableOrMember())
     return true;
 
   // Callable nominal types.
@@ -2374,7 +2692,7 @@ bool TypeBase::mayBeCallable(DeclContext *dc) {
 }
 
 bool TypeBase::mayHaveSuperclass() {
-  if (getClassOrBoundGenericClass())
+  if (getClassDecl())
     return true;
 
   if (auto archetype = getAs<ArchetypeType>())
@@ -2384,10 +2702,25 @@ bool TypeBase::mayHaveSuperclass() {
 }
 
 bool TypeBase::satisfiesClassConstraint() {
+  // Foreign reference types are imported as ClassDecls but are not Swift
+  // ref-counted objects, so neither they nor their Swift subclasses satisfy
+  // AnyObject.
+  if (isForeignReferenceTypeOrSubclass())
+    return false;
   return mayHaveSuperclass() || isObjCExistentialType();
 }
 
-Type TypeBase::getSuperclass(bool useArchetypes) {
+bool TypeBase::satisfiesObjectReferenceConstraint() {
+  if (getClassDecl() || satisfiesClassConstraint())
+    return true;
+
+  auto archetype = getAs<ArchetypeType>();
+  auto layout =
+      archetype ? archetype->getLayoutConstraint() : LayoutConstraint();
+  return layout && (layout->isObjectReference() || layout->isClass());
+}
+
+Type TypeBase::getSuperclass() {
   auto *nominalDecl = getAnyNominal();
   auto *classDecl = dyn_cast_or_null<ClassDecl>(nominalDecl);
 
@@ -2399,8 +2732,10 @@ Type TypeBase::getSuperclass(bool useArchetypes) {
     if (auto dynamicSelfTy = getAs<DynamicSelfType>())
       return dynamicSelfTy->getSelfType();
 
-    if (isExistentialType())
-      return getExistentialLayout().getSuperclass();
+    if (isExistentialType()) {
+    // FIXME: This is broken, see the comment on that getter method.
+      return getExistentialLayout().getExplicitSuperclassOrProtocolSuperclass();
+    }
 
     // No other types have superclasses.
     return Type();
@@ -2433,18 +2768,15 @@ Type TypeBase::getSuperclass(bool useArchetypes) {
 
   // Gather substitutions from the self type, and apply them to the original
   // superclass type to form the substituted superclass type.
-  auto subMap = getContextSubstitutionMap(classDecl,
-                                          (useArchetypes
-                                           ? classDecl->getGenericEnvironment()
-                                           : nullptr));
+  auto subMap = getContextSubstitutionMap(classDecl);
   return superclassTy.subst(subMap);
 }
 
-Type TypeBase::getRootClass(bool useArchetypes) {
+Type TypeBase::getRootClass() {
   Type iterator = this;
   assert(iterator);
 
-  while (auto superclass = iterator->getSuperclass(useArchetypes)) {
+  while (auto superclass = iterator->getSuperclass()) {
     iterator = superclass;
   }
 
@@ -2456,7 +2788,7 @@ bool TypeBase::isExactSuperclassOf(Type ty) {
   // the potential subtype must be a class, superclass-bounded archetype,
   // or subclass existential involving an imported class and @objc
   // protocol.
-  if (!getClassOrBoundGenericClass() ||
+  if (!getClassDecl() ||
       !(ty->mayHaveSuperclass() ||
         (ty->isObjCExistentialType() &&
          ty->getSuperclass() &&
@@ -2465,7 +2797,7 @@ bool TypeBase::isExactSuperclassOf(Type ty) {
 
   SmallPtrSet<ClassDecl *, 8> seen;
   do {
-    if (auto *classDecl = ty->getClassOrBoundGenericClass())
+    if (auto *classDecl = ty->getClassDecl())
       if (!seen.insert(classDecl).second)
         return false;
     if (ty->isEqual(this))
@@ -2556,10 +2888,8 @@ public:
                llvm::dbgs() << "\nto subst type:\n";
                substType->print(llvm::dbgs()););
     
-    auto origSubMap = origType->getContextSubstitutionMap(
-        decl, decl->getGenericEnvironment());
-    auto substSubMap = substType->getContextSubstitutionMap(
-        decl, decl->getGenericEnvironment());
+    auto origSubMap = origType->getContextSubstitutionMap(decl);
+    auto substSubMap = substType->getContextSubstitutionMap(decl);
 
     auto genericSig = decl->getGenericSignature();
     
@@ -2641,8 +2971,8 @@ public:
       if (nom->getDecl() != substNom->getDecl())
         return CanType();
       
-      // If the type is generic (because it's a nested type in a generic context),
-      // process the generic type bindings.
+      // If the type is generic (other than a protocol), process the
+      // generic type bindings.
       if (!isa<ProtocolDecl>(nomDecl) && nomDecl->isGenericContext()) {
         return handleGenericNominalType(nomDecl, CanType(nom), subst);
       }
@@ -2709,7 +3039,12 @@ public:
   
   CanType visitFunctionType(FunctionType *func, CanType subst) {
     if (auto substFunc = dyn_cast<FunctionType>(subst)) {
-      if (!func->hasSameExtInfoAs(substFunc))
+      // FIXME: Scopes are ignored, and the result mixes the access scopes of
+      // the substituted parameters with the scope signature of the original.
+      auto extInfo = func->getExtInfo().withScopeSignature(ScopeSignature());
+      auto substExtInfo =
+          substFunc->getExtInfo().withScopeSignature(ScopeSignature());
+      if (!extInfo.isEqualTo(substExtInfo, useClangTypes(func)))
         return CanType();
       
       if (func->getParams().size() != substFunc->getParams().size())
@@ -2731,15 +3066,30 @@ public:
         newParams.push_back(substParam.withType(newParamTy));
         didChange = didChange | (newParamTy != substParam.getPlainType());
       }
-      
+
+      SmallVector<AnyFunctionType::Yield, 1> newYields;
+      for (auto [index, yield] : llvm::enumerate(func->getYields())) {
+        auto substYield = substFunc.getYields()[index];
+        if (yield.getFlags() != substYield.getFlags())
+          return CanType();
+
+        auto newYieldTy = visit(yield.getType(), substYield.getType());
+        if (!newYieldTy)
+          return CanType();
+
+        newYields.emplace_back(newYieldTy, substYield.getFlags());
+        didChange = didChange | (newYieldTy != substYield.getType());
+      }
+
       auto newReturn = visit(func->getResult()->getCanonicalType(),
                              substFunc->getResult()->getCanonicalType());
       if (!newReturn)
         return CanType();
       if (!didChange && newReturn == substFunc.getResult())
         return subst;
-      return FunctionType::get(newParams, newReturn, func->getExtInfo())
-        ->getCanonicalType();
+      return FunctionType::get(newParams, newYields, newReturn,
+                               func->getExtInfo())
+          ->getCanonicalType();
     }
     return CanType();
   }
@@ -2855,19 +3205,6 @@ public:
     
     return CanType();
   }
-  
-  CanType visitBoundGenericType(BoundGenericType *bgt, CanType subst) {
-    auto substBGT = dyn_cast<BoundGenericType>(subst);
-    if (!substBGT)
-      return CanType();
-    
-    if (bgt->getDecl() != substBGT->getDecl())
-      return CanType();
-
-    auto *decl = bgt->getDecl();
-
-    return handleGenericNominalType(decl, CanType(bgt), subst);
-  }
 };
 }
 
@@ -2911,7 +3248,7 @@ bool TypeBase::isBindableToSuperclassOf(Type ty) {
 
   SmallPtrSet<ClassDecl *, 8> seen;
   do {
-    if (auto *classDecl = ty->getClassOrBoundGenericClass())
+    if (auto *classDecl = ty->getClassDecl())
       if (!seen.insert(classDecl).second)
         return false;
     if (isBindableTo(ty))
@@ -2968,9 +3305,9 @@ static bool hasRetainablePointerRepresentation(CanType type) {
     type = objType;
   }
 
-  // C++ imported `SWIFT_SHARED_REFERENCE` classes are not compatible with
-  // Swift's retain/release runtime functions.
-  if (type.isForeignReferenceType())
+  // C++ imported `SWIFT_SHARED_REFERENCE` classes and their Swift subclasses
+  // are not compatible with Swift's retain/release runtime functions.
+  if (type->isForeignReferenceTypeOrSubclass())
     return false;
 
   return isBridgeableObjectType(type);
@@ -2978,6 +3315,17 @@ static bool hasRetainablePointerRepresentation(CanType type) {
 
 bool TypeBase::hasRetainablePointerRepresentation() {
   return ::hasRetainablePointerRepresentation(getCanonicalType());
+}
+
+bool TypeBase::hasCCompatibleForeignReferenceRepresentation() {
+  Type type(this);
+  if (auto objectType = type->getOptionalObjectType())
+    type = objectType;
+
+  if (auto existential = type->getAs<ExistentialType>())
+    type = existential->getConstraintType();
+
+  return type->isCOMExistentialType();
 }
 
 bool TypeBase::isBridgeableObjectType() {
@@ -3035,7 +3383,7 @@ getObjCObjectRepresentable(Type type, const DeclContext *dc) {
     return ForeignRepresentableKind::Object;
 
   // @objc classes.
-  if (auto classDecl = type->getClassOrBoundGenericClass()) {
+  if (auto classDecl = type->getClassDecl()) {
     if (classDecl->isObjC())
       return ForeignRepresentableKind::Object;
   }
@@ -3074,6 +3422,96 @@ getObjCObjectRepresentable(Type type, const DeclContext *dc) {
   return ForeignRepresentableKind::None;
 }
 
+bool TypeBase::isStructurallyCArray(bool assumingFeatureAllowed) {
+  if (!assumingFeatureAllowed &&
+      !getASTContext().LangOpts.hasFeature(Feature::ObjCAttrAllowsCArrays))
+    return false;
+
+  if (auto count = getInlineArrayCount())
+    return !count->isZero();
+
+  if (auto tuple = getAs<TupleType>()) {
+    if (tuple->getNumElements() <= 1 || !tuple->isHomogeneous())
+      return false;
+
+    // ClangImporter never labels the elements of a tuple it imports.
+    for (const auto &element : tuple->getElements())
+      if (element.hasName())
+        return false;
+
+    // A multidimensional array is a tuple of tuples; every level has to look
+    // like an array.
+    auto elementType = tuple->getElementType(0);
+    if (elementType->is<TupleType>())
+      return elementType->isStructurallyCArray(true);
+
+    return true;
+  }
+
+  if (auto *nominal = getAnyNominal())
+    if (nominal->hasClangNode())
+      if (auto underlying = getSwiftNewtypeUnderlyingType())
+        return underlying->isStructurallyCArray(true);
+
+  return false;
+}
+
+/// Determine whether \p type can be the pointee of a pointer, or the element of
+/// a C array, in \p language.
+///
+/// \param isArrayElement Whether \p type is the element of a C array. (C arrays
+///        don't currently support refcounted element types.)
+static bool
+isTriviallyRepresentableBehindPointer(Type pointeeType,
+                                      ForeignLanguage language,
+                                      const DeclContext *dc,
+                                      bool isArrayElement = false) {
+  // Unsafe*Pointer<T> where T is representable as a C array is allowed if the
+  // element type is okay.
+  if (pointeeType->isStructurallyCArray()) {
+    // A swift_newtype of an array is allowed.
+    if (auto underlying = pointeeType->getSwiftNewtypeUnderlyingType())
+      return isTriviallyRepresentableBehindPointer(underlying, language, dc,
+                                                   isArrayElement);
+
+    // We allow both InlineArrays and tuples, not just the one for the visible
+    // projection, to handle edge cases involving @objc overrides and witnesses.
+    Type elemType;
+    if (auto tuple = pointeeType->getAs<TupleType>())
+      elemType = tuple->getElementType(0);
+    else
+      elemType = pointeeType->getInlineArrayElementType();
+
+    return isTriviallyRepresentableBehindPointer(elemType, language, dc,
+                                                 /*isArrayElement=*/true);
+  }
+
+  // Unsafe*Pointer<T> where T is Void is allowed (but not as an array element).
+  if (!isArrayElement && pointeeType->isVoid())
+    return true;
+
+  // Unsafe*Pointer<T> where T is trivially representable is allowed;
+  // Unsafe*Pointer<T> where T is an object is allowed (but not as an array
+  // element).
+  // FIXME: If C arrays start supporting ARC objects, this becomes
+  //        `isTriviallyRepresentableIn()`.
+  switch (pointeeType->getForeignRepresentableIn(language, dc).first) {
+  case ForeignRepresentableKind::Trivial:
+    return true;
+
+  case ForeignRepresentableKind::Object:
+    return !isArrayElement;
+
+  case ForeignRepresentableKind::None:
+  case ForeignRepresentableKind::Bridged:
+  case ForeignRepresentableKind::BridgedError:
+  case ForeignRepresentableKind::StaticBridged:
+    return false;
+  }
+
+  llvm_unreachable("Unhandled ForeignRepresentableKind in switch.");
+}
+
 /// Determine the foreign representation of this type.
 ///
 /// This function determines when and how a particular type is mapped
@@ -3093,12 +3531,26 @@ getForeignRepresentable(Type type, ForeignLanguage language,
   if (type->hasError())
     return failure();
 
+  // A COM existential is representable in C as its bare interface pointer.
+  if (language == ForeignLanguage::C &&
+      type->hasCCompatibleForeignReferenceRepresentation())
+    return {ForeignRepresentableKind::Trivial, nullptr};
+
   // Look through one level of optional type, but remember that we did.
   bool wasOptional = false;
   if (auto valueType = type->getOptionalObjectType()) {
     type = valueType;
     wasOptional = true;
   }
+
+  // 'CFTypeRef' is imported as 'AnyObject', but the C type it stands for
+  // ('const void *') is representable in C and C++. Recognize it
+  // only when it is spelled as 'CFTypeRef' (or a typealias thereof): a type
+  // written as 'AnyObject' is a Swift existential, which is not.
+  //
+  // A value passed this way is reference counted the way 'AnyObject' is.
+  if (language != ForeignLanguage::ObjectiveC && type->isCFTypeRef())
+    return { ForeignRepresentableKind::Trivial, nullptr };
 
   if (auto existential = type->getAs<ExistentialType>())
     type = existential->getConstraintType();
@@ -3108,6 +3560,21 @@ getForeignRepresentable(Type type, ForeignLanguage language,
     auto representable = getObjCObjectRepresentable(type, dc);
     if (representable != ForeignRepresentableKind::None)
       return { representable, nullptr };
+  }
+
+  // C represents AnyClass as the Objective-C type 'Class', mirroring how
+  // ClangImporter imports C 'Class' as AnyClass. Restrict to the AnyObject
+  // class metatype and gate on ObjC interop, since 'Class' is an ObjC runtime
+  // type. Reuse the ObjC path's result so bridging stays consistent.
+  if (language == ForeignLanguage::C &&
+      dc->getASTContext().LangOpts.EnableObjCInterop) {
+    if (auto metatype = type->getAs<ExistentialMetatypeType>()) {
+      if (metatype->getInstanceType()->isAnyObject()) {
+        auto representable = getObjCObjectRepresentable(type, dc);
+        if (representable != ForeignRepresentableKind::None)
+          return { representable, nullptr };
+      }
+    }
   }
 
   // Function types.
@@ -3201,10 +3668,10 @@ getForeignRepresentable(Type type, ForeignLanguage language,
 
   ASTContext &ctx = nominal->getASTContext();
 
-  // Unmanaged<T> can be trivially represented in Objective-C if T
-  // is trivially represented in Objective-C.
-  if (language == ForeignLanguage::ObjectiveC && type->isUnmanaged()) {
-    auto boundGenericType = type->getAs<BoundGenericType>();
+  // Unmanaged<T> can be trivially represented in a foreign language if T
+  // is trivially represented in that language.
+  if (type->isUnmanaged()) {
+    auto boundGenericType = type->getAs<NominalType>();
 
     // Note: works around a broken Unmanaged<> definition.
     if (!boundGenericType || boundGenericType->getGenericArgs().size() != 1)
@@ -3217,17 +3684,41 @@ getForeignRepresentable(Type type, ForeignLanguage language,
     return failure();
   }
 
+  // Bare C arrays decay to pointers in parameter or result position, so even
+  // imported array types can't be represented except as a pointee.
+  if (nominal->hasClangNode() && type->isStructurallyCArray())
+    return failure();
+
   // If the type was imported from Clang, check whether it is
   // representable in the requested language.
   if (nominal->hasClangNode() || nominal->isObjC()) {
     switch (language) {
     case ForeignLanguage::C:
-      // Imported classes and protocols are not representable in C.
-      if (isa<ClassDecl>(nominal) || isa<ProtocolDecl>(nominal))
+    case ForeignLanguage::Cxx:
+      if (auto *classDecl = dyn_cast<ClassDecl>(nominal)) {
+        // Foreign reference types are imported as classes, but they are
+        // passed around as a pointer to the underlying C or C++ record, so
+        // they are representable in both languages.
+        if (!classDecl->isForeignReferenceType()) {
+          switch (classDecl->getForeignClassKind()) {
+          case ClassDecl::ForeignKind::Normal:
+          case ClassDecl::ForeignKind::RuntimeOnly:
+            // Imported classes cannot be represented in C or C++.
+            return failure();
+          case ClassDecl::ForeignKind::CFType:
+            // Imported CF types can be represented as trivial pointer types in
+            // C or C++.
+            break;
+          }
+        }
+      }
+
+      // Imported protocols are not representable in C.
+      if (isa<ProtocolDecl>(nominal))
         return failure();
 
-      // @objc enums are not representable in C, @c ones and imported ones
-      // are ok.
+      // @objc enums are not representable in C or C++; @c ones and types
+      // imported from Clang are ok.
       if (!nominal->hasClangNode())
         return failure();
 
@@ -3237,12 +3728,13 @@ getForeignRepresentable(Type type, ForeignLanguage language,
       if (isa<StructDecl>(nominal) || isa<EnumDecl>(nominal)) {
         // Non-trivial C++ classes and structures are not
         // supported by @objc attribute, even though they can
-        // be represented in Objective-C++.
+        // be represented in Objective-C++. They are supported by C++.
         if (auto *cxxRec = dyn_cast_or_null<clang::CXXRecordDecl>(
                 nominal->getClangDecl())) {
-          if (cxxRec->hasNonTrivialCopyConstructor() ||
-              cxxRec->hasNonTrivialMoveConstructor() ||
-              cxxRec->hasNonTrivialDestructor())
+          if (language != ForeignLanguage::Cxx &&
+              (cxxRec->hasNonTrivialCopyConstructor() ||
+               cxxRec->hasNonTrivialMoveConstructor() ||
+               cxxRec->hasNonTrivialDestructor()))
             return failure();
         }
 
@@ -3282,10 +3774,7 @@ getForeignRepresentable(Type type, ForeignLanguage language,
     case PTK_UnsafeRawPointer:
     case PTK_UnsafeMutablePointer:
     case PTK_UnsafePointer:
-      // An UnsafeMutablePointer<T> or UnsafePointer<T> is
-      // representable if T is trivially representable or Void.
-      if (pointerElt->isVoid() ||
-          pointerElt->isTriviallyRepresentableIn(language, dc))
+      if (isTriviallyRepresentableBehindPointer(pointerElt, language, dc))
         return { ForeignRepresentableKind::Trivial, nullptr };
 
       return failure();
@@ -3320,7 +3809,7 @@ getForeignRepresentable(Type type, ForeignLanguage language,
   // representable as well. Because type arguments are not actually
   // translated separately, whether they are trivially representable
   // or bridged representable doesn't impact our final result.
-  if (auto boundGenericType = type->getAs<BoundGenericType>()) {
+  if (auto boundGenericType = type->getAs<NominalType>()) {
     for (auto typeArg : boundGenericType->getGenericArgs()) {
       // Type arguments cannot be optional.
       if (typeArg->getOptionalObjectType())
@@ -3430,8 +3919,8 @@ static bool isABICompatibleEvenAddingOptional(CanType t1, CanType t2) {
   // Class metatypes are ABI-compatible even under optionality change.
   if (auto metaTy1 = dyn_cast<MetatypeType>(t1)) {
     if (auto metaTy2 = dyn_cast<MetatypeType>(t2)) {
-      if (metaTy1.getInstanceType().getClassOrBoundGenericClass() &&
-          metaTy2.getInstanceType().getClassOrBoundGenericClass()) {
+      if (metaTy1.getInstanceType().getClassDecl() &&
+          metaTy2.getInstanceType().getClassDecl()) {
         return true;
       }
     }
@@ -3507,7 +3996,20 @@ static bool matchesFunctionType(CanAnyFunctionType fn1, CanAnyFunctionType fn2,
     if (!ext2.isNoEscape())
       ext1 = ext1.withNoEscape(false);
   }
-  if (!ext1.isEqualTo(ext2, useClangTypes(fn1)))
+  // FIXME: Scopes are ignored; overrides need to check that signatures
+  // actually match.
+  ext1 = ext1.withScopeSignature(ScopeSignature());
+  ext2 = ext2.withScopeSignature(ScopeSignature());
+  bool compareClangTypes = useClangTypes(fn1);
+  // Under AllowMissingClangType (set for deserialization near-matches), a
+  // function type that carries a Clang type is compatible with one that lacks
+  // it — module build skew where an older module didn't record the Clang
+  // function type. Two present-but-different Clang types still mismatch.
+  if (compareClangTypes &&
+      matchMode.contains(TypeMatchFlags::AllowMissingClangType) &&
+      (ext1.getClangTypeInfo().empty() || ext2.getClangTypeInfo().empty()))
+    compareClangTypes = false;
+  if (!ext1.isEqualTo(ext2, compareClangTypes))
     return false;
 
   return paramsAndResultMatch();
@@ -3596,12 +4098,31 @@ static bool matches(CanType t1, CanType t2, TypeMatchOptions matchMode,
       if (fn2Params.size() != fn1Params.size()) {
         return false;
       }
-
+      
       // Inputs are contravariant.
       for (auto i : indices(fn2.getParams())) {
+        if (fn1Params[i].isVariadic() != fn2Params[i].isVariadic())
+          return false;
+
         if (!matches(fn2Params[i].getOldType(), fn1Params[i].getOldType(),
                      matchMode, ParameterPosition::ParameterTupleElement,
                      OptionalUnwrapping::None)) {
+          return false;
+        }
+        
+        auto getOwnership = [&](AnyFunctionType::Param p) -> ValueOwnership {
+          auto ownership = p.getValueOwnership();
+          if (ownership == ValueOwnership::Default) {
+            ownership = matchMode.contains(TypeMatchFlags::MatchAsInitParams)
+              ? ValueOwnership::Owned
+              : ValueOwnership::Shared;
+          }
+          return ownership;
+        };
+        
+        if (!matchMode.contains(
+              TypeMatchFlags::AllowMismatchedParameterOwnership)
+            && getOwnership(fn1Params[i]) != getOwnership(fn2Params[i])) {
           return false;
         }
 
@@ -3612,7 +4133,12 @@ static bool matches(CanType t1, CanType t2, TypeMatchOptions matchMode,
       }
 
       // Results are covariant.
-      return (matches(fn1.getResult(), fn2.getResult(), matchMode,
+      auto resultMatchMode = matchMode;
+      if (matchMode.contains(TypeMatchFlags::MatchAsInit)) {
+        resultMatchMode -= TypeMatchFlags::MatchAsInit;
+        resultMatchMode |= TypeMatchFlags::MatchAsInitParams;
+      }
+      return (matches(fn1.getResult(), fn2.getResult(), resultMatchMode,
                       ParameterPosition::NotParameter,
                       OptionalUnwrapping::None));
     };
@@ -3645,8 +4171,10 @@ static bool matches(CanType t1, CanType t2, TypeMatchOptions matchMode,
   if (matchMode.contains(TypeMatchFlags::IgnoreSendability)) {
     // Support `any Sendable` -> `Any` matching inside generic types
     // e.g. collections and optionals (i.e. `[String: (any Sendable)?]`).
-    if (auto *generic1 = t1->getAs<BoundGenericType>()) {
-      if (auto *generic2 = t2->getAs<BoundGenericType>()) {
+    if (auto *generic1 = t1->getAs<NominalType>();
+        generic1 && generic1->hasGenericArgs()) {
+      if (auto *generic2 = t2->getAs<NominalType>();
+          generic2 && generic2->hasGenericArgs()) {
         if (generic1->getDecl() == generic2->getDecl()) {
           auto genericArgs1 = generic1->getGenericArgs();
           auto genericArgs2 = generic2->getGenericArgs();
@@ -3699,13 +4227,25 @@ bool TypeBase::matchesFunctionType(Type other, TypeMatchOptions matchMode,
 /// getNamedElementId - If this tuple has a field with the specified name,
 /// return the field index, otherwise return -1.
 int TupleType::getNamedElementId(Identifier I) const {
-  for (unsigned i = 0, e = Bits.TupleType.Count; i != e; ++i) {
-    if (getTrailingObjects()[i].getName() == I)
+  auto elts = getElements();
+  for (auto i : indices(elts)) {
+    if (elts[i].getName() == I)
       return i;
   }
 
   // Otherwise, name not found.
   return -1;
+}
+
+bool TupleType::isHomogeneous() const {
+  if (getNumElements() == 0)
+    return true;
+
+  CanType firstTy = getElementType(0)->getCanonicalType();
+  return llvm::all_of(getElementTypes(), [&](Type elemTy) {
+    return elemTy->isTypeVariableOrMember() ||
+              elemTy->getCanonicalType() == firstTy;
+  });
 }
 
 ArchetypeType::ArchetypeType(TypeKind Kind,
@@ -3758,6 +4298,18 @@ Type ArchetypeType::getExistentialType() const {
 
   auto existentialType = genericSig->getExistentialType(interfaceType);
   return genericEnv->maybeApplyOuterContextSubstitutions(existentialType);
+}
+
+bool ArchetypeType::mayHaveIsolatedConformance() const {
+  auto genericEnv = getGenericEnvironment();
+  auto genericSig = genericEnv->getGenericSignature();
+  return !genericSig->prohibitsIsolatedConformance(getInterfaceType());
+}
+
+bool ArchetypeType::hasCOMInterfaceConstraint() const {
+  return llvm::any_of(getConformsTo(), [](ProtocolDecl *protocol) {
+    return protocol->isCOMInterface();
+  });
 }
 
 bool ArchetypeType::requiresClass() const {
@@ -3836,7 +4388,6 @@ RecursiveTypeProperties ArchetypeType::archetypeProperties(
   if (superclass) {
     auto superclassProps = superclass->getRecursiveProperties();
     superclassProps.removeHasTypeParameter();
-    superclassProps.removeHasDependentMember();
     properties |= superclassProps;
   }
 
@@ -3862,7 +4413,7 @@ PrimaryArchetypeType::getNew(const ASTContext &Ctx,
                       SmallVectorImpl<ProtocolDecl *> &ConformsTo,
                       Type Superclass,
                       LayoutConstraint Layout) {
-  assert(!Superclass || Superclass->getClassOrBoundGenericClass());
+  assert(!Superclass || Superclass->getClassDecl());
   assert(GenericEnv && "missing generic environment for archetype");
 
   // Gather the set of protocol declarations to which this archetype conforms.
@@ -3934,7 +4485,7 @@ PackArchetypeType::get(const ASTContext &Ctx,
                        Type InterfaceType, Type ShapeType,
                        SmallVectorImpl<ProtocolDecl *> &ConformsTo,
                        Type Superclass, LayoutConstraint Layout) {
-  assert(!Superclass || Superclass->getClassOrBoundGenericClass());
+  assert(!Superclass || Superclass->getClassDecl());
   assert(GenericEnv && "missing generic environment for archetype");
 
   // Gather the set of protocol declarations to which this archetype conforms.
@@ -4004,8 +4555,8 @@ CanTypeWrapper<ElementArchetypeType> ElementArchetypeType::getNew(
       environment, interfaceType, conformsTo, superclass, layout));
 }
 
-UUID ElementArchetypeType::getOpenedElementID() const {
-  return getGenericEnvironment()->getOpenedElementUUID();
+uint64_t ElementArchetypeType::getOpenedElementID() const {
+  return getGenericEnvironment()->getOpenedElementID();
 }
 
 CanExistentialType CanExistentialType::get(CanType constraint) {
@@ -4020,8 +4571,10 @@ CanExistentialType CanExistentialType::get(CanType constraint) {
 void ProtocolCompositionType::Profile(llvm::FoldingSetNodeID &ID,
                                       ArrayRef<Type> Members,
                                       InvertibleProtocolSet Inverses,
-                                      bool HasExplicitAnyObject) {
+                                      bool HasExplicitAnyObject,
+                                      bool HasExplicitAnyReference) {
   ID.AddBoolean(HasExplicitAnyObject);
+  ID.AddBoolean(HasExplicitAnyReference);
   for (auto T : Members)
     ID.AddPointer(T.getPointer());
   for (auto IP : Inverses)
@@ -4098,7 +4651,10 @@ Type ProtocolCompositionType::theAnyType(const ASTContext &C) {
 ///
 /// Note: This includes the inverse of all current invertible protocols.
 Type ProtocolCompositionType::theUnconstrainedAnyType(const ASTContext &C) {
-  return ProtocolCompositionType::get(C, {}, InvertibleProtocolSet::allKnown(),
+  // Nothing can suppress Deinitable yet.
+  auto inverses = InvertibleProtocolSet::allKnown();
+  inverses.remove(InvertibleProtocolKind::Deinitable);
+  return ProtocolCompositionType::get(C, {}, inverses,
                                       /*HasExplicitAnyObject=*/false);
 }
 
@@ -4106,6 +4662,13 @@ Type ProtocolCompositionType::theUnconstrainedAnyType(const ASTContext &C) {
 Type ProtocolCompositionType::theAnyObjectType(const ASTContext &C) {
   return ProtocolCompositionType::get(C, {}, /*Inverses=*/{},
                                       /*HasExplicitAnyObject=*/true);
+}
+
+/// Constructs a protocol composition containing the `AnyReference` constraint.
+Type ProtocolCompositionType::theAnyReferenceType(const ASTContext &C) {
+  return ProtocolCompositionType::get(C, {}, /*Inverses=*/{},
+                                      /*HasExplicitAnyObject=*/false,
+                                      /*HasExplicitAnyReference=*/true);
 }
 
 Type ProtocolCompositionType::getInverseOf(const ASTContext &C,
@@ -4125,22 +4688,28 @@ Type ProtocolCompositionType::withoutMarkerProtocols() const {
     return Type(const_cast<ProtocolCompositionType *>(this));
 
   return ProtocolCompositionType::get(getASTContext(), newMembers,
-                                      getInverses(), hasExplicitAnyObject());
+                                      getInverses(), hasExplicitAnyObject(),
+                                      hasExplicitAnyReference());
 }
 
-Type ProtocolCompositionType::get(const ASTContext &C,
-                                  ArrayRef<Type> Members,
-                                  InvertibleProtocolSet Inverses,
-                                  bool HasExplicitAnyObject) {
-  // Fast path for 'AnyObject', 'Any', and '~Copyable'.
+Type ProtocolCompositionType::get(
+    const ASTContext &C, ArrayRef<Type> Members, InvertibleProtocolSet Inverses,
+    bool HasExplicitAnyObject,
+    bool HasExplicitAnyReference) {
+
+  // AnyObject implies AnyReference
+  if (HasExplicitAnyObject)
+    HasExplicitAnyReference = false;
+
+  // Fast path for 'AnyObject', 'AnyReference', 'Any', and '~Copyable'.
   if (Members.empty()) {
-    return build(C, Members, Inverses, HasExplicitAnyObject);
+    return build(C, Members, Inverses, HasExplicitAnyObject, HasExplicitAnyReference);
   }
 
-  // Whether this composition has an `AnyObject` or protocol-inverse member
+  // Whether this composition has an `AnyObject`, `AnyReference` or protocol-inverse member
   // that is not reflected in the Members array.
   auto haveExtraMember = [&]{
-    return HasExplicitAnyObject || !Inverses.empty();
+    return HasExplicitAnyObject || HasExplicitAnyReference || !Inverses.empty();
   };
 
   // If there's a single member and no layout constraint or inverses,
@@ -4151,15 +4720,15 @@ Type ProtocolCompositionType::get(const ASTContext &C,
 
   for (Type t : Members) {
     if (!t->isCanonical())
-      return build(C, Members, Inverses, HasExplicitAnyObject);
+      return build(C, Members, Inverses, HasExplicitAnyObject, HasExplicitAnyReference);
   }
 
   Type Superclass;
   SmallVector<ProtocolDecl *, 4> Protocols;
   ParameterizedProtocolMap Parameterized;
   for (Type t : Members) {
-    addProtocols(t, Protocols, Parameterized, Superclass,
-                 Inverses, HasExplicitAnyObject);
+    addProtocols(t, Protocols, Parameterized, Superclass, Inverses,
+                 HasExplicitAnyObject, HasExplicitAnyReference);
   }
 
   // Form the set of canonical component types.
@@ -4168,6 +4737,7 @@ Type ProtocolCompositionType::get(const ASTContext &C,
   // The presence of a superclass constraint makes AnyObject redundant.
   if (Superclass) {
     HasExplicitAnyObject = false;
+    HasExplicitAnyReference = false;
     CanTypes.push_back(Superclass->getCanonicalType());
   }
 
@@ -4190,11 +4760,18 @@ Type ProtocolCompositionType::get(const ASTContext &C,
     CanTypes.push_back(proto->getDeclaredInterfaceType());
   }
 
+  // AnyObject or class-constrained protocol makes AnyReference redundant.
+  if (HasExplicitAnyReference &&
+      (HasExplicitAnyObject || llvm::any_of(Protocols, [](ProtocolDecl *proto) {
+         return proto->requiresClass();
+       })))
+    HasExplicitAnyReference = false;
+
   // If one member remains with no extra members, return that type.
   if (CanTypes.size() == 1 && !haveExtraMember())
     return CanTypes.front();
 
-  return build(C, CanTypes, Inverses, HasExplicitAnyObject);
+  return build(C, CanTypes, Inverses, HasExplicitAnyObject, HasExplicitAnyReference);
 }
 
 CanType ProtocolCompositionType::getMinimalCanonicalType() const {
@@ -4206,6 +4783,14 @@ CanType ProtocolCompositionType::getMinimalCanonicalType() const {
       /*forExistentialSelf=*/true,
       /*includeParameterizedProtocols=*/true);
   return result.subst(existentialSig.Generalization)->getCanonicalType();
+}
+
+bool AnyFunctionType::hasExplicitLifetimeDependencies() const {
+  return hasLifetimeDependencies() &&
+         llvm::any_of(getLifetimeDependencies(),
+                      [](const LifetimeDependenceInfo &dep) {
+                        return dep.isFromAnnotation();
+                      });
 }
 
 ClangTypeInfo AnyFunctionType::getClangTypeInfo() const {
@@ -4231,7 +4816,51 @@ Type AnyFunctionType::getThrownError() const {
   }
 }
 
+bool AnyFunctionType::hasTypeDependencyFor(ProtocolDecl *P) const {
+  if (!hasTypeDependencies())
+    return false;
+
+  auto known = P->getKnownProtocolKind();
+  if (!known)
+    return false;
+
+  switch (*known) {
+  case KnownProtocolKind::Sendable:
+    return hasTypeDependencyFor(TypeDependenceKind::Sendable);
+  case KnownProtocolKind::Copyable:
+  case KnownProtocolKind::Deinitable:
+    return hasTypeDependencyFor(TypeDependenceKind::ExecutionSemantics);
+  default:
+    return false;
+  }
+}
+
+Type AnyFunctionType::getTypeDependencyFor(TypeDependenceKind kind) const {
+  switch (getKind()) {
+  case TypeKind::Function:
+    return cast<FunctionType>(this)->getTypeDependencyFor(kind);
+  case TypeKind::GenericFunction:
+    return Type();
+  default:
+    llvm_unreachable("Illegal type kind for AnyFunctionType.");
+  }
+}
+
+ArrayRef<ASTExtInfoBuilder::TypeDependency>
+AnyFunctionType::getTypeDependencies() const {
+  switch (getKind()) {
+  case TypeKind::Function:
+    return cast<FunctionType>(this)->getTypeDependencies();
+  case TypeKind::GenericFunction:
+    return {};
+  default:
+    llvm_unreachable("Illegal type kind for AnyFunctionType.");
+  }
+}
+
 bool AnyFunctionType::isSendable() const {
+  ASSERT(!hasTypeDependencyFor(TypeDependenceKind::Sendable) &&
+         "Query Sendable dependence first");
   return getExtInfo().isSendable();
 }
 
@@ -4241,6 +4870,17 @@ Type AnyFunctionType::getGlobalActor() const {
     return cast<FunctionType>(this)->getGlobalActor();
   case TypeKind::GenericFunction:
     return cast<GenericFunctionType>(this)->getGlobalActor();
+  default:
+    llvm_unreachable("Illegal type kind for AnyFunctionType.");
+  }
+}
+
+ScopeSignature AnyFunctionType::getScopeSignature() const {
+  switch (getKind()) {
+  case TypeKind::Function:
+    return cast<FunctionType>(this)->getScopeSignature();
+  case TypeKind::GenericFunction:
+    return cast<GenericFunctionType>(this)->getScopeSignature();
   default:
     llvm_unreachable("Illegal type kind for AnyFunctionType.");
   }
@@ -4280,6 +4920,13 @@ AnyFunctionType::getLifetimeDependenceForResult(const ValueDecl *decl) const {
   return getLifetimeDependenceFor(resultIndex);
 }
 
+std::optional<ExecutionSemantics>
+AnyFunctionType::getExecutionSemantics() const {
+  ASSERT(!hasTypeDependencyFor(TypeDependenceKind::ExecutionSemantics) &&
+         "Query execution semantics dependence first");
+  return getExtInfo().getExecutionSemantics();
+}
+
 ClangTypeInfo AnyFunctionType::getCanonicalClangTypeInfo() const {
   return getClangTypeInfo().getCanonical();
 }
@@ -4316,10 +4963,30 @@ AnyFunctionType::getCanonicalExtInfo(bool useClangFunctionType) const {
     }
   }
 
-  return ExtInfo(bits,
-                 useClangFunctionType ? getCanonicalClangTypeInfo()
-                                      : ClangTypeInfo(),
-                 globalActor, thrownError, getLifetimeDependencies());
+  auto typeDependencies = getTypeDependencies();
+  if (llvm::any_of(typeDependencies, [](const auto &dependency) {
+        return !dependency.getPointer()->isCanonical();
+      })) {
+    SmallVector<ASTExtInfoBuilder::TypeDependency, NumTypeDependenceKinds>
+        canonicalTypeDependencies;
+    for (auto dependentType : typeDependencies) {
+      canonicalTypeDependencies.push_back(
+          {dependentType.getPointer()->getCanonicalType().getPointer(),
+           dependentType.getInt()});
+    }
+    // Dependent types contain type variables, so they only live as long as
+    // the constraint solver. Get the context from one of them, because
+    // getting it from this type would canonicalize it again.
+    auto &ctx = canonicalTypeDependencies.front().getPointer()->getASTContext();
+    typeDependencies = ctx.AllocateCopy(canonicalTypeDependencies,
+                                        AllocationArena::ConstraintSolver);
+  }
+
+  return ExtInfo(
+      bits,
+      useClangFunctionType ? getCanonicalClangTypeInfo() : ClangTypeInfo(),
+      globalActor, thrownError, typeDependencies, getLifetimeDependencies(),
+      getScopeSignature());
 }
 
 bool AnyFunctionType::hasNonDerivableClangType() {
@@ -4374,7 +5041,7 @@ DependentMemberType *TypeBase::findUnresolvedDependentMemberType() {
   if (!hasTypeParameter()) return nullptr;
 
   DependentMemberType *unresolvedDepMemTy = nullptr;
-  Type(this).findIf([&](Type type) -> bool {
+  getCanonicalType().findIf([&](Type type) -> bool {
     if (auto depMemTy = type->getAs<DependentMemberType>()) {
       if (depMemTy->getAssocType() == nullptr) {
         unresolvedDepMemTy = depMemTy;
@@ -4395,6 +5062,9 @@ bool TypeBase::isNoEscape() const {
 
   if (auto funcTy = dyn_cast<FunctionType>(type))
     return funcTy->isNoEscape();
+
+  if (auto packExpansionTy = dyn_cast<PackExpansionType>(type))
+    return packExpansionTy.getPatternType()->isNoEscape();
 
   if (auto tupleTy = dyn_cast<TupleType>(type)) {
     for (auto eltTy : tupleTy.getElementTypes())
@@ -4462,11 +5132,27 @@ bool Type::findIf(llvm::function_ref<bool(Type)> pred) const {
   return walk(Walker(pred));
 }
 
+bool TypeBase::hasBareError() {
+  // The type can't contain a bare error if it doesn't contain
+  // an error at all.
+  if (!hasError()) return false;
+
+  return Type(this).findIf([](Type type) {
+    if (auto errorType = dyn_cast<ErrorType>(type.getPointer())) {
+      auto originalType = errorType->getOriginalType();
+      if (!originalType) return true;
+      if (originalType->hasBareError()) return true;
+    }
+    return false;
+  });
+}
+
 TypeTraitResult TypeBase::canBeClass() {
   // Foreign reference types are represented as Swift classes in the AST,
   // however, they use custom retain/release operations, and therefore aren't
-  // AnyObjects.
-  if (isForeignReferenceType())
+  // AnyObjects. The same applies to Swift subclasses of foreign reference
+  // types.
+  if (isForeignReferenceTypeOrSubclass())
     return TypeTraitResult::IsNot;
 
   // Any bridgeable object type can be a class.
@@ -4542,19 +5228,26 @@ ReferenceCounting TypeBase::getReferenceCounting() {
   CanType type = getCanonicalType();
   ASTContext &ctx = type->getASTContext();
 
-  if (isForeignReferenceType())
-    return lookThroughAllOptionalTypes()
-                   ->getClassOrBoundGenericClass()
-                   ->hasRefCountingAnnotations()
-               ? ReferenceCounting::Custom
-               : ReferenceCounting::None;
+  if (auto classDecl =
+          lookThroughAllOptionalTypes()->getClassDecl()) {
+    if (auto frtBase = classDecl->getForeignReferenceSuperclassOrSelf())
+      return frtBase->hasRefCountingAnnotations() ? ReferenceCounting::Custom
+                                                  : ReferenceCounting::None;
+  }
 
-  // In the absence of Objective-C interoperability, everything uses native
-  // reference counting or is the builtin BridgeObject.
+  ReferenceCounting defaultRefCounting = ReferenceCounting::Unknown;
+
+  // In the absence of Objective-C interoperability, almost everything uses
+  // native reference counting or is the builtin BridgeObject.
   if (!ctx.LangOpts.EnableObjCInterop) {
-    return type->getKind() == TypeKind::BuiltinBridgeObject
-             ? ReferenceCounting::Bridge
-             : ReferenceCounting::Native;
+    defaultRefCounting = ReferenceCounting::Native;
+
+    // It is still possible for an FRT to be involved in an archetype or
+    // protocol type, so only short-circuit for cases other than those
+    if (!isa<ArchetypeType>(type) && !isa<ProtocolType>(type) &&
+        !isa<ProtocolCompositionType>(type))
+      return isa<BuiltinBridgeObjectType>(type) ? ReferenceCounting::Bridge
+                                                : ReferenceCounting::Native;
   }
 
   switch (type->getKind()) {
@@ -4573,8 +5266,6 @@ ReferenceCounting TypeBase::getReferenceCounting() {
 
   case TypeKind::Class:
     return cast<ClassType>(type)->getDecl()->getObjectModel();
-  case TypeKind::BoundGenericClass:
-    return cast<BoundGenericClassType>(type)->getDecl()->getObjectModel();
   case TypeKind::UnboundGeneric:
     return cast<ClassDecl>(cast<UnboundGenericType>(type)->getDecl())
         ->getObjectModel();
@@ -4593,21 +5284,17 @@ ReferenceCounting TypeBase::getReferenceCounting() {
   case TypeKind::PackArchetype:
   case TypeKind::ElementArchetype: {
     auto archetype = cast<ArchetypeType>(type);
-    auto layout = archetype->getLayoutConstraint();
-    (void)layout;
-    assert(layout && layout->isRefCounted());
     if (auto supertype = archetype->getSuperclass())
       return supertype->getReferenceCounting();
-    return ReferenceCounting::Unknown;
+    return defaultRefCounting;
   }
 
   case TypeKind::Protocol:
   case TypeKind::ProtocolComposition: {
     auto layout = type->getExistentialLayout();
-    assert(layout.requiresClass() && "Opaque existentials don't use refcounting");
-    if (auto superclass = layout.getSuperclass())
+    if (auto superclass = layout.getExplicitSuperclassOrProtocolSuperclass())
       return superclass->getReferenceCounting();
-    return ReferenceCounting::Unknown;
+    return defaultRefCounting;
   }
 
   case TypeKind::ParameterizedProtocol: {
@@ -4619,6 +5306,14 @@ ReferenceCounting TypeBase::getReferenceCounting() {
   case TypeKind::Existential:
     return cast<ExistentialType>(type)->getConstraintType()
         ->getReferenceCounting();
+
+  case TypeKind::Hidden: {
+    auto referenceCounting =
+        getHiddenTypeReferenceCounting(cast<HiddenType>(type));
+    assert(referenceCounting &&
+           "non-reference HiddenType does not have a reference-counting system");
+    return *referenceCounting;
+  }
 
   case TypeKind::Function:
   case TypeKind::GenericFunction:
@@ -4647,8 +5342,7 @@ ReferenceCounting TypeBase::getReferenceCounting() {
   case TypeKind::InOut:
   case TypeKind::TypeVariable:
   case TypeKind::Placeholder:
-  case TypeKind::BoundGenericEnum:
-  case TypeKind::BoundGenericStruct:
+  case TypeKind::Hole:
   case TypeKind::SILToken:
   case TypeKind::GenericTypeParam:
   case TypeKind::DependentMember:
@@ -4661,6 +5355,9 @@ ReferenceCounting TypeBase::getReferenceCounting() {
   case TypeKind::Integer:
   case TypeKind::BuiltinUnboundGeneric:
   case TypeKind::BuiltinFixedArray:
+  case TypeKind::BuiltinBorrow:
+  case TypeKind::Join:
+  case TypeKind::Meet:
 #define REF_STORAGE(Name, ...) \
   case TypeKind::Name##Storage:
 #include "swift/AST/ReferenceStorage.def"
@@ -4686,7 +5383,6 @@ static RecursiveTypeProperties getBoxRecursiveProperties(
   for (auto &field : Layout->getFields()) {
     auto fieldProps = field.getLoweredType()->getRecursiveProperties();
     fieldProps.removeHasTypeParameter();
-    fieldProps.removeHasDependentMember();
     props |= fieldProps;
   }
   for (auto replacementType : subMap.getReplacementTypes()) {
@@ -4707,7 +5403,8 @@ AnyFunctionType *AnyFunctionType::getWithoutDifferentiability() const {
   SmallVector<Param, 8> newParams;
   for (auto &param : getParams()) {
     Param newParam(param.getPlainType(), param.getLabel(),
-                   param.getParameterFlags().withNoDerivative(false));
+                   param.getParameterFlags().withNoDerivative(false),
+                   /*internalLabel=*/Identifier(), param.getAccessScope());
     newParams.push_back(newParam);
   }
   auto nonDiffExtInfo =
@@ -4716,10 +5413,11 @@ AnyFunctionType *AnyFunctionType::getWithoutDifferentiability() const {
           .withDifferentiabilityKind(DifferentiabilityKind::NonDifferentiable)
           .build();
   if (isa<FunctionType>(this))
-    return FunctionType::get(newParams, getResult(), nonDiffExtInfo);
+    return FunctionType::get(newParams, getYields(), getResult(),
+                             nonDiffExtInfo);
   assert(isa<GenericFunctionType>(this));
   return GenericFunctionType::get(getOptGenericSignature(), newParams,
-                                  getResult(), nonDiffExtInfo);
+                                  getYields(), getResult(), nonDiffExtInfo);
 }
 
 AnyFunctionType *AnyFunctionType::getWithoutThrowing() const {
@@ -4736,6 +5434,25 @@ AnyFunctionType::withIsolation(FunctionTypeIsolation isolation) const {
 AnyFunctionType *AnyFunctionType::withSendable(bool newValue) const {
   auto info = getExtInfo().intoBuilder().withSendable(newValue).build();
   return withExtInfo(info);
+}
+
+AnyFunctionType *AnyFunctionType::withExecutionSemantics(
+    std::optional<ExecutionSemantics> newValue) const {
+  auto info =
+      getExtInfo().intoBuilder().withExecutionSemantics(newValue).build();
+  return withExtInfo(info);
+}
+
+AnyFunctionType *AnyFunctionType::getWithoutYields() const {
+  auto resultType = getResult();
+  auto noCoroExtInfo = getExtInfo().intoBuilder()
+                           .withCoroutine(false)
+                           .build();
+  if (isa<FunctionType>(this))
+    return FunctionType::get(getParams(), {}, resultType, noCoroExtInfo);
+  assert(isa<GenericFunctionType>(this));
+  return GenericFunctionType::get(getOptGenericSignature(), getParams(), {},
+                                  resultType, noCoroExtInfo);
 }
 
 std::optional<Type> AnyFunctionType::getEffectiveThrownErrorType() const {
@@ -4765,6 +5482,7 @@ Type AnyFunctionType::getEffectiveThrownErrorTypeOrNever() const {
 
 std::optional<TangentSpace>
 TypeBase::getAutoDiffTangentSpace(LookupConformanceFn lookupConformance) {
+  // TODO: looks like `lookupConformance` is not used anymore
   assert(lookupConformance);
   auto &ctx = getASTContext();
 
@@ -4819,9 +5537,35 @@ TypeBase::getAutoDiffTangentSpace(LookupConformanceFn lookupConformance) {
 }
 
 bool TypeBase::isForeignReferenceType() {
-  if (auto *classDecl = lookThroughAllOptionalTypes()->getClassOrBoundGenericClass())
+  if (auto *classDecl = lookThroughAllOptionalTypes()->getClassDecl())
     return classDecl->isForeignReferenceType();
   return false;
+}
+
+bool TypeBase::isForeignReferenceTypeOrSubclass() {
+  if (auto *classDecl = lookThroughAllOptionalTypes()->getClassDecl())
+    return classDecl->getForeignReferenceSuperclassOrSelf() != nullptr;
+  return false;
+}
+
+bool TypeBase::isCFTypeRef() {
+  Type ty(this);
+
+  if (auto existential = dyn_cast<ExistentialType>(ty.getPointer()))
+    ty = existential->getConstraintType();
+
+  // Walk down to the innermost typealias, so that a typealias of 'CFTypeRef'
+  // is recognized as well.
+  const TypeAliasDecl *aliasDecl = nullptr;
+  while (auto aliasTy = dyn_cast<TypeAliasType>(ty.getPointer())) {
+    aliasDecl = aliasTy->getDecl();
+    ty = aliasTy->getSinglyDesugaredType();
+  }
+
+  if (!aliasDecl || !aliasDecl->hasClangNode())
+    return false;
+
+  return aliasDecl->getName() == getASTContext().Id_CFTypeRef;
 }
 
 bool TypeBase::hasSimpleTypeRepr() const {
@@ -4852,8 +5596,8 @@ bool TypeBase::hasSimpleTypeRepr() const {
     auto composition = cast<const ProtocolCompositionType>(this);
 
     // A protocol composition is simple if its syntactic representation does not
-    // involve `&`. This is true if we have 'Any', 'AnyObject', or a single
-    // inverse requirement like `~Copyable`.
+    // involve `&`. This is true if we have 'Any', 'AnyObject', 'AnyReference'
+    // or a single inverse requirement like `~Copyable`.
 
     // All other protocol compositions contain at least two `&`-separated terms.
 
@@ -4866,8 +5610,12 @@ bool TypeBase::hasSimpleTypeRepr() const {
       ++memberCount;
     }
 
-    // And finally, AnyObject.
-    if (composition->hasExplicitAnyObject())
+    // And finally, AnyObject or AnyReference.
+    ASSERT(!(composition->hasExplicitAnyObject() &&
+             composition->hasExplicitAnyReference()) &&
+           "AnyObject implies AnyReference");
+    if (composition->hasExplicitAnyObject() ||
+        composition->hasExplicitAnyReference())
       ++memberCount;
 
     // Almost always, this will be > 1.
@@ -4893,7 +5641,7 @@ bool CanType::isErrorExistentialType() const {
 }
 
 bool CanType::isForeignReferenceType() {
-  if (auto *classDecl = getPointer()->lookThroughAllOptionalTypes()->getClassOrBoundGenericClass())
+  if (auto *classDecl = getPointer()->lookThroughAllOptionalTypes()->getClassDecl())
     return classDecl->isForeignReferenceType();
   return false;
 }
@@ -4901,13 +5649,14 @@ bool CanType::isForeignReferenceType() {
 // Creates an `AnyFunctionType` from the given parameters, result type,
 // generic signature, and `ExtInfo`.
 static AnyFunctionType *
-makeFunctionType(ArrayRef<AnyFunctionType::Param> parameters, Type resultType,
+makeFunctionType(ArrayRef<AnyFunctionType::Param> parameters,
+                 ArrayRef<AnyFunctionType::Yield> yields, Type resultType,
                  GenericSignature genericSignature,
                  AnyFunctionType::ExtInfo extInfo) {
   if (genericSignature)
-    return GenericFunctionType::get(genericSignature, parameters, resultType,
-                                    extInfo);
-  return FunctionType::get(parameters, resultType, extInfo);
+    return GenericFunctionType::get(genericSignature, parameters, yields,
+                                    resultType, extInfo);
+  return FunctionType::get(parameters, yields, resultType, extInfo);
 }
 
 AnyFunctionType *AnyFunctionType::getAutoDiffDerivativeFunctionType(
@@ -4949,10 +5698,10 @@ AnyFunctionType *AnyFunctionType::getAutoDiffDerivativeFunctionType(
   retElts.push_back(originalResult);
   retElts.push_back(linearMapType);
   auto retTy = TupleType::get(retElts, ctx);
-  auto *derivativeFunctionType =
-      makeFunctionType(curryLevels.back()->getParams(), retTy,
-                       curryLevels.size() == 1 ? derivativeGenSig : nullptr,
-                       curryLevels.back()->getExtInfo());
+  auto *derivativeFunctionType = makeFunctionType(
+      curryLevels.back()->getParams(), curryLevels.back()->getYields(), retTy,
+      curryLevels.size() == 1 ? derivativeGenSig : nullptr,
+      curryLevels.back()->getExtInfo());
 
   // Wrap the derivative function type in additional curry levels.
   auto curryLevelsWithoutLast =
@@ -4961,7 +5710,8 @@ AnyFunctionType *AnyFunctionType::getAutoDiffDerivativeFunctionType(
     unsigned i = pair.index();
     auto *curryLevel = pair.value();
     derivativeFunctionType = makeFunctionType(
-        curryLevel->getParams(), derivativeFunctionType,
+        curryLevel->getParams(), curryLevel->getYields(),
+        derivativeFunctionType,
         i == curryLevelsWithoutLast.size() - 1 ? derivativeGenSig : nullptr,
         curryLevel->getExtInfo());
   }
@@ -5042,7 +5792,7 @@ AnyFunctionType::getAutoDiffDerivativeFunctionLinearMapType(
                 NonDifferentiableDifferentiabilityParameter,
             DerivativeFunctionTypeError::TypeAndIndex(paramType, i));
 
-      differentialParams.push_back(AnyFunctionType::Param(
+      differentialParams.push_back(AnyFunctionType::Param::bodyAccess(
           paramTan->getType(), Identifier(), diffParam.getParameterFlags()));
     }
     Type differentialResult;
@@ -5062,8 +5812,8 @@ AnyFunctionType::getAutoDiffDerivativeFunctionLinearMapType(
 
     // FIXME: Verify ExtInfo state is correct, not working by accident.
     FunctionType::ExtInfo info;
-    linearMapType =
-        FunctionType::get(differentialParams, differentialResult, info);
+    linearMapType = FunctionType::get(differentialParams, /* yields */ {},
+                                      differentialResult, info);
     break;
   }
   case AutoDiffLinearMapKind::Pullback: {
@@ -5111,7 +5861,7 @@ AnyFunctionType::getAutoDiffDerivativeFunctionLinearMapType(
     for (auto i : range(resultTanTypes.size())) {
       auto resultTanType = resultTanTypes[i];
       auto flags = ParameterTypeFlags().withInOut(false);
-      pullbackParams.push_back(AnyFunctionType::Param(
+      pullbackParams.push_back(AnyFunctionType::Param::bodyAccess(
           resultTanType, Identifier(), flags));
     }
     // Then append semantic result parameters.
@@ -5121,12 +5871,13 @@ AnyFunctionType::getAutoDiffDerivativeFunctionLinearMapType(
       auto semanticResultParamTan =
           semanticResultParamType->getAutoDiffTangentSpace(lookupConformance);
       auto flags = ParameterTypeFlags().withInOut(true);
-      pullbackParams.push_back(AnyFunctionType::Param(
+      pullbackParams.push_back(AnyFunctionType::Param::bodyAccess(
           semanticResultParamTan->getType(), Identifier(), flags));
     }
     // FIXME: Verify ExtInfo state is correct, not working by accident.
     FunctionType::ExtInfo info;
-    linearMapType = FunctionType::get(pullbackParams, pullbackResult, info);
+    linearMapType = FunctionType::get(pullbackParams, /* yields */ {},
+                                      pullbackResult, info);
     break;
   }
   }
@@ -5216,31 +5967,11 @@ SourceLoc swift::extractNearestSourceLoc(Type ty) {
   return SourceLoc();
 }
 
-StringRef swift::getNameForParamSpecifier(ParamSpecifier specifier) {
-  switch (specifier) {
-  case ParamSpecifier::Default:
-    return "default";
-  case ParamSpecifier::InOut:
-    return "inout";
-  case ParamSpecifier::Borrowing:
-    return "borrowing";
-  case ParamSpecifier::Consuming:
-    return "consuming";
-  case ParamSpecifier::LegacyShared:
-    return "__shared";
-  case ParamSpecifier::LegacyOwned:
-    return "__owned";
-  case ParamSpecifier::ImplicitlyCopyableConsuming:
-    return "implicitly_copyable_consuming";
-  }
-  llvm_unreachable("bad ParamSpecifier");
-}
-
 static std::optional<DiagnosticBehavior>
 getConcurrencyDiagnosticBehaviorLimitRec(
     Type type, DeclContext *declCtx,
     llvm::SmallPtrSetImpl<NominalTypeDecl *> &visited) {
-  if (auto *nomDecl = type->getNominalOrBoundGenericNominal()) {
+  if (auto *nomDecl = type->getNominalDecl()) {
     // If we have already seen this type, treat it as having no limit.
     if (!visited.insert(nomDecl).second)
       return std::nullopt;
@@ -5293,8 +6024,7 @@ getConcurrencyDiagnosticBehaviorLimitRec(
   // Metatypes that aren't Sendable were introduced in Swift 6.2, so downgrade
   // them to warnings prior to Swift 7.
   if (type->is<AnyMetatypeType>()) {
-    if (!type->getASTContext().isLanguageModeAtLeast(
-            version::Version::getFutureMajorLanguageVersion()))
+    if (!declCtx->getASTContext().isLanguageModeAtLeast(LanguageMode::future))
       return DiagnosticBehavior::Warning;
   }
 

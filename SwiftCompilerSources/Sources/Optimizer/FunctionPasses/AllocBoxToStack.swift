@@ -54,6 +54,10 @@ import SIL
 let allocBoxToStack = FunctionPass(name: "allocbox-to-stack") {
   (function: Function, context: FunctionPassContext) in
 
+  guard function.hasOwnership else {
+    return
+  }
+
   _ = tryConvertBoxesToStack(in: function, isMandatory: false, context)
 }
 
@@ -80,7 +84,10 @@ let mandatoryAllocBoxToStack = ModulePass(name: "mandatory-allocbox-to-stack") {
 
   /// This is needed because box-promotion is mandatory for non-copyable types. Without removing the
   /// original, un-specialized versions of closures we risk getting false errors in diagnostic passes.
-  eraseIfDead(functions: originalsOfSpecializedFunctions.functions, moduleContext)
+  /// At -Onone, closures and local functions are kept for the debugger. Erase them anyway, so that
+  /// diagnostics don't differ between -Onone and -O.
+  eraseIfDead(functions: originalsOfSpecializedFunctions.functions, moduleContext,
+              ignoringDebuggerPreservation: true)
 }
 
 /// Converts all non-escaping `alloc_box` to `alloc_stack` and specializes called functions if a
@@ -92,12 +99,22 @@ private func tryConvertBoxesToStack(in function: Function, isMandatory: Bool,
   var promotableBoxes = Array<(AllocBoxInst, Flags)>()
   var functionsToSpecialize = FunctionSpecializations(isMandatory: isMandatory)
 
-  findPromotableBoxes(in: function, &promotableBoxes, &functionsToSpecialize)
+  findPromotableBoxes(in: function, isMandatory: isMandatory, context, &promotableBoxes, &functionsToSpecialize)
 
   functionsToSpecialize.createSpecializedFunctions(context)
 
+  // First, create all alloc_stacks (and insert destroy_addr/dealloc_stack)
+  // before rewriting any uses. This is important because rewriteUses may
+  // specialize apply sites, changing their argument conventions from @owned
+  // to @inout_aliasable. If we interleave createAllocStack and rewriteUses,
+  // processing the first box rewrites the apply for ALL boxes, so
+  // getFinalDestroys for subsequent boxes won't find the apply as a final
+  // destroy, and their dealloc_stacks will be missing.
+  var stacks = Array<Value>()
   for (box, flags) in promotableBoxes {
-    let stack = createAllocStack(for: box, flags: flags, context)
+    stacks.append(createAllocStack(for: box, flags: flags, context))
+  }
+  for ((box, _), stack) in zip(promotableBoxes, stacks) {
     functionsToSpecialize.rewriteUses(of: box, with: stack, context)
     context.erase(instruction: box)
 
@@ -110,13 +127,16 @@ private func tryConvertBoxesToStack(in function: Function, isMandatory: Bool,
   return functionsToSpecialize
 }
 
-private func findPromotableBoxes(in function: Function,
+private func findPromotableBoxes(in function: Function, isMandatory: Bool, _ context: FunctionPassContext,
                                  _ promotableBoxes: inout Array<(AllocBoxInst, Flags)>,
                                  _ functionsToSpecialize: inout FunctionSpecializations
 ) {
+  // The mandatory pass makes the accesses of a promoted box static, and DiagnoseStaticExclusivity
+  // checks them after promotion. Only promote a box if that is equivalent to dynamic enforcement.
+  let accessSummary = isMandatory ? BoxAccessSummary(context) : nil
   for inst in function.instructions {
     if let allocBox = inst as? AllocBoxInst {
-      if let (promotableArgs, flags) = canPromote(allocBox: allocBox) {
+      if let (promotableArgs, flags) = canPromote(allocBox: allocBox, accessSummary) {
         promotableBoxes.append((allocBox, flags))
         functionsToSpecialize.add(promotableArguments: promotableArgs)
       }
@@ -124,9 +144,20 @@ private func findPromotableBoxes(in function: Function,
   }
 }
 
+/// Promotion is mandatory for noncopyable variables, because the move-only checker runs after
+/// MandatoryAllocBoxToStack and requires it.
+///
+/// FIXME: DiagnoseStaticExclusivity may now reject a conflict on a noncopyable variable that only
+/// happens on some paths (test/SILOptimizer/exclusivity_static_diagnostics_noncopyable_box.swift).
+/// Running the new move checker before MandatoryAllocBoxToStack would remove this exception.
+private func isNoncopyable(_ allocBox: AllocBoxInst) -> Bool {
+  allocBox.type.getBoxFields(in: allocBox.parentFunction)[0].isMoveOnly
+}
+
 private typealias Flags = (isLexical: Bool, isFromVarDecl: Bool)
 
-private func canPromote(allocBox: AllocBoxInst) -> (promotableArguments: [FunctionArgument], flags: Flags)? {
+private func canPromote(allocBox: AllocBoxInst, _ accessSummary: BoxAccessSummary?
+) -> (promotableArguments: [FunctionArgument], flags: Flags)? {
   // For simplicity we only support boxes with a single field. This is okay because SILGen only generates
   // such kind of boxes.
   guard allocBox.type.getBoxFields(in: allocBox.parentFunction).count == 1 else {
@@ -145,8 +176,8 @@ private func canPromote(allocBox: AllocBoxInst) -> (promotableArguments: [Functi
     for use in value.uses {
       // Note: all instructions which are handled here must also be handled in `FunctionSpecializations.rewriteUses`!
       switch use.instruction {
-      case is StrongRetainInst, is StrongReleaseInst, is ProjectBoxInst, is DestroyValueInst,
-           is EndBorrowInst, is DebugValueInst, is DeallocStackInst:
+      case is ProjectBoxInst, is DestroyValueInst,
+           is EndBorrowInst, is DebugValueInst, is DeallocStackInst, is IgnoredUseInst:
         break
       case let deallocBox as DeallocBoxInst where deallocBox.parentFunction == allocBox.parentFunction:
         break
@@ -156,6 +187,13 @@ private func canPromote(allocBox: AllocBoxInst) -> (promotableArguments: [Functi
         fallthrough
       case is MarkUninitializedInst, is CopyValueInst, is MoveValueInst:
         worklist.pushIfNotVisited(use.instruction as! SingleValueInstruction)
+      case let markDep as MarkDependenceInstruction
+             where accessSummary == nil && markDep.isNonEscaping && value.type.isBox && use == markDep.baseOperand:
+        // A non-escaping dependence on the box doesn't let it escape. This happens when a
+        // non-escapable value borrows a noncopyable local variable, e.g. `let s = array.span`.
+        // Only do this after diagnostics: the mandatory pass keeps the box so that the move-only
+        // checker can diagnose consuming the variable while it is borrowed.
+        break
       case let apply as ApplySite:
         if apply.isCallee(operand: use) {
           // Calling the closure does not escape the closure value.
@@ -179,6 +217,13 @@ private func canPromote(allocBox: AllocBoxInst) -> (promotableArguments: [Functi
       default:
         return nil
       }
+    }
+  }
+  // In the mandatory pass, only promote a box if static checking of its accesses is equivalent to
+  // dynamic enforcement. If no function argument is promoted, the box's accesses are the same as before.
+  if !argumentsToPromote.isEmpty, !isNoncopyable(allocBox), let accessSummary {
+    if !accessSummary.isStaticallyCheckable(allocBox) {
+      return nil
     }
   }
   return (argumentsToPromote, flags)
@@ -222,7 +267,7 @@ private struct FunctionSpecializations {
     while let use = box.uses.first {
       let user = use.instruction
       switch user {
-      case is StrongRetainInst, is StrongReleaseInst, is DestroyValueInst, is EndBorrowInst, is DeallocBoxInst:
+      case is DestroyValueInst, is EndBorrowInst, is DeallocBoxInst, is IgnoredUseInst:
         context.erase(instruction: user)
       case let projectBox as ProjectBoxInst:
         assert(projectBox.fieldIndex == 0, "only single-field boxes are handled")
@@ -237,6 +282,19 @@ private struct FunctionSpecializations {
         // First, replace the instruction with the original `box`, which adds more uses to `box`.
         // In a later iteration those additional uses will be handled.
         (user as! SingleValueInstruction).replace(with: box, context)
+      case let markDep as MarkDependenceInstruction:
+        // The value now depends on the stack location instead of the box.
+        assert(use == markDep.baseOperand, "box must only be the base of a mark_dependence")
+        use.set(to: stack, context)
+      case let debugValue as DebugValueInst:
+        if debugValue.debugReconstructionBlock != nil {
+          // A box cannot be salvaged.
+          debugValue.killOperand(index: use.index, context)
+        } else {
+          // A bare debug_value on an alloc_box describes the box content: repoint it to the alloc_stack with a deref.
+          use.set(to: stack, context)
+          debugValue.prependDeref(index: use.index)
+        }
       case let apply as ApplySite:
         specialize(apply: apply, context)
       default:
@@ -300,7 +358,18 @@ private struct FunctionSpecializations {
       return
     }
     context.buildSpecializedFunction(specializedFunction: specializedFunc) { (specializedFunc, specContext) in
-      cloneFunction(from: original, toEmpty: specializedFunc, specContext)
+      if original.isGeneric {
+        // The specialized function has the same generic environment as the original function.
+        // Still, clone with the identity substitutions instead of using a plain cloner, because
+        // the identity replacement of a pack archetype `each T` is `Pack{repeat each T}` and not
+        // `each T`. A plain cloner would "substitute" `each T` with itself when it remaps a
+        // substitution map which contains local archetypes. Inside a pack expansion this increases
+        // the pack element level, e.g. `Pack{repeat each T}` would become `Pack{repeat (each T)^1}`.
+        cloneAndSpecializeFunction(from: original, toEmpty: specializedFunc,
+                                   substitutions: original.forwardingSubstitutionMap, specContext)
+      } else {
+        cloneFunction(from: original, toEmpty: specializedFunc, specContext)
+      }
 
       replaceBoxWithStackArguments(in: specializedFunc, original: original, specContext)
     }
@@ -347,35 +416,14 @@ private func createAllocStack(for allocBox: AllocBoxInst, flags: Flags, _ contex
   }
 
   for destroy in getFinalDestroys(of: allocBox, context) {
+    if destroy.isDeadEndDestroy {
+      // Don't bother to create destroy_addr and dealloc_stack instructions in dead-ends.
+      continue
+    }
     let loc = allocBox.location.asCleanup.withScope(of: destroy.location)
     Builder.insert(after: destroy, location: loc, context) { builder in
-      if !(destroy is DeallocBoxInst),
-         context.deadEndBlocks.isDeadEnd(destroy.parentBlock),
-         !isInLoop(block: destroy.parentBlock, context) {
-        // "Last" releases in dead-end regions may not actually destroy the box
-        // and consequently may not actually release the stored value.  That's
-        // because values (including boxes) may be leaked along paths into
-        // dead-end regions.  Thus it is invalid to lower such final releases of
-        // the box to destroy_addr's/dealloc_box's of the stack-promoted storage.
-        //
-        // There is one exception: if the alloc_box is in a dead-end loop.  In
-        // that case SIL invariants require that the final releases actually
-        // destroy the box; otherwise, a box would leak once per loop.  To check
-        // for this, it is sufficient check that the LastRelease is in a dead-end
-        // loop: if the alloc_box is not in that loop, then the entire loop is in
-        // the live range, so no release within the loop would be a "final
-        // release".
-        //
-        // None of this applies to dealloc_box instructions which always destroy
-        // the box.
-        return
-      }
       if !unboxedType.isTrivial(in: allocBox.parentFunction), !(destroy is DeallocBoxInst) {
         builder.createDestroyAddr(address: stackLocation)
-      }
-      if let dbi = destroy as? DeallocBoxInst, dbi.isDeadEnd {
-        // Don't bother to create dealloc_stack instructions in dead-ends.
-        return
       }
       builder.createDeallocStack(asi)
     }
@@ -409,7 +457,7 @@ private func getFinalDestroys(of allocBox: AllocBoxInst, _ context: FunctionPass
       switch user {
       case is MarkUninitializedInst, is CopyValueInst, is MoveValueInst, is PartialApplyInst, is BeginBorrowInst:
         worklist.pushIfNotVisited(user as! SingleValueInstruction)
-      case is StrongReleaseInst, is DestroyValueInst, is DeallocBoxInst:
+      case is DestroyValueInst, is DeallocBoxInst:
         destroys.push(user)
       case let apply as FullApplySite:
         if apply.convention(of: use) == .directOwned {
@@ -479,15 +527,31 @@ private extension ApplySite {
        callee.isDefinition,
        callee.canBeInlinedIntoCaller(withSerializedKind: parentFunction.serializedKind)
     {
-      if self is FullApplySite,
-         // If the function is inlined later, there is no point in specializing it.
-         !callee.shouldOptimize || callee.inlineStrategy == .heuristicAlways ||
-         callee.inlineStrategy == .always
-      {
-        return nil
-      }
+      // Always specialize the callee, regardless of the optimization mode or inlining strategy
+      // (`shouldOptimize`, `inlineStrategy`).
+      //
+      // This is extra work if the callee will be inlined later anyway. We do it to signify to
+      // downstream diagnostics (DiagnoseStaticExclusivity) that the argument was already assumed
+      // to be non-escaping: the specialized function takes the captured address as
+      // `@inout_aliasable`.
+      //
+      // This must not depend on optimization options. SIL in the diagnostic pipeline cannot
+      // deviate based on -O options, otherwise diagnostics would differ between -Onone and -O.
       return callee
     }
     return nil
+  }
+}
+
+private extension Instruction {
+  var isDeadEndDestroy: Bool {
+    switch self {
+    case let destroy as DestroyValueInst:
+      return destroy.isDeadEnd
+    case let dealloc as DeallocBoxInst:
+      return dealloc.isDeadEnd
+    default:
+      return false
+    }
   }
 }

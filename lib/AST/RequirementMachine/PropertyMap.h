@@ -22,7 +22,6 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/TinyPtrVector.h"
-#include <algorithm>
 #include <vector>
 
 #include "Debug.h"
@@ -213,7 +212,7 @@ public:
                                 std::reverse_iterator<const Symbol *> end) const;
   PropertyBag *lookUpProperties(const MutableTerm &key) const;
 
-  void buildPropertyMap();
+  void buildPropertyMap(unsigned maxTypeDifferences);
 
   void dump(llvm::raw_ostream &out) const;
 

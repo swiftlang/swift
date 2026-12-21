@@ -3822,9 +3822,23 @@ extension DecodingError: CustomDebugStringConvertible {
   public var debugDescription: String {
     let (message, context) = switch self {
       case .typeMismatch(let expectedType, let context):
-        ("DecodingError.typeMismatch: expected value of type \(expectedType)", context)
+        ("DecodingError.typeMismatch: Expected value of type \(expectedType)", context)
       case .valueNotFound(let expectedType, let context):
-        ("DecodingError.valueNotFound: Expected value of type \(expectedType) but found null instead", context)
+        // Note: the value can be not-found for multiple reasons. Since we do
+        // not know the reason here, it is up to debug description that is 
+        // provided to the decoding context to provide more information.
+        // 
+        // The reasons that a value was not found may include:
+        // - Keyed decoding container: the value at the given key was null.
+        // - Unkeyed decoding container: we reached the end of the container
+        //   without finding the expected value.
+        //
+        // The doc comment for valueNotFound explicitly mentions that it
+        // is used when a null value is found where a non-optional value is
+        // expected. But in practice, for example in Foundation's JSONDecoder,
+        // it is also used in the unkeyed decoding container scenario mentioned
+        // above.
+        ("DecodingError.valueNotFound: Expected value of type \(expectedType)", context)
       case .keyNotFound(let expectedKey, let context):
         ("DecodingError.keyNotFound: Key '\(expectedKey._errorPresentationDescription())' not found in keyed decoding container", context)
       case .dataCorrupted(let context):
@@ -3873,10 +3887,10 @@ extension DecodingError {
   /// The coding path for the returned error is constructed by appending the
   /// given key to the given container's coding path.
   ///
-  /// - param key: The key which caused the failure.
-  /// - param container: The container in which the corrupted data was
+  /// - Parameter key: The key which caused the failure.
+  /// - Parameter container: The container in which the corrupted data was
   ///   accessed.
-  /// - param debugDescription: A description of the error to aid in debugging.
+  /// - Parameter debugDescription: A description of the error to aid in debugging.
   ///
   /// - Returns: A new `.dataCorrupted` error with the given information.
   public static func dataCorruptedError<C: KeyedDecodingContainerProtocol>(
@@ -3896,9 +3910,9 @@ extension DecodingError {
   /// The coding path for the returned error is constructed by appending the
   /// given container's current index to its coding path.
   ///
-  /// - param container: The container in which the corrupted data was
+  /// - Parameter container: The container in which the corrupted data was
   ///   accessed.
-  /// - param debugDescription: A description of the error to aid in debugging.
+  /// - Parameter debugDescription: A description of the error to aid in debugging.
   ///
   /// - Returns: A new `.dataCorrupted` error with the given information.
   public static func dataCorruptedError(
@@ -3918,9 +3932,9 @@ extension DecodingError {
   /// The coding path for the returned error is the given container's coding
   /// path.
   ///
-  /// - param container: The container in which the corrupted data was
+  /// - Parameter container: The container in which the corrupted data was
   ///   accessed.
-  /// - param debugDescription: A description of the error to aid in debugging.
+  /// - Parameter debugDescription: A description of the error to aid in debugging.
   ///
   /// - Returns: A new `.dataCorrupted` error with the given information.
   public static func dataCorruptedError(

@@ -148,15 +148,21 @@
 /// operand. Its result, however, is not a BeginBorrowValue. Instead it is a ForwardingInstruction relative to its value
 /// operand.
 ///
+/// Note: an apply of a borrow accessor with a @guaranteed self is a BorrowingInstruction because, like begin_borrow, it
+/// borrows self over the scope of its @guaranteed result. With an @in_guaranteed self, it borrows a memory location,
+/// like load_borrow, and is not a BorrowingInstruction.
+///
 /// TODO: replace BorrowIntroducingInstruction with this.
 public enum BorrowingInstruction : CustomStringConvertible, Hashable {
   case beginBorrow(BeginBorrowInst)
   case borrowedFrom(BorrowedFromInst)
   case storeBorrow(StoreBorrowInst)
   case beginApply(BeginApplyInst)
+  case tryBeginApply(TryBeginApplyInst)
   case partialApply(PartialApplyInst)
   case markDependence(MarkDependenceInst)
   case startAsyncLet(BuiltinInst)
+  case borrowAccessor(ApplyInst)
 
   public init?(_ inst: Instruction) {
     switch inst {
@@ -168,6 +174,8 @@ public enum BorrowingInstruction : CustomStringConvertible, Hashable {
       self = .storeBorrow(sbi)
     case let bai as BeginApplyInst:
       self = .beginApply(bai)
+    case let tbai as TryBeginApplyInst:
+      self = .tryBeginApply(tbai)
     case let pai as PartialApplyInst where !pai.mayEscape:
       self = .partialApply(pai)
     case let mdi as MarkDependenceInst:
@@ -178,6 +186,8 @@ public enum BorrowingInstruction : CustomStringConvertible, Hashable {
     case let bi as BuiltinInst
            where bi.id == .StartAsyncLetWithLocalBuffer:
       self = .startAsyncLet(bi)
+    case let ai as ApplyInst where ai.selfObjectOfGuaranteedBorrowAccessorResult != nil:
+      self = .borrowAccessor(ai)
     default:
       return nil
     }
@@ -193,12 +203,16 @@ public enum BorrowingInstruction : CustomStringConvertible, Hashable {
       return sbi
     case .beginApply(let bai):
       return bai
+    case .tryBeginApply(let tbai):
+      return tbai
     case .partialApply(let pai):
       return pai
     case .markDependence(let mdi):
       return mdi
     case .startAsyncLet(let bi):
       return bi
+    case .borrowAccessor(let ai):
+      return ai
     }
   }
 
@@ -225,7 +239,7 @@ public enum BorrowingInstruction : CustomStringConvertible, Hashable {
         return nil
       }
       return mdi
-    case .beginBorrow, .storeBorrow, .beginApply, .partialApply, .startAsyncLet:
+    case .beginBorrow, .storeBorrow, .beginApply, .tryBeginApply, .partialApply, .startAsyncLet, .borrowAccessor:
       return nil
     }
   }
@@ -233,7 +247,7 @@ public enum BorrowingInstruction : CustomStringConvertible, Hashable {
   /// If this is valid, then visitScopeEndingOperands succeeds.
   public var scopedValue: Value? {
     switch self {
-    case .beginBorrow, .storeBorrow:
+    case .beginBorrow, .storeBorrow, .borrowAccessor:
       return instruction as! SingleValueInstruction
     case let .borrowedFrom(bfi):
       let phi = bfi.borrowedPhi
@@ -243,6 +257,8 @@ public enum BorrowingInstruction : CustomStringConvertible, Hashable {
       return phi.value
     case .beginApply(let bai):
       return bai.token
+    case .tryBeginApply(let tbai):
+      return tbai.token
     case .partialApply(let pai):
       // We currently assume that closure lifetimes are always complete (destroyed on all paths).
       return pai
@@ -278,10 +294,14 @@ public enum BorrowingInstruction : CustomStringConvertible, Hashable {
       return visitEndBorrows(value: val, context, visitor)
     case .borrowedFrom:
       return visitEndBorrows(value: val, context, visitor)
-    case .beginApply:
+    case .beginApply, .tryBeginApply:
       return val.uses.walk { return visitor($0) }
     case .partialApply:
       // We currently assume that closure lifetimes are always complete (destroyed on all paths).
+      //
+      // FIXME: This doesn't match PartialApplyInst::visitOnStackLifetimeEnds in C++, which also follows the closure
+      // through move_value and into the closures that capture it. This walk stops at those uses instead, so it can
+      // end the borrow scope too early.
       return visitOwnedDependent(value: val, context, visitor)
     case .markDependence:
       return visitOwnedDependent(value: val, context, visitor)
@@ -293,6 +313,9 @@ public enum BorrowingInstruction : CustomStringConvertible, Hashable {
         }
         return .continueWalk
       }
+    case .borrowAccessor:
+      // end_borrow, return_borrow, or a reborrow.
+      return val.uses.endingLifetime.walk { visitor($0) }
     }
   }
 }
@@ -328,7 +351,8 @@ extension BorrowingInstruction {
 }
 
 /// A value that introduces a borrow scope:
-/// begin_borrow, load_borrow, reborrow, guaranteed function argument, begin_apply, unchecked_ownership_conversion.
+/// begin_borrow, load_borrow, reborrow, guaranteed function argument, begin_apply, unchecked_ownership_conversion,
+/// guaranteed result of a borrow accessor.
 ///
 /// If the value introduces a local scope, then that scope is
 /// terminated by scope ending operands. Function arguments do not
@@ -338,13 +362,19 @@ extension BorrowingInstruction {
 /// one of the yielded values. In any case, the scope ending operands
 /// are on the end_apply or abort_apply instructions that use the
 /// token.
+///
+/// The guaranteed result of a borrow accessor is a nested borrow of a
+/// @guaranteed self, like begin_borrow, or a borrow of the memory location
+/// of an @in_guaranteed self, like load_borrow.
 public enum BeginBorrowValue {
   case beginBorrow(BeginBorrowInst)
   case loadBorrow(LoadBorrowInst)
+  case dereferenceBorrow(DereferenceBorrowInst)
   case beginApply(Value)
   case uncheckOwnershipConversion(UncheckedOwnershipConversionInst)
   case functionArgument(FunctionArgument)
   case reborrow(Phi)
+  case borrowAccessor(ApplyInst)
 
   public init?(_ value: Value) {
     switch value {
@@ -352,6 +382,10 @@ public enum BeginBorrowValue {
       self = .beginBorrow(bbi)
     case let lbi as LoadBorrowInst:
       self = .loadBorrow(lbi)
+    case let dbi as DereferenceBorrowInst:
+      self = .dereferenceBorrow(dbi)
+    case let ai as ApplyInst where ai.ownership == .guaranteed:
+      self = .borrowAccessor(ai)
     case let uoci as UncheckedOwnershipConversionInst where uoci.ownership == .guaranteed:
       self = .uncheckOwnershipConversion(uoci)
     case let arg as FunctionArgument where arg.ownership == .guaranteed:
@@ -359,7 +393,7 @@ public enum BeginBorrowValue {
     case let arg as Argument where arg.isReborrow:
       self = .reborrow(Phi(arg)!)
     default:
-      if value.definingInstruction is BeginApplyInst {
+      if value.coroutineApplySite != nil {
         self = .beginApply(value)
         break
       }
@@ -371,18 +405,23 @@ public enum BeginBorrowValue {
     switch self {
     case .beginBorrow(let bbi): return bbi
     case .loadBorrow(let lbi): return lbi
+    case .dereferenceBorrow(let dbi): return dbi
     case .beginApply(let v): return v
     case .uncheckOwnershipConversion(let uoci): return uoci
     case .functionArgument(let arg): return arg
     case .reborrow(let phi): return phi.value
+    case .borrowAccessor(let ai): return ai
     }
   }
 
   public init?(using operand: Operand) {
     switch operand.instruction {
-    case is BeginBorrowInst, is LoadBorrowInst:
-      let inst = operand.instruction as! SingleValueInstruction
-      self = BeginBorrowValue(inst)!
+    case let bbi as BeginBorrowInst:
+      self = .beginBorrow(bbi)
+    case let lbi as LoadBorrowInst:
+      self = .loadBorrow(lbi)
+    case let dbi as DereferenceBorrowInst:
+      self = .dereferenceBorrow(dbi)
     case is BranchInst:
       guard let phi = Phi(using: operand) else {
         return nil
@@ -405,6 +444,10 @@ public enum BeginBorrowValue {
       self.init(borrowedFrom.borrowedPhi.value)
     case let .beginApply(beginApply):
       self.init(beginApply.token)
+    case let .borrowAccessor(apply):
+      self.init(apply)
+    case let .tryBeginApply(tryBeginApply):
+      self.init(tryBeginApply.token)
     case .storeBorrow, .partialApply, .markDependence, .startAsyncLet:
       return nil
     }
@@ -412,7 +455,8 @@ public enum BeginBorrowValue {
 
   public var hasLocalScope: Bool {
     switch self {
-    case .beginBorrow, .loadBorrow, .beginApply, .reborrow, .uncheckOwnershipConversion:
+    case .beginBorrow, .loadBorrow, .dereferenceBorrow, .beginApply, .reborrow, .uncheckOwnershipConversion,
+         .borrowAccessor:
       return true
     case .functionArgument:
       return false
@@ -420,7 +464,7 @@ public enum BeginBorrowValue {
   }
 
   // Return the value borrowed by begin_borrow or address borrowed by
-  // load_borrow.
+  // load_borrow. For a borrow accessor, return the self value or address.
   //
   // Return nil for begin_apply and reborrow, which need special handling.
   public var baseOperand: Operand? {
@@ -428,7 +472,11 @@ public enum BeginBorrowValue {
     case let .beginBorrow(beginBorrow):
       return beginBorrow.operand
     case let .loadBorrow(loadBorrow):
-      return loadBorrow.operand
+      return loadBorrow.addressOperand
+    case let .dereferenceBorrow(derefBorrow):
+      return derefBorrow.operand
+    case let .borrowAccessor(apply):
+      return apply.selfArgumentOperand
     case .beginApply, .functionArgument, .reborrow, .uncheckOwnershipConversion:
       return nil
     }
@@ -439,8 +487,7 @@ public enum BeginBorrowValue {
   public var scopeEndingOperands: LazyFilterSequence<UseList> {
     switch self {
     case let .beginApply(value):
-      return (value.definingInstruction
-                as! BeginApplyInst).token.uses.endingLifetime
+      return value.coroutineApplySite!.token.uses.endingLifetime
     case let .reborrow(phi):
       return phi.value.lookThroughBorrowedFromUser.uses.endingLifetime
     default:
@@ -497,7 +544,12 @@ public final class EnclosingValueIterator : IteratorProtocol {
       case let .beginBorrow(bbi):
         // Gather the outer enclosing borrow scope.
         worklist.pushIfNotVisited(bbi.borrowedValue)
-      case .loadBorrow, .beginApply, .functionArgument, .uncheckOwnershipConversion:
+      case let .borrowAccessor(apply):
+        // Gather the outer enclosing borrow scope of a @guaranteed self.
+        if let selfOperand = apply.selfObjectOfGuaranteedBorrowAccessorResult {
+          worklist.pushIfNotVisited(selfOperand.value)
+        }
+      case .loadBorrow, .dereferenceBorrow, .beginApply, .functionArgument, .uncheckOwnershipConversion:
         // There is no enclosing value on this path.
         break
       case .reborrow(let phi):
@@ -535,9 +587,6 @@ public final class EnclosingValueIterator : IteratorProtocol {
           // Recurse through guaranteed forwarding non-phi instructions.
           let ops = forwardingInst.forwardedOperands
           worklist.pushIfNotVisited(contentsOf: ops.values)
-        } else if value.isGuaranteedApplyResult {
-          let selfArgument = (value as! ApplyInst).arguments.last!
-          worklist.pushIfNotVisited(selfArgument)
         } else {
           fatalError("cannot get borrow introducers for unknown guaranteed value")
         }
@@ -631,7 +680,7 @@ extension Value {
     guard apply.singleDirectResult != nil else {
       return false
     }
-    return apply.functionConvention.results[0].convention == .guaranteed
+    return apply.hasGuaranteedResult
   }
 }
 
@@ -663,10 +712,19 @@ public func gatherEnclosingValuesFromPredecessors(
   for predecessor in phi.predecessors {
     let incomingOperand = phi.incomingOperand(inPredecessor: predecessor)
 
-    for predEV in incomingOperand.value.getEnclosingValues(context) {
-      let ev = predecessor.getEnclosingValueInSuccessor(ofIncoming: predEV)
-      if alreadyAdded.insert(ev) {
-        enclosingValues.push(ev)
+    if phi.isReborrow {
+      for predEV in incomingOperand.value.getEnclosingValues(context) {
+        let ev = predecessor.getEnclosingValueInSuccessor(ofIncoming: predEV)
+        if alreadyAdded.insert(ev) {
+          enclosingValues.push(ev)
+        }
+      }
+    } else {
+      for predEV in incomingOperand.value.getBorrowIntroducers(context) {
+        let ev = predecessor.getEnclosingValueInSuccessor(ofIncoming: predEV.value)
+        if alreadyAdded.insert(ev) {
+          enclosingValues.push(ev)
+        }
       }
     }
   }

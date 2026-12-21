@@ -1,4 +1,5 @@
-// RUN: %target-typecheck-verify-swift -D CONDITION_1
+// RUN: %target-swift-frontend -emit-module -o %t/A.swiftmodule %S/../Inputs/empty.swift -user-module-version 1.0
+// RUN: %target-typecheck-verify-swift -I %t/ -D CONDITION_1
 
 postfix operator ++
 postfix func ++ (_: Int) -> Int { 0 }
@@ -42,15 +43,15 @@ func testInvalidContent(baseExpr: MyStruct, otherExpr: Int) {
 
   baseExpr      // expected-warning {{expression of type 'MyStruct' is unused}}
 #if CONDITION_1
-    + otherExpr // expected-error {{unary operator cannot be separated from its operand}}
-                // expected-warning@-1 {{result of operator '+' is unused}}
+    + otherExpr // expected-cparser-error {{unary operator cannot be separated from its operand}} expected-astgen-error {{unexpected code '+ otherExpr' in conditional compilation clause}}
+                // expected-cparser-warning@-1 {{result of operator '+' is unused}}
 #endif
 
   baseExpr
 #if CONDITION_1
     .methodOne() // expected-warning {{result of call to 'methodOne()' is unused}}
 
-  print("debug") // expected-error {{unexpected tokens in '#if' expression body}}
+  print("debug") // expected-cparser-error {{unexpected tokens in '#if' expression body}} expected-astgen-error {{unexpected code 'print("debug")' in conditional compilation block}}
 #endif
 }
 
@@ -66,7 +67,7 @@ func testExprKind(baseExpr: MyStruct, idx: Int) {
 
   baseExpr
 #if CONDITION_1
-  .methodOne() + 12 // expected-error {{unexpected tokens in '#if' expression body}}
+  .methodOne() + 12 // expected-cparser-error {{unexpected tokens in '#if' expression body}} expected-astgen-error {{unexpected code '+ 12' in conditional compilation block}}
                     // expected-warning@-1 {{result of call to 'methodOne()' is unused}}
 #endif
 }
@@ -83,7 +84,7 @@ func emptyElse(baseExpr: MyStruct) {
 #if CONDITION_1
     .methodOne() // expected-warning {{result of call to 'methodOne()' is unused}}
 #elseif CONDITION_2
-  return         // expected-error {{unexpected tokens in '#if' expression body}}
+  return         // expected-cparser-error {{unexpected tokens in '#if' expression body}} expected-astgen-error {{unexpected 'return' keyword in conditional compilation block}}
 #endif
 }
 
@@ -142,24 +143,28 @@ func canImportVersioned() {
 #if canImport(A, _version: 2.2.2.2)
   let a = 1
 #endif
-  
-#if canImport(A, _version: 2.2.2.2.2) // expected-warning {{trailing components of version '2.2.2.2' are ignored}}
+
+#if canImport(A, _version: 2.2.2.2.2)
   let a = 1
 #endif
 
-#if canImport(A, _underlyingVersion: 4)
+#if canImport(A, _version: 2.2.2.2.2.2) // expected-warning {{trailing components of version '2.2.2.2.2' are ignored}}
   let a = 1
 #endif
 
-#if canImport(A, _underlyingVersion: 2.200)
+#if canImport(B, _underlyingVersion: 4) // TODO(ParserValidation): expected-warning *{{cannot find module 'B' for canImport check; the directive will evaluate to false}}
+  let a = 1
+#endif
+
+#if canImport(B, _underlyingVersion: 2.200) // TODO(ParserValidation): expected-warning *{{cannot find module 'B' for canImport check; the directive will evaluate to false}}
   let a = 1
 #endif
   
-#if canImport(A, _underlyingVersion: 2.200.1)
+#if canImport(B, _underlyingVersion: 2.200.1) // TODO(ParserValidation): expected-warning *{{cannot find module 'B' for canImport check; the directive will evaluate to false}}
   let a = 1
 #endif
   
-#if canImport(A, _underlyingVersion: 2.200.1.3)
+#if canImport(B, _underlyingVersion: 2.200.1.3) // TODO(ParserValidation): expected-warning *{{cannot find module 'B' for canImport check; the directive will evaluate to false}}
   let a = 1
 #endif
 
@@ -180,8 +185,8 @@ func canImportVersioned() {
   let a = 1
 #endif
   
-// expected-error@+1{{'canImport' version check has invalid version ''}}
-#if canImport(A, _version:) // expected-error {{expected expression in list of expressions}}
+// expected-cparser-error@+1{{'canImport' version check has invalid version ''}}
+#if canImport(A, _version:) // expected-cparser-error {{expected expression in list of expressions}} expected-astgen-error {{expected value in function call}}
   let a = 1
 #endif
 

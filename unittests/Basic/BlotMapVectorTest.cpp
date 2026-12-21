@@ -236,7 +236,6 @@ void CtorTesterSet::dumpLiveTesters() const {
   for (auto *Tester : Constructed) {
     if (Tester->isIgnorableTester())
       continue;
-    llvm::SmallString<64> Hex;
     std::string Addr = llvm::utohexstr(uintptr_t(Tester));
     llvm::errs() << "<Tester Addr:" << Addr << " Value:" << Tester->getValue()
                  << ">\n";

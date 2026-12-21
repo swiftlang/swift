@@ -86,3 +86,33 @@ bb2:
   dealloc_box [dead_end] %1
   unreachable
 }
+
+sil @throwingYieldInGuaranteedC : $@yield_once_2 @convention(thin) () -> (@yields @in_guaranteed C, @error any Error)
+
+// The live range of an @in_guaranteed yield of a try_begin_apply ends at its end_apply.
+//
+// CHECK-LABEL: testTryBeginApplyInGuaranteedYield: address_ownership_live_range
+// CHECK-NEXT: Address: [[Y:%[0-9]+]] = argument of bb1 : $*C
+// CHECK-NEXT: Base: yield - [[Y]] = argument of bb1 : $*C
+// CHECK-NEXT: Begin: [[LB:%[0-9]+]] = load_borrow [[Y]] : $*C
+// CHECK-NEXT: local: [[Y]] = argument of bb1 : $*C
+// CHECK-NEXT: begin: [[LB]] = load_borrow [[Y]] : $*C
+// CHECK-NEXT: ends: {{%[0-9]+}} = end_apply {{%[0-9]+}} as $()
+// CHECK-LABEL: testTryBeginApplyInGuaranteedYield: address_ownership_live_range
+sil [ossa] @testTryBeginApplyInGuaranteedYield : $@convention(thin) () -> @error any Error {
+bb0:
+  %0 = function_ref @throwingYieldInGuaranteedC : $@yield_once_2 @convention(thin) () -> (@yields @in_guaranteed C, @error any Error)
+  try_begin_apply %0() : $@yield_once_2 @convention(thin) () -> (@yields @in_guaranteed C, @error any Error), normal bb1, error bb2
+
+bb1(%yield : $*C, %token : @guaranteed $Builtin.SILToken, %alloc : $*Builtin.SILToken):
+  %load = load_borrow %yield
+  specify_test "address_ownership_live_range %yield %load"
+  end_borrow %load
+  end_apply %token as $()
+  dealloc_stack %alloc
+  %r = tuple ()
+  return %r
+
+bb2(%error : @owned $any Error):
+  throw %error
+}

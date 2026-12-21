@@ -1,3 +1,4 @@
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values %s
 // RUN: %target-swift-emit-silgen -Xllvm -sil-print-types %s | %FileCheck %s
 
 struct SimpleTest {
@@ -9,9 +10,11 @@ struct SimpleTest {
 // CHECK:         [[T0:%.*]] = struct_extract %0 : $SimpleTest, #SimpleTest.stored
 // CHECK-NEXT:    yield [[T0]] : $String, resume bb1, unwind bb2
 // CHECK:       bb1:
+// CHECK-NEXT: end_formal_scope
 // CHECK-NEXT:    [[RET:%.*]] = tuple ()
 // CHECK-NEXT:    return [[RET]] : $()
 // CHECK:       bb2:
+// CHECK-NEXT: end_formal_scope
 // CHECK-NEXT:    unwind
     _read {
       yield stored
@@ -30,6 +33,7 @@ struct SimpleTest {
 // CHECK-NEXT:    end_apply [[TOKEN]]
 // CHECK-NEXT:    end_borrow [[SELF_BORROW]]
 // CHECK-NEXT:    destroy_value [[SELF]]
+// CHECK-NEXT: end_formal_scope
 // CHECK-NEXT:    return [[RET]] : $String
   mutating func get() -> String {
     return readable
@@ -44,6 +48,7 @@ class GetterSynthesis {
 // CHECK-NEXT:    ([[VALUE:%.*]], [[TOKEN:%.*]]) = begin_apply [[READFN]](%0)
 // CHECK-NEXT:    [[RET:%.*]] = copy_value [[VALUE]] : $String
 // CHECK-NEXT:    end_apply [[TOKEN]]
+// CHECK-NEXT: end_formal_scope
 // CHECK-NEXT:    return [[RET]] : $String
     _read {
       yield stored
@@ -82,12 +87,14 @@ struct TupleReader {
 // CHECK:       bb1:
 // CHECK-NEXT:    end_apply [[SUBTOKEN]]
 // CHECK-NEXT:    destroy_value [[COMPUTE]] : $String
+// CHECK-NEXT: end_formal_scope
 // CHECK-NEXT:    [[T0:%.*]] = tuple ()
 // CHECK-NEXT:    return [[T0]] : $()
 // CHECK:       bb2:
 //   Should this be an abort_apply?
 // CHECK-NEXT:    end_apply [[SUBTOKEN]]
 // CHECK-NEXT:    destroy_value [[COMPUTE]] : $String
+// CHECK-NEXT: end_formal_scope
 // CHECK-NEXT:    unwind
 // CHECK-LABEL: } // end sil function '$s13read_accessor11TupleReaderV8readableSS_ytt_SSyttvr'
     _read {
@@ -206,3 +213,22 @@ class OverridableReader : GettableTitle {
 // CHECK-LABEL: sil shared [ossa] @$s13read_accessor17OverridableReaderC5titleSSvg
 // CHECK:       class_method %0 : $OverridableReader, #OverridableReader.title!read
 // CHECK-LABEL: // end sil function '$s13read_accessor17OverridableReaderC5titleSSvg'
+
+//   Yielding an element of a tuple parameter borrows a copy of the tuple, and
+//   the copy outlives the borrow.
+struct TupleParameterSubscript {
+  subscript(pair: (String, Int)) -> String {
+    _read { yield pair.0 }
+  }
+}
+// CHECK-LABEL: sil hidden [ossa] @$s13read_accessor23TupleParameterSubscriptVyS2S_Sit_tcir
+// CHECK:         [[BORROW:%.*]] = begin_borrow [[PAIR:%[0-9]+]] : $(String, Int)
+// CHECK-NEXT:    [[ELT:%.*]] = tuple_extract [[BORROW]] : $(String, Int), 0
+// CHECK-NEXT:    yield [[ELT]] : $String, resume [[RESUME:bb[0-9]+]], unwind [[UNWIND:bb[0-9]+]]
+// CHECK:       [[RESUME]]:
+// CHECK-NEXT:    end_borrow [[BORROW]]
+// CHECK-NEXT:    destroy_value [[PAIR]]
+// CHECK:       [[UNWIND]]:
+// CHECK-NEXT:    end_borrow [[BORROW]]
+// CHECK-NEXT:    destroy_value [[PAIR]]
+// CHECK-LABEL: // end sil function '$s13read_accessor23TupleParameterSubscriptVyS2S_Sit_tcir'

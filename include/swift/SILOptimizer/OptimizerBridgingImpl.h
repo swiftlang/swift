@@ -81,20 +81,43 @@ bool BridgedDeadEndBlocksAnalysis::isDeadEnd(BridgedBasicBlock block) const {
 //                      BridgedDomTree, BridgedPostDomTree
 //===----------------------------------------------------------------------===//
 
+inline llvm::DomTreeNodeBase<swift::SILBasicBlock> *getDomNode(BridgedBasicBlock block, swift::DominanceInfo *di) {
+  auto *node = di->getNode(block.unbridged());
+  ASSERT(node && "missing dominance node for block");
+  return node;
+}
+
 bool BridgedDomTree::dominates(BridgedBasicBlock dominating, BridgedBasicBlock dominated) const {
   return di->dominates(dominating.unbridged(), dominated.unbridged());
 }
 
-SwiftInt BridgedDomTree::getNumberOfChildren(BridgedBasicBlock bb) const {
-  return di->getNode(bb.unbridged())->getNumChildren();
-}
-
-BridgedBasicBlock BridgedDomTree::getChildAt(BridgedBasicBlock bb, SwiftInt index) const {
-  return {di->getNode(bb.unbridged())->begin()[index]->getBlock()};
+OptionalBridgedBasicBlock BridgedDomTree::getImmediateDominator(BridgedBasicBlock block) const {
+  if (auto *parentNode = getDomNode(block, di)->getIDom()) {
+    return {parentNode->getBlock()};
+  }
+  return {nullptr};
 }
 
 bool BridgedPostDomTree::postDominates(BridgedBasicBlock dominating, BridgedBasicBlock dominated) const {
   return pdi->dominates(dominating.unbridged(), dominated.unbridged());
+}
+
+BridgedDomChildrenIterator::BridgedDomChildrenIterator(BridgedDomTree tree,
+                                                       BridgedBasicBlock bb) {
+  this->node = *(getDomNode(bb, tree.di)->begin());
+}
+
+OptionalBridgedBasicBlock BridgedDomChildrenIterator::next() {
+  using DomTreeNodeBase = llvm::DomTreeNodeBase<swift::SILBasicBlock>;
+
+  auto node = static_cast<DomTreeNodeBase *>(this->node);
+  if (!node) {
+    return {nullptr};
+  }
+
+  this->node = *(++DomTreeNodeBase::iterator(node));
+
+  return {node->getBlock()};
 }
 
 //===----------------------------------------------------------------------===//
@@ -107,6 +130,14 @@ SwiftInt BridgedLoopTree::getTopLevelLoopCount() const {
 
 BridgedLoop BridgedLoopTree::getLoop(SwiftInt index) const {
   return {li->begin()[index]};
+}
+
+bool BridgedLoopTree::isInLoop(BridgedBasicBlock block) const {
+  return li->getLoopFor(block.unbridged()) != nullptr;
+}
+
+BridgedLoop BridgedLoopTree::getInnermostLoop(BridgedBasicBlock block) const {
+  return {li->getLoopFor(block.unbridged())};
 }
 
 BridgedBasicBlock BridgedLoopTree::splitEdge(BridgedBasicBlock bb, SwiftInt edgeIndex, BridgedDomTree domTree) const {
@@ -161,6 +192,10 @@ void BridgedPassContext::notifyDependencyOnBodyOf(BridgedFunction otherFunction)
   // Currently `otherFunction` is ignored. We could design a more accurate dependency system
   // in the pass manager, which considers the actual function. But it's probaboly not worth the effort.
   invocation->getPassManager()->setDependingOnCalleeBodies();
+}
+
+void BridgedPassContext::updateAnalysis() const {
+  invocation->updateAnalysis();
 }
 
 bool BridgedPassContext::hadError() const {
@@ -230,12 +265,17 @@ BridgedDiagnosticEngine BridgedPassContext::getDiagnosticEngine() const {
   return {&mod->getASTContext().Diags};
 }
 
-// SIL modifications
-
-bool BridgedPassContext::eliminateDeadAllocations(BridgedFunction f) const {
-  return swift::eliminateDeadAllocations(f.getFunction(),
-                                         this->getDomTree().di);
+bool BridgedPassContext::isWholeModule() const {
+  swift::SILModule *mod = invocation->getPassManager()->getModule();
+  return mod->isWholeModule();
 }
+
+BridgedDeclObj BridgedPassContext::getModuleDecl() const {
+  swift::SILModule *mod = invocation->getPassManager()->getModule();
+  return {mod->getSwiftModule()};
+}
+
+// SIL modifications
 
 OptionalBridgedFunction BridgedPassContext::getFirstFunctionInModule() const {
   swift::SILModule *mod = invocation->getPassManager()->getModule();
@@ -314,10 +354,33 @@ bool BridgedPassContext::getNeedFixStackNesting() const {
   return invocation->getNeedFixStackNesting();
 }
 
+bool BridgedPassContext::getNeedBreakInfiniteLoops() const {
+  return invocation->getFunction()->needBreakInfiniteLoops();
+}
+
+void BridgedPassContext::setNeedBreakInfiniteLoops(bool value) const {
+  invocation->getFunction()->setNeedBreakInfiniteLoops(value);
+}
+
+bool BridgedPassContext::getNeedCompleteLifetimes() const {
+  return invocation->getFunction()->needCompleteLifetimes();
+}
+
+void BridgedPassContext::setNeedCompleteLifetimes(bool value) const {
+  invocation->getFunction()->setNeedCompleteLifetimes(value);
+}
+
 bool BridgedPassContext::continueWithNextSubpassRun(OptionalBridgedInstruction inst) const {
   swift::SILPassManager *pm = invocation->getPassManager();
   return pm->continueWithNextSubpassRun(
       inst.unbridged(), invocation->getFunction(), invocation->getTransform());
+}
+
+bool BridgedPassContext::continueWithNextSubpassRun(OptionalBridgedValue value) const {
+  swift::SILPassManager *pm = invocation->getPassManager();
+  swift::SILValue silValue = value.getSILValue();
+  return pm->continueWithNextSubpassRun(
+      silValue, invocation->getFunction(), invocation->getTransform());
 }
 
 BridgedContext BridgedPassContext::initializeNestedPassContext(BridgedFunction newFunction) const {
@@ -351,6 +414,13 @@ bool BridgedPassContext::hasFeature(BridgedFeature feature) const {
   return mod->getASTContext().LangOpts.hasFeature(swift::Feature(feature));
 }
 
+bool BridgedPassContext::shouldRemoveCondFail(BridgedStringRef message, BridgedStringRef function) const {
+  if (invocation->getPassManager()->getModule()->getOptions().RemoveRuntimeAsserts)
+    return true;
+
+  return swift::shouldRemoveCondFail(message.unbridged(), function.unbridged());
+}
+
 bool BridgedPassContext::enableMoveInoutStackProtection() const {
   swift::SILModule *mod = invocation->getPassManager()->getModule();
   return mod->getOptions().EnableMoveInoutStackProtection;
@@ -379,11 +449,6 @@ bool BridgedPassContext::enableWMORequiredDiagnostics() const {
 bool BridgedPassContext::noAllocations() const {
   swift::SILModule *mod = invocation->getPassManager()->getModule();
   return mod->getOptions().NoAllocations;
-}
-
-bool BridgedPassContext::enableAddressDependencies() const {
-  swift::SILModule *mod = invocation->getPassManager()->getModule();
-  return mod->getOptions().EnableAddressDependencies;
 }
 
 static_assert((int)BridgedPassContext::AssertConfiguration::Debug == (int)swift::SILOptions::Debug);

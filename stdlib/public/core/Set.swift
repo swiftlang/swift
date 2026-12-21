@@ -2,7 +2,7 @@
 //
 // This source file is part of the Swift.org open source project
 //
-// Copyright (c) 2014 - 2018 Apple Inc. and the Swift project authors
+// Copyright (c) 2014 - 2026 Apple Inc. and the Swift project authors
 // Licensed under Apache License v2.0 with Runtime Library Exception
 //
 // See https://swift.org/LICENSE.txt for license information
@@ -211,6 +211,9 @@ extension Set: ExpressibleByArrayLiteral {
   ///     }
   ///     // Prints "Whatever it is, it's bound to be delicious!"
   ///
+  /// - Note: If the array literal contains duplicate elements, only the
+  ///   first occurrence is kept, and subsequent duplicates are ignored.
+  ///
   /// - Parameter elements: A variadic list of elements of the new set.
   @inlinable
   @inline(__always)
@@ -222,16 +225,10 @@ extension Set: ExpressibleByArrayLiteral {
     self.init(_nonEmptyArrayLiteral: elements)
   }
 
-  @_alwaysEmitIntoClient
+  @export(implementation)
   internal init(_nonEmptyArrayLiteral elements: [Element]) {
-    let native = _NativeSet<Element>(capacity: elements.count)
-    for element in elements {
-      let (bucket, found) = native.find(element)
-      if found {
-        // FIXME: Shouldn't this trap?
-        continue
-      }
-      unsafe native._unsafeInsertNew(element, at: bucket)
+    let native = elements.withUnsafeBufferPointer { buffer in
+      unsafe _NativeSet(buffer)
     }
     self.init(_native: native)
   }
@@ -297,13 +294,31 @@ extension Set {
   ///   and returns a Boolean value indicating whether the element should be
   ///   included in the returned set.
   /// - Returns: A set of the elements that `isIncluded` allows.
-  @inlinable
+  @export(implementation)
   @available(swift, introduced: 4.0)
-  public __consuming func filter(
-    _ isIncluded: (Element) throws -> Bool
-  ) rethrows -> Set {
-    return try Set(_native: _variant.filter(isIncluded))
+  public consuming func filter<E: Error>(
+    _ isIncluded: (Element) throws(E) -> Bool
+  ) throws(E) -> Set {
+    try Set(_native: _variant.filter(isIncluded))
   }
+
+#if !$Embedded
+  // ABI-only entrypoint for the rethrows version of filter, which has been
+  // superseded by the typed-throws version. Expressed as "throws", which is
+  // ABI-compatible with "rethrows".
+  @_spi(SwiftStdlibLegacyABI) @available(swift, obsoleted: 1)
+  @abi(
+    __consuming func filter(
+      _ isIncluded: (Element) throws -> Bool
+    ) throws -> Set
+  )
+  @usableFromInline
+  internal __consuming func __legacyABI_filter(
+    _ isIncluded: (Element) throws -> Bool
+  ) throws -> Set {
+    try filter(isIncluded)
+  }
+#endif // !$Embedded
 }
 
 extension Set: Collection {
@@ -605,7 +620,7 @@ extension Set: SetAlgebra {
 
   /// Removes all members from the set.
   ///
-  /// - Parameter keepingCapacity: If `true`, the set's buffer capacity is
+  /// - Parameter keepCapacity: If `true`, the set's buffer capacity is
   ///   preserved; if `false`, the underlying buffer is released. The
   ///   default is `false`.
   @inlinable
@@ -684,11 +699,22 @@ extension Set: SetAlgebra {
       // If this sequence is actually a `Set`, then we can quickly
       // adopt its storage and let COW handle uniquing only if necessary.
       self = s
-    } else {
-      self.init(minimumCapacity: sequence.underestimatedCount)
-      for item in sequence {
-        insert(item)
+      return
+    }
+    // Fast path: build directly from the buffer, avoiding the storage-
+    // uniqueness check performed on each `insert` and, when unspecialized,
+    // witness-table dispatch through the `Source` iterator.
+    let native: _NativeSet<Element>? =
+      sequence.withContiguousStorageIfAvailable { buffer in
+        unsafe _NativeSet(buffer)
       }
+    if let native {
+      self.init(_native: native)
+      return
+    }
+    self.init(minimumCapacity: sequence.underestimatedCount)
+    for item in sequence {
+      insert(item)
     }
   }
 
@@ -874,6 +900,11 @@ extension Set: SetAlgebra {
   @inlinable
   public mutating func formUnion<S: Sequence>(_ other: __owned S)
   where S.Element == Element {
+    // Fast path: insert directly from the buffer like `init(_:)` does.
+    let done: Void? = other.withContiguousStorageIfAvailable { buffer in
+      unsafe _variant.formUnion(buffer)
+    }
+    if done != nil { return }
     for item in other {
       insert(item)
     }
@@ -1691,7 +1722,7 @@ extension Set {
   /// with `==`, but not all equal sets are considered identical.
   ///
   /// - Complexity: O(1)
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public func isTriviallyIdentical(to other: Self) -> Bool {
 #if _runtime(_ObjC)
     if

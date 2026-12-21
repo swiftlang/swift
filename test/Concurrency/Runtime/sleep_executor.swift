@@ -1,5 +1,5 @@
 // RUN: %target-run-simple-swift(%import-libdispatch -parse-as-library)
-// RUN: %target-run-simple-swift(%import-libdispatch -parse-as-library -swift-version 5 -strict-concurrency=complete -enable-upcoming-feature NonisolatedNonsendingByDefault)
+// RUN: %target-run-simple-swift(%import-libdispatch -parse-as-library -strict-concurrency=complete -enable-upcoming-feature NonisolatedNonsendingByDefault)
 // REQUIRES: swift_feature_NonisolatedNonsendingByDefault
 
 // REQUIRES: concurrency
@@ -14,6 +14,7 @@
 
 import Dispatch
 import StdlibUnittest
+@_spi(ExperimentalScheduling) import _Concurrency
 
 @available(SwiftStdlib 6.3, *)
 actor MyActor {

@@ -2,7 +2,7 @@
 //
 // This source file is part of the Swift.org open source project
 //
-// Copyright (c) 2014 - 2025 Apple Inc. and the Swift project authors
+// Copyright (c) 2014 - 2026 Apple Inc. and the Swift project authors
 // Licensed under Apache License v2.0 with Runtime Library Exception
 //
 // See https://swift.org/LICENSE.txt for license information
@@ -22,9 +22,11 @@
 #include "TypeCheckAccess.h"
 #include "TypeCheckAvailability.h"
 #include "TypeCheckBitwise.h"
+#include "TypeCheckCOM.h"
 #include "TypeCheckConcurrency.h"
 #include "TypeCheckDistributed.h"
 #include "TypeCheckEffects.h"
+#include "TypeCheckFullyInhabited.h"
 #include "TypeCheckInvertible.h"
 #include "TypeCheckObjC.h"
 #include "TypeCheckUnsafe.h"
@@ -33,9 +35,12 @@
 #include "swift/AST/ASTMangler.h"
 #include "swift/AST/ASTPrinter.h"
 #include "swift/AST/AccessScope.h"
+#include "swift/AST/CArrayProjection.h"
 #include "swift/AST/ClangModuleLoader.h"
+#include "swift/AST/ConcreteDeclRef.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/Decl.h"
+#include "swift/AST/DiagnosticsSema.h"
 #include "swift/AST/DistributedDecl.h"
 #include "swift/AST/Effects.h"
 #include "swift/AST/ExistentialLayout.h"
@@ -49,9 +54,9 @@
 #include "swift/AST/PrettyStackTrace.h"
 #include "swift/AST/ProtocolConformance.h"
 #include "swift/AST/RequirementMatch.h"
+#include "swift/AST/Type.h"
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/AST/TypeDeclFinder.h"
-#include "swift/AST/TypeMatcher.h"
 #include "swift/AST/TypeWalker.h"
 #include "swift/AST/UnsafeUse.h"
 #include "swift/Basic/Assertions.h"
@@ -63,11 +68,11 @@
 #include "swift/Sema/IDETypeChecking.h"
 #include "swift/Sema/PreparedOverload.h"
 #include "swift/Serialization/SerializedModuleLoader.h"
+#include "clang/AST/DeclCXX.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/ErrorHandling.h"
-#include "llvm/Support/SaveAndRestore.h"
 
 #define DEBUG_TYPE "Protocol conformance checking"
 #include "llvm/Support/Debug.h"
@@ -114,8 +119,14 @@ getTypesToCompare(ValueDecl *reqt, Type reqtType, bool reqtTypeIsIUO,
     // function type not in a parameter is, more or less, implicitly @escaping.
     // For Sendable, we want to behave as though it was not necessary because
     // function types that aren't in a parameter can be Sendable or not.
+    // For execution semantics, we want to behave as though it was necessary,
+    // just like noescape, because a plain function type can always satisfy an
+    // at-most-once requirement, but an at-most-once function type can't
+    // satisfy a plain one.
     // FIXME: Should we check for a Sendable bound on the requirement type?
-    bool inRequirement = (adjustment != TypeAdjustment::NoescapeToEscaping);
+    bool inRequirement =
+        (adjustment != TypeAdjustment::NoescapeToEscaping &&
+         adjustment != TypeAdjustment::ExecutionSemanticsToPlain);
     Type adjustedReqtType =
       adjustInferredAssociatedType(adjustment, reqtType, inRequirement);
 
@@ -139,6 +150,32 @@ getTypesToCompare(ValueDecl *reqt, Type reqtType, bool reqtTypeIsIUO,
 
   applyAdjustment(TypeAdjustment::NoescapeToEscaping);
   applyAdjustment(TypeAdjustment::NonsendableToSendable);
+  applyAdjustment(TypeAdjustment::ExecutionSemanticsToPlain);
+
+  // When both sides have execution semantics, the witness can still differ
+  // from the requirement in the same ways that are allowed by function
+  // conversion rules.
+  if (auto *reqtFnType = reqtType->getAs<FunctionType>()) {
+    if (auto *witnessFnType = witnessType->getAs<FunctionType>()) {
+      auto reqtSemantics = reqtFnType->getExecutionSemantics();
+      auto witnessSemantics = witnessFnType->getExecutionSemantics();
+      if (reqtSemantics && witnessSemantics &&
+          reqtSemantics != witnessSemantics) {
+        switch (variance) {
+        case VarianceKind::None:
+          break;
+        case VarianceKind::Covariant:
+          if (canConvertExecutionSemantics(witnessSemantics, reqtSemantics))
+            reqtType = reqtFnType->withExecutionSemantics(witnessSemantics);
+          break;
+        case VarianceKind::Contravariant:
+          if (canConvertExecutionSemantics(reqtSemantics, witnessSemantics))
+            witnessType = witnessFnType->withExecutionSemantics(reqtSemantics);
+          break;
+        }
+      }
+    }
+  }
 
   // For @objc protocols, deal with differences in the optionality.
   // FIXME: It probably makes sense to extend this to non-@objc
@@ -199,6 +236,18 @@ getTypesToCompare(ValueDecl *reqt, Type reqtType, bool reqtTypeIsIUO,
   }
 
   return std::make_tuple(reqtType, witnessType, optAdjustment);
+}
+
+static bool haveMatchingOptionalObjectTypes(Type reqtType, Type witnessType) {
+  Type reqtObjectType = reqtType->getOptionalObjectType();
+  if (!reqtObjectType)
+    return false;
+
+  Type witnessObjectType = witnessType->getOptionalObjectType();
+  if (!witnessObjectType)
+    return false;
+
+  return reqtObjectType->isEqual(witnessObjectType);
 }
 
 /// Check that the Objective-C method(s) provided by the witness have
@@ -288,6 +337,14 @@ static ValueDecl *getStandinForAccessor(AbstractStorageDecl *witness,
       return addressor;
     break;
 
+  case AccessorKind::Borrow:
+    // TODO: Should we return unsafe addressor's location?
+    break;
+
+  case AccessorKind::Mutate:
+    // TODO: Should we return unsafe addressor's location?
+    break;
+
 #define OPAQUE_ACCESSOR(ID, KEYWORD)
 #define ACCESSOR(ID, KEYWORD) case AccessorKind::ID:
 #include "swift/AST/AccessorKinds.def"
@@ -296,6 +353,30 @@ static ValueDecl *getStandinForAccessor(AbstractStorageDecl *witness,
 
   // Otherwise, just diagnose starting at the storage declaration itself.
   return witness;
+}
+
+static GenericSignature maybeAddDifferentiableFromContext(DeclContext *dc,
+                                                          GenericSignature derivativeGenSig) {
+  auto conformanceGenSig = dc->getGenericSignatureOfContext();
+  if (!conformanceGenSig)
+    return derivativeGenSig;
+
+  // The protocol conditional conformance itself might bring some T :
+  // Differentiable conformances. Add them the the derivative generic signature.
+  SmallVector<Requirement, 4> diffRequirements;
+  llvm::copy_if(conformanceGenSig.getRequirements(),
+                std::back_inserter(diffRequirements),
+                [](const Requirement &requirement) {
+                  if (requirement.getKind() != RequirementKind::Conformance)
+                    return false;
+
+                  auto protoKind = requirement.getProtocolDecl()->getKnownProtocolKind();
+                  return protoKind && *protoKind == KnownProtocolKind::Differentiable;
+                });
+
+  return buildGenericSignature(dc->getASTContext(), derivativeGenSig, {},
+                               std::move(diffRequirements),
+                               ExpandDefaults);
 }
 
 /// Given a witness, a requirement, and an existing `RequirementMatch` result,
@@ -429,6 +510,9 @@ matchWitnessDifferentiableAttr(DeclContext *dc, ValueDecl *req,
         auto derivativeGenSig = witnessAFD->getGenericSignature();
         if (supersetConfig)
           derivativeGenSig = supersetConfig->derivativeGenericSignature;
+
+        derivativeGenSig = maybeAddDifferentiableFromContext(dc, derivativeGenSig);
+
         // Use source location of the witness declaration as the source location
         // of the implicit `@differentiable` attribute.
         auto *newAttr = DifferentiableAttr::create(
@@ -485,6 +569,56 @@ matchWitnessDifferentiableAttr(DeclContext *dc, ValueDecl *req,
       }
     }
   }
+}
+
+static std::optional<RequirementMatch>
+checkWitnessAccessor(AbstractStorageDecl *witness,
+                     AbstractStorageDecl *requirement) {
+  // Check that the static-ness matches.
+  if (requirement->isStatic() != witness->isStatic())
+    return RequirementMatch(witness, MatchKind::StaticNonStaticConflict);
+
+  // Check that the compile-time constness matches.
+  if (requirement->isCompileTimeLiteral() && !witness->isCompileTimeLiteral()) {
+    return RequirementMatch(witness, MatchKind::CompileTimeLiteralConflict);
+  }
+
+  // If the requirement is settable and the witness is not, reject it.
+  if (requirement->isSettable(requirement->getDeclContext()) &&
+      !witness->isSettable(witness->getDeclContext()))
+    return RequirementMatch(witness, MatchKind::SettableConflict);
+
+  // Validate that the 'mutating' bit lines up for getters and setters.
+  if (!requirement->isGetterMutating() && witness->isGetterMutating())
+    return RequirementMatch(getStandinForAccessor(witness, AccessorKind::Get),
+                            MatchKind::MutatingConflict);
+
+  if (requirement->isSettable(requirement->getDeclContext())) {
+    if (!requirement->isSetterMutating() && witness->isSetterMutating())
+      return RequirementMatch(getStandinForAccessor(witness, AccessorKind::Set),
+                              MatchKind::MutatingConflict);
+  }
+
+  // Check borrow/mutate requirement is witnessed by stored property or
+  // borrow/mutate accessor.
+  bool hasBorrow = requirement->getAccessor(AccessorKind::Borrow);
+  bool hasMutate = requirement->getAccessor(AccessorKind::Mutate);
+  if (hasBorrow) {
+    if (!witness->hasStorage() && !witness->getAccessor(AccessorKind::Borrow)) {
+      return RequirementMatch(witness, MatchKind::BorrowMutateConflict);
+    }
+  }
+  if (hasMutate) {
+    if (!witness->hasStorage() && !witness->getAccessor(AccessorKind::Mutate)) {
+      return RequirementMatch(witness, MatchKind::BorrowMutateConflict);
+    }
+  }
+  if (hasBorrow || hasMutate) {
+    if (!witness->getDeclContext()->getAsDecl()->canSupportBorrowAccessors()) {
+      return RequirementMatch(witness, MatchKind::BorrowMutateConflict);
+    }
+  }
+  return std::nullopt;
 }
 
 /// A property or subscript witness must have the same or fewer
@@ -618,29 +752,8 @@ matchWitnessStructureImpl(ValueDecl *req, ValueDecl *witness,
   } else if (auto *witnessASD = dyn_cast<AbstractStorageDecl>(witness)) {
     auto *reqASD = cast<AbstractStorageDecl>(req);
 
-    // Check that the static-ness matches.
-    if (reqASD->isStatic() != witnessASD->isStatic())
-      return RequirementMatch(witness, MatchKind::StaticNonStaticConflict);
-
-    // Check that the compile-time constness matches.
-    if (reqASD->isCompileTimeLiteral() && !witnessASD->isCompileTimeLiteral()) {
-      return RequirementMatch(witness, MatchKind::CompileTimeLiteralConflict);
-    }
-
-    // If the requirement is settable and the witness is not, reject it.
-    if (reqASD->isSettable(req->getDeclContext()) &&
-        !witnessASD->isSettable(witness->getDeclContext()))
-      return RequirementMatch(witness, MatchKind::SettableConflict);
-
-    // Validate that the 'mutating' bit lines up for getters and setters.
-    if (!reqASD->isGetterMutating() && witnessASD->isGetterMutating())
-      return RequirementMatch(getStandinForAccessor(witnessASD, AccessorKind::Get),
-                              MatchKind::MutatingConflict);
-
-    if (reqASD->isSettable(req->getDeclContext())) {
-      if (!reqASD->isSetterMutating() && witnessASD->isSetterMutating())
-        return RequirementMatch(getStandinForAccessor(witnessASD, AccessorKind::Set),
-                                MatchKind::MutatingConflict);
+    if (auto problem = checkWitnessAccessor(witnessASD, reqASD)) {
+      return problem.value();
     }
 
     // Check for async mismatches.
@@ -699,12 +812,15 @@ bool swift::TypeChecker::witnessStructureMatches(ValueDecl *req,
       == std::nullopt;
 }
 
+static PossibleEffects getEffects(ValueDecl *value);
+
 RequirementMatch swift::matchWitness(
     DeclContext *dc, ValueDecl *req, ValueDecl *witness,
-    llvm::function_ref<
-        std::tuple<std::optional<RequirementMatch>, Type, Type, Type, Type>(void)>
-        setup,
+    llvm::function_ref<MatchWitnessTypes(void)> setup,
     llvm::function_ref<std::optional<RequirementMatch>(Type, Type)> matchTypes,
+    llvm::function_ref<std::optional<RequirementMatch>(
+        const LifetimeDependentInterface &, const LifetimeDependentInterface &)>
+        matchLifetimes,
     llvm::function_ref<RequirementMatch(bool, ArrayRef<OptionalAdjustment>)>
         finalize) {
   bool decomposeFunctionType = false;
@@ -719,11 +835,11 @@ RequirementMatch swift::matchWitness(
   // in the process.
   Type reqType, witnessType, reqThrownError, witnessThrownError;
   {
-    std::optional<RequirementMatch> result;
-    std::tie(result, reqType, witnessType, reqThrownError, witnessThrownError) = setup();
-    if (result) {
-      return std::move(result.value());
-    }
+    auto types = setup();
+    reqType = types.requirement;
+    witnessType = types.witness;
+    reqThrownError = types.requirementThrows;
+    witnessThrownError = types.witnessThrows;
   }
 
   SmallVector<OptionalAdjustment, 2> optionalAdjustments;
@@ -752,13 +868,20 @@ RequirementMatch swift::matchWitness(
 
       if (!req->isObjC() &&
           !isa_and_nonnull<clang::CXXMethodDecl>(witness->getClangDecl()) &&
-          reqTypeIsIUO != witnessTypeIsIUO)
+          reqTypeIsIUO != witnessTypeIsIUO) {
+        if (haveMatchingOptionalObjectTypes(std::get<0>(types),
+                                            std::get<1>(types)))
+          return RequirementMatch(
+              witness, MatchKind::ImplicitlyUnwrappedOptionalConflict,
+              witnessType);
+
         return RequirementMatch(witness, MatchKind::TypeConflict, witnessType);
+      }
 
       // If our requirement says that it has a sending result, then our witness
       // must also have a sending result since otherwise, in generic contexts,
       // we would be returning non-disconnected values as disconnected.
-      if (dc->getASTContext().isLanguageModeAtLeast(6)) {
+      if (dc->getASTContext().isLanguageModeAtLeast(LanguageMode::v6)) {
         if (reqFnType->hasExtInfo() && reqFnType->hasSendingResult() &&
             (!witnessFnType->hasExtInfo() || !witnessFnType->hasSendingResult()))
           return RequirementMatch(witness, MatchKind::TypeConflict, witnessType);
@@ -798,7 +921,7 @@ RequirementMatch swift::matchWitness(
 
       // If we have a requirement without sending and our witness expects a
       // sending parameter, error.
-      if (dc->getASTContext().isLanguageModeAtLeast(6)) {
+      if (dc->getASTContext().isLanguageModeAtLeast(LanguageMode::v6)) {
         if (!reqParams[i].getParameterFlags().isSending() &&
             witnessParams[i].getParameterFlags().isSending())
           return RequirementMatch(witness, MatchKind::TypeConflict, witnessType);
@@ -824,8 +947,18 @@ RequirementMatch swift::matchWitness(
           OptionalAdjustment(std::get<2>(types), i));
       }
 
-      if (!req->isObjC() && reqParamTypeIsIUO != witnessParamTypeIsIUO)
-        return RequirementMatch(witness, MatchKind::TypeConflict, witnessType);
+      if (!req->isObjC() && reqParamTypeIsIUO != witnessParamTypeIsIUO) {
+        if (!haveMatchingOptionalObjectTypes(std::get<0>(types),
+                                             std::get<1>(types)))
+          return RequirementMatch(witness, MatchKind::TypeConflict,
+                                  witnessType);
+
+        RequirementMatch match(witness,
+                               MatchKind::ImplicitlyUnwrappedOptionalConflict,
+                               witnessType);
+        match.IUOConflictParamIndex = i;
+        return match;
+      }
 
       if (auto result = matchTypes(std::get<0>(types), std::get<1>(types))) {
         return std::move(result.value());
@@ -843,6 +976,14 @@ RequirementMatch swift::matchWitness(
       if (!witnessFnType->getExtInfo().isAsync() &&
             (req->isObjC() && reqFnType->getExtInfo().isAsync())) {
         return RequirementMatch(witness, MatchKind::AsyncConflict);
+      }
+
+      // Check that lifetime dependencies match
+      // TODO: Also check scopes eventually.
+      if (auto result = matchLifetimes(
+              LifetimeDependentInterface::fromValueDecl(witness, witnessFnType),
+              LifetimeDependentInterface::fromValueDecl(req, reqFnType))) {
+        return std::move(result.value());
       }
 
       if (!reqThrownError) {
@@ -864,8 +1005,15 @@ RequirementMatch swift::matchWitness(
         OptionalAdjustment(std::get<2>(types)));
     }
 
-    if (!req->isObjC() && reqTypeIsIUO != witnessTypeIsIUO)
+    if (!req->isObjC() && reqTypeIsIUO != witnessTypeIsIUO) {
+      if (haveMatchingOptionalObjectTypes(std::get<0>(types),
+                                          std::get<1>(types)))
+        return RequirementMatch(witness,
+                                MatchKind::ImplicitlyUnwrappedOptionalConflict,
+                                witnessType);
+
       return RequirementMatch(witness, MatchKind::TypeConflict, witnessType);
+    }
 
     auto reqType = std::get<0>(types);
     auto witnessType = std::get<1>(types);
@@ -890,6 +1038,26 @@ RequirementMatch swift::matchWitness(
     }
   }
 
+  {
+    // The witness must have the same or fewer effects than the requirement.
+    auto reqEff = getEffects(req);
+    auto witnessEff = getEffects(witness);
+    if (auto invalidEffects = witnessEff - reqEff) {
+      for (auto kind : EffectKinds::all()) {
+        if (invalidEffects.contains(kind)) {
+          switch (kind) {
+          case EffectKind::Unsafe:
+            continue;  // This is diagnosed as a warning elsewhere.
+          case EffectKind::Throws:
+            return RequirementMatch(witness, MatchKind::ThrowsConflict);
+          case EffectKind::Async:
+            return RequirementMatch(witness, MatchKind::AsyncConflict);
+          }
+        }
+      }
+    }
+  }
+
   // Check the thrown error types. This includes 'any Error' and 'Never' for
   // untyped throws and non-throwing cases as well.
   if (reqThrownError && witnessThrownError) {
@@ -899,8 +1067,7 @@ RequirementMatch swift::matchWitness(
 
     Type reqThrownError = std::get<0>(thrownErrorTypes);
     Type witnessThrownError = std::get<1>(thrownErrorTypes);
-    switch (compareThrownErrorsForSubtyping(witnessThrownError, reqThrownError,
-                                            dc)) {
+    switch (compareThrownErrorsForSubtyping(witnessThrownError, reqThrownError)) {
     case ThrownErrorSubtyping::DropsThrows:
     case ThrownErrorSubtyping::Mismatch:
       return RequirementMatch(witness, MatchKind::ThrowsConflict);
@@ -939,7 +1106,11 @@ RequirementMatch swift::matchWitness(
 ///
 /// Note that this means RequirementEnvironmentCaches must not be shared across
 /// multiple protocols or conformances.
-static const RequirementEnvironment &getOrCreateRequirementEnvironment(
+///
+/// Returns nullptr if we failed to build the witness thunk signature, in
+/// which case we diagnosed an error, so the caller does not need to attempt
+/// a witness match.
+static const RequirementEnvironment *getOrCreateRequirementEnvironment(
     WitnessChecker::RequirementEnvironmentCache &reqEnvCache,
     DeclContext *dc, GenericSignature reqSig, ProtocolDecl *proto,
     ClassDecl *covariantSelf, RootProtocolConformance *conformance) {
@@ -947,11 +1118,23 @@ static const RequirementEnvironment &getOrCreateRequirementEnvironment(
                                                           covariantSelf);
   auto cacheIter = reqEnvCache.find(cacheKey);
   if (cacheIter == reqEnvCache.end()) {
+    // We don't store the error inside RequirementEnvironment itself, since
+    // we want RequirementEnvironment to remain a POD type.
+    std::optional<CompletionError> result;
     RequirementEnvironment reqEnv(dc, reqSig, proto, covariantSelf,
-                                  conformance);
+                                  conformance, &result);
     cacheIter = reqEnvCache.insert({cacheKey, std::move(reqEnv)}).first;
+
+    if (result) {
+      auto loc = dc->getInnermostDeclarationDeclContext()->getLoc();
+      if (loc.isInvalid())
+        result->reportFatal();
+
+      auto &ctx = dc->getASTContext();
+      result->diagnose(ctx, CompletionError::WitnessMatching, loc);
+    }
   }
-  return cacheIter->getSecond();
+  return &cacheIter->getSecond();
 }
 
 static std::optional<RequirementMatch>
@@ -1153,22 +1336,28 @@ swift::matchWitness(WitnessChecker::RequirementEnvironmentCache &reqEnvCache,
     }
   }
 
-  const RequirementEnvironment &reqEnvironment =
+  const RequirementEnvironment *reqEnvironment =
       getOrCreateRequirementEnvironment(reqEnvCache, dc, reqSig, proto,
                                         covariantSelf, conformance);
+  if (reqEnvironment == nullptr) {
+    // We already diagnosed something, so act as if the witness is invalid.
+    return RequirementMatch(witness, MatchKind::WitnessInvalid,
+                            witnessType, /*reqEnvironment=*/std::nullopt,
+                            /*optionalAdjustments*/ {});
 
-  auto reqSubMap = reqEnvironment.getRequirementToWitnessThunkSubs();
+  }
+  auto reqSubMap = reqEnvironment->getRequirementToWitnessThunkSubs();
 
   Type selfTy = proto->getSelfInterfaceType().subst(reqSubMap);
   if (selfTy->hasError()) {
     return RequirementMatch(witness, MatchKind::WitnessInvalid,
-                            witnessType, reqEnvironment,
+                            witnessType, *reqEnvironment,
                             /*optionalAdjustments*/ {});
   }
 
   // Set up the constraint system for matching.
   auto setup =
-      [&]() -> std::tuple<std::optional<RequirementMatch>, Type, Type, Type, Type> {
+      [&]() -> MatchWitnessTypes {
     // Construct a constraint system to use to solve the equality between
     // the required type and the witness type.
     cs.emplace(dc, ConstraintSystemFlags::AllowFixes);
@@ -1232,8 +1421,19 @@ swift::matchWitness(WitnessChecker::RequirementEnvironmentCache &reqEnvCache,
 
     Type witnessThrownError = openWitnessTypeInfo.thrownErrorTypeOnAccess;
 
-    return std::make_tuple(std::nullopt, reqType, openWitnessType,
-                           reqThrownError, witnessThrownError);
+    return MatchWitnessTypes{reqType, openWitnessType, reqThrownError,
+                             witnessThrownError};
+  };
+
+  // Attempt to add constraints to make the supplied function types match.
+  auto matchLifetimes = [&](const LifetimeDependentInterface &witnessInterface,
+                            const LifetimeDependentInterface &reqInterface)
+      -> std::optional<RequirementMatch> {
+    if (!cs->matchFunctionLifetimes(witnessInterface, reqInterface,
+                                    witnessLocator)) {
+      return RequirementMatch(witness, MatchKind::LifetimeConflict);
+    }
+    return std::nullopt;
   };
 
   // Match a type in the requirement to a type in the witness.
@@ -1260,7 +1460,7 @@ swift::matchWitness(WitnessChecker::RequirementEnvironmentCache &reqEnvCache,
     if (solution && conformance && solution->Fixes.size()) {
       for (auto fix : solution->Fixes) {
         if (auto result = findMissingGenericRequirementForSolutionFix(
-                *solution, fix, witness, conformance, reqEnvironment))
+                *solution, fix, witness, conformance, *reqEnvironment))
           return *result;
       }
     }
@@ -1314,7 +1514,7 @@ swift::matchWitness(WitnessChecker::RequirementEnvironmentCache &reqEnvCache,
     RequirementMatch result(witness,
                             matchKind,
                             witnessType,
-                            reqEnvironment,
+                            *reqEnvironment,
                             optionalAdjustments);
 
     // Compute the set of substitutions we'll need for the witness.
@@ -1326,7 +1526,8 @@ swift::matchWitness(WitnessChecker::RequirementEnvironmentCache &reqEnvCache,
     return result;
   };
 
-  return matchWitness(dc, req, witness, setup, matchTypes, finalize);
+  return matchWitness(dc, req, witness, setup, matchTypes, matchLifetimes,
+                      finalize);
 }
 
 bool
@@ -1406,7 +1607,7 @@ lookupValueWitnessesViaImplementsAttr(
   auto name = req->createNameRef();
   auto *nominal = DC->getSelfNominalTypeDecl();
 
-  NLOptions subOptions = (NL_ProtocolMembers | NL_IncludeAttributeImplements);
+  NLOptions subOptions = {NLFlags::ProtocolMembers, NLFlags::IncludeAttributeImplements};
 
   nominal->synthesizeSemanticMembersIfNeeded(name.getFullName());
 
@@ -1450,6 +1651,65 @@ static bool contextMayExpandOperator(
   return potentialExpansions.shouldExpandForName(operatorName);
 }
 
+enum class DefaultImplementationKind {
+  /// The witness is not a member of a protocol extension.
+  None,
+  /// The witness is a member of an unconstrained extension on the protocol that
+  /// defined the requirement and is located in the same module as that
+  /// protocol.
+  Inherited,
+  /// The witness is a member of a protocol extension located in a different
+  /// module than the protocol.
+  Retroactive,
+  /// The exact witness is not identified at compile time but is assumed to
+  /// exist at runtime. This kind of witness may be used for conformances in
+  /// .swiftinterface files under the assumption that a concrete witness was
+  /// known when building the module from source but cannot be found when
+  /// building the module from its interface. Supporting this case is necessary
+  /// because there are conformance checking holes that allow witnesses to
+  /// satisfy requirements even though the witness will not be visible to
+  /// clients of the .swiftinterface.
+  Opaque,
+};
+
+/// Returns the kind of default implementation that \p witness is for \p
+/// requirement. A witness is a "default implementation" when it is defined in a
+/// protocol extension, as opposed to being explicitly defined in the conforming
+/// type. Default implementations can come from protocol extensions in any
+/// module, not necessarily the module that defines the protocol or the
+/// conformance.
+static DefaultImplementationKind
+getDefaultImplementationKind(ValueDecl *witness, ValueDecl *requirement) {
+  // Check whether the requirement is self-witnessing and therefore "opaque".
+  if (witness == requirement)
+    return DefaultImplementationKind::Opaque;
+
+  // Check if the witness is a member of a protocol extension. If it isn't, then
+  // it's not a default implementation.
+  auto *extension = dyn_cast_or_null<ExtensionDecl>(witness->getDeclContext());
+  if (!extension)
+    return DefaultImplementationKind::None;
+
+  auto *witnessProto =
+      dyn_cast_or_null<ProtocolDecl>(extension->getSelfNominalTypeDecl());
+  if (!witnessProto)
+    return DefaultImplementationKind::None;
+
+  if (extension->isConstrainedExtension())
+    return DefaultImplementationKind::Retroactive;
+
+  // The witness is a default implementation. Check whether it is inherited.
+  auto *requirementProto = cast<ProtocolDecl>(requirement->getDeclContext());
+  if (witnessProto == requirementProto) {
+    auto witnessModule = witness->getModuleContextForNameLookup();
+    if (witnessModule->isSameModuleLookingThroughOverlays(
+            requirementProto->getModuleContextForNameLookup()))
+      return DefaultImplementationKind::Inherited;
+  }
+
+  return DefaultImplementationKind::Retroactive;
+}
+
 SmallVector<ValueDecl *, 4>
 swift::lookupValueWitnesses(DeclContext *DC, ValueDecl *req, bool *ignoringNames) {
   assert(!isa<AssociatedTypeDecl>(req) && "Not for lookup for type witnesses*");
@@ -1475,15 +1735,24 @@ swift::lookupValueWitnesses(DeclContext *DC, ValueDecl *req, bool *ignoringNames
       contextMayExpandOperator(DC, req->getName().getBaseName());
 
   if (doUnqualifiedLookup) {
-    auto lookup = TypeChecker::lookupUnqualified(DC->getModuleScopeContext(),
-                                                 reqBaseName, SourceLoc(),
-                                                 defaultUnqualifiedLookupOptions);
+    // Filter out operators that can't witness the requirement for the
+    // conforming type during lookup, which avoids computing shadowing across
+    // every visible overload of the operator. Protocol members can't be
+    // witnesses, but they can shadow other candidates, so they are only
+    // dropped after lookup.
+    auto selfTy = DC->getSelfInterfaceType();
+    auto lookup = TypeChecker::lookupUnqualified(
+        DC->getModuleScopeContext(), reqBaseName, SourceLoc(),
+        defaultUnqualifiedLookupOptions, [selfTy](ValueDecl *decl) {
+          if (isa<ProtocolDecl>(decl->getDeclContext()))
+            return true;
+          auto *func = dyn_cast<FuncDecl>(decl);
+          return func && swift::isMemberOperator(func, selfTy);
+        });
     for (auto candidate : lookup) {
       auto decl = candidate.getValueDecl();
-      if (!isa<ProtocolDecl>(decl->getDeclContext()) &&
-          swift::isMemberOperator(cast<FuncDecl>(decl), DC->getSelfInterfaceType())) {
+      if (!isa<ProtocolDecl>(decl->getDeclContext()))
         witnesses.push_back(decl);
-      }
     }
   }
 
@@ -1496,29 +1765,51 @@ swift::lookupValueWitnesses(DeclContext *DC, ValueDecl *req, bool *ignoringNames
     // to restate them in the resulting list, or else an otherwise valid
     // conformance will become ambiguous.
     const NLOptions options =
-        doUnqualifiedLookup ? NLOptions(0) : NL_ProtocolMembers;
+        (doUnqualifiedLookup ? NLOptions() : NLFlags::ProtocolMembers) |
+        NLFlags::IgnoreMissingImports;
+
+    auto getWitness = [req, DC](ValueDecl *witness) -> ValueDecl * {
+      // Protocol members can't be witnesses.
+      if (isa<ProtocolDecl>(witness->getDeclContext()))
+        return nullptr;
+
+      // Filter out results that would require an import to be visible.
+      if (shouldDiagnoseMissingImportForMember(witness, DC)) {
+        auto defaultImplKind = getDefaultImplementationKind(witness, req);
+        switch (defaultImplKind) {
+        case DefaultImplementationKind::None:
+        case DefaultImplementationKind::Retroactive:
+          return nullptr;
+        case DefaultImplementationKind::Opaque:
+        case DefaultImplementationKind::Inherited:
+          // Default implementations that are inherited don't have to be
+          // imported in order to witness a requirement.
+          break;
+        }
+      }
+
+      // Distributed thunk requirements are witnessed by distributed thunks.
+      auto func = dyn_cast<AbstractFunctionDecl>(req);
+      if (func && func->isDistributedThunk()) {
+        if (auto candidate = dyn_cast<AbstractFunctionDecl>(witness)) {
+          if (auto thunk = candidate->getDistributedThunk())
+            return thunk;
+        }
+      }
+
+      return witness;
+    };
 
     SmallVector<ValueDecl *, 4> lookupResults;
     bool addedAny = false;
     DC->lookupQualified(nominal, reqName, nominal->getLoc(),
                         options, lookupResults);
     for (auto *decl : lookupResults) {
-      // a distributed thunk is the witness
-      if (!isa<ProtocolDecl>(decl->getDeclContext())) {
-        auto func = dyn_cast<AbstractFunctionDecl>(req);
-        if (func && func->isDistributedThunk()) {
-          if (auto candidate = dyn_cast<AbstractFunctionDecl>(decl)) {
-            if (auto thunk = candidate->getDistributedThunk()) {
-              witnesses.push_back(thunk);
-              addedAny = true;
-            }
-          }
-        } else {
-          witnesses.push_back(decl);
-          addedAny = true;
-        }
+      if (auto witness = getWitness(decl)) {
+        witnesses.push_back(witness);
+        addedAny = true;
       }
-    };
+    }
 
     // If we didn't find anything with the appropriate name, look
     // again using only the base name.
@@ -1527,9 +1818,8 @@ swift::lookupValueWitnesses(DeclContext *DC, ValueDecl *req, bool *ignoringNames
       DC->lookupQualified(nominal, reqBaseName, nominal->getLoc(),
                           options, lookupResults);
       for (auto *decl : lookupResults) {
-        if (!isa<ProtocolDecl>(decl->getDeclContext())) {
-          witnesses.push_back(decl);
-        }
+        if (auto witness = getWitness(decl))
+          witnesses.push_back(witness);
       }
 
       *ignoringNames = true;
@@ -1546,6 +1836,12 @@ swift::lookupValueWitnesses(DeclContext *DC, ValueDecl *req, bool *ignoringNames
   return witnesses;
 }
 
+/// A back-deployed type omits synthesized members in the interface, so they
+/// will be re-derived by the client.
+static bool interfaceOmitsDerivedMembers(const NominalTypeDecl *nominal) {
+  return nominal && nominal->isBackDeployed();
+}
+
 bool WitnessChecker::findBestWitness(
                                ValueDecl *requirement,
                                bool *ignoringNames,
@@ -1560,7 +1856,7 @@ bool WitnessChecker::findBestWitness(
     Done
   };
 
-  bool anyFromUnconstrainedExtension;
+  bool anyFromUnconstrainedExtension = false;
   numViable = 0;
   for (Attempt attempt = Regular; numViable == 0 && attempt != Done;
        attempt = static_cast<Attempt>(attempt + 1)) {
@@ -1652,7 +1948,12 @@ bool WitnessChecker::findBestWitness(
     // interface can be treated as opaque.
     // FIXME: ...but we should do something better about types.
     if (conformance && !conformance->isInvalid()) {
-      if (DC->isInSwiftinterface()) {
+      // Except a member that the compiler derives for a type whose interface
+      // omits them: it is derived later.
+      auto *nominal = DC->getSelfNominalTypeDecl();
+      bool isDerived = interfaceOmitsDerivedMembers(nominal) &&
+          DerivedConformance::getDerivableRequirement(nominal, requirement);
+      if (DC->isInSwiftinterface() && !isDerived) {
         auto match = matchWitness(ReqEnvironmentCache, Proto, conformance, DC,
                                   requirement, requirement);
         if (match.isViable()) {
@@ -1666,7 +1967,8 @@ bool WitnessChecker::findBestWitness(
 
     if (anyFromUnconstrainedExtension &&
         conformance != nullptr &&
-        conformance->isInvalid()) {
+        conformance->isInvalid() &&
+        !conformance->isReparented()) {
       doNotDiagnoseMatches = true;
     }
 
@@ -1803,7 +2105,7 @@ static bool checkWitnessAccess(DeclContext *dc,
   return false;
 }
 
-static std::optional<AvailabilityConstraint>
+static std::optional<AvailabilityRestriction>
 checkWitnessAvailability(const ValueDecl *requirement, const ValueDecl *witness,
                          const DeclContext *dc,
                          AvailabilityContext &requiredContext) {
@@ -1816,12 +2118,21 @@ checkWitnessAvailability(const ValueDecl *requirement, const ValueDecl *witness,
     return std::nullopt;
 
   // We assume conformances in implicit code have already been checked for
-  // availability.
-  if (!dc->getParentSourceFile())
-    return std::nullopt;
+  // availability. The exception is automatically derived conformances for C++
+  // records, which still need to have their availability checked.
+  if (!dc->getParentSourceFile()) {
+    auto *conformingDecl = dc->getAsDecl();
+    bool isImportedCxxRecord =
+        conformingDecl &&
+        isa_and_nonnull<clang::CXXRecordDecl>(conformingDecl->getClangDecl());
+    if (!isImportedCxxRecord)
+      return std::nullopt;
+  }
 
   assert(dc->getSelfNominalTypeDecl() &&
          "Must have a nominal or extension context");
+
+  // FIXME: [availability] Adopt getRequirementMatchAvailabilityRestriction().
 
   auto requirementAvailability =
       AvailabilityContext::forDeclSignature(requirement);
@@ -1847,12 +2158,11 @@ checkWitnessAvailability(const ValueDecl *requirement, const ValueDecl *witness,
 
   // In order to maintain source compatibility, universally unavailable decls
   // are allowed to witness universally unavailable requirements.
-  AvailabilityConstraintFlags flags;
-  flags |= AvailabilityConstraintFlag::
+  AvailabilityRestrictionFlags flags;
+  flags |= AvailabilityRestrictionFlag::
       AllowUniversallyUnavailableInCompatibleContexts;
 
-  return getAvailabilityConstraintsForDecl(witness, requiredContext, flags)
-      .getPrimaryConstraint();
+  return requiredContext.unsatisfiedRestrictionForDecl(witness, flags);
 }
 
 RequirementCheck WitnessChecker::checkWitness(ValueDecl *requirement,
@@ -1865,15 +2175,8 @@ RequirementCheck WitnessChecker::checkWitness(ValueDecl *requirement,
       std::make_pair(AccessScope::getPublic(), false));
 
   bool isSetter = false;
-  if (match.Witness->isAccessibleFrom(requiredAccessLevel.getDeclContext(),
-                                      /*forConformance=*/true) &&
-      !match.Witness->isAccessibleFrom(requiredAccessLevel.getDeclContext(),
-                                       /*forConformance=*/false)) {
-    return RequirementCheck(CheckKind::AccessStrict, requiredAccessLevel,
-                            isSetter);
-  }
   if (checkWitnessAccess(DC, requirement, match.Witness, &isSetter))
-    return RequirementCheck(CheckKind::Access, requiredAccessLevel, isSetter);
+    return RequirementCheck(requiredAccessLevel, isSetter);
 
   if (mustBeUsableFromInline) {
     bool witnessIsUsableFromInline = match.Witness->getFormalAccessScope(
@@ -1914,11 +2217,10 @@ RequirementCheck WitnessChecker::checkWitness(ValueDecl *requirement,
 
   // Warn about deprecated default implementations if the requirement is
   // not deprecated, and the conformance is not deprecated.
-  bool isDefaultWitness = false;
-  if (auto *nominal = match.Witness->getDeclContext()->getSelfNominalTypeDecl())
-    isDefaultWitness = isa<ProtocolDecl>(nominal);
-  if (isDefaultWitness && match.Witness->isDeprecated() &&
-      !requirement->isDeprecated()) {
+  auto defaultImplKind =
+      getDefaultImplementationKind(match.Witness, requirement);
+  if (defaultImplKind != DefaultImplementationKind::None &&
+      match.Witness->isDeprecated() && !requirement->isDeprecated()) {
     auto conformanceContext = AvailabilityContext::forDeclSignature(DC->getInnermostDeclarationDeclContext());
     if (!conformanceContext.isDeprecated()) {
       return RequirementCheck(CheckKind::DefaultWitnessDeprecated);
@@ -1933,7 +2235,8 @@ RequirementCheck WitnessChecker::checkWitness(ValueDecl *requirement,
 /// Retrieve the Objective-C method key from the given function.
 ObjCRequirementMap::MethodKey
 ObjCRequirementMap::getObjCMethodKey(AbstractFunctionDecl *func) {
-  return std::make_pair(func->getObjCSelector(), func->isInstanceMember());
+  return std::make_tuple(func->getObjCSelector(), func->isInstanceMember(),
+                         getEffectiveCArrayProjection(func));
 }
 
 /// Precompute map for getObjCRequirements().
@@ -1988,6 +2291,8 @@ static ValueDecl *getObjCRequirementSibling(
 
   return nullptr;
 }
+
+static void checkWitnessExportability(NormalProtocolConformance *conformance);
 
 static void emitDelayedDiags(NormalProtocolConformance *conformance) {
   auto *dc = conformance->getDeclContext();
@@ -2064,6 +2369,7 @@ bool MultiConformanceChecker::isUnsatisfiedReq(
     NormalProtocolConformance *conformance, ValueDecl *req) {
   if (conformance->isInvalid()) return false;
   if (isa<TypeDecl>(req)) return false;
+  if (isHiddenCArrayProjection(req)) return false;
 
   auto witness = conformance->hasWitness(req)
                      ? conformance->getWitnessUncached(req).getDecl()
@@ -2355,8 +2661,9 @@ static void diagnoseConformanceImpliedByConditionalConformance(
 /// to the given protocol. This should return true when @unchecked can be
 /// used to disable those semantic checks.
 static bool hasAdditionalSemanticChecks(ProtocolDecl *proto) {
-  return proto->isSpecificProtocol(KnownProtocolKind::Sendable) ||
-      proto->isSpecificProtocol(KnownProtocolKind::SendableMetatype);
+  return proto->isSpecificProtocol(KnownProtocolKind::Sendable)
+      || proto->isSpecificProtocol(KnownProtocolKind::SendableMetatype)
+      || proto->isSpecificProtocol(KnownProtocolKind::ConvertibleFromBytes);
 }
 
 /// Determine whether a conformance to this protocol can be determined at
@@ -2392,8 +2699,8 @@ checkIndividualConformance(NormalProtocolConformance *conformance) {
   }
 
   // Dig out some of the fields from the conformance.
-  Type T = conformance->getType();
   DeclContext *DC = conformance->getDeclContext();
+  Type T = DC->getDeclaredInterfaceType();
   auto Proto = conformance->getProtocol();
   auto ProtoType = Proto->getDeclaredInterfaceType();
   SourceLoc ComplainLoc = conformance->getLoc();
@@ -2415,26 +2722,6 @@ checkIndividualConformance(NormalProtocolConformance *conformance) {
                            ProtoType);
     conformance->setInvalid();
     return;
-  }
-
-  if (T->isActorType()) {
-    if (auto globalActor = Proto->getGlobalActorAttr()) {
-      Context.Diags.diagnose(ComplainLoc,
-                             diag::actor_cannot_conform_to_global_actor_protocol, T,
-                             ProtoType);
-
-      CustomAttr *attr;
-      NominalTypeDecl *actor;
-
-      std::tie(attr, actor) = *globalActor;
-
-      Context.Diags.diagnose(attr->getLocation(),
-                             diag::protocol_isolated_to_global_actor_here, ProtoType,
-                             actor->getDeclaredInterfaceType());
-
-      conformance->setInvalid();
-      return;
-    }
   }
 
   if (Proto->isObjC()) {
@@ -2499,7 +2786,7 @@ checkIndividualConformance(NormalProtocolConformance *conformance) {
       // conditional conformances involving them. Check the full stack of nested
       // types for any obj-c ones.
       while (nestedType) {
-        if (auto clazz = nestedType->getClassOrBoundGenericClass()) {
+        if (auto clazz = nestedType->getClassDecl()) {
           if (clazz->isTypeErasedGenericClass()) {
             Context.Diags.diagnose(ComplainLoc,
                                    diag::objc_generics_cannot_conditionally_conform,
@@ -2565,9 +2852,11 @@ checkIndividualConformance(NormalProtocolConformance *conformance) {
   if (Proto->isSpecificProtocol(KnownProtocolKind::Sendable)) {
     // In -swift-version 5 mode, a conditional conformance to a protocol can imply
     // a Sendable conformance.
-    if (!Context.isLanguageModeAtLeast(6))
+    if (!Context.isLanguageModeAtLeast(LanguageMode::v6))
       allowImpliedConditionalConformance = true;
   } else if (Proto->isMarkerProtocol()) {
+    allowImpliedConditionalConformance = true;
+  } else if (Proto->getAttrs().hasAttribute<ReparentableAttr>()) {
     allowImpliedConditionalConformance = true;
   }
 
@@ -2642,11 +2931,9 @@ checkIndividualConformance(NormalProtocolConformance *conformance) {
     conformance->resolveValueWitnesses();
   }
 
-  // If we're enforcing strict memory safety and this conformance hasn't
-  // opted out, look for safe/unsafe witness mismatches.
-  if (conformance->getExplicitSafety() == ExplicitSafety::Unspecified &&
-      Context.LangOpts.hasFeature(Feature::StrictMemorySafety,
-                                  /*allowMigration=*/true)) {
+  // If this conformance hasn't opted out, look for safe/unsafe witness
+  // mismatches.
+  if (conformance->getExplicitSafety() == ExplicitSafety::Unspecified) {
     // Collect all of the unsafe uses for this conformance.
     SmallVector<UnsafeUse, 2> unsafeUses;
     for (auto requirement: Proto->getMembers()) {
@@ -2716,6 +3003,7 @@ checkIndividualConformance(NormalProtocolConformance *conformance) {
     }
   }
 
+  checkWitnessExportability(conformance);
   diagnoseConformanceIsolationErrors(conformance);
 }
 
@@ -2768,10 +3056,9 @@ static Type getTypeForDisplay(ValueDecl *decl) {
     if (auto genericFn = type->getAs<GenericFunctionType>()) {
       auto sig = genericFn->getGenericSignature();
       auto resultFn = genericFn->getResult()->castTo<FunctionType>();
-      return GenericFunctionType::get(sig,
-                                      resultFn->getParams(),
-                                      resultFn->getResult(),
-                                      resultFn->getExtInfo());
+      return GenericFunctionType::get(
+          sig, resultFn->getParams(), resultFn->getYields(),
+          resultFn->getResult(), resultFn->getExtInfo());
     }
 
     return type->castTo<FunctionType>()->getResult();
@@ -2790,7 +3077,7 @@ static Type getRequirementTypeForDisplay(NormalProtocolConformance *conformance,
     // witnesses, when we have them.
     auto selfTy = conformance->getProtocol()->getSelfInterfaceType();
     auto substSelfTy = conformance->getType();
-    if (isResult && substSelfTy->getClassOrBoundGenericClass())
+    if (isResult && substSelfTy->getClassDecl())
       substSelfTy = DynamicSelfType::get(selfTy, req->getASTContext());
     return type.subst([&](SubstitutableType *dependentType) {
                         if (dependentType->isEqual(selfTy))
@@ -2810,24 +3097,27 @@ static Type getRequirementTypeForDisplay(NormalProtocolConformance *conformance,
         /*result*/false)));
     }
 
+    SmallVector<AnyFunctionType::Yield, 1> yields;
+    for (auto yield : fnTy->getYields()) {
+      // TBD: Verify substType() parameters below
+      yields.emplace_back(substType(yield.getType(),
+                                    /*result*/ false),
+                          yield.getFlags());
+    }
+
     auto result = substType(fnTy->getResult(), /*result*/true);
 
+    // Show a requirement with no generic parameters of its own as a plain
+    // function type, which prints without argument labels.
     auto genericSig = fnTy->getOptGenericSignature();
-    if (genericSig) {
-      if (genericSig.getGenericParams().size() > 1) {
-        genericSig = GenericSignature::get(
-          genericSig.getGenericParams().slice(1),
-          genericSig.getRequirements());
-      } else {
-        genericSig = nullptr;
-      }
-    }
+    if (genericSig && genericSig.getGenericParams().size() == 1)
+      genericSig = nullptr;
 
     if (genericSig) {
-      return GenericFunctionType::get(genericSig, params, result,
+      return GenericFunctionType::get(genericSig, params, yields, result,
                                       fnTy->getExtInfo());
     }
-    return FunctionType::get(params, result, fnTy->getExtInfo());
+    return FunctionType::get(params, yields, result, fnTy->getExtInfo());
   }
 
   return substType(type, /*result*/ true);
@@ -2990,6 +3280,36 @@ static void addOptionalityFixIts(
 
 }
 
+/// Retrieve the location of the '?' or '!' in the written type of the given
+/// witness that carries the implicit unwrapping difference described by a
+/// \c MatchKind::ImplicitlyUnwrappedOptionalConflict match.
+///
+/// The location is invalid when the witness has no type representation, which
+/// is the case for a witness imported from Clang.
+static SourceLoc getIUOConflictLoc(ValueDecl *witness,
+                                   std::optional<unsigned> paramIndex) {
+  TypeRepr *tyR = nullptr;
+  if (paramIndex) {
+    if (auto *params = witness->getParameterList())
+      tyR = params->get(*paramIndex)->getTypeRepr();
+  } else if (auto *func = dyn_cast<FuncDecl>(witness)) {
+    tyR = func->getResultTypeRepr();
+  } else if (auto *subscriptDecl = dyn_cast<SubscriptDecl>(witness)) {
+    tyR = subscriptDecl->getElementTypeRepr();
+  } else if (auto *var = dyn_cast<VarDecl>(witness)) {
+    tyR = var->getTypeReprOrParentPatternTypeRepr();
+  }
+
+  if (auto *optRepr = dyn_cast_or_null<OptionalTypeRepr>(tyR))
+    return optRepr->getQuestionLoc();
+
+  if (auto *iuoRepr =
+          dyn_cast_or_null<ImplicitlyUnwrappedOptionalTypeRepr>(tyR))
+    return iuoRepr->getExclamationLoc();
+
+  return SourceLoc();
+}
+
 /// Diagnose a requirement match, describing what went wrong (or not).
 static void
 diagnoseMatch(ModuleDecl *module, NormalProtocolConformance *conformance,
@@ -3026,9 +3346,9 @@ diagnoseMatch(ModuleDecl *module, NormalProtocolConformance *conformance,
     break;
 
   case MatchKind::RequiresNonSendable:
-    diags.diagnose(match.Witness, diag::protocol_witness_non_sendable,
-                   withAssocTypes,
-                   module->getASTContext().isLanguageModeAtLeast(6));
+    diags.diagnose(
+        match.Witness, diag::protocol_witness_non_sendable, withAssocTypes,
+        module->getASTContext().isLanguageModeAtLeast(LanguageMode::v6));
     break;
 
   case MatchKind::RenamedMatch: {
@@ -3076,6 +3396,31 @@ diagnoseMatch(ModuleDecl *module, NormalProtocolConformance *conformance,
                      diag::protocol_witness_type_conflict,
                      witnessType, withAssocTypes);
     }
+    break;
+  }
+
+  case MatchKind::ImplicitlyUnwrappedOptionalConflict: {
+    auto paramIndex = match.IUOConflictParamIndex;
+    bool witnessIsIUO;
+    OptionalAdjustmentPosition position;
+    if (paramIndex) {
+      auto *witnessParam = match.Witness->getParameterList()->get(*paramIndex);
+      witnessIsIUO = witnessParam->isImplicitlyUnwrappedOptional();
+      position = OptionalAdjustmentPosition::Param;
+    } else {
+      witnessIsIUO = match.Witness->isImplicitlyUnwrappedOptional();
+      position = isa<VarDecl>(req) ? OptionalAdjustmentPosition::VarType
+                                   : OptionalAdjustmentPosition::Result;
+    }
+
+    auto diag = diags.diagnose(
+        match.Witness, diag::protocol_witness_iuo_conflict,
+        static_cast<unsigned>(position), witnessIsIUO, withAssocTypes);
+
+    // Offer to rewrite the witness, when it was written in Swift source.
+    auto optionalityLoc = getIUOConflictLoc(match.Witness, paramIndex);
+    if (optionalityLoc.isValid())
+      diag.fixItReplace(optionalityLoc, witnessIsIUO ? "?" : "!");
     break;
   }
 
@@ -3247,6 +3592,30 @@ diagnoseMatch(ModuleDecl *module, NormalProtocolConformance *conformance,
   case MatchKind::EnumCaseWithAssociatedValues:
     diags.diagnose(match.Witness, diag::protocol_witness_enum_case_payload);
     break;
+  case MatchKind::BorrowMutateConflict: {
+    auto *witness = cast<AbstractStorageDecl>(match.Witness);
+    bool hasBorrow = witness->getAccessor(AccessorKind::Borrow);
+    bool hasMutate = witness->getAccessor(AccessorKind::Mutate);
+    std::string diagMsg;
+    if (!hasBorrow) {
+      diagMsg = "borrow";
+    }
+    if (!hasMutate) {
+      diagMsg += "/mutate";
+    }
+    auto *decl = witness->getDeclContext()->getAsDecl();
+    if (!decl->canSupportBorrowAccessors()) {
+      diags.diagnose(witness, diag::protocol_witness_borrow_mutate_unsupported);
+    } else {
+      diags.diagnose(witness, diag::protocol_witness_borrow_mutate_conflict,
+                     diagMsg);
+    }
+    break;
+  }
+  case MatchKind::LifetimeConflict: {
+    diags.diagnose(match.Witness, diag::protocol_witness_lifetime_conflict);
+    break;
+  }
   }
 }
 
@@ -3330,6 +3699,140 @@ static void emitDeclaredHereIfNeeded(DiagnosticEngine &diags,
   if (mainDiagLoc == value->getLoc())
     return;
   diags.diagnose(value, diag::decl_declared_here, value);
+}
+
+/// Checks that the witnesses of \p conformance come from modules that are
+/// imported at least as visibly as the conformance itself. A conformance that
+/// is printed in a module interface must be satisfiable using only the imports
+/// that are printed alongside it. Otherwise, a different witness may be
+/// selected when the module is built from its interface, or the conformance may
+/// fail to type-check.
+static void checkWitnessExportability(NormalProtocolConformance *conformance) {
+  if (conformance->isInvalid())
+    return;
+
+  auto *dc = conformance->getDeclContext();
+  if (!dc->isInSwiftSourceFile())
+    return;
+
+  auto *nominal = dc->getSelfNominalTypeDecl();
+  if (!nominal)
+    return;
+
+  // Determine which module interfaces print the conformance.
+  auto *proto = conformance->getProtocol();
+  auto &ctx = dc->getASTContext();
+  auto [requiredAccessScope, mustBeUsableFromInline] =
+      evaluateOrDefault(ctx.evaluator, ConformanceAccessScopeRequest{dc, proto},
+                        std::make_pair(AccessScope::getPublic(), false));
+  AccessLevel requiredImportAccess;
+  if (requiredAccessScope.isPublic() || mustBeUsableFromInline)
+    requiredImportAccess = AccessLevel::Public;
+  else if (requiredAccessScope.isPackage())
+    requiredImportAccess = AccessLevel::Package;
+  else
+    return;
+
+  // If the conforming type or the protocol is hidden then the conformance
+  // is either omitted from the module interface or diagnosed elsewhere.
+  auto where = ExportContext::forConformance(dc, proto);
+  if (getDisallowedOriginKind(nominal, where) != DisallowedOriginKind::None ||
+      getDisallowedOriginKind(proto, where) != DisallowedOriginKind::None)
+    return;
+
+  // FIXME: Diagnose hidden witnesses of package conformances, which are
+  // printed in the package module interface.
+  bool shouldDiagnose = requiredImportAccess == AccessLevel::Public;
+
+  // SPI conformances are only printed in the private module interface.
+  bool isSPIConformance =
+      dc->getAsDecl()->isSPI() || nominal->isSPI() || proto->isSPI();
+
+  auto checkWitness = [&, mustBeUsableFromInline = mustBeUsableFromInline](
+                          ValueDecl *requirement, ValueDecl *witness) {
+    if (!witness || witness == requirement)
+      return;
+
+    auto *definingModule = witness->getModuleContextForImportAccess();
+    if (definingModule == dc->getParentModule())
+      return;
+
+    // Witnesses that are not accessible enough are diagnosed elsewhere.
+    bool isSetter = false;
+    if (checkWitnessAccess(dc, requirement, witness, &isSetter))
+      return;
+    if (mustBeUsableFromInline &&
+        !witness->getFormalAccessScope(dc, /*usableFromInlineAsPublic=*/true)
+             .isPublic())
+      return;
+
+    // Remember that the module defining the witness must be imported with
+    // the access level of the conformance.
+    recordRequiredImportAccessLevelForDecl(witness, dc, requiredImportAccess,
+                                           conformance->getLoc());
+
+    if (!shouldDiagnose)
+      return;
+
+    // Only diagnose witnesses that are hidden by the way their defining module
+    // is imported.
+    auto originKind = getDisallowedOriginKind(witness, where);
+    switch (originKind) {
+    case DisallowedOriginKind::ImplementationOnly:
+    case DisallowedOriginKind::NonPublicImport:
+    case DisallowedOriginKind::InternalBridgingHeaderImport:
+      break;
+    case DisallowedOriginKind::SPIImported:
+    case DisallowedOriginKind::SPIOnly:
+      // An SPI requirement is only visible in the private module interface,
+      // which also includes SPI.
+      if (requirement->isSPI())
+        return;
+      break;
+    case DisallowedOriginKind::SPILocal:
+    case DisallowedOriginKind::MissingImport:
+    case DisallowedOriginKind::FragileCxxAPI:
+    case DisallowedOriginKind::ImplementationOnlyMemoryLayout:
+    case DisallowedOriginKind::None:
+      return;
+    }
+
+    if (where.behaviorForReferenceToOrigin(witness, originKind) ==
+        DiagnosticBehavior::Ignore)
+      return;
+
+    ctx.Diags
+        .diagnose(conformance->getLoc(), diag::witness_from_hidden_module,
+                  witness, proto, isSPIConformance, definingModule->getName(),
+                  static_cast<unsigned>(originKind))
+        .warnUntilLanguageMode(LanguageMode::future);
+    witness->diagnose(diag::kind_declared_here, witness->getDescriptiveKind());
+    requirement->diagnose(diag::requirement_declared_here, requirement);
+
+    // If limited by an import, note which one.
+    if (originKind == DisallowedOriginKind::NonPublicImport) {
+      ImportAccessLevel import = witness->getImportAccessFrom(dc);
+      if (import.has_value())
+        ctx.Diags.diagnose(
+            import->importLoc, diag::decl_import_via_here, witness,
+            import->accessLevel, import->module.importedModule,
+            import->module.importedModule->isClangBridgingHeaderImportModule());
+    }
+  };
+
+  conformance->forEachTypeWitness(
+      [&](AssociatedTypeDecl *assocType, Type type, TypeDecl *typeDecl) {
+        if (typeDecl && !typeDecl->isImplicit())
+          checkWitness(assocType, typeDecl);
+        return false;
+      });
+
+  for (auto *requirement : proto->getProtocolRequirements()) {
+    if (isa<TypeDecl>(requirement))
+      continue;
+    if (auto witness = conformance->getWitnessUncached(requirement))
+      checkWitness(requirement, witness.getDecl());
+  }
 }
 
 /// Whether this declaration has the 'distributed' modifier on it.
@@ -3495,6 +3998,30 @@ ConformanceChecker::checkActorIsolation(ValueDecl *requirement,
       if (!isThrowsDecl(requirement))
         missingOptions |= MissingFlags::RequirementThrows;
 
+      // A remote call can fail with any error, which the distributed thunk
+      // throws, so the requirement must throw 'any Error' rather than a
+      // typed error, like 'throws(Never)'. A thrown error type which depends
+      // on the conformance, like 'throws(Self.Failure)', is left to the
+      // matching of the witness
+      if (isDistributedDecl(witness) && isThrowsDecl(requirement)) {
+        // The declared thrown type, which is null for an untyped 'throws'.
+        // Unlike the effective thrown type, it is 'Never' for 'throws(Never)'
+        AbstractFunctionDecl *reqFunc =
+            dyn_cast<AbstractFunctionDecl>(requirement);
+        if (!reqFunc)
+          if (auto *storage = dyn_cast<AbstractStorageDecl>(requirement))
+            reqFunc = storage->getEffectfulGetAccessor();
+        Type thrownTy = reqFunc ? reqFunc->getThrownInterfaceType() : Type();
+        ASTContext &ctx = DC->getASTContext();
+        if (thrownTy && !thrownTy->hasTypeParameter() &&
+            !thrownTy->isEqual(ctx.getErrorExistentialType())) {
+          ctx.Diags.diagnose(witness,
+                             diag::distributed_witness_typed_throws_requirement,
+                             witness, requirement, thrownTy);
+          return std::nullopt;
+        }
+      }
+
       // If the witness is distributed, it is able to witness a requirement
       // only if the requirement is `async throws`.
       if (!isDistributedDecl(witness) && !missingOptions)
@@ -3525,8 +4052,22 @@ ConformanceChecker::checkActorIsolation(ValueDecl *requirement,
 
       // If this requirement is a function, check that its parameters are Sendable as well
       if (isa<AbstractFunctionDecl>(requirement)) {
+        // Create substitutions based on the conformance that are in the
+        // requirements generic environment, so that protocol generic parameters
+        // and associated types within the conformance can both resolve.
+        auto reqGenEnv = requirement->getInnermostDeclContext()
+                             ->getGenericEnvironmentOfContext();
+        // Map the conformance's type into its generic environment so that any
+        // conformer-introduced type parameters appearing in the substituted
+        // parameter type are archetypes carrying their conformer-side
+        // constraints (rather than bare interface-type generic parameters,
+        // which `lookupConformance` treats as trivially conforming).
+        Type mappedConformanceType =
+            DC->mapTypeIntoEnvironment(Conformance->getType());
+        auto reqSubs =
+            mappedConformanceType->getMemberSubstitutionMap(requirement, reqGenEnv);
         diagnoseNonSendableTypesInReference(
-            /*base=*/nullptr, getDeclRefInContext(requirement),
+            /*base=*/nullptr, ConcreteDeclRef(requirement, reqSubs),
             requirement->getInnermostDeclContext(), requirement->getLoc(),
             SendableCheckReason::Conformance, getActorIsolation(witness),
             FunctionCheckKind::Params, loc);
@@ -3657,7 +4198,7 @@ public:
     SourceLoc diagLoc = getLocForDiagnosingWitness(conformance, witness);
     ctx.Diags
         .diagnose(diagLoc, diag::witness_not_usable_from_inline, witness, proto)
-        .warnUntilLanguageMode(5);
+        .warnUntilLanguageMode(LanguageMode::v5);
     emitDeclaredHereIfNeeded(ctx.Diags, diagLoc, witness);
   }
 };
@@ -4161,6 +4702,11 @@ static bool allowOptionalWitness(ProtocolDecl *proto,
   if (requirement->isUnavailable())
     return true;
 
+  // The hidden projection of a requirement with C arrays is witnessed by
+  // the visible one.
+  if (isHiddenCArrayProjection(requirement))
+    return true;
+
   // A requirement with a satisfied Obj-C alternative requirement is effectively
   // optional.
   if (hasSatisfiedObjCSiblingRequirement(proto, conformance, requirement))
@@ -4203,6 +4749,23 @@ void ConformanceChecker::checkNonFinalClassWitness(ValueDecl *requirement,
                                    "required ");
           }
         });
+    }
+  }
+
+  // C++ constructors are not generally inherited by derived classes, unless a
+  // using-decl is used within a derived type. Therefore, a constructor of a C++
+  // foreign reference type cannot satisfy an initializer requirement.
+  if (auto ctor = dyn_cast<ConstructorDecl>(witness)) {
+    if (isa_and_nonnull<clang::CXXMethodDecl>(ctor->getClangDecl())) {
+      getASTContext().addDelayedConformanceDiag(
+          Conformance, false,
+          [ctor, requirement](NormalProtocolConformance *conformance) {
+            auto &diags = ctor->getASTContext().Diags;
+            SourceLoc diagLoc = getLocForDiagnosingWitness(conformance, ctor);
+            diags.diagnose(diagLoc, diag::witness_initializer_cxx_not_inherited,
+                           requirement, conformance->getType());
+            emitDeclaredHereIfNeeded(diags, diagLoc, ctor);
+          });
     }
   }
 
@@ -4320,7 +4883,8 @@ ConformanceChecker::resolveWitnessViaLookup(ValueDecl *requirement) {
   bool canDerive = false;
 
   auto *SF = DC->getParentSourceFile();
-  if (!(SF == nullptr || SF->Kind == SourceFileKind::Interface)) {
+  if (!(SF == nullptr || (SF->Kind == SourceFileKind::Interface &&
+                          !interfaceOmitsDerivedMembers(nominal)))) {
     // Can a witness for this requirement be derived for this nominal type?
     if (auto derivable = DerivedConformance::getDerivableRequirement(
                            nominal,
@@ -4406,7 +4970,7 @@ ConformanceChecker::resolveWitnessViaLookup(ValueDecl *requirement) {
                 .diagnose(getLocForDiagnosingWitness(conformance, witness),
                           diag::witness_not_as_sendable, witness,
                           conformance->getProtocol())
-                .limitBehaviorUntilLanguageMode(limit, 6)
+                .limitBehaviorUntilLanguageMode(limit, LanguageMode::v6)
                 .limitBehaviorIf(preconcurrencyBehaviorLimit);
             diags.diagnose(requirement, diag::less_sendable_reqt_here);
             return preconcurrencyBehaviorLimit &&
@@ -4416,12 +4980,21 @@ ConformanceChecker::resolveWitnessViaLookup(ValueDecl *requirement) {
       }
     }
 
+    if (requirement->isObjC()) {
+      getASTContext().addDelayedConformanceDiag(
+          Conformance, /*isError=*/false,
+          [witness, requirement](NormalProtocolConformance *conformance) {
+            diagnoseImplicitForceUnwrapOfIUOParams(witness, requirement,
+                                                   /*isWitness=*/true);
+          });
+    }
+
     auto check = checkWitness(requirement, best);
 
     switch (check.getKind()) {
     case CheckKind::Success:
       break;
-    case CheckKind::AccessStrict:
+
     case CheckKind::Access: {
       // Swift 4.2 relaxed some rules for protocol witness matching.
       //
@@ -4434,7 +5007,7 @@ ConformanceChecker::resolveWitnessViaLookup(ValueDecl *requirement) {
       //
       // Work around this by discarding the witness if its not sufficiently
       // visible.
-      if (!getASTContext().isLanguageModeAtLeast(5))
+      if (!getASTContext().isLanguageModeAtLeast(LanguageMode::v5))
         if (requirement->getAttrs().hasAttribute<OptionalAttr>())
           return ResolveWitnessResult::Missing;
 
@@ -4453,8 +5026,6 @@ ConformanceChecker::resolveWitnessViaLookup(ValueDecl *requirement) {
         auto diagKind = protoForcesAccess
                           ? diag::witness_not_accessible_proto
                           : diag::witness_not_accessible_type;
-        if (check.getKind() == CheckKind::AccessStrict)
-          diagKind = diag::witness_not_accessible_strict_check;
         bool isSetter = check.isForSetterAccess();
 
         auto &diags = DC->getASTContext().Diags;
@@ -4487,7 +5058,7 @@ ConformanceChecker::resolveWitnessViaLookup(ValueDecl *requirement) {
               ASTContext &ctx = witness->getASTContext();
               auto &diags = ctx.Diags;
               auto diagLoc = getLocForDiagnosingWitness(conformance, witness);
-              auto attr = check.getAvailabilityConstraint().getAttr();
+              auto attr = check.getAvailabilityRestriction().getAttr();
               auto domain = attr.getDomain();
               auto requiredRange =
                   check.getRequiredAvailabilityContext().getAvailabilityRange(
@@ -4516,7 +5087,7 @@ ConformanceChecker::resolveWitnessViaLookup(ValueDecl *requirement) {
              check](NormalProtocolConformance *conformance) {
               auto &diags = witness->getASTContext().Diags;
               auto diagLoc = getLocForDiagnosingWitness(conformance, witness);
-              auto attr = check.getAvailabilityConstraint().getAttr();
+              auto attr = check.getAvailabilityRestriction().getAttr();
               EncodedDiagnosticMessage EncodedMessage(attr.getMessage());
               diags.diagnose(diagLoc, diag::witness_unavailable, witness,
                              conformance->getProtocol(),
@@ -4738,7 +5309,8 @@ ResolveWitnessResult ConformanceChecker::resolveWitnessViaDerivation(
                        ValueDecl *requirement) {
   assert(!isa<AssociatedTypeDecl>(requirement) && "Use resolveTypeWitnessVia*");
 
-  if (DC->isInSwiftinterface())
+  if (DC->isInSwiftinterface() &&
+      !interfaceOmitsDerivedMembers(DC->getSelfNominalTypeDecl()))
     return ResolveWitnessResult::Missing;
 
   // Find the declaration that derives the protocol conformance.
@@ -4916,6 +5488,35 @@ static bool isolationsMatch(
   return false;
 }
 
+/// Whether a witness declaration could be marked 'nonisolated'.
+static bool couldApplyNonisolated(WitnessIsolationError const &witnessError) {
+  if (hasExplicitGlobalActorAttr(witnessError.witness) ||
+      witnessError.witness->getLoc().isInvalid())
+    return false;
+  if (auto *var = dyn_cast<VarDecl>(witnessError.witness)) {
+    if (var->hasStorage()) {
+      // TODO: consider supporting patterns? Fix-it that can rewrite them to
+      // only isolate part? Skip them to avoid over isolating.
+      auto *PBD = var->getParentPatternBinding();
+      if (!PBD || PBD->getSingleVar() != var)
+        return false;
+      if (var->isLet())
+        return var->getTypeInContext()->isSendableType();
+      // Mutable VarDecl with storage, for an immutable requirement, can be
+      // converted to 'let nonisolated'.
+      return isa<VarDecl>(witnessError.requirement) &&
+             !cast<VarDecl>(witnessError.requirement)
+                  ->isSettable(/*useDC=*/nullptr);
+    }
+    // Computed VarDecl can be converted if no property wrapper, lazy, or
+    // override with observer is present.
+    return !var->hasAttachedPropertyWrapper() &&
+           !var->getAttrs().hasAttribute<LazyAttr>() &&
+           !(var->hasObservers() && var->getOverriddenDecl());
+  }
+  return isa<AbstractFunctionDecl, SubscriptDecl>(witnessError.witness);
+}
+
 static void diagnoseConformanceIsolationErrors(
     const NormalProtocolConformance *conformance
 ) {
@@ -4977,10 +5578,7 @@ static void diagnoseConformanceIsolationErrors(
       }
 
       // If this is an entity where `nonisolated` would make sense, suggest it.
-      if ((isa<AbstractFunctionDecl>(witnessError.witness) ||
-           isa<SubscriptDecl>(witnessError.witness)) &&
-          !hasExplicitGlobalActorAttr(witnessError.witness) &&
-          witnessError.witness->getLoc().isValid()) {
+      if (couldApplyNonisolated(witnessError)) {
         potentialNonisolated.push_back(witnessError.witness);
       }
 
@@ -5030,18 +5628,27 @@ static void diagnoseConformanceIsolationErrors(
                     diag::conformance_mismatched_isolation_common,
                     conformance->getType(), conformance->getProtocol(),
                     *potentialIsolation)
-          .limitBehaviorUntilLanguageMode(behavior, 6);
+          .limitBehaviorUntilLanguageMode(behavior, LanguageMode::v6);
     } else {
       ctx.Diags
           .diagnose(conformance->getProtocolNameLoc(),
                     diag::conformance_mismatched_isolation,
                     conformance->getType(), conformance->getProtocol())
-          .limitBehaviorUntilLanguageMode(behavior, 6);
+          .limitBehaviorUntilLanguageMode(behavior, LanguageMode::v6);
     }
 
     // Suggest isolating the conformance, if possible.
+    auto sendableMetatypeProto = ctx.getProtocol(KnownProtocolKind::SendableMetatype);
+    auto *explicitConformance = conformance;
+
+    while (explicitConformance->getSourceKind() == ConformanceEntryKind::Implied)
+      explicitConformance = explicitConformance->getImplyingConformance();
+
+    bool refinesSendableMetatype =
+        sendableMetatypeProto &&
+        explicitConformance->getProtocol()->inheritsFrom(sendableMetatypeProto);
     if (potentialIsolation && potentialIsolation->isGlobalActor() &&
-        !conformance->isIsolated()) {
+        !conformance->isIsolated() && !refinesSendableMetatype) {
       bool isMainActor = false;
       Type globalActorType = potentialIsolation->getGlobalActor();
       if (auto nominal = globalActorType->getAnyNominal())
@@ -5056,18 +5663,6 @@ static void diagnoseConformanceIsolationErrors(
                              globalActorType, isMainActor, globalActorTypeStr);
       conformance->applyConformanceAttribute(diag,
                                              "@" + globalActorTypeStr.str());
-    }
-
-    // If marking witnesses as 'nonisolated' could work, suggest that.
-    if (!potentialNonisolated.empty() && !hasIsolatedConformances) {
-      auto diag = ctx.Diags.diagnose(
-          conformance->getLoc(),
-          diag::note_make_witnesses_nonisolated);
-      for (auto witness: potentialNonisolated) {
-        diag.fixItInsert(
-            witness->getAttributeInsertionLoc(/*forModifier=*/true),
-            "nonisolated ");
-      }
     }
 
     // If the conformance could be @preconcurrency, suggest it.
@@ -5099,6 +5694,27 @@ static void diagnoseConformanceIsolationErrors(
 
         if (!witnessError.isMissingDistributed)
           witnessError.diagnose(conformance);
+      }
+    }
+
+    // If marking a witness as 'nonisolated' could work, suggest that.
+    if (!hasIsolatedConformances) {
+      for (auto witness : potentialNonisolated) {
+        auto var = dyn_cast<VarDecl>(witness);
+        if (!var || !var->hasStorage() || var->isLet()) {
+          ctx.Diags
+              .diagnose(witness, diag::note_make_witness_nonisolated, witness)
+              .fixItInsert(
+                  witness->getAttributeInsertionLoc(/*forModifier=*/true),
+                  "nonisolated ");
+          continue;
+        }
+        // Mutable variables, which can be converted to 'nonisolated let'.
+        auto loc = getFixItLocForVarToLet(var);
+        if (loc.isValid()) {
+          ctx.Diags.diagnose(var, diag::note_make_witness_immutable, var)
+              .fixItReplace(loc, "nonisolated let");
+        }
       }
     }
   }
@@ -5227,7 +5843,7 @@ static void diagnoseInvariantSelfRequirement(
   diags.diagnose(loc, diag::non_final_class_cannot_conform_to_self_same_type,
                  adoptee, proto->getDeclaredInterfaceType(),
                  firstType, kind, secondType)
-      .warnUntilLanguageMode(6);
+      .warnUntilLanguageMode(LanguageMode::v6);
 }
 
 static bool
@@ -5250,9 +5866,8 @@ diagnoseTypeWitnessAvailability(NormalProtocolConformance *conformance,
 
   // In Swift 6 and earlier type witness availability diagnostics are warnings.
   using namespace version;
-  const unsigned warnBeforeVersion = Version::getFutureMajorLanguageVersion();
-  bool shouldError =
-      ctx.LangOpts.EffectiveLanguageVersion.isVersionAtLeast(warnBeforeVersion);
+  const auto languageModeForError = LanguageMode::future;
+  bool shouldError = ctx.LangOpts.isLanguageModeAtLeast(languageModeForError);
 
   switch (domain.getKind()) {
   case AvailabilityDomain::Kind::Universal:
@@ -5270,15 +5885,15 @@ diagnoseTypeWitnessAvailability(NormalProtocolConformance *conformance,
   if (constraint->isUnavailable()) {
     ctx.addDelayedConformanceDiag(
         conformance, shouldError,
-        [witness, assocType, attr,
-         shouldError](NormalProtocolConformance *conformance) {
+        [witness, assocType, attr, shouldError,
+         languageModeForError](NormalProtocolConformance *conformance) {
           SourceLoc loc = getLocForDiagnosingWitness(conformance, witness);
           EncodedDiagnosticMessage encodedMessage(attr.getMessage());
           auto &ctx = conformance->getDeclContext()->getASTContext();
           ctx.Diags
               .diagnose(loc, diag::witness_unavailable, witness,
                         conformance->getProtocol(), encodedMessage.Message)
-              .warnUntilLanguageModeIf(!shouldError, warnBeforeVersion);
+              .warnUntilLanguageModeIf(!shouldError, languageModeForError);
 
           emitDeclaredHereIfNeeded(ctx.Diags, loc, witness);
           ctx.Diags.diagnose(assocType, diag::requirement_declared_here,
@@ -5291,8 +5906,8 @@ diagnoseTypeWitnessAvailability(NormalProtocolConformance *conformance,
 
   ctx.addDelayedConformanceDiag(
       conformance, shouldError,
-      [witness, attr, requiredRange,
-       shouldError](NormalProtocolConformance *conformance) {
+      [witness, attr, requiredRange, shouldError,
+       languageModeForError](NormalProtocolConformance *conformance) {
         SourceLoc loc = getLocForDiagnosingWitness(conformance, witness);
         auto &ctx = conformance->getDeclContext()->getASTContext();
         auto domain = attr.getDomain();
@@ -5303,14 +5918,14 @@ diagnoseTypeWitnessAvailability(NormalProtocolConformance *conformance,
                         domain.isPlatform() ? ctx.getTargetAvailabilityDomain()
                                             : domain,
                         *requiredRange)
-              .warnUntilLanguageModeIf(!shouldError, warnBeforeVersion);
+              .warnUntilLanguageModeIf(!shouldError, languageModeForError);
         } else {
           ctx.Diags
               .diagnose(
                   loc,
                   diag::availability_protocol_requirement_only_available_in,
                   conformance->getProtocol(), witness, domain)
-              .warnUntilLanguageModeIf(!shouldError, warnBeforeVersion);
+              .warnUntilLanguageModeIf(!shouldError, languageModeForError);
         }
 
         emitDeclaredHereIfNeeded(ctx.Diags, loc, witness);
@@ -5359,9 +5974,43 @@ static void ensureRequirementsAreSatisfied(ASTContext &ctx,
       proto->getGenericSignature(),
       reqSig, QuerySubstitutionMap{substitutions});
   switch (result.getKind()) {
-  case CheckRequirementsResult::Success:
+  case CheckRequirementsResult::Success: {
+    // Ordinary requirement checking above does not catch isolated
+    // conformances that conflict with a `Sendable`/`SendableMetatype`
+    // requirement on the protocol's own 'Self' type (as opposed to a
+    // generic parameter substituted somewhere in a declaration's interface
+    // type, which is handled separately by
+    // TypeChecker::checkIsolatedConformancesInType). Check for that here,
+    // now that every witness has already been fully checked, so this can't
+    // reintroduce the circularity that isolated-conformance checking must
+    // avoid during ordinary interface type resolution.
+    const auto isolatedResult =
+        TypeChecker::checkIsolatedConformancesForDiagnostics(
+            proto->getGenericSignature(), reqSig,
+            QuerySubstitutionMap{substitutions});
+    if (isolatedResult.getKind() ==
+        CheckRequirementsResult::RequirementFailure) {
+      if (!conformance->isInvalid()) {
+        ctx.addDelayedConformanceDiag(
+            conformance, /*isError=*/true,
+            [isolatedResult, proto,
+             substitutions](NormalProtocolConformance *conformance) {
+              TypeChecker::diagnoseRequirementFailure(
+                  isolatedResult.getRequirementFailureInfo(),
+                  conformance->getLoc(), conformance->getLoc(),
+                  proto->getDeclaredInterfaceType(),
+                  {proto->getSelfInterfaceType()
+                       ->castTo<GenericTypeParamType>()},
+                  QuerySubstitutionMap{substitutions});
+            });
+        conformance->setInvalid();
+      }
+      return;
+    }
+
     // Go on to check exportability.
     break;
+  }
 
   case CheckRequirementsResult::RequirementFailure:
   case CheckRequirementsResult::SubstitutionFailure:
@@ -5453,8 +6102,8 @@ static void ensureRequirementsAreSatisfied(ASTContext &ctx,
     // Make sure any associated type witnesses don't make reference to a
     // type we can't emit metadata for, or we're going to have trouble at
     // runtime.
-    checkTypeMetadataAvailability(type, typeDecl->getLoc(),
-                                  where.getDeclContext());
+    SourceLoc diagLoc = getLocForDiagnosingWitness(conformance, typeDecl);
+    checkTypeMetadataAvailability(type, diagLoc, where.getDeclContext());
 
     return false;
   });
@@ -5549,8 +6198,8 @@ hasInvalidTypeInConformanceContext(const ValueDecl *requirement,
   // For subscripts, build a regular function type to skip walking generic
   // requirements.
   if (auto *gft = interfaceTy->getAs<GenericFunctionType>()) {
-    interfaceTy = FunctionType::get(gft->getParams(), gft->getResult(),
-                                    gft->getExtInfo());
+    interfaceTy = FunctionType::get(gft->getParams(), gft->getYields(),
+                                    gft->getResult(), gft->getExtInfo());
   }
 
   if (!interfaceTy->hasTypeParameter())
@@ -5766,13 +6415,87 @@ void ConformanceChecker::resolveValueWitnesses() {
   // These protocol requirements are not expressible in Swift today, but as
   // the type system gains the required abilities, we should strive to move
   // them to plain-old protocol requirements.
-  if (Proto->isSpecificProtocol(KnownProtocolKind::DistributedActorSystem) ||
-      Proto->isSpecificProtocol(KnownProtocolKind::DistributedTargetInvocationEncoder) ||
-      Proto->isSpecificProtocol(KnownProtocolKind::DistributedTargetInvocationDecoder) ||
-      Proto->isSpecificProtocol(KnownProtocolKind::DistributedTargetInvocationResultHandler)) {
+  if (!Context.LangOpts.hasFeature(Feature::Embedded) &&
+      (Proto->isSpecificProtocol(KnownProtocolKind::DistributedActorSystem) ||
+       Proto->isSpecificProtocol(KnownProtocolKind::DistributedTargetInvocationEncoder) ||
+       Proto->isSpecificProtocol(KnownProtocolKind::DistributedTargetInvocationDecoder) ||
+       Proto->isSpecificProtocol(KnownProtocolKind::DistributedTargetInvocationResultHandler))) {
     checkDistributedActorSystemAdHocProtocolRequirements(
         Context, Proto, Conformance, Adoptee, /*diagnose=*/true);
   }
+}
+
+/// Whether the conformance, or the conformance implying it, was requested with
+/// swift_attr("conforms_to:...") on a Clang declaration.
+static bool isRequestedByConformsTo(NormalProtocolConformance *conformance) {
+  auto *dc = conformance->getDeclContext();
+  if (!isa<ClangModuleUnit>(dc->getModuleScopeContext()))
+    return false;
+
+  auto *nominal = dc->getSelfNominalTypeDecl();
+  if (!nominal)
+    return false;
+
+  auto attrs = nominal->getAttrs().getAttributes<SynthesizedProtocolAttr>();
+  if (llvm::none_of(attrs, [](const SynthesizedProtocolAttr *attr) {
+        return attr->isFromConformsTo();
+      }))
+    return false;
+
+  auto *explicitConformance = conformance;
+  while (explicitConformance->getSourceKind() == ConformanceEntryKind::Implied)
+    explicitConformance = explicitConformance->getImplyingConformance();
+
+  return llvm::any_of(attrs, [&](const SynthesizedProtocolAttr *attr) {
+    return attr->isFromConformsTo() &&
+           attr->getProtocol() == explicitConformance->getProtocol();
+  });
+}
+
+/// Conformances requested with conforms_to are not checked as part of any
+/// source file, so diagnose requirements left without a witness, e.g. missing
+/// or ambiguous ones, once the witnesses are resolved.
+static void
+diagnoseUnsatisfiedConformsToRequirements(
+    NormalProtocolConformance *conformance) {
+  if (!isRequestedByConformsTo(conformance))
+    return;
+
+  auto *proto = conformance->getProtocol();
+  // The importer diagnoses a missing associated type and records an error
+  // type as its witness; requirements that mention it cannot be matched.
+  if (llvm::any_of(proto->getAssociatedTypeMembers(),
+                   [&](AssociatedTypeDecl *assocType) {
+                     return conformance->getTypeWitness(assocType)->hasError();
+                   }))
+    return;
+
+  bool hasUnsatisfied =
+      llvm::any_of(proto->getProtocolRequirements(), [&](ValueDecl *req) {
+        return !isa<TypeDecl>(req) && !req->isInvalid() &&
+               !conformance->hasWitness(req);
+      });
+  if (!hasUnsatisfied)
+    return;
+
+  auto *dc = conformance->getDeclContext();
+  auto &ctx = dc->getASTContext();
+  proto->diagnose(diag::type_does_not_conform, conformance->getType(),
+                  proto->getDeclaredInterfaceType());
+  for (const auto &missing : ctx.takeDelayedMissingWitnesses(conformance)) {
+    auto *requirement = missing.requirement;
+    // The importer diagnoses missing associated types.
+    if (isa<TypeDecl>(requirement))
+      continue;
+    requirement->diagnose(diag::no_witnesses,
+                          getProtocolRequirementKind(requirement), requirement,
+                          getRequirementTypeForDisplay(conformance, requirement));
+    for (const auto &match : missing.matches)
+      diagnoseMatch(dc->getParentModule(), conformance, requirement, match);
+  }
+  // These explain, e.g., ambiguous witnesses.
+  for (const auto &diag : ctx.takeDelayedConformanceDiags(conformance))
+    diag.Callback(conformance);
 }
 
 evaluator::SideEffect
@@ -5781,6 +6504,7 @@ ResolveValueWitnessesRequest::evaluate(Evaluator &evaluator,
   auto &ctx = conformance->getDeclContext()->getASTContext();
   ConformanceChecker checker(ctx, conformance);
   checker.resolveValueWitnesses();
+  diagnoseUnsatisfiedConformsToRequirements(conformance);
   return evaluator::SideEffect();
 }
 
@@ -5829,7 +6553,7 @@ void swift::diagnoseConformanceFailure(Type T,
   // missing things in the actor that don't help users diagnose the root problem.
   // Instead, we want to suggest adding the typealias.
   if (Proto->isSpecificProtocol(KnownProtocolKind::DistributedActor)) {
-    auto nominal = T->getNominalOrBoundGenericNominal();
+    auto nominal = T->getNominalDecl();
     if (!nominal)
       return;
 
@@ -5864,7 +6588,7 @@ void swift::diagnoseConformanceFailure(Type T,
 
   // Special case: for enums with a raw type, explain that the failing
   // conformance to RawRepresentable was inferred.
-  if (auto enumDecl = T->getEnumOrBoundGenericEnum()) {
+  if (auto enumDecl = T->getEnumDecl()) {
     if (Proto->isSpecificProtocol(KnownProtocolKind::RawRepresentable) &&
         enumDecl->hasRawType() &&
         !enumDecl->getRawType()->is<ErrorType>()) {
@@ -5894,7 +6618,7 @@ void swift::diagnoseConformanceFailure(Type T,
   // One cannot meaningfully declare conformance to the NSObject protocol
   // in Swift. Suggest inheritance from NSObject instead.
   if (isNSObjectProtocol(Proto)) {
-    if (T->getClassOrBoundGenericClass()) {
+    if (T->getClassDecl()) {
       auto diag =
           diags.diagnose(ComplainLoc, diag::type_cannot_conform_to_nsobject,
                          T);
@@ -5910,7 +6634,7 @@ void swift::diagnoseConformanceFailure(Type T,
 
         // If it's a class, we cannot suggest a different class to inherit
         // from.
-        if (inheritedTy->getClassOrBoundGenericClass())
+        if (inheritedTy->getClassDecl())
           return;
 
         // Is it the NSObject protocol?
@@ -5957,7 +6681,9 @@ TypeChecker::containsProtocol(Type T, ProtocolDecl *Proto,
     // Note that `allowMissing` is not propagated here because it
     // would result in a missing conformance if type is `& Sendable`
     // protocol composition. It's handled for type as a whole below.
-    if (auto superclass = layout.getSuperclass()) {
+    //
+    // FIXME: This is broken, see the comment on that getter method.
+    if (auto superclass = layout.getExplicitSuperclassOrProtocolSuperclass()) {
       auto conformance = lookupConformance(superclass, Proto,
                                            /*allowMissing=*/false);
       if (conformance)
@@ -6009,7 +6735,7 @@ TypeChecker::couldDynamicallyConformToProtocol(Type type, ProtocolDecl *Proto) {
     return true;
   
   // A non-final class might have a subclass that conforms to the protocol.
-  if (auto *classDecl = type->getClassOrBoundGenericClass()) {
+  if (auto *classDecl = type->getClassDecl()) {
     if (!classDecl->isSemanticallyFinal())
       return true;
   }
@@ -6518,8 +7244,8 @@ diagnoseMissingAppendInterpolationMethod(NominalTypeDecl *typeDecl) {
 
     static bool hasValidMethod(NominalTypeDecl *typeDecl,
                                SmallVectorImpl<InvalidMethod> &invalid) {
-      NLOptions subOptions = NL_QualifiedDefault;
-      subOptions |= NL_ProtocolMembers;
+      NLOptions subOptions = NLFlags::QualifiedDefault;
+      subOptions |= NLFlags::ProtocolMembers;
 
       DeclNameRef baseName(typeDecl->getASTContext().Id_appendInterpolation);
 
@@ -6640,9 +7366,16 @@ void TypeChecker::checkConformancesInContext(IterableDeclContext *idc) {
   bool hasDeprecatedUnsafeSendable = false;
   bool sendableConformancePreconcurrency = false;
   for (auto conformance : conformances) {
+    if (Context.LangOpts.EnableCOMInterop)
+      com::validateConformance(conformance);
+
     // Check and record normal conformances.
     if (auto normal = dyn_cast<NormalProtocolConformance>(conformance)) {
-      groupChecker.addConformance(normal);
+      auto *protocol = normal->getProtocol();
+      bool isCOMIdentity =
+          Context.LangOpts.EnableCOMInterop && protocol->isCOMIdentity();
+      if (!normal->isInvalid() || !isCOMIdentity)
+        groupChecker.addConformance(normal);
     }
 
     // Diagnose @NSCoding on file/fileprivate/nested/generic classes, which
@@ -6727,10 +7460,22 @@ void TypeChecker::checkConformancesInContext(IterableDeclContext *idc) {
         checkEscapableConformance(dc, ProtocolConformanceRef(conformance));
         break;
       }
+      case KnownProtocolKind::Deinitable: {
+        checkDeinitableConformance(dc, ProtocolConformanceRef(conformance));
+        break;
+      }
       case KnownProtocolKind::BitwiseCopyable: {
         checkBitwiseCopyableConformance(
             conformance, /*isImplicit=*/conformance->getSourceKind() ==
                              ConformanceEntryKind::Synthesized);
+        break;
+      }
+      case KnownProtocolKind::ConvertibleToBytes: {
+        checkConvertibleToBytesConformance(conformance);
+        break;
+      }
+      case KnownProtocolKind::ConvertibleFromBytes: {
+        checkConvertibleFromBytesConformance(conformance);
         break;
       }
       default:
@@ -6791,7 +7536,7 @@ void TypeChecker::checkConformancesInContext(IterableDeclContext *idc) {
         continue;
 
       // Only nonisolated conformances can be affected.
-      if (!conformance->getIsolation().isNonisolated())
+      if (!conformance->getIsolation().isNonisolatedOrConcurrent())
         continue;
 
       auto nameLoc = normal->getProtocolNameLoc();
@@ -6850,27 +7595,35 @@ void TypeChecker::checkConformancesInContext(IterableDeclContext *idc) {
       SmallVector<ProtocolConformance *, 2> conformances;
       nominal->lookupConformance(diag.Protocol, conformances);
       for (auto conformance : conformances) {
-        if (isa<InheritedProtocolConformance>(conformance))
+        if (isa<InheritedProtocolConformance>(conformance)) {
           SendableConformance = conformance;
+          break;
+        }
       }
     }
+
+    // If the existing conformance was marked unavailable and should be
+    // described as unavailable in diagnostics.
+    bool existingDeclUnavailableConformance = false;
 
     if ((existingModule != dc->getParentModule() && conformanceInOrigModule) ||
         diag.Protocol->isMarkerProtocol()) {
       // Warn about the conformance.
-      if (isSendable && SendableConformance &&
-          isa<InheritedProtocolConformance>(SendableConformance)) {
-        // Allow re-stated unchecked conformances to Sendable in subclasses
-        // as long as the inherited conformance isn't unavailable.
-        auto *conformance = SendableConformance->getRootConformance();
-        auto *decl = conformance->getDeclContext()->getAsDecl();
-        if (!decl->isUnavailable()) {
-          continue;
-        }
+      if (isSendable && SendableConformance) {
+        auto *rootConf = SendableConformance->getRootConformance();
+        auto *decl = rootConf->getDeclContext()->getAsDecl();
 
-        Context.Diags.diagnose(diag.Loc, diag::unavailable_conformance,
+        // Allow redundant Sendable conformances when neither the existing
+        // declaration nor the root conformance is unavailable.
+        if (!(existingDecl->isUnavailable() || decl->isUnavailable()))
+          continue;
+
+        existingDeclUnavailableConformance = true;
+        Context.Diags.diagnose(diag.Loc, diag::unavailable_sendable_conformance,
                                nominal->getDeclaredInterfaceType(),
-                               diag.Protocol->getName());
+                               diag.ExistingKind ==
+                                   ConformanceEntryKind::Inherited,
+                               existingModule->getName());
       } else if (existingModule == dc->getParentModule()) {
         Context.Diags.diagnose(diag.Loc, diag::redundant_conformance,
                                nominal->getDeclaredInterfaceType(),
@@ -6945,12 +7698,17 @@ void TypeChecker::checkConformancesInContext(IterableDeclContext *idc) {
         }
       }
     }
+    existingDecl->diagnose(
+        existingDeclUnavailableConformance
+            ? diag::declared_protocol_unavailable_conformance_here
+            : diag::declared_protocol_conformance_here,
+        dc->getDeclaredInterfaceType(),
+        static_cast<unsigned>(diag.ExistingKind), diag.Protocol->getName(),
+        diag.ExistingExplicitProtocol->getName());
 
-    existingDecl->diagnose(diag::declared_protocol_conformance_here,
-                           dc->getDeclaredInterfaceType(),
-                           static_cast<unsigned>(diag.ExistingKind),
-                           diag.Protocol->getName(),
-                           diag.ExistingExplicitProtocol->getName());
+    // TODO: For ExistingKind == Inherited, walk the class hierarchy and show
+    // an appropriate amount of notes. We probably don't want to show a note for
+    // every single ancestor for long hierarchies...
   }
 
   if (groupChecker.getConformances().empty()) {
@@ -7347,7 +8105,8 @@ void TypeChecker::inferDefaultWitnesses(ProtocolDecl *proto) {
           if (subscriptDecl->hasGenericParamList())
             reqSig = subscriptDecl->getGenericSignature();
         }
-        RequirementEnvironment reqEnv(proto, reqSig, proto, nullptr, nullptr);
+        RequirementEnvironment reqEnv(proto, reqSig, proto,
+                                      nullptr, nullptr, nullptr);
         auto match =
             RequirementMatch(asd, MatchKind::ExactMatch, asdTy, reqEnv);
         match.WitnessSubstitutions = reqEnv.getRequirementToWitnessThunkSubs()
@@ -7395,10 +8154,11 @@ void TypeChecker::inferDefaultWitnesses(ProtocolDecl *proto) {
     // (canonicalized) requirement.
     if (assocType->getProtocol() != proto) {
       SmallVector<ValueDecl *, 2> found;
+      NLOptions options = {NLFlags::QualifiedDefault, NLFlags::ProtocolMembers, NLFlags::OnlyTypes};
       module->lookupQualified(
                            proto, DeclNameRef(assocType->getName()),
                            proto->getLoc(),
-                           NL_QualifiedDefault|NL_ProtocolMembers|NL_OnlyTypes,
+                           options,
                            found);
       if (found.size() == 1 && isa<AssociatedTypeDecl>(found[0]))
         assocType = cast<AssociatedTypeDecl>(found[0]);
@@ -7411,6 +8171,7 @@ void TypeChecker::inferDefaultWitnesses(ProtocolDecl *proto) {
         findAssociatedTypeDefault(assocType);
     if (!defaultAssocType)
       continue;
+    ASSERT(defaultedAssocDecl);
 
     Type defaultAssocTypeInContext =
       proto->mapTypeIntoEnvironment(defaultAssocType);
@@ -7423,10 +8184,10 @@ void TypeChecker::inferDefaultWitnesses(ProtocolDecl *proto) {
       proto->diagnose(diag::assoc_type_default_conformance_failed,
                       defaultAssocType, assocType,
                       req.getFirstType(), req.getSecondType());
-      defaultedAssocDecl
-          ->diagnose(diag::assoc_type_default_here, assocType, defaultAssocType)
-          .highlight(defaultedAssocDecl->getDefaultDefinitionTypeRepr()
-                         ->getSourceRange());
+      auto diag = defaultedAssocDecl->diagnose(
+          diag::assoc_type_default_here, assocType, defaultAssocType);
+      if (auto *typeRepr = defaultedAssocDecl->getDefaultDefinitionTypeRepr())
+        diag.highlight(typeRepr->getSourceRange());
 
       continue;
     }
@@ -7537,7 +8298,8 @@ bool swift::forEachConformance(
       type = sugarType->getImplementationType();
     }
 
-    if (auto boundGeneric = dyn_cast<BoundGenericType>(type.getPointer())) {
+    if (auto boundGeneric = dyn_cast<NominalType>(type.getPointer());
+        boundGeneric && boundGeneric->hasGenericArgs()) {
       auto subs = boundGeneric->getContextSubstitutionMap();
       if (forEachConformance(subs, body, visitedConformances))
         return true;

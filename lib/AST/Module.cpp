@@ -24,34 +24,30 @@
 #include "swift/AST/Builtins.h"
 #include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/DiagnosticsSema.h"
-#include "swift/AST/ExistentialLayout.h"
 #include "swift/AST/FileUnit.h"
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/Import.h"
 #include "swift/AST/ImportCache.h"
 #include "swift/AST/LazyResolver.h"
-#include "swift/AST/LinkLibrary.h"
 #include "swift/AST/MacroDefinition.h"
 #include "swift/AST/ModuleLoader.h"
 #include "swift/AST/NameLookup.h"
 #include "swift/AST/NameLookupRequests.h"
-#include "swift/AST/PackConformance.h"
 #include "swift/AST/ParseRequests.h"
 #include "swift/AST/PrettyStackTrace.h"
 #include "swift/AST/PrintOptions.h"
 #include "swift/AST/ProtocolConformance.h"
+#include "swift/AST/SearchPathOptions.h"
 #include "swift/AST/SourceFile.h"
 #include "swift/AST/SourceFileExtras.h"
 #include "swift/AST/SynthesizedFileUnit.h"
 #include "swift/AST/Type.h"
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/Basic/Assertions.h"
-#include "swift/Basic/Compiler.h"
-#include "swift/Basic/Defer.h"
+#include "swift/Basic/CodeGenerationModel.h"
 #include "swift/Basic/SourceManager.h"
 #include "swift/Basic/Statistic.h"
 #include "swift/Basic/StringExtras.h"
-#include "swift/Demangling/ManglingMacros.h"
 #include "swift/Parse/Token.h"
 #include "swift/Strings.h"
 #include "clang/Basic/Module.h"
@@ -192,6 +188,17 @@ class swift::SourceLookupCache {
   /// Top-level macros that produce arbitrary names.
   SmallVector<MissingDecl *, 4> TopLevelArbitraryMacros;
 
+  /// The module-scope declarations with unique macro names introduced by the
+  /// first NumIndexedMacroExpansionFiles macro expansion files of the module,
+  /// paired with the files that introduced them, indexed by base name.
+  llvm::DenseMap<DeclBaseName,
+                 SmallVector<std::pair<const SourceFile *, ValueDecl *>, 1>>
+      UniqueMacroNameDecls;
+
+  /// The number of macro expansion files of the module whose declarations have
+  /// been added to UniqueMacroNameDecls.
+  unsigned NumIndexedMacroExpansionFiles = 0;
+
   SmallVector<llvm::PointerUnion<Decl *, MacroExpansionExpr *>, 4>
       MayHaveAuxiliaryDecls;
   void populateAuxiliaryDeclCache();
@@ -204,6 +211,18 @@ public:
   void lookupValue(DeclName Name, NLKind LookupKind,
                    OptionSet<ModuleLookupFlags> Flags,
                    SmallVectorImpl<ValueDecl*> &Result);
+
+  /// Returns the module-scope declarations with the unique macro name \p name
+  /// introduced by the macro expansion files of \p module, paired with the
+  /// files that introduced them.
+  ArrayRef<std::pair<const SourceFile *, ValueDecl *>>
+  getUniqueMacroNameDecls(const ModuleDecl &module, DeclBaseName name);
+
+  /// Register the introduced names of an attached macro that was resolved and
+  /// attached to \p anchor after this cache was already populated. Necessary
+  /// for compiler synthesized macros.
+  void recordMacroIntroducedNames(Decl *anchor, CustomAttr *attr,
+                                  MacroDecl *macro, MacroRole role);
 
   /// Retrieves all the operator decls. The order of the results is not
   /// guaranteed to be meaningful.
@@ -258,8 +277,8 @@ SourceLookupCache &SourceFile::getCache() const {
 static Expr *getAsExpr(Decl *decl) { return nullptr; }
 static Decl *getAsDecl(Decl *decl) { return decl; }
 
-static Expr *getAsExpr(ASTNode node) { return node.dyn_cast<Expr *>(); }
-static Decl *getAsDecl(ASTNode node) { return node.dyn_cast<Decl *>(); }
+static Expr *getAsExpr(ASTNode node) { return dyn_cast<Expr *>(node); }
+static Decl *getAsDecl(ASTNode node) { return dyn_cast<Decl *>(node); }
 
 template <typename Range>
 void SourceLookupCache::addToUnqualifiedLookupCache(Range items,
@@ -292,7 +311,11 @@ void SourceLookupCache::addToUnqualifiedLookupCache(Range items,
       if (onlyDerivatives)
         if (AbstractFunctionDecl *AFD = getDerivative())
           CustomDerivatives.push_back(AFD);
-      if (!onlyOperators && !onlyDerivatives && VD->hasName()) {
+      // Skip a '@specialized' declaration without a body so that calls in this
+      // module still find the imported declaration: it names that declaration
+      // instead of declaring one.
+      if (!onlyOperators && !onlyDerivatives && VD->hasName() &&
+          !SpecializedAttr::isSpecializationDeclaration(VD)) {
         TopLevelValues.add(VD);
         if (VD->getAttrs().hasAttribute<CustomAttr>())
           MayHaveAuxiliaryDecls.push_back(VD);
@@ -432,7 +455,7 @@ void SourceLookupCache::populateAuxiliaryDeclCache() {
 
     // Handle macro expansion expressions, which show up in when we have
     // freestanding macros in "script" mode.
-    if (auto expr = item.dyn_cast<MacroExpansionExpr *>()) {
+    if (auto expr = dyn_cast<MacroExpansionExpr *>(item)) {
       topLevelCodeDecl = dyn_cast<TopLevelCodeDecl>(expr->getDeclContext());
       if (topLevelCodeDecl) {
         bool introducesArbitraryNames = false;
@@ -452,7 +475,7 @@ void SourceLookupCache::populateAuxiliaryDeclCache() {
       }
     }
 
-    auto *decl = item.dyn_cast<Decl *>();
+    auto *decl = dyn_cast<Decl *>(item);
     if (decl) {
       // This code deliberately avoids `forEachAttachedMacro`, because it
       // will perform overload resolution and possibly invoke unqualified
@@ -507,6 +530,11 @@ void SourceLookupCache::populateAuxiliaryDeclCache() {
     for (auto macroNames : introducedNames) {
       auto macroRef = macroNames.getFirst();
       for (auto name : macroNames.getSecond()) {
+        // Unique names are only visible inside the macro expansion that
+        // introduced them, not at module scope.
+        if (name == UniqueMacroNamePlaceholder)
+          continue;
+
         auto *placeholder = MissingDecl::forUnexpandedMacro(macroRef, anchorDecl);
         name.addToLookupTable(TopLevelAuxiliaryDecls, placeholder);
       }
@@ -514,6 +542,21 @@ void SourceLookupCache::populateAuxiliaryDeclCache() {
   }
 
   MayHaveAuxiliaryDecls.clear();
+}
+
+void SourceLookupCache::recordMacroIntroducedNames(Decl *anchor,
+                                                   CustomAttr *attr,
+                                                   MacroDecl *macro,
+                                                   MacroRole role) {
+  SmallVector<DeclName, 2> introducedNames;
+  macro->getIntroducedNames(role, dyn_cast<ValueDecl>(anchor), introducedNames);
+  for (auto name : introducedNames) {
+    auto *placeholder = MissingDecl::forUnexpandedMacro(attr, anchor);
+    if (name == MacroDecl::getArbitraryName())
+      TopLevelArbitraryMacros.push_back(placeholder);
+    else
+      name.addToLookupTable(TopLevelAuxiliaryDecls, placeholder);
+  }
 }
 
 SourceLookupCache::SourceLookupCache(ASTContext &ctx)
@@ -565,10 +608,7 @@ void SourceLookupCache::lookupValue(DeclName Name, NLKind LookupKind,
   // FIXME: We need to not consider auxiliary decls if we're doing lookup
   // from inside a macro argument at module scope.
   populateAuxiliaryDeclCache();
-  DeclName keyName = MacroDecl::isUniqueMacroName(Name.getBaseName())
-    ? UniqueMacroNamePlaceholder
-    : Name;
-  auto auxDecls = TopLevelAuxiliaryDecls.find(keyName);
+  auto auxDecls = TopLevelAuxiliaryDecls.find(Name);
 
   // Check macro expansions that could produce this name.
   SmallVector<MissingDecl *, 4> unexpandedDecls;
@@ -596,6 +636,41 @@ void SourceLookupCache::lookupValue(DeclName Name, NLKind LookupKind,
           }
         });
   }
+}
+
+ArrayRef<std::pair<const SourceFile *, ValueDecl *>>
+SourceLookupCache::getUniqueMacroNameDecls(const ModuleDecl &module,
+                                           DeclBaseName name) {
+  // Only peer, declaration, and code item macros can introduce module-scope
+  // declarations.
+  const MacroRoles moduleScopeDeclRoles = MacroRoles(MacroRole::Peer) |
+                                          MacroRole::Declaration |
+                                          MacroRole::CodeItem;
+
+  // Index the macro expansion files created since the last lookup. Re-read the
+  // list on each iteration instead of holding on to it, so that files created
+  // while indexing are handled safely.
+  while (NumIndexedMacroExpansionFiles <
+         module.getMacroExpansionFiles().size()) {
+    auto *sourceFile =
+        module.getMacroExpansionFiles()[NumIndexedMacroExpansionFiles++];
+    auto role = sourceFile->getFulfilledMacroRole();
+    if (!role || !moduleScopeDeclRoles.contains(*role))
+      continue;
+
+    for (auto *decl : sourceFile->getTopLevelDecls()) {
+      auto *value = dyn_cast<ValueDecl>(decl);
+      if (value && value->getDeclContext()->isModuleScopeContext() &&
+          MacroDecl::isUniqueMacroName(value->getBaseName()))
+        UniqueMacroNameDecls[value->getBaseName()].push_back(
+            {sourceFile, value});
+    }
+  }
+
+  auto found = UniqueMacroNameDecls.find(name);
+  if (found == UniqueMacroNameDecls.end())
+    return {};
+  return found->second;
 }
 
 void SourceLookupCache::getPrecedenceGroups(
@@ -664,12 +739,8 @@ void SourceLookupCache::lookupVisibleDecls(ImportPath::Access AccessPath,
 
   populateAuxiliaryDeclCache();
   SmallVector<MissingDecl *, 4> unexpandedDecls;
-  for (auto &entry : TopLevelAuxiliaryDecls) {
-    for (auto &decl : entry.second) {
-      (void) decl;
-      unexpandedDecls.append(entry.second.begin(), entry.second.end());
-    }
-  }
+  for (auto &entry : TopLevelAuxiliaryDecls)
+    unexpandedDecls.append(entry.second.begin(), entry.second.end());
 
   // Store macro expanded decls in a 'SmallSetVector' because different
   // MissingDecls might be created by a single macro expansion. (e.g. multiple
@@ -781,7 +852,9 @@ ModuleDecl::ModuleDecl(Identifier name, ASTContext &ctx,
   Bits.ModuleDecl.AllowNonResilientAccess = 0;
   Bits.ModuleDecl.SerializePackageEnabled = 0;
   Bits.ModuleDecl.StrictMemorySafety = 0;
-  Bits.ModuleDecl.DeferredCodeGen = 0;
+  Bits.ModuleDecl.CodeGenModel =
+      static_cast<unsigned>(CodeGenerationModel::Interface);
+  Bits.ModuleDecl.AggressiveCMOEnabled = 0;
 
   // Populate the module's files.
   SmallVector<FileUnit *, 2> files;
@@ -893,6 +966,11 @@ SourceLookupCache &ModuleDecl::getSourceLookupCache() const {
   return *Cache;
 }
 
+void ModuleDecl::recordMacroIntroducedNames(Decl *anchor, CustomAttr *attr,
+                                            MacroDecl *macro, MacroRole role) {
+  Cache->recordMacroIntroducedNames(anchor, attr, macro, role);
+}
+
 ModuleDecl *ModuleDecl::getTopLevelModule(bool overlay) {
   // If this is a Clang module, ask the Clang importer for the top-level module.
   // We need to check isNonSwiftModule() to ensure we don't look through
@@ -951,6 +1029,29 @@ void ModuleDecl::lookupValue(DeclName Name, NLKind LookupKind,
   FORWARD(lookupValue, (Name, LookupKind, Flags, Result));
 }
 
+void ModuleDecl::lookupUniqueMacroNameInEnclosingExpansions(
+    DeclName name, SourceLoc loc, SmallVectorImpl<ValueDecl *> &results) {
+  ASSERT(MacroDecl::isUniqueMacroName(name.getBaseName()));
+  if (!isParsedModule(this))
+    return;
+
+  SmallVector<const SourceFile *, 2> expansionFiles;
+  for (auto *sourceFile = getSourceFileContainingLocation(loc);
+       sourceFile && sourceFile->Kind == SourceFileKind::MacroExpansion;
+       sourceFile = sourceFile->getEnclosingSourceFile())
+    expansionFiles.push_back(sourceFile);
+  if (expansionFiles.empty())
+    return;
+
+  for (auto &entry :
+       getSourceLookupCache().getUniqueMacroNameDecls(*this,
+                                                      name.getBaseName())) {
+    if (llvm::is_contained(expansionFiles, entry.first) &&
+        entry.second->getName().matchesRef(name))
+      results.push_back(entry.second);
+  }
+}
+
 TypeDecl * ModuleDecl::lookupLocalType(StringRef MangledName) const {
   for (auto file : getFiles()) {
     auto TD = file->lookupLocalType(MangledName);
@@ -996,6 +1097,20 @@ void ModuleDecl::lookupMember(SmallVectorImpl<ValueDecl*> &results,
   } else if (isa<ModuleDecl>(containerDecl)) {
     assert(container == this);
     this->lookupValue(name, NLKind::QualifiedLookup, results);
+
+    // Unique macro names aren't visible at module scope, but a lookup by
+    // mangled name can still refer to one introduced by an expanded macro.
+    // FIXME: lookupValue() doesn't find these. Clients looking up by mangled
+    // name should either provide a source location or use a dedicated entry
+    // point.
+    if (MacroDecl::isUniqueMacroName(name.getBaseName()) &&
+        isParsedModule(this)) {
+      for (auto &entry : getSourceLookupCache().getUniqueMacroNameDecls(
+               *this, name.getBaseName())) {
+        if (entry.second->getName().matchesRef(name))
+          results.push_back(entry.second);
+      }
+    }
   } else if (!isa<GenericTypeDecl>(containerDecl)) {
     // If ExtensionDecl, then use ExtensionDecl::lookupDirect instead.
     llvm_unreachable("This context does not support lookup.");
@@ -1179,22 +1294,38 @@ std::optional<MacroRole> SourceFile::getFulfilledMacroRole() const {
   case GeneratedSourceInfo::PrettyPrinted:
   case GeneratedSourceInfo::DefaultArgument:
   case GeneratedSourceInfo::AttributeFromClang:
+  case GeneratedSourceInfo::SyntheticMacro:
     return std::nullopt;
   }
+  llvm_unreachable("covered switch");
 }
 
 SourceFile *SourceFile::getEnclosingSourceFile() const {
   if (Kind != SourceFileKind::MacroExpansion &&
-      Kind != SourceFileKind::DefaultArgument)
+      Kind != SourceFileKind::DefaultArgument &&
+      Kind != SourceFileKind::SyntheticMacro)
     return nullptr;
 
   auto sourceLoc = getGeneratedSourceFileInfo()->originalSourceRange.getStart();
   return getParentModule()->getSourceFileContainingLocation(sourceLoc);
 }
 
+bool swift::isFromSyntheticMacroExpansion(ModuleDecl *module, SourceLoc loc) {
+  if (loc.isInvalid())
+    return false;
+  auto *sf = module->getSourceFileContainingLocation(loc);
+  if (!sf)
+    return false;
+  auto *enclosing = sf->getEnclosingSourceFile();
+  if (!enclosing)
+    return false;
+  return enclosing->Kind == SourceFileKind::SyntheticMacro;
+}
+
 ASTNode SourceFile::getNodeInEnclosingSourceFile() const {
   if (Kind != SourceFileKind::MacroExpansion &&
-      Kind != SourceFileKind::DefaultArgument)
+      Kind != SourceFileKind::DefaultArgument &&
+      Kind != SourceFileKind::SyntheticMacro)
     return nullptr;
 
   return ASTNode::getFromOpaqueValue(getGeneratedSourceFileInfo()->astNode);
@@ -1258,8 +1389,8 @@ void ModuleDecl::getTopLevelDecls(SmallVectorImpl<Decl*> &Results) const {
 }
 
 void ModuleDecl::getTopLevelDeclsWithAuxiliaryDecls(
-    SmallVectorImpl<Decl *> &Results) const {
-  FORWARD(getTopLevelDeclsWithAuxiliaryDecls, (Results));
+    SmallVectorImpl<Decl *> &Results, bool visitFreestanding) const {
+  FORWARD(getTopLevelDeclsWithAuxiliaryDecls, (Results, visitFreestanding));
 }
 
 void ModuleDecl::dumpDisplayDecls() const {
@@ -1522,6 +1653,9 @@ collectExportedImports(const ModuleDecl *topLevelModule,
         file->getImportedModules(exportedImports,
                                  ModuleDecl::ImportFilterKind::Exported);
         for (const auto &im : exportedImports) {
+          // Prevent self-import cycles where a submodule re-exports its parent's headers.
+          if (im.importedModule == topLevelModule)
+            continue;
           // Skip collecting the underlying clang module as we already have the relevant import.
           if (!module->isClangOverlayOf(im.importedModule))
             importCollector.collect(im);
@@ -1552,11 +1686,11 @@ void ModuleDecl::getDisplayDeclsRecursivelyAndImports(
   // Look up imports recursively.
   collectExportedImports(this, importCollector);
   for (const auto &QI : importCollector.qualifiedImports) {
-    auto Module = QI.getFirst();
+    auto Module = QI.first;
     if (importCollector.imports.contains(Module))
       continue;
 
-    auto &Decls = QI.getSecond();
+    auto &Decls = QI.second;
     results.append(Decls.begin(), Decls.end());
   }
 
@@ -1810,8 +1944,8 @@ void SourceFile::getImplicitImportsForModuleInterface(
 
 void SourceFile::dumpSeparatelyImportedOverlays() const {
   for (auto &pair : separatelyImportedOverlays) {
-    auto &underlying = std::get<0>(pair);
-    auto &overlays = std::get<1>(pair);
+    auto &underlying = pair.first;
+    auto &overlays = pair.second;
 
     llvm::errs() << (void*)underlying << " ";
     underlying->dump(llvm::errs());
@@ -1854,7 +1988,7 @@ StringRef ModuleDecl::ReverseFullNameIterator::operator*() const {
   // Return the module's real (binary) name, which can be different from
   // the name if module aliasing was used (-module-alias flag). The real
   // name is used for serialization and loading.
-  if (auto *swiftModule = current.dyn_cast<const ModuleDecl *>())
+  if (auto *swiftModule = dyn_cast<const ModuleDecl *>(current))
     return swiftModule->getRealName().str();
 
   auto *clangModule =
@@ -2058,6 +2192,11 @@ bool SourceFile::registerMainDecl(ValueDecl *mainDecl, SourceLoc diagLoc) {
   return false;
 }
 
+bool SourceFile::isScriptMode() const {
+  return evaluateOrDefault(getASTContext().evaluator, IsScriptModeRequest{this},
+                           false);
+}
+
 NominalTypeDecl *ModuleDecl::getMainTypeDecl() const {
   if (!EntryPointInfo.hasEntryPoint())
     return nullptr;
@@ -2207,6 +2346,28 @@ void ModuleDecl::collectLinkLibraries(LinkLibraryCallback callback) const {
 
 void
 SourceFile::collectLinkLibraries(ModuleDecl::LinkLibraryCallback callback) const {}
+
+void ModuleDecl::collectOriginallyDefinedInModuleNames(
+    llvm::SetVector<Identifier> &names) const {
+  for (auto *file : getFiles())
+    file->collectOriginallyDefinedInModuleNames(names);
+}
+
+void SourceFile::collectOriginallyDefinedInModuleNames(
+    llvm::SetVector<Identifier> &names) const {
+  auto &ctx = getASTContext();
+  auto *module = getParentModule();
+
+  // The attribute is only allowed on top-level decls. Skip the module's own
+  // names, which already find the module.
+  for (auto *decl : getTopLevelDecls()) {
+    auto name = decl->getAlternateModuleName();
+    if (name.empty() || name == module->getRealName().str() ||
+        name == module->getABIName().str())
+      continue;
+    names.insert(ctx.getIdentifier(name));
+  }
+}
 
 bool ModuleDecl::walk(ASTWalker &Walker) {
   llvm::SaveAndRestore<ASTWalker::ParentTy> SAR(Walker.Parent, this);
@@ -2398,7 +2559,7 @@ findDeclaredCrossImportOverlays(Identifier bystanderName,
 void ModuleDecl::getDeclaredCrossImportBystanders(
     SmallVectorImpl<Identifier> &otherModules) {
   for (auto &pair : declaredCrossImports)
-    otherModules.push_back(std::get<0>(pair));
+    otherModules.push_back(pair.first);
 }
 
 void ModuleDecl::findDeclaredCrossImportOverlaysTransitive(
@@ -2441,8 +2602,8 @@ void ModuleDecl::findDeclaredCrossImportOverlaysTransitive(
     }
 
     for (auto &pair: current->declaredCrossImports) {
-      Identifier &bystander = std::get<0>(pair);
-      for (auto *file: std::get<1>(pair)) {
+      Identifier &bystander = pair.first;
+      for (auto *file: pair.second) {
         auto overlays = file->getOverlayModuleNames(current, unused, bystander);
         for (Identifier overlay: overlays) {
           addOverlay(overlay);
@@ -2461,9 +2622,9 @@ namespace {
                                      CrossImportMap modCrossImports) {
     auto ret = std::find_if(modCrossImports.begin(), modCrossImports.end(),
                             [&](CrossImportMap::iterator::value_type &pair) {
-      for (OverlayFile *file: std::get<1>(pair)) {
+      for (OverlayFile *file: pair.second) {
         ArrayRef<Identifier> overlays = file->getOverlayModuleNames(
-            mod, SourceLoc(), std::get<0>(pair));
+            mod, SourceLoc(), pair.first);
         if (std::find(overlays.begin(), overlays.end(),
                       overlay->getName()) != overlays.end())
           return true;
@@ -2581,7 +2742,7 @@ Identifier ModuleDecl::getNameForModuleSelector() {
   return this->getName();
 }
 
-bool ModuleDecl::isClangHeaderImportModule() const {
+bool ModuleDecl::isClangBridgingHeaderImportModule() const {
   auto importer = getASTContext().getClangModuleLoader();
   if (!importer)
     return false;
@@ -2954,7 +3115,7 @@ RestrictedImportKind SourceFile::getRestrictedImportKind(const ModuleDecl *modul
 
   // Workaround for the cases where the bridging header isn't properly
   // imported implicitly.
-  if (module->getName().str() == CLANG_HEADER_MODULE_NAME)
+  if (module->isClangBridgingHeaderImportModule())
     return RestrictedImportKind::None;
 
   // Look at the imports of this source file.
@@ -3036,7 +3197,7 @@ SourceFile::getImportAccessLevel(const ModuleDecl *targetModule) const {
   if ((!restrictiveImport.has_value() ||
        restrictiveImport->accessLevel < AccessLevel::Public) &&
       !(restrictiveImport &&
-        restrictiveImport->module.importedModule->isClangHeaderImportModule()) &&
+        restrictiveImport->module.importedModule->isClangBridgingHeaderImportModule()) &&
       imports.isImportedBy(targetModule, getParentModule()))
     return std::nullopt;
 
@@ -3225,9 +3386,8 @@ SPIGroupsRequest::evaluate(Evaluator &evaluator, const Decl *decl) const {
           isa<ExtensionDecl>(decl));
 
   // ABI decls share the SPI groups of their API decl.
-  auto abiRole = ABIRoleInfo(decl);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return abiRole.getCounterpart()->getSPIGroups();
+  if (auto *api = ABIRoleInfo(decl).getAPICounterpart())
+    return api->getSPIGroups();
 
   // First, look for local attributes.
   llvm::SetVector<Identifier> spiGroups;
@@ -3285,6 +3445,13 @@ LibraryLevel
 ModuleLibraryLevelRequest::evaluate(Evaluator &evaluator,
                                     const ModuleDecl *module) const {
   auto &ctx = module->getASTContext();
+
+  // Check if the library level was explicitly provided via the explicit
+  // module map (e.g. from the dependency scanner).
+  if (auto level = ctx.getExplicitModuleLibraryLevel(
+          module->getName().str(), module->isNonSwiftModule()))
+    return *level;
+
   namespace path = llvm::sys::path;
   SmallString<128> scratch;
 
@@ -3310,6 +3477,10 @@ ModuleLibraryLevelRequest::evaluate(Evaluator &evaluator,
 
   if (module->isNonSwiftModule()) {
     if (auto *underlying = module->findUnderlyingClangModule()) {
+      if (llvm::is_contained(ctx.LangOpts.IPIClangModuleNames,
+                             module->getName().str()))
+        return LibraryLevel::IPI;
+
       // Imported clangmodules are SPI if they are defined by a private
       // modulemap or from the PrivateFrameworks folder in the SDK.
       bool moduleIsSPI = underlying->ModuleMapIsPrivate ||
@@ -3323,8 +3494,13 @@ ModuleLibraryLevelRequest::evaluate(Evaluator &evaluator,
     return ctx.LangOpts.LibraryLevel;
 
   } else {
-    // Other Swift modules are SPI if they are from the PrivateFrameworks
-    // folder in the SDK.
+    // IPI is never returned by the path heuristic, so the stored value
+    // is the only way to detect it.
+    auto stored = module->getStoredLibraryLevel();
+    if (stored == LibraryLevel::IPI)
+      return stored;
+
+    // For API/SPI, use the path heuristic as before.
     auto modulePath = module->getModuleFilename();
     return fromPrivateFrameworks(modulePath) ?
       LibraryLevel::SPI : LibraryLevel::API;
@@ -3521,11 +3697,8 @@ SourceFile::SourceFile(ModuleDecl &M, SourceFileKind K,
   assert(!IsPrimary || M.isMainModule() &&
          "A primary cannot appear outside the main module");
 
-  if (isScriptMode()) {
-    bool problem = M.registerEntryPointFile(this, SourceLoc(), std::nullopt);
-    assert(!problem && "multiple main files?");
-    (void)problem;
-  }
+  if (Kind == SourceFileKind::MacroExpansion)
+    M.addMacroExpansionFile(this);
 
   M.getASTContext().SourceMgr.recordSourceFile(bufferID, this);
 }
@@ -3645,7 +3818,12 @@ void *SourceFile::getExportedSourceFile() const {
 
 bool FileUnit::walk(ASTWalker &walker) {
   SmallVector<Decl *, 64> Decls;
-  getTopLevelDecls(Decls);
+  if (walker.shouldWalkTopLevelAuxiliaryDecls()) {
+    // Ignore freestanding expansions since the ASTWalker visits those.
+    getTopLevelDeclsWithAuxiliaryDecls(Decls, /*visitFreestanding*/ false);
+  } else {
+    getTopLevelDecls(Decls);
+  }
   llvm::SaveAndRestore<ASTWalker::ParentTy> SAR(walker.Parent,
                                                 getParentModule());
 
@@ -3694,8 +3872,14 @@ bool FileUnit::walk(ASTWalker &walker) {
 bool SourceFile::walk(ASTWalker &walker) {
   llvm::SaveAndRestore<ASTWalker::ParentTy> SAR(walker.Parent,
                                                 getParentModule());
-  for (auto Item : getTopLevelItems()) {
-    if (auto D = Item.dyn_cast<Decl *>()) {
+  SmallVector<ASTNode, 64> scratch;
+  // Ignore freestanding expansions since the ASTWalker visits those.
+  auto Items = walker.shouldWalkTopLevelAuxiliaryDecls()
+                   ? getTopLevelItemsWithAuxiliaryDecls(scratch,
+                                                        /*freestanding*/ false)
+                   : getTopLevelItems();
+  for (auto Item : Items) {
+    if (auto D = dyn_cast<Decl *>(Item)) {
       if (D->walk(walker))
         return true;
     } else {
@@ -3707,8 +3891,8 @@ bool SourceFile::walk(ASTWalker &walker) {
       //
       // FIXME: Update existing ASTWalkers to deal with accessors appearing as
       // children of the storage instead.
-      if (auto *ASD = dyn_cast_or_null<AbstractStorageDecl>(
-              Item.dyn_cast<Decl *>())) {
+      if (auto *ASD =
+              dyn_cast_or_null<AbstractStorageDecl>(dyn_cast<Decl *>(Item))) {
         for (auto AD : ASD->getAllAccessors()) {
           if (AD->walk(walker))
             return true;
@@ -3888,10 +4072,22 @@ bool SourceFile::FileIDStr::matches(const SourceFile *file) const {
          fileName == llvm::sys::path::filename(file->getFilename());
 }
 
-std::optional<DefaultIsolation> SourceFile::getDefaultIsolation() const {
-  auto &ctx = getASTContext();
-  return evaluateOrDefault(
-      ctx.evaluator, DefaultIsolationInSourceFileRequest{this}, std::nullopt);
+StringRef SourceFile::resolveVirtualFileName(StringRef fileName) const {
+  auto fileID = FileIDStr::parse(fileName);
+  if (!fileID)
+    return fileName;
+
+  for (auto *enclosing = getEnclosingSourceFile(); enclosing;
+       enclosing = enclosing->getEnclosingSourceFile())
+    if (fileID->matches(enclosing))
+      return enclosing->getFilename();
+
+  return fileName;
+}
+
+FileDefaults SourceFile::getFileDefaults() const {
+  return evaluateOrDefault(getASTContext().evaluator, FileDefaultsRequest{this},
+                           {});
 }
 
 namespace {
@@ -3905,6 +4101,9 @@ public:
   MacroWalking getMacroWalkingBehavior() const override {
     return MacroWalking::Expansion;
   }
+
+  // We don't need to collect local decls in skipped bodies.
+  bool shouldWalkIntoSkippedBodies() const override { return false; }
 
   PreWalkAction walkToDeclPre(Decl *D) override {
     switch (D->getKind()) {
@@ -4018,20 +4217,105 @@ void FileUnit::getTopLevelDeclsWhereAttributesMatch(
   Results.erase(newEnd, Results.end());
 }
 
-void FileUnit::getTopLevelDeclsWithAuxiliaryDecls(
-    SmallVectorImpl<Decl*> &results) const {
+/// Recursively visit all the auxiliary extensions for any top-level and nested
+/// types.
+static void
+visitAllAuxiliaryExtensions(Decl *D,
+                            llvm::function_ref<void(Decl *)> addResult) {
+  // Only needs to be done for source files and Clang decls.
+  // FIXME: Should Clang be handling this in ClangModuleUnit::getTopLevelDecls?
+  if (!D->getDeclContext()->isInSwiftSourceFile() && !D->hasClangNode())
+    return;
 
-  std::function<void(Decl *)> addResult;
-  addResult = [&](Decl *decl) {
-    results.push_back(decl);
-    decl->visitAuxiliaryDecls(addResult);
+  class Visitor final : public DeclVisitor<Visitor> {
+    llvm::function_ref<void(Decl *)> AddResult;
+
+  public:
+    Visitor(llvm::function_ref<void(Decl *)> addResult)
+        : AddResult(addResult) {}
+
+    void visitDecl(Decl *D) {
+      // Make sure to visit any peer macros. See the comment in
+      // `getTopLevelItemsWithAuxiliaryDecls` for why this is done separately.
+      D->visitAuxiliaryDecls([&](Decl *D) { visit(D); });
+    }
+
+    void visitMembers(IterableDeclContext *IDC) {
+      auto *D = const_cast<Decl *>(IDC->getDecl());
+      visitDecl(D);
+
+      // Make sure to expand any member macros. Note we intentionally don't use
+      // `getABIMembers` here since that unnecessarily synthesizes a bunch of
+      // implicit decls that don't have extension macros, causing unnecessary
+      // work for lazy type-checking.
+      auto &eval = D->getASTContext().evaluator;
+      (void)evaluateOrDefault(eval, ExpandSynthesizedMemberMacroRequest{D}, {});
+      for (auto *member : IDC->getMembers())
+        visit(member);
+    }
+
+    void visitExtensionDecl(ExtensionDecl *ED) { visitMembers(ED); }
+
+    void visitNominalTypeDecl(NominalTypeDecl *NTD) {
+      NTD->visitAuxiliaryExtensions([&](Decl *D) {
+        visit(D);
+        AddResult(D);
+      });
+      visitMembers(NTD);
+    }
   };
+  Visitor visitor(addResult);
+  visitor.visit(D);
+}
 
+ArrayRef<ASTNode>
+FileUnit::getTopLevelItemsWithAuxiliaryDecls(SmallVectorImpl<ASTNode> &scratch,
+                                             bool visitFreestanding) const {
+  auto add = [&](Decl *decl) { scratch.push_back(decl); };
+  auto addDecl = [&](Decl *decl) {
+    add(decl);
+    decl->visitAuxiliaryDecls(add, visitFreestanding,
+                              /*visitExtensions=*/false, /*recursive=*/true);
+  };
+  // Currently only SourceFiles have top-level code items.
+  if (auto *SF = dyn_cast<SourceFile>(this)) {
+    for (auto item : SF->getTopLevelItems()) {
+      if (auto *D = dyn_cast<Decl *>(item)) {
+        addDecl(D);
+        // Note this isn't in `addDecl` since when `visitFreestanding` is
+        // `false` we don't want to collect freestanding expansions for the
+        // result, but we *do* still want to walk them to find auxiliary
+        // extensions.
+        visitAllAuxiliaryExtensions(D, addDecl);
+      } else {
+        scratch.push_back(item);
+      }
+    }
+  } else {
+    SmallVector<Decl *, 32> decls;
+    getTopLevelDeclsWithAuxiliaryDecls(decls, visitFreestanding);
+    for (auto *D : decls)
+      scratch.push_back(D);
+  }
+  return scratch;
+}
+
+void FileUnit::getTopLevelDeclsWithAuxiliaryDecls(
+    SmallVectorImpl<Decl *> &results, bool visitFreestanding) const {
+  auto add = [&](Decl *decl) { results.push_back(decl); };
+  auto addDecl = [&](Decl *decl) {
+    add(decl);
+    decl->visitAuxiliaryDecls(add, visitFreestanding,
+                              /*visitExtensions=*/false, /*recursive=*/true);
+  };
   SmallVector<Decl *, 32> nonExpandedDecls;
-  nonExpandedDecls.reserve(results.capacity());
   getTopLevelDecls(nonExpandedDecls);
-  for (auto *decl : nonExpandedDecls) {
-    addResult(decl);
+  for (auto *D : nonExpandedDecls) {
+    addDecl(D);
+    // Note this isn't in `addDecl` since when `visitFreestanding` is `false`
+    // we don't want to collect freestanding expansions for the result, but
+    // we *do* still want to walk them to find auxiliary extensions.
+    visitAllAuxiliaryExtensions(D, addDecl);
   }
 }
 
@@ -4087,28 +4371,28 @@ getClangModule(llvm::PointerUnion<const ModuleDecl *, const void *> Union) {
 
 StringRef ModuleEntity::getName(bool useRealNameIfAliased) const {
   assert(!Mod.isNull());
-  if (auto SwiftMod = Mod.dyn_cast<const ModuleDecl*>())
+  if (auto SwiftMod = dyn_cast<const ModuleDecl *>(Mod))
     return useRealNameIfAliased ? SwiftMod->getRealName().str() : SwiftMod->getName().str();
   return getClangModule(Mod)->Name;
 }
 
 std::string ModuleEntity::getFullName(bool useRealNameIfAliased) const {
   assert(!Mod.isNull());
-  if (auto SwiftMod = Mod.dyn_cast<const ModuleDecl*>())
+  if (auto SwiftMod = dyn_cast<const ModuleDecl *>(Mod))
     return std::string(useRealNameIfAliased ? SwiftMod->getRealName() : SwiftMod->getName());
   return getClangModule(Mod)->getFullModuleName();
 }
 
 bool ModuleEntity::isSystemModule() const {
   assert(!Mod.isNull());
-  if (auto SwiftMod = Mod.dyn_cast<const ModuleDecl*>())
+  if (auto SwiftMod = dyn_cast<const ModuleDecl *>(Mod))
     return SwiftMod->isSystemModule();
   return getClangModule(Mod)->IsSystem;
 }
 
 bool ModuleEntity::isNonUserModule() const {
   assert(!Mod.isNull());
-  if (auto *SwiftMod = Mod.dyn_cast<const ModuleDecl *>())
+  if (auto *SwiftMod = dyn_cast<const ModuleDecl *>(Mod))
     return SwiftMod->isNonUserModule();
   // TODO: Should handle clang modules as well
   return getClangModule(Mod)->IsSystem;
@@ -4116,14 +4400,14 @@ bool ModuleEntity::isNonUserModule() const {
 
 bool ModuleEntity::isBuiltinModule() const {
   assert(!Mod.isNull());
-  if (auto SwiftMod = Mod.dyn_cast<const ModuleDecl*>())
+  if (auto SwiftMod = dyn_cast<const ModuleDecl *>(Mod))
     return SwiftMod->isBuiltinModule();
   return false;
 }
 
 const ModuleDecl* ModuleEntity::getAsSwiftModule() const {
   assert(!Mod.isNull());
-  if (auto SwiftMod = Mod.dyn_cast<const ModuleDecl*>())
+  if (auto SwiftMod = dyn_cast<const ModuleDecl *>(Mod))
     return SwiftMod;
   return nullptr;
 }
@@ -4227,7 +4511,7 @@ evaluator::SideEffect CustomDerivativesRequest::evaluate(Evaluator &evaluator,
          afd->getAttrs().getAttributes<DerivativeAttr>()) {
       // Resolve derivative function configurations from `@derivative`
       // attributes by type-checking them.
-      (void)derAttr->getOriginalFunction(sf->getASTContext());
+      (void)derAttr->getOriginalFunctions(sf->getASTContext());
     }
   }
   return {};

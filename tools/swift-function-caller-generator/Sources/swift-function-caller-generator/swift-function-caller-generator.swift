@@ -37,6 +37,9 @@ import WinSDK
 
 @main
 class SwiftMacroTestGen: SyntaxVisitor {
+  var classDecls: [String: ClassDeclSyntax] = [:]
+  var curClass: String? = nil
+
   static func main() {
     if CommandLine.argc < 2 {
       printError("missing module name (passed 0 arguments, expected 2)")
@@ -67,25 +70,141 @@ class SwiftMacroTestGen: SyntaxVisitor {
       // don't try to call the old name of a renamed function
       return .skipChildren
     }
-    let surroundingType = getParentType(res)
-    let selfParam = surroundingType.map { _ in TokenSyntax("self") }
+    if res.attributes.contains(where: { $0.isUnavailable }) {
+      return .skipChildren
+    }
+    let surroundingType = getParentType(res)?.trimmed
+    let isClass = surroundingType != nil && classDecls.keys.contains(surroundingType!.text)
+    let selfParam = surroundingType.flatMap { type in
+      if res.isClassMethod {
+        return type.with(\.trailingTrivia, "")
+      }
+      if isClass, type.text != curClass {
+        return .keyword(.super)
+      }
+      return nil
+    }
     res = createFunctionSignature(res)
     res =
       res
       .with(\.body, createBody(res, selfParam: selfParam))
       .with(\.name, "call_\(res.name.withoutBackticks)")
+      .with(\.leadingTrivia, res.leadingTrivia.withoutComments)
     if let surroundingType {
+      let superKw = selfParam?.text == "super" ? "_super" : ""
+      let classmethod = res.isClassMethod ? "_classmethod" : ""
+      res.name = "\(res.name)_\(surroundingType)\(raw: superKw)\(raw: classmethod)"
       res =
         res
         .with(
-          \.signature.parameterClause.parameters,
-          addSelfParam(
-            res.signature.parameterClause.parameters, surroundingType, selfParam!)
+          \.modifiers,
+          res.modifiers.filter { modifier in
+            switch modifier.name.tokenKind {
+            case .keyword(.open), .keyword(.class), .keyword(.final), .keyword(.public),
+              .keyword(.override):
+              false
+            default:
+              true
+            }
+          }
         )
-        .with(\.leadingTrivia, "\n")
+      let origIndent = node.firstToken(viewMode: .sourceAccurate)!.indentationOfLine
+      res = res.with(\.leadingTrivia, "")
+      if isClass {
+        // filter out "final" above so that we can add it back unconditionally
+        res.modifiers.append(DeclModifierSyntax(name: .keyword(.final), trailingTrivia: .space))
+      }
+      res = res.indented(by: origIndent, indentFirstLine: true)
     }
     print(res)
     return .skipChildren
+  }
+
+  override func visit(_ node: IfConfigDeclSyntax) -> SyntaxVisitorContinueKind {
+    for clause in node.clauses {
+      walk(clause)
+    }
+    print(node.poundEndif, terminator: "")
+    return .skipChildren
+  }
+
+  override func visit(_ node: IfConfigClauseSyntax) -> SyntaxVisitorContinueKind {
+    print(node.with(\.elements, nil), terminator: "")
+    if let elements = node.elements {
+      walk(elements)
+    }
+    return .skipChildren
+  }
+
+  class HasCallableFunction: SyntaxVisitor {
+    var hasCallableFunction = false
+    override func visit(_ node: FunctionDeclSyntax) -> SyntaxVisitorContinueKind {
+      if !node.attributes.contains(where: { $0.isUnavailable }) {
+        hasCallableFunction = true
+      }
+      return .skipChildren
+    }
+  }
+  func shouldVisit(_ node: DeclGroupSyntax) -> Bool {
+    guard !node.attributes.contains(where: { $0.isUnavailable }) else {
+      return false
+    }
+    let walker = HasCallableFunction(viewMode: .all)
+    walker.walk(node.memberBlock)
+    return walker.hasCallableFunction
+  }
+
+  func visitPreImpl(_ node: DeclGroupSyntax, type: TypeSyntaxProtocol) -> SyntaxVisitorContinueKind {
+    guard shouldVisit(node) else {
+      return .skipChildren
+    }
+    let keyword: TokenSyntax = .keyword(
+      .extension, leadingTrivia: Trivia(), trailingTrivia: node.introducer.trailingTrivia)
+    let attributes = node.attributes.filter({ !$0.trimmed.description.starts(with: "@_") })
+      .with(\.leadingTrivia, Trivia())
+      .with(\.trailingTrivia, .newline)
+    let e = ExtensionDeclSyntax(
+      leadingTrivia: .newline, attributes: attributes,
+      modifiers: node.modifiers.with(\.leadingTrivia, Trivia()), extensionKeyword: keyword,
+      extendedType: type,
+      memberBlock: MemberBlockSyntax(stringLiteral: "{"))
+    print(e)
+    return .visitChildren
+  }
+  func visitPostImpl(_ node: DeclGroupSyntax) {
+    if shouldVisit(node) {
+      print("}")
+    }
+  }
+
+  override func visit(_ node: ClassDeclSyntax) -> SyntaxVisitorContinueKind {
+    let ret = visitPreImpl(node, type: IdentifierTypeSyntax(name: node.name))
+    if ret == .visitChildren {
+      classDecls[node.name.trimmed.text] = node
+      curClass = node.name.trimmed.text
+    }
+    return ret
+  }
+  override func visitPost(_ node: ClassDeclSyntax) {
+    if let parentName = node.inheritanceClause?.inheritedTypes.first,
+      let parentClass = classDecls[parentName.type.trimmed.description]
+    {
+      walk(parentClass.memberBlock)
+    }
+    curClass = nil
+    visitPostImpl(node)
+  }
+  override func visit(_ node: StructDeclSyntax) -> SyntaxVisitorContinueKind {
+    visitPreImpl(node, type: IdentifierTypeSyntax(name: node.name))
+  }
+  override func visitPost(_ node: StructDeclSyntax) {
+    visitPostImpl(node)
+  }
+  override func visit(_ node: ExtensionDeclSyntax) -> SyntaxVisitorContinueKind {
+    visitPreImpl(node, type: node.extendedType)
+  }
+  override func visitPost(_ node: ExtensionDeclSyntax) {
+    visitPostImpl(node)
   }
 
   func createFunctionSignature(_ f: FunctionDeclSyntax) -> FunctionDeclSyntax {
@@ -133,8 +252,11 @@ class TypeAliasReplacer: SyntaxRewriter {
 
 func createBody(_ f: FunctionDeclSyntax, selfParam: TokenSyntax?) -> CodeBlockSyntax {
   var call = createCall(f)
+  let unsafeKw = hasUnsafeType(f) ? "unsafe " : ""
   if let selfParam {
-    call = "\(selfParam).\(call)"
+    call = "\(raw: unsafeKw)\(selfParam).\(call)"
+  } else {
+    call = "\(raw: unsafeKw)\(call)"
   }
   return
     """
@@ -166,8 +288,7 @@ func createCall(_ f: FunctionDeclSyntax) -> ExprSyntax {
     return LabeledExprSyntax(
       label: label?.withoutBackticks, colon: colon, expression: arg, trailingComma: comma)
   }
-  let unsafeKw = hasUnsafeType(f) ? "unsafe " : ""
-  return ExprSyntax("\(raw: unsafeKw)\(f.name)(\(LabeledExprListSyntax(labeledArgs)))")
+  return ExprSyntax("\(f.name)(\(LabeledExprListSyntax(labeledArgs)))")
 }
 
 func hasUnsafeType(_ f: FunctionDeclSyntax) -> Bool {
@@ -201,6 +322,12 @@ extension TypeSyntax {
   }
 }
 
+extension FunctionDeclSyntax {
+  var isClassMethod: Bool {
+    return self.modifiers.contains(where: { mod in mod.name.tokenKind == .keyword(.class) })
+  }
+}
+
 // String.contains is not available without Foundation
 extension String {
   public func contains(_ other: String) -> Bool {
@@ -212,10 +339,13 @@ extension String {
   }
 }
 
-func addSelfParam(_ params: FunctionParameterListSyntax, _ type: TokenSyntax, _ name: TokenSyntax)
-  -> FunctionParameterListSyntax
-{
-  return [FunctionParameterSyntax("_ \(name): \(type.trimmed), ")] + params
+func addSelfParam(
+  _ params: FunctionParameterListSyntax, _ type: TokenSyntax, _ name: TokenSyntax,
+  isMutating: Bool = false
+) -> FunctionParameterListSyntax {
+  let typeStr = isMutating ? "inout \(type.trimmed)" : "\(type.trimmed)"
+  let comma = params.isEmpty ? "" : ", "
+  return [FunctionParameterSyntax("_ \(name): \(raw: typeStr)\(raw: comma)")] + params
 }
 
 func getParentType(_ node: some SyntaxProtocol) -> TokenSyntax? {
@@ -227,6 +357,9 @@ func getParentType(_ node: some SyntaxProtocol) -> TokenSyntax? {
   }
   if let classType = parent.as(ClassDeclSyntax.self) {
     return classType.name
+  }
+  if let extensionType = parent.as(ExtensionDeclSyntax.self) {
+    return TokenSyntax("\(raw: extensionType.extendedType.trimmedDescription)")
   }
   return getParentType(parent)
 }
@@ -295,6 +428,22 @@ extension AttributeSyntax {
     default: false
     }
   }
+
+  var isUnavailable: Bool {
+    guard self.attributeName.trimmed.description == "available" else {
+      return false
+    }
+    guard let args = self.arguments else {
+      return false
+    }
+    return switch args {
+    case .availability(let list):
+      list.contains(where: {
+        $0.argument.as(TokenSyntax.self)?.trimmed.text == "unavailable"
+      })
+    default: false
+    }
+  }
 }
 extension AttributeListSyntax.Element {
   var isObsolete: Bool {
@@ -302,6 +451,37 @@ extension AttributeListSyntax.Element {
     case .attribute(let a): return a.isObsolete
     case .ifConfigDecl: return false
     }
+  }
+  var isUnavailable: Bool {
+    switch self {
+    case .attribute(let a): return a.isUnavailable
+    case .ifConfigDecl: return false
+    }
+  }
+}
+
+extension Trivia {
+  var withoutComments: Trivia {
+    var prevWasComment = false
+    return Trivia(pieces: self.pieces.filter { piece in
+      let isComment = switch piece {
+        case .blockComment, .lineComment, .docBlockComment, .docLineComment:
+          true
+        default:
+          false
+      }
+      if isComment {
+        prevWasComment = true
+        return false
+      }
+      if prevWasComment {
+        prevWasComment = false
+        if case .newlines = piece {
+          return false
+        }
+      }
+      return true
+    })
   }
 }
 

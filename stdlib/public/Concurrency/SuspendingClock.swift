@@ -21,7 +21,6 @@ import Swift
 ///
 /// This clock is suitable for high resolution measurements of execution.
 @available(StdlibDeploymentTarget 5.7, *)
-@_unavailableInEmbedded
 public struct SuspendingClock: Sendable {
   public struct Instant: Sendable {
     internal var _value: Swift.Duration
@@ -53,8 +52,7 @@ extension Clock where Self == SuspendingClock {
 }
 
 @available(StdlibDeploymentTarget 5.7, *)
-@_unavailableInEmbedded
-extension SuspendingClock: Clock {
+extension SuspendingClock {
   /// The current instant accounting for machine suspension.
   @available(StdlibDeploymentTarget 5.7, *)
   public var now: SuspendingClock.Instant {
@@ -66,12 +64,16 @@ extension SuspendingClock: Clock {
   public static var now: SuspendingClock.Instant {
     var seconds = Int64(0)
     var nanoseconds = Int64(0)
+#if $Embedded
+    unsafe _platformSuspendingTime(&seconds, &nanoseconds)
+#else
     unsafe _getTime(
       seconds: &seconds,
       nanoseconds: &nanoseconds,
       clock: _ClockID.suspending.rawValue)
+#endif
     return Instant(
-      _value: Duration(_seconds: seconds, nanoseconds: nanoseconds)
+      _value: Swift.Duration(_seconds: seconds, nanoseconds: nanoseconds)
     )
   }
 
@@ -80,13 +82,21 @@ extension SuspendingClock: Clock {
   public var minimumResolution: Swift.Duration {
     var seconds = Int64(0)
     var nanoseconds = Int64(0)
+#if $Embedded
+    unsafe _platformSuspendingResolution(&seconds, &nanoseconds)
+#else
     unsafe _getClockRes(
       seconds: &seconds,
       nanoseconds: &nanoseconds,
       clock: _ClockID.suspending.rawValue)
-    return Duration(_seconds: seconds, nanoseconds: nanoseconds)
+#endif
+    return Swift.Duration(_seconds: seconds, nanoseconds: nanoseconds)
   }
+}
 
+@available(StdlibDeploymentTarget 5.7, *)
+@_unavailableInEmbedded
+extension SuspendingClock: Clock {
 #if !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
   /// Suspend task execution until a given deadline within a tolerance.
   /// If no tolerance is specified then the system may adjust the deadline
@@ -98,6 +108,7 @@ extension SuspendingClock: Clock {
   ///
   /// This function doesn't block the underlying thread.
   @available(StdlibDeploymentTarget 5.7, *)
+  @diagnose(UselessAvailabilityCheck, as: ignored)
   public func sleep(
     until deadline: Instant, tolerance: Swift.Duration? = nil
   ) async throws {
@@ -121,17 +132,15 @@ extension SuspendingClock: Clock {
 }
 
 @available(StdlibDeploymentTarget 5.7, *)
-@_unavailableInEmbedded
 extension SuspendingClock {
   @available(SwiftStdlib 5.7, *)
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public var systemEpoch: Instant {
-    unsafe unsafeBitCast(Duration.seconds(0), to: Instant.self)
+    unsafe unsafeBitCast(Swift.Duration.seconds(0), to: Instant.self)
   }
 }
 
 @available(SwiftStdlib 5.7, *)
-@_unavailableInEmbedded
 extension SuspendingClock.Instant: InstantProtocol {
   public static var now: SuspendingClock.Instant { SuspendingClock().now }
 
@@ -190,35 +199,12 @@ extension SuspendingClock.Instant: InstantProtocol {
   }
 }
 
-#if !$Embedded && !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
-@available(StdlibDeploymentTarget 6.3, *)
-extension SuspendingClock {
+// ==== -----------------------------------------------------------------------
+// MARK: Identifiable
 
-  public func run(_ job: consuming ExecutorJob,
-                  at instant: Instant,
-                  tolerance: Duration?) {
-    guard let executor = Task<Never,Never>.currentSchedulingExecutor else {
-      fatalError("no scheduling executor is available")
-    }
-
-    executor.enqueue(job, at: instant,
-                     tolerance: tolerance,
-                     clock: self)
-  }
-
-  public func enqueue(_ job: consuming ExecutorJob,
-                      on executor: some Executor,
-                      at instant: Instant,
-                      tolerance: Duration?) {
-    if let schedulingExecutor = executor.asSchedulingExecutor {
-      schedulingExecutor.enqueue(job, at: instant,
-                                 tolerance: tolerance,
-                                 clock: self)
-    } else {
-      let trampoline = job.createTrampoline(to: executor)
-      run(trampoline, at: instant, tolerance: tolerance)
-    }
-  }
-
+@available(StdlibDeploymentTarget 6.5, *)
+@_unavailableInEmbedded
+extension SuspendingClock: Identifiable {
+  /// The stable identity of the suspending system clock.
+  public var id: SystemClockID { .suspending }
 }
-#endif

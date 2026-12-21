@@ -1566,6 +1566,9 @@ public:
   /// - () throws(any Error) -> () becomes () -> (@error any Error),
   ///
   /// *not* () -> (@error_indirect Never) or () -> (@error_indirect any Error).
+  ///
+  /// A concrete existential error pattern erases the substituted error type:
+  /// () throws(E) -> () lowered against () throws -> () has `@error any Error`.
   std::optional<std::pair<AbstractionPattern, CanType>>
   getFunctionThrownErrorType(CanAnyFunctionType substFnInterfaceType) const;
 
@@ -1573,6 +1576,15 @@ public:
   /// produce the effective thrown error type to be used when we don't have
   /// a substituted error type.
   CanType getEffectiveThrownErrorType() const;
+
+  /// Given that the value being abstracted is a function, return the
+  /// abstraction pattern for its yield type.
+  AbstractionPattern getFunctionYieldType(unsigned index) const;
+
+  /// Given that the value being abstracted is a function type, and that
+  /// this is not an opaque abstraction pattern, return the yield flags
+  /// for one of its yields.
+  YieldTypeFlags getFunctionYieldFlags(unsigned index) const;
 
   /// Given that the value being abstracted is a function type, return
   /// the abstraction pattern for one of its parameter types.
@@ -1633,7 +1645,7 @@ public:
   /// it.
   AbstractionPattern getReferenceStorageReferentType() const;
 
-  /// Give that the value being abstracted is an existential, return the
+  /// Given that the value being abstracted is an existential, return the
   /// underlying constraint type.
   AbstractionPattern getExistentialConstraintType() const;
 

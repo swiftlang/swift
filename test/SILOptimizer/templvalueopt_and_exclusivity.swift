@@ -9,7 +9,6 @@
 
 // REQUIRES: executable_test
 
-
 // Check that TempLValueElimination does not cause an exclusivity violation at runtime.
 
 //--- module.swift

@@ -13,7 +13,6 @@
 #include "ContextFinder.h"
 #include "RefactoringActions.h"
 #include "swift/AST/Stmt.h"
-#include "swift/Basic/Assertions.h"
 
 using namespace swift::refactoring;
 
@@ -31,7 +30,8 @@ findSourceRangeToWrapInCatch(const ResolvedExprStartCursorInfo &CursorInfo,
   if (Contexts.empty())
     return CharSourceRange();
   auto TargetNode = Contexts.back();
-  BraceStmt *BStmt = dyn_cast<BraceStmt>(TargetNode.dyn_cast<Stmt *>());
+  BraceStmt *BStmt =
+      dyn_cast<BraceStmt>(dyn_cast<Stmt *>(TargetNode));
   auto ConvertToCharRange = [&SM](SourceRange SR) {
     return Lexer::getCharSourceRangeFromSourceRange(SM, SR);
   };

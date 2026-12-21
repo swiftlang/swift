@@ -54,8 +54,8 @@ The following statistics can be recorded:
 
   * For SILFunctions: the number of SIL basic blocks for each SILFunction, the
     number of SIL instructions, the number of SILInstructions of a specific
-    kind (e.g. a number of alloc_ref instructions), the number of debug
-    variables
+    kind (e.g. a number of alloc_ref instructions), the number of dropped
+    debug variables
 
   * For SILModules: the number of SIL basic blocks in the SILModule, the number
     of SIL instructions, the number of SILFunctions, the number of
@@ -129,6 +129,52 @@ not track the number of debug variables: it counts the number of debug variables
 that were present, but aren't anymore. If a variable changes location or scope,
 which is not allowed, it will be counted as lost.
 
+The `-Xllvm -sil-stats-degraded-variables` command-line option enables the
+killed and degraded debug variables counters, along with the lost variables
+one. Instead of only the variables a pass removed, they count the variables a
+pass downgraded. Each variable of a function is in one of these states:
+
+  * *live*: nothing describing it is `undef`.
+  * *partial*: some of it is `undef`. Either it is reconstructed from an
+    `undef`, or some of its fragments are `undef` while others are not. The
+    debugger shows what is left of it.
+  * *killed*: everything describing it is `undef`, and the debugger reports it
+    as optimized out.
+  * *lost*: the function does not describe it at all anymore.
+
+`killedvars` counts the variables which became killed, and `degradedvars` the
+ones which went from live to partial. A variable which was already partial is
+not counted again, as there is no telling how much more of it was lost. The
+counters never count the same variable twice, and a lost variable is only ever
+counted as lost.
+
+Reading these states requires the debug reconstruction blocks to be
+canonicalized, so that an `undef` which the reconstruction depends on has been
+folded through it, and one which it does not depend on leaves no trace. The
+option therefore runs the debug reconstruction block simplification before
+collecting the statistics. This only changes SIL which is invisible to the
+optimizer, but it does mean the option is not entirely free of side effects.
+
+### Subpass level counters
+Passes which transform one instruction or value at a time report each of those
+steps as a subpass, through `SILPassManager::continueWithNextSubpassRun`. The
+`-Xllvm -sil-stats-subpass` command-line option attributes the counters to the
+subpass which produced them, instead of to the whole pass. This makes it
+possible to tell which kind of instruction a monolithic pass such as SILCombine
+loses debug variables on, as it will be included in the pass name (e.g.:
+`SILCombine alloc_stack`).
+
+The option does not enable any counter by itself, it only changes what they are
+attributed to: `-Xllvm -sil-stats-lost-variables` or `-Xllvm
+-sil-stats-degraded-variables` is needed as well, as dropped debug variables are
+the only counters attributed to subpasses so far. Passes which do not report
+subpasses are unaffected, and what a pass does outside of its subpasses is
+still attributed to the pass itself.
+
+Note that this is more expensive than the pass level counters: the debug
+variables of a function are recomputed after every subpass during which an
+instruction was created or removed.
+
 ## Configuring which counters changes should be recorded
 
 The user has a possibility to configure a number of thresholds, which control
@@ -169,6 +215,11 @@ But it is possible to write into a custom file by specifying the following
 command-line option: 
 
   `-Xllvm -sil-stats-output-file=your_file_name`
+  
+When multiple processes are used with the same command, you might want to add
+the following command line option to append the PID to the output file name:
+
+  `-Xllvm -sil-stats-per-process-output`
 
 ## The format of the recorded optimizer counters
 
@@ -193,23 +244,34 @@ And for counter stats it looks like this:
     counters collection, when changes to the SILFunction counters are logged 
     unconditionally, without any on-line filtering.
 * `CounterName` is typically one of `block`, `inst`, `function`, `memory`,
-   `lostvars`, or `inst_instruction_name` if you collect counters for specific
-   kinds of SIL instructions.
+   `lostvars`, `killedvars`, `degradedvars`, or `inst_instruction_name` if you
+   collect counters for specific kinds of SIL instructions.
 * `Symbol` is e.g. the name of a function
 * `StageName` is the name of the current optimizer pipeline stage
-* `TransformName` is the name of the current optimizer transformation/pass
+* `TransformName` is the name of the current optimizer transformation/pass. The
+   subpass name is appended, if applicable
 * `Duration` is the duration of the transformation
-* `TransformPassNumber` is the optimizer pass number. It is useful if you 
-   want to reproduce the result later using 
-   `-Xllvm -sil-opt-pass-count -Xllvm TransformPassNumber`
+* `TransformPassNumber` is the optimizer pass number, counted from 0. With
+   `-Xllvm -sil-stats-subpass`, the subpass number is appended to it as
+   `PassNumber.SubpassNumber`. It is useful if you want to reproduce the result
+   later using `-Xllvm -sil-opt-pass-count=N`, keeping in mind that this
+   option takes the number of passes and subpasses to run: use
+   `TransformPassNumber + 1` to run up to and including the pass which produced
+   the counter, and `TransformPassNumber` to stop right before it. The same
+   applies to the subpass number, so a counter recorded at `4390.7` is
+   reproduced with `-Xllvm -sil-opt-pass-count -Xllvm 4391.8`
 
-## Extract Lost Variables per Pass
+## Extract Dropped Variables per Pass
 
-For lost variables, there is a script to output a CSV with only the amount of
-lost variables per pass. You can then easily open the resulting CSV in Numbers
-to make graphs.
+For dropped variables, there is a script to output a CSV with only the amount of
+lost, killed and degraded variables per pass.
 
 `utils/process-stats-lost-variables csv_file_with_counters > csv_aggregate`
+
+When using per-process output, you can pass all of the files to the same
+script:
+
+`utils/process-stats-lost-variables csv_file_with_counters.* > csv_aggregate`
 
 ## Storing the produced statistics into a database
 

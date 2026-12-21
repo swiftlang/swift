@@ -1,28 +1,18 @@
-// RUN: not %target-swift-emit-ir %s -I %S/Inputs -enable-experimental-cxx-interop 2>&1 | %FileCheck %s
+// RUN: %target-swift-frontend -typecheck -verify %s -I %S/Inputs -cxx-interoperability-mode=default
 
 import ClassTemplateInstantiationErrors
+import ClassTemplateNonTypeParameter
 
-// CHECK: class-template-instantiation-typechecker.swift:7:11: error: could not generate C++ types from the generic Swift types provided; the following Swift type(s) provided to 'MagicWrapper' could not be converted: Optional<_>
 func swiftTemplateArgNotSupported() {
-  var _ = MagicWrapper<Optional>(t: "asdf")
+  var _ = MagicWrapper<Optional>(t: "asdf") // expected-error {{could not generate C++ types from the generic Swift types provided; the following Swift type(s) provided to 'MagicWrapper' could not be converted: Optional<_>}}
+                                            // expected-error@-1 2 {{generic parameter 'Wrapped' could not be inferred}}
 }
 
-// CHECK: class-template-instantiation-typechecker.swift:12:11: error: could not generate C++ types from the generic Swift types provided; the following Swift type(s) provided to 'MagicWrapperWithExplicitCtor' could not be converted: String
 func swiftTemplateArgNotSupportedExplicitCtor() {
-  var _ = MagicWrapperWithExplicitCtor<String>("asdf")
+  var _: MagicWrapperWithExplicitCtor<String> = .init("asdf") // expected-error {{could not generate C++ types from the generic Swift types provided; the following Swift type(s) provided to 'MagicWrapperWithExplicitCtor' could not be converted: String}}
 }
 
-// CHECK: error: no member named 'doesNotExist' in 'IntWrapper'
-// CHECK: note: in instantiation of member function 'CannotBeInstantianted<IntWrapper>::CannotBeInstantianted' requested here
-
-// CHECK: error: no member named 'doesNotExist' in 'IntWrapper'
-// CHECK: note: in instantiation of member function 'CannotBeInstantianted<IntWrapper>::memberWrongType' requested here
-
-// CHECK: error: no member named 'doesNotExist' in 'IntWrapper'
-// CHECK: note: in instantiation of member function 'CannotBeInstantianted<IntWrapper>::argWrongType' requested here
-public func clangErrorReportedOnInstantiation() {
-  _ = CannotBeInstantianted<IntWrapper>(CChar(0), IntWrapper())
-  var z = CannotBeInstantianted<IntWrapper>(IntWrapper())
-  z.memberWrongType()
-  z.argWrongType(IntWrapper())
+// Only type template parameters can be substituted from Swift.
+func swiftArgForNonTypeTemplateParam() {
+  let _: MagicArray<CInt, CInt>? = nil // expected-error {{could not generate C++ types from the generic Swift types provided; the following Swift type(s) provided to 'MagicArray' could not be converted: CInt}}
 }

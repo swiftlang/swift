@@ -29,8 +29,6 @@
 
 namespace swift {
 
-class DiagnosticHelper;
-
 /// Create a swift caching output backend that stores the output from
 /// compiler into a CAS.
 llvm::IntrusiveRefCntPtr<cas::SwiftCASOutputBackend>
@@ -38,7 +36,8 @@ createSwiftCachingOutputBackend(
     llvm::cas::ObjectStore &CAS, llvm::cas::ActionCache &Cache,
     llvm::cas::ObjectRef BaseKey,
     const FrontendInputsAndOutputs &InputsAndOutputs,
-    const FrontendOptions &Opts, FrontendOptions::ActionType Action);
+    const FrontendOptions &Opts, FrontendOptions::ActionType Action,
+    bool WriteOutputHashXAttr, bool UseCASBackend);
 
 /// Replay the output of the compilation from cache.
 /// Return true if outputs are replayed, false otherwise.
@@ -48,7 +47,8 @@ bool replayCachedCompilerOutputs(llvm::cas::ObjectStore &CAS,
                                  DiagnosticEngine &Diag,
                                  const FrontendOptions &Opts,
                                  CachingDiagnosticsProcessor &CDP,
-                                 bool CacheRemarks, bool UseCASBackend);
+                                 bool CacheRemarks, bool UseCASBackend,
+                                 bool WriteOutputHashXAttr);
 
 /// Replay the output of the compilation from cache for one input file.
 /// Return true if outputs are replayed, false otherwise.
@@ -57,11 +57,11 @@ bool replayCachedCompilerOutputsForInput(llvm::cas::ObjectStore &CAS,
                                          const InputFile &Input,
                                          unsigned InputIndex,
                                          DiagnosticEngine &Diag,
-                                         DiagnosticHelper &DiagHelper,
                                          llvm::vfs::OutputBackend &OutBackend,
                                          const FrontendOptions &Opts,
                                          CachingDiagnosticsProcessor &CDP,
-                                         bool CacheRemarks, bool UseCASBackend);
+                                         bool CacheRemarks, bool UseCASBackend,
+                                         bool WriteOutputHashXAttr);
 
 /// Load the cached compile result from cache.
 std::unique_ptr<llvm::MemoryBuffer> loadCachedCompileResultFromCacheKey(
@@ -69,10 +69,21 @@ std::unique_ptr<llvm::MemoryBuffer> loadCachedCompileResultFromCacheKey(
     DiagnosticEngine &Diag, llvm::StringRef CacheKey, file_types::ID Type,
     llvm::StringRef Filename = "");
 
+llvm::Expected<std::optional<llvm::cas::ObjectProxy>>
+loadCachedCompileResultProxy(llvm::cas::ObjectStore &CAS,
+                             llvm::cas::ActionCache &Cache,
+                             llvm::StringRef CacheKey, file_types::ID Type);
+
 llvm::Expected<llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem>>
 createCASFileSystem(llvm::cas::ObjectStore &CAS,
                     const std::string &IncludeTreeRoot,
                     const std::string &IncludeTreeFileList);
+
+/// Create the CAS file system from the clang include tree referenced by the
+/// compile job cache key for an output.
+llvm::Expected<llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem>>
+createCASFileSystemFromCacheKey(llvm::cas::ObjectStore &CAS,
+                                llvm::cas::ObjectRef CacheKey);
 
 std::vector<std::string> remapPathsFromCommandLine(
     ArrayRef<std::string> Args,

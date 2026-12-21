@@ -1,10 +1,10 @@
 // Checks for SPI declarations and limited exportability.
 
 // RUN: %empty-directory(%t)
-// RUN: %target-typecheck-verify-swift -I %t -verify-ignore-unknown -enable-library-evolution -swift-version 5 -package-name myPkg
+// RUN: %target-typecheck-verify-swift -I %t -verify-ignore-unknown -enable-library-evolution -package-name myPkg
 
 // Without -enable-library-evolution the exportability check looks at struct internal properties.
-// RUN: %target-typecheck-verify-swift -I %t -verify-ignore-unknown -swift-version 5 -package-name myPkg
+// RUN: %target-typecheck-verify-swift -I %t -verify-ignore-unknown -package-name myPkg
 
 // SPI declarations
 @_spi(MySPI) public func spiFunc() {}
@@ -131,12 +131,23 @@ public func inlinablePublic() {
   let _ = o1 - o2 // expected-error {{operator function '-' cannot be used in an '@inlinable' function because it is SPI}}
 }
 
+@_spi(S) public enum SPIError: Error { case failed }
+
+@inlinable
+public func inlinablePublicCatchesSPIError() {
+  // The 'do' body doesn't throw, since referencing a case of 'SPIError' would
+  // be diagnosed too.
+  do throws(SPIError) {} // expected-error {{enum 'SPIError' cannot be used in an '@inlinable' function because it is SPI}}
+  catch {} // expected-warning {{'catch' block is unreachable because no errors are thrown in 'do' block}}
+}
+
 @_spi(S)
 @inlinable
 public func inlinableSPI() {
   spiFunc()
   let _ = SPIClass()
   let _ = o1 - o2
+  do throws(SPIError) { throw .failed } catch {}
 }
 
 @_spi(S) func internalFunc() {} // expected-error {{internal global function cannot be declared '@_spi' because only public and open declarations can be '@_spi'}}

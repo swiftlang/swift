@@ -14,19 +14,19 @@ public struct NotFrozen: ~Copyable {
 	@inlinable
 	public consuming func inlinable() {
 		// expected-error @+1 {{consumed but not reinitialized}}
-		consume(field) // expected-note{{}}
+		consume(field) // expected-note{{consumed here}}
 	}
 
 	@_alwaysEmitIntoClient
 	public consuming func aeic() {
 		// expected-error @+1 {{consumed but not reinitialized}}
-		consume(field) // expected-note{{}}
+		consume(field) // expected-note{{consumed here}}
 	}
 
 	@_transparent
 	public consuming func transparent() {
 		// expected-error @+1 {{consumed but not reinitialized}}
-		consume(field) // expected-note{{}}
+		consume(field) // expected-note{{consumed here}}
 	}
 }
 
@@ -55,19 +55,19 @@ internal struct NotFrozenUFI: ~Copyable {
 	@inlinable
 	public consuming func inlinable() {
 		// expected-error @+1 {{consumed but not reinitialized}}
-		consume(field) // expected-note{{}}
+		consume(field) // expected-note{{consumed here}}
 	}
 
 	@_alwaysEmitIntoClient
 	public consuming func aeic() {
 		// expected-error @+1 {{consumed but not reinitialized}}
-		consume(field) // expected-note{{}}
+		consume(field) // expected-note{{consumed here}}
 	}
 
 	@_transparent
 	public consuming func transparent() {
 		// expected-error @+1 {{consumed but not reinitialized}}
-		consume(field) // expected-note{{}}
+		consume(field) // expected-note{{consumed here}}
 	}
 }
 

@@ -22,24 +22,20 @@
 #include "swift/AST/ModuleNameLookup.h"
 #include "swift/AST/NameLookup.h"
 #include "swift/AST/SourceFile.h"
-#include "swift/AST/SubstitutionMap.h"
 #include "swift/AST/TypeCheckRequests.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/Defer.h"
 #include "swift/Basic/Statistic.h"
 #include "swift/ClangImporter/ClangModule.h"
+#include "swift/AST/PrettyStackTrace.h"
 #include "swift/Subsystems.h"
 #include "swift/SymbolGraphGen/DocumentationCategory.h"
 #include "clang/Basic/Module.h"
 #include "llvm/ADT/DenseMap.h"
-#include "llvm/ADT/TinyPtrVector.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/Path.h"
-#include "llvm/Support/SaveAndRestore.h"
 #include "llvm/TargetParser/Host.h"
 #include <algorithm>
-#include <system_error>
 using namespace swift;
 
 //===----------------------------------------------------------------------===//
@@ -223,11 +219,6 @@ private:
   // Ignore other decls.
   void visitDecl(Decl *D) {}
 
-  template<typename ...ArgTypes>
-  InFlightDiagnostic diagnose(ArgTypes &&...Args) {
-    return ctx.Diags.diagnose(std::forward<ArgTypes>(Args)...);
-  }
-
   /// Calls \c bindImport() on unbound imports until \c boundImports is drained.
   void bindPendingImports();
 
@@ -302,7 +293,8 @@ void swift::performImportResolution(SourceFile &SF) {
     return;
 
   FrontendStatsTracer tracer(SF.getASTContext().Stats,
-                             "Import resolution");
+                             "Import resolution",
+                             /*IsIncrementalBuildEvent=*/true);
 
   // If we're silencing parsing warnings, then also silence import warnings.
   // This is necessary for secondary files as they can be parsed and have their
@@ -347,6 +339,8 @@ void swift::performImportResolutionForClangMacroBuffer(
 //===----------------------------------------------------------------------===//
 
 void ImportResolver::visitImportDecl(ImportDecl *ID) {
+  PrettyStackTraceDecl debugStack("resolving", ID);
+
   assert(unboundImports.empty());
 
   // `CxxStdlib` is the only accepted spelling of the C++ stdlib module name.
@@ -380,6 +374,7 @@ void ImportResolver::bindPendingImports() {
 
 void ImportResolver::bindImport(UnboundImport &&I) {
   auto ID = I.getImportDecl();
+  PrettyStackTraceDecl debugStack("binding", ID.getPtrOrNull());
 
   if (!I.checkNotTautological(SF)) {
     // No need to process this import further.
@@ -929,8 +924,10 @@ void UnboundImport::validateResilience(NullablePtr<ModuleDecl> topLevelModule,
                              diag::implementation_only_deprecated);
         inFlight.fixItReplace(import.implementationOnlyRange, "internal");
       }
-    } else if ( // Non-resilient client
-        !shouldSuppressNonResilientImplementationOnlyImportDiagnostic(
+    } else if (!ctx.LangOpts.hasFeature(Feature::CheckImplementationOnly) &&
+               !ctx.LangOpts.hasFeature(
+                   Feature::SerializeAbstractTypeLayoutForHiddenTypes) &&
+               !shouldSuppressNonResilientImplementationOnlyImportDiagnostic(
             targetName.str(), importerName.str())) {
       ctx.Diags.diagnose(import.importLoc,
                          diag::implementation_only_requires_library_evolution,
@@ -1358,7 +1355,12 @@ ScopedImportLookupRequest::evaluate(Evaluator &evaluator,
                  /*hasModuleSelector=*/true, decls,
                  NLKind::QualifiedLookup, ResolutionKind::Overloadable,
                  import->getDeclContext()->getModuleScopeContext(),
-                 import->getLoc(), NL_QualifiedDefault);
+                 import->getLoc(), NLFlags::QualifiedDefault);
+
+  // `import macro` has not been implementd. Filter them out for now.
+  llvm::erase_if(decls, [](ValueDecl *VD) {
+    return isa<MacroDecl>(VD);
+  });
 
   auto importLoc = import->getLoc();
   if (decls.empty()) {

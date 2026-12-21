@@ -14,7 +14,6 @@
 #define SWIFT_SILOPTIMIZER_UTILS_PARTITIONUTILS_H
 
 #include "swift/Basic/Defer.h"
-#include "swift/Basic/FrozenMultiMap.h"
 #include "swift/Basic/ImmutablePointerSet.h"
 #include "swift/Basic/LLVM.h"
 #include "swift/SIL/SILFunction.h"
@@ -28,10 +27,7 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Debug.h"
 
-#include <algorithm>
 #include <variant>
-
-#define DEBUG_TYPE "send-non-sendable"
 
 namespace swift {
 
@@ -66,15 +62,18 @@ struct Region {
 namespace llvm {
 
 template <>
+struct DenseMapInfo<swift::PartitionPrimitives::Element> {
+  using Element = swift::PartitionPrimitives::Element;
+
+  static unsigned getHashValue(Element element) {
+    return DenseMapInfo<unsigned>::getHashValue(element);
+  }
+  static bool isEqual(Element LHS, Element RHS) { return LHS == RHS; }
+};
+
+template <>
 struct DenseMapInfo<swift::PartitionPrimitives::Region> {
   using Region = swift::PartitionPrimitives::Region;
-
-  static Region getEmptyKey() {
-    return Region(DenseMapInfo<unsigned>::getEmptyKey());
-  }
-  static Region getTombstoneKey() {
-    return Region(DenseMapInfo<unsigned>::getTombstoneKey());
-  }
 
   static unsigned getHashValue(Region region) {
     return DenseMapInfo<unsigned>::getHashValue(region);
@@ -90,16 +89,100 @@ class Partition;
 class SendingOperandToStateMap;
 class RegionAnalysisValueMap;
 
+enum class RegionMergeReason : uint8_t {
+  Unknown = 0,
+
+  /// We are assigning src into dst but since src can not be overwritten
+  /// completely, we have to merge the whole region of src into dst
+  /// region. E.x.: a MainActor isolated struct with multiple fields where a
+  /// task-isolated value is merged into one of those fields.
+  Assign = 1,
+
+  /// dstRegionElt is a fake value used by an instruction without a result to
+  /// introduce ActorIsolation into a region of one of its
+  /// parameters. srcRegionElt is a value that is in a region with some other
+  /// incompatible isolation.
+  ///
+  /// E.x.:
+  ///
+  /// 1. Passing a task-isolated value to a MainActor isolated function that
+  /// does not have a result. In this case, the MainActor isolated function will
+  /// create a dstRegionElt that is an ActorIntroducingInst and merge it into
+  /// its operand's regions causing the error.
+  ///
+  /// 2. Casting a value using checked_cast_br_addr to a protocol that is
+  /// potentially an isolated conformance to a value with a conflicting
+  /// isolation.
+  ActorIntroducingInst = 2,
+
+  /// Regions are being merged as a result of capturing values in a
+  /// nonisolated closure. This occurs when a closure with no isolation
+  /// captures multiple values from different isolation domains.
+  ///
+  /// E.x.: A nonisolated closure capturing both a MainActor isolated value
+  /// and a task-isolated value.
+  NonisolatedClosure = 3,
+
+  /// Regions are being merged due to passing values to a compiler builtin
+  /// operation. Builtins do not cross isolation boundaries, so their operands
+  /// must be in compatible regions.
+  ///
+  /// E.x.: Passing values with incompatible isolation to a builtin operation.
+  Builtin = 4,
+
+  /// Regions are being merged due to calling a nonisolated function.
+  /// Nonisolated functions do not establish isolation boundaries, so their
+  /// parameters are merged with the result region.
+  ///
+  /// E.x.: Passing multiple arguments with incompatible isolation to a
+  /// nonisolated function.
+  NonisolatedFunction = 5,
+
+  /// Regions are being merged since we are performing some sort of cast. The
+  /// cast could result in a merge failure if the cast results in a value
+  /// isolated to an isolated conformance and the isolated conformance conflicts
+  /// with the isolation of the input value.
+  Cast = 6,
+
+  First = Assign,
+  Last = Cast,
+};
+
 /// The representative value of the equivalence class that makes up a tracked
 /// value.
 ///
-/// We use a wrapper struct here so that we can inject "fake" actor-isolated
-/// values into the regions of values that become merged into an actor by
-/// calling a function without a non-sendable result.
+/// We model the following value kinds:
+///
+/// 1. SILValue: a normal value. Can be object or memory. If memory, represents
+/// a value stored in that memory.
+///
+/// 2. SILInstruction *: A "fake" actor-isolated values that we inject into the
+/// regions of values that become merged into an actor by calling an actor
+/// isolated function that does not have any non-Sendable results. This results
+/// in us having no value to use to inject the actor-isolatedness into the
+/// region. So we use a "fake" value to do so. We identify it with the
+/// instruction so we have a unique representation of it.
+///
+/// 3. Operand *: A value that was previously in a piece of memory but was
+/// assigned over. We do not want to drop that the given value was already in
+/// that piece of memory since otherwise we could lose that a region was actor
+/// isolated or task isolated. We use the operand of the assign that overwrites
+/// the value to uniquely identify the value in our data structures to ensure
+/// that we distinguish in between the values stored in a piece of memory that
+/// is overwritten multiple times. Example:
+///
+///   %0 = alloc_stack
+///   ...
+///   // Represent original value as the dest operand of
+///   // the assign (the operand referencing %0)....
+///   store %1 to [assign] %0
+///   ...
+///   // So we can distinguish it from this subsequent assignment.
+///   store %2 to [assign] %0
 class RepresentativeValue {
   friend llvm::DenseMapInfo<RepresentativeValue>;
 
-  using InnerType = PointerUnion<SILValue, SILInstruction *>;
+  using InnerType = PointerUnion<SILValue, SILInstruction *, Operand *>;
 
   /// If this is set to a SILValue then it is the actual represented value. If
   /// it is set to a SILInstruction, then this is a "fake" representative value
@@ -112,12 +195,19 @@ public:
   RepresentativeValue(SILValue value) : value(value) {}
   RepresentativeValue(SILInstruction *actorRegionInst)
       : value(actorRegionInst) {}
+  RepresentativeValue(Operand *memoryAssignment) : value(memoryAssignment) {}
 
   operator bool() const { return bool(value); }
 
   void print(llvm::raw_ostream &os) const {
-    if (auto *inst = value.dyn_cast<SILInstruction *>()) {
+    if (auto *inst = dyn_cast<SILInstruction *>(value)) {
       os << "ActorRegionIntroducingInst: " << *inst;
+      return;
+    }
+
+    if (auto *op = dyn_cast<Operand *>(value)) {
+      os << "Value from Overwritten Memory. Op Num: " << op->getOperandNumber()
+         << ". User: " << *op->getUser();
       return;
     }
 
@@ -125,14 +215,22 @@ public:
   }
 
   SILValue getValue() const { return cast<SILValue>(value); }
-  SILValue maybeGetValue() const { return value.dyn_cast<SILValue>(); }
+  SILValue maybeGetValue() const {
+    return dyn_cast_if_present<SILValue>(value);
+  }
   bool hasRegionIntroducingInst() const { return isa<SILInstruction *>(value); }
   SILInstruction *getActorRegionIntroducingInst() const {
     return cast<SILInstruction *>(value);
   }
+  Operand *getOperand() const { return cast<Operand *>(value); }
+  Operand *maybeGetOperand() const {
+    return dyn_cast_if_present<Operand *>(value);
+  }
 
   bool operator==(SILValue other) const {
     if (hasRegionIntroducingInst())
+      return false;
+    if (maybeGetOperand())
       return false;
     return getValue() == other;
   }
@@ -152,14 +250,23 @@ private:
 /// Partition must have no sends to use this. NOTE: There is a method that
 /// takes a Partition and produces a new Partition that does not have any
 /// sends.
+///
+/// Recording is opt-in per function. Only one client rewinds this history --
+/// the isolation-history notes on a sent-non-Sendable error -- and those notes
+/// are off unless the function asks for them (\c
+/// swift::shouldEmitIsolationHistoryFor). Recording anyway would push a node
+/// per PartitionOp per dataflow iteration for every function the region
+/// analysis runs on, so a Factory built with recording off makes every push a
+/// no-op and the history stays empty. Anything that rewinds asserts that
+/// recording was on, so the two gates cannot silently drift apart.
 class IsolationHistory {
 public:
   class Factory;
+  class Node;
 
 private:
   using Element = PartitionPrimitives::Element;
   using Region = PartitionPrimitives::Region;
-  class Node;
 
   // TODO: This shouldn't need to be a friend.
   friend class Partition;
@@ -183,13 +290,22 @@ public:
 
   Node *getHead() const { return head; }
 
+  /// True when the Factory backing this history records nodes. Every push is a
+  /// no-op when this is false.
+  bool isEnabled() const;
+
   /// Push a node that signals the end of a new sequence of history nodes that
   /// should execute together. Must be explicitly ended by a push sequence
   /// end. Is non-rentrant, so one cannot have multiple sequence starts.
   ///
   /// \p loc the SILLocation that identifies the instruction that the "package"
   /// of history nodes that this sequence boundary ends is associated with.
-  Node *pushHistorySequenceBoundary(SILLocation loc);
+  ///
+  /// \p inst the instruction whose PartitionOp produced that package, when the
+  /// boundary is pushed on behalf of one. Retained so that a client rewinding
+  /// the history can report which instruction it is undoing.
+  Node *pushHistorySequenceBoundary(SILLocation loc,
+                                    SILInstruction *inst = nullptr);
 
   /// Push onto the history list that \p value should be added into its own
   /// independent region.
@@ -205,24 +321,33 @@ public:
   void pushRemoveElementFromRegion(Element otherElementInOldRegion,
                                    Element element);
 
-  /// \p elementToMergeInto is the element whose region we merge \p otherRegions
-  /// into.
-  void pushMergeElementRegions(Element elementToMergeInto,
-                               ArrayRef<Element> otherRegions);
+  /// NOTE: Assumes that \p elementInNewRegion and \p elementInOldRegion are not
+  /// in the same region.
+  ///
+  /// \arg elementInNewRegion the element that defines the region that
+  /// elementInOldRegion and otherElementsInOldRegion were merged into.
+  ///
+  /// \arg elementInOldRegion the element in the old region that was actually
+  /// said to be merged by the merge operation.
+  ///
+  /// \arg otherElementsInOldRegion the other elements in the old region that
+  /// were updated to be in the new region. Importantly these were not actually
+  /// used as the merge operand.
+  void pushMergeElementRegions(Element elementInNewRegion,
+                               Element elementInOldRegion,
+                               ArrayRef<Element> otherElementsInOldRegion);
 
   /// Assign \p elementToMerge's region to \p elementToMergeInto's region.
   void pushAssignElementRegions(Element elementToMergeInto,
                                 Element elementToMerge);
 
-  /// Push that \p other should be merged into this region.
-  void pushCFGHistoryJoin(Node *otherNode);
-
-  /// Push the top node of \p history as a CFG history join.
-  void pushCFGHistoryJoin(IsolationHistory history) {
-    return pushCFGHistoryJoin(history.getHead());
-  }
+  /// Push a CFG history join recording that \p predBlock's exit partition was
+  /// merged into this history at a control-flow merge point.
+  void pushCFGHistoryJoin(SILBasicBlock *predBlock);
 
   Node *pop();
+  void print(ASTContext &ctx, llvm::raw_ostream &os) const;
+  SWIFT_DEBUG_DUMPER(dump(ASTContext &ctx)) { print(ctx, llvm::dbgs()); }
 };
 
 class IsolationHistory::Node final
@@ -264,18 +389,34 @@ public:
   };
 
 private:
+  /// Tells what type of node that this is.
   Kind kind;
-  Node *parent;
 
-  /// Child node. Never set on construction.
-  Node *child = nullptr;
+  /// The next pointer of the linked list.
+  Node *next;
+
+  /// The payload of a SequenceBoundary node: the location the "package" of
+  /// history nodes this boundary ends is attributed to, plus the instruction
+  /// the PartitionOp that produced the package came from.
+  ///
+  /// The location is tracked separately from the instruction because for
+  /// PartitionOps sourced from a specific apply argument it is that argument's
+  /// per-argument location rather than the instruction's own location.
+  struct SequenceBoundaryInfo {
+    SILLocation loc;
+    SILInstruction *inst;
+  };
 
   /// Contains:
   ///
-  /// 1. Node * if we have a CFGHistoryJoin.
-  /// 2. A SILLocation if we have a SequenceBoundary.
+  /// 1. A SILBasicBlock * if we have a CFGHistoryJoin — the predecessor block
+  ///    whose exit partition was joined in. The joined branch's history head is
+  ///    not stored; it is recovered on demand as the head of that block's exit
+  ///    partition (from RegionAnalysis), which also gives the full partition to
+  ///    keep rewinding across the join.
+  /// 2. A SequenceBoundaryInfo if we have a SequenceBoundary.
   /// 3. An element otherwise.
-  std::variant<Element, Node *, SILLocation> subject;
+  std::variant<Element, SILBasicBlock *, SequenceBoundaryInfo> data;
 
   /// Number of additional element arguments stored in the tail allocated array.
   unsigned numAdditionalElements;
@@ -285,15 +426,14 @@ private:
     return getTrailingObjects(numAdditionalElements);
   }
 
-  Node(Kind kind, Node *parent)
-      : kind(kind), parent(parent), subject(nullptr) {}
-  Node(Kind kind, Node *parent, SILLocation loc)
-      : kind(kind), parent(parent), subject(loc) {}
-  Node(Kind kind, Node *parent, Element value)
-      : kind(kind), parent(parent), subject(value), numAdditionalElements(0) {}
-  Node(Kind kind, Node *parent, Element primaryElement,
+  Node(Kind kind, Node *next) : kind(kind), next(next), data(nullptr) {}
+  Node(Kind kind, Node *next, SILLocation loc, SILInstruction *inst)
+      : kind(kind), next(next), data(SequenceBoundaryInfo{loc, inst}) {}
+  Node(Kind kind, Node *next, Element value)
+      : kind(kind), next(next), data(value), numAdditionalElements(0) {}
+  Node(Kind kind, Node *next, Element primaryElement,
        std::initializer_list<Element> restOfTheElements)
-      : kind(kind), parent(parent), subject(primaryElement),
+      : kind(kind), next(next), data(primaryElement),
         numAdditionalElements(restOfTheElements.size()) {
     unsigned writeIndex = 0;
     for (Element restElt : restOfTheElements) {
@@ -310,33 +450,43 @@ private:
   }
 
   Node(Kind kind, Node *parent, Element lhsValue, ArrayRef<Element> rhsValue)
-      : kind(kind), parent(parent), subject(lhsValue),
+      : kind(kind), next(parent), data(lhsValue),
         numAdditionalElements(rhsValue.size()) {
     std::uninitialized_copy(rhsValue.begin(), rhsValue.end(),
                             getAdditionalElementArgs().data());
   }
 
-  Node(Kind kind, Node *parent, Node *node)
-      : kind(kind), parent(parent), subject(node), numAdditionalElements(0) {}
+  Node(Kind kind, Node *parent, Element lhsValue, Element rhsValue,
+       ArrayRef<Element> otherRHSValues)
+      : kind(kind), next(parent), data(lhsValue),
+        numAdditionalElements(1 + otherRHSValues.size()) {
+    getAdditionalElementArgs().data()[0] = rhsValue;
+    std::uninitialized_copy(otherRHSValues.begin(), otherRHSValues.end(),
+                            &getAdditionalElementArgs().data()[1]);
+  }
+
+  Node(Kind kind, Node *parent, SILBasicBlock *block)
+      : kind(kind), next(parent), data(block), numAdditionalElements(0) {}
 
 public:
   Kind getKind() const { return kind; }
 
-  Node *getParent() const { return parent; }
-
-  Node *getChild() const { return child; }
-  void setChild(Node *newChild) { child = newChild; }
+  Node *getNext() const { return next; }
+  void setNext(Node *newNext) { next = newNext; }
 
   Element getFirstArgAsElement() const {
     assert(kind != CFGHistoryJoin);
-    assert(std::holds_alternative<Element>(subject));
-    return std::get<Element>(subject);
+    assert(std::holds_alternative<Element>(data));
+    return std::get<Element>(data);
   }
 
-  Node *getFirstArgAsNode() const {
+  /// The predecessor block whose exit partition this CFGHistoryJoin merged in.
+  /// The joined branch's history is recovered as that block's exit-partition
+  /// isolation history (see \c data).
+  SILBasicBlock *getFirstArgAsBlock() const {
     assert(kind == CFGHistoryJoin);
-    assert(std::holds_alternative<Node *>(subject));
-    return std::get<Node *>(subject);
+    assert(std::holds_alternative<SILBasicBlock *>(data));
+    return std::get<SILBasicBlock *>(data);
   }
 
   ArrayRef<Element> getAdditionalElementArgs() const {
@@ -348,19 +498,57 @@ public:
     return getKind() == SequenceBoundary;
   }
 
-  /// If this node is a history sequence join, return its node. Otherwise,
-  /// return nullptr.
-  Node *getHistorySequenceJoin() const {
+  /// If this node is a CFG history join, return the predecessor block whose
+  /// exit partition it merged in. Otherwise, return nullptr.
+  SILBasicBlock *getHistorySequenceJoin() const {
     if (kind != CFGHistoryJoin)
       return nullptr;
-    return getFirstArgAsNode();
+    return getFirstArgAsBlock();
   }
 
   std::optional<SILLocation> getHistoryBoundaryLoc() const {
     if (kind != SequenceBoundary)
       return {};
-    return std::get<SILLocation>(subject);
+    return std::get<SequenceBoundaryInfo>(data).loc;
   }
+
+  /// If this node is a sequence boundary, the instruction whose PartitionOp
+  /// produced the package of history nodes it ends. Null when the boundary was
+  /// not pushed on behalf of a specific instruction (e.g. the initial partition
+  /// built by \c Partition::singleRegion).
+  SILInstruction *getHistoryBoundaryInst() const {
+    if (kind != SequenceBoundary)
+      return nullptr;
+    return std::get<SequenceBoundaryInfo>(data).inst;
+  }
+
+  /// Returns true if rewinding this node changes the partition it is popped
+  /// from. Sequence boundaries and CFG joins are pure markers: rewinding them
+  /// leaves the element-to-region mapping alone.
+  bool doesRewindingMutatePartition() const {
+    switch (kind) {
+    case AddNewRegionForElement:
+    case RemoveLastElementFromRegion:
+    case RemoveElementFromRegion:
+    case MergeElementRegions:
+      return true;
+    case CFGHistoryJoin:
+    case SequenceBoundary:
+      return false;
+    }
+    llvm_unreachable("Covered switch isn't covered?!");
+  }
+
+  void print(ASTContext &ctx, llvm::raw_ostream &os,
+             unsigned whitespacePrefix) const;
+  void print(ASTContext &ctx, llvm::raw_ostream &os) const {
+    print(ctx, os, 0);
+  }
+  SWIFT_DEBUG_DUMPER(dump(ASTContext &ctx)) { print(ctx, llvm::dbgs()); }
+
+  /// Print this node on a single line without a trailing newline.
+  void printOneLine(llvm::raw_ostream &os,
+                    const SourceManager &sourceMgr) const;
 };
 
 class IsolationHistory::Factory {
@@ -369,24 +557,39 @@ class IsolationHistory::Factory {
 
   llvm::BumpPtrAllocator &allocator;
 
+  /// Whether the histories this hands out record anything. See the note on
+  /// \c IsolationHistory for why this is opt-in.
+  bool enabled;
+
 public:
-  Factory(llvm::BumpPtrAllocator &allocator) : allocator(allocator) {}
+  /// \p enabled whether the histories this hands out record nodes. Pass
+  /// \c swift::shouldEmitIsolationHistoryFor(fn) for the function being
+  /// analyzed; pass true only when the client is going to rewind the history
+  /// regardless, as the unit tests do.
+  Factory(llvm::BumpPtrAllocator &allocator, bool enabled)
+      : allocator(allocator), enabled(enabled) {}
 
   Factory(IsolationHistory::Factory &&other) = delete;
   Factory &operator=(IsolationHistory::Factory &&other) = delete;
   Factory(const IsolationHistory::Factory &other) = delete;
   Factory &operator=(const IsolationHistory::Factory &other) = delete;
 
+  bool isEnabled() const { return enabled; }
+
   /// Returns a new isolation history without any history.
   IsolationHistory get() { return IsolationHistory(this); }
 };
+
+inline bool IsolationHistory::isEnabled() const {
+  return factory && factory->enabled;
+}
 
 /// A struct that represents a specific "sending" operand of an ApplySite.
 struct SendingOperandState {
   /// The dynamic isolation info of the region of value when we sent.
   ///
   /// This will contain the isolated value if we found one.
-  SILDynamicMergedIsolationInfo isolationInfo;
+  std::optional<SILDynamicMergedIsolationInfo> isolationInfo;
 
   /// The dynamic isolation history at this point.
   IsolationHistory isolationHistory;
@@ -397,8 +600,31 @@ struct SendingOperandState {
   /// assignment to the var in a closure.
   bool isClosureCaptured;
 
+  /// Set to true if the operand was sent by a send with the
+  /// SendDespiteMatchingIsolation flag. In such a case, a later use isn't
+  /// squelched when the isolation of the function matches the isolation of the
+  /// sending instruction.
+  bool sentDespiteMatchingIsolation;
+
   SendingOperandState(IsolationHistory history)
-      : isolationInfo(), isolationHistory(history), isClosureCaptured(false) {}
+      : isolationInfo(), isolationHistory(history), isClosureCaptured(false),
+        sentDespiteMatchingIsolation(false) {}
+
+  bool merge(SILDynamicMergedIsolationInfo newIsolationInfo) {
+    if (!isolationInfo) {
+      isolationInfo = newIsolationInfo;
+      return true;
+    }
+    auto newIsolation = isolationInfo->merge(newIsolationInfo);
+    if (!newIsolation)
+      return false;
+    isolationInfo = newIsolation;
+    return true;
+  }
+
+  SILIsolationInfo getIsolationInfo() const {
+    return isolationInfo.value().getIsolationInfo();
+  }
 };
 
 class SendingOperandToStateMap {
@@ -424,8 +650,27 @@ namespace swift {
 /// SILInstructions can be translated to
 enum class PartitionOpKind : uint8_t {
   /// Assign one value to the region of another, takes two args, second arg
-  /// must already be tracked with a non-sent region
-  Assign,
+  /// must already be tracked with a non-sent region.
+  ///
+  /// In this case, we do not care if there is a value already in the SSA value,
+  /// so this can be either an object value or an address value that is produced
+  /// from an instruction. It cannot be an address produced by a different
+  /// instruction that we are initializing or writing over.
+  AssignDirect,
+
+  /// Assign to a piece of memory produced by a different instruction
+  /// indirectly. Takes 3 arguments:
+  ///
+  /// - arg1 (dest): the element representing the memory location being written.
+  /// - arg2 (src): the element representing the value being stored.
+  /// - arg3 (overwritten): the element for the value that was in the memory
+  ///   before.
+  ///
+  /// NOTE: We do not care if there was actually a value in memory or not. We
+  /// will track a new value for the overwritten value. If there wasn't anything
+  /// in the memory location we will just have a disconnected value. We should
+  /// track destruction more closely in the future.
+  AssignIndirect,
 
   /// Assign one value to a fresh region, takes one arg.
   ///
@@ -454,6 +699,10 @@ enum class PartitionOpKind : uint8_t {
   /// Due to an async let or something like that a value that was sent is
   /// no longer sent.
   UndoSend,
+
+  /// Undo only the sends by a set of operands. A region stays sent if other
+  /// operands also sent it. Takes no args.
+  UndoSendByOperands,
 
   /// Require the region of a value to be non-sent, takes one arg.
   Require,
@@ -502,7 +751,52 @@ public:
     /// element of the region that was captured by reference in a closure, we
     /// can ignore the use.
     RequireOfMutableBaseOfSendableValue,
+
+    /// This is a send that isn't elided when the sent region shares the
+    /// isolation of the sending instruction, and whose later uses aren't
+    /// squelched when the isolation of the function matches. Used for the
+    /// captures that the body of an isolated noncopyable closure sends, which
+    /// the body treats as disconnected.
+    SendDespiteMatchingIsolation = 1 << 1,
+
+    // RegionMergeReason is packed into bits 2-4 (3 bits total).
+    // With 3 bits, we can represent 8 values (0-7).
+    RegionMergeReasonBitStart = 2,
+    RegionMergeReasonBitEnd = 5,
+
+#ifdef REGION_MERGE_REASON_DEF
+#error "REGION_MERGE_REASON_DEF already defined"
+#endif
+#define REGION_MERGE_REASON_DEF(NAME)                                          \
+  RegionMergeReason##NAME = uint8_t(RegionMergeReason::NAME)                   \
+                            << RegionMergeReasonBitStart
+    REGION_MERGE_REASON_DEF(Assign),
+    REGION_MERGE_REASON_DEF(ActorIntroducingInst),
+    REGION_MERGE_REASON_DEF(NonisolatedClosure),
+    REGION_MERGE_REASON_DEF(Builtin),
+    REGION_MERGE_REASON_DEF(NonisolatedFunction),
+#undef REGION_MERGE_REASON_DEF
+
+    // Mask = ((1 << number_of_bits) - 1) << first_bit
+    // With 3 bits starting at bit 2: ((1 << 3) - 1) << 2 = 7 << 2 = 0b11100
+    RegionMergeReasonMask = uint8_t(unsigned(1 << (RegionMergeReasonBitEnd -
+                                                   RegionMergeReasonBitStart)) -
+                                    1)
+                            << RegionMergeReasonBitStart,
+    RegionMergeReasonFirst = RegionMergeReasonAssign,
+    RegionMergeReasonLast = RegionMergeReasonNonisolatedFunction,
   };
+
+  static_assert((uint8_t(Flag::RequireOfMutableBaseOfSendableValue) |
+                 uint8_t(Flag::SendDespiteMatchingIsolation)) <
+                    (1 << unsigned(Flag::RegionMergeReasonBitStart)) &&
+                "Flags overlap the RegionMergeReason bits");
+  static_assert((1 << unsigned(Flag::RegionMergeReasonBitStart)) <=
+                    unsigned(Flag::RegionMergeReasonFirst) &&
+                "Out of bit region");
+  static_assert((1 << unsigned(Flag::RegionMergeReasonBitEnd)) >
+                    uint8_t(Flag::RegionMergeReasonLast) &&
+                "Out of bit region");
   using Options = OptionSet<Flag>;
 
 private:
@@ -512,15 +806,20 @@ private:
 
   std::optional<Element> opArg1;
   std::optional<Element> opArg2;
+  std::optional<Element> opArg3;
+
+  /// The operands whose sends an UndoSendByOperands op undoes.
+  ImmutablePointerSet<Operand *> *sendingOps = nullptr;
 
   PartitionOpKind opKind;
 
-  Options options;
+  uint8_t options;
 
   // TODO: can the following declarations be merged?
   PartitionOp(PartitionOpKind opKind, Element arg1,
               SILInstruction *sourceInst = nullptr, Options options = {})
-      : source(sourceInst), opArg1(arg1), opKind(opKind), options(options) {
+      : source(sourceInst), opArg1(arg1), opKind(opKind),
+        options(options.toRaw()) {
     assert(((opKind != PartitionOpKind::Send &&
              opKind != PartitionOpKind::UndoSend) ||
             sourceInst) &&
@@ -529,7 +828,8 @@ private:
 
   PartitionOp(PartitionOpKind opKind, Element arg1, Operand *sourceOperand,
               Options options = {})
-      : source(sourceOperand), opArg1(arg1), opKind(opKind), options(options) {
+      : source(sourceOperand), opArg1(arg1), opKind(opKind),
+        options(options.toRaw()) {
     assert(((opKind != PartitionOpKind::Send &&
              opKind != PartitionOpKind::UndoSend) ||
             bool(sourceOperand)) &&
@@ -539,7 +839,7 @@ private:
   PartitionOp(PartitionOpKind opKind, Element arg1, Element arg2,
               SILInstruction *sourceInst = nullptr, Options options = {})
       : source(sourceInst), opArg1(arg1), opArg2(arg2), opKind(opKind),
-        options(options) {
+        options(options.toRaw()) {
     assert(((opKind != PartitionOpKind::Send &&
              opKind != PartitionOpKind::UndoSend) ||
             sourceInst) &&
@@ -547,24 +847,51 @@ private:
   }
 
   PartitionOp(PartitionOpKind opKind, Element arg1, Element arg2,
-              Operand *sourceOp = nullptr, Options options = {})
+              Operand *sourceOp = nullptr, Options options = {},
+              RegionMergeReason reason = RegionMergeReason::Unknown)
       : source(sourceOp), opArg1(arg1), opArg2(arg2), opKind(opKind),
         options(options) {
-    assert((opKind == PartitionOpKind::Assign ||
+    // Use the helper to put the reason in so we do not hard code it here.
+    setRegionMergeReason(reason);
+    assert((opKind == PartitionOpKind::AssignDirect ||
             opKind == PartitionOpKind::Merge) &&
-           "Only supported for assign and merge");
+           "Only supported for assign_direct, merge, and merge_failure");
+  }
+
+  PartitionOp(PartitionOpKind opKind, Element arg1, Element arg2, Element arg3,
+              Operand *sourceOp = nullptr, Options options = {})
+      : source(sourceOp), opArg1(arg1), opArg2(arg2), opArg3(arg3),
+        opKind(opKind), options(options) {
+    assert(opKind == PartitionOpKind::AssignIndirect &&
+           "Only supported for assign_indirect");
   }
 
   PartitionOp(PartitionOpKind opKind, SILInstruction *sourceInst,
               Options options = {})
       : source(sourceInst), opKind(opKind), options(options) {}
 
+  PartitionOp(PartitionOpKind opKind,
+              ImmutablePointerSet<Operand *> *sendingOps,
+              SILInstruction *sourceInst)
+      : source(sourceInst), sendingOps(sendingOps), opKind(opKind), options(0) {
+    assert(opKind == PartitionOpKind::UndoSendByOperands && sourceInst &&
+           !sendingOps->empty() && "Only supported for undo_send_by_operands");
+  }
+
   friend class Partition;
 
 public:
-  static PartitionOp Assign(Element destElt, Element srcElt,
-                            Operand *srcOperand = nullptr) {
-    return PartitionOp(PartitionOpKind::Assign, destElt, srcElt, srcOperand);
+  static PartitionOp AssignDirect(Element destElt, Element srcElt,
+                                  Operand *srcOperand = nullptr) {
+    return PartitionOp(PartitionOpKind::AssignDirect, destElt, srcElt,
+                       srcOperand);
+  }
+
+  static PartitionOp AssignIndirect(Element destElt, Element srcElt,
+                                    Element overwrittenDestValueElt,
+                                    Operand *srcOperand = nullptr) {
+    return PartitionOp(PartitionOpKind::AssignIndirect, destElt, srcElt,
+                       overwrittenDestValueElt, srcOperand);
   }
 
   static PartitionOp AssignFresh(Element elt,
@@ -582,18 +909,30 @@ public:
                        sourceInst);
   }
 
-  static PartitionOp Send(Element tgt, Operand *sendingOp) {
-    return PartitionOp(PartitionOpKind::Send, tgt, sendingOp);
+  static PartitionOp Send(Element tgt, Operand *sendingOp,
+                          Options options = {}) {
+    return PartitionOp(PartitionOpKind::Send, tgt, sendingOp, options);
   }
 
   static PartitionOp UndoSend(Element tgt, SILInstruction *unsendingInst) {
     return PartitionOp(PartitionOpKind::UndoSend, tgt, unsendingInst);
   }
 
+  /// Undo only the sends by \p sendingOps, unlike UndoSend, which undoes every
+  /// send of a value's region. \p unsendingInst is the instruction after which
+  /// the sends are undone.
+  static PartitionOp
+  UndoSendByOperands(ImmutablePointerSet<Operand *> *sendingOps,
+                     SILInstruction *unsendingInst) {
+    return PartitionOp(PartitionOpKind::UndoSendByOperands, sendingOps,
+                       unsendingInst);
+  }
+
   static PartitionOp Merge(Element destElement, Element srcElement,
+                           RegionMergeReason reason,
                            Operand *sourceOperand = nullptr) {
     return PartitionOp(PartitionOpKind::Merge, destElement, srcElement,
-                       sourceOperand);
+                       sourceOperand, {}, reason);
   }
 
   static PartitionOp Require(Element tgt, SILInstruction *sourceInst = nullptr,
@@ -620,7 +959,9 @@ public:
 
   bool operator==(const PartitionOp &other) const {
     return opKind == other.opKind && opArg1 == other.opArg1 &&
-           opArg2 == other.opArg2 && source == other.source;
+           opArg2 == other.opArg2 && opArg3 == other.opArg3 &&
+           sendingOps == other.sendingOps && source == other.source &&
+           options == other.options;
   };
 
   bool operator<(const PartitionOp &other) const {
@@ -634,7 +975,7 @@ public:
       // non-null >= null always.
       if (opArg1.has_value() && !other.opArg1.has_value())
         return false;
-      return *opArg1 < other.opArg1.has_value();
+      return *opArg1 < other.opArg1;
     }
 
     if (opArg2 != other.opArg2) {
@@ -644,24 +985,60 @@ public:
       // non-null >= null always.
       if (opArg2.has_value() && !other.opArg2.has_value())
         return false;
-      return *opArg2 < other.opArg2.has_value();
+      return *opArg2 < other.opArg2;
     }
 
-    return source < other.source;
+    if (opArg3 != other.opArg3) {
+      // null < non-null always.
+      if (!opArg3.has_value() && other.opArg3.has_value())
+        return true;
+      // non-null >= null always.
+      if (opArg3.has_value() && !other.opArg3.has_value())
+        return false;
+      return *opArg3 < other.opArg3;
+    }
+
+    if (sendingOps != other.sendingOps)
+      return std::less<>()(sendingOps, other.sendingOps);
+
+    if (source != other.source) {
+      return source < other.source;
+    }
+
+    return options < other.options;
   }
 
   PartitionOpKind getKind() const { return opKind; }
 
   Element getOpArg1() const { return opArg1.value(); }
   Element getOpArg2() const { return opArg2.value(); }
+  Element getOpArg3() const { return opArg3.value(); }
 
-  Options getOptions() const { return options; }
+  /// Return options without merge failure reasons. Those are just stored
+  /// inline.
+  Options getOptions() const {
+    return Options(options & ~uint8_t(Flag::RegionMergeReasonMask));
+  }
+
+  RegionMergeReason getRegionMergeReason() const {
+    // Apply the mask and then shift over the final result.
+    return RegionMergeReason((options & uint8_t(Flag::RegionMergeReasonMask)) >>
+                             uint8_t(Flag::RegionMergeReasonBitStart));
+  }
+
+  void setRegionMergeReason(RegionMergeReason reason) {
+    // Mask out the old bits and shift in the new bits.
+    options = (options & ~uint8_t(Flag::RegionMergeReasonMask)) |
+              (uint8_t(reason) << unsigned(Flag::RegionMergeReasonBitStart));
+  }
 
   void getOpArgs(SmallVectorImpl<Element> &args) const {
     if (opArg1.has_value())
       args.push_back(*opArg1);
     if (opArg2.has_value())
       args.push_back(*opArg2);
+    if (opArg3.has_value())
+      args.push_back(*opArg3);
   }
 
   SILInstruction *getSourceInst() const {
@@ -673,6 +1050,12 @@ public:
   bool hasSourceInst() const { return isa<SILInstruction *>(source); }
 
   Operand *getSourceOp() const { return cast<Operand *>(source); }
+
+  /// The operands whose sends an UndoSendByOperands op undoes.
+  ImmutablePointerSet<Operand *> *getSendingOps() const {
+    assert(opKind == PartitionOpKind::UndoSendByOperands);
+    return sendingOps;
+  }
 
   SILLocation getSourceLoc() const { return getSourceInst()->getLoc(); }
 
@@ -703,15 +1086,19 @@ private:
   /// multi map here. The implication of this is that when we are performing
   /// dataflow we use a union operation to combine CFG elements and just take
   /// the first instruction that we see.
+  ///
+  /// NOTE: This should never be touched directly without canonicalizing!
   llvm::SmallMapVector<Region, SendingOperandSet *, 2> regionToSendingOpMap;
 
   /// Label each index with a non-negative (unsigned) label if it is associated
   /// with a valid region.
+  ///
+  /// NOTE: This should never be touched directly without canonicalizing!
   std::map<Element, Region> elementToRegionMap;
 
   /// Track a label that is guaranteed to be strictly larger than all in use,
   /// and therefore safe for use as a fresh label.
-  Region freshLabel = Region(0);
+  Region nextAvailableRegionNum = Region(0);
 
   /// An immutable data structure that we use to push/pop isolation history.
   IsolationHistory history;
@@ -736,16 +1123,11 @@ public:
   static Partition singleRegion(SILLocation loc, ArrayRef<Element> indices,
                                 IsolationHistory inputHistory);
 
-  /// Return a new Partition that has each element of \p indices in their own
-  /// region.
-  static Partition separateRegions(SILLocation loc, ArrayRef<Element> indices,
-                                   IsolationHistory inputHistory);
-
   /// Test two partititons for equality by first putting them in canonical form
   /// then comparing for exact equality.
   ///
   /// Runs in linear time.
-  static bool equals(Partition &fst, Partition &snd) {
+  static bool equals(const Partition &fst, const Partition &snd) {
     fst.canonicalize();
     snd.canonicalize();
 
@@ -761,6 +1143,7 @@ public:
   }
 
   bool isTrackingElement(Element val) const {
+    // This is safe to perform without canonicalizing.
     return elementToRegionMap.count(val);
   }
 
@@ -770,6 +1153,11 @@ public:
   /// If val was marked as sent, unmark it as sent. Returns true if we found
   /// that \p val was sent. We return false otherwise.
   bool undoSend(Element val);
+
+  /// Remove \p sendingOps from the operands that sent each region. A region
+  /// stays sent if other operands also sent it.
+  void undoSendByOperands(SendingOperandSet *sendingOps,
+                          SendingOperandSetFactory &ptrSetFactory);
 
   /// If \p newElt is not being tracked, create a new region for \p newElt. If
   /// \p newElt is already being tracked, remove it from its old region as well.
@@ -782,15 +1170,36 @@ public:
   void assignElement(Element oldElt, Element newElt, bool updateHistory = true);
 
   bool areElementsInSameRegion(Element firstElt, Element secondElt) const {
+    canonicalize();
     return elementToRegionMap.at(firstElt) == elementToRegionMap.at(secondElt);
   }
 
-  Region getRegion(Element elt) const { return elementToRegionMap.at(elt); }
+  Region getRegion(Element elt) const {
+    canonicalize();
+    return elementToRegionMap.at(elt);
+  }
 
   using iterator = std::map<Element, Region>::iterator;
+  using const_iterator = std::map<Element, Region>::const_iterator;
+
+private:
   iterator begin() { return elementToRegionMap.begin(); }
   iterator end() { return elementToRegionMap.end(); }
-  llvm::iterator_range<iterator> range() { return {begin(), end()}; }
+  const_iterator begin() const { return elementToRegionMap.begin(); }
+  const_iterator end() const { return elementToRegionMap.end(); }
+
+public:
+  /// Return an iterator over the element/range in this partition. Will
+  /// canonicalize the region if necessary to ensure that elements are matched
+  /// to their canonical region.
+  ///
+  /// NOTE: To work with iterators without canonicalizing, please use begin/end
+  /// directly. This should only be done internally to the Partition
+  /// implementation. We never want to expose
+  llvm::iterator_range<const_iterator> range() const {
+    canonicalize();
+    return {begin(), end()};
+  }
 
   void clearSendingOperandState() { regionToSendingOpMap.clear(); }
 
@@ -800,25 +1209,32 @@ public:
     return p;
   }
 
-  /// Rewind one PartitionOp worth of history from the partition.
+  /// Pop and undo one history node from this partition, returning the node that
+  /// was popped (its effect on the partition has already been reversed), or
+  /// null when the history is empty. Multiple nodes can make up one PartitionOp
+  /// worth of history; a caller rewinds by calling this in a loop and
+  /// inspecting each returned node (e.g. its kind, flow value, or — for a
+  /// CFGHistoryJoin — its predecessor block).
   ///
-  /// If we rewind through a join, the joined isolation history before merging
-  /// is inserted into \p foundJoinedHistories which should be processed
-  /// afterwards if the current linear history does not find what one is looking
-  /// for.
+  /// A popped CFGHistoryJoin appends its predecessor block to
+  /// \p foundJoinedBlocks; the joined branch itself is recovered from that
+  /// block's exit partition.
   ///
-  /// NOTE: This can only be used if one has cleared the sent state using
-  /// Partition::clearSendingOperandState or constructed a new Partiton using
-  /// Partition::removingSendingOperandState(). This is because history
-  /// rewinding doesn't use send information so just to be careful around
-  /// potential invariants being broken, we just require the elimination of the
-  /// send information.
-  ///
-  /// \returns true if there is more history that can be popped.
-  bool popHistory(SmallVectorImpl<IsolationHistory> &foundJoinedHistories);
+  /// This can only be used if one is not tracking sending-operand state (see
+  /// \c clearSendingOperandState / \c removingSendingOperandState) — history
+  /// rewinding does not use send information.
+  const IsolationHistoryNode *
+  popHistoryOnce(SmallVectorImpl<SILBasicBlock *> &foundJoinedBlocks);
 
   /// Returns true if this value has any isolation history stored.
   bool hasHistory() const { return bool(history.getHead()); }
+
+  /// True when this partition's history is being recorded, and so when it is
+  /// worth snapshotting the partition for a later isolation-history walk.
+  ///
+  /// Distinct from \c hasHistory(): a partition can be recording and not have
+  /// pushed anything yet.
+  bool isRecordingIsolationHistory() const { return history.isEnabled(); }
 
   /// Returns the number of nodes of stored history.
   ///
@@ -831,7 +1247,7 @@ public:
       return count;
     ++count;
 
-    while ((head = head->getParent()))
+    while ((head = head->getNext()))
       ++count;
 
     return count;
@@ -846,41 +1262,19 @@ public:
   /// NOTE: snd is passed in as mutable since we may canonicalize snd. We will
   /// not perform any further mutations to snd.
   ///
+  /// \p sndBlock is the predecessor block \p snd is the exit partition of, if
+  /// known; it is recorded on the CFG history join so the join can later be
+  /// rewound by recovering \p sndBlock's exit partition.
+  ///
   /// Runs in quadratic time.
-  static Partition join(const Partition &fst, Partition &snd);
-
-  /// Return a vector of the sent values in this partition.
-  std::vector<Element> getSentValues() const {
-    // For effeciency, this could return an iterator not a vector.
-    std::vector<Element> sentVals;
-    for (auto [i, _] : elementToRegionMap)
-      if (isSent(i))
-        sentVals.push_back(i);
-    return sentVals;
-  }
-
-  /// Return a vector of the non-sent regions in this partition, each
-  /// represented as a vector of values.
-  std::vector<std::vector<Element>> getNonSentRegions() const {
-    // For effeciency, this could return an iterator not a vector.
-    std::map<Region, std::vector<Element>> buckets;
-
-    for (auto [i, label] : elementToRegionMap)
-      buckets[label].push_back(i);
-
-    std::vector<std::vector<Element>> doubleVec;
-
-    for (auto [_, bucket] : buckets)
-      doubleVec.push_back(bucket);
-
-    return doubleVec;
-  }
+  static Partition join(const Partition &fst, Partition &snd,
+                        SILBasicBlock *sndBlock = nullptr);
 
   void dump_labels() const LLVM_ATTRIBUTE_USED {
     llvm::dbgs() << "Partition";
     if (canonical)
       llvm::dbgs() << "(canonical)";
-    llvm::dbgs() << "(fresh=" << freshLabel << "){";
+    llvm::dbgs() << "(fresh=" << nextAvailableRegionNum << "){";
     for (const auto &[i, label] : elementToRegionMap)
       llvm::dbgs() << "[" << i << ": " << label << "] ";
     llvm::dbgs() << "}\n";
@@ -888,7 +1282,16 @@ public:
 
   SWIFT_DEBUG_DUMP { print(llvm::dbgs()); }
 
-  void print(llvm::raw_ostream &os) const;
+  /// Print out this partition.
+  ///
+  /// If passed in printRegionIsolation is expected to print to the passed in
+  /// stream a representation of the region and return true if it actually
+  /// printed anything. If it returns true, we will emit a ' :' afterwards. If
+  /// false, we will not emit anything. The suggestion would be to just print
+  /// for non-disconnected isolations.
+  void print(llvm::raw_ostream &os,
+             std::function<bool(llvm::raw_ostream &, Region)>
+                 printRegionIsolation = nullptr) const;
 
   SWIFT_DEBUG_DUMPER(dumpVerbose()) { printVerbose(llvm::dbgs()); }
 
@@ -898,24 +1301,38 @@ public:
   void printHistory(llvm::raw_ostream &os) const;
 
   /// See docs on \p history.pushHistorySequenceBoundary().
-  IsolationHistoryNode *pushHistorySequenceBoundary(SILLocation loc) {
-    return history.pushHistorySequenceBoundary(loc);
+  IsolationHistoryNode *
+  pushHistorySequenceBoundary(SILLocation loc, SILInstruction *inst = nullptr) {
+    return history.pushHistorySequenceBoundary(loc, inst);
   }
 
-  bool isSent(Element val) const {
-    auto iter = elementToRegionMap.find(val);
+private:
+  /// The non-const body behind \c canonicalize.
+  void canonicalizeImpl();
+
+  /// Return region if we have it. Will canonicalize the partition b
+  std::optional<Region> maybeGetRegion(Element elt) const {
+    canonicalize();
+    auto iter = elementToRegionMap.find(elt);
     if (iter == elementToRegionMap.end())
-      return false;
-    return regionToSendingOpMap.count(iter->second);
+      return {};
+    return iter->second;
+  }
+
+public:
+  bool isSent(Element val) {
+    if (auto r = maybeGetRegion(val))
+      return regionToSendingOpMap.count(*r);
+    return false;
   }
 
   /// Return the instruction that sent \p val's region or nullptr
   /// otherwise.
-  SendingOperandSet *getSentOperandSet(Element val) const {
-    auto iter = elementToRegionMap.find(val);
-    if (iter == elementToRegionMap.end())
+  SendingOperandSet *getSentOperandSet(Element val) {
+    auto region = maybeGetRegion(val);
+    if (!region)
       return nullptr;
-    auto iter2 = regionToSendingOpMap.find(iter->second);
+    auto iter2 = regionToSendingOpMap.find(*region);
     if (iter2 == regionToSendingOpMap.end())
       return nullptr;
     auto *set = iter2->second;
@@ -927,8 +1344,9 @@ public:
   /// elementToRegionMap.
   ///
   /// Asserts when NDEBUG is set. Does nothing otherwise.
-  void validateRegionToSendingOpMapRegions() const {
+  void validateRegionToSendingOpMapRegions() {
 #ifndef NDEBUG
+    canonicalize();
     llvm::SmallSet<Region, 8> regions;
     for (auto [eltNo, regionNo] : elementToRegionMap) {
       regions.insert(regionNo);
@@ -941,7 +1359,7 @@ public:
 
   /// Used only in assertions, check that Partitions promised to be canonical
   /// are actually canonical
-  bool is_canonical_correct() const;
+  bool is_canonical_correct();
 
   /// Merge the regions of two indices while maintaining canonicality. Returns
   /// the final region used.
@@ -950,23 +1368,26 @@ public:
   Region merge(Element fst, Element snd, bool updateHistory = true);
 
 private:
-  /// Pop one history node. Multiple history nodes can make up one PartitionOp
-  /// worth of history, so this is called by popHistory.
-  ///
-  /// Returns true if we succesfully popped a single history node.
-  bool popHistoryOnce(SmallVectorImpl<IsolationHistory> &foundJoinHistoryNodes);
-
   /// A canonical region is defined to have its region number as equal to the
   /// minimum element number of all of its assigned element numbers. This
   /// routine goes through the element -> region map and transforms the
   /// partition state to restore this property.
   ///
   /// This runs in linear time.
-  void canonicalize();
+  ///
+  /// Const because canonicalization only relabels regions: it never changes
+  /// which elements share a region, so it does not change what this partition
+  /// means. Being callable on a const partition lets a read-only query run
+  /// against a partition the caller does not own, instead of copying it first
+  /// just to be allowed to ask.
+  void canonicalize() const;
 
   /// Walk the elementToRegionMap updating all elements in the region of \p
   /// targetElement will be changed to now point at \p newRegion.
-  void horizontalUpdate(Element targetElement, Region newRegion,
+  ///
+  /// \arg mergedElements out parameter that includes all elements in the old
+  /// region that were updated. It does not include elementInOldRegion.
+  void horizontalUpdate(Element elementInOldRegion, Region newRegion,
                         SmallVectorImpl<Element> &mergedElements);
 
   /// Push onto the history list that \p element should be added into its own
@@ -988,16 +1409,19 @@ private:
     history.pushRemoveElementFromRegion(elementFromOldRegion, elementToRemove);
   }
 
-  /// Push that \p other should be merged into this region.
-  void pushCFGHistoryJoin(IsolationHistory otherHistory) {
-    if (auto *head = otherHistory.head)
-      history.pushCFGHistoryJoin(head);
+  /// Record that \p predBlock's exit partition was merged into this partition's
+  /// history at a control-flow merge point.
+  void pushCFGHistoryJoin(SILBasicBlock *predBlock) {
+    history.pushCFGHistoryJoin(predBlock);
   }
 
-  /// NOTE: Assumes that \p elementToMergeInto and \p otherRegions are disjoint.
-  void pushMergeElementRegions(Element elementToMergeInto,
-                               ArrayRef<Element> otherRegions) {
-    history.pushMergeElementRegions(elementToMergeInto, otherRegions);
+  /// \see IsolationHistory::pushMergeElementRegions.
+  void
+  pushMergeElementRegions(Element elementInNewRegion,
+                          Element elementInOldRegion,
+                          ArrayRef<Element> otherElementsInOldRegion = {}) {
+    history.pushMergeElementRegions(elementInNewRegion, elementInOldRegion,
+                                    otherElementsInOldRegion);
   }
 
   /// Remove a single element without touching the region to sending inst
@@ -1012,6 +1436,20 @@ private:
     assert(result && "Failed to erase?!");
   }
 };
+
+} // namespace swift
+
+namespace llvm {
+
+inline llvm::raw_ostream &operator<<(llvm::raw_ostream &os,
+                                     const swift::Partition &p) {
+  p.print(os);
+  return os;
+}
+
+} // namespace llvm
+
+namespace swift {
 
 /// Swift style enum we use to decouple and reduce boilerplate in between the
 /// diagnostic and non-diagnostic part of the infrastructure.
@@ -1067,10 +1505,15 @@ public:
     Element sentElement;
     SILDynamicMergedIsolationInfo isolationRegionInfo;
 
+    /// The partition at the point where the error was emitted, for isolation
+    /// history rewinding. None when history recording is off for this function.
+    std::optional<Partition> partition;
+
     SentNeverSendableError(const PartitionOp &op, Element sentElement,
-                           SILDynamicMergedIsolationInfo isolationRegionInfo)
+                           SILDynamicMergedIsolationInfo isolationRegionInfo,
+                           std::optional<Partition> &&p)
         : op(&op), sentElement(sentElement),
-          isolationRegionInfo(isolationRegionInfo) {}
+          isolationRegionInfo(isolationRegionInfo), partition(std::move(p)) {}
 
     SentNeverSendableError(SentNeverSendableError &&other) = default;
     SentNeverSendableError &operator=(SentNeverSendableError &&other) = default;
@@ -1090,13 +1533,19 @@ public:
     SILValue srcValue;
     SILDynamicMergedIsolationInfo srcIsolationRegionInfo;
 
+    /// The partition at the assignment, for isolation history rewinding. None
+    /// when history recording is off for this function.
+    std::optional<Partition> partition;
+
     AssignNeverSendableIntoSendingResultError(
         const PartitionOp &op, Element destElement,
         SILFunctionArgument *destValue, Element srcElement, SILValue srcValue,
-        SILDynamicMergedIsolationInfo srcIsolationRegionInfo)
+        SILDynamicMergedIsolationInfo srcIsolationRegionInfo,
+        std::optional<Partition> &&p)
         : op(&op), destElement(destElement), destValue(destValue),
           srcElement(srcElement), srcValue(srcValue),
-          srcIsolationRegionInfo(srcIsolationRegionInfo) {}
+          srcIsolationRegionInfo(srcIsolationRegionInfo),
+          partition(std::move(p)) {}
 
     AssignNeverSendableIntoSendingResultError(
         AssignNeverSendableIntoSendingResultError &&other) = default;
@@ -1136,10 +1585,15 @@ public:
     Element inoutSendingElement;
     SILDynamicMergedIsolationInfo isolationInfo;
 
+    /// The partition at the exiting terminator, for isolation history
+    /// rewinding. None when history recording is off for this function.
+    std::optional<Partition> partition;
+
     InOutSendingNotDisconnectedAtExitError(
         const PartitionOp &op, Element elt,
-        SILDynamicMergedIsolationInfo isolation)
-        : op(&op), inoutSendingElement(elt), isolationInfo(isolation) {}
+        SILDynamicMergedIsolationInfo isolation, std::optional<Partition> &&p)
+        : op(&op), inoutSendingElement(elt), isolationInfo(isolation),
+          partition(std::move(p)) {}
 
     InOutSendingNotDisconnectedAtExitError(
         InOutSendingNotDisconnectedAtExitError &&other) = default;
@@ -1167,18 +1621,29 @@ public:
     /// parameter of a actor isolated method... this is that actor isolation.
     SILDynamicMergedIsolationInfo isolationInfo;
 
-    InOutSendingReturnedError(const PartitionOp &op,
-                              Element inoutSendingElement,
-                              Element returnedValue,
-                              SILDynamicMergedIsolationInfo isolationInfo = {})
-        : op(&op), inoutSendingElement(inoutSendingElement),
-          returnedValue(returnedValue), isolationInfo(isolationInfo) {}
+    /// If set, the emitter should downgrade this error to a warning.
+    bool downgradeToWarning = false;
+
+    /// The partition at the exiting terminator, for isolation history
+    /// rewinding. None when history recording is off for this function.
+    std::optional<Partition> partition;
 
     InOutSendingReturnedError(const PartitionOp &op,
                               Element inoutSendingElement,
-                              SILDynamicMergedIsolationInfo isolationInfo = {})
+                              Element returnedValue,
+                              SILDynamicMergedIsolationInfo isolationInfo = {},
+                              std::optional<Partition> &&p = {})
+        : op(&op), inoutSendingElement(inoutSendingElement),
+          returnedValue(returnedValue), isolationInfo(isolationInfo),
+          partition(std::move(p)) {}
+
+    InOutSendingReturnedError(const PartitionOp &op,
+                              Element inoutSendingElement,
+                              SILDynamicMergedIsolationInfo isolationInfo = {},
+                              std::optional<Partition> &&p = {})
         : InOutSendingReturnedError(op, inoutSendingElement,
-                                    inoutSendingElement, isolationInfo) {}
+                                    inoutSendingElement, isolationInfo,
+                                    std::move(p)) {}
 
     InOutSendingReturnedError(InOutSendingReturnedError &&other) = default;
     InOutSendingReturnedError &
@@ -1196,11 +1661,17 @@ public:
     Element firstInoutSendingParam;
     SmallVector<Element, 1> otherInOutSendingParams;
 
+    /// The partition at the exiting terminator, for isolation history
+    /// rewinding. None when history recording is off for this function.
+    std::optional<Partition> partition;
+
     InOutSendingParametersInSameRegionError(
         const PartitionOp &op, Element firstInoutSendingParam,
-        SmallVector<Element, 1> &&otherInOutSendingParams)
+        SmallVector<Element, 1> &&otherInOutSendingParams,
+        std::optional<Partition> &&p)
         : op(&op), firstInoutSendingParam(firstInoutSendingParam),
-          otherInOutSendingParams(std::move(otherInOutSendingParams)) {}
+          otherInOutSendingParams(std::move(otherInOutSendingParams)),
+          partition(std::move(p)) {}
 
     InOutSendingParametersInSameRegionError(
         InOutSendingParametersInSameRegionError &&other) = default;
@@ -1227,6 +1698,64 @@ public:
         NonSendableIsolationCrossingResultError &&other) = default;
     NonSendableIsolationCrossingResultError &
     operator=(NonSendableIsolationCrossingResultError &&other) = default;
+
+    void print(llvm::raw_ostream &os, RegionAnalysisValueMap &valueMap) const;
+
+    SWIFT_DEBUG_DUMPER(dump(RegionAnalysisValueMap &valueMap)) {
+      print(llvm::dbgs(), valueMap);
+    }
+  };
+
+  /// Error emitted when attempting to merge two regions with incompatible
+  /// isolation domains.
+  ///
+  /// This error is detected during partition evaluation when we try to merge
+  /// a source region into a destination region, but their isolation attributes
+  /// are incompatible (e.g., merging a task-isolated value into a MainActor-
+  /// isolated value).
+  ///
+  /// The error contains:
+  /// - srcRegionElt: An element from the source region being merged
+  /// - dstRegionElt: An element from the destination region (merge target)
+  /// - Isolation info for both regions
+  /// - Reason: Context about why the merge is happening (assign, function call,
+  ///   etc.), which enables emitting better diagnostics than just "a merge
+  ///   happened here". For example, we can say "cannot pass X to function Y"
+  ///   instead of "cannot merge region X into region Y".
+  struct IncompatibleRegionMergeError {
+    using Reason = RegionMergeReason;
+
+    const PartitionOp *op;
+
+    Element srcRegionElt;
+    SILDynamicMergedIsolationInfo srcIsolationRegionInfo;
+    Element dstRegionElt;
+    SILDynamicMergedIsolationInfo dstIsolationRegionInfo;
+    Reason reason;
+
+    /// The partition *before* the failed merge, for isolation history
+    /// rewinding. The two regions are still separate here -- the error is
+    /// raised before assignElement/merge runs -- which is what lets each side
+    /// be explained by its own independent walk. None when history recording is
+    /// off.
+    std::optional<Partition> partition;
+
+    IncompatibleRegionMergeError(
+        const PartitionOp &op, Element srcRegionElt,
+        SILDynamicMergedIsolationInfo srcIsolationRegionInfo,
+        Element dstRegionElt,
+        SILDynamicMergedIsolationInfo dstIsolationRegionInfo,
+        Reason reason = Reason::Unknown, std::optional<Partition> &&p = {})
+        : op(&op), srcRegionElt(srcRegionElt),
+          srcIsolationRegionInfo(srcIsolationRegionInfo),
+          dstRegionElt(dstRegionElt),
+          dstIsolationRegionInfo(dstIsolationRegionInfo), reason(reason),
+          partition(std::move(p)) {}
+
+    IncompatibleRegionMergeError(IncompatibleRegionMergeError &&other) =
+        default;
+    IncompatibleRegionMergeError &
+    operator=(IncompatibleRegionMergeError &&other) = default;
 
     void print(llvm::raw_ostream &os, RegionAnalysisValueMap &valueMap) const;
 
@@ -1368,28 +1897,54 @@ public:
   /// The bool result is if it is captured by a closure element. That only is
   /// computed if \p sourceOp is non-null.
   std::optional<std::pair<SILDynamicMergedIsolationInfo, bool>>
-  getIsolationRegionInfo(Region region, Operand *sourceOp) const {
+  getIsolationRegionInfo(Region region, Operand *sourceOp) {
     bool isClosureCapturedElt = false;
-    std::optional<SILDynamicMergedIsolationInfo> isolationRegionInfo =
-        SILDynamicMergedIsolationInfo();
+    std::optional<SILDynamicMergedIsolationInfo> isolationRegionInfo;
 
     for (const auto &pair : p.range()) {
       if (pair.second == region) {
-        isolationRegionInfo =
-            isolationRegionInfo->merge(getIsolationRegionInfo(pair.first));
-        if (!isolationRegionInfo)
+        auto other = getIsolationRegionInfo(pair.first);
+        // If other is invalid, just return nil.
+        if (!bool(other))
           return {};
+
+        // Otherwise, if we haven't tracked any isolation region info
+        // yet... just assign our optional to that and continue.
+        if (!isolationRegionInfo.has_value()) {
+          isolationRegionInfo = other;
+          continue;
+        }
+
+        // If we have an isolation region info that is not invalid at this point
+        // in our accumulator and other should not be invalid either. Perform
+        // the merge.
+        assert(isolationRegionInfo.has_value() && bool(*isolationRegionInfo) &&
+               "Should have a valid, non-invalid isolation");
+        isolationRegionInfo = isolationRegionInfo->merge(other);
+
+        // Then check if as a result of merging, we now have an invalid value,
+        // return nil in such a case.
+        if (!bool(isolationRegionInfo.value()))
+          return {};
+
+        // Otherwise, gather if we have a closure capture.
         if (sourceOp) {
           isClosureCapturedElt |= isClosureCaptured(pair.first, sourceOp);
         }
       }
     }
 
+    // If we found any element in our region, we should have a value in our
+    // accumulator. This signals some sort of error. Return nil in such a case.
+    if (!isolationRegionInfo.has_value())
+      return {};
+
+    // Otherwise, return the value that we computed.
     return {{isolationRegionInfo.value(), isClosureCapturedElt}};
   }
 
   /// Overload of \p getIsolationRegionInfo without an Operand.
-  SILDynamicMergedIsolationInfo getIsolationRegionInfo(Region region) const {
+  SILDynamicMergedIsolationInfo getIsolationRegionInfo(Region region) {
     if (auto opt = getIsolationRegionInfo(region, nullptr))
       return opt->first;
     return SILDynamicMergedIsolationInfo();
@@ -1431,6 +1986,28 @@ public:
     return SILValue();
   }
 
+  /// If \p region is contains a sending indirect out parameter, return that.
+  std::optional<Element> findSendingOutParameterInRegion(Region region) const {
+    for (const auto &pair : p.range()) {
+      if (pair.second != region)
+        continue;
+      // See if we have an indirect out parameter...
+      if (asImpl().getSendingIndirectOutParameter(pair.first)) {
+        return pair.first;
+      }
+
+      // If this was not an out parameter, return {}.
+      return {};
+    }
+
+    // After going over our loop, if result is not SILValue(), then we found
+    // that our region is not disconnected due only to a single 'indirect out'
+    // parameter. If SILValue() then we had all disconnected values. If we found
+    // multiple non-disconnected things, we would have bailed earlier in the
+    // loop itself.
+    return {};
+  }
+  
   /// Given the region \p regionOfInOutSendingParam containing the 'inout
   /// sending' parameter \p firstInOutSendingParam, see if that region contains
   /// any other 'inout sending' parameters with greater element numbers than \p
@@ -1489,6 +2066,8 @@ public:
   /// Some evaluators pass in mock operands that one cannot call getUser()
   /// upon. So to allow for this, provide a routine that our impl can override
   /// if they need to.
+  static SILInstruction *getUser(Operand *op) { return Impl::getUser(op); }
+
   static SILIsolationInfo getIsolationInfo(const PartitionOp &partitionOp) {
     return Impl::getIsolationInfo(partitionOp);
   }
@@ -1539,11 +2118,21 @@ public:
     // assign an actor introducing inst.
     auto rep = getRepresentativeValue(op.getOpArg2()).getValue();
     if (dynamicRegionIsolation.isDisconnected() ||
-        staticRegionIsolation.isUnsafeNonIsolated())
+        staticRegionIsolation.isUnsafeNonIsolated()) {
+      REGIONBASEDISOLATION_VERBOSE_LOG(
+          llvm::dbgs()
+          << "    * Note: Eliding assign-into-sending-result error. "
+             "Reason: "
+          << (dynamicRegionIsolation.isDisconnected()
+                  ? "assigned region is disconnected"
+                  : "assigned value is nonisolated(unsafe)")
+          << "\n");
       return;
+    }
 
     handleError(AssignNeverSendableIntoSendingResultError(
-        op, op.getOpArg1(), fArg, op.getOpArg2(), rep, dynamicRegionIsolation));
+        op, op.getOpArg1(), fArg, op.getOpArg2(), rep, dynamicRegionIsolation,
+        getSnapshotForIsolationHistory()));
   }
 
   /// Apply \p op to the partition op.
@@ -1551,37 +2140,149 @@ public:
     if (shouldEmitVerboseLogging()) {
       REGIONBASEDISOLATION_VERBOSE_LOG(llvm::dbgs() << "Applying: ";
                                        op.print(llvm::dbgs()));
-      REGIONBASEDISOLATION_VERBOSE_LOG(llvm::dbgs() << "    Before: ";
-                                       p.print(llvm::dbgs()));
+      REGIONBASEDISOLATION_VERBOSE_LOG(llvm::dbgs() << "    Before: "; p.print(
+          llvm::dbgs(), [&](llvm::raw_ostream &os, Region region) -> bool {
+            auto regionInfo = getIsolationRegionInfo(region);
+            if (regionInfo.isDisconnected())
+              return false;
+            regionInfo.printForOneLineLogging(op.getSourceInst()->getFunction(),
+                                              os);
+            return true;
+          }));
     }
     SWIFT_DEFER {
       if (shouldEmitVerboseLogging()) {
-        REGIONBASEDISOLATION_VERBOSE_LOG(llvm::dbgs() << "    After:  ";
-                                         p.print(llvm::dbgs()));
+        REGIONBASEDISOLATION_VERBOSE_LOG(
+            llvm::dbgs() << "    After:  ";
+            p.print(llvm::dbgs(), [&](llvm::raw_ostream &os, Region region) {
+              auto regionInfo = getIsolationRegionInfo(region);
+              if (regionInfo.isDisconnected())
+                return false;
+              regionInfo.printForOneLineLogging(
+                  op.getSourceInst()->getFunction(), os);
+              return true;
+            }));
       }
       assert(p.is_canonical_correct());
     };
 
     // Set the boundary so that as we push, this shows when to stop processing
     // for this PartitionOp.
-    SILLocation loc = op.hasSourceInst() ? getLoc(op.getSourceInst())
-                                         : getLoc(op.getSourceOp());
-    p.pushHistorySequenceBoundary(loc);
+    //
+    // For PartitionOps sourced from a specific apply argument operand, prefer
+    // the apply's per-argument SILLocation when one is stored. This is the
+    // ONLY consumer of those per-argument locations today: the location ends
+    // up on a SequenceBoundary node and is read back by the
+    // IsolationHistoryNoteEmitter chain walker. When the producer (SILGen)
+    // hasn't filled in per-argument locations, getArgumentLoc() falls back to
+    // the apply's anchor location, so behavior is unchanged for functions
+    // that haven't opted in to isolation-history.
+    SILLocation loc = SILLocation::invalid();
+    SILInstruction *boundaryInst = nullptr;
+    if (op.hasSourceInst()) {
+      boundaryInst = op.getSourceInst();
+      loc = getLoc(boundaryInst);
+    } else if (Operand *srcOp = op.getSourceOp()) {
+      boundaryInst = getUser(srcOp);
+      loc = getLoc(srcOp);
+    }
+    p.pushHistorySequenceBoundary(loc, boundaryInst);
 
     switch (op.getKind()) {
-    case PartitionOpKind::Assign: {
-      assert(p.isTrackingElement(op.getOpArg2()) &&
+    case PartitionOpKind::AssignDirect: {
+      auto destElement = op.getOpArg1();
+      auto srcElement = op.getOpArg2();
+      assert(p.isTrackingElement(srcElement) &&
              "Assign PartitionOp's source argument should be already tracked");
 
       // First emit any errors if we are assigning a non-disconnected thing into
       // a sending result.
       handleAssignNonDisconnectedIntoSendingResult(op);
 
+      // Check if our actual destElement is directly actor isolated in a way
+      // that does not match our srcElement's region. In that case, the memory
+      // itself is actor isolated and we have to emit an incompatible merge
+      // error.
+      auto destIsolation = getIsolationRegionInfo(destElement);
+      auto srcRegIsolation = getIsolationRegionInfo(p.getRegion(srcElement));
+      if (!srcRegIsolation.merge(destIsolation)) {
+        // If we are not tracking dest yet, we need to start tracking it. We do
+        // not need to do this in the general case since the assign will handle
+        // it. But since we are not assigning, we need to do this now.
+        if (!p.isTrackingElement(destElement)) {
+          p.trackNewElement(destElement);
+        }
+
+        // See if either of our elements are nonisolated(unsafe). In such a
+        // case, we need to avoid emitting the error. We still do not merge
+        // since regions can only have one isolation and we would break that
+        // invariant when looking at other values in the region that are not
+        // marked as nonisolated(unsafe).
+        if (getIsolationRegionInfo(srcElement).isUnsafeNonIsolated() ||
+            getIsolationRegionInfo(destElement).isUnsafeNonIsolated()) {
+          REGIONBASEDISOLATION_VERBOSE_LOG(
+              llvm::dbgs() << "    * Note: Eliding merge error. Reason: "
+                              "src or dest element is nonisolated(unsafe)\n");
+          return;
+        }
+        return handleError(IncompatibleRegionMergeError(
+            op, srcElement, srcRegIsolation, destElement, destIsolation,
+            RegionMergeReason::Assign, getSnapshotForIsolationHistory()));
+      }
+
       // Then perform the actual assignment.
       //
       // NOTE: This does not emit any errors on purpose. We rely on requires and
       // other instructions to emit errors.
-      p.assignElement(op.getOpArg1(), op.getOpArg2());
+      p.assignElement(destElement, srcElement);
+      return;
+    }
+    case PartitionOpKind::AssignIndirect: {
+      auto destElement = op.getOpArg1();
+      auto srcElement = op.getOpArg2();
+      assert(p.isTrackingElement(destElement) &&
+             "Assign PartitionOp's dest argument should be already tracked");
+      assert(p.isTrackingElement(srcElement) &&
+             "Assign PartitionOp's source argument should be already tracked");
+
+      // First emit any errors if we are assigning a non-disconnected thing into
+      // a sending result.
+      handleAssignNonDisconnectedIntoSendingResult(op);
+
+      // Check if our actual destElement is directly actor isolated in a way
+      // that does not match our srcElement's region. In that case, the memory
+      // itself is actor isolated and we have to emit an incompatible merge
+      // error.
+      auto destIsolation = getIsolationRegionInfo(destElement);
+      auto srcRegIsolation = getIsolationRegionInfo(p.getRegion(srcElement));
+      if (!srcRegIsolation.merge(destIsolation)) {
+        // See if either of our elements are nonisolated(unsafe). In such a
+        // case, we need to avoid emitting the error. We still do not merge
+        // since regions can only have one isolation and we would break that
+        // invariant when looking at other values in the region that are not
+        // marked as nonisolated(unsafe).
+        if (getIsolationRegionInfo(srcElement).isUnsafeNonIsolated() ||
+            getIsolationRegionInfo(destElement).isUnsafeNonIsolated()) {
+          REGIONBASEDISOLATION_VERBOSE_LOG(
+              llvm::dbgs() << "    * Note: Eliding merge error. Reason: "
+                              "src or dest element is nonisolated(unsafe)\n");
+          return;
+        }
+        return handleError(IncompatibleRegionMergeError(
+            op, srcElement, srcRegIsolation, destElement, destIsolation,
+            RegionMergeReason::Assign, getSnapshotForIsolationHistory()));
+      }
+
+      // Create extra region for our dest and merge it into dest's region.
+      auto oldValueElement = op.getOpArg3();
+      p.trackNewElement(oldValueElement);
+      p.merge(destElement, oldValueElement);
+
+      // Then perform the actual assignment.
+      //
+      // NOTE: This does not emit any errors on purpose. We rely on requires and
+      // other instructions to emit errors.
+      p.assignElement(destElement, srcElement);
       return;
     }
     case PartitionOpKind::AssignFresh: {
@@ -1601,6 +2302,9 @@ public:
       // element. In such a case, this is also not a real send point.
       Element sentElement = op.getOpArg1();
       if (getIsolationRegionInfo(sentElement).isUnsafeNonIsolated()) {
+        REGIONBASEDISOLATION_VERBOSE_LOG(
+            llvm::dbgs() << "    * Note: Eliding send. Reason: "
+                            "sent element is nonisolated(unsafe)\n");
         return;
       }
 
@@ -1623,41 +2327,55 @@ public:
       std::tie(sentRegionIsolation, regionHasClosureCapturedElt) = *pairOpt;
 
       auto calleeIsolationInfo = getIsolationInfo(op);
+      bool sendDespiteMatchingIsolation = op.getOptions().contains(
+          PartitionOp::Flag::SendDespiteMatchingIsolation);
 
       // If our callee and region are both actor isolated and part of the same
       // isolation domain, do not treat this as a send.
-      if (calleeIsolationInfo.isActorIsolated() &&
-          sentRegionIsolation.hasSameIsolation(calleeIsolationInfo))
+      if (!sendDespiteMatchingIsolation &&
+          calleeIsolationInfo.isActorIsolated() &&
+          sentRegionIsolation.hasSameIsolation(calleeIsolationInfo)) {
+        REGIONBASEDISOLATION_VERBOSE_LOG(
+            llvm::dbgs() << "    * Note: Eliding send. Reason: "
+                            "callee and sent region share actor isolation\n");
         return;
+      }
 
       // At this point, check if our sent value is not disconnected. If so, emit
       // a sent never sendable helper.
       if (sentRegionIsolation && !sentRegionIsolation.isDisconnected()) {
-        return handleSendNeverSentHelper(op, op.getOpArg1(), sentRegionIsolation);
+        return handleSentNeverSendableHelper(op, op.getOpArg1(),
+                                             sentRegionIsolation);
       }
 
       // Next see if we are disconnected and have the same isolation. In such a
       // case, if we are not marked explicitly as sending, we do not send
       // since the disconnected value is allowed to be resued after we
-      // return. If we are passed as a sending parameter, we cannot do this.
-      if (auto *sourceInst = Impl::getSourceInst(op)) {
-        if (auto fas = FullApplySite::isa(sourceInst);
-            (!fas || !fas.isSending(*op.getSourceOp())) &&
-            sentRegionIsolation.isDisconnected() && calleeIsolationInfo &&
-            sentRegionIsolation.hasSameIsolation(calleeIsolationInfo))
-          return;
+      // return. If we are passed as a sending parameter, or sent despite
+      // matching isolation, we cannot do this.
+      if (!sendDespiteMatchingIsolation) {
+        if (auto *sourceInst = Impl::getSourceInst(op)) {
+          if (auto fas = FullApplySite::isa(sourceInst);
+              (!fas || !fas.isSending(*op.getSourceOp())) &&
+              sentRegionIsolation.isDisconnected() && calleeIsolationInfo &&
+              sentRegionIsolation.hasSameIsolation(calleeIsolationInfo)) {
+            REGIONBASEDISOLATION_VERBOSE_LOG(
+                llvm::dbgs()
+                << "    * Note: Eliding send. Reason: disconnected value with "
+                   "matching isolation passed to a non-sending parameter\n");
+            return;
+          }
+        }
       }
 
       // Mark op.getOpArg1() as sent.
       SendingOperandState &state = operandToStateMap.get(op.getSourceOp());
       state.isClosureCaptured |= regionHasClosureCapturedElt;
-      if (auto newInfo = state.isolationInfo.merge(sentRegionIsolation)) {
-        state.isolationInfo = *newInfo;
-      } else {
+      state.sentDespiteMatchingIsolation |= sendDespiteMatchingIsolation;
+      if (!state.merge(sentRegionIsolation)) {
         handleError(UnknownCodePatternError(op));
       }
       assert(state.isolationInfo && "Cannot have unknown");
-      state.isolationHistory.pushCFGHistoryJoin(p.getIsolationHistory());
       auto *ptrSet = ptrSetFactory.get(op.getSourceOp());
       p.markSent(op.getOpArg1(), ptrSet);
       return;
@@ -1670,20 +2388,47 @@ public:
       p.undoSend(op.getOpArg1());
       return;
     }
+    case PartitionOpKind::UndoSendByOperands:
+      p.undoSendByOperands(op.getSendingOps(), ptrSetFactory);
+      return;
     case PartitionOpKind::Merge: {
-      assert(p.isTrackingElement(op.getOpArg1()) &&
-             p.isTrackingElement(op.getOpArg2()) &&
+      auto destElement = op.getOpArg1();
+      auto srcElement = op.getOpArg2();
+      assert(p.isTrackingElement(destElement) &&
+             p.isTrackingElement(srcElement) &&
              "Merge PartitionOp's arguments should already be tracked");
 
       // Emit an error if we are assigning a non-disconnected thing into a
       // sending result.
       handleAssignNonDisconnectedIntoSendingResult(op);
 
+      // Check if we can merge our two regions successfully. If we cannot, we
+      // need to emit an error and not perform the actual merge.
+      auto destRegIsolation = getIsolationRegionInfo(p.getRegion(destElement));
+      auto srcRegIsolation = getIsolationRegionInfo(p.getRegion(srcElement));
+      if (!destRegIsolation.merge(srcRegIsolation)) {
+        // See if either of our elements are nonisolated(unsafe). In such a
+        // case, we need to avoid emitting the error. We still do not merge
+        // since regions can only have one isolation and we would break that
+        // invariant when looking at other values in the region that are not
+        // marked as nonisolated(unsafe).
+        if (getIsolationRegionInfo(srcElement).isUnsafeNonIsolated() ||
+            getIsolationRegionInfo(destElement).isUnsafeNonIsolated()) {
+          REGIONBASEDISOLATION_VERBOSE_LOG(
+              llvm::dbgs() << "    * Note: Eliding merge error. Reason: "
+                              "src or dest element is nonisolated(unsafe)\n");
+          return;
+        }
+        return handleError(IncompatibleRegionMergeError(
+            op, srcElement, srcRegIsolation, destElement, destRegIsolation,
+            op.getRegionMergeReason(), getSnapshotForIsolationHistory()));
+      }
+
       // Then perform the actual merge.
       //
       // NOTE: This does not emit any errors on purpose. We rely on requires and
       // other instructions to emit errors.
-      p.merge(op.getOpArg1(), op.getOpArg2());
+      p.merge(srcElement, destElement);
       return;
     }
     case PartitionOpKind::Require:
@@ -1700,9 +2445,8 @@ public:
              "Require PartitionOp's argument should already be tracked");
 
       // First check if the region of our 'inout sending' element has been
-      // sent. In that case, we emit a special use after free error so that the
-      // user knows that they need to reinitialize the 'inout sending'
-      // parameter.
+      // sent. In that case, we emit a special error so that the user knows that
+      // they need to reinitialize the 'inout sending' parameter.
       if (auto *sentOperandSet = p.getSentOperandSet(op.getOpArg1())) {
         for (auto sentOperand : sentOperandSet->data()) {
           handleError(InOutSendingNotInitializedAtExitError(op, op.getOpArg1(),
@@ -1742,15 +2486,17 @@ public:
           // determining element identity. When that changes, this code will
           // need to be updated to look through loads.
           if (*elt == op.getOpArg1()) {
-            handleError(InOutSendingReturnedError(op, op.getOpArg1(),
-                                                  dynamicRegionIsolation));
+            handleError(InOutSendingReturnedError(
+                op, op.getOpArg1(), dynamicRegionIsolation,
+                getSnapshotForIsolationHistory()));
             continue;
           }
 
           // Otherwise, we need to refer to a different value in the same region
           // as the 'inout sending' parameter. Emit a special error. For that.
-          handleError(InOutSendingReturnedError(op, op.getOpArg1(), *elt,
-                                                dynamicRegionIsolation));
+          handleError(InOutSendingReturnedError(
+              op, op.getOpArg1(), *elt, dynamicRegionIsolation,
+              getSnapshotForIsolationHistory()));
         }
 
         return emittedDiagnostic;
@@ -1762,11 +2508,13 @@ public:
         // exit error... check if our dynamic region isolation is not
         // disconnected since it is in the same region an out parameter. In that
         // case we want to emit a special 'cannot return value' error.
+        //
+        // This handles task-isolated captures.
         if (auto outParam =
                 findNonDisconnectedOutParameterInRegion(inoutSendingRegion)) {
-          handleError(InOutSendingReturnedError(op, op.getOpArg1(),
-                                                getElement(outParam).value(),
-                                                dynamicRegionIsolation));
+          handleError(InOutSendingReturnedError(
+              op, op.getOpArg1(), getElement(outParam).value(),
+              dynamicRegionIsolation, getSnapshotForIsolationHistory()));
           return;
         }
 
@@ -1777,7 +2525,8 @@ public:
 
         // Otherwise, we emit the normal not disconnected at exit error.
         handleError(InOutSendingNotDisconnectedAtExitError(
-            op, op.getOpArg1(), dynamicRegionIsolation));
+            op, op.getOpArg1(), dynamicRegionIsolation,
+            getSnapshotForIsolationHistory()));
         return;
       }
 
@@ -1788,11 +2537,12 @@ public:
       if (findOtherInOutSendingParameters(inoutSendingRegion, op.getOpArg1(),
                                           foundInOutSendingElts)) {
         handleError(InOutSendingParametersInSameRegionError(
-            op, op.getOpArg1(), std::move(foundInOutSendingElts)));
+            op, op.getOpArg1(), std::move(foundInOutSendingElts),
+            getSnapshotForIsolationHistory()));
         return;
       }
 
-      // Finally We could still be returning a disconnected value in the same
+      // Finally we could still be returning a disconnected value in the same
       // region as an 'inout sending' parameter. We cannot allow that since the
       // caller considers 'inout sending' values to be in their own region on
       // function return. So it would assume that it could potentially send the
@@ -1807,7 +2557,30 @@ public:
         dynamicRegionIsolation = {isolation};
       }
 
-      handleDirectReturn();
+      // Then check if we have a sending out parameter. This will actually be
+      // disconnected unlike most other out parameters that are
+      // task-isolated. So it will look like we have a disconnected value, but
+      // we do not want to allow for an 'inout sending' parameter to also be
+      // returned as a 'sending' result since it would potentially allow for
+      // them to be send separately.
+      if (auto outParam =
+          findSendingOutParameterInRegion(inoutSendingRegion)) {
+        InOutSendingReturnedError error(op, op.getOpArg1(), outParam.value(),
+                                        dynamicRegionIsolation,
+                                        getSnapshotForIsolationHistory());
+        error.downgradeToWarning = true;
+        handleError(std::move(error));
+        return;
+      }
+
+      // If we did not, then handle the direct return case.
+      if (!handleDirectReturn()) {
+        REGIONBASEDISOLATION_VERBOSE_LOG(
+            llvm::dbgs()
+            << "    * Note: Accepting disconnected 'inout sending' value at "
+               "exit. Reason: no conflicting return value in the same "
+               "region\n");
+      }
       return;
     }
     case PartitionOpKind::UnknownPatternError:
@@ -1816,6 +2589,7 @@ public:
 
       // Then emit an unknown code pattern error.
       return handleError(UnknownCodePatternError(op));
+
     case PartitionOpKind::NonSendableIsolationCrossingResult: {
       // Then emit the error.
       return handleError(
@@ -1845,6 +2619,18 @@ public:
   }
 
 private:
+  /// A snapshot of the working partition for a later isolation-history walk, or
+  /// None when history recording is off for this function.
+  ///
+  /// Copying a Partition copies its element-to-region map, so an error that
+  /// will never have its history rewound should not pay for one. The immutable
+  /// history node chain itself is shared, not copied.
+  std::optional<Partition> getSnapshotForIsolationHistory() const {
+    if (!p.isRecordingIsolationHistory())
+      return {};
+    return p;
+  }
+
   /// To work around not having isolation in interface types, the type checker
   /// inserts casts and other AST nodes that are used to enrich the AST with
   /// isolation information. This results in Sendable functions being
@@ -1909,6 +2695,12 @@ private:
             if (auto elt = getElement(value)) {
               SILIsolationInfo eltIsolationInfo = getIsolationRegionInfo(*elt);
               if (eltIsolationInfo.isUnsafeNonIsolated()) {
+                REGIONBASEDISOLATION_VERBOSE_LOG(
+                    llvm::dbgs()
+                    << "    * Note: Suppressing LocalUseAfterSend error. "
+                       "Reason: "
+                       "temporary alloc_stack initialized with unsafe "
+                       "nonisolated value\n");
                 return;
               }
             }
@@ -1917,19 +2709,30 @@ private:
 
         // See if we have a convert function from a `@Sendable` type. In this
         // case, we want to squelch the error.
-        if (isHiddenSendableFunctionType(equivalenceClassRep))
+        if (isHiddenSendableFunctionType(equivalenceClassRep)) {
+          REGIONBASEDISOLATION_VERBOSE_LOG(
+              llvm::dbgs()
+              << "    * Note: Suppressing LocalUseAfterSend error. Reason: "
+                 "hidden sendable function type\n");
           return;
+        }
       }
 
       // If our instruction does not have any isolation info associated with it,
       // it must be nonisolated. See if our function has a matching isolation to
-      // our sent operand. If so, we can squelch this.
-      if (auto functionIsolation =
-              sentOp->getUser()->getFunction()->getActorIsolation()) {
-        if (functionIsolation->isActorIsolated() &&
-            SILIsolationInfo::get(sentOp->getUser())
-                .hasSameIsolation(*functionIsolation))
-          return;
+      // our sent operand. If so, we can squelch this, unless the operand was
+      // sent despite the matching isolation.
+      auto functionIsolation =
+          sentOp->getUser()->getFunction()->getActorIsolation();
+      if (functionIsolation.isActorIsolated() &&
+          !operandToStateMap.get(sentOp).sentDespiteMatchingIsolation &&
+          SILIsolationInfo::get(sentOp->getUser())
+              .hasSameIsolation(functionIsolation)) {
+        REGIONBASEDISOLATION_VERBOSE_LOG(
+            llvm::dbgs()
+            << "    * Note: Suppressing LocalUseAfterSend error. Reason: "
+               "function isolation matches sent operand isolation\n");
+        return;
       }
     }
 
@@ -1939,7 +2742,7 @@ private:
 
   // Private helper that squelches the error if our send instruction and our
   // use have the same isolation.
-  void handleSendNeverSentHelper(
+  void handleSentNeverSendableHelper(
       const PartitionOp &op, Element elt,
       SILDynamicMergedIsolationInfo dynamicMergedIsolationInfo) {
     if (shouldTryToSquelchErrors()) {
@@ -1954,6 +2757,11 @@ private:
             if (auto elt = getElement(value)) {
               SILIsolationInfo eltIsolationInfo = getIsolationRegionInfo(*elt);
               if (eltIsolationInfo.isUnsafeNonIsolated()) {
+                REGIONBASEDISOLATION_VERBOSE_LOG(
+                    llvm::dbgs()
+                    << "    * Note: Suppressing SentNeverSendable error. "
+                       "Reason: temporary alloc_stack initialized with unsafe "
+                       "nonisolated value\n");
                 return;
               }
             }
@@ -1962,14 +2770,19 @@ private:
 
         // See if we have a convert function from a `@Sendable` type. In this
         // case, we want to squelch the error.
-        if (isHiddenSendableFunctionType(equivalenceClassRep))
+        if (isHiddenSendableFunctionType(equivalenceClassRep)) {
+          REGIONBASEDISOLATION_VERBOSE_LOG(
+              llvm::dbgs()
+              << "    * Note: Suppressing SentNeverSendable error. Reason: "
+                 "hidden sendable function type\n");
           return;
+        }
       }
     }
 
     // Ok, we actually need to emit a call to the callback.
-    return handleError(
-        SentNeverSendableError(op, elt, dynamicMergedIsolationInfo));
+    return handleError(SentNeverSendableError(
+        op, elt, dynamicMergedIsolationInfo, getSnapshotForIsolationHistory()));
   }
 };
 
@@ -2005,6 +2818,10 @@ struct PartitionOpEvaluatorBaseImpl : PartitionOpEvaluator<Subclass> {
   /// return that value.
   SILValue getIndirectOutParameter(Element elt) const { return {}; }
 
+  /// If \p elt maps to a representative that is a sending indirect out parameter,
+  /// return that value.
+  SILValue getSendingIndirectOutParameter(Element elt) const { return {}; }
+  
   /// If \p elt maps to a representative that is an 'inout sending' parameter
   /// that returns that value.
   SILValue getInOutSendingParameter(Element elt) const { return {}; }
@@ -2044,7 +2861,21 @@ struct PartitionOpEvaluatorBaseImpl : PartitionOpEvaluator<Subclass> {
   bool shouldTryToSquelchErrors() const { return true; }
 
   static SILLocation getLoc(SILInstruction *inst) { return inst->getLoc(); }
-  static SILLocation getLoc(Operand *op) { return op->getUser()->getLoc(); }
+  static SILLocation getLoc(Operand *op) {
+    // For PartitionOps sourced from a specific apply argument operand, prefer
+    // the apply's per-argument SILLocation when one is stored. This is the
+    // ONLY consumer of those per-argument locations today: the location ends
+    // up on a SequenceBoundary node and is read back by the
+    // IsolationHistoryNoteEmitter chain walker. When the producer (SILGen)
+    // hasn't filled in per-argument locations, getArgumentLoc() falls back to
+    // the apply's anchor location, so behavior is unchanged for functions
+    // that haven't opted in to isolation-history.
+    if (auto as = ApplySite::isa(op->getUser());
+        as && as.isArgumentOperand(*op))
+      return as.getArgumentLoc(op);
+    return op->getUser()->getLoc();
+  }
+  static SILInstruction *getUser(Operand *op) { return op->getUser(); }
   static SILInstruction *getSourceInst(const PartitionOp &partitionOp) {
     return partitionOp.getSourceInst();
   }
@@ -2085,13 +2916,6 @@ struct DenseMapInfo<swift::RepresentativeValue> {
   using RepresentativeValue = swift::RepresentativeValue;
   using InnerType = RepresentativeValue::InnerType;
   using InnerDenseMapInfo = DenseMapInfo<InnerType>;
-
-  static RepresentativeValue getEmptyKey() {
-    return RepresentativeValue(InnerDenseMapInfo::getEmptyKey());
-  }
-  static RepresentativeValue getTombstoneKey() {
-    return RepresentativeValue(InnerDenseMapInfo::getTombstoneKey());
-  }
 
   static unsigned getHashValue(RepresentativeValue value) {
     return InnerDenseMapInfo::getHashValue(value.value);

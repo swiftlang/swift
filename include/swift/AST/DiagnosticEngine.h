@@ -23,6 +23,7 @@
 #include "swift/AST/DiagnosticConsumer.h"
 #include "swift/AST/DiagnosticGroups.h"
 #include "swift/AST/TypeLoc.h"
+#include "swift/Basic/LanguageMode.h"
 #include "swift/Basic/PrintDiagnosticNamesMode.h"
 #include "swift/Basic/Statistic.h"
 #include "swift/Basic/Version.h"
@@ -30,6 +31,7 @@
 #include "swift/Localization/LocalizationFormat.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/MapVector.h"
+#include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/Support/Allocator.h"
@@ -71,6 +73,12 @@ namespace swift {
   struct Diag {
     /// The diagnostic ID corresponding to this diagnostic.
     DiagID ID;
+
+    // 0 corresponds to diag::invalid_diagnostic. Unfortunately we can't define
+    // this out-of-line due to the template, and we can't include the diagnostic
+    // since that's a header cycle.
+    Diag() : ID(static_cast<DiagID>(0)) {}
+    Diag(DiagID id) : ID(id) {}
   };
 
   namespace detail {
@@ -304,14 +312,15 @@ namespace swift {
 
   /// A diagnostic that has no input arguments, so it is trivially-destructable.
   using ZeroArgDiagnostic = Diag<>;
-  
+
   /// Describes an in-flight diagnostic, which is currently active
   /// within the diagnostic engine and can be augmented within additional
   /// information (source ranges, Fix-Its, etc.).
   ///
-  /// Only a single in-flight diagnostic can be active at one time, and all
-  /// additional information must be emitted through the active in-flight
-  /// diagnostic.
+  /// Multiple in-flight diagnostics can be active at the same time. They are
+  /// emitted in FIFO order (based on time of creation) once the number of
+  /// active diagnostics drops to 0. All additional information must be emitted
+  /// through the active in-flight diagnostic.
   class InFlightDiagnostic {
     friend class DiagnosticEngine;
     
@@ -367,6 +376,12 @@ namespace swift {
     /// emitted as a warning, but a note will still be emitted as a note.
     InFlightDiagnostic &limitBehavior(DiagnosticBehavior limit);
 
+    /// Prevent the diagnostic from behaving more severely than \p limit or the
+    /// previously set limit. Use to compose conditions to downgrade a
+    /// diagnostic in succession.
+    InFlightDiagnostic
+    &limitBehaviorIfMorePermissive(DiagnosticBehavior limit);
+
     /// Conditionally prevent the diagnostic from behaving more severely than \p
     /// limit. If the condition is false, no limit is imposed.
     InFlightDiagnostic &limitBehaviorIf(bool shouldLimit,
@@ -394,7 +409,7 @@ namespace swift {
     /// This helps stage in fixes for stricter diagnostics as warnings
     /// until the next major language version.
     InFlightDiagnostic &limitBehaviorUntilLanguageMode(DiagnosticBehavior limit,
-                                                       unsigned majorVersion);
+                                                       LanguageMode mode);
 
     /// Limits the diagnostic behavior to \c limit accordingly if
     /// preconcurrency applies. Otherwise, the behavior limit only applies
@@ -409,39 +424,33 @@ namespace swift {
     /// to stage in concurrency annotations even after their clients have
     /// migrated to Swift 6 using `@preconcurrency` alongside the newly added
     /// `@Sendable` or `@MainActor` annotations.
-    InFlightDiagnostic
-    &limitBehaviorWithPreconcurrency(DiagnosticBehavior limit,
-                                     bool preconcurrency,
-                                     unsigned languageMode = 6) {
+    InFlightDiagnostic &
+    limitBehaviorWithPreconcurrency(DiagnosticBehavior limit,
+                                    bool preconcurrency,
+                                    LanguageMode mode = LanguageMode::v6) {
       if (preconcurrency) {
         return limitBehavior(limit);
       }
 
-      return limitBehaviorUntilLanguageMode(limit, languageMode);
+      return limitBehaviorUntilLanguageMode(limit, mode);
     }
 
-    /// Limit the diagnostic behavior to warning until the next future
-    /// language mode.
-    ///
-    /// This should be preferred over passing the next major version to
-    /// `warnUntilSwiftVersion` to make it easier to find and update clients
-    /// when a new language mode is introduced.
+    /// Limit the diagnostic behavior to warning until the specified language
+    /// mode.
     ///
     /// This helps stage in fixes for stricter diagnostics as warnings
     /// until the next major language version.
-    InFlightDiagnostic &warnUntilFutureLanguageMode();
+    InFlightDiagnostic &warnUntilLanguageMode(LanguageMode mode);
 
-    InFlightDiagnostic &warnUntilFutureLanguageModeIf(bool shouldLimit) {
-      if (!shouldLimit)
+    /// Conditionally limit the diagnostic behavior to warning until the
+    /// specified language mode. If \p mode is \c std::nullopt, no limit is
+    /// imposed.
+    InFlightDiagnostic &
+    warnUntilLanguageMode(std::optional<LanguageMode> mode) {
+      if (!mode)
         return *this;
-      return warnUntilFutureLanguageMode();
+      return warnUntilLanguageMode(*mode);
     }
-
-    /// Limit the diagnostic behavior to warning until the specified version.
-    ///
-    /// This helps stage in fixes for stricter diagnostics as warnings
-    /// until the next major language version.
-    InFlightDiagnostic &warnUntilLanguageMode(unsigned majorVersion);
 
     /// Limit the diagnostic behavior to warning if the context is a
     /// swiftinterface.
@@ -453,15 +462,15 @@ namespace swift {
     InFlightDiagnostic &warnInSwiftInterface(const DeclContext *context);
 
     /// Conditionally limit the diagnostic behavior to warning until
-    /// the specified version.  If the condition is false, no limit is
+    /// the specified language mode. If the condition is false, no limit is
     /// imposed, meaning (presumably) it is treated as an error.
     ///
     /// This helps stage in fixes for stricter diagnostics as warnings
     /// until the next major language version.
     InFlightDiagnostic &warnUntilLanguageModeIf(bool shouldLimit,
-                                                unsigned majorVersion) {
+                                                LanguageMode mode) {
       if (!shouldLimit) return *this;
-      return warnUntilLanguageMode(majorVersion);
+      return warnUntilLanguageMode(mode);
     }
 
     /// Wraps this diagnostic in another diagnostic. That is, \p wrapper will be
@@ -617,9 +626,46 @@ namespace swift {
                                          ArrayRef<DiagnosticArgument> Args);
   };
 
+  /// An insertion-ordered mapping from `DiagGroupID` identifiers to
+  /// `WarningGroupRule<ValueType>` values.
+  template <typename ValueType>
+  class WarningGroupMap {
+    llvm::MapVector<swift::DiagGroupID, WarningGroupRule<ValueType>> map;
 
-  using WarningGroupBehaviorMap =
-      llvm::MapVector<swift::DiagGroupID, WarningGroupBehaviorRule>;
+  public:
+    /// Set the value for a group, replacing any existing rule.
+    void set(DiagGroupID groupID, ValueType value) {
+      map.insert_or_assign(groupID, WarningGroupRule<ValueType>(value, groupID));
+    }
+
+    /// Whether a rule exists for the given group.
+    bool contains(DiagGroupID groupID) const { return map.contains(groupID); }
+
+    /// The value configured for the given group, if any.
+    std::optional<ValueType> getValue(DiagGroupID groupID) const {
+      auto it = map.find(groupID);
+      if (it == map.end())
+        return std::nullopt;
+      return it->second.getValue();
+    }
+
+    /// The number of rules in the map.
+    size_t size() const { return map.size(); }
+
+    /// Pointers to all rules, in insertion order.
+    std::vector<const WarningGroupRule<ValueType> *> getRuleRefArray() const {
+      std::vector<const WarningGroupRule<ValueType> *> ruleRefArray;
+      ruleRefArray.reserve(map.size());
+      for (const auto &rule : map)
+        ruleRefArray.push_back(&rule.second);
+      return ruleRefArray;
+    }
+
+    void swap(WarningGroupMap &other) { std::swap(map, other.map); }
+  };
+
+  using WarningGroupBehaviorMap = WarningGroupMap<WarningGroupBehavior>;
+  using WarningGroupAuditMap = WarningGroupMap<bool>;
 
   /// Class to track, map, and remap diagnostic severity and fatality
   ///
@@ -627,6 +673,15 @@ namespace swift {
     /// Whether we should continue to emit diagnostics, even after a
     /// fatal error
     bool showDiagnosticsAfterFatalError = false;
+
+    /// Trap when any error diagnostic is emitted.
+    bool assertOnError = false;
+
+    /// Trap when any warning diagnostic is emitted.
+    bool assertOnWarning = false;
+
+    /// Trap when a diagnostic belonging to one of these groups is emitted.
+    llvm::SmallSet<DiagGroupID, 1> assertOnGroupIDs;
 
     /// Don't emit any warnings
     bool suppressWarnings = false;
@@ -644,6 +699,12 @@ namespace swift {
     /// contains a matching `DiagGroupID`, this significantly simplifies bridging
     /// values of this map to Swift clients.
     WarningGroupBehaviorMap warningGroupBehaviorMap;
+
+    /// A mapping from `DiagGroupID` identifiers to rules indicating whether
+    /// the respective diagnostic groups are being audited. Unlike behaviors,
+    /// auditing can only be controlled from the command line (`-Waudit`),
+    /// not by `@diagnose` annotations.
+    WarningGroupAuditMap warningGroupAuditMap;
 
     /// For compiler-internal purposes only, track which diagnostics should
     /// be ignored completely. For example, this is used by LLDB to
@@ -682,6 +743,14 @@ namespace swift {
       return showDiagnosticsAfterFatalError;
     }
 
+    void setAssertOnError(bool val = true) { assertOnError = val; }
+    void setAssertOnWarning(bool val = true) { assertOnWarning = val; }
+    void addAssertOnGroupID(DiagGroupID id) { assertOnGroupIDs.insert(id); }
+
+    bool shouldAssertOnGroup(DiagGroupID id) const {
+      return assertOnGroupIDs.count(id);
+    }
+
     /// Whether to skip emitting warnings
     void setSuppressWarnings(bool val) { suppressWarnings = val; }
     bool getSuppressWarnings() const { return suppressWarnings; }
@@ -697,13 +766,12 @@ namespace swift {
     /// Configure the command-line warning group handling
     /// rules (`-Werrr`,`-Wwarning`,`-warnings-as-errors`)
     void setWarningGroupControlRules(
-        const llvm::SmallVector<WarningGroupBehaviorRule, 4> &rules);
+        ArrayRef<WarningGroupBehaviorRule> rules);
 
     /// Add an individual command-line warning group behavior
     void addWarningGroupControl(const DiagGroupID &groupID,
                                 WarningGroupBehavior behavior) {
-      warningGroupBehaviorMap.insert_or_assign(
-          groupID, WarningGroupBehaviorRule(behavior, groupID));
+      warningGroupBehaviorMap.set(groupID, behavior);
     }
 
     const WarningGroupBehaviorMap&
@@ -711,13 +779,24 @@ namespace swift {
       return warningGroupBehaviorMap;
     }
 
+    /// Configure the command-line warning group audit rules (`-Waudit`).
+    /// Rules are applied in order; the last rule affecting a group wins.
+    void setWarningGroupAuditRules(
+        ArrayRef<WarningGroupAuditRule> rules);
+
+    /// Enable or disable auditing for an individual warning group.
+    void addWarningGroupAudit(const DiagGroupID &groupID, bool audited) {
+      warningGroupAuditMap.set(groupID, audited);
+    }
+
+    /// Whether the given warning group is being audited.
+    bool isWarningGroupAudited(DiagGroupID groupID) const {
+      return warningGroupAuditMap.getValue(groupID).value_or(false);
+    }
+
     const std::vector<const WarningGroupBehaviorRule*>
     getWarningGroupBehaviorControlRefArray() const {
-      std::vector<const WarningGroupBehaviorRule*> ruleRefArray;
-      ruleRefArray.reserve(warningGroupBehaviorMap.size());
-      for (const auto &rule: warningGroupBehaviorMap)
-        ruleRefArray.push_back(&rule.second);
-      return ruleRefArray;
+      return warningGroupBehaviorMap.getRuleRefArray();
     }
 
     void resetHadAnyError() {
@@ -737,16 +816,29 @@ namespace swift {
     void swap(DiagnosticState &other) {
       std::swap(showDiagnosticsAfterFatalError,
                 other.showDiagnosticsAfterFatalError);
+      std::swap(assertOnError, other.assertOnError);
+      std::swap(assertOnWarning, other.assertOnWarning);
       std::swap(suppressWarnings, other.suppressWarnings);
       std::swap(suppressNotes, other.suppressNotes);
       std::swap(suppressRemarks, other.suppressRemarks);
-      std::swap(warningGroupBehaviorMap, other.warningGroupBehaviorMap);
+      warningGroupBehaviorMap.swap(other.warningGroupBehaviorMap);
+      warningGroupAuditMap.swap(other.warningGroupAuditMap);
       std::swap(fatalErrorOccurred, other.fatalErrorOccurred);
       std::swap(anyErrorOccurred, other.anyErrorOccurred);
       std::swap(previousBehavior, other.previousBehavior);
+      std::swap(assertOnGroupIDs, other.assertOnGroupIDs);
+      std::swap(compilerIgnoredDiagnostics, other.compilerIgnoredDiagnostics);
     }
 
   private:
+    /// Apply `rules` in order, invoking `apply(groupInfo, rule)` for every
+    /// group each rule affects: the group and its subgroups for a rule that
+    /// targets a group, or all groups for a rule that has no group.
+    template <typename ValueType, typename ApplyFn>
+    static void setWarningGroupRules(
+        ArrayRef<WarningGroupRule<ValueType>> rules,
+        ApplyFn apply);
+
     // Make the state movable only
     DiagnosticState(const DiagnosticState &) = delete;
     const DiagnosticState &operator=(const DiagnosticState &) = delete;
@@ -754,9 +846,12 @@ namespace swift {
     DiagnosticState(DiagnosticState &&) = default;
     DiagnosticState &operator=(DiagnosticState &&) = default;
 
-    /// If this diagnostic is a warning belonging to a diagnostic group,
-    /// figure out if there is a source-level (`@warn`) control for this group
-    /// for this diagnostic's source location.
+    /// Determine any user-configured behavior for this diagnostic's group,
+    /// combining the command-line warning controls (`-Werror`, `-Wwarning`,
+    /// `-warnings-as-errors`) with any source-level (`@diagnose`) control at
+    /// the diagnostic's source location.
+    ///
+    /// Caller must ensure \p diag's effective behavior is a warning.
     std::optional<DiagnosticBehavior>
     determineUserControlledWarningBehavior(const Diagnostic &diag,
                                            SourceManager &sourceMgr) const;
@@ -890,12 +985,16 @@ namespace swift {
     /// Path to diagnostic documentation directory.
     std::string diagnosticDocumentationPath = "";
 
+    /// Path to toolchain-local diagnostic documentation directory
+    /// relative to the compiler executable.
+    std::string localDiagnosticDocumentationPath = "";
+
     /// The Swift language version. This is used to limit diagnostic behavior
     /// until a specific language version, e.g. Swift 6.
     version::Version languageVersion;
 
     /// The stats reporter used to keep track of Swift 6 errors
-    /// diagnosed via \c warnUntilLanguageMode(6).
+    /// diagnosed via \c warnUntilLanguageMode(LanguageMode::v6).
     UnifiedStatsReporter *statsReporter = nullptr;
 
     /// Whether we are actively pretty-printing a declaration as part of
@@ -929,6 +1028,10 @@ namespace swift {
       return state.getShowDiagnosticsAfterFatalError();
     }
 
+    void setAssertOnError(bool val = true) { state.setAssertOnError(val); }
+    void setAssertOnWarning(bool val = true) { state.setAssertOnWarning(val); }
+    void addAssertOnGroupID(DiagGroupID id) { state.addAssertOnGroupID(id); }
+
     void flushConsumers() {
       ASSERT(NumActiveDiags == 0 && "Expected in-flight diags to be flushed");
       for (auto consumer : Consumers)
@@ -960,13 +1063,26 @@ namespace swift {
     /// In case the vector contains rules affecting the same diagnostic ID
     /// the last rule wins.
     void setWarningGroupControlRules(
-        const llvm::SmallVector<WarningGroupBehaviorRule, 4> &rules) {
+        ArrayRef<WarningGroupBehaviorRule> rules) {
       state.setWarningGroupControlRules(rules);
     }
 
     const WarningGroupBehaviorMap&
     getWarningGroupBehaviorControlMap() const {
       return state.getWarningGroupBehaviorControlMap();
+    }
+
+    /// Apply rules specifying which warning groups are audited
+    /// (`-Waudit <group>`). Rules are applied in order; the last rule
+    /// affecting a group wins.
+    void setWarningGroupAuditRules(
+        ArrayRef<WarningGroupAuditRule> rules) {
+      state.setWarningGroupAuditRules(rules);
+    }
+
+    /// Whether the given warning group is being audited.
+    bool isWarningGroupAudited(DiagGroupID groupID) const {
+      return state.isWarningGroupAudited(groupID);
     }
 
     const std::vector<const WarningGroupBehaviorRule*>
@@ -989,6 +1105,13 @@ namespace swift {
       return diagnosticDocumentationPath;
     }
 
+    void setLocalDiagnosticDocumentationPath(std::string path) {
+      localDiagnosticDocumentationPath = path;
+    }
+    StringRef getLocalDiagnosticDocumentationPath() {
+      return localDiagnosticDocumentationPath;
+    }
+
     bool isPrettyPrintingDecl() const { return IsPrettyPrintingDecl; }
 
     void setLanguageVersion(version::Version v) { languageVersion = v; }
@@ -997,10 +1120,11 @@ namespace swift {
       statsReporter = stats;
     }
 
-    void setLocalization(StringRef locale, StringRef path) {
+    void setLocalization(StringRef locale, StringRef path,
+                         llvm::vfs::FileSystem &fs) {
       assert(!locale.empty());
       assert(!path.empty());
-      localization = diag::LocalizationProducer::producerFor(locale, path);
+      localization = diag::LocalizationProducer::producerFor(locale, path, fs);
     }
 
     /// Whether the specified SourceFile enables a given diagnostic group
@@ -1332,6 +1456,11 @@ namespace swift {
     }
   };
 
+  /// DO NOT ADD NEW USES OF THIS. A diagnostic transaction covers all
+  /// diagnostics emitted in its scope, including those from cached requests,
+  /// which will never be replayed. Instead, either use DiagnosticQueue, or
+  /// redesign your logic to not require transactions.
+  ///
   /// Represents a diagnostic transaction. While a transaction is
   /// open, all recorded diagnostics are saved until the transaction commits,
   /// at which point they are emitted. If the transaction is instead aborted,

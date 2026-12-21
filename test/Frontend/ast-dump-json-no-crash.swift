@@ -212,6 +212,13 @@ enum SynthComp: Comparable {
     case b(Int)
     case c(Int, String)
 }
+// Synthesized Codable on an enum with associated values.
+enum SynthEnumCode: Codable {
+    case a
+    case b(Int)
+    case c(Int, y: String)
+    case d(String, Int)
+}
 
 import Swift
 import struct Swift.Int
@@ -470,6 +477,7 @@ func ffpo(_ value: ForPattern?) {
 func oldThing() {}
 
 @available(iOS, introduced: 14.0)
+@available(visionOS, introduced: 1.0)
 func newThing() {}
 
 func newThingClient() {

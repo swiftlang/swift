@@ -155,12 +155,20 @@ extension Sequence where Element == Operand {
     ignore(usersOfType: DebugValueInst.self)
   }
 
+  public var ignoreDebugAndNonUses: LazyFilterSequence<Self> {
+    self.lazy.filter { !$0.ownership.isDebugOrNonUse }
+  }
+
   public func filter<I: Instruction>(usersOfType: I.Type) -> LazyFilterSequence<Self> {
     self.lazy.filter { $0.instruction is I }
   }
 
   public func ignore<I: Instruction>(usersOfType: I.Type) -> LazyFilterSequence<Self> {
     self.lazy.filter { !($0.instruction is I) }
+  }
+
+  public func hasOnlyUsers<I: Instruction>(ofType: I.Type) -> Bool {
+    self.allSatisfy { $0.instruction is I }
   }
 
   public func ignore(user: Instruction) -> LazyFilterSequence<Self> {
@@ -263,7 +271,10 @@ public enum OperandOwnership {
   
   /// Use a value without requiring or propagating ownership. The operation may not have side-effects that could affect ownership. This is limited to a small number of operations that are allowed to take Unowned values. (copy_value, single-instruction apply with @unowned argument))
   case unownedInstantaneousUse
-  
+
+  /// A debug_value use. Behaves like unownedInstantaneousUse, but the value isn't required to be alive.
+  case debugUse
+
   /// Forwarding instruction with an Unowned result. Its operands may have any ownership.
   case forwardingUnowned
   
@@ -304,11 +315,20 @@ public enum OperandOwnership {
   public var endsLifetime: Bool {
     switch self {
     case .nonUse, .trivialUse, .instantaneousUse, .unownedInstantaneousUse,
-         .forwardingUnowned, .pointerEscape, .bitwiseEscape, .borrow,
+         .debugUse, .forwardingUnowned, .pointerEscape, .bitwiseEscape, .borrow,
          .interiorPointer, .anyInteriorPointer, .guaranteedForwarding:
       return false
     case .destroyingConsume, .forwardingConsume, .endBorrow, .reborrow:
       return true
+    }
+  }
+
+  public var isDebugOrNonUse: Bool {
+    switch self {
+    case .debugUse, .nonUse:
+      return true
+    default:
+      return false
     }
   }
 
@@ -322,6 +342,8 @@ public enum OperandOwnership {
       return BridgedOperand.OperandOwnership.InstantaneousUse
     case .unownedInstantaneousUse:
       return BridgedOperand.OperandOwnership.UnownedInstantaneousUse
+    case .debugUse:
+      return BridgedOperand.OperandOwnership.DebugUse
     case .forwardingUnowned:
       return BridgedOperand.OperandOwnership.ForwardingUnowned
     case .pointerEscape:
@@ -355,6 +377,7 @@ extension Operand {
     case .TrivialUse: return .trivialUse
     case .InstantaneousUse: return .instantaneousUse
     case .UnownedInstantaneousUse: return .unownedInstantaneousUse
+    case .DebugUse: return .debugUse
     case .ForwardingUnowned: return .forwardingUnowned
     case .PointerEscape: return .pointerEscape
     case .BitwiseEscape: return .bitwiseEscape

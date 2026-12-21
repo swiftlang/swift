@@ -17,13 +17,13 @@
 
 #include "TypeChecker.h"
 #include "CodeSynthesis.h"
+#include "LiteralExpressionFolding.h"
 #include "MiscDiagnostics.h"
 #include "TypeCheckConcurrency.h"
 #include "TypeCheckDecl.h"
 #include "TypeCheckObjC.h"
 #include "TypeCheckType.h"
 #include "swift/AST/ASTBridging.h"
-#include "swift/AST/ASTVisitor.h"
 #include "swift/AST/ASTWalker.h"
 #include "swift/AST/Attr.h"
 #include "swift/AST/DiagnosticSuppression.h"
@@ -39,21 +39,11 @@
 #include "swift/AST/ProtocolConformance.h"
 #include "swift/AST/SourceFile.h"
 #include "swift/AST/TypeCheckRequests.h"
-#include "swift/Basic/Assertions.h"
-#include "swift/Basic/Defer.h"
-#include "swift/Basic/STLExtras.h"
 #include "swift/Basic/Statistic.h"
 #include "swift/Parse/Lexer.h"
 #include "swift/Sema/IDETypeChecking.h"
 #include "swift/Sema/SILTypeResolutionContext.h"
-#include "swift/Strings.h"
 #include "swift/Subsystems.h"
-#include "llvm/ADT/DenseMap.h"
-#include "llvm/ADT/PointerUnion.h"
-#include "llvm/ADT/SmallSet.h"
-#include "llvm/ADT/SmallString.h"
-#include "llvm/ADT/StringSwitch.h"
-#include "llvm/ADT/TinyPtrVector.h"
 #include "llvm/ADT/Twine.h"
 #include <algorithm>
 
@@ -224,7 +214,7 @@ BindExtensionsRequest::evaluate(Evaluator &evaluator, ModuleDecl *M) const {
     };
 
     for (auto item : SF->getTopLevelItems()) {
-      if (auto D = item.dyn_cast<Decl *>())
+      if (auto D = dyn_cast<Decl *>(item))
         visitTopLevelDecl(D);
     }
 
@@ -304,7 +294,8 @@ TypeCheckPrimaryFileRequest::evaluate(Evaluator &eval, SourceFile *SF) const {
     // checking.
     (void)AvailabilityScope::getOrBuildForSourceFile(*SF);
 
-    // Type check the top-level elements of the source file.
+    // Type check the top-level elements of the source file. The DeclChecker
+    // handles auxiliary decls.
     for (auto D : SF->getTopLevelDecls()) {
       if (auto *TLCD = dyn_cast<TopLevelCodeDecl>(D)) {
         TypeChecker::typeCheckTopLevelCodeDecl(TLCD);
@@ -350,6 +341,7 @@ TypeCheckPrimaryFileRequest::evaluate(Evaluator &eval, SourceFile *SF) const {
     diagnoseUnnecessaryPreconcurrencyImports(*SF);
   diagnoseUnnecessaryPublicImports(*SF);
   diagnoseMissingImports(*SF);
+  diagnoseUnusableForeignTypes(Ctx);
 
   // Check to see if there are any inconsistent imports.
   // Whole-module @_implementationOnly imports.
@@ -412,6 +404,7 @@ void swift::performWholeModuleTypeChecking(SourceFile &SF) {
   case SourceFileKind::Library:
   case SourceFileKind::Main:
   case SourceFileKind::MacroExpansion:
+  case SourceFileKind::SyntheticMacro:
     diagnoseObjCMethodConflicts(SF);
     diagnoseObjCCategoryConflicts(SF);
     diagnoseObjCUnsatisfiedOptReqConflicts(SF);
@@ -438,7 +431,8 @@ void swift::loadDerivativeConfigurations(SourceFile &SF) {
   case SourceFileKind::DefaultArgument:
   case SourceFileKind::Library:
   case SourceFileKind::MacroExpansion:
-  case SourceFileKind::Main: {
+  case SourceFileKind::Main:
+  case SourceFileKind::SyntheticMacro: {
     CustomDerivativesRequest request(&SF);
     evaluateOrDefault(SF.getASTContext().evaluator, request, {});
     return;
@@ -447,6 +441,42 @@ void swift::loadDerivativeConfigurations(SourceFile &SF) {
   case SourceFileKind::Interface:
     return;
   }
+}
+
+void swift::handleOSLogStringSectionName(ModuleDecl &module) {
+  /// We only care about the os module.
+  if (!module.getName().is("os"))
+    return;
+
+  /// The name of the variable that defines the section name.
+  static const StringRef sectionVarName = "osLogStringSectionName";
+
+  ASTContext &ctx = module.getASTContext();
+  SmallVector<ValueDecl *, 1> results;
+  module.lookupValue(ctx.getIdentifier(sectionVarName), {}, results);
+  for (const auto& result: results) {
+    auto var = dyn_cast<VarDecl>(result);
+    if (!var)
+      continue;
+
+    if (auto init = var->getParentInitializer()) {
+      if (auto folded = foldLiteralExpression(init, &ctx)) {
+        if (auto literal = dyn_cast<StringLiteralExpr>(folded)) {
+          ctx.LangOpts.OSLogStringSectionName = literal->getValue().str();
+          return;
+        }
+      }
+
+      ctx.Diags.diagnose(init->getLoc(), diag::oslog_string_section_not_literal)
+        .highlight(init->getSourceRange());
+      return;
+    }
+
+    ctx.Diags.diagnose(var, diag::oslog_string_section_not_literal);
+    return;
+  }
+
+  ctx.Diags.diagnose(SourceLoc(), diag::oslog_missing_string_section);
 }
 
 bool swift::isAdditiveArithmeticConformanceDerivationEnabled(SourceFile &SF) {
@@ -478,11 +508,9 @@ Type swift::performTypeResolution(TypeRepr *TyR, ASTContext &Ctx,
 
   return TypeResolution::forInterface(
              DC, GenericSig, options,
-             [](auto unboundTy) {
-               // FIXME: Don't let unbound generic types escape type resolution.
-               // For now, just return the unbound generic type.
-               return unboundTy;
-             },
+             // FIXME: Don't let unbound generic types escape type resolution.
+             // For now, just return the unbound generic type.
+             TypeResolution::defaultUnboundTypeOpener,
              // FIXME: Don't let placeholder types escape type resolution.
              // For now, just return the placeholder type.
              PlaceholderType::get,
@@ -521,8 +549,8 @@ namespace {
 
 /// Expose TypeChecker's handling of GenericParamList to SIL parsing.
 GenericSignature
-swift::handleSILGenericParams(GenericParamList *genericParams,
-                              DeclContext *DC, bool allowInverses) {
+swift::handleSILGenericParams(GenericParamList *genericParams, DeclContext *DC,
+                              DefaultRequirementOptions options) {
   if (genericParams == nullptr)
     return nullptr;
 
@@ -549,9 +577,9 @@ swift::handleSILGenericParams(GenericParamList *genericParams,
       nestedList.back(), WhereClauseOwner(),
       {}, {}, genericParams->getLAngleLoc(),
       /*forExtension=*/nullptr,
-      allowInverses};
+      options};
   return evaluateOrDefault(DC->getASTContext().evaluator, request,
-                           GenericSignatureWithError()).getPointer();
+                           GenericSignature());
 }
 
 void swift::typeCheckPatternBinding(PatternBindingDecl *PBD,
@@ -604,6 +632,8 @@ TypeChecker::getDeclTypeCheckingSemantics(ValueDecl *decl) {
       return DeclTypeCheckingSemantics::TypeOf;
     if (semantics->Value == "typechecker.withoutActuallyEscaping(_:do:)")
       return DeclTypeCheckingSemantics::WithoutActuallyEscaping;
+    if (semantics->Value == "typechecker.withoutActuallyDeiniting(_:do:)")
+      return DeclTypeCheckingSemantics::WithoutActuallyDeiniting;
     if (semantics->Value == "typechecker._openExistential(_:do:)")
       return DeclTypeCheckingSemantics::OpenExistential;
   }
@@ -659,8 +689,8 @@ bool TypeChecker::diagnoseInvalidFunctionType(
         : "c";
       auto extInfo2 =
         extInfo.withRepresentation(AnyFunctionType::Representation::Swift);
-      auto simpleFnTy = FunctionType::get(fnTy->getParams(), fnTy->getResult(),
-                                          extInfo2);
+      auto simpleFnTy = FunctionType::get(fnTy->getParams(), fnTy->getYields(),
+                                          fnTy->getResult(), extInfo2);
       ctx.Diags.diagnose(loc, diag::objc_convention_invalid,
                          simpleFnTy, strName);
       hadAnyError = true;
@@ -793,9 +823,16 @@ std::pair<bool, bool> EvaluateIfConditionRequest::evaluate(
   auto conditionCharRange = Lexer::getCharSourceRangeFromSourceRange(sourceMgr, conditionRange);
   StringRef conditionText = sourceMgr.extractText(conditionCharRange, bufferID);
 
+  std::optional<DiagnosticQueue> suppressedDiagQueue;
+  if (sourceFile->shouldSuppressParserDiagnostics()) {
+    suppressedDiagQueue.emplace(ctx.Diags, /*emitOnDestruction=*/false);
+  }
+  DiagnosticEngine &diags =
+      suppressedDiagQueue ? suppressedDiagQueue->getDiags() : ctx.Diags;
+
   // Evaluate the condition.
   intptr_t evalResult = swift_ASTGen_evaluatePoundIfCondition(
-      ctx, &ctx.Diags, sourceFileText, conditionText, shouldEvaluate
+      ctx, &diags, sourceFileText, conditionText, shouldEvaluate
   );
 
   bool isActive = (evalResult & 0x01) != 0;

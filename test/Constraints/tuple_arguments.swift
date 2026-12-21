@@ -1,4 +1,7 @@
-// RUN: %target-typecheck-verify-swift -swift-version 5
+// RUN: %target-typecheck-verify-swift -solver-enable-diagnose-valid-salvage
+
+// Note that -solver-enable-diagnose-valid-salvage is on by default for tests,
+// but we force it on here in case it gets disabled for some reason.
 
 // See test/Compatibility/tuple_arguments_4.swift for some
 // Swift 4-specific tests.
@@ -1488,9 +1491,9 @@ do {
 // https://github.com/apple/swift/issues/47315
 do {
   let tuple = (1, (2, 3))
-  [tuple].map { (x, (y, z)) -> Int in x + y + z } // expected-note 2 {{'x' declared here}}
-  // expected-error@-1 {{closure tuple parameter does not support destructuring}} {{21-27=arg1}} {{39-39=let (y, z) = arg1; }}
-  // expected-warning@-2 {{unnamed parameters must be written with the empty name '_'; this is an error in the Swift 6 language mode}}  {{21-21=_: }}
+  [tuple].map { (x, (y, z)) -> Int in x + y + z } // expected-note 2 {{'x' declared here}} expected-astgen-error {{cannot find type 'y' in scope}} expected-astgen-error {{cannot find type 'z' in scope}}
+  // expected-cparser-error@-1 {{closure tuple parameter does not support destructuring}} {{21-27=arg1}} {{39-39=let (y, z) = arg1; }} expected-astgen-error@-1 {{expected identifier and ':' in parameter}}
+  // expected-cparser-warning@-2 {{unnamed parameters must be written with the empty name '_'; this is an error in the Swift 6 language mode}}  {{21-21=_: }}
   // expected-error@-3 {{cannot find 'y' in scope; did you mean 'x'?}}
   // expected-error@-4 {{cannot find 'z' in scope; did you mean 'x'?}}
 }
@@ -1500,9 +1503,9 @@ let r31892961_1 = [1: 1, 2: 2]
 r31892961_1.forEach { (k, v) in print(k + v) }
 
 let r31892961_2 = [1, 2, 3]
-// expected-error@+2 {{closure tuple parameter does not support destructuring}} {{48-60=arg0}} {{+1:3-3=\n  let (index, val) = arg0\n  }}
-// expected-warning@+1 {{unnamed parameters must be written with the empty name '_'; this is an error in the Swift 6 language mode}} {{48-48=_: }}
-let _: [Int] = r31892961_2.enumerated().map { ((index, val)) in
+// expected-cparser-error@+2 {{closure tuple parameter does not support destructuring}} {{48-60=arg0}} {{+1:3-3=\n  let (index, val) = arg0\n  }} expected-astgen-error@+2 {{expected identifier and ':' in parameter}}
+// expected-cparser-warning@+1 {{unnamed parameters must be written with the empty name '_'; this is an error in the Swift 6 language mode}} {{48-48=_: }}
+let _: [Int] = r31892961_2.enumerated().map { ((index, val)) in // expected-astgen-error {{cannot find type 'index' in scope}} expected-astgen-error {{cannot find type 'val' in scope}}
   val + 1
   // expected-error@-1 {{cannot find 'val' in scope}}
 }
@@ -1517,14 +1520,14 @@ _ = [r31892961_4].map { x, y in x + y }
 
 let r31892961_5 = (x: 1, (y: 2, (w: 3, z: 4)))
 [r31892961_5].map { (x: Int, (y: Int, (w: Int, z: Int))) in x + y } // expected-note {{'x' declared here}}
-// expected-error@-1 {{closure tuple parameter does not support destructuring}} {{30-56=arg1}} {{61-61=let (y, (w, z)) = arg1; }}
-// expected-warning@-2 {{unnamed parameters must be written with the empty name '_'; this is an error in the Swift 6 language mode}} {{30-30=_: }}
+// expected-cparser-error@-1 {{closure tuple parameter does not support destructuring}} {{30-56=arg1}} {{61-61=let (y, (w, z)) = arg1; }} expected-astgen-error@-1 {{expected identifier and ':' in parameter}}
+// expected-cparser-warning@-2 {{unnamed parameters must be written with the empty name '_'; this is an error in the Swift 6 language mode}} {{30-30=_: }}
 // expected-error@-3{{cannot find 'y' in scope; did you mean 'x'?}}
 
 let r31892961_6 = (x: 1, (y: 2, z: 4))
 [r31892961_6].map { (x: Int, (y: Int, z: Int)) in x + y } // expected-note {{'x' declared here}}
-// expected-error@-1 {{closure tuple parameter does not support destructuring}} {{30-46=arg1}} {{51-51=let (y, z) = arg1; }}
-// expected-warning@-2 {{unnamed parameters must be written with the empty name '_'; this is an error in the Swift 6 language mode}} {{30-30=_: }}
+// expected-cparser-error@-1 {{closure tuple parameter does not support destructuring}} {{30-46=arg1}} {{51-51=let (y, z) = arg1; }} expected-astgen-error@-1 {{expected identifier and ':' in parameter}}
+// expected-cparser-warning@-2 {{unnamed parameters must be written with the empty name '_'; this is an error in the Swift 6 language mode}} {{30-30=_: }}
 // expected-error@-3{{cannot find 'y' in scope; did you mean 'x'?}}
 
 // rdar://problem/32214649 -- these regressed in Swift 4 mode
@@ -1756,6 +1759,7 @@ func rdar48443263() {
 
 func autoclosureSplat() {
   func takeFn<T>(_: (T) -> ()) {}
+  // expected-note@-1 {{required by local function 'takeFn' where 'T' = '() -> Int'}}
 
   takeFn { (fn: @autoclosure () -> Int) in }
   // This type checks because we find a solution T:= @escaping () -> Int and
@@ -1764,6 +1768,8 @@ func autoclosureSplat() {
   takeFn { (fn: @autoclosure () -> Int, x: Int) in }
   // expected-error@-1 {{contextual closure type '(() -> Int) -> ()' expects 1 argument, but 2 were used in closure body}}
   // expected-error@-2 {{converting non-escaping value to 'T' may allow it to escape}}
+  // expected-error@-3 {{type '() -> Int' cannot conform to 'Escapable'}}
+  // expected-note@-4 {{a function type can be marked '@escaping' to conform to 'Escapable'}}
 
   takeFn { (fn: @autoclosure @escaping () -> Int) in }
   // FIXME: It looks like matchFunctionTypes() does not check @autoclosure at all.
@@ -1788,6 +1794,9 @@ func noescapeSplat() {
   do {
     let t = takesFn { (fn: () -> Int, x: Int) in }
     // expected-error@-1 {{converting non-escaping value to 'T' may allow it to escape}}
+    // expected-error@-2 {{type '() -> Int' cannot conform to 'Escapable'}}
+    // expected-note@-3 {{a function type can be marked '@escaping' to conform to 'Escapable'}}
+    // expected-note@-4 {{requirement from conditional conformance of '(() -> Int, Int)' to 'Escapable'}}
     takesEscaping(t.0)
   }
 }
@@ -1802,8 +1811,25 @@ func variadicSplat() {
   }
 }
 
-func tuple_splat_with_a_label() {
+func tupleSplatWithLabel() {
   func test(vals: Int, _: String, _: Float) {} // expected-note 2 {{'test(vals:_:_:)' declared here}}
   test(vals: (23, "hello", 3.14)) // expected-error {{local function 'test' expects 3 separate arguments; remove extra parentheses to change tuple into separate arguments}}
   test((vals: 23, "hello", 3.14)) // expected-error {{local function 'test' expects 3 separate arguments; remove extra parentheses to change tuple into separate arguments}}
+}
+
+// This used to fail with "failed to produce diagnostic" due to a bug
+// where disjunction pruning would compare splatted arguments in the
+// wrong direction.
+class Base {}
+class Derived: Base {}
+
+// FIXME: Can't overload local functions so these must be top-level
+func splatOverloadVariance(_: ((Derived, Derived)) -> ()) {}
+func splatOverloadVariance(_: Int) {}
+
+func tupleSplatWithVariance() {
+  splatOverloadVariance { (x: Base, y: Base) in }
+
+  let multi: (Base, Base) -> () = { x, y in }
+  splatOverloadVariance(multi)
 }

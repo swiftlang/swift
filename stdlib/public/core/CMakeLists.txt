@@ -45,11 +45,14 @@ split_embedded_sources(
   EMBEDDED BidirectionalCollection.swift
   EMBEDDED Bitset.swift
   EMBEDDED Bool.swift
+  EMBEDDED BorrowingSequence.swift
     NORMAL BridgeObjectiveC.swift
   EMBEDDED BridgeStorage.swift
     NORMAL BridgingBuffer.swift
   EMBEDDED Builtin.swift
   EMBEDDED BuiltinMath.swift
+  EMBEDDED ByteOrder.swift
+  EMBEDDED Cell.swift
   EMBEDDED CString.swift
   EMBEDDED CTypes.swift
   EMBEDDED Character.swift
@@ -76,6 +79,7 @@ split_embedded_sources(
   EMBEDDED DictionaryVariant.swift
   EMBEDDED Diffing.swift
   EMBEDDED DiscontiguousSlice.swift
+  EMBEDDED Double.swift
   EMBEDDED DropWhile.swift
     NORMAL Dump.swift
   EMBEDDED Duration.swift
@@ -84,12 +88,17 @@ split_embedded_sources(
   EMBEDDED EnumeratedSequence.swift
   EMBEDDED Equatable.swift
   EMBEDDED ErrorType.swift
+  EMBEDDED Exclusivity.swift
   EMBEDDED ExistentialCollection.swift
   EMBEDDED Filter.swift
   EMBEDDED FlatMap.swift
   EMBEDDED Flatten.swift
+  EMBEDDED Float.swift
+  EMBEDDED Float16.swift
+  EMBEDDED Float80.swift
   EMBEDDED FloatingPoint.swift
   EMBEDDED FloatingPointRandom.swift
+  EMBEDDED FullyInhabited.swift
   EMBEDDED HashTable.swift
   EMBEDDED Hashable.swift
   EMBEDDED Hasher.swift
@@ -113,11 +122,12 @@ split_embedded_sources(
   EMBEDDED ManagedBuffer.swift
   EMBEDDED Map.swift
   EMBEDDED MemoryLayout.swift
-  EMBEDDED MigrationSupport.swift
   EMBEDDED Mirror.swift
     NORMAL Mirrors.swift
   EMBEDDED Misc.swift
+  EMBEDDED MutableCell.swift
   EMBEDDED MutableCollection.swift
+  EMBEDDED MutableRef.swift
   EMBEDDED NFC.swift
   EMBEDDED NFD.swift
   EMBEDDED NativeDictionary.swift
@@ -127,6 +137,7 @@ split_embedded_sources(
   EMBEDDED OptionSet.swift
   EMBEDDED Optional.swift
   EMBEDDED OutputStream.swift
+  EMBEDDED Pimpl.swift
     NORMAL PlaygroundDisplay.swift
   EMBEDDED Pointer.swift
   EMBEDDED Policy.swift
@@ -141,10 +152,24 @@ split_embedded_sources(
   EMBEDDED RangeReplaceableCollection.swift
   EMBEDDED RangeSet.swift
   EMBEDDED RangeSetRanges.swift
+  EMBEDDED Ref.swift
     NORMAL ReflectionMirror.swift
   EMBEDDED Repeat.swift
   EMBEDDED Result.swift
   EMBEDDED Reverse.swift
+
+  # RigidArray sources
+  EMBEDDED RigidArray/RigidArray.swift
+  EMBEDDED RigidArray/RigidArray+Append.swift
+  EMBEDDED RigidArray/RigidArray+Container.swift
+  EMBEDDED RigidArray/RigidArray+Descriptions.swift
+  EMBEDDED RigidArray/RigidArray+Equatable.swift
+  EMBEDDED RigidArray/RigidArray+Hashable.swift
+  EMBEDDED RigidArray/RigidArray+Initializers.swift
+  EMBEDDED RigidArray/RigidArray+Insertions.swift
+  EMBEDDED RigidArray/RigidArray+Removals.swift
+  EMBEDDED RigidArray/RigidArray+Replacements.swift
+
   EMBEDDED Runtime.swift
     NORMAL RuntimeFunctionCounters.swift
   EMBEDDED Sendable.swift
@@ -209,9 +234,21 @@ split_embedded_sources(
   EMBEDDED SwiftNativeNSArray.swift
   EMBEDDED SwiftifyImport.swift
   EMBEDDED TemporaryAllocation.swift
-    NORMAL ThreadLocalStorage.swift
   EMBEDDED UInt128.swift
   EMBEDDED UIntBuffer.swift
+
+  # UniqueArray sources
+  EMBEDDED UniqueArray/UniqueArray.swift
+  EMBEDDED UniqueArray/UniqueArray+Append.swift
+  EMBEDDED UniqueArray/UniqueArray+Container.swift
+  EMBEDDED UniqueArray/UniqueArray+Descriptions.swift
+  EMBEDDED UniqueArray/UniqueArray+Equatable.swift
+  EMBEDDED UniqueArray/UniqueArray+Hashable.swift
+  EMBEDDED UniqueArray/UniqueArray+Initializers.swift
+  EMBEDDED UniqueArray/UniqueArray+Insertions.swift
+  EMBEDDED UniqueArray/UniqueArray+Removals.swift
+  EMBEDDED UniqueArray/UniqueArray+Replacements.swift
+
   EMBEDDED UTF16.swift
   EMBEDDED UTF32.swift
   EMBEDDED UTF8.swift
@@ -234,6 +271,7 @@ split_embedded_sources(
   EMBEDDED UnicodeSPI.swift
   EMBEDDED UnicodeScalar.swift
   EMBEDDED UnicodeScalarProperties.swift
+  EMBEDDED UniqueBox.swift
   EMBEDDED Unmanaged.swift
   EMBEDDED UnmanagedOpaqueString.swift
   EMBEDDED UnmanagedString.swift
@@ -241,10 +279,11 @@ split_embedded_sources(
   EMBEDDED UnsafePointer.swift
   EMBEDDED UnsafeRawPointer.swift
   EMBEDDED ValidUTF8Buffer.swift
-    NORMAL VarArgs.swift
+  EMBEDDED VarArgs.swift
   EMBEDDED WriteBackMutableSlice.swift
   EMBEDDED Zip.swift
   EMBEDDED _InlineArray.swift
+  EMBEDDED MigrationSupport.swift # TODO: Out of order due to a solver issue
     NORMAL "${SWIFT_SOURCE_DIR}/stdlib/linker-support/magic-symbols-for-install-name.c"
   )
 
@@ -256,9 +295,7 @@ split_embedded_sources(
   EMBEDDED FloatingPointFromString.swift
   EMBEDDED FloatingPointParsing.swift.gyb
   EMBEDDED FloatingPointToString.swift
-  EMBEDDED FloatingPointTypes.swift.gyb
   EMBEDDED IntegerTypes.swift.gyb
-  EMBEDDED LegacyInt128.swift.gyb
   EMBEDDED UnsafeBufferPointer.swift.gyb
   EMBEDDED UnsafeRawBufferPointer.swift.gyb
   EMBEDDED Tuple.swift.gyb
@@ -288,6 +325,7 @@ if(NOT BOOTSTRAPPING_MODE STREQUAL "OFF" AND NOT SWIFT_FREESTANDING_FLAVOR AND N
 endif()
 
 list(APPEND SWIFTLIB_EMBEDDED_SOURCES
+  EmbeddedCasting.swift
   EmbeddedRuntime.swift
   EmbeddedStubs.swift
   EmbeddedPrint.swift
@@ -340,18 +378,19 @@ list(APPEND swift_stdlib_compile_flags "-enable-experimental-feature" "ValueGene
 list(APPEND swift_stdlib_compile_flags "-enable-experimental-feature" "AddressableParameters")
 list(APPEND swift_stdlib_compile_flags "-enable-experimental-feature" "AddressableTypes")
 list(APPEND swift_stdlib_compile_flags "-enable-experimental-feature" "AllowUnsafeAttribute")
+list(APPEND swift_stdlib_compile_flags "-enable-experimental-feature" "SuppressedAssociatedTypesWithDefaults")
+list(APPEND swift_stdlib_compile_flags "-enable-experimental-feature" "Reparenting")
+list(APPEND swift_stdlib_compile_flags "-enable-experimental-feature" "Lifetimes")
+list(APPEND swift_stdlib_compile_flags "-enable-experimental-feature" "BorrowAndMutateAccessors")
+list(APPEND swift_stdlib_compile_flags "-enable-experimental-feature" "BorrowInout")
+list(APPEND swift_stdlib_compile_flags "-enable-experimental-feature" "RawLayout")
+list(APPEND swift_stdlib_compile_flags "-enable-experimental-feature" "BackDeployFrozenValueTypes")
+list(APPEND swift_stdlib_compile_flags "-enable-experimental-feature" "AnyReference")
 list(APPEND swift_stdlib_compile_flags "-strict-memory-safety")
 
-if("${SWIFT_NATIVE_SWIFT_TOOLS_PATH}" STREQUAL "")
-  set(swift_bin_dir "${CMAKE_BINARY_DIR}/bin")
-  set(swift_lib_dir "${CMAKE_BINARY_DIR}/lib")
-else()
-  set(swift_bin_dir "${SWIFT_NATIVE_SWIFT_TOOLS_PATH}")
-  set(swift_lib_dir "${SWIFT_NATIVE_SWIFT_TOOLS_PATH}/../lib")
-endif()
-
-# For `@DebugDescription`.
-list(APPEND swift_stdlib_compile_flags "-plugin-path" "${swift_lib_dir}/swift/host/plugins")
+# For `@DebugDescription`. `SWIFT_HOST_PLUGINS_DIR` is computed once in
+# stdlib/public/CMakeLists.txt.
+list(APPEND swift_stdlib_compile_flags "-plugin-path" "${SWIFT_HOST_PLUGINS_DIR}")
 
 set(swift_core_incorporate_object_libraries)
 list(APPEND swift_core_incorporate_object_libraries swiftRuntimeCore)
@@ -496,56 +535,22 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
   endforeach()
 endif()
 
-# Embedded standard library - embedded libraries are built as .swiftmodule only,
-# i.e. there is no .o or .a file produced (no binary code is actually produced)
-# and only users of a library are going to actually compile any needed code.
+# Embedded standard library.
 if(SWIFT_SHOULD_BUILD_EMBEDDED_STDLIB)
   add_custom_target(embedded-stdlib)
   add_dependencies(embedded-libraries embedded-stdlib)
 
-  set(SWIFT_ENABLE_REFLECTION OFF)
-  set(SWIFT_STDLIB_SUPPORT_BACK_DEPLOYMENT OFF)
-  set(SWIFT_STDLIB_STABLE_ABI OFF)
-  set(SWIFT_STDLIB_ENABLE_OBJC_INTEROP OFF)
-  set(SWIFT_STDLIB_ENABLE_VECTOR_TYPES OFF)
-
-  # Under Embedded Swift, all stdlib APIs should be available always. Replace
-  # all availability macros with very very old OS versions.
-  set(SWIFT_STDLIB_AVAILABILITY_DEFINITIONS_EMBEDDED)
-  foreach(def ${SWIFT_STDLIB_AVAILABILITY_DEFINITIONS})
-    string(REGEX REPLACE ":.*" ":macOS 10.9, iOS 7.0, watchOS 2.0, tvOS 9.0, visionOS 1.0" replaced "${def}")
-    list(APPEND SWIFT_STDLIB_AVAILABILITY_DEFINITIONS_EMBEDDED "${replaced}")
-  endforeach()
-  set(SWIFT_STDLIB_AVAILABILITY_DEFINITIONS "${SWIFT_STDLIB_AVAILABILITY_DEFINITIONS_EMBEDDED}")
-
-  foreach(entry ${EMBEDDED_STDLIB_TARGET_TRIPLES})
-    string(REGEX REPLACE "[ \t]+" ";" list "${entry}")
-    list(GET list 0 arch)
-    list(GET list 1 mod)
-    list(GET list 2 triple)
-    
-    set(SWIFT_SDK_embedded_ARCH_${arch}_MODULE "${mod}")
-    set(SWIFT_SDK_embedded_LIB_SUBDIR "embedded")
-    set(SWIFT_SDK_embedded_ARCH_${arch}_TRIPLE "${triple}")
-    if(SWIFT_EMBEDDED_STDLIB_SDKS_FOR_TARGET_TRIPLES)
-      set(SWIFT_SDK_embedded_ARCH_${arch}_PATH "${EMBEDDED_STDLIB_SDK_FOR_${triple}}")
-    endif()
-    add_swift_target_library_single(
-      embedded-stdlib-${mod}
-      swiftCore
-      ONLY_SWIFTMODULE
-      IS_STDLIB IS_STDLIB_CORE IS_FRAGILE
-      ${SWIFTLIB_EMBEDDED_SOURCES}
-      GYB_SOURCES ${SWIFTLIB_EMBEDDED_GYB_SOURCES}
-      SWIFT_COMPILE_FLAGS
-        ${swift_stdlib_compile_flags} -Xcc -ffreestanding -enable-experimental-feature Embedded
-      MODULE_DIR "${CMAKE_BINARY_DIR}/lib/swift/embedded"
-      SDK "embedded"
-      ARCHITECTURE "${arch}"
-      FILE_DEPENDS ${swiftCore_common_dependencies}
-      DEPENDS ${tooling_stdlib_deps}
-      INSTALL_IN_COMPONENT stdlib
-      )
-    add_dependencies(embedded-stdlib embedded-stdlib-${mod})
-  endforeach()
+  add_embedded_swift_target_library(
+    embedded-stdlib
+    swiftCore
+    IS_STDLIB IS_STDLIB_CORE
+    DETECT_ARC4RANDOM
+    ${SWIFTLIB_EMBEDDED_SOURCES}
+    GYB_SOURCES ${SWIFTLIB_EMBEDDED_GYB_SOURCES}
+    SWIFT_COMPILE_FLAGS
+      ${swift_stdlib_compile_flags}
+    FILE_DEPENDS ${swiftCore_common_dependencies}
+    DEPENDS ${tooling_stdlib_deps}
+    INSTALL_IN_COMPONENT stdlib
+  )
 endif()

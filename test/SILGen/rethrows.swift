@@ -1,3 +1,4 @@
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values %s
 
 // RUN: %target-swift-emit-sil -Xllvm -sil-print-types -module-name rethrows -Xllvm -sil-disable-pass=simplification -verify %s | %FileCheck %s
 
@@ -36,7 +37,7 @@ func test0() throws {
 // CHECK:     [[ERROR]]([[ERROR:%.*]] : $any Error):
 // CHECK-NEXT:  throw [[ERROR]]
 //   Closure.
-// CHECK-LABEL: sil private @$s8rethrows5test1yyKFSiyKXEfU_ : $@convention(thin) () -> (Int, @error any Error) {
+// CHECK-LABEL: sil private [closure] @$s8rethrows5test1yyKFSiyKXEfU_ : $@convention(thin) () -> (Int, @error any Error) {
 // CHECK:       [[THROWER:%.*]] = function_ref @$s8rethrows7throwerSiyKF : $@convention(thin) () -> (Int, @error any Error)
 // CHECK:       [[T0:%.*]] = thin_to_thick_function [[THROWER]]
 // CHECK:       [[CVT:%.*]] = convert_escape_to_noescape [[T0]]
@@ -64,7 +65,6 @@ func test1() throws {
 // CHECK-NEXT:  [[RESULT:%.*]] = tuple ()
 // CHECK-NEXT:  return [[RESULT]]
 // CHECK:     [[ERROR]]([[T0:%.*]] : $any Error):
-// CHECK-NEXT:  strong_release [[T0]]
 // CHECK-NEXT:  unreachable
 func test2() {
   rethrower(nonthrower)

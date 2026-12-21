@@ -212,27 +212,34 @@ private func createEndCOWMutationIfNeeded(lifetimeDep: LifetimeDependence, _ con
       }
       scoped = beginAccess
     case let .yield(value):
-      let beginApply = value.definingInstruction as! BeginApplyInst
-      if value == beginApply.token {
+      guard let yieldedAddress = YieldedAddress(value), yieldedAddress.convention == .indirectInout else {
         return
       }
-      if beginApply.convention(of: value as! MultipleValueInstructionResult) != .indirectInout {
-        return
-      }
-      scoped = beginApply
+      scoped = yieldedAddress.coroutine as! ScopedInstruction
     // None of the below cases can generate a mutable address.
     case .owned, .borrowed, .local, .initialized, .caller, .global, .unknown:
       return
   }
 
-  guard lifetimeDep.dependentValue.type.mayHaveMutableSpan(in: lifetimeDep.dependentValue.parentFunction, context) &&
-    lifetimeDep.parentValue.type.mayHaveOptimizedCOWType(in: lifetimeDep.dependentValue.parentFunction) else {
+  // If the mark dependence instruction takes an address base, create the end_cow_mutation_addr on that address
+  // projection rather than the parent address. This narrows address users to the relevant sub-object.
+  let depBase = {
+    if let markDepBase = lifetimeDep.markDepInst?.base {
+      if markDepBase.type.isAddress {
+        return markDepBase
+      }
+    }
+    return lifetimeDep.parentValue
+  }()
+  assert(depBase.type.isAddress)
+  guard lifetimeDep.dependentValue.type.mayHaveMutableSpan(in: lifetimeDep.function, context) &&
+    depBase.type.mayHaveOptimizedCOWType(in: lifetimeDep.function) else {
     return
   }
 
   for endInstruction in scoped.endInstructions {
     let builder = Builder(before: endInstruction, context)
-    builder.createEndCOWMutationAddr(address: lifetimeDep.parentValue)
+    builder.createEndCOWMutationAddr(address: depBase)
   }
 }
 
@@ -313,6 +320,9 @@ private struct ScopeExtension {
   // Initialized after walking dependent uses. True if the scope can be extended into the caller.
   var dependsOnCaller: Bool?
 
+  // Initialized after walking dependent uses. The inout arguments that the dependent value escapes into.
+  var inoutTargets = SingleInlineArray<FunctionArgument>()
+
   // Does scope extension potentially invalidate stack nesting?
   var mustFixStackNesting = false
 
@@ -388,23 +398,30 @@ extension ScopeExtension {
 private struct ExtendableScope {
   enum Introducer {
     case scoped(ScopedInstruction)
-    case stack(Instruction)
+    // A singly-initialized temporary stack location whose entire lifetime, including its destroys and deallocs, can be
+    // extended. scope.allocStackInstruction is always valid for Introducer.stackTemporary, but is also valid for
+    // Introducer.scoped when ScopedInstruction is a store_borrow.
+    case stackTemporary(Instruction)
     case owned(Value)
   }
 
-  // scope.allocStackInstruction is always valid for Introducer.allocStack and is valid for Introducer.scoped when
-  // ScopedInstruction is a store_borrow.
   let scope: LifetimeDependence.Scope
   let introducer: Introducer
 
+  /// The instruction that begins this scope's range. For a block argument, including a terminator result, this is the
+  /// block's first instruction, not the terminator, whose other successors are outside the value's lifetime.
   var firstInstruction: Instruction {
     switch introducer {
     case let .scoped(scopedInst):
+      // A try_begin_apply's scope begins in its normal block.
+      if let tryBeginApply = scopedInst as? TryBeginApplyInst {
+        return tryBeginApply.normalBlock.instructions.first!
+      }
       return scopedInst
-    case let .stack(initializingStore):
+    case let .stackTemporary(initializingStore):
       return initializingStore
     case let .owned(value):
-      if let definingInst = value.definingInstructionOrTerminator {
+      if let definingInst = value.definingInstruction {
         return definingInst
       }
       return value.parentBlock.instructions.first!
@@ -415,24 +432,16 @@ private struct ExtendableScope {
     switch introducer {
     case let .scoped(scopedInst):
       return scopedInst.scopeEndingOperands.users
-    case .stack:
+    case .stackTemporary:
       // For alloc_stack without a store-borrow scope, include the deallocs in its scope to ensure that we never shorten
-      // the original allocation. It's possible that some other use depends on the address.
-      //
-      // Same as 'AllocStackInst.deallocations' but as an Instruction list...
+      // the original allocation. It's possible that some other use depends on the address. Also include the destroys of
+      // a temporary, which end its scope if it is non-trivial.
       return scope.allocStackInstruction!.uses.lazy.filter
-      { $0.instruction is DeallocStackInst }.lazy.map { $0.instruction }
+      { $0.instruction is DeallocStackInst || $0.instruction is DestroyAddrInst }.lazy.map { $0.instruction }
 
     case let .owned(value):
       return value.uses.endingLifetime.users
     }
-  }
-
-  var deallocs: LazyMapSequence<LazyFilterSequence<UseList>, DeallocStackInst>? {
-    guard let allocStack = scope.allocStackInstruction else {
-      return nil
-    }
-    return allocStack.deallocations
   }
 
   // Allow scope extension as long as `beginInst` does not define a variable scope and is either a scoped instruction or
@@ -447,11 +456,50 @@ private struct ExtendableScope {
       self.introducer = .scoped(scopedInst)
       return
     }
-    if scope.allocStackInstruction != nil {
-      self.introducer = .stack(beginInst)
+    if Self.isExtendableTemporary(scope) {
+      self.introducer = .stackTemporary(beginInst)
       return
     }
     return nil
+  }
+
+  // Allow extension of a singly-initialized stack location that is either trivial or is a temporary that
+  // (a) is Escapable
+  // (b) does not define a variable
+  // (c) is only deinitialized by destroy_addr
+  //
+  // A trivial value's scope ends at its dealloc_stack, which is always safe to extend. Otherwise, the scope ends at the
+  // destroy_addr, and this is the in-memory equivalent of extending an owned temporary. Extending only the dealloc_stack
+  // of a non-trivial value would not extend its scope, so there is no partial extension.
+  private static func isExtendableTemporary(_ scope: LifetimeDependence.Scope) -> Bool {
+    guard case let .initialized(.store(initializingStore, _)) = scope,
+          let allocStack = scope.allocStackInstruction else {
+      return false
+    }
+    let function = allocStack.parentFunction
+    if allocStack.type.isTrivial(in: function) {
+      return true
+    }
+    guard allocStack.type.isEscapable(in: function), allocStack.varDecl == nil else {
+      return false
+    }
+    for use in allocStack.uses {
+      switch use.instruction {
+      case initializingStore, is DestroyAddrInst, is DeallocStackInst, is DebugValueInst, is LoadBorrowInst:
+        break
+      case let markDep as MarkDependenceInstruction where use == markDep.baseOperand:
+        break
+      case let load as LoadInst where load.loadOwnership != .take:
+        break
+      case let copy as CopyAddrInst where use == copy.sourceOperand && !copy.isTakeOfSource:
+        break
+      case let apply as FullApplySite where apply.convention(of: use)?.isGuaranteed ?? false:
+        break
+      default:
+        return false
+      }
+    }
+    return true
   }
 
   // Allow extension of owned temporaries that
@@ -502,14 +550,16 @@ extension ScopeExtension {
     case let .borrowed(beginBorrow):
       if let beginInst = beginBorrow.value.definingInstruction {
         if let extScope = ExtendableScope(scope, beginInst: beginInst) {
-          gatherExtensions(valueOrAddress: beginBorrow.baseOperand!.value)
+          if let baseOperand = beginBorrow.baseOperand {
+            gatherExtensions(valueOrAddress: baseOperand.value)
+          }
           scopes.push(extScope)
           return
         }
       }
 
     case let .yield(yieldedValue):
-      let beginApply = yieldedValue.definingInstruction as! BeginApplyInst
+      let beginApply = yieldedValue.coroutineApplySite!
       gatherYieldExtension(beginApply)
       scopes.push(ExtendableScope(scope, beginInst: beginApply)!)
       return
@@ -521,8 +571,8 @@ extension ScopeExtension {
           // Follow the stored value since the owner of the borrowed value needs to cover this allocation.
           gatherExtensions(valueOrAddress: sb.source)
         }
-        if scope.allocStackInstruction != nil {
-          scopes.push(ExtendableScope(scope, beginInst: store)!)
+        if let extScope = ExtendableScope(scope, beginInst: store) {
+          scopes.push(extScope)
           return
         }
         break
@@ -560,7 +610,7 @@ extension ScopeExtension {
   /// Unlike LifetimeDependenceInsertion, this does not stop at an argument's "variable introducer" and does not stop at
   /// an addressable parameter. The purpose here is to extend any enclosing OSSA scopes as far as possible to achieve
   /// the longest possible owner lifetime, rather than to find the source-level lvalue for a call argument.
-  mutating func gatherYieldExtension(_ beginApply: BeginApplyInst) {
+  mutating func gatherYieldExtension(_ beginApply: any CoroutineApplySite) {
     // Create a separate ScopeExtension for each operand that the yielded value depends on.
     for operand in beginApply.parameterOperands {
       gatherExtensions(valueOrAddress: operand.value)
@@ -569,7 +619,10 @@ extension ScopeExtension {
 
   mutating func gatherAccessExtensions(beginAccess: BeginAccessInst) {
     let accessBaseAndScopes = beginAccess.accessBaseWithScopes
-    if let baseAddress = accessBaseAndScopes.base.address {
+    if case let .class(refElementAddr) = accessBaseAndScopes.base {
+      // The extended access protects the stored property, so its base only needs the class reference to stay alive.
+      gatherExtensions(valueOrAddress: refElementAddr.instance)
+    } else if let baseAddress = accessBaseAndScopes.base.address {
       gatherExtensions(valueOrAddress: baseAddress)
     }
     for nestedScope in accessBaseAndScopes.scopes.reversed() {
@@ -594,6 +647,7 @@ extension ScopeExtension {
   /// - The dependent value is returned from this function.
   /// - All nested scopes are access scopes that are redundant with the caller's exclusive access scope.
   /// - All scope owners are function arguments.
+  /// - An inout argument that the dependent value is stored into has a scoped dependence on itself if it is an owner.
   func findArgumentDependencies() -> SingleInlineArray<FunctionArgument> {
     let noCallerScope = SingleInlineArray<FunctionArgument>()
     // Check that the dependent value is returned by this function.
@@ -618,6 +672,25 @@ extension ScopeExtension {
       }
       guard arg.convention.isIndirectIn || arg.convention.isInout else {
         return noCallerScope
+      }
+      // An inout argument can only hold a value that depends on the caller's access to itself if the inout
+      // argument has a scoped dependence on itself. A copied (inherited) dependence, as in
+      // `@_lifetime(self: copy self)`, does not cover the argument's own storage, so keep the local scope to
+      // diagnose the escape. LifetimeDependenceDiagnostics checks the dependence on any other argument.
+      //
+      // Existing .swiftinterface files may declare a getter that borrows 'self' together with a setter that copies
+      // into 'self'. Their compiler-generated '_modify' stores the getter's borrow back into 'self'. Don't diagnose
+      // it, so those interfaces still build.
+      let function = arg.parentFunction
+      let isSynthesizedModifyFromInterface =
+        function.sourceFileKind == .interface && function.isImplicit && function.accessorKindName == "_modify"
+      let argumentConventions = function.argumentConventions
+      for inoutArg in inoutTargets where inoutArg == arg && !isSynthesizedModifyFromInterface {
+        guard let dep = argumentConventions.parameterDependence(targetArgumentIndex: inoutArg.index,
+                                                                sourceArgumentIndex: arg.index),
+              dep.isScoped else {
+          return noCallerScope
+        }
       }
       compatibleArgs.push(arg)
     }
@@ -717,6 +790,7 @@ extension ScopeExtension {
         return nil
       }
       dependsOnCaller = walker.dependsOnCaller
+      inoutTargets = walker.inoutTargets
     }
     for owner in owners {
       guard var ownershipRange = computeSingleOwnerRange(owner: owner) else {
@@ -772,9 +846,8 @@ extension ScopeExtension {
       // because the stack allocation effectively covers the entire unreachable path.
       for scopeEndInst in extScope.endInstructions {
         switch extendedUseRange.overlaps(pathBegin: extScope.firstInstruction, pathEnd: scopeEndInst, context) {
-        case .containsPath, .containsEnd, .disjoint:
+        case .containsPath, .containsEnd:
           // containsPath can occur when the extendable scope has the same begin as the use range.
-          // disjoint is unexpected, but if it occurs then `extScope` must be before the useRange.
           mustExtend = true
           break
         case .containsBegin, .overlappedByPath:
@@ -784,6 +857,16 @@ extension ScopeExtension {
           // to cover this scope's end instructions. The extended scope must at least cover the original scopes because
           // the original scopes may protect other operations.
           extendedUseRange.insert(scopeEndInst)
+          break
+        case .disjoint:
+          // The outer scope may contain CFG paths that never reach the inner
+          // scope. This check for overlapping paths only considers the CFG
+          // paths that end in a single scope-ending instruction. When that
+          // scope-ending instruction occurs on a path that never reaches the
+          // inner scope, the overlap check reports a disjoint path. Such paths
+          // are simply ignored since they do not contain any uses in the
+          // extendedUseRange. The outer scope will still be extended if
+          // necessary when this loop visits the other scope-ending uses.
           break
         }
       }
@@ -851,7 +934,7 @@ extension ExtendableScope {
   func canExtend(over range: inout InstructionRange, _ context: some Context) -> Bool {
     switch self.scope {
     case let .yield(yieldedValue):
-      return canExtend(beginApply: yieldedValue.definingInstruction as! BeginApplyInst, over: &range, context)
+      return canExtend(beginApply: yieldedValue.coroutineApplySite!, over: &range, context)
     case let .initialized(initializer):
       switch initializer {
       case .argument, .yield:
@@ -866,7 +949,8 @@ extension ExtendableScope {
     }
   }
 
-  func canExtend(beginApply: BeginApplyInst, over range: inout InstructionRange, _ context: some Context) -> Bool {
+  func canExtend(beginApply: any CoroutineApplySite, over range: inout InstructionRange, _ context: some Context)
+    -> Bool {
     let canEndAtBoundary = { (boundaryInst: Instruction) in
       switch beginApply.endReaches(block: boundaryInst.parentBlock, context) {
       case .abortReaches, .endReaches, .deadEndReaches:
@@ -901,31 +985,45 @@ extension ExtendableScope {
     }
     defer { unreusedEnds.deinitialize() }
 
-    // Never reuse dealloc_stack to avoid running data flow.
+    // Never reuse a stack location's destroy_addr or dealloc_stack to avoid running data flow. createEndInstructions
+    // recreates them at the new scope ends. For a store_borrow, they are not among the scope's end instructions, but
+    // they are recreated along with its end_borrow.
     var endsToErase = [Instruction]()
-    if let deallocs = self.deallocs {
-      endsToErase.append(contentsOf: deallocs.map { $0 })
-      for dealloc in deallocs {
-        unreusedEnds.erase(dealloc)
+    if let allocStack = scope.allocStackInstruction {
+      for use in allocStack.uses where use.instruction is DestroyAddrInst || use.instruction is DeallocStackInst {
+        endsToErase.append(use.instruction)
+        unreusedEnds.erase(use.instruction)
       }
     }
 
+    // Collect the original coroutine frame deallocations before createEndInstructions creates new ones.
+    var originalFrameDeallocs = [Instruction]()
+    if case let .yield(yieldedValue) = scope,
+       let allocation = yieldedValue.coroutineApplySite!.calleeAllocation {
+      originalFrameDeallocs = allocation.uses.map { $0.instruction }.filter { $0 is DeallocStackInst }
+    }
+
+    // A range that ends at a function exit (return, throw, or unwind), or at a branch to a returned phi.
+    let endsAtFunctionExit = { (end: Instruction) -> Bool in
+      guard let terminator = end as? TermInst else {
+        return false
+      }
+      if terminator is BranchInst {
+        assert(terminator.parentBlock.singleSuccessor!.terminator is ReturnInst,
+               "a phi only ends a use range if it is a returned value")
+        return true
+      }
+      return terminator.isFunctionExiting
+    }
     for end in range.ends {
       let location = end.location.asAutoGenerated
-      switch end {
-      case is BranchInst:
-        assert(end.parentBlock.singleSuccessor!.terminator is ReturnInst,
-               "a phi only ends a use range if it is a returned value")
-        fallthrough
-      case is ReturnInstruction:
-        // End this inner scope just before the return. The mark_dependence base operand will be redirected to a
-        // function argument.
+      if endsAtFunctionExit(end) {
+        // End this inner scope just before the function exit. The mark_dependence base operand will be redirected to
+        // a function argument.
         let builder = Builder(before: end, location: location, context)
         // Insert newEnd so that this scope will be nested in any outer scopes.
         range.insert(contentsOf: createEndInstructions(builder, context))
         continue
-      default:
-        break
       }
       // If this range ending instruction was also scope-ending, then mark it as reused by removing it from the set.
       if unreusedEnds.contains(end) {
@@ -942,7 +1040,25 @@ extension ExtendableScope {
       let builder = Builder(before: exitInst, location: location, context)
       range.insert(contentsOf: createEndInstructions(builder, context))
     }
-    endsToErase.append(contentsOf: originalScopeEnds.filter { unreusedEnds.contains($0) })
+    let unreusedScopeEnds = originalScopeEnds.filter { unreusedEnds.contains($0) }
+    endsToErase.append(contentsOf: unreusedScopeEnds)
+
+    // A coroutine's callee-allocated frame must stay allocated until the coroutine ends. Erase the dealloc_stack that
+    // pairs with each deleted coroutine end. createEndInstructions recreates it at the new scope ends. A dealloc_stack
+    // that pairs with a reused end is still valid.
+    for dealloc in originalFrameDeallocs {
+      // The paired end is the closest preceding scope end in the same block.
+      var inst = dealloc.previous
+      while let i = inst {
+        if originalScopeEnds.contains(i) {
+          if unreusedEnds.contains(i) {
+            endsToErase.append(dealloc)
+          }
+          break
+        }
+        inst = i.previous
+      }
+    }
     return endsToErase
   }
 
@@ -954,9 +1070,17 @@ extension ExtendableScope {
     case let .borrowed(beginBorrow):
       return SingleInlineArray(element: builder.createEndBorrow(of: beginBorrow.value))
     case let .yield(yieldedValue):
-      let beginApply = yieldedValue.definingInstruction as! BeginApplyInst
+      let beginApply = yieldedValue.coroutineApplySite!
       // createEnd() returns non-nil because beginApply.endReaches() was checked by canExtend()
-      return SingleInlineArray(element: beginApply.createEnd(builder, context)!)
+      let endInst = beginApply.createEnd(builder, context)!
+      var endInsts = SingleInlineArray(element: endInst)
+
+      // The callee-allocated coroutine frame must stay allocated until the coroutine ends. extend() erases the
+      // original dealloc_stacks.
+      if let allocation = beginApply.calleeAllocation, !(endInst is EndBorrowInst) {
+        endInsts.append(builder.createDeallocStack(allocation))
+      }
+      return endInsts
     case let .initialized(initializer):
       switch initializer {
       case let .store(initializingStore: store, initialAddress: _):
@@ -965,6 +1089,10 @@ extension ExtendableScope {
           endInsts.append(builder.createEndBorrow(of: sb))
         }
         if let allocStack = self.scope.allocStackInstruction {
+          // A trivial value does not need to be destroyed.
+          if case .stackTemporary = introducer, !allocStack.type.isTrivial(in: allocStack.parentFunction) {
+            endInsts.append(builder.createDestroyAddr(address: allocStack))
+          }
           endInsts.append(builder.createDeallocStack(allocStack))
           return endInsts
         }
@@ -990,7 +1118,13 @@ extension ExtendableScope {
   }
 }
 
-private extension BeginApplyInst {
+private enum EndReaches {
+  case endReaches
+  case abortReaches
+  case deadEndReaches
+}
+
+private extension CoroutineApplySite {
   /// Create either an end_apply or abort_apply at the builder's insertion point.
   /// Return nil if it isn't possible.
   func createEnd(_ builder: Builder, _ context: some Context) -> Instruction? {
@@ -1003,16 +1137,10 @@ private extension BeginApplyInst {
     case .endReaches:
       return builder.createEndApply(beginApply: self)
     case .abortReaches:
-      return builder.createAbortApply(beginApply: self)
+      return builder.createAbortApply(beginApply: self as! BeginApplyInst)
     case .deadEndReaches:
       return builder.createEndBorrow(of: self.token)
     }
-  }
-
-  enum EndReaches {
-    case endReaches
-    case abortReaches
-    case deadEndReaches
   }
 
   /// Return the single kind of coroutine termination that reaches 'reachableBlock' or nil.
@@ -1028,7 +1156,7 @@ private extension BeginApplyInst {
         endingBlockMap[index].1.deinitialize()
       }
     }
-    for endInst in endInstructions {
+    for endInst in endApplyUses.users {
       let endKind: EndReaches
       switch endInst {
       case let endApply as EndApplyInst:
@@ -1061,7 +1189,7 @@ private extension BeginApplyInst {
           return .continueWalk
         }
       }
-      if block == self.parentBlock {
+      if block == self.suspendedBlock {
         // the insertion point is not dominated by the coroutine
         return .abortWalk
       }
@@ -1084,7 +1212,7 @@ private extension BeginApplyInst {
 /// Visit all dependent uses.
 ///
 /// Set 'dependsOnCaller' if a use escapes the function.
-private struct LifetimeDependentUseWalker : LifetimeDependenceDefUseWalker {
+internal struct LifetimeDependentUseWalker : LifetimeDependenceDefUseWalker {
   let function: Function
   let context: Context
   let visitor: (Instruction) -> WalkResult
@@ -1093,6 +1221,9 @@ private struct LifetimeDependentUseWalker : LifetimeDependenceDefUseWalker {
 
   /// Set to true if the dependence is returned from the current function.
   var dependsOnCaller = false
+
+  /// The inout arguments that the dependent value is stored into, escaping the function.
+  var inoutTargets = SingleInlineArray<FunctionArgument>()
 
   init(_ function: Function, _ localReachabilityCache: LocalVariableReachabilityCache, _ context: Context,
        visitor: @escaping (Instruction) -> WalkResult) {
@@ -1126,6 +1257,12 @@ private struct LifetimeDependentUseWalker : LifetimeDependenceDefUseWalker {
   mutating func escapingDependence(on operand: Operand) -> WalkResult {
     log(">>> Escaping dependence: \(operand)")
     _ = visitor(operand.instruction)
+    // Prior to ClosureLifetimeFixup, a non-escaping closure is an escaping partial_apply converted by
+    // convert_escape_to_noescape. If ClosureLifetimeFixup will promote it to partial_apply [on_stack], then resume the
+    // walk at the non-escaping closure.
+    if let pai = operand.instruction as? PartialApplyInst, let cvt = pai.nonEscapingClosureConversion {
+      return walkDownUses(of: cvt, using: operand)
+    }
     // Make a best-effort attempt to extend the access scope regardless of escapes. It is possible that some mandatory
     // pass between scope fixup and diagnostics will make it possible for the LifetimeDependenceDefUseWalker to analyze
     // this use.
@@ -1134,6 +1271,7 @@ private struct LifetimeDependentUseWalker : LifetimeDependenceDefUseWalker {
 
   mutating func inoutDependence(argument: FunctionArgument, functionExit: Instruction) -> WalkResult {
     dependsOnCaller = true
+    inoutTargets.push(argument)
     return visitor(functionExit)
   }
 

@@ -18,13 +18,27 @@
 // RUN: %target-run %t/a.out | %FileCheck %s -check-prefix=CHECK-OUTPUT
 
 // REQUIRES: executable_test
-// REQUIRES: swift_in_compiler
+
 
 // Second test: check if CMO really imports the SIL of functions in other modules.
 
 // RUN: %target-build-swift -O -wmo -module-name=Main -I%t %s -Xllvm -sil-disable-pass=FunctionSignatureOpts -emit-sil -o %t/out.sil
 // RUN: %FileCheck %s -check-prefix=CHECK-SIL < %t/out.sil
 // RUN: %FileCheck %s -check-prefix=CHECK-SIL2 < %t/out.sil
+
+// With -enable-experimental-feature CoroutineAccessors.
+// REQUIRES: swift_feature_CoroutineAccessors
+
+// RUN: %empty-directory(%t)
+// RUN: %target-build-swift -O -wmo -parse-as-library -cross-module-optimization -emit-module -emit-module-path=%t/Submodule.swiftmodule -module-name=Submodule %S/Inputs/cross-module/cross-submodule.swift -c -o %t/submodule.o -enable-experimental-feature CoroutineAccessors
+// RUN: %target-build-swift -O -wmo -parse-as-library -cross-module-optimization -emit-module -emit-module-path=%t/PrivateSubmodule.swiftmodule -module-name=PrivateSubmodule %S/Inputs/cross-module/cross-private-submodule.swift -c -o %t/privatesubmodule.o -enable-experimental-feature CoroutineAccessors
+// RUN: %target-clang -c --language=c %S/Inputs/cross-module/c-module.c -o %t/c-module.o
+// RUN: %target-build-swift -O -wmo -parse-as-library -cross-module-optimization -emit-module -emit-module-path=%t/Test.swiftmodule -module-name=Test -I%t -I%S/Inputs/cross-module %S/Inputs/cross-module/cross-module.swift -c -o %t/test.o -enable-experimental-feature CoroutineAccessors
+// RUN: %target-build-swift -O -wmo -module-name=Main -I%t %s -c -o %t/main.o -enable-experimental-feature CoroutineAccessors
+// RUN: %target-swiftc_driver %t/main.o %t/test.o %t/submodule.o %t/privatesubmodule.o %t/c-module.o -o %t/a.out
+// RUN: %target-codesign %t/a.out
+// RUN: %target-run %t/a.out | %FileCheck %s -check-prefix=CHECK-OUTPUT
+
 
 import Test
 
@@ -33,21 +47,21 @@ import Test
 func testNestedTypes() {
   let c = Container()
 
-  // CHECK-OUTPUT: [Test.Container.Base]
+  // CHECK-OUTPUT: [Test.Container.(unknown context at{{[^)]*}}).Base]
   // CHECK-OUTPUT: 27
-  // CHECK-SIL-DAG: sil shared [noinline] @$s4Test9ContainerV9testclassyxxlFSi_Tg5
+  // CHECK-SIL-DAG: sil shared [noinline] @$s4Test9ContainerV9testclassyxxSzRzlFSi_Tg5
   print(c.testclass(27))
-  // CHECK-OUTPUT: [Test.Container.Base]
+  // CHECK-OUTPUT: [Test.Container.(unknown context at{{[^)]*}}).Base]
   // CHECK-OUTPUT: 27
-  // CHECK-SIL-DAG: sil public_external {{.*}} @$s4Test9ContainerV13testclass_genyxxlF
+  // CHECK-SIL-DAG: sil public_external {{.*}} @$s4Test9ContainerV13testclass_genyxxSzRzlF
   print(c.testclass_gen(27))
-  // CHECK-OUTPUT: [Test.PE<Swift.Int>.B(27)]
+  // CHECK-OUTPUT: [Test.(unknown context at{{[^)]*}}).PE<Swift.Int>.B(27)]
   // CHECK-OUTPUT: 27
-  // CHECK-SIL-DAG: sil shared [noinline] @$s4Test9ContainerV8testenumyxxlFSi_Tg5
+  // CHECK-SIL-DAG: sil shared [noinline] @$s4Test9ContainerV8testenumyxxSzRzlFSi_Tg5
   print(c.testenum(27))
-  // CHECK-OUTPUT: [Test.PE<Swift.Int>.B(27)]
+  // CHECK-OUTPUT: [Test.(unknown context at{{[^)]*}}).PE<Swift.Int>.B(27)]
   // CHECK-OUTPUT: 27
-  // CHECK-SIL-DAG: sil public_external {{.*}} @$s4Test9ContainerV12testenum_genyxxlF
+  // CHECK-SIL-DAG: sil public_external {{.*}} @$s4Test9ContainerV12testenum_genyxxSzRzlF
   print(c.testenum_gen(27))
 }
 
@@ -80,14 +94,14 @@ class DerivedFromOpen<T> : OpenClass<T> { }
 
 func testProtocolsAndClasses() {
   // CHECK-OUTPUT: false
-  // CHECK-SIL-DAG: sil shared [noinline] @$s4Test20checkIfClassConformsyyxlFSi_Ttg5
+  // CHECK-SIL-DAG: sil shared [noinline] @$s4Test20checkIfClassConformsyyxlFSi_Tg5
   checkIfClassConforms(27)
   // CHECK-OUTPUT: false
   // CHECK-SIL-DAG: sil public_external {{.*}} @$s4Test24checkIfClassConforms_genyyxlF
   checkIfClassConforms_gen(27)
   // CHECK-OUTPUT: 123
   // CHECK-OUTPUT: 1234
-  // CHECK-SIL-DAG: sil shared [noinline] @$s4Test7callFooyyxlFSi_Ttg5
+  // CHECK-SIL-DAG: sil shared [noinline] @$s4Test7callFooyyxlFSi_Tg5
   // CHECK-SIL-DAG: sil [{{.*}}] @$s4Test19printFooExistential33_{{.*}} : $@convention(thin)
   callFoo(27)
   // CHECK-OUTPUT: 123
@@ -112,10 +126,10 @@ func testSubModule() {
 
 func testClosures() {
   // CHECK-OUTPUT: 23
-  // CHECK-SIL-DAG: sil shared [noinline] @$s4Test14genericClosureyxxlFSi_Tg5
+  // CHECK-SIL-DAG: sil shared [noinline] @$s4Test14genericClosureyxxSzRzlFSi_Tg5
   print(genericClosure(23))
   // CHECK-OUTPUT: 24
-  // CHECK-SIL-DAG: sil public_external {{.*}} @$s4Test18genericClosure_genyxxlF
+  // CHECK-SIL-DAG: sil public_external {{.*}} @$s4Test18genericClosure_genyxxSzRzlF
   print(genericClosure_gen(24))
 }
 
@@ -129,7 +143,7 @@ func testKeypath() {
 func testMisc() {
   // CHECK-OUTPUT: 43
   // CHECK-OUTPUT: 42
-  // CHECK-SIL-DAG: sil shared {{.*}} @$s4Test13callUnrelatedyxxlFSi_Tg5
+  // CHECK-SIL-DAG: sil shared {{.*}} @$s4Test13callUnrelatedyxxSzRzlFSi_Tg5
   print(callUnrelated(42))
 
   // CHECK-OUTPUT: 27
@@ -154,13 +168,13 @@ func testGlobal() {
 @inline(never)
 func testImplementationOnly() {
   // CHECK-OUTPUT: 27
-  // CHECK-SIL2: function_ref @$s4Test26callImplementationOnlyTypeyxxlF
+  // CHECK-SIL2: function_ref @$s4Test26callImplementationOnlyTypeyxxSzRzlF
   print(callImplementationOnlyType(27))
   // CHECK-OUTPUT: 40
-  // CHECK-SIL2: function_ref @$s4Test26callImplementationOnlyFuncySixlF
+  // CHECK-SIL2: function_ref @$s4Test26callImplementationOnlyFuncySixSzRzlF
   print(callImplementationOnlyFunc(0))
   // CHECK-OUTPUT: 123
-  // CHECK-SIL2: function_ref @$s4Test23callCImplementationOnlyySixlF
+  // CHECK-SIL2: function_ref @$s4Test23callCImplementationOnlyySixSzRzlF
   print(callCImplementationOnly(0))
   // CHECK-SIL2: } // end sil function '$s4Main22testImplementationOnlyyyF'
 }

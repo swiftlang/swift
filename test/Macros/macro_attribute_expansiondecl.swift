@@ -1,5 +1,4 @@
 // REQUIRES: swift_swift_parser, OS=macosx
-// REQUIRES: swift_feature_FreestandingMacros
 
 // RUN: %empty-directory(%t)
 // RUN: mkdir -p %t/src
@@ -9,7 +8,6 @@
 
 //#-- Prepare the macro dylib plugin.
 // RUN: %host-build-swift \
-// RUN:   -swift-version 5 \
 // RUN:   -emit-library -o %t/plugins/%target-library-name(MacroDefinition) \
 // RUN:   -module-name MacroDefinition \
 // RUN:   %t/src/MacroDefinition.swift \
@@ -17,7 +15,6 @@
 
 // RUN: %target-swift-frontend \
 // RUN:   -typecheck -verify \
-// RUN:   -enable-experimental-feature FreestandingMacros \
 // RUN:   -parse-as-library \
 // RUN:   -dump-macro-expansions \
 // RUN:   -plugin-path %t/plugins \

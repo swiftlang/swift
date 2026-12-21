@@ -81,8 +81,8 @@ protected:
   /// If enabled, marker protocols can be encoded in the mangled name.
   bool AllowMarkerProtocols = true;
 
-  /// If enabled, inverses will not be mangled into generic signatures.
-  bool AllowInverses = true;
+  /// The set of inverses allowed to be mangled into generic signatures.
+  InvertibleProtocolSet AllowedInverses = InvertibleProtocolSet::allKnown();
 
   /// If enabled, @isolated(any) can be encoded in the mangled name.
   /// Suppressing type attributes this way is generally questionable ---
@@ -215,6 +215,10 @@ public:
 
   ASTContext &getASTContext() { return Context; }
 
+  /// Whether the conformance contains a retroactive conformance anywhere, and
+  /// is therefore mangled after the generic arguments of a type.
+  static bool containsRetroactiveConformance(ProtocolConformanceRef conformance);
+
   void addTypeSubstitution(Type type, GenericSignature sig) {
     type = dropProtocolsFromAssociatedTypes(type, sig);
     addSubstitution(type.getPointer());
@@ -294,6 +298,9 @@ public:
                                              Type SelfType,
                                              Type GlobalActorBound,
                                              ModuleDecl *Module);
+
+  std::string mangleConversionThunk(CanSILFunctionType ThunkType, Type FromType,
+                                    Type ToType, ModuleDecl *Module);
 
   void appendDistributedThunk(const AbstractFunctionDecl *thunk,
                               bool asReference);
@@ -397,8 +404,9 @@ public:
   
   std::string mangleObjCRuntimeName(const NominalTypeDecl *Nominal);
 
-  std::string mangleTypeWithoutPrefix(Type type) {
-    appendType(type, nullptr);
+  std::string mangleTypeWithoutPrefix(Type type,
+                                      GenericSignature sig = nullptr) {
+    appendType(type, sig);
     return finalize();
   }
 
@@ -560,8 +568,8 @@ protected:
     BaseEntitySignature(const Decl *decl);
   };
 
-  static bool inversesAllowed(const Decl *decl);
-  static bool inversesAllowedIn(const DeclContext *ctx);
+  InvertibleProtocolSet inversesAllowed(const Decl *decl) const;
+  InvertibleProtocolSet inversesAllowedIn(const DeclContext *ctx) const;
 
   void appendContextOf(const ValueDecl *decl, BaseEntitySignature &base);
   void appendContextualInverses(const GenericTypeDecl *contextDecl,
@@ -618,6 +626,10 @@ protected:
       Type resultType, GenericSignature sig,
       std::optional<LifetimeDependenceInfo> lifetimeDependence,
       const ValueDecl *forDecl = nullptr);
+  void appendFunctionYieldTypes(AnyFunctionType *fnType,
+                                ArrayRef<AnyFunctionType::Yield> yields,
+                                GenericSignature sig, const ValueDecl *forDecl = nullptr,
+                                bool isRecursedInto = true);
 
   void appendTypeList(Type listTy, GenericSignature sig,
                       const ValueDecl *forDecl = nullptr);

@@ -18,12 +18,17 @@ import SwiftSyntax
 enum IfConfigOrUnderlying<Element> {
   case ifConfigDecl(IfConfigDeclSyntax)
   case underlying(Element)
+
+  /// The element was handled by `split` itself (e.g. a `#warning`/`#error`
+  /// directive that was diagnosed in place) and should not be visited.
+  case skip
 }
 
 extension ASTGenVisitor {
   /// Determine the active clause for the given #if, emitting any diagnostics
   /// produced due to the evaluation.
   func activeClause(in node: IfConfigDeclSyntax) -> IfConfigClauseSyntax? {
+    self.diagnoseClausesAfterElse(in: node)
     // Determine the active clause.
     return configuredRegions.activeClause(for: node)
   }
@@ -64,9 +69,26 @@ extension ASTGenVisitor {
 
       case .underlying(let element):
         body(element)
+
+      case .skip:
+        break
     }
     }
   }
 }
 
-
+extension ASTGenVisitor {
+  /// Nothing can follow `#else`; the C++ parser complains at each clause that
+  /// does.
+  func diagnoseClausesAfterElse(in node: IfConfigDeclSyntax) {
+    var sawElse = false
+    for clause in node.clauses {
+      if sawElse {
+        self.diagnose(.expectedCloseAfterElseDirective, at: clause.poundKeyword)
+      }
+      if clause.poundKeyword.tokenKind == .poundElse {
+        sawElse = true
+      }
+    }
+  }
+}

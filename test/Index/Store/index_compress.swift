@@ -1,4 +1,5 @@
-// REQUIRES: shell
+// Windows does not currently build with zlib support.
+// UNSUPPORTED: OS=windows-msvc
 
 // RUN: rm -rf %t
 // RUN: %target-swift-frontend -index-store-path %t/idx -index-store-compress -o %t.o -typecheck %s
@@ -8,4 +9,4 @@
 // RUN: head -1 %t/idx/**/records/**/*index_compress.swift* | grep '^CIDXR'
 
 func foo() {}
-// CHECK: [[@LINE-1]]:6 | function/Swift | s:4main3fooyyF | Def | rel: 0
+// CHECK: [[@LINE-1]]:6 | function(internal)/Swift | s:4main3fooyyF | Def | rel: 0

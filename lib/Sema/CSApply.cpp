@@ -16,7 +16,6 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "CSDiagnostics.h"
 #include "CodeSynthesis.h"
 #include "MiscDiagnostics.h"
 #include "OpenedExistentials.h"
@@ -28,6 +27,7 @@
 #include "swift/AST/ASTVisitor.h"
 #include "swift/AST/ASTWalker.h"
 #include "swift/AST/ClangModuleLoader.h"
+#include "swift/AST/ConcreteDeclRef.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/Effects.h"
 #include "swift/AST/ExistentialLayout.h"
@@ -37,12 +37,11 @@
 #include "swift/AST/OperatorNameLookup.h"
 #include "swift/AST/ParameterList.h"
 #include "swift/AST/ProtocolConformance.h"
-#include "swift/AST/SourceFile.h"
 #include "swift/AST/SubstitutionMap.h"
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/Basic/Assertions.h"
 #include "swift/Basic/Defer.h"
-#include "swift/Basic/StringExtras.h"
+#include "swift/Sema/ConstraintLocator.h"
 #include "swift/Sema/ConstraintSystem.h"
 #include "swift/Sema/SolutionResult.h"
 #include "clang/AST/DeclTemplate.h"
@@ -54,7 +53,6 @@
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/STLExtras.h"
-#include "llvm/ADT/SmallString.h"
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/SaveAndRestore.h"
 
@@ -111,7 +109,7 @@ Solution::computeSubstitutions(NullablePtr<ValueDecl> decl,
   for (const auto &opened : openedTypes->second) {
     auto type = getFixedType(opened.second);
     if (opened.first->isParameterPack()) {
-      if (type->is<PlaceholderType>()) {
+      if (type->is<HoleType>()) {
         type = PackType::get(
             ctx,
             {PackExpansionType::get(ErrorType::get(ctx), ErrorType::get(ctx))});
@@ -156,23 +154,6 @@ Solution::computeSubstitutions(NullablePtr<ValueDecl> decl,
   return subs;
 }
 
-// Lazily instantiate function definitions for class template specializations.
-// Members of a class template specialization will be instantiated here (not
-// when imported). If this method has already be instantiated, then this is a
-// no-op.
-static void maybeInstantiateCXXMethodDefinition(ValueDecl *decl) {
-  if (const auto *constMethod =
-          dyn_cast_or_null<clang::CXXMethodDecl>(decl->getClangDecl())) {
-    auto method = const_cast<clang::CXXMethodDecl *>(constMethod);
-    // Make sure that this method is part of a class template specialization.
-    if (method->getTemplateInstantiationPattern())
-      decl->getASTContext()
-          .getClangModuleLoader()
-          ->getClangSema()
-          .InstantiateFunctionDefinition(method->getLocation(), method);
-  }
-}
-
 ConcreteDeclRef
 Solution::resolveConcreteDeclRef(ValueDecl *decl,
                                  ConstraintLocator *locator) const {
@@ -183,13 +164,12 @@ Solution::resolveConcreteDeclRef(ValueDecl *decl,
   auto sig = decl->getInnermostDeclContext()->getGenericSignatureOfContext();
   auto subst = computeSubstitutions(decl, sig, locator);
 
-  maybeInstantiateCXXMethodDefinition(decl);
-
   // If this is a C++ function template, get it's specialization for the given
   // substitution map and update the decl accordingly.
   if (isa_and_nonnull<clang::FunctionTemplateDecl>(decl->getClangDecl())) {
     auto moduleLoader = decl->getASTContext().getClangModuleLoader();
-    return moduleLoader->getCXXFunctionTemplateSpecialization(subst, decl);
+    return moduleLoader->getCXXFunctionTemplateSpecialization(
+        subst, decl, getLoc(locator->getAnchor()));
   }
 
   return ConcreteDeclRef(decl, subst);
@@ -253,21 +233,27 @@ bool ConstraintSystem::isTypeReference(Expr *E) {
   return E->isTypeReference(
       [&](Expr *E) -> Type { return simplifyType(getType(E)); },
       [&](Expr *E) -> Decl * {
-        if (auto *UDE = dyn_cast<UnresolvedDotExpr>(E)) {
-          return findResolvedMemberRef(
-              getConstraintLocator(UDE, ConstraintLocator::Member));
-        }
+        ConstraintLocator *locator = nullptr;
+        if (auto *UDE = dyn_cast<UnresolvedDotExpr>(E))
+          locator = getConstraintLocator(UDE, ConstraintLocator::Member);
+        else if (auto *UME = dyn_cast<UnresolvedMemberExpr>(E))
+          locator = getConstraintLocator(UME, ConstraintLocator::UnresolvedMember);
+        else if (isa<OverloadSetRefExpr>(E))
+          locator = getConstraintLocator(const_cast<Expr *>(E));
+        else
+          return nullptr;
 
-        if (auto *UME = dyn_cast<UnresolvedMemberExpr>(E)) {
-          return findResolvedMemberRef(
-              getConstraintLocator(UME, ConstraintLocator::UnresolvedMember));
-        }
+        // See if we have a resolution for this member.
+        auto overload = findSelectedOverloadFor(locator);
+        if (!overload)
+          return nullptr;
 
-        if (isa<OverloadSetRefExpr>(E))
-          return findResolvedMemberRef(
-              getConstraintLocator(const_cast<Expr *>(E)));
+        // We only want to handle the simplest decl binding.
+        auto choice = overload->choice;
+        if (choice.getKind() != OverloadChoiceKind::Decl)
+          return nullptr;
 
-        return nullptr;
+        return choice.getDecl();
       });
 }
 
@@ -425,6 +411,23 @@ static bool willHaveConfusingConsumption(Type type,
   default:
     return true;
   }
+}
+
+/// Check if this is an attempted downcast from a C++ foreign reference type to
+/// another foreign reference type or to a Swift subclass of one, and diagnose
+/// if it is. This kind of downcasts is not supported yet.
+static bool diagnoseUnsupportedFRTDowncast(ASTContext &ctx, SourceLoc loc,
+                                           Type fromType, Type toType) {
+  auto fromUnderlying = fromType->lookThroughAllOptionalTypes();
+  auto toUnderlying = toType->lookThroughAllOptionalTypes();
+  if (fromUnderlying->isForeignReferenceType() &&
+      toUnderlying->isForeignReferenceTypeOrSubclass() &&
+      fromUnderlying->isBindableToSuperclassOf(toUnderlying)) {
+    ctx.Diags.diagnose(loc, diag::downcast_to_foreign_reference_type, fromType,
+                       toType);
+    return true;
+  }
+  return false;
 }
 
 namespace {
@@ -709,10 +712,15 @@ namespace {
     /// A stack of expressions being walked, used to compute existential depth.
     llvm::SmallVector<Expr *, 8> ExprStack;
 
-    /// A map of apply exprs to their callee locators. This is necessary
-    /// because after rewriting an apply's function expr, its callee locator
-    /// will no longer be equivalent to the one stored in the solution.
-    llvm::DenseMap<ApplyExpr *, ConstraintLocator *> CalleeLocators;
+    struct CallLocatorInfo {
+      ConstraintLocator *callLoc;
+      ConstraintLocator *calleeLoc;
+    };
+
+    /// A map of apply exprs to their call locators. This is necessary
+    /// because after rewriting an apply's function expr, its locators may no
+    /// longer be equivalent to the ones stored in the solution.
+    llvm::DenseMap<ApplyExpr *, CallLocatorInfo> CallLocators;
 
     /// A cache of decl references with their contextual substitutions for a
     /// given callee locator.
@@ -812,7 +820,8 @@ namespace {
     /// metatype).
     Expr *openExistentialReference(Expr *base,
                                    ExistentialArchetypeType *archetype,
-                                   ValueDecl *member, SourceLoc memberLoc) {
+                                   ValueDecl *member, SourceLoc memberLoc,
+                                   bool isArgument = false) {
       assert(archetype && "archetype not already opened?");
 
       // Dig out the base type.
@@ -843,9 +852,12 @@ namespace {
       assert(baseTy->isAnyExistentialType() && "Type must be existential");
 
       // Embedded Swift has limitations on the use of generic members of
-      // existentials. Diagnose them here.
-      diagnoseGenericMemberOfExistentialInEmbedded(
-          dc, memberLoc, baseTy, member);
+      // existentials. Diagnose them here. Opening an argument is diagnosed by
+      // the caller, which has the argument expression a fix-it can attach to.
+      if (!isArgument) {
+        diagnoseGenericMemberOfExistentialInEmbedded(
+            dc, memberLoc, baseTy, member);
+      }
 
       // If the base was an lvalue but it will only be treated as an
       // rvalue, turn the base into an rvalue now. This results in
@@ -1026,9 +1038,13 @@ namespace {
 
       // Unbound instance method references always build a thunk, even if
       // we apply the arguments (eg, SomeClass.method(self)(a)), to avoid
-      // representational issues.
-      if (!baseIsInstance && member->isInstanceMember())
+      // representational issues.  Metatype extension instance members are
+      // bound directly since the metatype value is the instance.
+      if (!baseIsInstance && member->isInstanceMember()) {
+        if (member->getDeclContext()->isMetatypeExtension())
+          return false;
         return true;
+      }
 
       // Bound member references that are '@objc optional' or found via dynamic
       // lookup are always represented via DynamicMemberRefExpr instead of a
@@ -1083,7 +1099,8 @@ namespace {
                                              DeclContext *declOrClosure,
                                              ParameterList *thunkParamList,
                                              ConstraintLocatorBuilder locator) {
-      auto *const fnTy = cs.getType(fnExpr)->castTo<FunctionType>();
+      auto *const fnTy =
+          solution.getResolvedType(fnExpr)->castTo<FunctionType>();
       auto *calleeFnTy = fnTy;
 
       if (baseExpr) {
@@ -1148,7 +1165,7 @@ namespace {
 
           paramRef = AppliedPropertyWrapperExpr::create(
               ctx, calleeDeclRef, calleeParamDecl, SourceLoc(),
-              appliedWrapper.wrapperType, paramRef, valueKind);
+              simplifyType(appliedWrapper.wrapperType), paramRef, valueKind);
           cs.cacheExprTypes(paramRef);
 
           newCalleeParams.push_back(calleeParam.withType(paramRef->getType()));
@@ -1180,14 +1197,15 @@ namespace {
       // callee params, hand it over to the conditional 'self' call, and use it
       // to update the type of the called expression with respect to whether
       // it's 'self'-curried.
-      auto *const newCalleeFnTy = FunctionType::get(
-          newCalleeParams, calleeFnTy->getResult(), calleeFnTy->getExtInfo());
+      auto *const newCalleeFnTy =
+          FunctionType::get(newCalleeParams, /* yields */ {},
+                            calleeFnTy->getResult(), calleeFnTy->getExtInfo());
 
       // If given, apply the base expression to the curried 'self'
       // parameter first.
       if (baseExpr) {
-        fnExpr->setType(FunctionType::get(fnTy->getParams(), newCalleeFnTy,
-                                          fnTy->getExtInfo()));
+        fnExpr->setType(FunctionType::get(fnTy->getParams(), fnTy->getYields(),
+                                          newCalleeFnTy, fnTy->getExtInfo()));
         cs.cacheType(fnExpr);
 
         fnExpr = DotSyntaxCallExpr::create(ctx, fnExpr, SourceLoc(),
@@ -1216,8 +1234,9 @@ namespace {
         return ActorIsolation::forGlobalActor(
             thunkTy->getIsolation().getGlobalActorType());
       case FunctionTypeIsolation::Kind::NonIsolatedNonsending:
-        return ActorIsolation::forCallerIsolationInheriting();
+        return ActorIsolation::forNonisolatedNonsending();
       }
+      llvm_unreachable("covered switch");
     }
 
     /// Build a "{ args in base.fn(args) }" single-expression curry thunk.
@@ -1244,6 +1263,10 @@ namespace {
       for (const auto idx : indices(*thunkParamList)) {
         auto *param = thunkParamList->get(idx);
         auto arg = thunkTy->getParams()[idx];
+
+        // Propagate isolation from function type to the parameter declaration,
+        // this is important for subsequent verification.
+        param->setIsolated(arg.isIsolated());
 
         param->setInterfaceType(arg.getParameterType()->mapTypeOutOfEnvironment());
         param->setSpecifier(ParamDecl::getParameterSpecifierForValueOwnership(
@@ -1387,6 +1410,10 @@ namespace {
               selfThunkParam.getValueOwnership()));
       selfParamDecl->setImplicit();
 
+      // Propagate isolation from function type to the parameter declaration,
+      // this is important for subsequent verification.
+      selfParamDecl->setIsolated(selfThunkParam.isIsolated());
+
       // Build a reference to the 'self' parameter.
       Expr *selfParamRef = new (ctx) DeclRefExpr(selfParamDecl, DeclNameLoc(),
                                                  /*implicit=*/true);
@@ -1449,7 +1476,7 @@ namespace {
         // 2. There is a strong invariant in the compiler today that caller
         // isolation inheriting is always async. By using nonisolated here, we
         // avoid breaking that invariant.
-        if (!outerThunkTy->isAsync() && f->isCallerIsolationInheriting())
+        if (!outerThunkTy->isAsync() && f->isNonisolatedNonsending())
           return {};
         return f;
       }();
@@ -1832,8 +1859,11 @@ namespace {
         return forceUnwrapIfExpected(ref, memberLocator);
       }
 
+      const bool isMetatypeExtMember =
+          member->getDeclContext()->isMetatypeExtension();
       const bool isUnboundInstanceMember =
-          (!baseIsInstance && member->isInstanceMember());
+          (!baseIsInstance && member->isInstanceMember() &&
+           !isMetatypeExtMember);
       const bool needsCurryThunk =
           shouldBuildCurryThunk(choice, baseIsInstance);
 
@@ -1897,7 +1927,11 @@ namespace {
       }
 
       auto isDynamic = choice.getKind() == OverloadChoiceKind::DeclViaDynamic;
-      if (baseIsInstance) {
+      if (isMetatypeExtMember) {
+        // For metatype extension members, the metatype value IS the instance.
+        // The base is already the right type; just coerce to an rvalue.
+        base = cs.coerceToRValue(base);
+      } else if (baseIsInstance) {
         // Convert the base to the appropriate container type, turning it
         // into an lvalue if required.
 
@@ -2265,14 +2299,20 @@ namespace {
     /// \param args The argument list of the subscript.
     /// \param locator The locator used to refer to the subscript.
     /// \param isImplicit Whether this is an implicit subscript.
+    /// \param isDynamicMemberLookup Whether this is an implicit
+    /// subscript inserted as a result of dynamic member access. This
+    /// changes how we fish out the call argument match for the call.
     Expr *buildSubscript(Expr *base, ArgumentList *args,
                          ConstraintLocatorBuilder locator,
                          ConstraintLocatorBuilder memberLocator,
-                         bool isImplicit, AccessSemantics semantics,
+                         bool isImplicit, bool isDynamicMemberLookup,
+                         AccessSemantics semantics,
                          const SelectedOverload &selected) {
       // Build the new subscript.
       auto newSubscript = buildSubscriptHelper(base, args, selected,
-                                               locator, isImplicit, semantics);
+                                               locator, isImplicit,
+                                               isDynamicMemberLookup,
+                                               semantics);
       return forceUnwrapIfExpected(newSubscript, memberLocator,
                                    IUOReferenceKind::ReturnValue);
     }
@@ -2280,7 +2320,8 @@ namespace {
     Expr *buildSubscriptHelper(Expr *base, ArgumentList *args,
                                const SelectedOverload &selected,
                                ConstraintLocatorBuilder locator,
-                               bool isImplicit, AccessSemantics semantics) {
+                               bool isImplicit, bool isDynamicMemberLookup,
+                               AccessSemantics semantics) {
       auto choice = selected.choice;
 
       // Apply a key path if we have one.
@@ -2300,7 +2341,8 @@ namespace {
         Type baseTy;
         bool resultIsLValue;
         
-        if (auto nom = keyPathTy->getAs<NominalType>()) {
+        if (auto nom = keyPathTy->getAs<NominalType>();
+            nom && !nom->hasGenericArgs()) {
           // AnyKeyPath is <T> rvalue T -> rvalue Any?
           if (nom->isAnyKeyPath()) {
             valueTy = ctx.getAnyExistentialType();
@@ -2321,7 +2363,18 @@ namespace {
             llvm_unreachable("unknown key path class!");
           }
         } else {
-          auto keyPathBGT = keyPathTy->castTo<BoundGenericType>();
+          if (keyPathTy->is<ArchetypeType>()) {
+            keyPathTy = keyPathTy->getSuperclass();
+            ASSERT(keyPathTy);
+          }
+
+          // Situations like `any KeyPath<...> & Sendable`.
+          if (keyPathTy->isExistentialType()) {
+            keyPathTy = keyPathTy->getSuperclass();
+            ASSERT(keyPathTy);
+          }
+
+          auto keyPathBGT = keyPathTy->castTo<NominalType>();
           baseTy = keyPathBGT->getGenericArgs()[0];
 
           // Coerce the index to the key path's type
@@ -2417,9 +2470,17 @@ namespace {
 
       auto appliedWrappers =
           solution.getAppliedPropertyWrappers(memberLoc->getAnchor());
+
+      auto tempLoc = ConstraintLocatorBuilder(memberLoc);
+      auto callArgLoc =
+          (isDynamicMemberLookup
+           ? tempLoc.withPathElement(
+                ConstraintLocator::ImplicitDynamicMemberSubscript)
+           : locator);
+
       args = coerceCallArguments(
           args, fullSubscriptTy, subscriptRef, nullptr,
-          locator.withPathElement(ConstraintLocator::ApplyArgument),
+          callArgLoc.withPathElement(ConstraintLocator::ApplyArgument),
           appliedWrappers);
       if (!args)
         return nullptr;
@@ -2509,10 +2570,10 @@ namespace {
         if (!selfTy->hasReferenceSemantics())
           flags = flags.withInOut(true);
 
-        auto selfParam = AnyFunctionType::Param(selfTy, Identifier(), flags);
-        return FunctionType::get({selfParam},
-                                 resultTy->getResult(),
-                                 resultTy->getExtInfo());
+        auto selfParam =
+            AnyFunctionType::Param::bodyAccess(selfTy, Identifier(), flags);
+        return FunctionType::get({selfParam}, /* yields */ {},
+                                 resultTy->getResult(), resultTy->getExtInfo());
       };
 
       auto *resultTySelf = getOpenedInitializerType(
@@ -2548,6 +2609,15 @@ namespace {
       using Component = KeyPathExpr::Component;
       auto *anchor = getAsExpr(memberLoc->getAnchor());
 
+      // The implicit key path spans the member reference that it resolves. If
+      // the anchor is a key path, that is only one of its components.
+      SourceLoc endLoc = anchor->getEndLoc();
+      if (auto *KPE = dyn_cast<KeyPathExpr>(anchor)) {
+        if (auto kpElt =
+                memberLoc->findFirst<LocatorPathElt::KeyPathComponent>())
+          endLoc = KPE->getComponents()[kpElt->getIndex()].getSourceRange().End;
+      }
+
       auto makeKeyPath = [&](ArrayRef<Component> components) -> Expr * {
         Type keyPathTy = paramType;
 
@@ -2570,7 +2640,7 @@ namespace {
         }
 
         auto *kp = KeyPathExpr::createImplicit(ctx, /*backslashLoc*/ dotLoc,
-                                               components, anchor->getEndLoc());
+                                               components, endLoc);
         kp->setType(keyPathTy);
         cs.cacheExprTypes(kp);
 
@@ -2592,7 +2662,7 @@ namespace {
           LocatorPathElt::KeyPathDynamicMember(keyPathTy->getAnyNominal()));
       auto overload = solution.getOverloadChoice(componentLoc);
 
-      // Looks like there is a chain of implicit `subscript(dynamicMember:)`
+      // Looks like there is a chain of implicit `subscript(dynamicMember:...)`
       // calls necessary to resolve a member reference.
       switch (overload.choice.getKind()) {
       case OverloadChoiceKind::DynamicMemberLookup:
@@ -3448,6 +3518,12 @@ namespace {
         }
       }
 
+      // A `super.init` call from a Swift subclass of a C++ foreign reference
+      // type must construct the base subobject.
+      if (base->isSuperExpr() && !implicit && !SuppressDiagnostics)
+        TypeChecker::diagnoseForeignReferenceSuperInit(
+            ctor, nameLoc.getBaseNameLoc(), /*implicitlyGenerated=*/false);
+
       // Build a partial application of the delegated initializer.
       auto callee = resolveConcreteDeclRef(ctor, ctorLocator);
       Expr *ctorRef = buildOtherConstructorRef(overload.adjustedOpenedFullType, callee,
@@ -3609,7 +3685,7 @@ namespace {
       case OverloadChoiceKind::ExtractFunctionIsolation: {
         auto isolationType = solution.getResolvedType(expr);
         auto *extractExpr = new (ctx)
-          ExtractFunctionIsolationExpr(base,
+          ExtractFunctionIsolationExpr(cs.coerceToRValue(base),
                                        expr->getEndLoc(),
                                        isolationType);
         return cs.cacheType(extractExpr);
@@ -3628,6 +3704,42 @@ namespace {
       llvm_unreachable("Unhandled OverloadChoiceKind in switch.");
     }
 
+    /// Builds an argument list for making a call to the given
+    /// `@dynamicMemberLookup` subscript by inserting any necessary default
+    /// arguments.
+    ArgumentList *buildArgumentListForDynamicMemberLookupSubscript(
+        const SelectedOverload &overload, SourceLoc componentLoc,
+        ConstraintLocator *locator) {
+      ASSERT(overload.choice.isAnyDynamicMemberLookup() &&
+             "Overload must be for dynamic member lookup");
+      ASSERT(isa<SubscriptDecl>(overload.choice.getDecl()));
+
+      auto memberLoc = cs.getCalleeLocator(locator);
+
+      // We specifically don't want the full type here to avoid losing parameter
+      // pack references.
+      auto fnType = overload.adjustedOpenedType->castTo<FunctionType>();
+
+      auto params = fnType->getParams();
+      ASSERT(params.size() >= 1);
+
+      auto param = params[0];
+      auto paramTy = simplifyType(param.getParameterType());
+
+      Expr *argExpr;
+      if (overload.choice.isKeyPathDynamicMemberLookup()) {
+        argExpr = buildKeyPathDynamicMemberArgExpr(paramTy, componentLoc,
+                                                   memberLoc);
+      } else {
+        auto fieldName =
+            overload.choice.getName().getBaseIdentifier().str();
+        argExpr = buildDynamicMemberLookupArgExpr(fieldName, componentLoc,
+                                                  paramTy);
+      }
+
+      return ArgumentList::forImplicitSingle(ctx, ctx.Id_dynamicMember, argExpr);
+    }
+
     /// Form a type checked expression for the argument of a
     /// @dynamicMemberLookup subscript index parameter.
     Expr *buildDynamicMemberLookupArgExpr(StringRef name, SourceLoc loc,
@@ -3644,49 +3756,25 @@ namespace {
                                       const SelectedOverload &overload,
                                       ConstraintLocator *memberLocator) {
       // Application of a DynamicMemberLookup result turns
-      // a member access of `x.foo` into x[dynamicMember: "foo"], or
-      // x[dynamicMember: KeyPath<T, U>]
+      // a member access of `x.foo` into `x[dynamicMember: "foo", ...]`, or
+      // `x[dynamicMember: KeyPath<T, U>, ...]`
+      auto componentLoc =
+          overload.choice.getKind() == OverloadChoiceKind::DynamicMemberLookup
+              ? nameLoc
+              : dotLoc;
+      auto *argList = buildArgumentListForDynamicMemberLookupSubscript(
+          overload, componentLoc, memberLocator);
 
-      // Figure out the expected type of the lookup parameter. We know the
-      // openedFullType will be "xType -> indexType -> resultType".  Dig out
-      // its index type.
-      auto paramTy = getTypeOfDynamicMemberIndex(overload);
-
-      Expr *argExpr = nullptr;
-      if (overload.choice.getKind() ==
-          OverloadChoiceKind::DynamicMemberLookup) {
-        // Build and type check the string literal index value to the specific
-        // string type expected by the subscript.
-        auto fieldName = overload.choice.getName().getBaseIdentifier().str();
-        argExpr = buildDynamicMemberLookupArgExpr(fieldName, nameLoc, paramTy);
-      } else {
-        argExpr =
-            buildKeyPathDynamicMemberArgExpr(paramTy, dotLoc, memberLocator);
+      if (!argList) {
+        return nullptr;
       }
 
-      if (!argExpr)
-        return nullptr;
-
-      solution.recordSingleArgMatchingChoice(cs.getConstraintLocator(expr));
-
-      // Build an argument list.
-      auto *argList =
-          ArgumentList::forImplicitSingle(ctx, ctx.Id_dynamicMember, argExpr);
       // Build and return a subscript that uses this string as the index.
       return buildSubscript(base, argList, cs.getConstraintLocator(expr),
-                            memberLocator, /*isImplicit*/ true,
+                            memberLocator,
+                            /*isImplicit*/ true,
+                            /*isDynamicMemberLookup*/true,
                             AccessSemantics::Ordinary, overload);
-    }
-
-    Type getTypeOfDynamicMemberIndex(const SelectedOverload &overload) {
-      assert(overload.choice.isAnyDynamicMemberLookup());
-
-      auto declTy = solution.simplifyType(overload.adjustedOpenedFullType);
-      auto subscriptTy = declTy->castTo<FunctionType>()->getResult();
-      auto refFnType = subscriptTy->castTo<FunctionType>();
-      assert(refFnType->getParams().size() == 1 &&
-             "subscript always has one arg");
-      return refFnType->getParams()[0].getPlainType();
     }
 
   public:
@@ -3747,8 +3835,8 @@ namespace {
       //  - Equal to T? if T is not optional
       //
       // The result is that in Swift 5, 'try?' avoids producing nested optionals.
-      
-      if (!ctx.isLanguageModeAtLeast(5)) {
+
+      if (!ctx.isLanguageModeAtLeast(LanguageMode::v5)) {
         // Nothing to do for Swift 4 and earlier!
         return simplifyExprType(expr);
       }
@@ -3807,7 +3895,8 @@ namespace {
 
       return buildSubscript(expr->getBase(), expr->getArgs(),
                             cs.getConstraintLocator(expr), memberLocator,
-                            expr->isImplicit(), expr->getAccessSemantics(),
+                            expr->isImplicit(), /*isDynamicMemberLookup*/false,
+                            expr->getAccessSemantics(),
                             overload);
     }
 
@@ -3818,7 +3907,7 @@ namespace {
 
       if (arrayTy->isInlineArray() || arrayTy->is_InlineArray()) {
         // <let count: Int, Element>
-        elementType = arrayTy->castTo<BoundGenericStructType>()->getGenericArgs()[1];
+        elementType = arrayTy->castTo<StructType>()->getGenericArgs()[1];
       } else {
         ProtocolDecl *arrayProto = TypeChecker::getProtocol(
             ctx, expr->getLoc(), KnownProtocolKind::ExpressibleByArrayLiteral);
@@ -3912,7 +4001,8 @@ namespace {
           cs.getConstraintLocator(expr, ConstraintLocator::SubscriptMember);
       return buildSubscript(expr->getBase(), expr->getArgs(),
                             cs.getConstraintLocator(expr), memberLocator,
-                            expr->isImplicit(), AccessSemantics::Ordinary,
+                            expr->isImplicit(), /*isDynamicMemberLookup=*/false,
+                            AccessSemantics::Ordinary,
                             solution.getOverloadChoice(memberLocator));
     }
 
@@ -4012,10 +4102,9 @@ namespace {
     }
 
     Expr *visitApplyExpr(ApplyExpr *expr) {
-      auto *calleeLoc = CalleeLocators[expr];
-      assert(calleeLoc);
-      return finishApply(expr, cs.getType(expr), cs.getConstraintLocator(expr),
-                         calleeLoc);
+      auto [callLoc, calleeLoc] = CallLocators[expr];
+      ASSERT(callLoc && calleeLoc);
+      return finishApply(expr, cs.getType(expr), callLoc, calleeLoc);
     }
 
     Expr *visitRebindSelfInConstructorExpr(RebindSelfInConstructorExpr *expr) {
@@ -4122,6 +4211,24 @@ namespace {
           expr->getElseExpr(), resultTy,
           cs.getConstraintLocator(expr, LocatorPathElt::TernaryBranch(false))));
 
+      // If both branches inject their result into an optional, rewrite the
+      // ternary in terms of the injected values and then inject the result
+      // of the ternary. This is an opportunistic hack to help diagnostics
+      // which simplistically pattern match on the outermost expression
+      // being an InjectIntoOptionalExpr.
+      if (isa<InjectIntoOptionalExpr>(expr->getThenExpr()) &&
+          isa<InjectIntoOptionalExpr>(expr->getElseExpr())) {
+        auto objectTy = resultTy->getOptionalObjectType();
+        cs.setType(expr, objectTy);
+
+        auto *thenExpr = cast<InjectIntoOptionalExpr>(expr->getThenExpr());
+        auto *elseExpr = cast<InjectIntoOptionalExpr>(expr->getElseExpr());
+        expr->setThenExpr(thenExpr->getSubExpr());
+        expr->setElseExpr(elseExpr->getSubExpr());
+
+        return cs.cacheType(new (ctx) InjectIntoOptionalExpr(expr, resultTy));
+      }
+
       return expr;
     }
     
@@ -4145,6 +4252,10 @@ namespace {
       auto castKind = TypeChecker::typeCheckCheckedCast(
           fromType, toType, CheckedCastContextKind::IsExpr, dc);
 
+      if (diagnoseUnsupportedFRTDowncast(ctx, expr->getLoc(),
+                                         fromType, toType))
+        return nullptr;
+
       switch (castKind) {
       case CheckedCastKind::Unresolved:
         expr->setCastKind(CheckedCastKind::ValueCast);
@@ -4165,6 +4276,14 @@ namespace {
       if (!ctx.getBoolBuiltinInitDecl()) {
         ctx.Diags.diagnose(expr->getLoc(), diag::broken_stdlib_type, "Bool");
         // Continue anyway.
+      }
+
+      if (castKind == CheckedCastKind::Unresolved ||
+          castKind == CheckedCastKind::ValueCast) {
+        if (TypeChecker::noncopyableOptionalPayloadCastKind(fromType, toType, dc)) {
+          // Unwrapping an optional noncopyable would consume it, so don't
+          return expr;
+        }
       }
 
       // Dig through the optionals in the from/to types.
@@ -4236,7 +4355,7 @@ namespace {
           auto destObjectType = destValueType;
           if (auto metaTy = destObjectType->getAs<MetatypeType>())
             destObjectType = metaTy->getInstanceType();
-          if (auto destClass = destObjectType->getClassOrBoundGenericClass()) {
+          if (auto destClass = destObjectType->getClassDecl()) {
             if (destClass->getForeignClassKind() ==
                   ClassDecl::ForeignKind::CFType) {
               if (SuppressDiagnostics)
@@ -4315,7 +4434,7 @@ namespace {
       // be an optional type, leave any extra optionals on the source in place.
       // Only apply the latter condition in Swift 5 mode to best preserve
       // compatibility with Swift 4.1's casting behaviour.
-      if (isBridgeToAnyObject || (ctx.isLanguageModeAtLeast(5) &&
+      if (isBridgeToAnyObject || (ctx.isLanguageModeAtLeast(LanguageMode::v5) &&
                                   destValueType->canDynamicallyBeOptionalType(
                                       /*includeExistential*/ false))) {
         auto destOptionalsCount = destOptionals.size() - destExtraOptionals;
@@ -4585,6 +4704,11 @@ namespace {
 
       const auto castKind = TypeChecker::typeCheckCheckedCast(
           fromType, toType, CheckedCastContextKind::ForcedCast, dc);
+
+      if (diagnoseUnsupportedFRTDowncast(ctx, expr->getLoc(),
+                                         fromType, toType))
+        return nullptr;
+
       switch (castKind) {
         /// Invalid cast.
       case CheckedCastKind::Unresolved:
@@ -4662,6 +4786,11 @@ namespace {
 
       auto castKind = TypeChecker::typeCheckCheckedCast(
           fromType, toType, CheckedCastContextKind::ConditionalCast, dc);
+
+      if (diagnoseUnsupportedFRTDowncast(ctx, expr->getLoc(),
+                                         fromType, toType))
+        return nullptr;
+
       switch (castKind) {
       // Invalid cast.
       case CheckedCastKind::Unresolved:
@@ -4682,6 +4811,13 @@ namespace {
       case CheckedCastKind::ValueCast:
         expr->setCastKind(castKind);
         break;
+      }
+
+      if (expr->getCastKind() == CheckedCastKind::ValueCast &&
+          TypeChecker::noncopyableOptionalPayloadCastKind(fromType, toType, dc)) {
+        // Unwrapping an optional noncopyable would consume it, so don't
+        cs.setType(expr, OptionalType::get(toType));
+        return expr;
       }
 
       return handleOptionalBindingsForCast(expr, simplifyType(cs.getType(expr)),
@@ -5072,10 +5208,10 @@ namespace {
         isFunctionType = true;
       } else if (auto *existential = exprType->getAs<ExistentialType>()) {
         auto layout = existential->getExistentialLayout();
-        auto keyPathTy = layout.explicitSuperclass->castTo<BoundGenericType>();
+        auto keyPathTy = layout.explicitSuperclass->castTo<NominalType>();
         leafTy = keyPathTy->getGenericArgs()[1];
       } else {
-        auto keyPathTy = exprType->castTo<BoundGenericType>();
+        auto keyPathTy = exprType->castTo<NominalType>();
         leafTy = keyPathTy->getGenericArgs()[1];
       }
 
@@ -5158,7 +5294,8 @@ namespace {
             resolvedComponents.push_back(
                 KeyPathExpr::Component::forOptionalForce(objectTy, loc));
           } else {
-            buildKeyPathOptionalForceComponent(resolvedComponents);
+            buildKeyPathOptionalForceComponent(resolvedComponents,
+                                               origComponent.getLoc());
           }
           break;
         }
@@ -5226,7 +5363,8 @@ namespace {
       // Compute KeyPath<baseTy, leafTy> and set E's type back to it.
       auto kpDecl = ctx.getKeyPathDecl();
       auto keyPathTy =
-          BoundGenericType::get(kpDecl, nullptr, { baseTy, kpResultTy });
+          NominalType::get(kpDecl, nullptr, { baseTy, kpResultTy },
+                           cs.getASTContext());
       E->setType(keyPathTy);
       cs.cacheType(E);
 
@@ -5239,8 +5377,8 @@ namespace {
 
       FunctionType::ExtInfo closureInfo;
       auto closureTy =
-          FunctionType::get({FunctionType::Param(baseTy)}, kpResultTy,
-                            closureInfo);
+          FunctionType::get({FunctionType::Param::bodyAccess(baseTy)},
+                            /* yields */ {}, kpResultTy, closureInfo);
       auto closure = new (ctx)
           AutoClosureExpr(/*set body later*/nullptr, kpResultTy, dc);
 
@@ -5309,8 +5447,14 @@ namespace {
       return coerceToType(captureExpr, exprType, cs.getConstraintLocator(E));
     }
 
+    /// Add an optional-force component that unwraps the last component.
+    ///
+    /// \param bangLoc The location of an explicit '!'. Implicit forces of
+    /// implicitly unwrapped optionals take the location of the component they
+    /// unwrap.
     void buildKeyPathOptionalForceComponent(
-        SmallVectorImpl<KeyPathExpr::Component> &components) {
+        SmallVectorImpl<KeyPathExpr::Component> &components,
+        SourceLoc bangLoc = SourceLoc()) {
       assert(!components.empty());
 
       // Unwrap the last component type, preserving @lvalue-ness.
@@ -5324,7 +5468,7 @@ namespace {
       }
       assert(objectTy);
 
-      auto loc = components.back().getLoc();
+      auto loc = bangLoc.isValid() ? bangLoc : components.back().getLoc();
       components.push_back(
           KeyPathExpr::Component::forOptionalForce(objectTy, loc));
     }
@@ -5367,26 +5511,13 @@ namespace {
       // Compute substitutions to refer to the member.
       auto ref = resolveConcreteDeclRef(subscript, memberLoc);
 
-      // If this is a @dynamicMemberLookup reference to resolve a property
-      // through the subscript(dynamicMember:) member, restore the
+      // If this is a `@dynamicMemberLookup` reference to resolve a property
+      // through the `subscript(dynamicMember:...)` member, restore the
       // openedType and origComponent to its full reference as if the user
       // wrote out the subscript manually.
       if (overload.choice.isAnyDynamicMemberLookup()) {
-        auto indexType = getTypeOfDynamicMemberIndex(overload);
-        Expr *argExpr = nullptr;
-        if (overload.choice.isKeyPathDynamicMemberLookup()) {
-          argExpr = buildKeyPathDynamicMemberArgExpr(indexType, componentLoc,
-                                                     memberLoc);
-        } else {
-          auto fieldName = overload.choice.getName().getBaseIdentifier().str();
-          argExpr = buildDynamicMemberLookupArgExpr(fieldName, componentLoc,
-                                                    indexType);
-        }
-        args = ArgumentList::forImplicitSingle(ctx, ctx.Id_dynamicMember,
-                                               argExpr);
-        // Record the implicit subscript expr's parameter bindings and matching
-        // direction as `coerceCallArguments` requires them.
-        solution.recordSingleArgMatchingChoice(locator);
+        args = buildArgumentListForDynamicMemberLookupSubscript(
+            overload, componentLoc, locator);
       }
 
       auto subscriptType =
@@ -5422,7 +5553,8 @@ namespace {
       }
 
       auto comp = KeyPathExpr::Component::forSubscript(
-          ctx, ref, args, resolvedTy, ctx.AllocateCopy(conformances));
+          ctx, ref, args, resolvedTy, ctx.AllocateCopy(conformances),
+          componentLoc);
       components.push_back(comp);
 
       auto unwrapCount =
@@ -5558,15 +5690,49 @@ namespace {
       return E;
     }
 
-    /// Interface for ExprWalker
-    void walkToExprPre(Expr *expr) {
-      // If we have an apply, make a note of its callee locator prior to
-      // rewriting.
-      if (auto *apply = dyn_cast<ApplyExpr>(expr)) {
-        auto *calleeLoc = cs.getCalleeLocator(cs.getConstraintLocator(expr));
-        CalleeLocators[apply] = calleeLoc;
+    ApplyExpr *preWalkApplyExpr(ApplyExpr *apply) {
+      // If we've already seen this apply, continue. This is necessary since
+      // we can nest the apply in an outer `callAsFunction` apply below.
+      if (CallLocators.contains(apply))
+        return apply;
+
+      // Make a note of its call/callee locator prior to rewriting.
+      auto *callLoc = cs.getConstraintLocator(apply);
+      auto *calleeLoc = cs.getCalleeLocator(callLoc);
+      CallLocators.insert({apply, {callLoc, calleeLoc}});
+
+      // Fix-up the apply if needed for an implicit `callAsFunction` for cases
+      // where we've split e.g `T(...) {}` into `T(...).callAsFunction({})`.
+      auto callAsFnIter = solution.ImplicitCallAsFunctions.find(calleeLoc);
+      if (callAsFnIter != solution.ImplicitCallAsFunctions.end()) {
+        // Update the argument list to only include the non-trailing args.
+        apply->setArgs(callAsFnIter->second.BaseArgs);
+
+        // Pull out the new args and form the call to `callAsFunction`.
+        auto *dotExpr = callAsFnIter->second.Member;
+        auto *newArgs = solution.getArgumentList(
+            cs.getConstraintLocator(dotExpr, ConstraintLocator::ApplyArgument));
+
+        auto *implicitCall = CallExpr::createImplicit(ctx, apply, newArgs);
+        cs.setType(implicitCall, solution.getResolvedType(dotExpr));
+
+        auto *memberLoc = cs.getConstraintLocator(dotExpr);
+        auto *memberCalleeLoc = cs.getConstraintLocator(
+            memberLoc, {LocatorPathElt::ApplyFunction(),
+                        LocatorPathElt::ImplicitCallAsFunction()});
+        CallLocators.insert({implicitCall, {memberLoc, memberCalleeLoc}});
+        return implicitCall;
       }
+      return apply;
+    }
+
+    /// Interface for ExprWalker
+    Expr *walkToExprPre(Expr *expr) {
+      if (auto *apply = dyn_cast<ApplyExpr>(expr))
+        expr = preWalkApplyExpr(apply);
+
       ExprStack.push_back(expr);
+      return expr;
     }
 
     Expr *walkToExprPost(Expr *expr) {
@@ -5793,8 +5959,7 @@ Expr *ExprRewriter::coerceTupleToTuple(Expr *expr,
     SmallString<16> toLabelStr;
     concatLabels(labels, toLabelStr);
 
-    using namespace version;
-    if (ctx.isLanguageModeAtLeast(Version::getFutureMajorLanguageVersion())) {
+    if (ctx.isLanguageModeAtLeast(LanguageMode::future)) {
       ctx.Diags.diagnose(expr->getLoc(), diag::reordering_tuple_shuffle,
                          fromLabelStr, toLabelStr);
     } else {
@@ -6129,7 +6294,7 @@ ArgumentList *ExprRewriter::coerceCallArguments(
   // Determine whether this application has curried self.
   bool skipCurriedSelf = apply ? hasCurriedSelf(cs, callee, apply) : true;
   // Determine the parameter bindings.
-  ParameterListInfo paramInfo(params, callee.getDecl(), skipCurriedSelf);
+  ParameterListInfo paramInfo(params, skipCurriedSelf, callee);
 
   // If this application is an init(wrappedValue:) call that needs an injected
   // wrapped value placeholder, the first non-defaulted argument must be
@@ -6161,7 +6326,7 @@ ArgumentList *ExprRewriter::coerceCallArguments(
 
     // Both the caller and the allee are in the same module.
     if (dc->getParentModule() == decl->getModuleContext()) {
-      return !dc->getASTContext().isLanguageModeAtLeast(6);
+      return !dc->getASTContext().isLanguageModeAtLeast(LanguageMode::v6);
     }
 
     // If we cannot figure out where the callee came from, let's conservatively
@@ -6204,6 +6369,18 @@ ArgumentList *ExprRewriter::coerceCallArguments(
                                           substitutedBindings);
   } else {
     substitutedBindings = parameterBindings;
+  }
+
+  // First verify the correct number of arguments are being bound.
+  {
+    SmallSetVector<unsigned, 4> boundArgs;
+    for (auto &boundArgIdxs : substitutedBindings) {
+      for (auto idx : boundArgIdxs) {
+        auto inserted = boundArgs.insert(idx);
+        ASSERT(inserted && "Passing same arg twice?");
+      }
+    }
+    ASSERT(boundArgs.size() == args->size() && "Args and params don't line up");
   }
 
   SmallVector<Argument, 4> newArgs;
@@ -6338,7 +6515,7 @@ ArgumentList *ExprRewriter::coerceCallArguments(
         // to be used by value if parameter would return a function
         // type (it just needs to get wrapped into autoclosure expr),
         // otherwise argument must always form a call.
-        return ctx.isLanguageModeAtLeast(5);
+        return ctx.isLanguageModeAtLeast(LanguageMode::v5);
       }
 
       return true;
@@ -6402,9 +6579,16 @@ ArgumentList *ExprRewriter::coerceCallArguments(
       auto knownOpened = solution.OpenedExistentialTypes.find(
           cs.getConstraintLocator(argLoc));
       if (knownOpened != solution.OpenedExistentialTypes.end()) {
+        // Embedded Swift cannot specialize the callee for the opened
+        // archetype, so diagnose the opening before performing it.
+        diagnoseOpenedExistentialArgumentInEmbedded(
+            dc, argExpr, argType->getWithoutSpecifierType(),
+            callee.getDecl(), paramIdx);
+
         argExpr = openExistentialReference(
             argExpr, knownOpened->second, callee.getDecl(),
-            apply ? apply->getLoc() : argExpr->getLoc());
+            apply ? apply->getLoc() : argExpr->getLoc(),
+            /*isArgument=*/true);
         argType = cs.getType(argExpr);
       }
     }
@@ -6857,8 +7041,8 @@ Expr *ExprRewriter::buildCollectionUpcastExpr(
     return expr;
 
   // Build the first value conversion.
-  auto fromArgs = cs.getType(expr)->castTo<BoundGenericType>()->getGenericArgs();
-  auto toArgs = toType->castTo<BoundGenericType>()->getGenericArgs();
+  auto fromArgs = cs.getType(expr)->castTo<NominalType>()->getGenericArgs();
+  auto toArgs = toType->castTo<NominalType>()->getGenericArgs();
   auto conv =
     buildOpaqueElementConversion(*this, expr->getLoc(),
                                  fromArgs[0], toArgs[0],
@@ -6913,7 +7097,7 @@ Expr *ExprRewriter::buildObjCBridgeExpr(Expr *expr, Type toType,
     // FIXME: Ideally we would instead have already recorded a restriction
     // when solving the constraint, and we wouldn't need to duplicate this
     // part of coerceToType() here.
-    if (auto foreignClass = toType->getClassOrBoundGenericClass()) {
+    if (auto foreignClass = toType->getClassDecl()) {
       if (foreignClass->getForeignClassKind() ==
             ClassDecl::ForeignKind::CFType) {
         return cs.cacheType(new (ctx)
@@ -7051,8 +7235,8 @@ Expr *ConstraintSystem::addImplicitLoadExpr(Expr *expr) {
 
 Expr *ExprRewriter::coerceToType(Expr *expr, Type toType,
                                  ConstraintLocatorBuilder locator) {
-  ASSERT(toType && !toType->hasError() &&
-         !toType->hasTypeVariableOrPlaceholder());
+  ASSERT(toType && !toType->hasError() && !toType->hasTypeVariableOrHole() &&
+         !toType->hasPlaceholder());
 
   // Diagnose conversions to invalid function types that couldn't be performed
   // beforehand because of placeholders.
@@ -7092,8 +7276,8 @@ Expr *ExprRewriter::coerceToType(Expr *expr, Type toType,
       // ```
       //
       // See also: https://github.com/apple/swift/issues/49345
-      if (ctx.isLanguageModeAtLeast(4) &&
-          !ctx.isLanguageModeAtLeast(5)) {
+      if (ctx.isLanguageModeAtLeast(LanguageMode::v4) &&
+          !ctx.isLanguageModeAtLeast(LanguageMode::v5)) {
         auto obj1 = fromType->getOptionalObjectType();
         auto obj2 = toType->getOptionalObjectType();
 
@@ -7126,6 +7310,13 @@ Expr *ExprRewriter::coerceToType(Expr *expr, Type toType,
         if (erasedFromType->isEqual(erasedToType))
           return cs.cacheType(new (ctx) UnsafeCastExpr(expr, toType));
       }
+
+      // TODO: Record the relationship between scopes instead.
+      // FIXME: Lvalues and function conversions equal up to scopes
+      // aren't coersed so they crash in the AST verifier / SILGen.
+      if (ctx.LangOpts.hasFeature(Feature::ScopeRestrictions) &&
+          eraseScopes(fromType)->isEqual(eraseScopes(toType)))
+        return cs.cacheType(new (ctx) UnsafeCastExpr(expr, toType));
 
       auto &err = llvm::errs();
       err << "fromType->getCanonicalType() = ";
@@ -7162,7 +7353,7 @@ Expr *ExprRewriter::coerceToType(Expr *expr, Type toType,
     }
         
     case ConversionRestrictionKind::ValueToOptional: {
-      auto toGenericType = toType->castTo<BoundGenericType>();
+      auto toGenericType = toType->castTo<EnumType>();
       assert(toGenericType->getDecl()->isOptionalDecl());
       TypeChecker::requireOptionalIntrinsics(ctx, expr->getLoc());
 
@@ -7295,7 +7486,7 @@ Expr *ExprRewriter::coerceToType(Expr *expr, Type toType,
     }
 
     case ConversionRestrictionKind::CFTollFreeBridgeToObjC: {
-      auto foreignClass = fromType->getClassOrBoundGenericClass();
+      auto foreignClass = fromType->getClassDecl();
       auto objcType = foreignClass->getAttrs().getAttribute<ObjCBridgedAttr>()
                         ->getObjCClass()->getDeclaredInterfaceType();
       auto asObjCClass =
@@ -7304,7 +7495,7 @@ Expr *ExprRewriter::coerceToType(Expr *expr, Type toType,
     }
 
     case ConversionRestrictionKind::ObjCTollFreeBridgeToCF: {
-      auto foreignClass = toType->getClassOrBoundGenericClass();
+      auto foreignClass = toType->getClassDecl();
       auto objcType = foreignClass->getAttrs().getAttribute<ObjCBridgedAttr>()
                         ->getObjCClass()->getDeclaredInterfaceType();
       Expr *result = coerceToType(expr, objcType, locator);
@@ -7317,26 +7508,10 @@ Expr *ExprRewriter::coerceToType(Expr *expr, Type toType,
 
     case ConversionRestrictionKind::CGFloatToDouble:
     case ConversionRestrictionKind::DoubleToCGFloat: {
-      // OK: Implicit conversion, no module selector to drop here.
-      DeclNameRef initRef(ctx, /*module selector=*/Identifier(),
-                          DeclBaseName::createConstructor(), { Identifier() });
+      auto decl = (knownRestriction->second == ConversionRestrictionKind::CGFloatToDouble
+                    ? ctx.getDoubleInitDecl() : ctx.getCGFloatInitDecl());
 
-      ConstructorDecl *decl = nullptr;
-      SmallVector<ValueDecl *, 2> candidates;
-      dc->lookupQualified(toType->getAnyNominal(), initRef, SourceLoc(),
-                          NL_QualifiedDefault, candidates);
-      for (auto *candidate : candidates) {
-        auto *ctor = cast<ConstructorDecl>(candidate);
-        auto fnType = ctor->getMethodInterfaceType()->castTo<FunctionType>();
-        if (fnType->getNumParams() == 1 &&
-            fnType->getParams()[0].getPlainType()->isEqual(fromType) &&
-            fnType->getResult()->isEqual(toType)) {
-          decl = ctor;
-          break;
-        }
-      }
-
-      if (decl == nullptr) {
+      if (!decl) {
         ctx.Diags.diagnose(expr->getLoc(), diag::broken_stdlib_type,
                            toType->getAnyNominal()->getName().str());
         auto *errorExpr = new (ctx) ErrorExpr(SourceRange(), toType);
@@ -7345,11 +7520,14 @@ Expr *ExprRewriter::coerceToType(Expr *expr, Type toType,
         return errorExpr;
       }
 
-      auto *ctorRefExpr =  new (ctx) DeclRefExpr(decl, DeclNameLoc(), /*Implicit=*/true);
-      ctorRefExpr->setType(decl->getInterfaceType());
+      auto *initType = decl.getDecl()->getInterfaceType()->castTo<FunctionType>();
+
+      auto *ctorRefExpr = new (ctx)
+          DeclRefExpr(decl, DeclNameLoc(expr->getLoc()), /*Implicit=*/true);
+      ctorRefExpr->setType(initType);
       auto *typeExpr = TypeExpr::createImplicit(toType, ctx);
       auto *innerCall = ConstructorRefCallExpr::create(ctx, ctorRefExpr, typeExpr,
-                                                       decl->getMethodInterfaceType());
+                                                       initType->getResult());
       cs.cacheExprTypes(innerCall);
 
       auto *argList = ArgumentList::forImplicitUnlabeled(ctx, {cs.coerceToRValue(expr)});
@@ -7537,9 +7715,8 @@ Expr *ExprRewriter::coerceToType(Expr *expr, Type toType,
   // FIXME: Can we rig things up so that we always have a Superclass
   // conversion restriction in this case?
   case TypeKind::DynamicSelf:
-  case TypeKind::BoundGenericClass:
   case TypeKind::Class: {
-    if (!toType->getClassOrBoundGenericClass())
+    if (!toType->getClassDecl())
       break;
     for (auto fromSuperClass = fromType->getSuperclass();
          fromSuperClass;
@@ -7615,7 +7792,8 @@ Expr *ExprRewriter::coerceToType(Expr *expr, Type toType,
             param.withFlags(param.getParameterFlags().withNoDerivative(true));
         }
 
-        fromFunc = FunctionType::get(params, fromFunc->getResult(), newEI);
+        fromFunc = FunctionType::get(params, fromFunc->getYields(),
+                                     fromFunc->getResult(), newEI);
         switch (toEI.getDifferentiabilityKind()) {
         // TODO: Ban `Normal` and `Forward` cases.
         case DifferentiabilityKind::Normal:
@@ -7698,6 +7876,23 @@ Expr *ExprRewriter::coerceToType(Expr *expr, Type toType,
       }
     }
 
+    // If we have a ClosureExpr, then we can safely propagate the lifetime
+    // dependence info to the closure without invalidating prior analysis.
+    fromEI = fromFunc->getExtInfo();
+    if (!toEI.getLifetimeDependencies().empty() &&
+        fromEI.getLifetimeDependencies().empty()) {
+      auto newFromFuncType = fromFunc->withExtInfo(
+          fromEI.withLifetimeDependencies(toEI.getLifetimeDependencies()));
+      if (applyTypeToClosureExpr(cs, expr, newFromFuncType)) {
+        fromFunc = newFromFuncType->castTo<FunctionType>();
+
+        // Propagating 'lifetime dependence info' might have satisfied the
+        // entire conversion. If so, we're done, otherwise keep converting.
+        if (fromFunc->isEqual(toType))
+          return expr;
+      }
+    }
+
     // If we have a ClosureExpr, then we can safely propagate the 'no escape'
     // bit to the closure without invalidating prior analysis.
     fromEI = fromFunc->getExtInfo();
@@ -7728,12 +7923,30 @@ Expr *ExprRewriter::coerceToType(Expr *expr, Type toType,
       }
     }
 
+    // If we have a ClosureExpr, then we can safely propagate the
+    // at-most-once bit to the closure without invalidating prior
+    // analysis.
+    fromEI = fromFunc->getExtInfo();
+    if (toEI.hasCalledAtMostOnceSemantics() &&
+        !fromEI.hasCalledAtMostOnceSemantics()) {
+      auto newFromFuncType = fromFunc->withExtInfo(
+          fromEI.withExecutionSemantics(toEI.getExecutionSemantics()));
+      if (applyTypeToClosureExpr(cs, expr, newFromFuncType)) {
+        fromFunc = newFromFuncType->castTo<FunctionType>();
+
+        // Propagating at-most-once might have satisfied the entire
+        // conversion. If so, we're done, otherwise keep converting.
+        if (fromFunc->isEqual(toType))
+          return expr;
+      }
+    }
+
     if (ctx.LangOpts.isDynamicActorIsolationCheckingEnabled()) {
       // Passing a synchronous global actor-isolated function value and
-      // parameter that expects a synchronous non-isolated function type could
+      // parameter that expects a synchronous nonisolated function type could
       // require a runtime check to ensure that function is always called in
       // expected context.
-      if (!toEI.getGlobalActor() && fromEI.getGlobalActor() &&
+      if (toEI.getIsolation().isNonIsolated() && fromEI.getGlobalActor() &&
           !toEI.isAsync()) {
         // Runtime check is required when isolation function value
         // is passed to an API that comes from a module that doesn't
@@ -7744,7 +7957,7 @@ Expr *ExprRewriter::coerceToType(Expr *expr, Type toType,
 
           ConstraintLocator *calleeLoc = nullptr;
           if (auto *call = getAsExpr<ApplyExpr>(locator.getAnchor())) {
-            calleeLoc = CalleeLocators[call];
+            calleeLoc = CallLocators[call].calleeLoc;
           } else {
             calleeLoc =
                 solution.getCalleeLocator(cs.getConstraintLocator(locator));
@@ -7768,9 +7981,9 @@ Expr *ExprRewriter::coerceToType(Expr *expr, Type toType,
         };
 
         if (requiresRuntimeCheck()) {
-          auto isolatedToType =
-              FunctionType::get(toFunc->getParams(), toFunc->getResult(),
-                                toEI.withGlobalActor(fromEI.getGlobalActor()));
+          auto isolatedToType = FunctionType::get(
+              toFunc->getParams(), toFunc->getYields(), toFunc->getResult(),
+              toEI.withGlobalActor(fromEI.getGlobalActor()));
 
           // Global actor might not be the only difference, let's introduce
           // a function conversion first but with matching isolation.
@@ -7817,7 +8030,7 @@ Expr *ExprRewriter::coerceToType(Expr *expr, Type toType,
       llvm_unreachable("unhandled metatype kind");
     }
     
-    if (auto toClass = toType->getClassOrBoundGenericClass()) {
+    if (auto toClass = toType->getClassDecl()) {
       if (toClass->getName() == ctx.Id_Protocol
           && toClass->getModuleContext()->getName()
               == ctx.Id_ObjectiveC) {
@@ -7849,8 +8062,6 @@ Expr *ExprRewriter::coerceToType(Expr *expr, Type toType,
   case TypeKind::ProtocolComposition:
   case TypeKind::ParameterizedProtocol:
   case TypeKind::Existential:
-  case TypeKind::BoundGenericEnum:
-  case TypeKind::BoundGenericStruct:
   case TypeKind::GenericFunction:
   case TypeKind::GenericTypeParam:
   case TypeKind::DependentMember:
@@ -7859,7 +8070,7 @@ Expr *ExprRewriter::coerceToType(Expr *expr, Type toType,
   }
 
   // Uninhabited types can be coerced to any other type via an UnreachableExpr.
-  if (fromType->isUninhabited())
+  if (fromType->isUninhabited(cs.DC))
     return cs.cacheType(UnreachableExpr::create(ctx, expr, toType));
 
   // "Catch all" coercions.
@@ -7874,8 +8085,8 @@ Expr *ExprRewriter::coerceToType(Expr *expr, Type toType,
     return coerceExistential(expr, toType, locator);
 
   // Coercion to Optional<T>.
-  case TypeKind::BoundGenericEnum: {
-    auto toGenericType = cast<BoundGenericEnumType>(desugaredToType);
+  case TypeKind::Enum: {
+    auto toGenericType = cast<EnumType>(desugaredToType);
     if (!toGenericType->getDecl()->isOptionalDecl())
       break;
     TypeChecker::requireOptionalIntrinsics(ctx, expr->getLoc());
@@ -7892,8 +8103,8 @@ Expr *ExprRewriter::coerceToType(Expr *expr, Type toType,
     return result;
   }
 
-  case TypeKind::BoundGenericStruct: {
-    auto toStruct = cast<BoundGenericStructType>(desugaredToType);
+  case TypeKind::Struct: {
+    auto toStruct = cast<StructType>(desugaredToType);
     if (!toStruct->isArray() && !toStruct->isDictionary())
       break;
 
@@ -7913,10 +8124,7 @@ Expr *ExprRewriter::coerceToType(Expr *expr, Type toType,
   case TypeKind::Error:
   case TypeKind::Module:
   case TypeKind::Tuple:
-  case TypeKind::Enum:
-  case TypeKind::Struct:
   case TypeKind::Class:
-  case TypeKind::BoundGenericClass:
   case TypeKind::Metatype:
   case TypeKind::DynamicSelf:
   case TypeKind::PrimaryArchetype:
@@ -8152,8 +8360,16 @@ static Expr *buildCallAsFunctionMethodRef(
     rewriter.ExprStack.pop_back();
   };
 
+  // Anchor the implicit `.callAsFunction` name. Usually `args->getStartLoc()`
+  // is fine — for `foo(x)` that's the `(`, a sensible anchor. But for a bare
+  // trailing closure (`foo { ... }`) it's the `{`, which bleeds into the
+  // member ref's end loc and breaks downstream fix-its
+  // (see fixItEncloseTrailingClosure). Fall back to the end of the base in
+  // that case.
+  auto nameLoc = args->getLParenLoc().isValid() ? args->getStartLoc()
+                                                : fn->getEndLoc();
   auto *declRef = rewriter.buildMemberRef(
-      fn, /*dotLoc*/ SourceLoc(), selected, DeclNameLoc(args->getStartLoc()),
+      fn, /*dotLoc*/ SourceLoc(), selected, DeclNameLoc(nameLoc),
       calleeLoc, calleeLoc, /*implicit*/ true, AccessSemantics::Ordinary);
   if (!declRef)
     return nullptr;
@@ -8193,12 +8409,14 @@ std::pair<Expr *, ArgumentList *> ExprRewriter::buildDynamicCallable(
                                DeclNameLoc(), loc, loc,
                                /*implicit=*/true, AccessSemantics::Ordinary);
 
+  auto argsRange = args->getSourceRange();
+
   // Construct argument to the method (either an array or dictionary
   // expression).
   Expr *argExpr = nullptr;
   if (!useKwargsMethod) {
-    argExpr = ArrayExpr::create(ctx, SourceLoc(), args->getArgExprs(), {},
-                                SourceLoc());
+    argExpr = ArrayExpr::create(ctx, argsRange.Start, args->getArgExprs(), {},
+                                argsRange.End);
     cs.setType(argExpr, argumentType);
     finishArrayExpr(cast<ArrayExpr>(argExpr));
   } else {
@@ -8210,9 +8428,15 @@ std::pair<Expr *, ArgumentList *> ExprRewriter::buildDynamicCallable(
     SmallVector<Identifier, 4> names;
     SmallVector<Expr *, 4> dictElements;
     for (auto arg : *args) {
+      // An unlabeled argument contributes an empty key, so fall back to the
+      // start of the argument for the same reason as above.
+      auto labelLoc = arg.getLabelLoc();
+      if (labelLoc.isInvalid())
+        labelLoc = arg.getStartLoc();
+
       Expr *labelExpr =
-        new (ctx) StringLiteralExpr(arg.getLabel().get(), arg.getLabelLoc(),
-                                    /*Implicit*/ true);
+          new (ctx) StringLiteralExpr(arg.getLabel().get(), labelLoc,
+                                      /*Implicit*/ true);
       cs.setType(labelExpr, keyType);
       handleStringLiteralExpr(cast<LiteralExpr>(labelExpr));
 
@@ -8223,8 +8447,8 @@ std::pair<Expr *, ArgumentList *> ExprRewriter::buildDynamicCallable(
       cs.setType(pair, TupleType::get(eltTypes, ctx));
       dictElements.push_back(pair);
     }
-    argExpr = DictionaryExpr::create(ctx, SourceLoc(), dictElements, {},
-                                     SourceLoc());
+    argExpr = DictionaryExpr::create(ctx, argsRange.Start, dictElements, {},
+                                     argsRange.End);
     cs.setType(argExpr, argumentType);
     finishDictionaryExpr(cast<DictionaryExpr>(argExpr));
   }
@@ -8286,9 +8510,9 @@ Expr *ExprRewriter::finishApply(ApplyExpr *apply, Type openedType,
         bodyArgFnTy = cast<FunctionType>(
           bodyArgFnTy->withExtInfo(bodyArgFnTy->getExtInfo().withNoEscape(false)));
         bodyFnTy = cast<FunctionType>(
-          FunctionType::get(bodyFnTy->getParams()[0].withType(bodyArgFnTy),
-                            bodyFnTy->getResult())
-            ->withExtInfo(bodyFnTy->getExtInfo().withNoEscape()));
+            FunctionType::get(bodyFnTy->getParams()[0].withType(bodyArgFnTy),
+                              /* yields */ {}, bodyFnTy->getResult())
+                ->withExtInfo(bodyFnTy->getExtInfo().withNoEscape()));
         body = coerceToType(body, bodyFnTy, locator);
         assert(body && "can't make nonescaping?!");
 
@@ -8312,7 +8536,36 @@ Expr *ExprRewriter::finishApply(ApplyExpr *apply, Type openedType,
         cs.setType(replacement, resultType);
         return replacement;
       }
-      
+
+      case DeclTypeCheckingSemantics::WithoutActuallyDeiniting: {
+        // Resolve into body(convert(closure)), where the conversion is marked
+        // as a deliberate drop of the exactly-once guarantee.
+        auto *args = apply->getArgs();
+        assert(args->size() == 2 && "should have two arguments");
+        auto *exactlyOnce = cs.coerceToRValue(args->getExpr(0));
+        auto *body = cs.coerceToRValue(args->getExpr(1));
+        auto bodyFnTy = cs.getType(body)->castTo<FunctionType>();
+        auto resultType = bodyFnTy->getResult();
+        auto atMostOnceTy = bodyFnTy->getParams()[0].getPlainType();
+
+        // The body is immediately called, so is obviously noescape.
+        bodyFnTy = cast<FunctionType>(
+            bodyFnTy->withExtInfo(bodyFnTy->getExtInfo().withNoEscape()));
+        body = coerceToType(body, bodyFnTy, locator);
+        assert(body && "can't make nonescaping?!");
+
+        auto *conversion =
+            new (ctx) FunctionConversionExpr(exactlyOnce, atMostOnceTy);
+        conversion->setWithoutActuallyDeiniting();
+        cs.setType(conversion, atMostOnceTy);
+
+        auto *argList = ArgumentList::forImplicitUnlabeled(ctx, {conversion});
+        auto *replacement = CallExpr::createImplicit(ctx, body, argList);
+        cs.cacheSubExprTypes(replacement);
+        cs.setType(replacement, resultType);
+        return replacement;
+      }
+
       case DeclTypeCheckingSemantics::OpenExistential: {
         // Resolve into an OpenExistentialExpr.
         auto *args = apply->getArgs();
@@ -8356,6 +8609,16 @@ Expr *ExprRewriter::finishApply(ApplyExpr *apply, Type openedType,
           OpenExistentialExpr(existential, opaqueValue, callSubExpr,
                               resultTy);
         cs.setType(replacement, resultTy);
+
+        // Embedded Swift prohibits opened existentials.
+        if (auto behavior = shouldDiagnoseEmbeddedLimitations(
+                dc, apply->getLoc())) {
+          ctx.Diags.diagnose(apply->getLoc(),
+                             diag::open_existential_in_embedded_swift,
+                             existentialInstanceTy)
+            .limitBehavior(*behavior);
+        }
+
         return replacement;
       }
       
@@ -8370,7 +8633,11 @@ Expr *ExprRewriter::finishApply(ApplyExpr *apply, Type openedType,
   ConcreteDeclRef callee;
   auto *calleeLoc = cs.getConstraintLocator(calleeLocator);
   auto overload = solution.getOverloadChoiceIfAvailable(calleeLoc);
-  if (overload) {
+  // If this is a call through an implicit `dynamicMember:` subscript
+  // of a `@dynamicMemberLookup` type there is no callee because the
+  // call happens on a value returned by the subscript invocation and
+  // not necessary the member looked up.
+  if (overload && !overload->choice.isAnyDynamicMemberLookup()) {
     auto *decl = overload->choice.getDeclOrNull();
     callee = resolveConcreteDeclRef(decl, calleeLoc);
   }
@@ -8457,7 +8724,12 @@ Expr *ExprRewriter::finishApply(ApplyExpr *apply, Type openedType,
       return nullptr;
 
     apply->setArgs(args);
-    cs.setType(apply, fnType->getResult());
+    // A call to a single-yield function has the yielded type.
+    Type resultTy = fnType->getResult();
+    if (fnType->isCoroutine()) {
+      resultTy = fnType->getSingleYield().getType();
+    }
+    cs.setType(apply, resultTy);
 
     // If this is a call to a distributed method thunk,
     // let's mark the call as implicitly throwing.
@@ -8514,21 +8786,15 @@ Expr *ExprRewriter::finishApply(ApplyExpr *apply, Type openedType,
     return result;
   }
 
-  // We're constructing a value of nominal type. Look for the constructor or
-  // enum element to use.
-  auto *ctorLocator =
-      cs.getConstraintLocator(locator, {ConstraintLocator::ApplyFunction,
-                                        ConstraintLocator::ConstructorMember});
-  auto selected = solution.getOverloadChoice(ctorLocator);
-
-  assert(ty->getNominalOrBoundGenericNominal() || ty->is<DynamicSelfType>() ||
+  // We're constructing a value of nominal type.
+  assert(ty->getNominalDecl() || ty->is<DynamicSelfType>() ||
          ty->isExistentialType() || ty->is<ArchetypeType>());
 
   // Consider the constructor decl reference expr 'implicit', but the
   // constructor call expr itself has the apply's 'implicitness'.
   Expr *declRef = buildMemberRef(
-      fn, /*dotLoc=*/SourceLoc(), selected, DeclNameLoc(fn->getEndLoc()),
-      locator, ctorLocator, /*implicit=*/true, AccessSemantics::Ordinary);
+      fn, /*dotLoc=*/SourceLoc(), overload.value(), DeclNameLoc(fn->getEndLoc()),
+      locator, calleeLoc, /*implicit=*/true, AccessSemantics::Ordinary);
   if (!declRef)
     return nullptr;
 
@@ -8538,38 +8804,7 @@ Expr *ExprRewriter::finishApply(ApplyExpr *apply, Type openedType,
   apply->setFn(declRef);
 
   // Tail-recur to actually call the constructor.
-  auto *ctorCall = finishApply(apply, openedType, locator, ctorLocator);
-
-  // Check whether this is a situation like `T(...) { ... }` where `T` is
-  // a callable type and trailing closure(s) are associated with implicit
-  // `.callAsFunction` instead of constructor.
-  {
-    auto callAsFunction =
-        solution.ImplicitCallAsFunctionRoots.find(ctorLocator);
-    if (callAsFunction != solution.ImplicitCallAsFunctionRoots.end()) {
-      auto *dotExpr = callAsFunction->second;
-      auto resultTy = solution.getResolvedType(dotExpr);
-
-      auto *implicitCall = CallExpr::createImplicit(
-          ctx, ctorCall,
-          solution.getArgumentList(cs.getConstraintLocator(
-              dotExpr, ConstraintLocator::ApplyArgument)));
-
-      implicitCall->setType(resultTy);
-      cs.cacheType(implicitCall);
-
-      auto *memberCalleeLoc =
-          cs.getConstraintLocator(dotExpr,
-                                  {ConstraintLocator::ApplyFunction,
-                                   ConstraintLocator::ImplicitCallAsFunction},
-                                  /*summaryFlags=*/0);
-
-      return finishApply(implicitCall, resultTy, cs.getConstraintLocator(dotExpr),
-                         memberCalleeLoc);
-    }
-  }
-
-  return ctorCall;
+  return finishApply(apply, openedType, locator, calleeLoc);
 }
 
 bool ExprRewriter::isDistributedThunk(ConcreteDeclRef ref, Expr *context) {
@@ -8656,6 +8891,7 @@ bool ExprRewriter::isDistributedThunk(ConcreteDeclRef ref, Expr *context) {
   case ActorReferenceResult::EntersActor:
     return refResult.options.contains(ActorReferenceResult::Flags::Distributed);
   }
+  llvm_unreachable("covered switch");
 }
 
 // Return the precedence-yielding parent of 'expr', along with the index of
@@ -8836,23 +9072,21 @@ namespace {
       exprType = solution.simplifyType(exprType);
       // assert((!expr->getType() || expr->getType()->isEqual(exprType)) &&
       //       "Mismatched types!");
-      assert(!exprType->getRecursiveProperties().isSolverAllocated() &&
-             "Should not write solver allocated type into expression!");
-      assert(!exprType->hasPlaceholder() &&
-             "Should not write type placeholders into expression!");
+      auto assertValidType = [](Type ty) {
+        ASSERT(!ty->getRecursiveProperties().isSolverAllocated() &&
+               "Should not write solver allocated type into expression!");
+        ASSERT(!ty->hasHole() && "Should not write holes into expression!");
+        ASSERT(!ty->hasPlaceholder() &&
+               "Should not write placeholders into expression!");
+      };
+      assertValidType(exprType);
       expr->setType(exprType);
 
       if (auto kp = dyn_cast<KeyPathExpr>(expr)) {
         for (auto i : indices(kp->getComponents())) {
-          Type componentType;
           if (cs.hasType(kp, i)) {
-            componentType = solution.simplifyType(cs.getType(kp, i));
-            assert(
-                !componentType->getRecursiveProperties().isSolverAllocated() &&
-                "Should not write solver allocated type into key-path "
-                "component!");
-            assert(!componentType->hasPlaceholder() &&
-                   "Should not write type placeholder into key-path component");
+            auto componentType = solution.simplifyType(cs.getType(kp, i));
+            assertValidType(componentType);
             kp->getMutableComponents()[i].setComponentType(componentType);
           }
         }
@@ -8931,7 +9165,7 @@ namespace {
         }
       }
 
-      Rewriter.walkToExprPre(expr);
+      expr = Rewriter.walkToExprPre(expr);
       return Action::Continue(expr);
     }
 
@@ -9117,7 +9351,7 @@ static Expr *wrapAsyncLetInitializer(
 
   // Form the autoclosure expression. The actual closure here encapsulates the
   // child task.
-  auto closureType = FunctionType::get({ }, initializerType, extInfo);
+  auto closureType = FunctionType::get({}, {}, initializerType, extInfo);
   Expr *autoclosureExpr = cs.buildAutoClosureExpr(
       initializer, closureType, dc, /*isDefaultWrappedValue=*/false,
       /*isAsyncLetWrapper=*/true);
@@ -9269,10 +9503,21 @@ applySolutionToInitialization(SyntacticElementTarget target, Expr *initializer,
   if (wrappedVar) {
     if (!finalPatternType->hasError() && !finalPatternType->is<TypeVariableType>())
       finalPatternType = computeWrappedValueType(wrappedVar, finalPatternType);
-  }
+  } else if (auto *typedPattern =
+                 dyn_cast<TypedPattern>(target.getInitializationPattern())) {
+    // When the pattern carries an explicit type annotation, prefer the type
+    // the solver assigned to the pattern over the type of the coerced
+    // initializer expression. The two share a canonical type, but if their
+    // sugar differs the initializer's sugar wins through coercion, which can
+    // have surprising results like printing an internal typealias into a
+    // .swiftinterface for a public stored property.
 
-  if (finalPatternType->hasDependentMember())
-    return std::nullopt;
+    // FIXME: https://github.com/swiftlang/swift/issues/89690
+    // The final type could be set to the init type unconditionally without any
+    // regressions if constructor types were resugared consistently.
+    if (typedPattern->getTypeRepr())
+      finalPatternType = initType;
+  }
 
   finalPatternType = finalPatternType->reconstituteSugar(/*recursive =*/false);
 
@@ -9326,157 +9571,6 @@ applySolutionToInitialization(SyntacticElementTarget target, Expr *initializer,
   return resultTarget;
 }
 
-static std::optional<SequenceIterationInfo>
-applySolutionToForEachStmtPreamble(ForEachStmt *stmt,
-                                   SequenceIterationInfo info, DeclContext *dc,
-                                   SyntacticElementTargetRewriter &rewriter) {
-  auto &solution = rewriter.getSolution();
-  auto &cs = solution.getConstraintSystem();
-  auto &ctx = cs.getASTContext();
-
-  auto *parsedSequence = stmt->getParsedSequence();
-  bool isAsync = stmt->getAwaitLoc().isValid();
-
-  // Simplify the various types.
-  info.sequenceType = solution.simplifyType(info.sequenceType);
-  info.elementType = solution.simplifyType(info.elementType);
-  info.initType = solution.simplifyType(info.initType);
-
-  // First, let's apply the solution to the expression.
-  auto *makeIteratorVar = info.makeIteratorVar;
-
-  auto makeIteratorTarget = *cs.getTargetFor({makeIteratorVar, /*index=*/0});
-
-  auto rewrittenTarget = rewriter.rewriteTarget(makeIteratorTarget);
-  if (!rewrittenTarget)
-    return std::nullopt;
-
-  // Set type-checked initializer and mark it as such.
-  {
-    makeIteratorVar->setInit(/*index=*/0, rewrittenTarget->getAsExpr());
-    makeIteratorVar->setInitializerChecked(/*index=*/0);
-  }
-
-  stmt->setIteratorVar(makeIteratorVar);
-
-  // Now, `$iterator.next()` call.
-  {
-    auto nextTarget = *cs.getTargetFor(info.nextCall);
-
-    auto rewrittenTarget = rewriter.rewriteTarget(nextTarget);
-    if (!rewrittenTarget)
-      return std::nullopt;
-
-    Expr *nextCall = rewrittenTarget->getAsExpr();
-    // Wrap a call to `next()` into `try await` since `AsyncIteratorProtocol`
-    // witness could be `async throws`.
-    if (isAsync) {
-      // Cannot use `forEachChildExpr` here because we need to
-      // to wrap a call in `try` and then stop immediately after.
-      struct TryInjector : ASTWalker {
-        ASTContext &C;
-        const Solution &S;
-
-        bool ShouldStop = false;
-
-        TryInjector(ASTContext &ctx, const Solution &solution)
-            : C(ctx), S(solution) {}
-
-        MacroWalking getMacroWalkingBehavior() const override {
-          return MacroWalking::Expansion;
-        }
-
-        PreWalkResult<Expr *> walkToExprPre(Expr *E) override {
-          if (ShouldStop)
-            return Action::Stop();
-
-          if (auto *call = dyn_cast<CallExpr>(E)) {
-            // There is a single call expression in `nextCall`.
-            ShouldStop = true;
-
-            auto nextRefType =
-                S.getResolvedType(call->getFn())->castTo<FunctionType>();
-
-            // If the inferred witness is throwing, we need to wrap the call
-            // into `try` expression.
-            if (nextRefType->isThrowing()) {
-              auto *tryExpr = TryExpr::createImplicit(
-                  C, /*tryLoc=*/call->getStartLoc(), call, call->getType());
-              // Cannot stop here because we need to make sure that
-              // the new expression gets injected into AST.
-              return Action::SkipNode(tryExpr);
-            }
-          }
-
-          return Action::Continue(E);
-        }
-      };
-
-      nextCall->walk(TryInjector(ctx, solution));
-    }
-
-    stmt->setNextCall(nextCall);
-  }
-
-  // Convert that std::optional<Element> value to the type of the pattern.
-  auto optPatternType = OptionalType::get(info.initType);
-  Type nextResultType = OptionalType::get(info.elementType);
-  if (!optPatternType->isEqual(nextResultType)) {
-    OpaqueValueExpr *elementExpr = new (ctx) OpaqueValueExpr(
-        stmt->getInLoc(), nextResultType->getOptionalObjectType(),
-        /*isPlaceholder=*/false);
-    cs.cacheExprTypes(elementExpr);
-
-    auto *loc = cs.getConstraintLocator(parsedSequence,
-                                        ConstraintLocator::SequenceElementType);
-    auto *convertExpr = solution.coerceToType(elementExpr, info.initType, loc);
-    if (!convertExpr)
-      return std::nullopt;
-
-    stmt->setElementExpr(elementExpr);
-    stmt->setConvertElementExpr(convertExpr);
-  }
-
-  // Get the conformance of the sequence type to the Sequence protocol.
-  auto sequenceProto = TypeChecker::getProtocol(
-      ctx, stmt->getForLoc(),
-      stmt->getAwaitLoc().isValid() ? KnownProtocolKind::AsyncSequence
-                                    : KnownProtocolKind::Sequence);
-
-  auto type = info.sequenceType->getRValueType();
-  if (type->isExistentialType()) {
-    auto *contextualLoc = solution.getConstraintLocator(
-        parsedSequence, LocatorPathElt::ContextualType(CTP_ForEachSequence));
-    type = Type(solution.OpenedExistentialTypes[contextualLoc]);
-  }
-  auto sequenceConformance = checkConformance(type, sequenceProto);
-  assert(!sequenceConformance.isInvalid() &&
-         "Couldn't find sequence conformance");
-  stmt->setSequenceConformance(type, sequenceConformance);
-
-  return info;
-}
-
-static std::optional<PackIterationInfo>
-applySolutionToForEachStmtPreamble(ForEachStmt *stmt, PackIterationInfo info,
-                                   SyntacticElementTargetRewriter &rewriter) {
-  auto &solution = rewriter.getSolution();
-  auto &cs = solution.getConstraintSystem();
-  auto *sequenceExpr = stmt->getParsedSequence();
-  PackExpansionExpr *expansion = cast<PackExpansionExpr>(sequenceExpr);
-
-  // First, let's apply the solution to the pack expansion.
-  auto makeExpansionTarget = *cs.getTargetFor(expansion);
-  auto rewrittenTarget = rewriter.rewriteTarget(makeExpansionTarget);
-  if (!rewrittenTarget)
-    return std::nullopt;
-
-  // Simplify the pattern type of the pack expansion.
-  info.patternType = solution.simplifyType(info.patternType);
-
-  return info;
-}
-
 /// Apply the given solution to the for-each statement target.
 ///
 /// \returns the resulting initialization expression.
@@ -9484,29 +9578,17 @@ static std::optional<SyntacticElementTarget>
 applySolutionToForEachStmtPreamble(SyntacticElementTarget target,
                                    SyntacticElementTargetRewriter &rewriter) {
   auto resultTarget = target;
-  auto &forEachStmtInfo = resultTarget.getForEachStmtInfo();
+  auto &solution = rewriter.getSolution();
   auto *stmt = target.getAsForEachStmt();
 
-  Type rewrittenPatternType;
-
-  if (auto *info = forEachStmtInfo.dyn_cast<SequenceIterationInfo>()) {
-    auto resultInfo = applySolutionToForEachStmtPreamble(
-        stmt, *info, target.getDeclContext(), rewriter);
-    if (!resultInfo) {
+  {
+    auto *sequenceExpr = stmt->getSequence();
+    auto sequenceTarget = *solution.getTargetFor(sequenceExpr);
+    auto rewrittenTarget = rewriter.rewriteTarget(sequenceTarget);
+    if (!rewrittenTarget)
       return std::nullopt;
-    }
 
-    forEachStmtInfo = *resultInfo;
-    rewrittenPatternType = resultInfo->initType;
-  } else {
-    auto resultInfo = applySolutionToForEachStmtPreamble(
-        stmt, forEachStmtInfo.get<PackIterationInfo>(), rewriter);
-    if (!resultInfo) {
-      return std::nullopt;
-    }
-
-    forEachStmtInfo = *resultInfo;
-    rewrittenPatternType = resultInfo->patternType;
+    stmt->setSequence(rewrittenTarget->getAsExpr());
   }
 
   // Coerce the pattern to the element type.
@@ -9520,6 +9602,8 @@ applySolutionToForEachStmtPreamble(SyntacticElementTarget target,
 
     // Apply the solution to the pattern as well.
     auto contextualPattern = target.getContextualPattern();
+    auto rewrittenPatternType =
+        solution.getResolvedType(contextualPattern.getPattern());
     auto coercedPattern = TypeChecker::coercePatternToType(
         contextualPattern, rewrittenPatternType, options, tryRewritePattern);
     if (!coercedPattern)
@@ -9576,6 +9660,7 @@ ExprWalker::rewriteTarget(SyntacticElementTarget target) {
     case CTP_ThrowStmt:
     case CTP_DiscardStmt:
     case CTP_EnumCaseRawValue:
+    case CTP_IntGenericParam:
     case CTP_DefaultParameter:
     case CTP_AutoclosureDefaultParameter:
     case CTP_CallArgument:
@@ -9787,8 +9872,7 @@ ExprWalker::rewriteTarget(SyntacticElementTarget target) {
 
       resultExpr = Rewriter.coerceToType(
           resultExpr, solution.simplifyType(convertType), locator);
-    } else if (cs.getType(resultExpr)->hasLValueType() &&
-               !target.isDiscardedExpr()) {
+    } else if (cs.getType(resultExpr)->hasLValueType()) {
       // We referenced an lvalue. Load it.
       resultExpr = Rewriter.coerceToType(
           resultExpr, cs.getType(resultExpr)->getRValueType(),
@@ -9850,9 +9934,8 @@ ConstraintSystem::applySolution(Solution &solution,
       if (diagnosedErrorsViaFixes)
         return std::nullopt;
 
-      // If we didn't manage to diagnose anything well, so fall back to
-      // diagnosing mining the system to construct a reasonable error message.
-      diagnoseFailureFor(target);
+      // If we didn't manage to diagnose anything well, emit the fallback.
+      produceFallbackDiagnostic(target.getLoc());
       return std::nullopt;
     }
   }
@@ -9872,10 +9955,17 @@ ConstraintSystem::applySolution(Solution &solution,
   // unresolved types.
   {
     auto isValidType = [&](Type ty) {
-      return !ty->hasError() && !ty->hasTypeVariableOrPlaceholder();
+      return !ty->hasError() && !ty->hasPlaceholder() &&
+             !ty->hasTypeVariableOrHole();
     };
-    for (auto &[_, type] : solution.typeBindings) {
-      ASSERT(isValidType(type) && "type binding has invalid type");
+    for (auto pair : solution.typeBindings) {
+      if (!isValidType(pair.second)) {
+        ABORT([&](llvm::raw_ostream &out) {
+          out << "Type binding has invalid type:\n";
+          pair.first->dump(out);
+          pair.second->dump(out);
+        });
+      }
     }
     for (auto &[_, type] : solution.nodeTypes) {
       ASSERT(isValidType(solution.simplifyType(type)) &&

@@ -18,6 +18,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "llvm/Support/ErrorHandling.h"
 #if SWIFT_ENABLE_REFLECTION
 
 #include "llvm/Support/MathExtras.h"
@@ -29,8 +30,6 @@
 #include "swift/RemoteInspection/TypeRefBuilder.h"
 #include "swift/Basic/Unreachable.h"
 #include <iostream>
-#include <sstream>
-#include <limits>
 
 #ifdef DEBUG_TYPE_LOWERING
   #define DEBUG_LOG(expr) expr;
@@ -221,6 +220,16 @@ public:
     case TypeInfoKind::Array: {
       printHeader("array");
       printBasic(TI);
+      auto &ArrayTI = cast<ArrayTypeInfo>(TI);
+      printField("count", std::to_string(ArrayTI.getElementCount()));
+      printRec(*ArrayTI.getElementTypeInfo());
+      stream << ")";
+      return;
+    }
+
+    case TypeInfoKind::Borrow: {
+      printHeader("borrow");
+      printBasic(TI);
       stream << ")";
       return;
     }
@@ -237,6 +246,115 @@ void TypeInfo::dump(std::ostream &stream, unsigned Indent) const {
   stream << "\n";
 }
 
+bool TypeInfo::Equals(const TypeInfo &Other) const {
+  return getKind() == Other.getKind() && getSize() == Other.getSize() &&
+         getAlignment() == Other.getAlignment() &&
+         getStride() == Other.getStride() &&
+         getNumExtraInhabitants() == Other.getNumExtraInhabitants() &&
+         getBorrowability() == Other.getBorrowability() &&
+         isAddressableForDependencies() == Other.isAddressableForDependencies();
+}
+
+namespace {
+static bool equalFieldInfos(const std::vector<FieldInfo> &A,
+                            const std::vector<FieldInfo> &B) {
+  if (A.size() != B.size())
+    return false;
+  for (size_t i = 0, e = A.size(); i != e; ++i) {
+    const FieldInfo &fa = A[i];
+    const FieldInfo &fb = B[i];
+    if (!fa.TI.Equals(fb.TI))
+      return false;
+    if (fa.Offset != fb.Offset)
+      return false;
+    if (fa.Value != fb.Value)
+      return false;
+    if (fa.Name != fb.Name)
+      return false;
+    if (!TypeRef::deepEquals(fa.TR, fb.TR))
+      return false;
+    if (!TypeRef::deepEquals(fa.IndirectPayloadTR, fb.IndirectPayloadTR))
+      return false;
+  }
+  return true;
+}
+} // end anonymous namespace
+
+bool BuiltinTypeInfo::Equals(const TypeInfo &Other) const {
+  if (!TypeInfo::Equals(Other))
+    return false;
+  auto *O = llvm::dyn_cast<BuiltinTypeInfo>(&Other);
+  if (!O)
+    return false;
+  return getMangledTypeName() == O->getMangledTypeName();
+}
+
+bool RecordTypeInfo::Equals(const TypeInfo &Other) const {
+  if (!TypeInfo::Equals(Other))
+    return false;
+  auto *O = llvm::dyn_cast<RecordTypeInfo>(&Other);
+  if (!O)
+    return false;
+  if (getRecordKind() != O->getRecordKind())
+    return false;
+  return equalFieldInfos(getFields(), O->getFields());
+}
+
+bool EnumTypeInfo::Equals(const TypeInfo &Other) const {
+  if (!TypeInfo::Equals(Other))
+    return false;
+  auto *O = llvm::dyn_cast<EnumTypeInfo>(&Other);
+  if (!O)
+    return false;
+  if (getEnumKind() != O->getEnumKind())
+    return false;
+  return equalFieldInfos(getCases(), O->getCases());
+}
+
+bool ReferenceTypeInfo::Equals(const TypeInfo &Other) const {
+  if (!TypeInfo::Equals(Other))
+    return false;
+  auto *O = llvm::dyn_cast<ReferenceTypeInfo>(&Other);
+  if (!O)
+    return false;
+  return getReferenceKind() == O->getReferenceKind() &&
+         getReferenceCounting() == O->getReferenceCounting();
+}
+
+bool ArrayTypeInfo::Equals(const TypeInfo &Other) const {
+  if (!TypeInfo::Equals(Other))
+    return false;
+  auto *O = llvm::dyn_cast<ArrayTypeInfo>(&Other);
+  if (!O)
+    return false;
+  if (getElementCount() != O->getElementCount())
+    return false;
+  const TypeInfo *ea = getElementTypeInfo();
+  const TypeInfo *eb = O->getElementTypeInfo();
+  if ((ea == nullptr) != (eb == nullptr))
+    return false;
+  if (ea && eb && !ea->Equals(*eb))
+    return false;
+  return TypeRef::deepEquals(getElementTypeRef(), O->getElementTypeRef());
+}
+
+bool BorrowTypeInfo::Equals(const TypeInfo &Other) const {
+  if (!TypeInfo::Equals(Other))
+    return false;
+  auto *O = llvm::dyn_cast<BorrowTypeInfo>(&Other);
+  if (!O)
+    return false;
+  if (usesValueRepresentation() != O->usesValueRepresentation())
+    return false;
+  const TypeInfo *ra = getReferentTypeInfo();
+  const TypeInfo *rb = O->getReferentTypeInfo();
+  if ((ra == nullptr) != (rb == nullptr))
+    return false;
+  if (ra && rb && !ra->Equals(*rb))
+    return false;
+  return true;
+}
+
 BitMask ReferenceTypeInfo::getSpareBits(TypeConverter &TC, bool &hasAddrOnly) const {
   auto mpePointerSpareBits = TC.getBuilder().getMultiPayloadEnumPointerMask();
   return BitMask(getSize(), mpePointerSpareBits);
@@ -247,14 +365,18 @@ BuiltinTypeInfo::BuiltinTypeInfo(TypeRefBuilder &builder,
     : TypeInfo(TypeInfoKind::Builtin, descriptor.Size,
                descriptor.Alignment, descriptor.Stride,
                descriptor.NumExtraInhabitants,
-               descriptor.IsBitwiseTakable),
+               descriptor.Borrowability,
+               descriptor.AddressableForDependencies),
       Name(descriptor.getMangledTypeName()) {}
 
 BuiltinTypeInfo::BuiltinTypeInfo(unsigned Size, unsigned Alignment,
                                  unsigned Stride, unsigned NumExtraInhabitants,
-                                 bool BitwiseTakable)
+                                 BitwiseBorrowability Borrowability,
+                                 bool AddressableForDependencies)
     : TypeInfo(TypeInfoKind::Builtin, Size, Alignment, Stride,
-               NumExtraInhabitants, BitwiseTakable) {}
+               NumExtraInhabitants,
+               Borrowability,
+               AddressableForDependencies) {}
 
 // Builtin.Int<N> is mangled as 'Bi' N '_'
 // Returns 0 if this isn't an Int
@@ -262,7 +384,7 @@ static unsigned intTypeBitSize(std::string name) {
   llvm::StringRef nameRef(name);
   if (nameRef.starts_with("Bi") && nameRef.ends_with("_")) {
     llvm::StringRef naturalRef = nameRef.drop_front(2).drop_back();
-    uint8_t natural;
+    unsigned natural;
     if (naturalRef.getAsInteger(10, natural)) {
       return 0;
     }
@@ -481,34 +603,55 @@ BitMask RecordTypeInfo::getSpareBits(TypeConverter &TC, bool &hasAddrOnly) const
   return mask;
 }
 
-ArrayTypeInfo::ArrayTypeInfo(intptr_t size, const TypeInfo *elementTI)
+ArrayTypeInfo::ArrayTypeInfo(intptr_t size, const TypeRef *elementTR,
+                             const TypeInfo *elementTI)
     : TypeInfo(TypeInfoKind::Array,
                /* size */ elementTI->getStride() * size,
                /* alignment */ elementTI->getAlignment(),
                /* stride */ elementTI->getStride() * size,
-               /* numExtraInhabitants */ elementTI->getNumExtraInhabitants(),
-               /* isBitwiseTakable */ elementTI->isBitwiseTakable()),
-      ElementTI(elementTI) {}
+               // An empty array has nowhere to store an extra inhabitant; a
+               // non-empty one takes them from its first element.
+               /* numExtraInhabitants */
+               size == 0 ? 0 : elementTI->getNumExtraInhabitants(),
+               /* borrowability */ elementTI->getBorrowability(),
+               /* FixedArray is always afd */ true),
+      ElementTR(elementTR), ElementTI(elementTI), ElementCount(size) {}
 
 bool ArrayTypeInfo::readExtraInhabitantIndex(
     remote::MemoryReader &reader, remote::RemoteAddress address,
     int *extraInhabitantIndex) const {
+  if (ElementCount == 0) {
+    *extraInhabitantIndex = -1;
+    return true;
+  }
   return ElementTI->readExtraInhabitantIndex(reader, address,
                                              extraInhabitantIndex);
 }
 
 BitMask ArrayTypeInfo::getSpareBits(TypeConverter &TC, bool &hasAddrOnly) const {
-  return ElementTI->getSpareBits(TC, hasAddrOnly);
+  if (ElementCount == 0)
+    return BitMask::zeroMask(getSize());
+
+  // Only the first element contributes spare bits, along with any padding out
+  // to its stride. The remaining elements hold values of their own, so an
+  // enclosing enum can't put its tag there.
+  auto mask = BitMask::oneMask(getSize());
+  mask.andMask(ElementTI->getSpareBits(TC, hasAddrOnly), 0);
+  unsigned elementStride = ElementTI->getStride();
+  if (getSize() > elementStride)
+    mask.andNotMask(BitMask::oneMask(getSize() - elementStride), elementStride);
+  return mask;
 }
 
 class UnsupportedEnumTypeInfo: public EnumTypeInfo {
 public:
   UnsupportedEnumTypeInfo(unsigned Size, unsigned Alignment,
                           unsigned Stride, unsigned NumExtraInhabitants,
-                          bool BitwiseTakable, EnumKind Kind,
+                          BitwiseBorrowability Borrowability,
+                          bool AFD, EnumKind Kind,
                           const std::vector<FieldInfo> &Cases)
     : EnumTypeInfo(Size, Alignment, Stride, NumExtraInhabitants,
-                   BitwiseTakable, Kind, Cases) {}
+                   Borrowability, AFD, Kind, Cases) {}
 
   bool readExtraInhabitantIndex(remote::MemoryReader &reader,
                        remote::RemoteAddress address,
@@ -534,7 +677,9 @@ class EmptyEnumTypeInfo: public EnumTypeInfo {
 public:
   EmptyEnumTypeInfo(const std::vector<FieldInfo> &Cases)
     : EnumTypeInfo(/*Size*/ 0, /* Alignment*/ 1, /*Stride*/ 1,
-                   /*NumExtraInhabitants*/ 0, /*BitwiseTakable*/ true,
+                   /*NumExtraInhabitants*/ 0,
+                   /*Borrowability*/ BitwiseBorrowability::TakableAndBorrowable,
+                   /*AFD*/ false,
                    EnumKind::NoPayloadEnum, Cases) {
     // No cases
     assert(Cases.size() == 0);
@@ -567,7 +712,8 @@ public:
                    /* Alignment*/ 1,
                    /*Stride*/ 1,
                    /*NumExtraInhabitants*/ 0,
-                   /*BitwiseTakable*/ true,
+                   /*Borrowability*/ BitwiseBorrowability::TakableAndBorrowable,
+                   /*AFD*/ false,
                    Kind, Cases) {
     // Exactly one case
     assert(Cases.size() == 1);
@@ -617,7 +763,8 @@ public:
                         EnumKind Kind,
                         const std::vector<FieldInfo> &Cases)
     : EnumTypeInfo(Size, Alignment, Stride, NumExtraInhabitants,
-                   /*BitwiseTakable*/ true,
+                   /*Borrowability*/ BitwiseBorrowability::TakableAndBorrowable,
+                   /*AFD*/ false,
                    Kind, Cases) {
     // There are at least 2 cases
     // (one case would be trivial, zero is impossible)
@@ -671,11 +818,12 @@ class SinglePayloadEnumTypeInfo: public EnumTypeInfo {
 public:
   SinglePayloadEnumTypeInfo(unsigned Size, unsigned Alignment,
                             unsigned Stride, unsigned NumExtraInhabitants,
-                            bool BitwiseTakable,
+                            BitwiseBorrowability Borrowability,
+                            bool AFD,
                             EnumKind Kind,
                             const std::vector<FieldInfo> &Cases)
     : EnumTypeInfo(Size, Alignment, Stride, NumExtraInhabitants,
-                   BitwiseTakable, Kind, Cases) {
+                   Borrowability, AFD, Kind, Cases) {
     // The first case has a payload (possibly empty)
     assert(Cases[0].TR != 0);
     // At most one non-empty payload case
@@ -685,38 +833,35 @@ public:
   bool readExtraInhabitantIndex(remote::MemoryReader &reader,
                        remote::RemoteAddress address,
                        int *extraInhabitantIndex) const override {
-    FieldInfo PayloadCase = getCases()[0];
+    const FieldInfo &PayloadCase = getCases()[0];
     if (getSize() < PayloadCase.TI.getSize()) {
       // Single payload enums that use a separate tag don't export any XIs
       // So this is an invalid request.
       return false;
     }
 
-    // Single payload enums inherit XIs from their payload type
-    auto NumCases = getNumCases();
-    if (NumCases == 1) {
-      *extraInhabitantIndex = -1;
-      return true;
-    } else {
-      if (!PayloadCase.TI.readExtraInhabitantIndex(reader, address,
-                                                   extraInhabitantIndex)) {
-        return false;
-      }
-      auto NumNonPayloadCases = NumCases - 1;
-      if (*extraInhabitantIndex < 0
-          || (unsigned long)*extraInhabitantIndex < NumNonPayloadCases) {
-        *extraInhabitantIndex = -1;
-      } else {
-        *extraInhabitantIndex -= NumNonPayloadCases;
-      }
-      return true;
+    // Single payload enums inherit XIs from their payload type, less the ones
+    // the non-payload cases are encoded in.
+    if (!PayloadCase.TI.readExtraInhabitantIndex(reader, address,
+                                                 extraInhabitantIndex)) {
+      return false;
     }
+    int NumNonPayloadCases = getNumCases() - 1;
+    if (*extraInhabitantIndex < NumNonPayloadCases) {
+      *extraInhabitantIndex = -1;
+    } else {
+      *extraInhabitantIndex -= NumNonPayloadCases;
+    }
+    return true;
   }
 
   BitMask getSpareBits(TypeConverter &TC, bool &hasAddrOnly) const override {
-    FieldInfo PayloadCase = getCases()[0];
+    const FieldInfo &PayloadCase = getCases()[0];
     size_t payloadSize = PayloadCase.TI.getSize();
     if (getSize() <= payloadSize) {
+      // With no non-payload cases the representation is exactly the payload's.
+      if (getNumCases() == 1)
+        return PayloadCase.TI.getSpareBits(TC, hasAddrOnly);
       return BitMask::zeroMask(getSize());
     }
     size_t tagSize = getSize() - payloadSize;
@@ -840,11 +985,12 @@ class TaggedMultiPayloadEnumTypeInfo: public EnumTypeInfo {
 public:
   TaggedMultiPayloadEnumTypeInfo(unsigned Size, unsigned Alignment,
                            unsigned Stride, unsigned NumExtraInhabitants,
-                           bool BitwiseTakable,
+                           BitwiseBorrowability Borrowability,
+                           bool AFD,
                            const std::vector<FieldInfo> &Cases,
                            unsigned NumEffectivePayloadCases)
     : EnumTypeInfo(Size, Alignment, Stride, NumExtraInhabitants,
-                   BitwiseTakable, EnumKind::MultiPayloadEnum, Cases),
+                   Borrowability, AFD, EnumKind::MultiPayloadEnum, Cases),
       NumEffectivePayloadCases(NumEffectivePayloadCases) {
     // Definition of "multi-payload enum"
     assert(getCases().size() > 1); // At least 2 cases
@@ -863,7 +1009,6 @@ public:
                        remote::RemoteAddress address,
                        int *extraInhabitantIndex) const override {
     unsigned long PayloadSize = getPayloadSize();
-    unsigned PayloadCount = getNumPayloadCases();
     unsigned TagSize = getSize() - PayloadSize;
     unsigned tag = 0;
     if (!reader.readInteger(address + PayloadSize,
@@ -871,7 +1016,7 @@ public:
                             &tag)) {
       return false;
     }
-    if (tag < PayloadCount + 1) {
+    if (tag < getNumInhabitedTags()) {
       *extraInhabitantIndex = -1; // Valid payload, not an XI
     } else {
       // XIs are coded starting from the highest value that fits
@@ -880,6 +1025,21 @@ public:
       *extraInhabitantIndex = maxTag - tag;
     }
     return true;
+  }
+
+  // The number of tag values that hold valid content: one per payload case,
+  // plus however many are needed to number the non-payload cases in the
+  // payload area.
+  unsigned getNumInhabitedTags() const {
+    unsigned NonPayloadCases = getNumCases() - NumEffectivePayloadCases;
+    if (NonPayloadCases == 0)
+      return NumEffectivePayloadCases;
+    unsigned PayloadSize = getPayloadSize();
+    if (PayloadSize >= 4)
+      return NumEffectivePayloadCases + 1;
+    unsigned CasesPerTag = 1U << (PayloadSize * 8U);
+    return NumEffectivePayloadCases
+      + (NonPayloadCases + CasesPerTag - 1) / CasesPerTag;
   }
 
   BitMask getSpareBits(TypeConverter &TC, bool &hasAddrOnly) const override {
@@ -950,12 +1110,13 @@ class MultiPayloadEnumTypeInfo: public EnumTypeInfo {
 public:
   MultiPayloadEnumTypeInfo(unsigned Size, unsigned Alignment,
                            unsigned Stride, unsigned NumExtraInhabitants,
-                           bool BitwiseTakable,
+                           BitwiseBorrowability Borrowability,
+                           bool AFD,
                            const std::vector<FieldInfo> &Cases,
                            BitMask spareBitsMask,
                            unsigned NumEffectivePayloadCases)
     : EnumTypeInfo(Size, Alignment, Stride, NumExtraInhabitants,
-                   BitwiseTakable, EnumKind::MultiPayloadEnum, Cases),
+                   Borrowability, AFD, EnumKind::MultiPayloadEnum, Cases),
       spareBitsMask(spareBitsMask),
       NumEffectivePayloadCases(NumEffectivePayloadCases) {
     assert(Cases[0].TR != 0);
@@ -1017,7 +1178,7 @@ public:
     tagBits += extraTagSize * 8;
 
     // Check whether this tag is used for valid content
-    auto payloadCases = getNumPayloadCases();
+    auto payloadCases = NumEffectivePayloadCases;
     auto nonPayloadCases = getNumCases() - payloadCases;
     uint32_t inhabitedTags;
     if (nonPayloadCases == 0) {
@@ -1044,7 +1205,17 @@ public:
   BitMask getSpareBits(TypeConverter &TC, bool &hasAddrOnly) const override {
     auto mask = spareBitsMask;
     // Bits we've used for our tag can't be re-used by a containing enum...
-    mask.andNotMask(getMultiPayloadTagBitsMask(), 0);
+    auto payloadTagBitsMask = getMultiPayloadTagBitsMask();
+    mask.andNotMask(payloadTagBitsMask, 0);
+    // ...and neither can the low bits of the extra discriminator, which hold
+    // whatever part of the tag didn't fit in the payload's spare bits.
+    unsigned payloadSize = getPayloadSize();
+    unsigned extraTagSize = getSize() - payloadSize;
+    if (extraTagSize > 0) {
+      unsigned extraTagBits =
+        getNumTagBits() - payloadTagBitsMask.countSetBits();
+      mask.andNotMask(lowBitsMask(extraTagSize, extraTagBits), payloadSize);
+    }
     return mask;
   }
 
@@ -1071,6 +1242,13 @@ public:
     uint64_t payloadTag = 0;
     if (!payloadTagMask.readMaskedInteger(reader, address, &payloadTag)) {
       return false;
+    }
+
+    // Strip any high bits of the extra discriminator that a containing enum
+    // may be using for its own tag.
+    int numExtraTagBits = getNumTagBits() - numPayloadTagBits;
+    if (numExtraTagBits < 32) {
+      extraTag &= (1U << numExtraTagBits) - 1;
     }
 
     // Combine the extra tag and payload tag info:
@@ -1117,8 +1295,8 @@ public:
   // * A separate "discriminator" tag appended to the payload (if necessary)
   // * A "payload tag" that uses (a subset of) the spare bits in the payload
   // * The remainder of the payload bits (for non-payload cases)
-  // This computes the bits used for the payload tag.
-  BitMask getMultiPayloadTagBitsMask() const {
+  // This computes the total number of bits in the first two pieces.
+  int getNumTagBits() const {
     auto payloadTagValues = NumEffectivePayloadCases - 1;
     if (getNumCases() > NumEffectivePayloadCases) {
       // How many payload bits are there?
@@ -1136,15 +1314,33 @@ public:
 	payloadTagValues += (numNonPayloadCases + numNonPayloadCasesPerTag - 1) / numNonPayloadCasesPerTag;
       }
     }
-    int payloadTagBits = 0;
+    int tagBits = 0;
     while (payloadTagValues > 0) {
       payloadTagValues >>= 1;
-      payloadTagBits += 1;
+      tagBits += 1;
     }
+    return tagBits;
+  }
+
+  // The bits of the payload area used for the payload tag.  This is the
+  // most-significant spare bits, up to however many the tag needs; a tag too
+  // wide to fit spills the rest into the extra discriminator.
+  BitMask getMultiPayloadTagBitsMask() const {
     BitMask payloadTagBitsMask = spareBitsMask;
     payloadTagBitsMask.keepOnlyLeastSignificantBytes(getPayloadSize());
-    payloadTagBitsMask.keepOnlyMostSignificantBits(payloadTagBits);
+    payloadTagBitsMask.keepOnlyMostSignificantBits(getNumTagBits());
     return payloadTagBitsMask;
+  }
+
+  // A mask of the `n` least-significant bits, in a field of `sizeInBytes`.
+  static BitMask lowBitsMask(unsigned sizeInBytes, unsigned n) {
+    auto mask = BitMask::oneMask(sizeInBytes);
+    if (n < sizeInBytes * 8) {
+      auto highBits = BitMask::oneMask(sizeInBytes);
+      highBits.keepOnlyMostSignificantBits(sizeInBytes * 8 - n);
+      mask.andNotMask(highBits, 0);
+    }
+    return mask;
   }
 };
 
@@ -1203,6 +1399,9 @@ class ExistentialTypeInfoBuilder {
       // Don't look up field info for imported Objective-C protocols.
       if (OP) {
         ObjC = true;
+        // @objc protocols are class-constrained, so they class-constrain the
+        // whole existential.
+        Representation = ExistentialTypeRepresentation::Class;
         continue;
       }
 
@@ -1213,9 +1412,13 @@ class ExistentialTypeInfoBuilder {
       }
 
       switch (FD->Kind) {
+        case FieldDescriptorKind::COMProtocol:
+          Representation = ExistentialTypeRepresentation::COM;
+          continue;
         case FieldDescriptorKind::ObjCProtocol:
           // Objective-C protocols do not have any witness tables.
           ObjC = true;
+          Representation = ExistentialTypeRepresentation::Class;
           continue;
         case FieldDescriptorKind::ClassProtocol:
           Representation = ExistentialTypeRepresentation::Class;
@@ -1345,13 +1548,14 @@ public:
       return nullptr;
 
     if (ObjC) {
-      if (WitnessTableCount > 0) {
-        TC.setError("@objc existential with witness tables");
-        return nullptr;
-      }
+      // A pure-@objc existential is a single retainable pointer.
+      if (WitnessTableCount == 0)
+        return TC.getReferenceTypeInfo(ReferenceKind::Strong, Refcounting);
 
-      return TC.getReferenceTypeInfo(ReferenceKind::Strong,
-                                     Refcounting);
+      // A mixed existential — one or more @objc protocols combined with one or
+      // more Swift protocols that do carry witness tables.
+      assert(Representation == ExistentialTypeRepresentation::Class &&
+             "@objc existential is always class-constrained");
     }
 
     RecordKind Kind;
@@ -1365,11 +1569,17 @@ public:
     case ExistentialTypeRepresentation::Error:
       Kind = RecordKind::ErrorExistential;
       break;
+    case ExistentialTypeRepresentation::COM:
+      Kind = RecordKind::OpaqueExistential;
+      break;
     }
 
     RecordTypeInfoBuilder builder(TC, Kind);
 
     switch (Representation) {
+    case ExistentialTypeRepresentation::COM:
+      builder.addField("interface", TC.getRawPointerTypeRef(), ExternalTypeInfo);
+      break;
     case ExistentialTypeRepresentation::Class:
       // Class existentials consist of a single retainable pointer
       // followed by witness tables.
@@ -1391,10 +1601,16 @@ public:
       // value metadata, and finally zero or more witness tables.
       // The buffer is always bitwise takable, since non-bitwise
       // takable payloads are stored out of line.
-      builder.addField(TI->getSize() * 3,
+      uint64_t BufferSize = (uint64_t)TI->getSize() * 3;
+      if (BufferSize > UINT32_MAX) {
+        TC.setError("existential buffer size overflows");
+        return nullptr;
+      }
+      builder.addField(BufferSize,
                        TI->getAlignment(),
                        /*numExtraInhabitants=*/0,
-                       /*bitwiseTakable=*/true);
+                       /*borrowability=*/BitwiseBorrowability::TakableAndBorrowable,
+                       /*afd=*/ true);
       builder.addField("metadata", TC.getAnyMetatypeTypeRef(), ExternalTypeInfo);
       break;
     }
@@ -1416,12 +1632,14 @@ public:
       return nullptr;
 
     if (ObjC) {
-      if (WitnessTableCount > 0) {
-        markInvalid("@objc existential with witness tables");
-        return nullptr;
-      }
+      // A pure-@objc existential is a single retainable pointer.
+      if (WitnessTableCount == 0)
+        return TC.getReferenceTypeInfo(ReferenceKind::Strong, Refcounting);
 
-      return TC.getAnyMetatypeTypeInfo();
+      // A mixed existential — one or more @objc protocols combined with one or
+      // more Swift protocols that do carry witness tables.
+      assert(Representation == ExistentialTypeRepresentation::Class &&
+             "@objc existential metatype is always class-constrained");
     }
 
     RecordTypeInfoBuilder builder(TC, RecordKind::ExistentialMetatype);
@@ -1437,23 +1655,34 @@ public:
 unsigned RecordTypeInfoBuilder::addField(unsigned fieldSize,
                                          unsigned fieldAlignment,
                                          unsigned numExtraInhabitants,
-                                         bool bitwiseTakable) {
+                                         BitwiseBorrowability borrowability,
+                                         bool addressableForDependencies) {
   assert(fieldAlignment > 0);
 
-  // Align the current size appropriately
-  Size = ((Size + fieldAlignment - 1) & ~(fieldAlignment - 1));
+  // Align the current size appropriately, and add the field. Size is 32 bits.
+  // Ensure we don't overflow it.
+  uint64_t alignedSize = ((uint64_t)Size + fieldAlignment - 1) &
+                         ~((uint64_t)fieldAlignment - 1);
+  uint64_t newSize = alignedSize + fieldSize;
+  if (newSize > UINT32_MAX) {
+    markInvalid("record size overflows");
+    return 0;
+  }
 
   // Record the offset
-  unsigned offset = Size;
+  unsigned offset = alignedSize;
 
   // Update the aggregate size
-  Size += fieldSize;
+  Size = newSize;
 
   // Update the aggregate alignment
   Alignment = std::max(Alignment, fieldAlignment);
 
-  // The aggregate is bitwise takable if all elements are.
-  BitwiseTakable &= bitwiseTakable;
+  // The aggregate is as borrowable as its least borrowable field.
+  Borrowability = std::min(Borrowability, borrowability);
+
+  // The aggregate is addressable for dependencies if any field is.
+  AddressableForDependencies |= addressableForDependencies;
 
   switch (Kind) {
   // The extra inhabitants of a struct or tuple are the same as the extra
@@ -1485,19 +1714,25 @@ unsigned RecordTypeInfoBuilder::addField(unsigned fieldSize,
   return offset;
 }
 
-void RecordTypeInfoBuilder::addField(
-    const std::string &Name, const TypeRef *TR,
-    remote::TypeInfoProvider *ExternalTypeInfo) {
+void RecordTypeInfoBuilder::addField(const std::string &Name, const TypeRef *TR,
+                                     remote::TypeInfoProvider *ExternalTypeInfo,
+                                     bool artificial) {
   const TypeInfo *TI = TC.getTypeInfo(TR, ExternalTypeInfo);
   if (TI == nullptr) {
     markInvalid("no TypeInfo for field type", TR);
     return;
   }
 
-  unsigned offset = addField(TI->getSize(),
-                             TI->getAlignment(),
-                             TI->getNumExtraInhabitants(),
-                             TI->isBitwiseTakable());
+  // An artificial field (e.g. the synthetic "like" field emitted for a
+  // `@_rawLayout` struct) contributes its size and alignment to the record
+  // but not its extra inhabitants: a raw-layout type is laid out as opaque
+  // storage in-process and exposes no extra inhabitants, so mirroring the
+  // like type's extra inhabitants here would disagree with the real ABI.
+  unsigned numExtraInhabitants = artificial ? 0 : TI->getNumExtraInhabitants();
+
+  unsigned offset =
+      addField(TI->getSize(), TI->getAlignment(), numExtraInhabitants,
+               TI->getBorrowability(), TI->isAddressableForDependencies());
   Fields.push_back({Name, offset, -1, TR, *TI});
 }
 
@@ -1506,13 +1741,19 @@ const RecordTypeInfo *RecordTypeInfoBuilder::build() {
     return nullptr;
 
   // Calculate the stride
-  unsigned Stride = ((Size + Alignment - 1) & ~(Alignment - 1));
+  uint64_t WideStride =
+      ((uint64_t)Size + Alignment - 1) & ~((uint64_t)Alignment - 1);
+  if (WideStride > UINT32_MAX) {
+    markInvalid("record stride overflows");
+    return nullptr;
+  }
+  unsigned Stride = WideStride;
   if (Stride == 0)
     Stride = 1;
 
   return TC.makeTypeInfo<RecordTypeInfo>(
       Size, Alignment, Stride,
-      NumExtraInhabitants, BitwiseTakable,
+      NumExtraInhabitants, Borrowability, AddressableForDependencies,
       Kind, Fields);
 }
 
@@ -1545,18 +1786,19 @@ const ReferenceTypeInfo *TypeConverter::getReferenceTypeInfo(
   }
 
   unsigned numExtraInhabitants = BuiltinTI->NumExtraInhabitants;
-  bool bitwiseTakable = true;
+  BitwiseBorrowability borrowability
+    = BitwiseBorrowability::TakableAndBorrowable;
 
   switch (Kind) {
   case ReferenceKind::Strong:
     break;
   case ReferenceKind::Weak:
     numExtraInhabitants = 0;
-    bitwiseTakable = false;
+    borrowability = BitwiseBorrowability::None;
     break;
   case ReferenceKind::Unowned:
     if (Refcounting == ReferenceCounting::Unknown)
-      bitwiseTakable = false;
+      borrowability = BitwiseBorrowability::None;
     break;
   case ReferenceKind::Unmanaged:
     break;
@@ -1566,7 +1808,7 @@ const ReferenceTypeInfo *TypeConverter::getReferenceTypeInfo(
                                              BuiltinTI->Alignment,
                                              BuiltinTI->Stride,
                                              numExtraInhabitants,
-                                             bitwiseTakable,
+                                             borrowability,
                                              Kind, Refcounting);
   ReferenceCache[key] = TI;
   return TI;
@@ -1587,6 +1829,23 @@ std::string TypeConverter::takeLastError() {
 
   LastError = {nullptr, nullptr};
   return s.str();
+}
+
+const TypeInfo *
+TypeConverter::getRawPointerTypeInfo() {
+  if (RawPointerTI != nullptr)
+    return RawPointerTI;
+
+  auto descriptor =
+      getBuilder().getBuiltinTypeDescriptor(getRawPointerTypeRef());
+  if (descriptor == nullptr) {
+    setError("no TypeInfo for function type");
+    return nullptr;
+  }
+
+  RawPointerTI = makeTypeInfo<BuiltinTypeInfo>(getBuilder(), *descriptor.get());
+
+  return RawPointerTI;
 }
 
 /// Thin functions consist of a function pointer. We do not use
@@ -1657,12 +1916,19 @@ const TypeInfo *TypeConverter::getDefaultActorStorageTypeInfo() {
     return nullptr;
   }
 
-  auto size = descriptor->Size * NumWords_DefaultActor;
+  uint64_t wideSize = (uint64_t)descriptor->Size * NumWords_DefaultActor;
+  if (wideSize > UINT32_MAX) {
+    setError("default actor storage size overflows");
+    return nullptr;
+  }
+  unsigned size = wideSize;
   auto alignment = 2 * descriptor->Alignment;
 
   DefaultActorStorageTI = makeTypeInfo<BuiltinTypeInfo>(
       /*Size=*/size, /*Alignment*/ alignment, /*Stride=*/size,
-      /*NumExtraInhabitants*/ 0, /*BitwiseTakable*/ true);
+      /*NumExtraInhabitants*/ 0,
+      /*Borrowability*/ BitwiseBorrowability::TakableAndBorrowable,
+      /*AFD*/ false);
 
   return DefaultActorStorageTI;
 }
@@ -1861,6 +2127,10 @@ public:
   bool visitBuiltinFixedArrayTypeRef(const BuiltinFixedArrayTypeRef *BA) {
     return visit(BA->getElementType());
   }
+
+  bool visitBuiltinBorrowTypeRef(const BuiltinBorrowTypeRef *BA) {
+    return visit(BA->getReferentType());
+  }
 };
 
 bool TypeConverter::hasFixedSize(const TypeRef *TR) {
@@ -1912,11 +2182,10 @@ public:
     return MetatypeRepresentation::Thin;
   }
 
+  /// Like in SIL type lowering, the metatype of a tuple is empty, even if the
+  /// metatype of an element type, like a class, isn't.
   MetatypeRepresentation visitTupleTypeRef(const TupleTypeRef *T) {
-    auto result = MetatypeRepresentation::Thin;
-    for (auto Element : T->getElements())
-      result = combineRepresentations(result, visit(Element));
-    return result;
+    return MetatypeRepresentation::Thin;
   }
 
   MetatypeRepresentation visitPackTypeRef(const PackTypeRef *P) {
@@ -1994,7 +2263,7 @@ public:
   }
 
   MetatypeRepresentation visitObjCClassTypeRef(const ObjCClassTypeRef *OC) {
-    return MetatypeRepresentation::Unknown;
+    return MetatypeRepresentation::Thick;
   }
 
   MetatypeRepresentation visitObjCProtocolTypeRef(const ObjCProtocolTypeRef *OP) {
@@ -2021,14 +2290,19 @@ public:
   }
 
   MetatypeRepresentation visitBuiltinFixedArrayTypeRef(const BuiltinFixedArrayTypeRef *BA) {
-    return visit(BA->getElementType());
+    return MetatypeRepresentation::Thin;
+  }
+
+  MetatypeRepresentation visitBuiltinBorrowTypeRef(const BuiltinBorrowTypeRef *BA) {
+    return MetatypeRepresentation::Thin;
   }
 };
 
 class EnumTypeInfoBuilder {
   TypeConverter &TC;
   unsigned Size, Alignment, NumExtraInhabitants;
-  bool BitwiseTakable;
+  BitwiseBorrowability Borrowability;
+  bool AddressableForDependencies;
   std::vector<FieldInfo> Cases;
   bool Invalid;
 
@@ -2053,24 +2327,29 @@ class EnumTypeInfoBuilder {
     Cases.push_back({Name, /*offset=*/0, /*value=*/-1, nullptr, emptyTI});
   }
 
-  void addCase(const std::string &Name, const TypeRef *TR,
-               const TypeInfo *TI) {
+  void addCase(const std::string &Name, const TypeRef *TR, const TypeInfo *TI,
+               const TypeRef *IndirectPayloadTR = nullptr) {
     if (TI == nullptr) {
       markInvalid("no type info for case type", TR);
       static TypeInfo emptyTI;
-      Cases.push_back({Name, /*offset=*/0, /*value=*/-1, TR, emptyTI});
+      Cases.push_back(
+          {Name, /*offset=*/0, /*value=*/-1, TR, emptyTI, IndirectPayloadTR});
     } else {
       Size = std::max(Size, TI->getSize());
       Alignment = std::max(Alignment, TI->getAlignment());
-      BitwiseTakable &= TI->isBitwiseTakable();
-      Cases.push_back({Name, /*offset=*/0, /*value=*/-1, TR, *TI});
+      Borrowability = std::min(Borrowability, TI->getBorrowability());
+      AddressableForDependencies |= TI->isAddressableForDependencies();
+      Cases.push_back(
+          {Name, /*offset=*/0, /*value=*/-1, TR, *TI, IndirectPayloadTR});
     }
   }
 
 public:
   EnumTypeInfoBuilder(TypeConverter &TC)
     : TC(TC), Size(0), Alignment(1), NumExtraInhabitants(0),
-      BitwiseTakable(true), Invalid(false) {}
+      Borrowability(BitwiseBorrowability::TakableAndBorrowable),
+      AddressableForDependencies(false),
+      Invalid(false) {}
 
   const TypeInfo *build(const TypeRef *TR, FieldDescriptorBase &FD,
                         remote::TypeInfoProvider *ExternalTypeInfo) {
@@ -2102,25 +2381,28 @@ public:
           // We don't have typeinfo; something is very broken.
           markInvalid("no type info for single enum case", CaseTR);
           return nullptr;
-	} else if (Case.Indirect) {
-	  // An indirect case is non-empty (it stores a pointer)
-	  // and acts like a non-generic (because the pointer has spare bits)
-	  ++NonGenericNonEmptyPayloadCases;
+      	} else if (Case.Indirect) {
+      	  // An indirect case is non-empty (it stores a pointer)
+      	  // and acts like a non-generic (because the pointer has spare bits)
+      	  ++NonGenericNonEmptyPayloadCases;
           LastPayloadCaseTR = CaseTR;
-        } else if (Case.Generic) {
-	  // Otherwise, we never consider spare bits from generic cases
+        } else if (Case.Generic && !isa<ReferenceTypeInfo>(CaseTI)) {
+          // We never consider spare bits from generic cases of value types.
+          // Generic references DO still get spare bits, because the value of
+          // the actual type is just the reference and that is not generic.
           ++GenericPayloadCases;
           LastPayloadCaseTR = CaseTR;
         } else if (CaseTI->getSize() == 0) {
-	  // Needed to distinguish a "single-payload enum"
-	  // whose only case is empty.
+      	  // Needed to distinguish a "single-payload enum"
+      	  // whose only case is empty.
           ++NonGenericEmptyPayloadCases;
         } else {
-	  // Finally, we consider spare bits from regular payloads
+          // Finally, we consider spare bits from regular payloads and generic
+          // payloads of reference types.
           ++NonGenericNonEmptyPayloadCases;
           LastPayloadCaseTR = CaseTR;
         }
-        addCase(Case.Name, CaseTR, CaseTI);
+        addCase(Case.Name, CaseTR, CaseTI, Case.Indirect ? Case.TR : nullptr);
       }
     }
     // For determining a layout strategy, cases w/ empty payload are treated the
@@ -2149,9 +2431,16 @@ public:
     // This avoids allocating lots of memory for spare bit mask calculations
     // when clients try to interpret random chunks of memory as type descriptions.
     if (Size > (1024ULL * 1024)) {
-      unsigned Stride = ((Size + Alignment - 1) & ~(Alignment - 1));
+      uint64_t WideStride =
+          ((uint64_t)Size + Alignment - 1) & ~((uint64_t)Alignment - 1);
+      if (WideStride > UINT32_MAX) {
+        markInvalid("enum stride overflows", TR);
+        return nullptr;
+      }
+      unsigned Stride = WideStride;
       return TC.makeTypeInfo<UnsupportedEnumTypeInfo>(
-	Size, Alignment, Stride, NumExtraInhabitants, BitwiseTakable, Kind, Cases);
+      	Size, Alignment, Stride, NumExtraInhabitants, Borrowability,
+      	AddressableForDependencies, Kind, Cases);
     }
 
     if (Cases.size() == 1) {
@@ -2159,8 +2448,16 @@ public:
         // Zero-sized enum with only one empty case
         return TC.makeTypeInfo<TrivialEnumTypeInfo>(Kind, Cases);
       } else {
-        // Enum that has only one payload case is represented as that case
-        return TC.getTypeInfo(LastPayloadCaseTR, ExternalTypeInfo);
+        // Single-case enum with a payload: same layout as the payload,
+        // but wrapped in a SinglePayloadEnumTypeInfo to preserve case metadata.
+        auto *CaseTI = TC.getTypeInfo(LastPayloadCaseTR, ExternalTypeInfo);
+        if (CaseTI == nullptr)
+          return nullptr;
+        NumExtraInhabitants = CaseTI->getNumExtraInhabitants();
+        unsigned Stride = CaseTI->getStride();
+        return TC.makeTypeInfo<SinglePayloadEnumTypeInfo>(
+            Size, Alignment, Stride, NumExtraInhabitants, Borrowability,
+            AddressableForDependencies, Kind, Cases);
       }
     }
 
@@ -2227,8 +2524,8 @@ public:
       }
       unsigned Stride = ((Size + Alignment - 1) & ~(Alignment - 1));
       return TC.makeTypeInfo<SinglePayloadEnumTypeInfo>(
-        Size, Alignment, Stride, NumExtraInhabitants, BitwiseTakable, Kind, Cases);
-
+        Size, Alignment, Stride, NumExtraInhabitants, Borrowability,
+        AddressableForDependencies, Kind, Cases);
     }
 
     //
@@ -2275,7 +2572,8 @@ public:
         Stride = 1;
       return TC.makeTypeInfo<TaggedMultiPayloadEnumTypeInfo>(
         Size, Alignment, Stride, NumExtraInhabitants,
-        BitwiseTakable, Cases, EffectivePayloadCases);
+        Borrowability, AddressableForDependencies, Cases,
+        EffectivePayloadCases);
     }
 
     // This is a multi-payload enum that:
@@ -2283,10 +2581,22 @@ public:
     //  * Has at least two cases with non-zero payload size
     //  * Has a descriptor stored as BuiltinTypeInfo
     Size = FixedDescriptor->Size;
-    Alignment = FixedDescriptor->Alignment;
+    // If the descriptor doesn't know its alignment, let EnumTypeInfoBuilder
+    // calculate it.
+    if (FixedDescriptor->hasKnownAlignment())
+      Alignment = FixedDescriptor->Alignment;
     NumExtraInhabitants = FixedDescriptor->NumExtraInhabitants;
-    BitwiseTakable = FixedDescriptor->IsBitwiseTakable;
-    unsigned Stride = ((Size + Alignment - 1) & ~(Alignment - 1));
+    Borrowability = FixedDescriptor->Borrowability;
+    // Builtin descriptors don't record addressable-for-dependencies, but we
+    // can derive it reliably from the payloads, so AddressableForDependencies
+    // is left as is.
+    uint64_t WideStride =
+        ((uint64_t)Size + Alignment - 1) & ~((uint64_t)Alignment - 1);
+    if (WideStride > UINT32_MAX) {
+      markInvalid("enum stride overflows", TR);
+      return nullptr;
+    }
+    unsigned Stride = WideStride;
     if (Stride == 0)
       Stride = 1;
 
@@ -2295,8 +2605,8 @@ public:
     bool hasAddrOnly = false;
     for (auto Case : Cases) {
       if (Case.TR != 0) {
-	auto submask = Case.TI.getSpareBits(TC, hasAddrOnly);
-	localSpareBitMask.andMask(submask, 0);
+      	auto submask = Case.TI.getSpareBits(TC, hasAddrOnly);
+      	localSpareBitMask.andMask(submask, 0);
       }
     }
 
@@ -2307,12 +2617,12 @@ public:
       // * We can't copy it to strip spare bits.
       return TC.makeTypeInfo<TaggedMultiPayloadEnumTypeInfo>(
         Size, Alignment, Stride, NumExtraInhabitants,
-        BitwiseTakable, Cases, EffectivePayloadCases);
+        Borrowability, AddressableForDependencies, Cases, EffectivePayloadCases);
     } else {
       // General case can mix spare bits and extra discriminator
       return TC.makeTypeInfo<MultiPayloadEnumTypeInfo>(
         Size, Alignment, Stride, NumExtraInhabitants,
-        BitwiseTakable, Cases, localSpareBitMask,
+        Borrowability, AddressableForDependencies, Cases, localSpareBitMask,
         EffectivePayloadCases);
     }
   }
@@ -2448,7 +2758,8 @@ public:
         return nullptr;
 
       for (auto Field : Fields)
-        builder.addField(Field.Name, Field.TR, ExternalTypeInfo);
+        builder.addField(Field.Name, Field.TR, ExternalTypeInfo,
+                         Field.Artificial);
       return builder.build();
     }
     case FieldDescriptorKind::Enum:
@@ -2461,6 +2772,7 @@ public:
                                      ReferenceCounting::Unknown);
     case FieldDescriptorKind::ObjCProtocol:
     case FieldDescriptorKind::ClassProtocol:
+    case FieldDescriptorKind::COMProtocol:
     case FieldDescriptorKind::Protocol:
       TC.setError("Invalid field descriptor", TR);
       return nullptr;
@@ -2544,6 +2856,8 @@ public:
 
     if (auto *PC = dyn_cast<ProtocolCompositionTypeRef>(TR)) {
       builder.addProtocolComposition(PC);
+    } else if (auto *CET = dyn_cast<ConstrainedExistentialTypeRef>(TR)) {
+      builder.addProtocolComposition(CET->getBase());
     } else {
       TC.setError("invalid existential metatype", EM);
       return nullptr;
@@ -2616,12 +2930,12 @@ public:
       // Destructure the existential and replace the "object"
       // field with the right reference kind.
       if (SubKind == RecordKind::ClassExistential) {
-        bool BitwiseTakable = RecordTI->isBitwiseTakable();
+        auto Borrowability = RecordTI->getBorrowability();
         std::vector<FieldInfo> Fields;
         for (auto &Field : RecordTI->getFields()) {
           if (Field.Name == "object") {
             auto *FieldTI = rebuildStorageTypeInfo(&Field.TI, Kind);
-            BitwiseTakable &= FieldTI->isBitwiseTakable();
+            Borrowability = std::min(Borrowability, FieldTI->getBorrowability());
             Fields.push_back({Field.Name, Field.Offset, /*value=*/-1, Field.TR, *FieldTI});
             continue;
           }
@@ -2633,8 +2947,16 @@ public:
             RecordTI->getAlignment(),
             RecordTI->getStride(),
             RecordTI->getNumExtraInhabitants(),
-            BitwiseTakable,
+            Borrowability,
+            RecordTI->isAddressableForDependencies(),
             SubKind, Fields);
+      }
+
+      // `Unmanaged` is layout-identical to its referent. A valid referent
+      // always lowers to a single pointer word.
+      if (Kind == ReferenceKind::Unmanaged && SubKind == RecordKind::Struct &&
+          RecordTI->getSize() == TC.targetPointerSize()) {
+        return RecordTI;
       }
     }
 
@@ -2685,9 +3007,56 @@ public:
 
   const TypeInfo *visitBuiltinFixedArrayTypeRef(const BuiltinFixedArrayTypeRef *BA) {
     auto elementTI = visit(BA->getElementType());
-    auto size = cast<IntegerTypeRef>(BA->getSizeType())->getValue();
+    if (!elementTI) {
+      TC.setError("invalid FixedArray element type", BA);
+      return nullptr;
+    }
+    auto sizeInt = dyn_cast<IntegerTypeRef>(BA->getSizeType());
+    if (!sizeInt) {
+      TC.setError("non-integer FixedArray size type", BA);
+      return nullptr;
+    }
 
-    return TC.makeTypeInfo<ArrayTypeInfo>(size, elementTI);
+    // A negative count makes the array uninhabited, and IRGen lays both it and
+    // a zero count out as empty.
+    auto count = sizeInt->getValue();
+    if (count < 0)
+      count = 0;
+
+    // Size and Stride are 32 bits. Ensure we don't overflow them.
+    uint64_t totalSize = (uint64_t)elementTI->getStride() * (uint64_t)count;
+    if (totalSize > UINT32_MAX) {
+      TC.setError("FixedArray size overflows", BA);
+      return nullptr;
+    }
+
+    return TC.makeTypeInfo<ArrayTypeInfo>(count, BA->getElementType(),
+                                          elementTI);
+  }
+
+  const TypeInfo *visitBuiltinBorrowTypeRef(const BuiltinBorrowTypeRef *BA) {
+    auto referentTI = visit(BA->getReferentType());
+    if (!referentTI) {
+      TC.setError("invalid Borrow referent type", BA);
+      return nullptr;
+    }
+
+    const TypeInfo *representationTI;
+    auto pointerTI = TC.getRawPointerTypeInfo();
+
+    // The borrow uses pointer representation if:
+    // - it's larger than four pointers; or
+    // - it's addressable-for-dependencies; or
+    // - it's not bitwise-borrowable.
+    if (referentTI->getSize() > 4 * pointerTI->getSize()
+        || referentTI->isAddressableForDependencies()
+        || !referentTI->isBitwiseBorrowable()) {
+      representationTI = pointerTI;
+    } else {
+      representationTI = referentTI;
+    }
+    
+    return TC.makeTypeInfo<BorrowTypeInfo>(referentTI, representationTI);
   }
 };
 
@@ -2749,7 +3118,11 @@ const RecordTypeInfo *TypeConverter::getClassInstanceTypeInfo(
     std::vector<FieldTypeInfo> Fields;
     if (!getBuilder().getFieldTypeRefs(TR, *FD.get(), ExternalTypeInfo,
                                        Fields)) {
-      setError("cannot get fields", TR);
+      if (getBuilder().getLastDemangleFailure() ==
+          remote::DemangleFailureReason::AccessorFunctionReference)
+        setError("cannot get fields: accessor function symbolic reference", TR);
+      else
+        setError("cannot get fields", TR);
       return nullptr;
     }
 
@@ -2758,10 +3131,12 @@ const RecordTypeInfo *TypeConverter::getClassInstanceTypeInfo(
     builder.addField(/*size=*/start,
                      /*alignment=*/1,
                      /*numExtraInhabitants=*/0,
-                     /*bitwiseTakable=*/true);
+                     /*borrowability=*/BitwiseBorrowability::TakableAndBorrowable,
+                     /*addressableForDependencies=*/false);
 
     for (auto Field : Fields)
-      builder.addField(Field.Name, Field.TR, ExternalTypeInfo);
+      builder.addField(Field.Name, Field.TR, ExternalTypeInfo,
+                       Field.Artificial);
     return builder.build();
   }
   case FieldDescriptorKind::Struct:
@@ -2770,12 +3145,25 @@ const RecordTypeInfo *TypeConverter::getClassInstanceTypeInfo(
   case FieldDescriptorKind::ObjCProtocol:
   case FieldDescriptorKind::ClassProtocol:
   case FieldDescriptorKind::Protocol:
+  case FieldDescriptorKind::COMProtocol:
     // Invalid field descriptor.
     setError("invalid field descriptor", TR);
     return nullptr;
   }
 
   swift_unreachable("Unhandled FieldDescriptorKind in switch.");
+}
+
+bool
+BorrowTypeInfo::readExtraInhabitantIndex(remote::MemoryReader &reader,
+                                         remote::RemoteAddress address,
+                                         int *index) const {
+  return RepresentationTI->readExtraInhabitantIndex(reader, address, index);
+}
+
+BitMask
+BorrowTypeInfo::getSpareBits(TypeConverter &TC, bool &hasAddrOnly) const {
+  return RepresentationTI->getSpareBits(TC, hasAddrOnly);
 }
 
 } // namespace reflection

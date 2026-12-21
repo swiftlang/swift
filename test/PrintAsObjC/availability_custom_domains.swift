@@ -107,7 +107,7 @@ import Oceans
 
 #if FUNC
 
-// CHECK-FUNC: SWIFT_EXTERN void arctic_func(void) SWIFT_NOEXCEPT SWIFT_AVAILABILITY_DOMAIN(Arctic,0);
+// CHECK-FUNC: SWIFT_EXTERN void arctic_func(void) SWIFT_NOEXCEPT SWIFT_SYMBOL_USR("availability_custom_domains", "c:@F@arctic_func") SWIFT_AVAILABILITY_DOMAIN(Arctic,0);
 @available(Arctic)
 @_cdecl("arctic_func") func arcticFunc() { }
 

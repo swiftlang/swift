@@ -24,6 +24,7 @@ echo set SKIP_UPDATE_CHECKOUT=%SKIP_UPDATE_CHECKOUT%>> %TEMP%\call-build.cmd
 echo set REPO_SCHEME=%REPO_SCHEME%>> %TEMP%\call-build.cmd
 echo set WINDOWS_SDKS=%WINDOWS_SDKS%>> %TEMP%\call-build.cmd
 echo set HOST_ARCH_NAME=%HOST_ARCH_NAME%>> %TEMP%\call-build.cmd
+echo set USE_BUILD_PS1=%USE_BUILD_PS1%>> %TEMP%\call-build.cmd
 echo "%~f0">> %TEMP%\call-build.cmd
 start /i /b /wait cmd.exe /env=default /c "%TEMP%\call-build.cmd"
 set ec=%errorlevel%
@@ -64,7 +65,9 @@ set NINJA_STATUS=[%%f/%%t][%%p][%%es]
 :: Build the -Test argument, if any, by subtracting skipped tests
 set TestsList=lld,lldb,lldb-swift,swift,dispatch,foundation,xctest,swift-format,sourcekit-lsp
 set "TestArg="
-set "Skip=,%SKIP_TESTS%,"
+:: Strip stray double quotes from SKIP_TESTS so the substring match below still works.
+set "SkipTests=%SKIP_TESTS:"=%"
+set "Skip=,%SkipTests%,"
 for %%I in (%TestsList%) do (
   if "!Skip:,%%I,=!" == "!Skip!" (
       set "TestArg=!TestArg!%%I,"
@@ -73,8 +76,12 @@ for %%I in (%TestsList%) do (
 set "TestArg=-Test !TestArg!"
 
 :: Build the packaging arguments (skipped for normal PRs and an added stage for toolchain PRs)
-set "PackagingArg=-SkipPackaging"
-if not "%INCLUDE_PACKAGING%"=="" set "PackagingArg=-Stage %PackageRoot%"
+set "PackagingArg="
+if not "%INCLUDE_PACKAGING%"=="" set "PackagingArg=-Package -Stage %PackageRoot%"
+
+:: The SBoM is only published with the installer.
+set "SBoMArg="
+if not "%INCLUDE_PACKAGING%"=="" set "SBoMArg=-IncludeSBoM"
 
 :: Build the arguments related to Windows SDK builds
 set "WindowsSDKArgs=-Windows"
@@ -85,19 +92,41 @@ if not "%WINDOWS_SDKS%"=="" set "WindowsSDKArgs=%WindowsSDKArgs% -WindowsSDKArch
 set "HostArchNameArg="
 if not "%HOST_ARCH_NAME%"=="" set "HostArchNameArg=-HostArchName %HOST_ARCH_NAME%"
 
+:: Build the -DebugInfo argument, if any.
+set "DebugInfoArg="
+if not "%DEBUG_INFO%"=="" set "DebugInfoArg=-DebugInfo"
+
 call :CloneRepositories || (exit /b 1)
 
+:: CI builds with windows-build\BuildMulti.ps1, which takes the arguments of
+:: build.ps1. Set USE_BUILD_PS1 to build with build.ps1 instead.
+set "BuildScript=%~dp0windows-build\BuildMulti.ps1"
+if defined USE_BUILD_PS1 set "BuildScript=%~dp0build.ps1"
+
 :: We only have write access to BuildRoot, so use that as the image root.
-powershell.exe -ExecutionPolicy RemoteSigned -File %~dp0build.ps1 ^
+powershell.exe -ExecutionPolicy RemoteSigned -File %BuildScript% ^
   %HostArchNameArg% ^
   -SourceCache %SourceRoot% ^
   -BinaryCache %BuildRoot% ^
-  -ImageRoot %BuildRoot% ^
+  -ArtifactCache %BuildRoot%\ArtifactCache ^
+  -BuildRoot %BuildRoot% ^
+  -ObjectStore %BuildRoot%\ObjectStore ^
   %WindowsSDKArgs% ^
   %PackagingArg% ^
   %TestArg% ^
-  -IncludeSBoM ^
-  -Summary || (exit /b 1)
+  %SBoMArg% ^
+  %DebugInfoArg% ^
+  -Summary ^
+  -Trace || (exit /b 1)
+
+:: Publish PDBs into a Microsoft-compatible symbol store and zip it so that
+:: CI can upload the archive to the Swift debug-symbols server.
+if not "%DEBUG_INFO%"=="" (
+  powershell.exe -ExecutionPolicy RemoteSigned -File %~dp0CreateSymStore.ps1 ^
+    -Search "%BuildRoot%\bin" ^
+    -SymbolStore "%BuildRoot%\symstore" ^
+    -Destination "%PackageRoot%\swift-windows-symbols.zip" || (exit /b 1)
+)
 
 :: Clean up the module cache
 rd /s /q %LocalAppData%\clang\ModuleCache
@@ -125,7 +154,7 @@ set "args=%args% --skip-repository ninja"
 set "args=%args% --skip-repository swift-integration-tests"
 set "args=%args% --skip-repository swift-stress-tester"
 
-call "%SourceRoot%\swift\utils\update-checkout.cmd" %args% --clone --skip-history --reset-to-remote --github-comment "%ghprbCommentBody%"
+call "%SourceRoot%\swift\utils\update-checkout.cmd" %args% --clone --skip-history --reset-to-remote --github-comment "!ghprbCommentBody!"
 
 goto :eof
 endlocal

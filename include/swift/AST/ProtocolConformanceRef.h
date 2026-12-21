@@ -42,7 +42,7 @@ public:
   static inline swift::AbstractConformance *getFromVoidPointer(void *ptr) {
     return (swift::AbstractConformance *)ptr;
   }
-  enum { NumLowBitsAvailable = swift::TypeAlignInBits };
+  enum { NumLowBitsAvailable = swift::ConformanceAlignInBits };
 };
 }
 
@@ -53,6 +53,7 @@ class ConcreteDeclRef;
 class PackConformance;
 class ProtocolConformance;
 class Requirement;
+class AvailabilityRestriction;
 enum class EffectKind : uint8_t;
 
 /// A ProtocolConformanceRef is a handle to a protocol conformance which
@@ -110,6 +111,10 @@ public:
   /// legitimate conformance doesn't exist.
   static ProtocolConformanceRef forMissingOrInvalid(
       Type type, ProtocolDecl *proto);
+
+  /// Whether conformances to the given protocol can be "missing" rather than
+  /// invalid when a legitimate conformance doesn't exist.
+  static bool canBeMissing(ProtocolDecl *proto);
 
   bool isInvalid() const;
 
@@ -217,7 +222,7 @@ public:
 
   SWIFT_DEBUG_DUMP;
   void dump(llvm::raw_ostream &out, unsigned indent = 0,
-            bool details = true) const;
+            bool details = true) const LLVM_ATTRIBUTE_USED;
 
   void print(llvm::raw_ostream &out) const;
 
@@ -273,6 +278,15 @@ public:
   }
   static inline swift::ProtocolConformanceRef getFromVoidPointer(void *ptr) {
     return swift::ProtocolConformanceRef::getFromOpaqueValue(ptr);
+  }
+};
+
+template<> struct DenseMapInfo<swift::ProtocolConformanceRef> {
+  static unsigned getHashValue(swift::ProtocolConformanceRef Val) {
+    return hash_value(Val);
+  }
+  static bool isEqual(swift::ProtocolConformanceRef LHS, swift::ProtocolConformanceRef RHS) {
+    return LHS == RHS;
   }
 };
 

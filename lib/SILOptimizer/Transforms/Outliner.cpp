@@ -16,9 +16,7 @@
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/ProtocolConformance.h"
 #include "swift/AST/Types.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Demangling/Demangler.h"
-#include "swift/Demangling/ManglingMacros.h"
 #include "swift/SIL/ApplySite.h"
 #include "swift/SIL/BasicBlockDatastructures.h"
 #include "swift/SIL/BasicBlockUtils.h"
@@ -337,9 +335,9 @@ BridgedProperty::outline(SILModule &M) {
   auto name = M.allocateCopy(nameTmp);
 
   auto *Fun = FuncBuilder.getOrCreateFunction(
-      ObjCMethod->getLoc(), name, SILLinkage::Shared, FunctionType, IsNotBare,
-      IsNotTransparent, IsSerialized, IsNotDynamic, IsNotDistributed,
-      IsNotRuntimeAccessible);
+      ObjCMethod->getLoc(), name, SILLinkage::Shared, FunctionType,
+      ActorIsolation::forUnspecified(), IsNotBare, IsNotTransparent,
+      IsSerialized, IsNotDynamic, IsNotDistributed, IsNotRuntimeAccessible);
   bool NeedsDefinition = Fun->empty();
 
   if (Release) {
@@ -757,8 +755,7 @@ public:
       : BridgeFun(nullptr), BridgeCall(nullptr), OptionalResult(nullptr),
         ReleaseAfterBridge(nullptr), ReleaseArgAfterCall(nullptr), Idx(0) {}
 
-  static BridgedArgument match(unsigned ArgIdx, SILValue Arg, ApplyInst *AI,
-                               DeadEndBlocks *deBlocks);
+  static BridgedArgument match(unsigned ArgIdx, SILValue Arg, ApplyInst *AI);
 
   operator bool() const { return BridgeFun != nullptr; }
   SILValue bridgedValue() { return BridgedValue; }
@@ -826,8 +823,7 @@ static SILInstruction *findReleaseOf(SILValue releasedValue,
   return nullptr;
 }
 
-BridgedArgument BridgedArgument::match(unsigned ArgIdx, SILValue Arg,
-                                       ApplyInst *AI, DeadEndBlocks *deBlocks) {
+BridgedArgument BridgedArgument::match(unsigned ArgIdx, SILValue Arg, ApplyInst *AI) {
   // Match
   // %15 = function_ref @$SSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF
   // %16 = apply %15(%14) : $@convention(method) (@guaranteed String) -> @owned NSString
@@ -916,7 +912,7 @@ BridgedArgument BridgedArgument::match(unsigned ArgIdx, SILValue Arg,
 
   if (hasOwnership && !BridgedValueRelease) {
     SmallVector<Operand *> newUses{&AI->getOperandRef(ArgIdx)};
-    if (!areUsesWithinValueLifetime(BridgedValue, newUses, deBlocks)) {
+    if (!areUsesWithinValueLifetime(BridgedValue, newUses)) {
       return BridgedArgument();
     }
   }
@@ -1074,9 +1070,9 @@ ObjCMethodCall::outline(SILModule &M) {
   auto name = M.allocateCopy(nameTmp);
 
   auto *Fun = FuncBuilder.getOrCreateFunction(
-      ObjCMethod->getLoc(), name, SILLinkage::Shared, FunctionType, IsNotBare,
-      IsNotTransparent, IsSerialized, IsNotDynamic, IsNotDistributed,
-      IsNotRuntimeAccessible);
+      ObjCMethod->getLoc(), name, SILLinkage::Shared, FunctionType,
+      ActorIsolation::forUnspecified(), IsNotBare, IsNotTransparent,
+      IsSerialized, IsNotDynamic, IsNotDistributed, IsNotRuntimeAccessible);
   bool NeedsDefinition = Fun->empty();
 
   // Call the outlined function.
@@ -1220,7 +1216,7 @@ bool ObjCMethodCall::matchInstSequence(SILBasicBlock::iterator I) {
       continue;
 
     auto BridgedArg =
-        BridgedArgument::match(CurIdx, Param.get(), BridgedCall, deBlocks);
+        BridgedArgument::match(CurIdx, Param.get(), BridgedCall);
     if (!BridgedArg)
       continue;
 
@@ -1435,6 +1431,9 @@ public:
 
     if (Changed) {
       invalidateAnalysis(SILAnalysis::InvalidationKind::FunctionBody);
+      // We know that this pass does not create infinite loops even if it
+      // deletes basic blocks.
+      Fun->setNeedBreakInfiniteLoops(false);
     }
   }
 };

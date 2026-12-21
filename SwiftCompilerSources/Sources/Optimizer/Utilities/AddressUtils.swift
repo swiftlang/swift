@@ -39,7 +39,8 @@ protocol AddressUseVisitor {
   mutating func projectedAddressUse(of operand: Operand, into value: Value)
     -> WalkResult
 
-  /// An access scope: begin_access, begin_apply, load_borrow.
+  /// An access scope: begin_access, begin_apply, load_borrow, store_borrow, or the address self of a borrow accessor
+  /// with a guaranteed result.
   mutating func scopedAddressUse(of operand: Operand) -> WalkResult
 
   /// end_access, end_apply, abort_apply, end_borrow.
@@ -74,7 +75,8 @@ protocol AddressUseVisitor {
   mutating func dependentAddressUse(of operand: Operand, dependentValue value: Value) -> WalkResult
 
   /// A dependent `address` whose lifetime depends on the in-memory value at `address`.
-  /// e.g. `mark_dependence_addr %address on %operand`
+  /// e.g. `mark_dependence_addr %address on %operand`, or the address result of a borrow or mutate accessor with an
+  /// address self `%operand`.
   mutating func dependentAddressUse(of operand: Operand, dependentAddress address: Value) -> WalkResult
 
   /// A pointer escape may propagate the address beyond the current instruction.
@@ -101,6 +103,14 @@ extension AddressUseVisitor {
     case let pai as PartialApplyInst where !pai.mayEscape:
       return dependentAddressUse(of: operand, dependentValue: pai)
 
+    case let iba as InitBorrowAddrInst where iba.borrow == operand.value:
+      // Initialize the Builtin.Borrow with operand.
+      return leafAddressUse(of: operand)
+
+    case let iba as InitBorrowAddrInst where iba.referent == operand.value:
+      // Store a new Builtin.Borrow value that depends on 'referent'.
+      return dependentAddressUse(of: operand, dependentAddress: iba.borrow)
+
     case let pai as PartialApplyInst where pai.mayEscape:
       return escapingAddressUse(of: operand)
 
@@ -108,18 +118,30 @@ extension AddressUseVisitor {
       return escapingAddressUse(of: operand)
 
     case is StructElementAddrInst, is TupleElementAddrInst,
-         is IndexAddrInst, is TailAddrInst, is TuplePackElementAddrInst, 
-         is InitEnumDataAddrInst, is UncheckedTakeEnumDataAddrInst,
+         is IndexAddrInst, is TailAddrInst, is TuplePackElementAddrInst, is VectorBaseAddrInst,
+         is InitEnumDataAddrInst,
          is InitExistentialAddrInst, is OpenExistentialAddrInst,
          is ProjectBlockStorageInst, is UncheckedAddrCastInst,
          is MarkUninitializedInst, is DropDeinitInst,
          is CopyableToMoveOnlyWrapperAddrInst,
          is MoveOnlyWrapperToCopyableAddrInst,
+         is DereferenceBorrowAddrInst,
          is MarkUnresolvedNonCopyableValueInst:
       let svi = operand.instruction as! SingleValueInstruction
       return projectedAddressUse(of: operand, into: svi)
 
+    case let ueda as UncheckedEnumDataAddrInstBase where ueda.enum == operand.value:
+      return projectedAddressUse(of: operand, into: ueda)
+
     case let apply as FullApplySite:
+      if let apply = apply as? ApplyInst {
+        if let selfAddress = apply.selfAddressOfGuaranteedBorrowAccessorResult, selfAddress == operand.value {
+          return scopedAddressUse(of: operand)
+        }
+        if let selfAddress = apply.selfAddressOfBorrowMutateAccessorAddressResult, selfAddress == operand.value {
+          return dependentAddressUse(of: operand, dependentAddress: apply)
+        }
+      }
       return appliedAddressUse(of: operand, by: apply)
 
     case is SwitchEnumAddrInst, is CheckedCastAddrBranchInst,
@@ -144,7 +166,7 @@ extension AddressUseVisitor {
     // returned address should be structurally used as if it were a projected
     // use in the caller, even though there is no code here in the callee to
     // formally end the access.
-         is ReturnInst:
+         is ReturnInst, is ReturnBorrowInst:
       return yieldedAddressUse(of: operand)
 
     case let sdai as SourceDestAddrInstruction
@@ -159,8 +181,9 @@ extension AddressUseVisitor {
       switch builtin.id {
       // Builtins that cannot load a nontrivial value.
       case .TSanInoutAccess, .ResumeThrowingContinuationReturning,
-           .ResumeNonThrowingContinuationReturning, .GenericAdd,
-           .GenericFAdd, .GenericAnd, .GenericAShr, .GenericLShr, .GenericOr,
+           .ResumeNonThrowingContinuationReturning, .GetSplitContinuationAddr,
+           .InitializeContinuationResult, .InitializeContinuationUnboxedError,
+           .GenericAdd, .GenericFAdd, .GenericAnd, .GenericAShr, .GenericLShr, .GenericOr,
            .GenericFDiv, .GenericMul, .GenericFMul, .GenericSDiv,
            .GenericExactSDiv, .GenericShl, .GenericSRem, .GenericSub,
            .GenericFSub, .GenericUDiv, .GenericExactUDiv, .GenericURem,
@@ -243,7 +266,7 @@ extension AccessBase {
     // allows clients to ignore access scopes for the purpose of reaching definitions and lifetimes.
     case argument(FunctionArgument)
     // A yielded @in argument.
-    case yield(MultipleValueInstructionResult)
+    case yield(YieldedAddress)
     // A local variable or @out argument that is assigned once.
     // 'initialAddress' is the first point at which address may be used. Typically the allocation.
     case store(initializingStore: Instruction, initialAddress: Value)
@@ -254,7 +277,7 @@ extension AccessBase {
       case let .argument(arg):
         address = arg
       case let .yield(result):
-        address = result
+        address = result.value
       case let .store(_, initialAddress):
         address = initialAddress
       }
@@ -553,23 +576,27 @@ enum AddressOwnershipLiveRange : CustomStringConvertible {
         return nil
       }
     case let .yield(result):
-      let apply = result.parentInstruction as! BeginApplyInst
-      switch apply.convention(of: result) {
+      switch result.convention {
       case .indirectInGuaranteed:
         var range = InstructionRange(for: address, context)
-        _ = BorrowingInstruction(apply)!.visitScopeEndingOperands(context) {
+        _ = BorrowingInstruction(result.coroutine)!.visitScopeEndingOperands(context) {
           range.insert($0.instruction)
           return .continueWalk
         }
-        return .local(result, range)
+        return .local(result.value, range)
       case .indirectIn, .indirectInout, .indirectInoutAliasable:
-        return computeLocalLiveRange(allocation: result, begin: begin, localReachabilityCache, context)
+        return computeLocalLiveRange(allocation: result.value, begin: begin, localReachabilityCache, context)
       default:
         return nil
       }
+    case .valueToAddress(let vta):
+      if let arg = vta.operand.value as? FunctionArgument, arg.convention.isGuaranteed {
+        return .liveOut(arg)
+      }
+      return computeValueLiveRange(of: vta.operand.value, context)
     case .storeBorrow(let sb):
       return computeValueLiveRange(of: sb.source, context)
-    case .pointer, .index, .unidentified:
+    case .pointer, .borrowMutateAccessor, .index, .unidentified:
       return nil
     }
   }

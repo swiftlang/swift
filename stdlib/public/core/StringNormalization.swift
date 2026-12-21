@@ -2,7 +2,7 @@
 //
 // This source file is part of the Swift.org open source project
 //
-// Copyright (c) 2014 - 2018 Apple Inc. and the Swift project authors
+// Copyright (c) 2014 - 2026 Apple Inc. and the Swift project authors
 // Licensed under Apache License v2.0 with Runtime Library Exception
 //
 // See https://swift.org/LICENSE.txt for license information
@@ -72,12 +72,50 @@ internal func _isScalarNFCQC(
 }
 
 extension _StringGutsSlice {
-  internal func _withNFCCodeUnits(_ f: (UInt8) throws -> Void) rethrows {
+  /// Calls `f` with each byte of a fast-UTF8 string.
+  ///
+  /// This is kept out of line on purpose: for a small string, `withFastUTF8`
+  /// copies the string to the stack and hands out a pointer to that copy, which
+  /// makes the compiler add stack protection to whatever function it is inlined
+  /// into. In `_withNFCCodeUnits` that would put a stack-protector canary on
+  /// every call, including the early returns.
+  @inline(never)
+  internal func _withFastUTF8Bytes<E: Error>(
+    _ f: (UInt8) throws(E) -> Void
+  ) throws(E) {
+    try unsafe withFastUTF8 { buffer throws(E) in
+      for unsafe byte in unsafe buffer {
+        try f(byte)
+      }
+    }
+  }
+
+  internal func _withNFCCodeUnitsByScalar<E: Error>(
+    _ f: (UInt8) throws(E) -> Void
+  ) throws(E) {
+    for scalar in String(_guts)[range].unicodeScalars._internalNFC {
+      try scalar.withUTF8CodeUnits { buffer throws(E) in
+        for unsafe byte in unsafe buffer {
+          try f(byte)
+        }
+      }
+    }
+  }
+
+  internal func _withNFCCodeUnits<E: Error>(
+    _ f: (UInt8) throws(E) -> Void
+  ) throws(E) {
     let substring = String(_guts)[range]
     // Fast path: If we're already NFC (or ASCII), then we don't need to do
     // anything at all.
     if _fastPath(_guts.isNFC) {
-      try substring.utf8.forEach(f)
+      if _guts.isFastUTF8 {
+        try _withFastUTF8Bytes(f)
+      } else {
+        for byte in substring.utf8 {
+          try f(byte)
+        }
+      }
       return
     }
 
@@ -90,8 +128,8 @@ extension _StringGutsSlice {
       // Because we have access to the fastUTF8, we can go through that instead
       // of accessing the UTF8 view on String.
       if isNFCQC {
-        try unsafe withFastUTF8 {
-          for unsafe byte in unsafe $0 {
+        try unsafe withFastUTF8 { buffer throws(E) in
+          for unsafe byte in unsafe buffer {
             try f(byte)
           }
         }
@@ -115,15 +153,13 @@ extension _StringGutsSlice {
       }
     }
 
-    for scalar in substring.unicodeScalars._internalNFC {
-      try scalar.withUTF8CodeUnits {
-        for unsafe byte in unsafe $0 {
-          try f(byte)
-        }
-      }
-    }
+    try _withNFCCodeUnitsByScalar(f)
   }
 
+  // Kept out of line for the same reason as `_withFastUTF8Bytes`: inlined into
+  // `_withNFCCodeUnits`, its small-string stack copy would add a stack protector
+  // to every call of that function.
+  @inline(never)
   internal func _fastNFCCheck(_ isNFCQC: inout Bool, _ prevCCC: inout UInt8) {
     unsafe withFastUTF8 { utf8 in
       isNFCQC = unsafe _nfcQuickCheck(utf8, prevCCC: &prevCCC)

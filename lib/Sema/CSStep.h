@@ -19,16 +19,17 @@
 #define SWIFT_SEMA_CSSTEP_H
 
 #include "swift/AST/Types.h"
+#include "swift/Sema/BindingProducer.h"
 #include "swift/Sema/Constraint.h"
 #include "swift/Sema/ConstraintGraph.h"
 #include "swift/Sema/ConstraintSystem.h"
-#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/SaveAndRestore.h"
 #include "llvm/Support/raw_ostream.h"
 #include <memory>
 #include <optional>
+#include "llvm/ADT/ArrayRef.h"
 
 using namespace llvm;
 
@@ -455,11 +456,15 @@ public:
       return done(/*isSuccess=*/false);
 
     while (auto choice = Producer()) {
-      if (shouldSkip(*choice))
-        continue;
-
+      // Note: we must check if we need to stop before we check if we need to
+      // skip, because shouldStopAt() needs to consider every index. Otherwise,
+      // if the first element of a partition is skipped, we don't stop, even if
+      // we could.
       if (shouldStopAt(*choice))
         break;
+
+      if (shouldSkip(*choice))
+        continue;
 
       if (CS.isDebugMode()) {
         auto &log = getDebugLogger();
@@ -559,19 +564,7 @@ public:
 protected:
   bool attempt(const TypeVariableBinding &choice) override;
 
-  bool shouldSkip(const TypeVariableBinding &choice) const override {
-    // Let's always attempt types inferred from "defaultable" constraints
-    // in diagnostic mode. This allows the solver to attempt i.e. `Any`
-    // for collection literals and produce better diagnostics for for-in
-    // statements like `for (x, y, z) in [] { ... }` when pattern type
-    // could not be inferred.
-    if (CS.shouldAttemptFixes())
-      return false;
-
-    // If this is a defaultable binding and we have found solutions,
-    // don't explore the default binding.
-    return AnySolved && choice.isDefaultable();
-  }
+  bool shouldSkip(const TypeVariableBinding &choice) const override;
 
   /// Check whether attempting type variable binding choices should
   /// be stopped, because optimal solution has already been found.
@@ -613,7 +606,7 @@ class DisjunctionStep final : public BindingStep<DisjunctionChoiceProducer> {
 public:
   DisjunctionStep(
       ConstraintSystem &cs,
-      std::pair<Constraint *, llvm::TinyPtrVector<Constraint *>> &disjunction,
+      std::pair<Constraint *, llvm::TinyPtrVector<Constraint *>> disjunction,
       SmallVectorImpl<Solution> &solutions)
       : DisjunctionStep(cs, disjunction.first, disjunction.second, solutions) {}
 
@@ -623,7 +616,6 @@ public:
       : BindingStep(cs, {cs, disjunction, favoredChoices}, solutions),
         Disjunction(disjunction) {
     assert(Disjunction->getKind() == ConstraintKind::Disjunction);
-    pruneOverloadSet(Disjunction);
     ++cs.solverState->NumDisjunctions;
   }
 
@@ -684,52 +676,6 @@ private:
   /// \return true if the choice has been accepted and system can be
   /// simplified further, false otherwise.
   bool attempt(const DisjunctionChoice &choice) override;
-
-  // Check if selected disjunction has a representative
-  // this might happen when there are multiple binary operators
-  // chained together. If so, disable choices which differ
-  // from currently selected representative.
-  void pruneOverloadSet(Constraint *disjunction) {
-    if (!CS.performanceHacksEnabled())
-      return;
-
-    auto *choice = disjunction->getNestedConstraints().front();
-    if (choice->getKind() != ConstraintKind::BindOverload)
-      return;
-
-    auto *typeVar = choice->getFirstType()->getAs<TypeVariableType>();
-    if (!typeVar)
-      return;
-
-    auto *repr = typeVar->getImpl().getRepresentative(nullptr);
-    if (!repr || repr == typeVar)
-      return;
-
-    for (auto overload : CS.getResolvedOverloads()) {
-      auto resolved = overload.second;
-      if (!resolved.boundType->isEqual(repr))
-        continue;
-
-      auto &representative = resolved.choice;
-      if (!representative.isDecl())
-        return;
-
-      // Disable all of the overload choices which are different from
-      // the one which is currently picked for representative.
-      for (auto *constraint : disjunction->getNestedConstraints()) {
-        if (constraint->isDisabled())
-          continue;
-
-        auto choice = constraint->getOverloadChoice();
-        if (!choice.isDecl() || choice.getDecl() == representative.getDecl())
-          continue;
-
-        constraint->setDisabled();
-        DisabledChoices.push_back(constraint);
-      }
-      break;
-    }
-  };
 
   // Figure out which of the solutions has the smallest score.
   static std::optional<Score>
@@ -926,8 +872,13 @@ public:
     if (HadFailure)
       restoreBestScore();
 
-    if (OuterTimeRemaining)
-      CS.Timer.emplace(CS, *OuterTimeRemaining);
+    if (OuterTimeRemaining) {
+      const auto &opts = CS.getASTContext().TypeCheckerOpts;
+      CS.Timer.emplace(CS, *OuterTimeRemaining,
+                       opts.WarnLongExpressionTypeChecking,
+                       opts.WarnLongExpressionTypeCheckingScopes,
+                       opts.WarnLongExpressionTypeCheckingTrail);
+    }
   }
 
   StepResult resume(bool prevFailed) override;
@@ -981,6 +932,8 @@ private:
                      solutionScore.Data[SK_Fix]);
     CS.increaseScore(SK_Hole, Conjunction->getLocator(),
                      solutionScore.Data[SK_Hole]);
+    CS.increaseScore(SK_Unavailable, Conjunction->getLocator(),
+                     solutionScore.Data[SK_Unavailable]);
   }
 
   void restoreBestScore() const { CS.solverState->BestScore = BestScore; }

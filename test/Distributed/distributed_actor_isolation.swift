@@ -20,7 +20,11 @@ actor LocalActor_1 {
   var mutable: String = ""
 
   distributed func nope() {
-    // expected-error@-1{{'distributed' method can only be declared within 'distributed actor'}}
+    // expected-error@-1{{distributed method can only be declared in 'DistributedActor' type}}
+  }
+
+  distributed var nein: Int {
+    12 // expected-error@-1{{distributed computed property can only be declared in 'DistributedActor' type}}
   }
 }
 
@@ -262,3 +266,68 @@ extension Greeting where SerializationRequirement == Codable {
 func isolated_generic_ok<T: DistributedActor>(_ t: isolated T) {}
 
 func isolated_existential_ok(_ t: isolated any DistributedActor) {}
+
+// ==== -----------------------------------------------------------------------
+// MARK: 'distributed' declarations outside of any type context
+
+// A 'distributed func' or 'distributed var' at file scope has no enclosing
+// type at all, so there is no 'Self' to check against; make sure we diagnose
+// rather than crash
+distributed func topLevelDistributedFunc() {}
+// expected-error@-1{{distributed method can only be declared in 'DistributedActor' type}}
+
+distributed var topLevelDistributedVar: Int { 0 }
+// expected-error@-1{{distributed computed property can only be declared in 'DistributedActor' type}}
+
+func enclosingFunc() {
+  distributed func nestedDistributedFunc() {}
+  // expected-error@-1{{distributed method can only be declared in 'DistributedActor' type}}
+
+  distributed var nestedDistributedVar: Int { 0 }
+  // expected-error@-1{{distributed computed property can only be declared in 'DistributedActor' type}}
+  _ = nestedDistributedVar
+}
+
+// ==== -----------------------------------------------------------------------
+// MARK: 'distributed' declarations not isolated to their actor
+
+// A distributed function or computed property must be isolated to its
+// distributed actor; with any other isolation a call on a potentially remote
+// actor would not go through the distributed thunk.
+
+@globalActor actor CustomGlobalActor {
+  static let shared = CustomGlobalActor()
+}
+
+protocol GlobalActorDistributedRequirement: DistributedActor {
+  @MainActor distributed func requirement() async
+  // expected-error@-1{{distributed instance method 'requirement()' cannot be isolated to global actor 'MainActor'}}{{3-14=}}
+}
+
+distributed actor GlobalActorIsolatedMembers {
+  @MainActor distributed func mainActorFunc() async {}
+  // expected-error@-1{{distributed instance method 'mainActorFunc()' cannot be isolated to global actor 'MainActor'}}{{3-14=}}
+
+  @CustomGlobalActor distributed func customGlobalActorFunc() {}
+  // expected-error@-1{{distributed instance method 'customGlobalActorFunc()' cannot be isolated to global actor 'CustomGlobalActor'}}{{3-22=}}
+
+  @MainActor distributed var mainActorVar: Int { 0 }
+  // expected-error@-1{{distributed property 'mainActorVar' cannot be isolated to global actor 'MainActor'}}{{3-14=}}
+
+  @MainActor func mainActorNotDistributed() {} // ok
+}
+
+@MainActor extension GlobalActorIsolatedMembers { // expected-note{{isolation inherited from this extension}}
+  distributed func inferredMainActorFunc() async {}
+  // expected-error@-1{{distributed instance method 'inferredMainActorFunc()' cannot be isolated to global actor 'MainActor'}}
+}
+
+distributed actor NonisolatedMembers {
+  nonisolated distributed var nonisolatedVar: Int { 0 }
+  // expected-error@-1{{distributed property 'nonisolatedVar' cannot be 'nonisolated'}}
+}
+
+// A distributed member does not inherit 'nonisolated' from its extension.
+nonisolated extension NonisolatedMembers {
+  distributed var inferredNonisolatedVar: Int { 0 }
+}
