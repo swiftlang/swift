@@ -3,6 +3,10 @@
 // RUN: %target-swift-frontend -emit-ir %s -parse-as-library -DNO_ERRORS -Onone | %FileCheck %s
 // RUN: %target-swift-frontend -emit-ir %s -parse-as-library -DNO_ERRORS -O | %FileCheck %s
 
+// Constant initialization of cells relies on the serialized body of Cell.init
+// being optimized, which is not the case with a debug stdlib.
+// REQUIRES: optimized_stdlib
+
 // Cells may be mutated outside of Swift, so even a `let` is emitted as a
 // writable global rather than a constant.
 
