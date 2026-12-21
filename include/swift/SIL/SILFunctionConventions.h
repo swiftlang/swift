@@ -777,8 +777,8 @@ inline bool SILAddressConventions::isIndirectSILResult(SILResultInfo result,
                                                       bool loweredAddresses) {
   switch (result.getConvention()) {
   case ResultConvention::Indirect:
-    return (loweredAddresses ||
-            result.getInterfaceType()->isOpenedExistentialWithError());
+    // Without lowered addresses, an indirect result is a direct value.
+    return loweredAddresses;
   case ResultConvention::Pack:
     return true;
   case ResultConvention::Owned:
