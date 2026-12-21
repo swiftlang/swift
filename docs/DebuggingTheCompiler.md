@@ -73,6 +73,10 @@ with a command line, which comes from a crash trace or a build log.
 The script `split-cmdline` in `utils/dev-scripts` splits a command line
 into multiple lines. This is helpful to understand and edit long command lines.
 
+If a bug involves an imported module, you can
+[compile a small multi-module example with swiftc](HowToGuides/MultiModuleCompilation.md)
+to reproduce it outside the original project.
+
 ## Printing the Intermediate Representations
 
 The most important thing when debugging the compiler is to examine the IR.
