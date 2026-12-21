@@ -1282,7 +1282,7 @@ static bool checkExpressionMacroDefaultValueRestrictions(ParamDecl *param) {
 static void checkDefaultArguments(ParameterList *params) {
   // Force the default values in case they produce diagnostics.
   for (auto *param : *params) {
-    (void)param->getTypeCheckedDefaultExpr();
+    auto *initExpr = param->getTypeCheckedDefaultExpr();
 
     // Force captures since this can emit diagnostics.
     (void)param->getDefaultArgumentCaptureInfo();
@@ -1290,6 +1290,14 @@ static void checkDefaultArguments(ParameterList *params) {
     // If the default argument has isolation, it must match the
     // isolation of the decl context.
     (void)param->getInitializerIsolation();
+
+    // Effects checking requires actor isolation to be computed first.
+    if (!initExpr || isa<ErrorExpr>(initExpr) ||
+        param->getDefaultArgumentKind() == DefaultArgumentKind::ExpressionMacro)
+      continue;
+
+    if (auto *dc = param->getDefaultArgumentInitContext())
+      TypeChecker::checkInitializerEffects(dc, initExpr);
   }
 }
 
@@ -1369,7 +1377,6 @@ Expr *DefaultArgumentExprRequest::evaluate(Evaluator &evaluator,
   // Walk the checked initializer and contextualize any closures
   // we saw there.
   TypeChecker::contextualizeExpr(initExpr, dc);
-  TypeChecker::checkInitializerEffects(dc, initExpr);
 
   return initExpr;
 }
