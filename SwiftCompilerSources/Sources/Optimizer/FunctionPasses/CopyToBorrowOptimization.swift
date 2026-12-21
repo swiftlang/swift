@@ -443,7 +443,15 @@ private func walkDownConstruction(ofOperand use: Operand,
   guard use.endsLifetime else {
     return use.canAccept(ownership: .guaranteed)
   }
-  guard use.instruction.operands.allSatisfy({ $0 == use || $0.value.ownership == .none }) else {
+  // All other operands must be trivial (or addresses, like the destination of a store). It's not
+  // sufficient to check for `ownership == .none`, because a value of a non-trivial type can have no
+  // ownership, e.g. an `enum` of a payload-less case of a non-trivial enum. Such a value would end up
+  // as a non-trivial field of the split store.
+  let function = use.instruction.parentFunction
+  guard use.instruction.operands.allSatisfy({
+          $0 == use || $0.value.type.isAddress || $0.value.type.isTrivial(in: function)
+        })
+  else {
     return false
   }
   switch use.instruction {
