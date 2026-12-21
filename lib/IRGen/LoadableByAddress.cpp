@@ -640,8 +640,10 @@ struct StructLoweringState {
   SmallVector<YieldInst *, 8> modYieldInsts;
   // All destroy_value instrs should be replaced with _addr version
   SmallVector<SILInstruction *, 16> destroyValueInstsToMod;
-  // All make_borrow instrs that should be converted to make_addr_borrow
-  SmallVector<MakeBorrowInst *, 16> makeBorrowInstsToMod;
+  // All make_borrow instructions to convert to make_addr_borrow.
+  // The initial visit and load rewriting can discover the same instruction,
+  // so each must be queued only once.
+  llvm::SmallSetVector<MakeBorrowInst *, 16> makeBorrowInstsToMod;
   // All dereference_borrow instrs that should be converted to dereference_addr_borrow
   SmallVector<DereferenceBorrowInst *, 16> dereferenceBorrowInstsToMod;
   // All debug uses.
@@ -1018,7 +1020,7 @@ void LargeValueVisitor::visitMakeBorrowInst(MakeBorrowInst *instr) {
   // IRGen will use the address representation.
   if (pass.isLargeLoadableType(pass.F->getLoweredFunctionType(),
                                operand->getType().getObjectType())) {
-    pass.makeBorrowInstsToMod.push_back(instr);
+    pass.makeBorrowInstsToMod.insert(instr);
     return;
   }
 }
@@ -1331,11 +1333,7 @@ void LoadableStorageAllocation::replaceLoadWithCopyAddr(
     }
     case SILInstructionKind::MakeBorrowInst: {
       auto *instToInsert = cast<MakeBorrowInst>(userIns);
-      if (std::find(pass.makeBorrowInstsToMod.begin(),
-                    pass.makeBorrowInstsToMod.end(),
-                    instToInsert) == pass.makeBorrowInstsToMod.end()) {
-        pass.makeBorrowInstsToMod.push_back(instToInsert);
-      }
+      pass.makeBorrowInstsToMod.insert(instToInsert);
       break;
     }
     case SILInstructionKind::DereferenceBorrowInst: {
@@ -1489,7 +1487,7 @@ void LoadableStorageAllocation::replaceLoadWithCopyAddrForModifiable(
     }
     case SILInstructionKind::MakeBorrowInst: {
       auto *instToInsert = cast<MakeBorrowInst>(userIns);
-      pass.makeBorrowInstsToMod.push_back(instToInsert);
+      pass.makeBorrowInstsToMod.insert(instToInsert);
       usesToMod.push_back(use);
       break;
     }

@@ -6,6 +6,7 @@
 
 public struct BigPod { var a, b, c, d, e: Int }
 public struct BigArc { var a, b, c, d, e: AnyObject }
+public struct Container { var field: BigPod }
 
 @_silgen_name("makeBigPod")
 func makeBigPod() -> BigPod
@@ -67,4 +68,12 @@ public func derefBigPod(_ borrow: Ref<BigPod>) -> BigPod {
 @available(macOS 26, iOS 26, watchOS 26, tvOS 26, visionOS 26, *)
 public func derefBigArc(_ borrow: Ref<BigArc>) -> BigArc {
 	return borrow.value
+}
+
+// Passing the same field by value and by Ref used to make LoadableByAddress
+// rewrite the borrow twice.
+@available(macOS 26, iOS 26, watchOS 26, tvOS 26, visionOS 26, *)
+public func passField(_ input: Container, to use: (BigPod, Ref<BigPod>) -> Void) {
+	let field = input.field
+	use(field, Ref(field))
 }
