@@ -206,7 +206,7 @@ class MD5 : Hash {
     // Append the len in bits at the end of the buffer.
     // initial_len>>29 == initial_len*8>>32, but avoids overflow.
     appendBytes(messageLength * 8, &data, dataLength)
-    appendBytes(messageLength>>29 * 8, &data, dataLength+4)
+    appendBytes(messageLength>>29, &data, dataLength+4)
     dataLength += 8
   }
 
