@@ -615,3 +615,20 @@ bb1(%yield : $Builtin.Int64, %token : @guaranteed $Builtin.SILToken, %alloc : $*
 bb2(%error : @owned $any Error):
   throw %error : $any Error
 }
+
+// CHECK-LABEL: sil [ossa] @dce_try_begin_apply_dead_end :
+// CHECK:       bb1({{%[0-9]+}} : $Builtin.Int64, [[TOKEN:%[0-9]+]] : @guaranteed $Builtin.SILToken, {{%[0-9]+}} : $*Builtin.SILToken):
+// CHECK-NEXT:    end_borrow [[TOKEN]]
+// CHECK-NEXT:    unreachable
+// CHECK-LABEL: } // end sil function 'dce_try_begin_apply_dead_end'
+sil [ossa] @dce_try_begin_apply_dead_end : $@convention(thin) () -> @error any Error {
+bb0:
+  try_begin_apply undef() : $@yield_once_2 @convention(thin) () -> (@yields Builtin.Int64, @error any Error), normal bb1, error bb2
+
+bb1(%yield : $Builtin.Int64, %token : @guaranteed $Builtin.SILToken, %alloc : $*Builtin.SILToken):
+  end_borrow %token : $Builtin.SILToken
+  unreachable
+
+bb2(%error : @owned $any Error):
+  throw %error : $any Error
+}

@@ -1623,3 +1623,36 @@ bb1(%2 : @guaranteed $NE, %3 : @guaranteed $Builtin.SILToken, %4 : $*Builtin.SIL
 bb2(%13 : @owned $any Error):
   throw %13
 }
+
+sil @throwing_array_modify : $@yield_once_2 @convention(thin) () -> (@yields @inout Array<Int>, @error any Error)
+sil @get_mutable_span_array : $@convention(thin) (@inout Array<Int>) -> @lifetime(borrow address_for_deps 0) @owned MutableSpan<Int>
+
+// CHECK-LABEL: sil hidden [ossa] @end_cow_try_begin_apply_inout_yield :
+// CHECK:       bb1([[YIELD:%[0-9]+]] : $*Array<Int>, [[TOKEN:%[0-9]+]] : @guaranteed $Builtin.SILToken, {{%[0-9]+}} : $*Builtin.SILToken):
+// CHECK:         dealloc_stack
+// CHECK-NEXT:    end_cow_mutation_addr [[YIELD]]
+// CHECK-NEXT:    {{%[0-9]+}} = end_apply [[TOKEN]] as $()
+// CHECK-LABEL: } // end sil function 'end_cow_try_begin_apply_inout_yield'
+sil hidden [ossa] @end_cow_try_begin_apply_inout_yield : $@convention(thin) () -> @error any Error {
+bb0:
+  %0 = function_ref @throwing_array_modify : $@yield_once_2 @convention(thin) () -> (@yields @inout Array<Int>, @error any Error)
+  try_begin_apply %0() : $@yield_once_2 @convention(thin) () -> (@yields @inout Array<Int>, @error any Error), normal bb1, error bb2
+
+bb1(%1 : $*Array<Int>, %2 : @guaranteed $Builtin.SILToken, %3 : $*Builtin.SILToken):
+  %4 = function_ref @get_mutable_span_array : $@convention(thin) (@inout Array<Int>) -> @lifetime(borrow address_for_deps 0) @owned MutableSpan<Int>
+  %5 = apply %4(%1) : $@convention(thin) (@inout Array<Int>) -> @lifetime(borrow address_for_deps 0) @owned MutableSpan<Int>
+  %6 = mark_dependence [unresolved] %5 on %1
+  %7 = alloc_stack $MutableSpan<Int>
+  store %6 to [init] %7
+  %9 = function_ref @use_span_int : $@convention(thin) (@inout MutableSpan<Int>) -> ()
+  %10 = apply %9(%7) : $@convention(thin) (@inout MutableSpan<Int>) -> ()
+  destroy_addr %7
+  dealloc_stack %7
+  %13 = end_apply %2 as $()
+  dealloc_stack %3
+  %15 = tuple ()
+  return %15
+
+bb2(%17 : @owned $any Error):
+  throw %17
+}
