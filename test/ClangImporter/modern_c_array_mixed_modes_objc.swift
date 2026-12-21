@@ -145,7 +145,7 @@ import CLib
 
 //--- src/LegacyExec.swift
 
-// RUN: %target-build-swift -emit-sil %t/src/LegacyExec.swift -g -o %t/fragile/LegacyExec.sil -I %t/include -I %t/fragile -module-cache-path %t/module-cache -swift-version 5 -target %target-has-inline-array-triple
+// RUN: %target-build-swift -emit-sil %t/src/LegacyExec.swift -g -Onone -o %t/fragile/LegacyExec.sil -I %t/include -I %t/fragile -module-cache-path %t/module-cache -swift-version 5 -target %target-has-inline-array-triple
 // RUN: %FileCheck --input-file %t/fragile/LegacyExec.sil --check-prefixes SIL,LEGACY %s
 // RUN: %target-build-swift -emit-executable %t/src/LegacyExec.swift %t/fragile/LegacyLib.o %t/fragile/ModernLib.o %t/fragile/Adopter.o -g -o %t/fragile/LegacyExec -I %t/include -I %t/fragile -module-cache-path %t/module-cache -swift-version 5 -target %target-has-inline-array-triple
 // RUN: %target-codesign %t/fragile/LegacyExec
@@ -182,7 +182,7 @@ print("Svc", asyncResult.pointee.0, asyncResult.pointee.1, asyncResult.pointee.2
 
 //--- src/ModernExec.swift
 
-// RUN: %target-build-swift -emit-sil %t/src/ModernExec.swift -g -o %t/fragile/ModernExec.sil -I %t/include -I %t/fragile -module-cache-path %t/module-cache -swift-version 5 -target %target-has-inline-array-triple -enable-experimental-feature ModernImportedCArrays
+// RUN: %target-build-swift -emit-sil %t/src/ModernExec.swift -g -Onone -o %t/fragile/ModernExec.sil -I %t/include -I %t/fragile -module-cache-path %t/module-cache -swift-version 5 -target %target-has-inline-array-triple -enable-experimental-feature ModernImportedCArrays
 // RUN: %FileCheck --input-file %t/fragile/ModernExec.sil --check-prefixes SIL,MODERN %s
 // RUN: %target-build-swift -emit-executable %t/src/ModernExec.swift %t/fragile/LegacyLib.o %t/fragile/ModernLib.o %t/fragile/Adopter.o -g -o %t/fragile/ModernExec -I %t/include -I %t/fragile -module-cache-path %t/module-cache -swift-version 5 -target %target-has-inline-array-triple -enable-experimental-feature ModernImportedCArrays
 // RUN: %target-codesign %t/fragile/ModernExec
