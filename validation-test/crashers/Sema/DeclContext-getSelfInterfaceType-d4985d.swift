@@ -1,6 +1,6 @@
 // {"kind":"typecheck","original":"05f65a05","signature":"swift::DeclContext::getSelfInterfaceType() const","signatureAssert":"Assertion failed: (isTypeContext()), function getSelfInterfaceType","signatureNext":"TypeChecker::checkReferencedGenericParams"}
-// The crash depends on the C++ parser's handling of this input, which ASTGen
-// handles differently. Expect it to fail, so that we notice if it crashes again.
+// The C++ parser marks only the accessors of a top-level subscript invalid, not the subscript;
+// ASTGen marks the subscript invalid, so its generic parameters are never checked.
 // XFAIL: parser_astgen
 // RUN: not --crash %target-swift-frontend -typecheck %s
 subscript(some a )  Double
