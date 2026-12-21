@@ -544,6 +544,13 @@ EXPERIMENTAL_FEATURE(SafeInteropWrappers, true)
 // behavior is already standard in the stabilized version.
 EXPERIMENTAL_FEATURE(SafeInteropWrappersNullAsEmptySpan, true)
 
+// Expose noescape span parameters without lifetime dependencies as
+// `Span<[Mutable]Cell<T>>` rather than `[inout Mutable]Span<T>` in safe
+// interop wrappers. C++ has no exclusivity, so C++ APIs are expected to handle
+// aliased arguments, and cells let Swift pass them. `restrict` parameters rule
+// out aliasing and keep `[inout Mutable]Span<T>`.
+EXPERIMENTAL_FEATURE(SafeInteropCellSpanParameters, true)
+
 // Enable @c @implementation on Swift functions that use safe types to
 // implement a C-declared function with __counted_by/__sized_by/noescape
 // annotations. The compiler synthesizes an @_AddSafeFFImplPeer peer macro

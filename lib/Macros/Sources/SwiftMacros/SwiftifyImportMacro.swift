@@ -91,7 +91,7 @@ struct CxxSpan: ParamInfo {
   var dependencies: [LifetimeDependence]
   var typeMappings: [String: String]
   var original: SyntaxProtocol
-  // Set by setCellSpanReturn.
+  // Set by setCellSpanReturn and setCellSpanParams.
   var cellSpan: Bool = false
 
   var description: String {
@@ -105,7 +105,8 @@ struct CxxSpan: ParamInfo {
     case .param(let i):
       return CxxSpanThunkBuilder(
         base: base, index: i - 1, funcDecl: funcDecl,
-        typeMappings: typeMappings, node: original, nonescaping: nonescaping)
+        typeMappings: typeMappings, node: original, nonescaping: nonescaping,
+        cellSpan: cellSpan)
     case .return:
       if dependencies.isEmpty {
         return base
@@ -138,7 +139,7 @@ struct CountedBy: ParamInfo {
   // `_Null_unspecified` (IUO) pointers, which always follow the
   // empty-Span convention.
   var nullableAsEmptySpan: Bool = false
-  // Set by setCellSpanReturn.
+  // Set by setCellSpanReturn and setCellSpanParams.
   var cellSpan: Bool = false
 
   var description: String {
@@ -163,7 +164,7 @@ struct CountedBy: ParamInfo {
         funcDecl: funcDecl,
         nonescaping: nonescaping, isSizedBy: sizedBy, isOrNull: isOrNull,
         nullableAsEmptySpan: nullableAsEmptySpan,
-        emitBoundCheck: emitBoundCheck)
+        emitBoundCheck: emitBoundCheck, cellSpan: cellSpan)
     case .return:
       return CountedOrSizedReturnPointerThunkBuilder(
         base: base, countExpr: count,
@@ -475,6 +476,21 @@ func getCellType(_ pointerType: TypeSyntax) -> TypeSyntax? {
   return getCellType(pointee: pointee, mutable: isMutablePointerType(pointerType))
 }
 
+// Rebinds `expr`, a pointer to the elements of a `Span<[Mutable]Cell<T>>`, to
+// `Unsafe[Mutable]Pointer<T>`. The cells have the same layout as `T`.
+func castCellPointer(
+  _ expr: ExprSyntax, pointee: TypeSyntax, mutable: Bool, optional: Bool
+) -> ExprSyntax {
+  let raw: ExprSyntax =
+    mutable ? "UnsafeMutableRawPointer(mutating: \(expr))" : "UnsafeRawPointer(\(expr))"
+  // Function types like `@convention(c) () -> Void` need parentheses before `.self`.
+  let pointee = pointee.trimmed
+  let metatypeBase: TypeSyntax =
+    pointee.is(IdentifierTypeSyntax.self) || pointee.is(MemberTypeSyntax.self)
+    ? pointee : "(\(pointee))"
+  return "\(raw)\(raw: optional ? "?" : "").assumingMemoryBound(to: \(metatypeBase).self)"
+}
+
 protocol BoundsCheckedThunkBuilder {
   func buildFunctionCall(_ pointerArgs: [Int: ExprSyntax]) throws -> ExprSyntax
   // `let <count> = ...` bindings that extract the length of a buffer to compare the rest to.
@@ -640,6 +656,8 @@ struct CxxSpanThunkBuilder: SpanBoundsThunkBuilder, ParamBoundsThunkBuilder {
   public let typeMappings: [String: String]
   public let node: SyntaxProtocol
   public let nonescaping: Bool
+  // Exposes the parameter as Span<[Mutable]Cell<T>> instead of [inout Mutable]Span<T>.
+  public let cellSpan: Bool
   let isSizedBy: Bool = false
   let isParameter: Bool = true
 
@@ -649,6 +667,16 @@ struct CxxSpanThunkBuilder: SpanBoundsThunkBuilder, ParamBoundsThunkBuilder {
     var types = argTypes
     types[index] = try newType
     return try base.buildFunctionSignature(types, returnType)
+  }
+
+  func buildSpanUnwraps() throws -> [CodeBlockItemSyntax.Item] {
+    var res = try base.buildSpanUnwraps()
+    if cellSpan {
+      res.append(CodeBlockItemSyntax.Item(try VariableDeclSyntax(
+        "let \(unwrappedName) = \(name).withUnsafeBufferPointer { unsafe $0 }")))
+      res.append(CodeBlockItemSyntax.Item(StmtSyntax("defer { _fixLifetime(\(name)) }")))
+    }
+    return res
   }
 
   func buildFunctionCall(_ pointerArgs: [Int: ExprSyntax]) throws -> ExprSyntax {
@@ -662,12 +690,20 @@ struct CxxSpanThunkBuilder: SpanBoundsThunkBuilder, ParamBoundsThunkBuilder {
       }
     assert(args[index] == nil)
 
-    let (_, isConst) = dropCxxQualifiers(try genericArg)
+    let (element, isConst) = dropCxxQualifiers(try genericArg)
+    if cellSpan {
+      // The span has been unwrapped by `buildSpanUnwraps`. Rebind the cells to their elements.
+      let start = castCellPointer(
+        "\(unwrappedName).baseAddress", pointee: element, mutable: !isConst, optional: true)
+      let buffer = isConst ? "UnsafeBufferPointer" : "UnsafeMutableBufferPointer"
+      args[index] = ExprSyntax(
+        "\(raw: castName)(\(raw: buffer)<\(element.trimmed)>(start: \(start), count: \(unwrappedName).count))")
+      return try base.buildFunctionCall(args)
+    }
     if isConst {
       args[index] = ExprSyntax("\(raw: castName)(\(raw: name))")
       return try base.buildFunctionCall(args)
     } else {
-      let unwrappedName = TokenSyntax("_\(name.withoutBackticks)Ptr")
       args[index] = ExprSyntax("\(raw: castName)(\(unwrappedName))")
       let call = try base.buildFunctionCall(args)
 
@@ -694,16 +730,6 @@ struct CxxSpanReturnThunkBuilder: SpanBoundsThunkBuilder {
 
   var oldType: TypeSyntax {
     return signature.returnClause!.type
-  }
-
-  var newType: TypeSyntax {
-    get throws {
-      guard cellSpan else {
-        return try defaultNewType
-      }
-      let (element, isConst) = dropCxxQualifiers(try genericArg)
-      return TypeSyntax("Span<\(getCellType(pointee: element, mutable: !isConst))>")
-    }
   }
 
   func buildFunctionSignature(_ argTypes: [Int: TypeSyntax?], _ returnType: TypeSyntax?) throws
@@ -847,6 +873,8 @@ protocol SpanBoundsThunkBuilder: BoundsThunkBuilder {
   var typeMappings: [String: String] { get }
   var node: SyntaxProtocol { get }
   var isParameter: Bool { get }
+  // Exposes the std::span as Span<[Mutable]Cell<T>> instead of [inout Mutable]Span<T>.
+  var cellSpan: Bool { get }
 }
 extension SpanBoundsThunkBuilder {
   var desugaredType: TypeSyntax {
@@ -885,14 +913,11 @@ extension SpanBoundsThunkBuilder {
   }
   var newType: TypeSyntax {
     get throws {
-      return try defaultNewType
-    }
-  }
-
-  // Lets a builder that overrides newType fall back to the default.
-  var defaultNewType: TypeSyntax {
-    get throws {
       let (strippedArg, isConst) = dropCxxQualifiers(try genericArg)
+      if cellSpan {
+        return replaceBaseType(
+          oldType, TypeSyntax("Span<\(getCellType(pointee: strippedArg, mutable: !isConst))>"))
+      }
       let mutablePrefix =
         if isConst {
           ""
@@ -917,6 +942,8 @@ protocol PointerBoundsThunkBuilder: BoundsThunkBuilder {
   var nullableAsEmptySpan: Bool { get }
   var generateSpan: Bool { get }
   var isParameter: Bool { get }
+  // Exposes the buffer as Span<[Mutable]Cell<T>> instead of [inout Mutable]Span<T>.
+  var cellSpan: Bool { get }
 }
 
 extension PointerBoundsThunkBuilder {
@@ -932,15 +959,26 @@ extension PointerBoundsThunkBuilder {
   var oldTypeIsAnyOptional: Bool { return oldType.is(OptionalTypeSyntax.self) ||
     oldType.is(ImplicitlyUnwrappedOptionalTypeSyntax.self) }
 
-  var newType: TypeSyntax {
+  // `T` in `Span<[Mutable]Cell<T>>`.
+  var cellElementType: TypeSyntax {
     get throws {
-      return try defaultNewType
+      assert(cellSpan && generateSpan && !isSizedBy)
+      guard let pointee = getPointeeType(oldType) else {
+        throw DiagnosticError(
+          "expected Unsafe[Mutable]Pointer<T> type for countedBy, got '\(oldType.trimmed)'",
+          node: oldType)
+      }
+      return pointee
     }
   }
 
-  // Lets a builder that overrides newType fall back to the default.
-  var defaultNewType: TypeSyntax {
+  var newType: TypeSyntax {
     get throws {
+      if cellSpan {
+        let cell = getCellType(pointee: try cellElementType, mutable: isMutablePointerType(oldType))
+        let span = TypeSyntax("Span<\(cell)>")
+        return nullable ? TypeSyntax("\(span)?") : span
+      }
       if !nullable, let optType = oldType.as(OptionalTypeSyntax.self) {
         return try transformType(optType.wrappedType, generateSpan, isSizedBy, isParameter)
       }
@@ -970,6 +1008,11 @@ extension ParamBoundsThunkBuilder {
   var name: TokenSyntax {
     param.name
   }
+
+  // The local holding the buffer pointer that a span parameter is unwrapped to.
+  var unwrappedName: TokenSyntax {
+    TokenSyntax("_\(name.withoutBackticks)Ptr").escapeIfNeeded
+  }
 }
 
 struct CountedOrSizedReturnPointerThunkBuilder: PointerBoundsThunkBuilder {
@@ -988,28 +1031,6 @@ struct CountedOrSizedReturnPointerThunkBuilder: PointerBoundsThunkBuilder {
 
   var oldType: TypeSyntax {
     return signature.returnClause!.type
-  }
-
-  var cellType: TypeSyntax {
-    get throws {
-      assert(cellSpan && generateSpan && !isSizedBy)
-      guard let cell = getCellType(oldType) else {
-        throw DiagnosticError(
-          "expected Unsafe[Mutable]Pointer<T> type for countedBy, got '\(oldType.trimmed)'",
-          node: oldType)
-      }
-      return cell
-    }
-  }
-
-  var newType: TypeSyntax {
-    get throws {
-      guard cellSpan else {
-        return try defaultNewType
-      }
-      let span = TypeSyntax("Span<\(try cellType)>")
-      return nullable ? TypeSyntax("\(span)?") : span
-    }
   }
 
   func buildFunctionSignature(_ argTypes: [Int: TypeSyntax?], _ returnType: TypeSyntax?) throws
@@ -1101,7 +1122,8 @@ struct CountedOrSizedReturnPointerThunkBuilder: PointerBoundsThunkBuilder {
 
   func startPointer(_ expr: ExprSyntax) throws -> ExprSyntax {
     if cellSpan {
-      return "UnsafeRawPointer(\(expr)).assumingMemoryBound(to: \(try cellType).self)"
+      let cell = getCellType(pointee: try cellElementType, mutable: isMutablePointerType(oldType))
+      return "UnsafeRawPointer(\(expr)).assumingMemoryBound(to: \(cell).self)"
     }
     return castOpaquePointerToRawPointer(expr)
   }
@@ -1126,6 +1148,8 @@ struct CountedOrSizedPointerThunkBuilder: ParamBoundsThunkBuilder, PointerBounds
   public let isOrNull: Bool
   public let nullableAsEmptySpan: Bool
   public let emitBoundCheck: Bool
+  // Exposes the parameter as Span<[Mutable]Cell<T>> instead of [inout Mutable]Span<T>.
+  public let cellSpan: Bool
   let isParameter: Bool = true
 
   var generateSpan: Bool { nonescaping }
@@ -1214,11 +1238,10 @@ struct CountedOrSizedPointerThunkBuilder: ParamBoundsThunkBuilder, PointerBounds
 
     if generateSpan {
       assert(nonescaping)
-      let unwrappedName = TokenSyntax("_\(name.withoutBackticks)Ptr").escapeIfNeeded
       let questionMark = if nullable { "?" } else { "" }
 
       let funcName =
-        switch (isSizedBy, isMutablePointerType(oldType)) {
+        switch (isSizedBy, isMutablePointerType(oldType) && !cellSpan) {
         case (true, true): "withUnsafeMutableBytes"
         case (true, false): "withUnsafeBytes"
         case (false, true): "withUnsafeMutableBufferPointer"
@@ -1296,9 +1319,15 @@ struct CountedOrSizedPointerThunkBuilder: ParamBoundsThunkBuilder, PointerBounds
     assert(args[index] == nil)
     if generateSpan {
       assert(nonescaping)
-      let unwrappedName = TokenSyntax("_\(name.withoutBackticks)Ptr").escapeIfNeeded
       let questionMark = if nullable { "?" } else { "" }
       let argExpr = ExprSyntax("\(unwrappedName)\(raw: questionMark).baseAddress")
+      if cellSpan {
+        // Rebind the cells to their elements.
+        args[index] = castCellPointer(
+          unwrapIfNonnullable(argExpr), pointee: try cellElementType,
+          mutable: isMutablePointerType(oldType), optional: oldTypeIsAnyOptional)
+        return try base.buildFunctionCall(args)
+      }
       args[index] = try castPointerToTargetType(unwrapIfNonnullable(argExpr))
       return try base.buildFunctionCall(args)
     }
@@ -1477,6 +1506,20 @@ func parseEndedByEnum(_ enumConstructorExpr: FunctionCallExprSyntax) throws -> P
   throw DiagnosticError("endedBy support not yet implemented", node: enumConstructorExpr)
 }
 
+func parseCellSpan(_ enumConstructorExpr: FunctionCallExprSyntax) throws -> SwiftifyExpr {
+  let pointerExprArg = try getArgumentByName(enumConstructorExpr.arguments, "pointer")
+  let pointerExpr = try parseSwiftifyExpr(pointerExprArg)
+  switch pointerExpr {
+  case .param:
+    return pointerExpr
+  case .return:
+    throw DiagnosticError(
+      "cellSpan is not supported for the return value", node: pointerExprArg)
+  case .self:
+    throw DiagnosticError("cellSpan is not supported for 'self'", node: pointerExprArg)
+  }
+}
+
 func parseNonEscaping(_ enumConstructorExpr: FunctionCallExprSyntax) throws -> Int {
   let argumentList = enumConstructorExpr.arguments
   let pointerExprArg = try getArgumentByName(argumentList, "pointer")
@@ -1607,6 +1650,7 @@ func parseCxxSpansInSignature(
 func parseMacroParam(
   _ paramExpr: ExprSyntax, _ signature: FunctionSignatureSyntax, _ rewriter: CountExprRewriter,
   nonescapingPointers: inout Set<Int>,
+  cellSpanPointers: inout [(pointer: SwiftifyExpr, node: SyntaxProtocol)],
   lifetimeDependencies: inout [SwiftifyExpr: [LifetimeDependence]],
   nullableAsEmptySpan: Bool,
   typeMappings: [String: String]?
@@ -1655,9 +1699,17 @@ func parseMacroParam(
     return nil
   case "reference":
     return try parseReference(enumConstructorExpr, signature, typeMappings)
+  case "cellSpan":
+    let pointerExpr = try parseCellSpan(enumConstructorExpr)
+    if cellSpanPointers.contains(where: { $0.pointer == pointerExpr }) {
+      throw DiagnosticError(
+        "multiple cellSpan entries for \(pointerExpr)", node: enumConstructorExpr)
+    }
+    cellSpanPointers.append((pointerExpr, enumConstructorExpr))
+    return nil
   default:
     throw DiagnosticError(
-      "expected 'countedBy', 'countedByOrNull', 'sizedBy', 'sizedByOrNull', 'endedBy', 'nonescaping', 'lifetimeDependence' or 'reference', got '\(enumName)'",
+      "expected 'countedBy', 'countedByOrNull', 'sizedBy', 'sizedByOrNull', 'endedBy', 'nonescaping', 'lifetimeDependence', 'reference' or 'cellSpan', got '\(enumName)'",
       node: enumConstructorExpr)
   }
 }
@@ -1747,6 +1799,41 @@ func setCellSpanReturn(_ args: inout [ParamInfo]) -> Bool {
     }
   }
   return false
+}
+
+// Exposes the parameters in `cellSpanPointers` as Span<[Mutable]Cell<T>> rather than
+// inout MutableSpan<T> (or Span<T>), so that callers can pass aliased buffers. Only non-escaping
+// countedBy and std::span parameters without lifetime dependencies are supported. Returns whether
+// there is such a parameter.
+func setCellSpanParams(
+  _ args: inout [ParamInfo], _ cellSpanPointers: [(pointer: SwiftifyExpr, node: SyntaxProtocol)],
+  _ lifetimeDependencies: [SwiftifyExpr: [LifetimeDependence]]
+) throws -> Bool {
+  let dependedOn = Set(lifetimeDependencies.values.joined().map(\.dependsOn))
+  for (pointer, node) in cellSpanPointers {
+    guard let i = args.firstIndex(where: { $0.pointerIndex == pointer }) else {
+      throw DiagnosticError(
+        "cellSpan requires a countedBy, countedByOrNull or std::span parameter", node: node)
+    }
+    if !args[i].nonescaping {
+      throw DiagnosticError("cellSpan requires a nonescaping parameter", node: node)
+    }
+    if dependedOn.contains(pointer) || !args[i].dependencies.isEmpty {
+      throw DiagnosticError(
+        "cellSpan is not supported for a parameter with a lifetimeDependence", node: node)
+    }
+    if var countedBy = args[i] as? CountedBy, !countedBy.sizedBy {
+      countedBy.cellSpan = true
+      args[i] = countedBy
+    } else if var span = args[i] as? CxxSpan {
+      span.cellSpan = true
+      args[i] = span
+    } else {
+      throw DiagnosticError(
+        "cellSpan requires a countedBy, countedByOrNull or std::span parameter", node: node)
+    }
+  }
+  return !cellSpanPointers.isEmpty
 }
 
 // For each count parameter shared by two or more `CountedBy` parameter
@@ -1911,7 +1998,7 @@ func isAnySpan(_ type: TypeSyntax) -> Bool {
 }
 
 // `refAvailability` is the availability of Ref<[Mutable]Cell<T>> or
-// Span<[Mutable]Cell<T>>, if the wrapper returns one. It is empty when there
+// Span<[Mutable]Cell<T>>, if the wrapper returns or takes one. It is empty when there
 // is no availability info.
 func getAvailability(
   _ newSignature: FunctionSignatureSyntax, _ spanAvailability: String?,
@@ -2155,10 +2242,12 @@ func constructOverloadFunction(forDecl declaration: some DeclSyntaxProtocol, lea
   let (funcComponents, rewriter) = renameParameterNamesIfNeeded(origFuncComponents)
 
   var nonescapingPointers = Set<Int>()
+  var cellSpanPointers: [(pointer: SwiftifyExpr, node: SyntaxProtocol)] = []
   var lifetimeDependencies: [SwiftifyExpr: [LifetimeDependence]] = [:]
   var parsedArgs = try arguments.compactMap {
     try parseMacroParam(
       $0, funcComponents.signature, rewriter, nonescapingPointers: &nonescapingPointers,
+      cellSpanPointers: &cellSpanPointers,
       lifetimeDependencies: &lifetimeDependencies,
       nullableAsEmptySpan: nullableAsEmptySpan, typeMappings: typeMappings)
   }
@@ -2168,6 +2257,7 @@ func constructOverloadFunction(forDecl declaration: some DeclSyntaxProtocol, lea
   setLifetimeDependencies(&parsedArgs, lifetimeDependencies)
   // Passing refAvailability opts into Cell-based return values.
   let returnsCellSpan = refAvailability != nil && setCellSpanReturn(&parsedArgs)
+  let takesCellSpans = try setCellSpanParams(&parsedArgs, cellSpanPointers, lifetimeDependencies)
   // We only transform non-escaping spans.
   parsedArgs = parsedArgs.filter {
     if let cxxSpanArg = $0 as? CxxSpan {
@@ -2229,9 +2319,10 @@ func constructOverloadFunction(forDecl declaration: some DeclSyntaxProtocol, lea
   let newLifetimeAttr = mergeLifetimeAttrs(
     funcComponents.attributes, lifetimes, funcComponents.signature.parameterClause.parameters,
     rewriter.nameMap)
-  let returnsCells = returnsCellSpan || parsedArgs.contains { $0 is CxxReference }
+  let usesCells =
+    returnsCellSpan || takesCellSpans || parsedArgs.contains { $0 is CxxReference }
   let availabilityAttr = try getAvailability(
-    newSignature, spanAvailability, returnsCells ? refAvailability : nil)
+    newSignature, spanAvailability, usesCells ? refAvailability : nil)
   let addressableSelfAttr: [AttributeListSyntax.Element] =
     needsAddressableSelf(funcComponents, lifetimeDependencies)
     ? [.attribute(AttributeSyntax("@_addressableSelf"))] : []

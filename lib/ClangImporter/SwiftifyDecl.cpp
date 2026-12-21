@@ -771,6 +771,21 @@ struct SwiftifyInfoFunctionPrinter : public SwiftifyInfoPrinter {
            getKnownSingleDecl(SwiftContext, "MutableCell");
   }
 
+  // Whether the macro can expose span parameters as Span<[Mutable]Cell<T>>.
+  bool hasCellSpanParamSupport() {
+    return hasSwiftifyInfoCase("cellSpan") && hasCellSpanSupport();
+  }
+
+  void printCellSpanParam(ssize_t pointerIndex) {
+    printSeparator();
+    out << ".cellSpan(pointer: ";
+    printParamOrReturn(pointerIndex);
+    out << ")";
+    // A reference return is printed after the parameters, and replaces this
+    // with Ref, which is newer than Cell.
+    refAvailabilityDecl = "Cell";
+  }
+
   // Ref is newer than Cell, MutableCell and Span, and Cell's availability is
   // equivalent to Span's, so this covers the whole wrapper. It is printed even
   // without availability info, since it also selects the Cell-based wrapper.
@@ -1158,6 +1173,13 @@ static bool swiftifyImpl(ClangImporter::Implementation &Self,
     // values wrapped in cells.
     const bool LifetimeboundSupported =
         LegacyLifetimebound || returnIsCellSpan || returnIsReference;
+    // The legacy mode keeps the [Mutable]Span<T> parameter signatures.
+    const bool CellSpanParams =
+        !LegacyLifetimebound &&
+        Self.SwiftContext.LangOpts.hasFeature(Feature::Cells) &&
+        Self.SwiftContext.LangOpts.hasFeature(
+            Feature::SafeInteropCellSpanParameters) &&
+        printer.hasCellSpanParamSupport();
 
     // Class instances are shared, so C++ could free the storage the return
     // value points into through an alias while the return value is alive.
@@ -1317,6 +1339,28 @@ static bool swiftifyImpl(ClangImporter::Implementation &Self,
       if (UnaliasedInstantiationVisitor::checkTemplates(
               clangParamTy, paramHasLifetimeInfo, paramIsStdSpan)) {
         return false;
+      }
+      // C++ has no exclusivity, so C++ APIs are expected to handle aliased
+      // arguments. Expose a noescape span parameter that is not the source of
+      // a lifetime dependence (not lifetimebound) as Span<[Mutable]Cell<T>>,
+      // which lets Swift pass aliased buffers. A restrict pointer rules out
+      // aliasing, so it keeps the [inout Mutable]Span<T> signature.
+      if (CellSpanParams && bounds.nonescaping &&
+          !clangParam->template hasAttr<clang::LifetimeBoundAttr>() &&
+          mappedIndex != SwiftifyInfoPrinter::SELF_PARAM_INDEX &&
+          (paramIsStdSpan || (bounds.CAT && paramHasBoundsInfo &&
+                              !bounds.CAT->isCountInBytes()))) {
+        clang::QualType elementTy = paramIsStdSpan
+                                        ? getStdSpanElementType(clangParamTy)
+                                        : clangParamTy->getPointeeType();
+        if (clangParamTy.isRestrictQualified())
+          DLOG("restrict parameter rules out aliasing, keeping [Mutable]Span\n");
+        else if (elementTy.isNull())
+          DLOG("Span parameter cannot be wrapped in cells\n");
+        else if (isNonEscapable(elementTy))
+          DLOG("~Escapable elements cannot be stored in a Cell\n");
+        else
+          printer.printCellSpanParam(mappedIndex);
       }
       if (paramIsStdSpan && paramHasLifetimeInfo) {
         DLOG("Found both std::span and lifetime info\n");
