@@ -1095,6 +1095,12 @@ Type getCellReferent(Type type, bool &isConst);
 /// that may be null.
 Type getCellParameterProjection(Type type, clang::QualType clangType);
 
+/// If \p dc is an extension of `Ref<MutableCell<T>>` or `Ref<Cell<T>>` where
+/// `T` is a C++ struct or class imported as a value type, returns `T`'s
+/// declaration and sets \p isConst. An instance method declared there takes
+/// the `this` of a method of `T` as its `self`.
+NominalTypeDecl *getCellSelfRecord(const DeclContext *dc, bool &isConst);
+
 /// Enumerate and import all members of the C++ namespace represented by
 /// \p namespaceEnum, invoking \p emit once for each newly imported member.
 ///

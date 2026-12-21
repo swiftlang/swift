@@ -2201,12 +2201,16 @@ private:
         formalParamIndex == (int)Foreign.self.getSelfIndex() &&
         !substType->hasReferenceSemantics();
 
-    // A `Ref` of a cell that spells a reference or pointer is borrowed from
-    // the caller, which keeps it from escaping.
+    // A `Ref` of a cell that spells a reference, a pointer or `this` is
+    // passed directly and borrowed from the caller, which keeps it from
+    // escaping.
     bool isConstCell;
-    if (ownership == ValueOwnership::Default && origType.isClangType() &&
-        importer::getCellReferent(substType, isConstCell))
-      ownership = ValueOwnership::Shared;
+    if (importer::getCellReferent(substType, isConstCell)) {
+      if (ownership == ValueOwnership::Default &&
+          (origType.isClangType() || isCxxMethodSelf))
+        ownership = ValueOwnership::Shared;
+      isCxxMethodSelf = false;
+    }
 
     ParameterConvention convention;
     if (ownership == ValueOwnership::InOut) {

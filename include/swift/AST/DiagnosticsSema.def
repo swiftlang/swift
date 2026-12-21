@@ -2342,8 +2342,9 @@ ERROR(cxx_override_attr_not_superclass,none,
       (const ValueDecl *, const clang::NamedDecl *, const ValueDecl *))
 ERROR(cxx_self_ownership_unsupported,none,
       "%kindonly0 cannot be marked '@cxx' because 'self' is "
-      "'%select{borrowing|consuming}1'; a C++ method receives 'this' from its "
-      "caller, so the implementation must take 'self' with default ownership",
+      "'%select{borrowing|consuming|mutating}1'; a C++ method receives 'this' "
+      "from its caller, so the implementation must take 'self' with default "
+      "ownership",
       (const AbstractFunctionDecl *, unsigned))
 ERROR(cxx_func_requires_cxx_attr,none,
       "%kind0 must be marked '@cxx' instead of %1 to implement C++ function "
@@ -2370,6 +2371,11 @@ ERROR(cxx_mutating_mismatch,none,
       "%kind0 should%select{|| not}1 be 'mutating' to match "
       "%select{non-'const' ||'const' }1%kindonly2 declared by the header",
       (ValueDecl *, unsigned, const ValueDecl *))
+ERROR(cxx_cell_self_constness_mismatch,none,
+      "%kind0 should be declared in an extension of a 'Ref' of a "
+      "'%select{MutableCell|Cell}1' to match %select{non-'const'|'const'}1 "
+      "%kindonly2 declared by the header",
+      (ValueDecl *, bool, const ValueDecl *))
 ERROR(cxx_param_ownership_unsupported,none,
       "%kind0 cannot implement C++ function '%1' because parameter %2 of "
       "non-trivial C++ class type is '%select{borrowing|consuming}3'",

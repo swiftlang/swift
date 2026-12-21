@@ -7858,29 +7858,59 @@ static void lookupRelatedFuncs(AbstractFunctionDecl *func,
       foreignName = DeclName(ctx.getIdentifier(cxxName));
   }
 
-  if (auto ty = func->getDeclContext()->getSelfNominalTypeDecl()) {
+  auto *ty = func->getDeclContext()->getSelfNominalTypeDecl();
+  // An instance method whose `self` is a `Ref` of a cell implements a method
+  // of the C++ record in the cell.
+  bool isConstCell;
+  NominalTypeDecl *cellSelfRecord =
+      func->isInstanceMember()
+          ? importer::getCellSelfRecord(func->getDeclContext(), isConstCell)
+          : nullptr;
+  if (cellSelfRecord)
+    ty = cellSelfRecord;
+
+  if (ty) {
     NLOptions options = {NLFlags::QualifiedDefault,
                          NLFlags::IgnoreAccessControl,
                          NLFlags::IgnoreMissingImports};
     // Lookup in the imported type's context applies module shadowing, which
     // lets a C++ member shadow the Swift extension members implementing it.
     if (importer::isClangNamespace(func->getDeclContext()) ||
-        importer::isClangCxxRecord(func->getDeclContext()))
+        importer::isClangCxxRecord(func->getDeclContext()) || cellSelfRecord)
       options -= NLFlags::RemoveNonVisible;
+    // The methods of a C++ record are also implemented in extensions of a
+    // `Ref` of a cell of the record.
+    NominalTypeDecl *ref = nullptr;
+    if (isa_and_nonnull<clang::CXXRecordDecl>(ty->getClangDecl()))
+      ref = ctx.getRefDecl();
     auto doLookup = [&](DeclName name) {
-      SmallVector<ValueDecl *, 4> found;
-      ty->lookupQualified({ty}, DeclNameRef(name), loc, options, found);
-      for (ValueDecl *vd : found) {
-        // Qualified lookup matches members by base name only, so a compound
-        // query like `foo(_:)` also returns `foo(_:_:)`. Enforce the full
-        // compound name here to support overloads of different arity.
-        if (name.isCompoundName() && isa<AbstractFunctionDecl>(vd) &&
-            vd->getName() != name)
+      for (NominalTypeDecl *nominal : {ty, ref}) {
+        if (!nominal)
           continue;
-        // A member inherited from a base class belongs to another C++ class.
-        if (vd->getDeclContext()->getSelfNominalTypeDecl() != ty)
-          continue;
-        results.insert(vd);
+        SmallVector<ValueDecl *, 4> found;
+        nominal->lookupQualified({nominal}, DeclNameRef(name), loc, options,
+                                 found);
+        for (ValueDecl *vd : found) {
+          // Qualified lookup matches members by base name only, so a compound
+          // query like `foo(_:)` also returns `foo(_:_:)`. Enforce the full
+          // compound name here to support overloads of different arity.
+          if (name.isCompoundName() && isa<AbstractFunctionDecl>(vd) &&
+              vd->getName() != name)
+            continue;
+          const auto *dc = vd->getDeclContext();
+          if (nominal == ty) {
+            // A member inherited from a base class belongs to another C++
+            // class.
+            if (dc->getSelfNominalTypeDecl() != ty)
+              continue;
+          } else {
+            bool isConst;
+            if (!vd->isInstanceMember() ||
+                importer::getCellSelfRecord(dc, isConst) != ty)
+              continue;
+          }
+          results.insert(vd);
+        }
       }
     };
     doLookup(swiftName);
@@ -7984,6 +8014,10 @@ selectImplementedOverloads(const AbstractFunctionDecl *func,
 
   if (selected.size() > 1) {
     auto isMutating = [](const Decl *decl) {
+      // A `Ref` of a `MutableCell` as `self` is a non-const `this`.
+      bool isConstCell;
+      if (importer::getCellSelfRecord(decl->getDeclContext(), isConstCell))
+        return !isConstCell;
       if (const auto *fd = dyn_cast<FuncDecl>(decl))
         return fd->isMutating();
       return false;
@@ -10997,6 +11031,27 @@ Type importer::getCellParameterProjection(Type type,
   Type pointer = referent->wrapInPointer(isConst ? PTK_UnsafePointer
                                                  : PTK_UnsafeMutablePointer);
   return isOptional ? Type(OptionalType::get(pointer)) : pointer;
+}
+
+NominalTypeDecl *importer::getCellSelfRecord(const DeclContext *dc,
+                                             bool &isConst) {
+  const auto *ext = dyn_cast<ExtensionDecl>(dc);
+  if (!ext)
+    return nullptr;
+  const auto *ref = ext->getExtendedNominal();
+  if (!ref || ref != ext->getASTContext().getRefDecl())
+    return nullptr;
+  // `Value` is bound by the extension's generic signature.
+  Type self = ext->getSelfInterfaceType();
+  if (auto signature = ext->getGenericSignature())
+    self = signature.getReducedType(self);
+  Type referent = getCellReferent(self, isConst);
+  if (!referent || referent->isForeignReferenceType())
+    return nullptr;
+  auto *record = referent->getAnyNominal();
+  if (!record || !isa_and_nonnull<clang::CXXRecordDecl>(record->getClangDecl()))
+    return nullptr;
+  return record;
 }
 
 bool importer::isSymbolicCircularBase(const clang::CXXRecordDecl *symbolicClass,
