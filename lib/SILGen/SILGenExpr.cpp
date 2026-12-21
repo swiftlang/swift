@@ -1212,9 +1212,7 @@ SILValue SILGenFunction::emitTemporaryAllocation(SILLocation loc, SILType ty,
     if (auto *VD = loc.getAsASTNode<VarDecl>())
       DbgVar = SILDebugVariable(VD->isLet(), 0);
   auto *alloc =
-      B.createAllocStack(loc, ty, DbgVar, dynamic, isLexical, isFromVarDecl,
-                         DoesNotUseMoveableValueDebugInfo,
-                         /*skipVarDeclAssert=*/!generateDebugInfo);
+      B.createAllocStack(loc, ty, DbgVar, dynamic, isLexical, isFromVarDecl);
   enterDeallocStackCleanup(alloc);
   return alloc;
 }
