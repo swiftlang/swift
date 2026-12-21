@@ -2082,6 +2082,10 @@ ERROR(implementation_safe_result,none,
       "safe-interop '@implementation' of %kind0 does not yet support a "
       "safe-interop result type %1",
       (ValueDecl *, Type))
+ERROR(implementation_safe_cell_span_parameters,none,
+      "safe-interop '@implementation' of %kind0 is not yet supported with "
+      "experimental feature 'SafeInteropCellSpanParameters'",
+      (ValueDecl *))
 ERROR(attr_objc_implementation_no_conformance,none,
       "'@objc @implementation' extension cannot add conformance to %0; "
       "add this conformance %select{with an ordinary extension|"
