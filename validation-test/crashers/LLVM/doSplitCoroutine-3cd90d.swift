@@ -1,5 +1,6 @@
 // {"extraArgs":["-O","-default-isolation","MainActor"],"kind":"emit-ir","original":"7ceb19c6","signature":"doSplitCoroutine(llvm::Function&, llvm::SmallVectorImpl<llvm::Function*>&, llvm::coro::BaseABI&, llvm::TargetTransformInfo&, bool)","signatureNext":"performLLVMOptimizations"}
 // RUN: not --crash %target-swift-frontend -emit-ir -O -default-isolation MainActor %s
+// REQUIRES: optimized_stdlib
 struct a<b> {
 }
 @available(SwiftStdlib 6.2, *)
