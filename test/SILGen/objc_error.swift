@@ -177,13 +177,12 @@ extension Error {
 protocol RefinedError: Error {}
 
 // CHECK-OV-LABEL: sil {{.*}} @$s10objc_error17eraseRefinedError{{[_0-9a-zA-Z]*}}F :
-// CHECK-OV:         open_existential_value {{.*}} to $@opened({{.*}}, any RefinedError) Self
-// CHECK-OV:         [[ADDR:%[0-9]+]] = alloc_stack $@opened({{.*}}, any RefinedError) Self
-// CHECK-OV:         store {{%[0-9]+}} to [init] [[ADDR]]
+// CHECK-OV:         [[OPENED:%[0-9]+]] = open_existential_value {{.*}} to $@opened({{.*}}, any RefinedError) Self
+// CHECK-OV:         [[COPY:%[0-9]+]] = copy_value [[OPENED]] : $@opened({{.*}}, any RefinedError) Self
+// CHECK-OV:         [[ARG:%[0-9]+]] = copy_value [[COPY]] : $@opened({{.*}}, any RefinedError) Self
+// CHECK-OV-NOT:     alloc_stack $@opened
 // CHECK-OV:         [[GET_EMBEDDED_FN:%[0-9]+]] = function_ref @$ss24_getErrorEmbeddedNSErroryyXlSgxs0B0RzlF
-// CHECK-OV:         apply [[GET_EMBEDDED_FN]]<@opened({{.*}}, any RefinedError) Self>([[ADDR]])
-// CHECK-OV:         destroy_addr [[ADDR]]
-// CHECK-OV:         dealloc_stack [[ADDR]]
+// CHECK-OV:         apply [[GET_EMBEDDED_FN]]<@opened({{.*}}, any RefinedError) Self>([[ARG]])
 // CHECK-OV-LABEL: } // end sil function '$s10objc_error17eraseRefinedError{{[_0-9a-zA-Z]*}}F'
 func eraseRefinedError(_ error: any RefinedError) -> any Error {
   return error

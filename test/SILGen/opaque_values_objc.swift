@@ -21,12 +21,10 @@ func foo() {
 // CHECK-LABEL: sil {{.*}} @$s18opaque_values_objc11bridgeErrorySbSo8NSObjectC_s0E0_ptF : {{.*}} {
 // CHECK:         [[OPENED:%[^,]+]] = open_existential_box_value {{%[^,]+}} to $@opened({{.*}}, any Error) Self
 // CHECK:         [[COPY:%[^,]+]] = copy_value [[OPENED]]
-// CHECK:         [[ADDR:%[^,]+]] = alloc_stack $@opened({{.*}}, any Error) Self
-// CHECK:         store [[COPY]] to [init] [[ADDR]]
+// CHECK-NOT:     alloc_stack $@opened
 // CHECK:         [[BRIDGE:%[^,]+]] = function_ref @$ss27_bridgeAnythingToObjectiveCyyXlxlF
-// CHECK:         apply [[BRIDGE]]<@opened({{.*}}, any Error) Self>([[ADDR]])
-// CHECK:         destroy_addr [[ADDR]]
-// CHECK:         dealloc_stack [[ADDR]]
+// CHECK:         apply [[BRIDGE]]<@opened({{.*}}, any Error) Self>([[COPY]])
+// CHECK:         destroy_value [[COPY]]
 // CHECK-LABEL: } // end sil function '$s18opaque_values_objc11bridgeErrorySbSo8NSObjectC_s0E0_ptF'
 func bridgeError(_ object: NSObject, _ error: any Error) -> Bool {
   return object.isEqual(error)

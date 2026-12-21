@@ -68,11 +68,7 @@ func forEachStmt() {
 // CHECK-LABEL: sil hidden [ossa] [opaque] @$s20opaque_values_silgen12openExistBoxySSs5Error_pF : $@convention(thin) (@guaranteed any Error) -> @owned String {
 // CHECK: bb0([[ARG:%.*]] : @guaranteed $any Error):
 // CHECK:   [[OPAQUE_ARG:%.*]] = open_existential_box_value [[ARG]] : $any Error to $@opened({{.*}}, any Error) Self
-// CHECK:   [[ALLOC_OPEN:%.*]] = alloc_stack $@opened({{.*}}, any Error) Self
-// CHECK:   [[COPY:%.*]] = copy_value [[OPAQUE_ARG]]
-// CHECK:   store [[COPY]] to [init] [[ALLOC_OPEN]]
-// CHECK:   destroy_addr [[ALLOC_OPEN]]
-// CHECK:   dealloc_stack [[ALLOC_OPEN]]
+// CHECK:   apply {{.*}}<@opened({{.*}}, any Error) Self>([[OPAQUE_ARG]])
 // CHECK-NOT:   destroy_value [[ARG]] : $any Error
 // CHECK:   return {{.*}} : $String
 // CHECK-LABEL: } // end sil function '$s20opaque_values_silgen12openExistBoxySSs5Error_pF'
@@ -147,9 +143,8 @@ func addrOnlyIf(x: Bool) -> EmptyP {
 // CHECK:   [[BORROW_BOX:%.*]] = begin_borrow [[LOAD_BOX]] : $any Error
 // CHECK:   [[OPAQUE_ARG:%.*]] = open_existential_box [[BORROW_BOX]] : $any Error to $*@opened({{.*}}, any Error) Self
 // CHECK:   [[LOAD_OPAQUE:%.*]] = load [copy] [[OPAQUE_ARG]]
-// CHECK:   [[ALLOC_OPEN:%.*]] = alloc_stack $@opened({{.*}}, any Error) Self
-// CHECK:   store {{%[^,]+}} to [init] [[ALLOC_OPEN]]
-// CHECK:   [[RET_VAL:%.*]] = apply {{.*}}<@opened({{.*}}, any Error) Self>([[ALLOC_OPEN]])
+// CHECK:   [[BORROW_OPAQUE:%.*]] = begin_borrow [[LOAD_OPAQUE]] : $@opened({{.*}}, any Error) Self
+// CHECK:   [[RET_VAL:%.*]] = apply {{.*}}<@opened({{.*}}, any Error) Self>([[BORROW_OPAQUE]])
 // CHECK:   return [[RET_VAL]] : $String
 // CHECK-LABEL: } // end sil function '$s20opaque_values_silgen12propOfLValueySSs5Error_pF'
 func propOfLValue(_ x: Error) -> String {

@@ -739,8 +739,7 @@ SILAddressConventions::getFunctionConventions(CanSILFunctionType funcTy) {
 
 inline bool SILAddressConventions::isTypeIndirectForIndirectParamConvention(
     CanType paramTy, bool loweredAddresses) {
-  return (loweredAddresses || paramTy->isOpenedExistentialWithError() ||
-          paramTy->hasAnyPack());
+  return (loweredAddresses || paramTy->hasAnyPack());
 }
 
 inline bool SILAddressConventions::isIndirectSILParam(SILParameterInfo param,
