@@ -2517,7 +2517,7 @@ llvm::Value *irgen::emitDynamicTypeOfHeapObject(IRGenFunction &IGF,
   // C++ foreign reference types are imported as classes, but their instances
   // are plain C++ objects with no isa header.
   if (auto theClass = objectType.getClassDecl()) {
-    if (theClass->isForeignReferenceType()) {
+    if (theClass->getForeignReferenceSuperclassOrSelf()) {
       assert(repr == MetatypeRepresentation::Thick &&
              "foreign reference types have no ObjC class object");
       return IGF.emitTypeMetadataRef(objectType.getASTType());
