@@ -5149,6 +5149,33 @@ bb0(%0 : $*TwoCAndInt, %1 : @owned $CAndInt):
   return %r
 }
 
+enum NonTrivialEnum {
+  case a
+  case b(C)
+}
+
+struct IntNonTrivialEnumAndC {
+  var i: Int
+  var e: NonTrivialEnum
+  var c: C
+}
+
+// The `enum` has no ownership, but its type is not trivial.
+// CHECK-LABEL: sil [ossa] @dont_remove_store_with_non_trivial_none_field :
+// CHECK:         load [copy]
+// CHECK:         store {{%.*}} to [assign] %0
+// CHECK:       } // end sil function 'dont_remove_store_with_non_trivial_none_field'
+sil [ossa] @dont_remove_store_with_non_trivial_none_field : $@convention(thin) (@inout IntNonTrivialEnumAndC, Int) -> () {
+bb0(%0 : $*IntNonTrivialEnumAndC, %1 : $Int):
+  %2 = enum $NonTrivialEnum, #NonTrivialEnum.a!enumelt
+  %3 = struct_element_addr %0, #IntNonTrivialEnumAndC.c
+  %4 = load [copy] %3
+  %5 = struct $IntNonTrivialEnumAndC (%1, %2, %4)
+  store %5 to [assign] %0
+  %r = tuple ()
+  return %r
+}
+
 // The store's destination is not the same location as the loaded address.
 // CHECK-LABEL: sil [ossa] @dont_remove_store_to_containing_address :
 // CHECK:         load [copy]
