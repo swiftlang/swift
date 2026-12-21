@@ -884,12 +884,13 @@ scoreCandidateMatch(ConstraintSystem &cs, GenericSignature genericSig,
           return 30;
       }
 
-      // Check if the other side conforms to `ExpressibleByArrayLiteral`
-      // protocol (in some way). We want an overly optimistic result
-      // here to avoid under-favoring.
+      // Check if the other side conforms to the
+      // `ExpressibleByArrayLiteral(Elements)` protocol (in some way).
+      // We want an overly optimistic result here to avoid under-favoring.
       if (candidateType->isArray() &&
           TypeChecker::conformsToKnownProtocol(
-              paramType, KnownProtocolKind::ExpressibleByArrayLiteral))
+              paramType,
+              TypeChecker::getArrayLiteralProtocolKind(cs.getASTContext())))
         return 30;
 
       // Check if the other side conforms to

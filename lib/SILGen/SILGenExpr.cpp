@@ -5823,10 +5823,8 @@ visitMagicIdentifierLiteralExpr(MagicIdentifierLiteralExpr *E, SGFContext C) {
 }
 
 static RValue emitInlineArrayLiteral(SILGenFunction &SGF, CollectionExpr *E,
-                                     SGFContext C) {
-  ArgumentScope scope(SGF, E);
-
-  auto iaTy = E->getType()->castTo<StructType>();
+                                     Type arrayType, SGFContext C) {
+  auto iaTy = arrayType->castTo<StructType>();
   auto loweredIAType = SGF.getLoweredType(iaTy);
 
   // If this is an empty InlineArray literal and it's loadable, then create an
@@ -5835,7 +5833,7 @@ static RValue emitInlineArrayLiteral(SILGenFunction &SGF, CollectionExpr *E,
   if (E->getNumElements() == 0 && !loweredIAType.isAddressOnly(SGF.F)) {
     auto emptyTuple = ManagedValue::forRValueWithoutOwnership(SGF.emitEmptyTuple(E));
     auto inlineArray = SGF.B.createUncheckedBitCast(E, emptyTuple, loweredIAType);
-    return scope.popPreservingValue(RValue(SGF, E, inlineArray));
+    return RValue(SGF, E, inlineArray);
   }
 
   auto elementType = iaTy->getGenericArgs()[1]->getCanonicalType();
@@ -5899,80 +5897,125 @@ static RValue emitInlineArrayLiteral(SILGenFunction &SGF, CollectionExpr *E,
   }
 
   auto iaMV = SGF.emitManagedRValueWithCleanup(iaVal);
-  auto ia = RValue(SGF, E, iaMV);
+  return RValue(SGF, E, iaMV);
+}
 
-  return scope.popPreservingValue(std::move(ia));
+/// Determine whether the collection initializer is span-based
+/// (e.g., takes a Span<Element>) rather than array-based.
+static bool isSpanBasedCollectionInitializer(ConcreteDeclRef declRef) {
+  auto func = dyn_cast<AbstractFunctionDecl>(declRef.getDecl());
+  if (!func)
+    return false;
+
+  auto params = func->getParameters();
+  if (params->size() == 0)
+    return false;
+
+  return params->get(0)->getInterfaceType()->isSpan();
 }
 
 RValue RValueEmitter::visitCollectionExpr(CollectionExpr *E, SGFContext C) {
   // Handle 'InlineArray' literals separately.
   if (E->getType()->isInlineArray() || E->getType()->is_InlineArray()) {
-    return emitInlineArrayLiteral(SGF, E, C);
+    ArgumentScope scope(SGF, E);
+    RValue inlineArray = emitInlineArrayLiteral(SGF, E, E->getType(), C);
+    return scope.popPreservingValue(std::move(inlineArray));
   }
 
   auto loc = SILLocation(E);
   ArgumentScope scope(SGF, loc);
 
-  // CSApply builds ArrayExprs without an initializer for the trivial case
-  // of emitting varargs.
-  CanType arrayType, elementType;
-  if (E->getInitializer()) {
+  // CSApply builds ArrayExprs without an initializer for the trivial case.
+  ASTContext &ctx = SGF.getASTContext();
+  CanType argumentType, elementType;
+  bool isSpanBased = false;
+  if (auto init = E->getInitializer()) {
     if (auto *arrayExpr = dyn_cast<ArrayExpr>(E)) {
       elementType = arrayExpr->getElementType()->getCanonicalType();
+
+      isSpanBased = isSpanBasedCollectionInitializer(init);
     } else {
       auto *dictionaryExpr = cast<DictionaryExpr>(E);
       elementType = dictionaryExpr->getElementType()->getCanonicalType();
     }
-    arrayType = ArraySliceType::get(elementType)->getCanonicalType();
+
+    if (isSpanBased) {
+      argumentType = NominalType::get(
+          ctx.getSpanDecl(), Type(), { elementType }, ctx)->getCanonicalType();
+    } else {
+      argumentType = ArraySliceType::get(elementType)->getCanonicalType();
+    }
   } else {
-    arrayType = E->getType()->getCanonicalType();
-    auto genericType = cast<StructType>(arrayType);
+    argumentType = E->getType()->getCanonicalType();
+    auto genericType = cast<StructType>(argumentType);
     assert(genericType->isArray());
     elementType = genericType.getGenericArgs()[0];
   }
 
-  VarargsInfo varargsInfo =
-      emitBeginVarargs(SGF, loc, elementType, arrayType,
-                       E->getNumElements());
+  RValue array;
+  if (isSpanBased) {
+    // For span-based collections, first form an inline array of the elements.
+    Type countType = IntegerType::get(
+        std::to_string(E->getNumElements()), /*isNegative=*/false, ctx);
+    CanType inlineArrayType = InlineArrayType::get(countType, elementType)
+      ->getCanonicalType();
+    RValue inlineArray = emitInlineArrayLiteral(SGF, E, inlineArrayType, SGFContext());
 
-  // Cleanups for any elements that have been initialized so far.
-  SmallVector<CleanupHandle, 8> cleanups;
+    // Take a span of that inline array.
+    auto nominalType = inlineArrayType->castTo<NominalType>();
+    VarDecl *spanProperty =
+        cast<VarDecl>(
+          nominalType->getDecl()->lookupDirect(ctx.getIdentifier("span"))[0]);
+    array = SGF.emitRValueForStorageLoad(
+        loc, std::move(inlineArray).getScalarValue().borrow(SGF, loc),
+        inlineArrayType, /*isSuper=*/false, spanProperty, PreparedArguments(),
+        inlineArrayType->getContextSubstitutionMap(),
+        AccessSemantics::Ordinary, argumentType, SGFContext());
+  } else {
+    // Create an array.
+    VarargsInfo varargsInfo =
+        emitBeginVarargs(SGF, loc, elementType, argumentType,
+                         E->getNumElements());
 
-  for (unsigned index : range(E->getNumElements())) {
-    SILValue indexValue = SGF.B.createIntegerLiteral(
-        loc, SILType::getBuiltinWordType(SGF.getASTContext()), index);
-    SILValue destAddr = SGF.B.createIndexAddr(loc, varargsInfo.getBaseAddress(), indexValue,
-            /*needsStackProtection=*/ false, /*isProjection=*/ true);
-    auto &destTL = varargsInfo.getBaseTypeLowering();
-    // Create a dormant cleanup for the value in case we exit before the
-    // full array has been constructed.
+    // Cleanups for any elements that have been initialized so far.
+    SmallVector<CleanupHandle, 8> cleanups;
 
-    CleanupHandle destCleanup = CleanupHandle::invalid();
-    if (!destTL.isTrivial(&SGF.F)) {
-      destCleanup = SGF.enterDestroyCleanup(destAddr);
-      SGF.Cleanups.setCleanupState(destCleanup, CleanupState::Dormant);
-      cleanups.push_back(destCleanup);
+    for (unsigned index : range(E->getNumElements())) {
+      SILValue indexValue = SGF.B.createIntegerLiteral(
+          loc, SILType::getBuiltinWordType(SGF.getASTContext()), index);
+      SILValue destAddr = SGF.B.createIndexAddr(loc, varargsInfo.getBaseAddress(), indexValue,
+              /*needsStackProtection=*/ false, /*isProjection=*/ true);
+      auto &destTL = varargsInfo.getBaseTypeLowering();
+      // Create a dormant cleanup for the value in case we exit before the
+      // full array has been constructed.
+
+      CleanupHandle destCleanup = CleanupHandle::invalid();
+      if (!destTL.isTrivial(&SGF.F)) {
+        destCleanup = SGF.enterDestroyCleanup(destAddr);
+        SGF.Cleanups.setCleanupState(destCleanup, CleanupState::Dormant);
+        cleanups.push_back(destCleanup);
+      }
+
+      TemporaryInitialization init(destAddr, destCleanup);
+
+      ArgumentSource(E->getElements()[index])
+          .forwardInto(SGF, varargsInfo.getBaseAbstractionPattern(), &init,
+                       destTL);
     }
 
-    TemporaryInitialization init(destAddr, destCleanup);
+    // Kill the per-element cleanups. The array will take ownership of them.
+    for (auto destCleanup : cleanups)
+      SGF.Cleanups.setCleanupState(destCleanup, CleanupState::Dead);
 
-    ArgumentSource(E->getElements()[index])
-        .forwardInto(SGF, varargsInfo.getBaseAbstractionPattern(), &init,
-                     destTL);
-  }
-
-  // Kill the per-element cleanups. The array will take ownership of them.
-  for (auto destCleanup : cleanups)
-    SGF.Cleanups.setCleanupState(destCleanup, CleanupState::Dead);
-
-  RValue array(SGF, loc, arrayType,
+    array = RValue(SGF, loc, argumentType,
         emitEndVarargs(SGF, loc, std::move(varargsInfo), E->getNumElements()));
+  }
 
   array = scope.popPreservingValue(std::move(array));
 
-  // If we're building an array, we don't have to call the initializer;
-  // we've already built one.
-  if (arrayType->isEqual(E->getType()))
+  // If we've already built the type we need, we don't have to call the
+  // initializer.
+  if (argumentType->isEqual(E->getType()))
     return array;
 
   // Call the builtin initializer.

@@ -256,6 +256,7 @@ IDENTIFIER(appendLiteral)
 IDENTIFIER(appendInterpolation)
 IDENTIFIER_WITH_NAME(dollarInterpolation, "$interpolation")
 IDENTIFIER(arrayLiteral)
+IDENTIFIER(arrayLiteralElements)
 IDENTIFIER(dictionaryLiteral)
 IDENTIFIER(className)
 

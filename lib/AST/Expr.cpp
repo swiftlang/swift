@@ -1585,11 +1585,18 @@ Type ArrayExpr::getElementType() {
     return Type();
 
   auto *decl = cast<ConstructorDecl>(init.getDecl());
-  return decl->getMethodInterfaceType()
+  const auto &param = decl->getMethodInterfaceType()
       ->getAs<AnyFunctionType>()
-      ->getParams()[0]
-      .getPlainType()
-      .subst(init.getSubstitutions());
+      ->getParams()[0];
+
+  Type elementType = param.getPlainType();
+  if (!param.isVariadic()) {
+    // For non-variadic parameters, we have a span. Get its element type.
+    assert(elementType->isSpan());
+    elementType = elementType->getAs<NominalType>()->getGenericArgs()[0];
+  }
+
+  return elementType.subst(init.getSubstitutions());
 }
 
 Type DictionaryExpr::getElementType() {

@@ -1054,6 +1054,17 @@ extension Span: Iterable where Element: ~Copyable {
     .init(self)
   }
 }
+
+@available(SwiftStdlib 6.6, *)
+extension Span: ExpressibleByArrayLiteralElements where Element: ~Copyable {
+  public typealias ArrayLiteralElement = Element
+
+  @export(implementation)
+  @_lifetime(copy elements)
+  public init(arrayLiteralElements elements: Span<Element>) {
+    self = elements
+  }
+}
 #endif
 
 @available(SwiftCompatibilitySpan 5.0, *)
@@ -1090,3 +1101,4 @@ extension Span where Element: Hashable & ~Copyable {
     }
   }
 }
+

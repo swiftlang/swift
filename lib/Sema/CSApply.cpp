@@ -3909,15 +3909,20 @@ namespace {
         // <let count: Int, Element>
         elementType = arrayTy->castTo<StructType>()->getGenericArgs()[1];
       } else {
+        auto kind = TypeChecker::getArrayLiteralProtocolKind(ctx);
         ProtocolDecl *arrayProto = TypeChecker::getProtocol(
-            ctx, expr->getLoc(), KnownProtocolKind::ExpressibleByArrayLiteral);
+            ctx, expr->getLoc(), kind);
         assert(arrayProto && "type-checked array literal w/o protocol?!");
 
         auto conformance = checkConformance(arrayTy, arrayProto);
         assert(conformance && "Type does not conform to protocol?");
 
+        Identifier argumentLabel =
+          (kind == KnownProtocolKind::ExpressibleByArrayLiteral)
+            ? ctx.Id_arrayLiteral
+            : ctx.Id_arrayLiteralElements;
         DeclName name(ctx, DeclBaseName::createConstructor(),
-                      {ctx.Id_arrayLiteral});
+                      {argumentLabel});
         ConcreteDeclRef witness =
             conformance.getWitnessByName(name);
         if (!witness || !isa<AbstractFunctionDecl>(witness.getDecl()))

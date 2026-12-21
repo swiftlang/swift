@@ -532,6 +532,19 @@ extension ExpressibleByStringLiteral
   }
 }
 
+/// A type that can be initialized using array literal syntax.
+@available(SwiftStdlib 6.6, *)
+@reparentable
+public protocol ExpressibleByArrayLiteralElements: ~Escapable, ~Copyable {
+  /// The type of the elements of an array literal.
+  associatedtype ArrayLiteralElement: ~Copyable
+
+  /// Creates an instance initialized with the given elements.
+  @_lifetime(copy elements)
+  init(arrayLiteralElements elements: Span<ArrayLiteralElement>)
+}
+
+
 /// A type that can be initialized using an array literal.
 ///
 /// An array literal is a simple way of expressing a list of values. Simply
@@ -641,11 +654,40 @@ extension ExpressibleByStringLiteral
 ///             }
 ///         }
 ///     }
-public protocol ExpressibleByArrayLiteral {
+public protocol ExpressibleByArrayLiteral: ExpressibleByArrayLiteralElements {
   /// The type of the elements of an array literal.
-  associatedtype ArrayLiteralElement
+  @_nonoverride associatedtype ArrayLiteralElement
+
   /// Creates an instance initialized with the given elements.
   init(arrayLiteral elements: ArrayLiteralElement...)
+}
+
+@available(SwiftStdlib 6.6, *)
+extension ExpressibleByArrayLiteral: @reparented ExpressibleByArrayLiteralElements { }
+
+@available(SwiftStdlib 6.6, *)
+extension ExpressibleByArrayLiteralElements where Self: ExpressibleByArrayLiteral {
+  /// Default implementation of init(arrayLiteralElements:) in terms of
+  /// ExpressibleByArrayLiteral's init(arrayLiteral:).
+  ///
+  /// This implementation allocates an array with a copy of the elements. Types
+  /// that conform to ExpressiblyByArrayLiteral are encouraged to implement
+  /// their own versions of this initializer to avoid spurious copies.
+  @export(implementation)
+  public init(arrayLiteralElements elements: Span<ArrayLiteralElement>) {
+    // Form an array from the elements.
+    let array = Array(capacity: elements.count) { outputSpan in
+      for index in elements.indices {
+        outputSpan.append(elements[index])
+      }
+    }
+
+    // There's no source-level syntax for forwarding an array to a
+    // variadic. However, at the calling convention level, the variadic *is* an
+    // array, so pass it through directly.
+    typealias InitAsArrayType = ([Self.ArrayLiteralElement]) -> Self
+    self = unsafe unsafeBitCast(Self.init(arrayLiteral:), to: InitAsArrayType.self)(array)
+  }
 }
 
 /// A type that can be initialized using a dictionary literal.

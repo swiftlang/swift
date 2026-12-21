@@ -960,6 +960,7 @@ static bool usesFeatureReparenting(Decl *decl) {
   return false;
 }
 
+UNINTERESTING_FEATURE(SpanBasedCollectionLiterals)
 UNINTERESTING_FEATURE(StrictAccessControl)
 UNINTERESTING_FEATURE(BorrowingSequence)
 UNINTERESTING_FEATURE(ObjCAsyncBridgeImmediateTask)

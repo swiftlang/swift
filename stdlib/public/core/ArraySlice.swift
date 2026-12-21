@@ -659,6 +659,17 @@ extension ArraySlice: ExpressibleByArrayLiteral {
   }
 }
 
+@available(SwiftStdlib 6.6, *)
+extension ArraySlice: ExpressibleByArrayLiteralElements {
+  @export(implementation)
+  public init(arrayLiteralElements elements: Span<Element>) {
+    let buffer = elements.withUnsafeBufferPointer { elementsPtr in
+      unsafe ContiguousArray(elementsPtr)._buffer
+    }
+    self.init(_buffer: buffer)
+  }
+}
+
 extension ArraySlice: RangeReplaceableCollection {
   /// Creates a new, empty array.
   ///

@@ -699,6 +699,9 @@ EXPERIMENTAL_FEATURE(EnforceSPIOperatorGroup, true)
 /// Allows an existing protocol to refine a new one, without ABI break.
 EXPERIMENTAL_FEATURE(Reparenting, true)
 
+/// Enables the use of the span-based collection literal protocols.
+EXPERIMENTAL_FEATURE(SpanBasedCollectionLiterals, true)
+
 /// Allows a `get` returning a noncopyable type have owned semantics in opaque interfaces.
 EXPERIMENTAL_FEATURE(UnderscoreOwned, true)
 

@@ -240,3 +240,6 @@ Added: _$s11Observation014withContinuousA07options5applyAA0A8TrackingV5TokenVAF7
 
 // Observation.withObservationTracking<A, B where B: Swift.Error, A: ~Swift.Copyable>(options: Observation.ObservationTracking.Options, _: () throws(B) -> A, onChange: @Sendable (Observation.ObservationTracking.Event) -> ()) throws(B) -> A
 Added: _$s11Observation04withA8Tracking7options_8onChangexAA0aC0V7OptionsV_xyq_YKXEyAF5EventVYbctq_YKs5ErrorR_Ri_zr0_lF
+
+// Conformance of Observation.ObservationTracking.Options to Swift.ExpressibleByArrayLiteralElements
+Added: _$s11Observation0A8TrackingV7OptionsVs33ExpressibleByArrayLiteralElementsAAMc

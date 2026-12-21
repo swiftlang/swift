@@ -234,6 +234,17 @@ extension Set: ExpressibleByArrayLiteral {
   }
 }
 
+@available(SwiftStdlib 6.6, *)
+extension Set: ExpressibleByArrayLiteralElements {
+  @export(implementation)
+  public init(arrayLiteralElements elements: Span<Element>) {
+    let native = elements.withUnsafeBufferPointer { buffer in
+      unsafe _NativeSet(buffer)
+    }
+    self.init(_native: native)
+  }
+}
+
 extension Set: Sequence {
   /// Returns an iterator over the members of the set.
   @inlinable

@@ -1085,4 +1085,15 @@ extension RawSpan: Iterable {
     .init(Span(viewing: self))
   }
 }
+
+@available(SwiftStdlib 6.6, *)
+extension RawSpan: ExpressibleByArrayLiteralElements {
+  public typealias ArrayLiteralElement = UInt8
+
+  @export(implementation)
+  @_lifetime(copy elements)
+  public init(arrayLiteralElements elements: Span<UInt8>) {
+    self = elements.bytes
+  }
+}
 #endif

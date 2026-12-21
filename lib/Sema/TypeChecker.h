@@ -1061,6 +1061,12 @@ ProtocolDecl *getProtocol(ASTContext &ctx, SourceLoc loc,
 /// expression does not have an associated literal protocol.
 ProtocolDecl *getLiteralProtocol(ASTContext &ctx, Expr *expr);
 
+/// Retrieve the known protocol kind for array literals.
+KnownProtocolKind getArrayLiteralProtocolKind(ASTContext &ctx);
+
+/// Retrieve the protocol for array literals.
+ProtocolDecl *getArrayLiteralProtocol(ASTContext &ctx);
+
 DeclName getObjectLiteralConstructorName(ASTContext &ctx,
                                          ObjectLiteralExpr *expr);
 

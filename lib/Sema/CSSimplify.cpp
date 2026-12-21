@@ -9338,7 +9338,7 @@ ConstraintSystem::SolutionKind ConstraintSystem::simplifyConformsToConstraint(
     }
 
     auto arrayLiteralProto =
-      getASTContext().getProtocol(KnownProtocolKind::ExpressibleByArrayLiteral);
+        TypeChecker::getArrayLiteralProtocol(getASTContext());
     auto anchor = loc->getAnchor();
     auto arrayLiteral = getAsExpr<ArrayExpr>(anchor);
 
@@ -14397,8 +14397,7 @@ ConstraintSystem::simplifyDynamicCallableApplicableFnConstraint(
   // Get argument type for the `dynamicallyCall` method.
   Type argumentType;
   if (!useKwargsMethod) {
-    auto arrayLitProto =
-      ctx.getProtocol(KnownProtocolKind::ExpressibleByArrayLiteral);
+    auto arrayLitProto = TypeChecker::getArrayLiteralProtocol(ctx);
     addConstraint(ConstraintKind::ConformsTo, tvParam,
                   arrayLitProto->getDeclaredInterfaceType(), locator);
     auto elementAssocType = arrayLitProto->getAssociatedType(

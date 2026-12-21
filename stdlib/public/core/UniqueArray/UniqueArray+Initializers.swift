@@ -112,3 +112,11 @@ extension UniqueArray where Element: Copyable {
     self.append(copying: span)
   }
 }
+
+@available(SwiftStdlib 6.6, *)
+extension UniqueArray: ExpressibleByArrayLiteralElements {
+  @export(implementation)
+  public init(arrayLiteralElements elements: Span<Element>) {
+    self.init(copying: elements)
+  }
+}

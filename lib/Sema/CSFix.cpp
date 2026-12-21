@@ -327,7 +327,7 @@ getArrayLiteralInfo(CanType arrayTy) {
 
   ASTContext &ctx = arrayTy->getASTContext();
 
-  auto *proto = ctx.getProtocol(KnownProtocolKind::ExpressibleByArrayLiteral);
+  auto *proto = TypeChecker::getArrayLiteralProtocol(ctx);
   if (!proto)
     return std::nullopt;
 

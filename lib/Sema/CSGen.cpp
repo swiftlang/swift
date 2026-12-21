@@ -1583,15 +1583,16 @@ namespace {
       auto &ctx = CS.getASTContext();
 
       // An array expression can be of a type T that conforms to the
-      // ExpressibleByArrayLiteral protocol.
+      // ExpressibleByArrayLiteral(Elements) protocol.
       auto *arrayProto = TypeChecker::getProtocol(
           ctx, expr->getLoc(),
-          KnownProtocolKind::ExpressibleByArrayLiteral);
+          TypeChecker::getArrayLiteralProtocolKind(ctx));
       if (!arrayProto) {
         return Type();
       }
 
-      // Assume that ExpressibleByArrayLiteral contains a single associated type.
+      // Assume that ExpressibleByArrayLiteral(Elements) contains a single
+      // associated type.
       auto *elementAssocTy = arrayProto->getAssociatedTypeMembers()[0];
       if (!elementAssocTy)
         return Type();

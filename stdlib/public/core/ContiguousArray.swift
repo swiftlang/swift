@@ -530,6 +530,17 @@ extension ContiguousArray: ExpressibleByArrayLiteral {
   }
 }
 
+@available(SwiftStdlib 6.6, *)
+extension ContiguousArray: ExpressibleByArrayLiteralElements {
+  @export(implementation)
+  public init(arrayLiteralElements elements: Span<Element>) {
+    let buffer = elements.withUnsafeBufferPointer { elementsPtr in
+      unsafe ContiguousArray(elementsPtr)._buffer
+    }
+    self.init(_buffer: buffer)
+  }
+}
+
 
 extension ContiguousArray: RangeReplaceableCollection {
   /// Creates a new, empty array.

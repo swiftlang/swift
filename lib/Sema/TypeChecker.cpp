@@ -67,7 +67,7 @@ ProtocolDecl *TypeChecker::getProtocol(ASTContext &Context, SourceLoc loc,
 ProtocolDecl *TypeChecker::getLiteralProtocol(ASTContext &Context, Expr *expr) {
   if (isa<ArrayExpr>(expr))
     return TypeChecker::getProtocol(
-        Context, expr->getLoc(), KnownProtocolKind::ExpressibleByArrayLiteral);
+        Context, expr->getLoc(), getArrayLiteralProtocolKind(Context));
 
   if (isa<DictionaryExpr>(expr))
     return TypeChecker::getProtocol(
@@ -148,6 +148,17 @@ ProtocolDecl *TypeChecker::getLiteralProtocol(ASTContext &Context, Expr *expr) {
   }
 
   return nullptr;
+}
+
+KnownProtocolKind TypeChecker::getArrayLiteralProtocolKind(ASTContext &ctx) {
+  if (ctx.LangOpts.hasFeature(Feature::SpanBasedCollectionLiterals))
+    return KnownProtocolKind::ExpressibleByArrayLiteralElements;
+
+  return KnownProtocolKind::ExpressibleByArrayLiteral;
+}
+
+ProtocolDecl *TypeChecker::getArrayLiteralProtocol(ASTContext &ctx) {
+  return ctx.getProtocol(getArrayLiteralProtocolKind(ctx));
 }
 
 DeclName TypeChecker::getObjectLiteralConstructorName(ASTContext &Context,

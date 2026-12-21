@@ -1750,11 +1750,11 @@ struct TypeSimplifier : public TypeTransform<TypeSimplifier> {
         if (!conformance) {
           // Special case: When building slab literals, we go through the same
           // array literal machinery, so there will be a conversion constraint
-          // for the element to ExpressibleByArrayLiteral.ArrayLiteralType.
+          // for the element to
+          // ExpressibleByArrayLiteral(Elements).ArrayLiteralElement.
           if (lookupBaseType->isInlineArray() || lookupBaseType->is_InlineArray()) {
             auto &ctx = CS.getASTContext();
-            auto arrayProto =
-                ctx.getProtocol(KnownProtocolKind::ExpressibleByArrayLiteral);
+            auto arrayProto = TypeChecker::getArrayLiteralProtocol(ctx);
             auto elementAssocTy = arrayProto->getAssociatedTypeMembers()[0];
 
             if (proto == arrayProto && assocType == elementAssocTy) {
