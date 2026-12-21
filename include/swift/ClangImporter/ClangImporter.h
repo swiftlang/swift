@@ -931,11 +931,6 @@ bool isCxxStdModule(const clang::Module *module);
 /// (std_vector, std_iosfwd, etc).
 bool isCxxStdModule(StringRef moduleName, bool IsSystem);
 
-/// Returns the pointee type if the given type is a C++ `const`
-/// reference type, `None` otherwise.
-std::optional<clang::QualType>
-getCxxReferencePointeeTypeOrNone(const clang::Type *type);
-
 /// How a C++ reference parameter is represented in Swift.
 enum class CxxReferenceParameterKind {
   /// `const T&` / `const T&&`: `borrowing T`.
@@ -1082,9 +1077,6 @@ bool isClangCxxRecord(const DeclContext *dc);
 /// The C++ name of an overloaded operator, e.g. "operator==".
 StringRef getCxxOperatorName(clang::OverloadedOperatorKind op);
 
-/// The overloaded operator named \p name, e.g. "operator==", if any.
-std::optional<clang::OverloadedOperatorKind> getCxxOperatorKind(StringRef name);
-
 /// If \p type is a `Ref<MutableCell<T>>` or a `Ref<Cell<T>>`, or an optional
 /// one, returns `T` and sets \p isConst.
 Type getCellReferent(Type type, bool &isConst);
@@ -1094,6 +1086,12 @@ Type getCellReferent(Type type, bool &isConst);
 /// the imported type of that parameter. An optional `Ref` spells a pointer
 /// that may be null.
 Type getCellParameterProjection(Type type, clang::QualType clangType);
+
+/// If \p dc is an extension of `Ref<MutableCell<T>>` or `Ref<Cell<T>>` where
+/// `T` is a C++ struct or class imported as a value type, returns `T`'s
+/// declaration and sets \p isConst. An instance method declared there takes
+/// the `this` of a method of `T` as its `self`.
+NominalTypeDecl *getCellSelfRecord(const DeclContext *dc, bool &isConst);
 
 /// Enumerate and import all members of the C++ namespace represented by
 /// \p namespaceEnum, invoking \p emit once for each newly imported member.
@@ -1129,27 +1127,6 @@ void forEachCXXNamespaceMember(EnumDecl *namespaceEnum,
 bool isSymbolicCircularBase(const clang::CXXRecordDecl *templatedClass,
                             const clang::RecordDecl *base);
 
-/// Match a `[[swift_attr("...")]]` annotation on the given Clang decl.
-///
-/// \param decl The Clang declaration to inspect.
-/// \param patterns List of (attribute name, value) pairs.
-/// \returns The value for the first matching attribute, or `std::nullopt`.
-template <typename T>
-std::optional<T>
-matchSwiftAttr(const clang::Decl *decl,
-               llvm::ArrayRef<std::pair<llvm::StringRef, T>> patterns) {
-  if (!decl)
-    return std::nullopt;
-
-  for (const auto *swiftAttr : getSwiftAttrs(decl)) {
-    for (const auto &p : patterns) {
-      if (swiftAttr->getAttribute() == p.first)
-        return p.second;
-    }
-  }
-  return std::nullopt;
-}
-
 /// Determines the foreign reference ownership convention for the return value
 /// using `SWIFT_RETURNS_(UN)RETAINED` on the API; falls back to
 /// `SWIFT_RETURNED_AS_(UN)RETAINED_BY_DEFAULT` on the pointee record type.
@@ -1158,21 +1135,6 @@ matchSwiftAttr(const clang::Decl *decl,
 /// \returns Matched `ResultConvention`, or `std::nullopt` if none applies.
 std::optional<ResultConvention>
 getOwnershipOfReturnedFRT(const clang::NamedDecl *decl, ASTContext &ctx);
-
-/// Determines the ownership convention of functions that return libkern's
-/// OSMetaClassBase or one of its subclasses.
-///
-/// - Methods which start with "get" or "Get" are assumed to be getters.
-///   They return at "+0" and the caller is not responsible for releasing the
-///   returned object.
-///
-/// - All other methods are assumed to return at "+1", and the caller is
-///   responsible for releasing the returned object.
-///
-/// \param decl The Clang function or method declaration to inspect.
-/// \returns Matched `ResultConvention`, or `std::nullopt` if none applies.
-std::optional<ResultConvention>
-getLibkernOwnershipOfReturnedFRT(const clang::NamedDecl *decl, ASTContext &ctx);
 
 /// Iterator categories, based on the std iterator tags
 enum class CxxIteratorCategory {

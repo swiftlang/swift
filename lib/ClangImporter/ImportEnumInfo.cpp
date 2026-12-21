@@ -195,8 +195,7 @@ StringRef importer::getCommonWordPrefix(StringRef a, StringRef b,
 /// in Cocoa and Cocoa Touch.
 ///
 /// \see getCommonWordPrefix
-StringRef importer::getCommonPluralPrefix(StringRef singular,
-                                          StringRef plural) {
+static StringRef getCommonPluralPrefix(StringRef singular, StringRef plural) {
   assert(!plural.empty());
 
   if (singular.empty())
@@ -239,6 +238,49 @@ StringRef importer::getCommonPluralPrefix(StringRef singular,
 
 const clang::Type *importer::getUnderlyingType(const clang::EnumDecl *decl) {
   return decl->getIntegerType().getTypePtr();
+}
+
+static std::optional<const clang::EnumDecl *>
+findAnonymousEnumForTypedef(ClangImporter::Implementation &Impl,
+                            const clang::TypedefType *typedefType) {
+  auto *typedefDecl = typedefType->getDecl();
+  auto *lookupTable = Impl.findLookupTable(typedefDecl->getOwningModule());
+
+  auto foundDecls = lookupTable->lookup(
+      SerializedSwiftName(typedefDecl->getName()), EffectiveClangContext());
+
+  auto found =
+      llvm::find_if(foundDecls, [](SwiftLookupTable::SingleEntry decl) {
+        return isa<clang::NamedDecl *>(decl) &&
+               isa<clang::EnumDecl>(cast<clang::NamedDecl *>(decl));
+      });
+
+  if (found != foundDecls.end()) {
+    return cast<clang::EnumDecl>(cast<clang::NamedDecl *>(*found));
+  }
+
+  // If a swift_private attribute has been attached to the enum, its name will
+  // be prefixed with two underscores
+  llvm::SmallString<32> swiftPrivateName;
+  swiftPrivateName += "__";
+  swiftPrivateName += typedefDecl->getName();
+  foundDecls = lookupTable->lookup(
+      SerializedSwiftName(Impl.SwiftContext.getIdentifier(swiftPrivateName)),
+      EffectiveClangContext());
+
+  auto swiftPrivateFound =
+      llvm::find_if(foundDecls, [](SwiftLookupTable::SingleEntry decl) {
+        return isa<clang::NamedDecl *>(decl) &&
+               isa<clang::EnumDecl>(cast<clang::NamedDecl *>(decl)) &&
+               cast<clang::NamedDecl *>(decl)
+                   ->hasAttr<clang::SwiftPrivateAttr>();
+      });
+
+  if (swiftPrivateFound != foundDecls.end()) {
+    return cast<clang::EnumDecl>(cast<clang::NamedDecl *>(*swiftPrivateFound));
+  }
+
+  return std::nullopt;
 }
 
 ImportedType importer::findOptionSetEnum(clang::QualType type,

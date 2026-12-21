@@ -605,11 +605,100 @@ getReturnTypeAsRecordDeclPtr(const clang::NamedDecl *ND) {
   return retTy->getPointeeType()->getAsRecordDecl();
 }
 
+/// Match a `[[swift_attr("...")]]` annotation on the given Clang decl.
+///
+/// \param decl The Clang declaration to inspect.
+/// \param patterns List of (attribute name, value) pairs.
+/// \returns The value for the first matching attribute, or `std::nullopt`.
+template <typename T>
+static std::optional<T>
+matchSwiftAttr(const clang::Decl *decl,
+               llvm::ArrayRef<std::pair<llvm::StringRef, T>> patterns) {
+  if (!decl)
+    return std::nullopt;
+
+  for (const auto *swiftAttr : getSwiftAttrs(decl)) {
+    for (const auto &p : patterns) {
+      if (swiftAttr->getAttribute() == p.first)
+        return p.second;
+    }
+  }
+  return std::nullopt;
+}
+
+/// Determines the ownership convention of functions that return libkern's
+/// OSMetaClassBase or one of its subclasses.
+///
+/// - Methods which start with "get" or "Get" are assumed to be getters.
+///   They return at "+0" and the caller is not responsible for releasing the
+///   returned object.
+///
+/// - All other methods are assumed to return at "+1", and the caller is
+///   responsible for releasing the returned object.
+///
+/// \param decl The Clang function or method declaration to inspect.
+/// \returns Matched `ResultConvention`, or `std::nullopt` if none applies.
+static std::optional<ResultConvention>
+getLibkernOwnershipOfReturnedFRT(const clang::NamedDecl *decl,
+                                 ASTContext &ctx) {
+  auto *func = dyn_cast<clang::FunctionDecl>(decl);
+  if (!func)
+    return std::nullopt;
+
+  auto *recordDecl = getReturnTypeAsRecordDeclPtr(func);
+  if (!recordDecl)
+    return std::nullopt;
+
+  recordDecl = recordDecl->getDefinition();
+  if (!recordDecl)
+    return std::nullopt;
+
+  auto info = evaluateOrDefault(
+      ctx.evaluator, ForeignReferenceTypeInfoRequest({recordDecl}), {});
+  if (!info.isLibkernObject())
+    return std::nullopt;
+
+  if (!func->getIdentifier())
+    return std::nullopt;
+
+  auto consumeSynthesizedPrefixes = [](StringRef &funcName) -> bool {
+    bool consumed = false;
+    while (funcName.consume_front("__synthesizedVirtualCall_") ||
+           funcName.consume_front("__synthesizedBaseCall_"))
+      consumed = true;
+    return consumed;
+  };
+
+  StringRef funcName = func->getName();
+  // If this is a synthesized thunk, consume the prefix we added.
+  if (func->isImplicit()) {
+    if (!consumeSynthesizedPrefixes(funcName))
+      return std::nullopt;
+    if (funcName.starts_with("operator"))
+      return std::nullopt;
+  }
+
+  // Strip leading underscores.
+  funcName = funcName.substr(funcName.find_first_not_of('_'));
+
+  if (funcName == "safeMetaCast" || funcName == "requiredMetaCast" ||
+      funcName == "metaCast")
+    return ResultConvention::Unowned;
+
+  if (funcName.ends_with("Matching"))
+    return std::nullopt;
+
+  if (!funcName.starts_with("get") && !funcName.starts_with("Get"))
+    return ResultConvention::Owned;
+
+  return ResultConvention::Unowned;
+}
+
 /// Returns the convention given by SWIFT_RETURNED_AS_(UN)RETAINED_BY_DEFAULT
 /// on \p decl itself, ignoring its bases.
 static std::optional<ResultConvention>
 getDefaultReturnConvention(const clang::Decl *decl) {
-  return importer::matchSwiftAttr<ResultConvention>(
+  return matchSwiftAttr<ResultConvention>(
       decl, {{"returned_as_unretained_by_default", ResultConvention::Unowned},
              {"returned_as_retained_by_default", ResultConvention::Owned}});
 }
@@ -661,7 +750,7 @@ static void diagnoseMissingReturnsRetained(ClangImporter::Implementation &Impl,
 
   // If this returns OSMetaClassBase or one of its subclasses, rely on libkern's
   // ownership rules.
-  if (importer::getLibkernOwnershipOfReturnedFRT(clangFunc, ctx))
+  if (getLibkernOwnershipOfReturnedFRT(clangFunc, ctx))
     return;
 
   // If we reached here, then we have a call to an unannotated, Clang-imported
@@ -716,62 +805,6 @@ swift::importer::getOwnershipOfReturnedFRT(const clang::NamedDecl *decl,
   }
 
   return std::nullopt;
-}
-
-std::optional<ResultConvention>
-swift::importer::getLibkernOwnershipOfReturnedFRT(const clang::NamedDecl *decl,
-                                                  ASTContext &ctx) {
-  auto *func = dyn_cast<clang::FunctionDecl>(decl);
-  if (!func)
-    return std::nullopt;
-
-  auto *recordDecl = getReturnTypeAsRecordDeclPtr(func);
-  if (!recordDecl)
-    return std::nullopt;
-
-  recordDecl = recordDecl->getDefinition();
-  if (!recordDecl)
-    return std::nullopt;
-
-  auto info = evaluateOrDefault(
-      ctx.evaluator, ForeignReferenceTypeInfoRequest({recordDecl}), {});
-  if (!info.isLibkernObject())
-    return std::nullopt;
-
-  if (!func->getIdentifier())
-    return std::nullopt;
-
-  auto consumeSynthesizedPrefixes = [](StringRef &funcName) -> bool {
-    bool consumed = false;
-    while (funcName.consume_front("__synthesizedVirtualCall_") ||
-           funcName.consume_front("__synthesizedBaseCall_"))
-      consumed = true;
-    return consumed;
-  };
-
-  StringRef funcName = func->getName();
-  // If this is a synthesized thunk, consume the prefix we added.
-  if (func->isImplicit()) {
-    if (!consumeSynthesizedPrefixes(funcName))
-      return std::nullopt;
-    if (funcName.starts_with("operator"))
-      return std::nullopt;
-  }
-
-  // Strip leading underscores.
-  funcName = funcName.substr(funcName.find_first_not_of('_'));
-
-  if (funcName == "safeMetaCast" || funcName == "requiredMetaCast" ||
-      funcName == "metaCast")
-    return ResultConvention::Unowned;
-
-  if (funcName.ends_with("Matching"))
-    return std::nullopt;
-
-  if (!funcName.starts_with("get") && !funcName.starts_with("Get"))
-    return ResultConvention::Owned;
-
-  return ResultConvention::Unowned;
 }
 
 //===----------------------------------------------------------------------===//

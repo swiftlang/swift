@@ -594,9 +594,10 @@ static void addDefaultPICArgument(std::vector<std::string> &invocationArgStrs,
     llvm::append_values(invocationArgStrs, "-fPIC");
 }
 
-void importer::getNormalInvocationArguments(
-    std::vector<std::string> &invocationArgStrs, ASTContext &ctx,
-    bool ignoreClangTarget) {
+/// Add command-line arguments for a normal import of Clang code.
+static void
+getNormalInvocationArguments(std::vector<std::string> &invocationArgStrs,
+                             ASTContext &ctx, bool ignoreClangTarget) {
   const auto &LangOpts = ctx.LangOpts;
   llvm::Triple triple = LangOpts.Target;
   // Use clang specific target triple if given.
@@ -992,7 +993,8 @@ getEmbedBitcodeInvocationArguments(std::vector<std::string> &invocationArgStrs,
   addDefaultPICArgument(invocationArgStrs, ctx.LangOpts, ctx.LangOpts.Target);
 }
 
-void importer::addCommonInvocationArguments(
+/// Add command-line arguments common to all imports of Clang code.
+static void addCommonInvocationArguments(
     std::vector<std::string> &invocationArgStrs, ASTContext &ctx,
     bool requiresBuiltinHeadersInSystemModules, bool needSystemVFSOverlay,
     bool ignoreClangTarget) {
@@ -6479,6 +6481,8 @@ canDeriveNonEscapabilityFromMembers(const clang::CXXRecordDecl *decl) {
   return true;
 }
 
+namespace {
+
 /// An escapability verdict, with the reason behind it when it is Unknown.
 ///
 /// The reason is absent on paths that reach Unknown without recording one -- an
@@ -6489,6 +6493,8 @@ struct EscapabilityResult {
   CxxEscapability escapability;
   std::optional<importer::CxxUnknownEscapability> unknown;
 };
+
+} // end anonymous namespace
 
 /// The shared implementation of ClangTypeEscapability.
 static EscapabilityResult
@@ -7820,6 +7826,20 @@ findContextInterfaceAndImplementation(DeclContext *dc) {
   return constructResult(interfaceDecls, implDecls, classDecl, categoryName);
 }
 
+/// The overloaded operator named \p name, e.g. "operator==", if any.
+static std::optional<clang::OverloadedOperatorKind>
+getCxxOperatorKind(StringRef name) {
+  if (!name.starts_with("operator"))
+    return std::nullopt;
+  for (unsigned i = clang::OO_None + 1; i < clang::NUM_OVERLOADED_OPERATORS;
+       ++i) {
+    auto op = static_cast<clang::OverloadedOperatorKind>(i);
+    if (name == getCxxOperatorName(op))
+      return op;
+  }
+  return std::nullopt;
+}
+
 static void lookupRelatedFuncs(AbstractFunctionDecl *func,
                                llvm::SmallSetVector<ValueDecl *, 4> &results) {
   DeclName swiftName;
@@ -7850,7 +7870,7 @@ static void lookupRelatedFuncs(AbstractFunctionDecl *func,
   std::optional<clang::OverloadedOperatorKind> opKind;
   if (func->getAttrs().hasAttribute<CxxDeclAttr>()) {
     StringRef cxxName = func->getCDeclName();
-    opKind = importer::getCxxOperatorKind(cxxName);
+    opKind = getCxxOperatorKind(cxxName);
     if (opKind)
       foreignName =
           DeclName(ctx.getIdentifier(clang::getOperatorSpelling(*opKind)));
@@ -7858,29 +7878,59 @@ static void lookupRelatedFuncs(AbstractFunctionDecl *func,
       foreignName = DeclName(ctx.getIdentifier(cxxName));
   }
 
-  if (auto ty = func->getDeclContext()->getSelfNominalTypeDecl()) {
+  auto *ty = func->getDeclContext()->getSelfNominalTypeDecl();
+  // An instance method whose `self` is a `Ref` of a cell implements a method
+  // of the C++ record in the cell.
+  bool isConstCell;
+  NominalTypeDecl *cellSelfRecord =
+      func->isInstanceMember()
+          ? importer::getCellSelfRecord(func->getDeclContext(), isConstCell)
+          : nullptr;
+  if (cellSelfRecord)
+    ty = cellSelfRecord;
+
+  if (ty) {
     NLOptions options = {NLFlags::QualifiedDefault,
                          NLFlags::IgnoreAccessControl,
                          NLFlags::IgnoreMissingImports};
     // Lookup in the imported type's context applies module shadowing, which
     // lets a C++ member shadow the Swift extension members implementing it.
     if (importer::isClangNamespace(func->getDeclContext()) ||
-        importer::isClangCxxRecord(func->getDeclContext()))
+        importer::isClangCxxRecord(func->getDeclContext()) || cellSelfRecord)
       options -= NLFlags::RemoveNonVisible;
+    // The methods of a C++ record are also implemented in extensions of a
+    // `Ref` of a cell of the record.
+    NominalTypeDecl *ref = nullptr;
+    if (isa_and_nonnull<clang::CXXRecordDecl>(ty->getClangDecl()))
+      ref = ctx.getRefDecl();
     auto doLookup = [&](DeclName name) {
-      SmallVector<ValueDecl *, 4> found;
-      ty->lookupQualified({ty}, DeclNameRef(name), loc, options, found);
-      for (ValueDecl *vd : found) {
-        // Qualified lookup matches members by base name only, so a compound
-        // query like `foo(_:)` also returns `foo(_:_:)`. Enforce the full
-        // compound name here to support overloads of different arity.
-        if (name.isCompoundName() && isa<AbstractFunctionDecl>(vd) &&
-            vd->getName() != name)
+      for (NominalTypeDecl *nominal : {ty, ref}) {
+        if (!nominal)
           continue;
-        // A member inherited from a base class belongs to another C++ class.
-        if (vd->getDeclContext()->getSelfNominalTypeDecl() != ty)
-          continue;
-        results.insert(vd);
+        SmallVector<ValueDecl *, 4> found;
+        nominal->lookupQualified({nominal}, DeclNameRef(name), loc, options,
+                                 found);
+        for (ValueDecl *vd : found) {
+          // Qualified lookup matches members by base name only, so a compound
+          // query like `foo(_:)` also returns `foo(_:_:)`. Enforce the full
+          // compound name here to support overloads of different arity.
+          if (name.isCompoundName() && isa<AbstractFunctionDecl>(vd) &&
+              vd->getName() != name)
+            continue;
+          const auto *dc = vd->getDeclContext();
+          if (nominal == ty) {
+            // A member inherited from a base class belongs to another C++
+            // class.
+            if (dc->getSelfNominalTypeDecl() != ty)
+              continue;
+          } else {
+            bool isConst;
+            if (!vd->isInstanceMember() ||
+                importer::getCellSelfRecord(dc, isConst) != ty)
+              continue;
+          }
+          results.insert(vd);
+        }
       }
     };
     doLookup(swiftName);
@@ -7984,6 +8034,10 @@ selectImplementedOverloads(const AbstractFunctionDecl *func,
 
   if (selected.size() > 1) {
     auto isMutating = [](const Decl *decl) {
+      // A `Ref` of a `MutableCell` as `self` is a non-const `this`.
+      bool isConstCell;
+      if (importer::getCellSelfRecord(decl->getDeclContext(), isConstCell))
+        return !isConstCell;
       if (const auto *fd = dyn_cast<FuncDecl>(decl))
         return fd->isMutating();
       return false;
@@ -10386,11 +10440,15 @@ SourceLoc swift::extractNearestSourceLoc(ClangDeclExplicitSafetyDescriptor desc)
   return SourceLoc();
 }
 
+namespace {
+
 /// A safety verdict, with the reason behind it when it is Unsafe.
 struct SafetyResult {
   ExplicitSafety safety;
   std::optional<importer::CxxUnsafetyExplanation> unsafe;
 };
+
+} // end anonymous namespace
 
 /// Whether a pointer or reference to \p pointeeType is unsafe. It is, unless it
 /// points to a function or to a foreign reference type, whose lifetime is
@@ -10768,8 +10826,10 @@ ImportPath::Builder ClangImporter::Implementation::getSwiftModulePath(
   return builder;
 }
 
-std::optional<clang::QualType>
-importer::getCxxReferencePointeeTypeOrNone(const clang::Type *type) {
+/// Returns the pointee type if the given type is a C++ `const`
+/// reference type, `None` otherwise.
+static std::optional<clang::QualType>
+getCxxReferencePointeeTypeOrNone(const clang::Type *type) {
   if (type->isReferenceType())
     return type->getPointeeType();
   return {};
@@ -10928,19 +10988,6 @@ StringRef importer::getCxxOperatorName(clang::OverloadedOperatorKind op) {
   llvm_unreachable("unknown overloaded operator kind");
 }
 
-std::optional<clang::OverloadedOperatorKind>
-importer::getCxxOperatorKind(StringRef name) {
-  if (!name.starts_with("operator"))
-    return std::nullopt;
-  for (unsigned i = clang::OO_None + 1; i < clang::NUM_OVERLOADED_OPERATORS;
-       ++i) {
-    auto op = static_cast<clang::OverloadedOperatorKind>(i);
-    if (name == getCxxOperatorName(op))
-      return op;
-  }
-  return std::nullopt;
-}
-
 Type importer::getCellReferent(Type type, bool &isConst) {
   if (Type object = type->getOptionalObjectType())
     type = object;
@@ -10997,6 +11044,27 @@ Type importer::getCellParameterProjection(Type type,
   Type pointer = referent->wrapInPointer(isConst ? PTK_UnsafePointer
                                                  : PTK_UnsafeMutablePointer);
   return isOptional ? Type(OptionalType::get(pointer)) : pointer;
+}
+
+NominalTypeDecl *importer::getCellSelfRecord(const DeclContext *dc,
+                                             bool &isConst) {
+  const auto *ext = dyn_cast<ExtensionDecl>(dc);
+  if (!ext)
+    return nullptr;
+  const auto *ref = ext->getExtendedNominal();
+  if (!ref || ref != ext->getASTContext().getRefDecl())
+    return nullptr;
+  // `Value` is bound by the extension's generic signature.
+  Type self = ext->getSelfInterfaceType();
+  if (auto signature = ext->getGenericSignature())
+    self = signature.getReducedType(self);
+  Type referent = getCellReferent(self, isConst);
+  if (!referent || referent->isForeignReferenceType())
+    return nullptr;
+  auto *record = referent->getAnyNominal();
+  if (!record || !isa_and_nonnull<clang::CXXRecordDecl>(record->getClangDecl()))
+    return nullptr;
+  return record;
 }
 
 bool importer::isSymbolicCircularBase(const clang::CXXRecordDecl *symbolicClass,

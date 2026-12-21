@@ -774,7 +774,13 @@ bool swift::isRepresentableInLanguage(
     return failure();
   if (checkObjCWithGenericParams(AFD, Reason))
     return failure();
-  if (checkObjCInExtensionContext(AFD, Reason))
+  // A `@cxx` method whose `self` is a `Ref` of a cell is declared in an
+  // extension of `Ref` that binds `Value`.
+  bool isConstCell;
+  bool hasCellSelf =
+      language == ForeignLanguage::Cxx &&
+      importer::getCellSelfRecord(AFD->getDeclContext(), isConstCell);
+  if (!hasCellSelf && checkObjCInExtensionContext(AFD, Reason))
     return failure();
   if (checkObjCActorIsolation(AFD, Reason))
     return failure();
@@ -874,16 +880,20 @@ bool swift::isRepresentableInLanguage(
 
   // A C++ method receives `this` from its caller, so a `@cxx` implementation
   // takes `self` with default ownership: `mutating` for a non-const method
-  // and nothing for a const one.
+  // and nothing for a const one. A `self` that is a `Ref` of a cell is the
+  // `this` pointer, so it is never `mutating`.
   if (language == ForeignLanguage::Cxx) {
     if (auto *FD = dyn_cast<FuncDecl>(AFD); FD && FD->isInstanceMember()) {
       auto selfAccess = FD->getSelfAccessKind();
       bool isConsuming = selfAccess == SelfAccessKind::Consuming ||
                          selfAccess == SelfAccessKind::LegacyConsuming;
-      if (isConsuming || selfAccess == SelfAccessKind::Borrowing) {
+      bool isMutatingRef =
+          hasCellSelf && selfAccess == SelfAccessKind::Mutating;
+      if (isConsuming || selfAccess == SelfAccessKind::Borrowing ||
+          isMutatingRef) {
         softenIfAccessNote(AFD, Reason.getAttr(),
                            AFD->diagnose(diag::cxx_self_ownership_unsupported,
-                                         AFD, isConsuming)
+                                         AFD, isMutatingRef ? 2 : isConsuming)
                                .limitBehavior(behavior));
         Reason.describe(AFD);
         return failure();
@@ -3351,8 +3361,11 @@ void TypeChecker::inferCxxImplementationAddressability(
             ctx.getClangModuleLoader()->getOriginalForVirtualThunk(thunk))
       interface = original;
 
+  // A `self` that is a `Ref` of a cell is the address already.
+  bool isConstCell;
   if (interface->getAttrs().hasAttribute<AddressableSelfAttr>() &&
-      !fn->getAttrs().hasAttribute<AddressableSelfAttr>()) {
+      !fn->getAttrs().hasAttribute<AddressableSelfAttr>() &&
+      !importer::getCellSelfRecord(fn->getDeclContext(), isConstCell)) {
     fn->addAttribute(new (ctx) AddressableSelfAttr(/*implicit=*/true));
     if (auto *self = fn->getImplicitSelfDecl())
       self->setAddressable();
@@ -4567,7 +4580,20 @@ private:
 
     auto *reqFD = dyn_cast<FuncDecl>(req);
     auto *candFD = dyn_cast<FuncDecl>(cand);
-    if (!reqFD || !candFD || reqFD->isMutating() == candFD->isMutating())
+    if (!reqFD || !candFD)
+      return false;
+
+    // A `self` that is a `Ref` of a cell agrees through the kind of cell.
+    bool isConstCell;
+    if (importer::getCellSelfRecord(cand->getDeclContext(), isConstCell)) {
+      if (reqFD->isMutating() != isConstCell)
+        return false;
+      diagnose(cand, diag::cxx_cell_self_constness_mismatch, cand,
+               !reqFD->isMutating(), req);
+      return true;
+    }
+
+    if (reqFD->isMutating() == candFD->isMutating())
       return false;
 
     unsigned which = candFD->isMutating() ? 2 : method->isConst() ? 1 : 0;
@@ -4656,12 +4682,14 @@ private:
       return false;
 
     const auto *method = dyn_cast<clang::CXXMethodDecl>(clangFD);
-    bool selfNeedsUnsafe = method && method->isInstance() &&
-                           !isa<clang::CXXConstructorDecl>(method) &&
-                           cand->isInstanceMember() &&
-                           !cand->getDeclContext()
-                                ->getSelfInterfaceType()
-                                ->isForeignReferenceType();
+    bool isConstCell;
+    bool selfNeedsUnsafe =
+        method && method->isInstance() &&
+        !isa<clang::CXXConstructorDecl>(method) && cand->isInstanceMember() &&
+        !cand->getDeclContext()
+             ->getSelfInterfaceType()
+             ->isForeignReferenceType() &&
+        !importer::getCellSelfRecord(cand->getDeclContext(), isConstCell);
 
     SmallVector<unsigned, 4> unsafeParams;
     for (unsigned i = 0, n = clangFD->getNumParams(); i != n; ++i) {
