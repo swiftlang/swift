@@ -24,6 +24,9 @@ extension BeginBorrowInst : OnoneSimplifiable, SILCombineSimplifiable {
       if tryReplaceBorrowWithOwnedOperand(beginBorrow: self, context) {
         return
       }
+      if tryRemoveBorrowedForwardingCast(beginBorrow: self, context) {
+        return
+      }
     case .guaranteed:
       if tryReplaceInnerBorrowScope(beginBorrow: self, context) {
         return
@@ -130,6 +133,114 @@ private func tryReplaceBorrowWithOwnedOperand(beginBorrow: BeginBorrowInst, _ co
     return true
   }
   return false
+}
+
+/// Removes an owned `convert_function` which is only borrowed, if all uses of the borrow scope are
+/// `convert_function`s. This enables combining the `convert_function`s.
+/// The type of the borrow changes, therefore all its uses must be `convert_function`s, which can
+/// absorb the type difference.
+/// ```
+///   %1 = convert_function %0 to $T1
+///   %2 = begin_borrow %1
+///   %3 = convert_function %2 to $T2
+///   // ... uses of %3
+///   end_borrow %2
+///   destroy_value %1
+/// ```
+/// ->
+/// ```
+///   %2 = begin_borrow %0
+///   %3 = convert_function %2 to $T2
+///   // ... uses of %3
+///   end_borrow %2
+///   destroy_value %0
+/// ```
+///
+/// The same is done for an owned `unchecked_ref_cast` or `upcast` if all uses of the borrow scope are
+/// `unchecked_ref_cast`s:
+/// ```
+///   %1 = unchecked_ref_cast %0 : $C to $Builtin.BridgeObject
+///   %2 = begin_borrow %1
+///   %3 = unchecked_ref_cast %2 to $D
+///   // ... uses of %3
+///   end_borrow %2
+///   destroy_value %1
+/// ```
+/// ->
+/// ```
+///   %2 = begin_borrow %0
+///   %3 = unchecked_ref_cast %2 to $D
+///   // ... uses of %3
+///   end_borrow %2
+///   destroy_value %0
+/// ```
+/// Besides enabling combining the casts, this lets IRGen emit a native release of the original
+/// reference instead of e.g. a `swift_bridgeObjectRelease`.
+private func tryRemoveBorrowedForwardingCast(beginBorrow: BeginBorrowInst, _ context: SimplifyContext) -> Bool {
+  guard let cast = beginBorrow.borrowedValue as? SingleValueInstruction & UnaryInstruction,
+        cast.operand.value.ownership == .owned
+  else {
+    return false
+  }
+  switch cast {
+  case let cfi as ConvertFunctionInst where !cfi.withoutActuallyEscaping:
+    break
+  case is UncheckedRefCastInst, is UpcastInst:
+    break
+  default:
+    return false
+  }
+
+  for use in cast.uses {
+    switch use.instruction {
+    case beginBorrow:
+      for borrowUse in beginBorrow.uses {
+        switch borrowUse.instruction {
+        case is EndBorrowInst:
+          break
+        case let secondCfi as ConvertFunctionInst where !secondCfi.withoutActuallyEscaping:
+          guard cast is ConvertFunctionInst else {
+            return false
+          }
+        case is UncheckedRefCastInst:
+          // An `unchecked_ref_cast` can cast from any reference type. Therefore it's fine to replace
+          // its operand with the original operand of `cast`.
+          guard cast is UncheckedRefCastInst || cast is UpcastInst else {
+            return false
+          }
+        default:
+          return false
+        }
+      }
+    case is DestroyValueInst:
+      break
+    case is DebugValueInst where !context.preserveDebugInfo:
+      break
+    default:
+      return false
+    }
+  }
+
+  let fromValue = cast.operand.value
+  for use in cast.uses {
+    switch use.instruction {
+    case beginBorrow:
+      let builder = Builder(before: beginBorrow, context)
+      let newBorrow = builder.createBeginBorrow(of: fromValue,
+                                                isLexical: beginBorrow.isLexical,
+                                                hasPointerEscape: beginBorrow.hasPointerEscape,
+                                                isFromVarDecl: beginBorrow.isFromVarDecl)
+      beginBorrow.replace(with: newBorrow, context)
+    case is DestroyValueInst:
+      use.set(to: fromValue, context)
+    case let debugValue as DebugValueInst:
+      context.erase(instruction: debugValue)
+    default:
+      fatalError("unexpected user")
+    }
+  }
+  context.erase(instruction: cast)
+  return true
 }
 
 /// Removes a borrow scope if the borrowed operand is already a guaranteed value.
