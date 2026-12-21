@@ -9,10 +9,13 @@ Get-Dependencies pins. It runs BuildToolchain.ps1, FinishToolchain.ps1,
 BuildSDK.ps1, TestToolchain.ps1 and BuildInstaller.ps1 in separate processes,
 and runs the steps that do not depend on each other at the same time:
 
+- The early swift-driver builds while the tools that run during the build do,
+  before the Stage1 compilers.
 - After the Stage1 toolchain, the Windows SDKs of the other architectures and
   the Android SDK build in the background, while the SDK of the host and then
-  the toolchain build. The other Windows SDKs install into build roots of their
-  own, which are merged into the image when they are done.
+  the toolchain build. The Stage2 compilers are configured while the SDK of the
+  host builds. The other Windows SDKs install into build roots of their own,
+  which are merged into the image when they are done.
 - The package tests run in the background. The test suites of the compilers
   build what they need once, then check-swift runs while the other tests run
   in the background.
@@ -482,6 +485,22 @@ function Invoke-PrimaryBuildJob([string] $Name, [string] $Script, [Hashtable] $O
   Wait-PrimaryBuildJob (Start-BuildJob $Name $Script $Overrides)
 }
 
+# Starts steps of BuildToolchain.ps1 in the background.
+function Start-ToolchainSteps([string[]] $Steps, [BuildJobPriority] $Priority = [BuildJobPriority]::Normal) {
+  $Name = "BuildToolchain-$($Steps -join "-")"
+  Start-BuildJob $Name BuildToolchain.ps1 -Priority $Priority @{
+    Steps = $Steps;
+    WindowsSDKArchitectures = $SelectedWindowsSDKArchitectures;
+    AndroidSDKArchitectures = $SelectedAndroidSDKArchitectures;
+  }
+}
+
+# Runs steps of BuildToolchain.ps1 and waits for them, printing their log as
+# they run.
+function Invoke-ToolchainSteps([string[]] $Steps) {
+  Wait-PrimaryBuildJob (Start-ToolchainSteps $Steps)
+}
+
 # Stops the jobs that are still running.
 function Stop-RunningBuildJobs {
   foreach ($Job in $Jobs.ToArray()) {
@@ -599,29 +618,44 @@ if ($Clean) {
 }
 
 if ($Toolchain) {
-  Invoke-PrimaryBuildJob "BuildToolchain-Stage1" BuildToolchain.ps1 @{
-    Mode = "Stage1";
-    WindowsSDKArchitectures = $SelectedWindowsSDKArchitectures;
-    AndroidSDKArchitectures = $SelectedAndroidSDKArchitectures;
-  }
+  # The early swift-driver only needs the pinned toolchain.
+  $DriverJob = Start-ToolchainSteps EarlySwiftDriver
+  Invoke-ToolchainSteps BuildTools
+  Wait-SecondaryBuildJobs @($DriverJob)
+  Invoke-ToolchainSteps Stage1Compilers
   Remove-InstalledSDKs $WindowsSDKBuilds
 }
 
 # The toolchain builds against the dynamic SDK of the host.
-$HostSDKJob = $null
+$HostSDKOverrides = $null
 if ($SelectedWindowsSDKArchitectures -contains $HostSDKArchitecture) {
-  $HostSDKJob = Start-BuildJob "BuildSDK-Windows-$HostSDKArchitecture" BuildSDK.ps1 @{
+  $HostSDKOverrides = @{
     Platform = "Windows";
     Architectures = @($HostSDKArchitecture);
     SupportedArchitectures = $SelectedWindowsSDKArchitectures;
     LinkModes = @($WindowsSDKLinkModes) + @(if ($Toolchain -and $WindowsSDKLinkModes -notcontains "dynamic") { "dynamic" });
   }
 } elseif ($Toolchain) {
-  $HostSDKJob = Start-BuildJob "BuildSDK-Windows-$HostSDKArchitecture" BuildSDK.ps1 @{
+  $HostSDKOverrides = @{
     Platform = "Windows";
     Architectures = @($HostSDKArchitecture);
     LinkModes = @("dynamic");
   }
+}
+
+# The Stage2 compilers only need the C libdispatch of the SDK of the host to be
+# configured, so they are configured while the rest of the SDK builds.
+$Stage2ConfigureJob = $null
+$HostSDKJob = $null
+if ($HostSDKOverrides) {
+  if ($Toolchain) {
+    Invoke-PrimaryBuildJob "BuildSDK-Windows-$HostSDKArchitecture-CDispatch" BuildSDK.ps1 ($HostSDKOverrides + @{
+      Steps = @("CDispatch");
+    })
+    Invoke-ToolchainSteps CMark
+    $Stage2ConfigureJob = Start-ToolchainSteps ConfigureStage2Compilers
+  }
+  $HostSDKJob = Start-BuildJob "BuildSDK-Windows-$HostSDKArchitecture" BuildSDK.ps1 $HostSDKOverrides
 }
 
 # The projects of the SDK install some files to the same paths for every
@@ -657,17 +691,13 @@ if ($HostSDKJob) {
 }
 
 if ($Toolchain) {
-  Invoke-PrimaryBuildJob "BuildToolchain-Stage2" BuildToolchain.ps1 @{
-    Mode = "Stage2";
-    WindowsSDKArchitectures = $SelectedWindowsSDKArchitectures;
-    AndroidSDKArchitectures = $SelectedAndroidSDKArchitectures;
-  }
+  # The host SDK is always built with -Toolchain, so the Stage2 compilers were
+  # configured while it built.
+  Wait-SecondaryBuildJobs @($Stage2ConfigureJob)
+  Invoke-ToolchainSteps Stage2Compilers, CompilerRuntime, Macros, Tools, Format, PackageManager
+
   if ($IncludeNoAsserts) {
-    Invoke-PrimaryBuildJob "BuildToolchain-Stage2NoAsserts" BuildToolchain.ps1 @{
-      Mode = "Stage2NoAsserts";
-      WindowsSDKArchitectures = $SelectedWindowsSDKArchitectures;
-      AndroidSDKArchitectures = $SelectedAndroidSDKArchitectures;
-    }
+    Invoke-ToolchainSteps Stage2NoAssertsCompilers
   }
   Invoke-PrimaryBuildJob "FinishToolchain" FinishToolchain.ps1
 }
