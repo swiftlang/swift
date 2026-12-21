@@ -1,6 +1,6 @@
 // {"kind":"typecheck","original":"ad4e7171","signature":"swift::TypeDecl::getName() const","signatureAssert":"Assertion failed: (isTypeContext()), function getSelfInterfaceType"}
-// The crash depends on the C++ parser's handling of this input, which ASTGen
-// handles differently. Expect it to fail, so that we notice if it crashes again.
+// The C++ parser diagnoses a subscript outside a type but leaves it valid (unlike 'init');
+// ASTGen marks it invalid, so Sema skips the generic-parameter check that asserts.
 // XFAIL: parser_astgen
 // RUN: not --crash %target-swift-frontend -typecheck %s
 extension {
