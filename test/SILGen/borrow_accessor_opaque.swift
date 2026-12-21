@@ -1,6 +1,7 @@
 // RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values %s
 // RUN: %target-swift-emit-sil -sil-verify-all -o /dev/null -enable-sil-opaque-values %s
 // RUN:%target-swift-frontend -emit-silgen %s -enable-sil-opaque-values | %FileCheck %s
+// RUN: %target-swift-emit-sil -sil-verify-all -o /dev/null %s
 
 
 public final class Klass {}
@@ -257,3 +258,182 @@ struct NoncopyableCheckedContainer<Element: ~Copyable>: ~Copyable {
   }
 }
 
+
+// A borrow accessor read off a `var` base and bound to a `var`. The destination
+// can be initialized in place, so SILGen tries to copy_addr from the lvalue,
+// which needs an address to copy from. A borrow accessor doesn't return one: its
+// result is @guaranteed, an object, or @guaranteed_address, which is an object
+// until addresses are lowered. Load the result instead.
+
+// CHECK-LABEL: sil hidden [ossa] [opaque] @$s22borrow_accessor_opaque015readVarBaseIntoE0yyF : $@convention(thin) () -> () {
+// CHECK:   [[ACCESS:%.*]] = begin_access [read] [unknown]
+// CHECK:   [[SELF:%.*]] = load_borrow [[ACCESS]]
+// CHECK:   [[FN:%.*]] = function_ref @$s22borrow_accessor_opaque7WrapperV1kAA5KlassCvb : $@convention(method) (@guaranteed Wrapper) -> @guaranteed Klass
+// CHECK:   [[RESULT:%.*]] = apply [[FN]]([[SELF]])
+// CHECK:   [[COPY:%.*]] = copy_value [[RESULT]]
+// CHECK:   end_borrow [[RESULT]]
+// CHECK:   end_borrow [[SELF]]
+// CHECK:   end_access [[ACCESS]]
+// CHECK:   store [[COPY]] to [init]
+// CHECK-NOT: copy_addr
+// CHECK: } // end sil function '$s22borrow_accessor_opaque015readVarBaseIntoE0yyF'
+func readVarBaseIntoVar() {
+  var w = Wrapper(_k: Klass())
+  var k = w.k
+}
+
+struct IntWrapper {
+  var _i: Int
+
+  var i: Int {
+    borrow {
+      return _i
+    }
+    mutate {
+      return &_i
+    }
+  }
+}
+
+// CHECK-LABEL: sil hidden [ossa] [opaque] @$s22borrow_accessor_opaque022readTrivialVarBaseIntoF0yyF : $@convention(thin) () -> () {
+// CHECK:   [[ACCESS:%.*]] = begin_access [read] [unknown]
+// CHECK:   [[SELF:%.*]] = load [trivial] [[ACCESS]]
+// CHECK:   [[FN:%.*]] = function_ref @$s22borrow_accessor_opaque10IntWrapperV1iSivb : $@convention(method) (IntWrapper) -> @guaranteed Int
+// CHECK:   [[RESULT:%.*]] = apply [[FN]]([[SELF]])
+// CHECK:   end_access [[ACCESS]]
+// CHECK:   store [[RESULT]] to [trivial]
+// CHECK-NOT: copy_addr
+// CHECK: } // end sil function '$s22borrow_accessor_opaque022readTrivialVarBaseIntoF0yyF'
+func readTrivialVarBaseIntoVar() {
+  var w = IntWrapper(_i: 5)
+  var i = w.i
+}
+
+// The result of the borrow accessor is the base of another component, which
+// then projects an object too.
+struct NestedWrapper {
+  var _w: IntWrapper
+
+  var w: IntWrapper {
+    borrow {
+      return _w
+    }
+    mutate {
+      return &_w
+    }
+  }
+}
+
+// CHECK-LABEL: sil hidden [ossa] [opaque] @$s22borrow_accessor_opaque22readNestedFieldIntoVaryyF : $@convention(thin) () -> () {
+// CHECK:   [[RESULT:%.*]] = apply {{%.*}}({{%.*}}) : $@convention(method) (NestedWrapper) -> @guaranteed IntWrapper
+// CHECK:   [[FIELD:%.*]] = struct_extract [[RESULT]], #IntWrapper._i
+// CHECK:   store [[FIELD]] to [trivial]
+// CHECK-NOT: copy_addr
+// CHECK: } // end sil function '$s22borrow_accessor_opaque22readNestedFieldIntoVaryyF'
+func readNestedFieldIntoVar() {
+  var n = NestedWrapper(_w: IntWrapper(_i: 5))
+  var i = n.w._i
+}
+
+// The same with the result of a generic borrow accessor, which is
+// @guaranteed_address.
+// CHECK-LABEL: sil hidden [ossa] [opaque] @$s22borrow_accessor_opaque21readMutableRefIntoVaryyF : $@convention(thin) () -> () {
+// CHECK:   [[RESULT:%.*]] = apply {{%.*}}<Int>({{%.*}}) : $@convention(method) <τ_0_0 where τ_0_0 : ~Copyable> (@guaranteed MutableRef<τ_0_0>) -> @guaranteed_address τ_0_0
+// CHECK:   store [[RESULT]] to [trivial]
+// CHECK-NOT: copy_addr
+// CHECK: } // end sil function '$s22borrow_accessor_opaque21readMutableRefIntoVaryyF'
+func readMutableRefIntoVar() {
+  var x = 5
+  var r = MutableRef(&x)
+  var i = r.value
+}
+
+// The same with a generic, address-only result. AddressLowering copies the
+// borrow accessor's result within the borrow, since the store into the variable
+// is after it has ended.
+// CHECK-LABEL: sil hidden [ossa] [opaque] @$s22borrow_accessor_opaque022readGenericVarBaseIntoF0yyxlF : $@convention(thin) <T> (@in_guaranteed T) -> () {
+// CHECK:   [[ACCESS:%.*]] = begin_access [read] [unknown]
+// CHECK:   [[SELF:%.*]] = load_borrow [[ACCESS]]
+// CHECK:   [[RESULT:%.*]] = apply {{%.*}}<T>([[SELF]]) : $@convention(method) <τ_0_0> (@in_guaranteed SimpleWrapper<τ_0_0>) -> @guaranteed_address τ_0_0
+// CHECK:   [[COPY:%.*]] = copy_value [[RESULT]]
+// CHECK:   end_borrow [[RESULT]]
+// CHECK:   end_access [[ACCESS]]
+// CHECK:   store [[COPY]] to [init]
+// CHECK-NOT: copy_addr
+// CHECK: } // end sil function '$s22borrow_accessor_opaque022readGenericVarBaseIntoF0yyxlF'
+func readGenericVarBaseIntoVar<T>(_ t: T) {
+  var w = SimpleWrapper(_prop: t)
+  var p = w.prop
+}
+
+// Assigning the result to an existing variable instead.
+// CHECK-LABEL: sil hidden [ossa] [opaque] @$s22borrow_accessor_opaque20assignGenericVarBaseyyxlF : $@convention(thin) <T> (@in_guaranteed T) -> () {
+// CHECK:   [[ACCESS:%.*]] = begin_access [read] [unknown]
+// CHECK:   [[SELF:%.*]] = load_borrow [[ACCESS]]
+// CHECK:   [[RESULT:%.*]] = apply {{%.*}}<T>([[SELF]]) : $@convention(method) <τ_0_0> (@in_guaranteed SimpleWrapper<τ_0_0>) -> @guaranteed_address τ_0_0
+// CHECK:   [[COPY:%.*]] = copy_value [[RESULT]]
+// CHECK:   end_borrow [[RESULT]]
+// CHECK:   end_access [[ACCESS]]
+// CHECK:   assign [[COPY]] to
+// CHECK: } // end sil function '$s22borrow_accessor_opaque20assignGenericVarBaseyyxlF'
+func assignGenericVarBase<T>(_ t: T) {
+  var w = SimpleWrapper(_prop: t)
+  var p = t
+  p = w.prop
+}
+
+// The result of a generic borrow accessor is the base of a stored property.
+// The field is extracted from the borrowed result, which is still borrowed when
+// it is copied.
+struct GenericPair<T> {
+  var x: T
+  var y: T
+}
+
+struct GenericPairWrapper<T> {
+  var _pair: GenericPair<T>
+
+  var pair: GenericPair<T> {
+    borrow {
+      return _pair
+    }
+    mutate {
+      return &_pair
+    }
+  }
+}
+
+// AddressLowering copies the field within the borrow, since the store into the
+// variable is after it has ended.
+// CHECK-LABEL: sil hidden [ossa] [opaque] @$s22borrow_accessor_opaque37readFieldOfGenericBorrowResultIntoVaryyxlF : $@convention(thin) <T> (@in_guaranteed T) -> () {
+// CHECK:   [[ACCESS:%.*]] = begin_access [read] [unknown]
+// CHECK:   [[SELF:%.*]] = load_borrow [[ACCESS]]
+// CHECK:   [[RESULT:%.*]] = apply {{%.*}}<T>([[SELF]]) : $@convention(method) <τ_0_0> (@in_guaranteed GenericPairWrapper<τ_0_0>) -> @guaranteed_address GenericPair<τ_0_0>
+// CHECK:   [[FIELD:%.*]] = struct_extract [[RESULT]], #GenericPair.x
+// CHECK:   [[COPY:%.*]] = copy_value [[FIELD]]
+// CHECK:   end_borrow [[RESULT]]
+// CHECK:   end_access [[ACCESS]]
+// CHECK:   store [[COPY]] to [init]
+// CHECK-NOT: copy_addr
+// CHECK: } // end sil function '$s22borrow_accessor_opaque37readFieldOfGenericBorrowResultIntoVaryyxlF'
+func readFieldOfGenericBorrowResultIntoVar<T>(_ t: T) {
+  var w = GenericPairWrapper(_pair: GenericPair(x: t, y: t))
+  var p = w.pair.x
+}
+
+// Assigning the field to an existing variable instead.
+// CHECK-LABEL: sil hidden [ossa] [opaque] @$s22borrow_accessor_opaque32assignFieldOfGenericBorrowResultyyxlF : $@convention(thin) <T> (@in_guaranteed T) -> () {
+// CHECK:   [[ACCESS:%.*]] = begin_access [read] [unknown]
+// CHECK:   [[SELF:%.*]] = load_borrow [[ACCESS]]
+// CHECK:   [[RESULT:%.*]] = apply {{%.*}}<T>([[SELF]]) : $@convention(method) <τ_0_0> (@in_guaranteed GenericPairWrapper<τ_0_0>) -> @guaranteed_address GenericPair<τ_0_0>
+// CHECK:   [[FIELD:%.*]] = struct_extract [[RESULT]], #GenericPair.x
+// CHECK:   [[COPY:%.*]] = copy_value [[FIELD]]
+// CHECK:   end_borrow [[RESULT]]
+// CHECK:   end_access [[ACCESS]]
+// CHECK:   assign [[COPY]] to
+// CHECK: } // end sil function '$s22borrow_accessor_opaque32assignFieldOfGenericBorrowResultyyxlF'
+func assignFieldOfGenericBorrowResult<T>(_ t: T) {
+  var w = GenericPairWrapper(_pair: GenericPair(x: t, y: t))
+  var p = t
+  p = w.pair.x
+}

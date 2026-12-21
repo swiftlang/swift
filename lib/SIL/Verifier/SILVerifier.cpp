@@ -2626,11 +2626,21 @@ public:
             "normal destination of try_begin_apply must take the yields, the "
             "token and the allocation");
     for (auto i : indices(yields)) {
+      auto yieldType =
+          calleeConv.getSILType(yields[i], F.getTypeExpansionContext());
       requireSameType(
-          normalBB->getArgument(i)->getType(),
-          calleeConv.getSILType(yields[i], F.getTypeExpansionContext()),
+          normalBB->getArgument(i)->getType(), yieldType,
           "callee yield type does not match try_begin_apply normal argument "
           "type");
+      if (F.hasOwnership()) {
+        require(normalBB->getArgument(i)->getOwnershipKind() ==
+                    ValueOwnershipKind(
+                        F, yieldType,
+                        SILArgumentConvention(yields[i].getConvention()),
+                        calleeConv.silConv),
+                "callee yield ownership does not match try_begin_apply normal "
+                "argument ownership");
+      }
     }
     auto tokenTy = SILType::getSILTokenType(F.getASTContext());
     requireSameType(AI->getTokenArgument()->getType(), tokenTy,
