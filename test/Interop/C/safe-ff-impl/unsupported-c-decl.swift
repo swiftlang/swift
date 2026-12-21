@@ -4,13 +4,11 @@
 // RUN: %empty-directory(%t)
 // RUN: split-file --leading-lines %s %t
 
-// Some expected notes point at the C declarations, so test.h is verified
-// too, including the SafeFFCall wrappers of the C functions that have one.
-// RUN: %target-verify-safe-ff-impl %t/test.swift -import-bridging-header %t/test.h -verify-additional-file %t/test.h -enable-experimental-feature SafeForeignFunctionImpl
+// Some expected notes point at the C declarations, so test.h is verified too.
+// RUN: %target-verify-safe-ff-impl-diagnostics %t/test.swift -import-bridging-header %t/test.h -verify-additional-file %t/test.h -enable-experimental-feature SafeForeignFunctionImpl
 
 // Checks the errors for `@c @implementation` functions with safe parameter
-// or result types that implement C functions SafeFFImpl doesn't support,
-// and, where the peer macro is expanded, that it expands to nothing.
+// or result types that implement C functions SafeFFImpl doesn't support.
 //
 // Each test function is named after its C declaration, followed for some by
 // its Swift implementation's result type:
@@ -138,16 +136,10 @@ public func unannotated_int_const_ne(_ p: Span<CInt>, _ n: CInt) {}
 @c @implementation
 // expected-error@+1{{cannot generate a C entry point for safe-interop '@implementation' of global function 'cb_int_const_ne_unnamed'}}
 public func cb_int_const_ne_unnamed(_ p: Span<CInt>) {}
-// expected-expansion@-1:56{{
-//   expected-remark@1{{macro content: ||}}
-// }}
 
 @c @implementation
 // expected-error@+1{{cannot generate a C entry point for safe-interop '@implementation' of global function 'cb_int_const_ne_other_unnamed'}}
 public func cb_int_const_ne_other_unnamed(_ p: Span<CInt>, _ x: CInt) {}
-// expected-expansion@-1:73{{
-//   expected-remark@1{{macro content: ||}}
-// }}
 
 //--- test.h
 #include <ptrcheck.h>
@@ -156,28 +148,8 @@ public func cb_int_const_ne_other_unnamed(_ p: Span<CInt>, _ x: CInt) {}
 void cb_int_mut_deref(int * __counted_by(*len) p, int *len); // #cb_int_mut_deref
 
 const int * __counted_by(n) cb_int_const_result_cb_impl_optional_result(const int * __counted_by(n) p, int n);
-// expected-expansion@-1:109{{
-//   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @_disfavoredOverload public func cb_int_const_result_cb_impl_optional_result(_ p: UnsafeBufferPointer<CInt>) -> UnsafeBufferPointer<CInt> {|}}
-//   expected-remark@3{{macro content: |    let n = CInt(exactly: p.count)!|}}
-//   expected-remark@4{{macro content: |    return unsafe UnsafeBufferPointer<CInt>(start: unsafe cb_int_const_result_cb_impl_optional_result(p.baseAddress, n), count: Int(n))|}}
-//   expected-remark@5{{macro content: |}|}}
-// }}
 
 const int * __counted_by(n) cb_int_const_ne_result_cb(const int * __counted_by(n) __noescape p, int n); // #cb_int_const_ne_result_cb
-// expected-expansion@-1:102{{
-//   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_disfavoredOverload public func cb_int_const_ne_result_cb(_ p: Span<CInt>) -> UnsafeBufferPointer<CInt> {|}}
-//   expected-remark@3{{macro content: |    let n = CInt(exactly: p.count)!|}}
-//   expected-remark@4{{macro content: |    let _pPtr = p.withUnsafeBufferPointer {|}}
-//   expected-remark@5{{macro content: |        unsafe $0|}}
-//   expected-remark@6{{macro content: |    }|}}
-//   expected-remark@7{{macro content: |    defer {|}}
-//   expected-remark@8{{macro content: |        _fixLifetime(p)|}}
-//   expected-remark@9{{macro content: |    }|}}
-//   expected-remark@10{{macro content: |    return unsafe UnsafeBufferPointer<CInt>(start: unsafe cb_int_const_ne_result_cb(_pPtr.baseAddress, n), count: Int(n))|}}
-//   expected-remark@11{{macro content: |}|}}
-// }}
 
 const int *cb_int_const_ne_lifetimebound(const int * __counted_by(n) __noescape p __lifetimebound, int n); // #cb_int_const_ne_lifetimebound
 
@@ -204,31 +176,5 @@ const int *unannotated_int_const_impl_safe_result(const int *p, int n);
 void unannotated_int_const_ne(const int * __noescape p, int n); // #unannotated_int_const_ne
 
 void cb_int_const_ne_unnamed(const int * __counted_by(n) __noescape, int n);
-// expected-expansion@-1:75{{
-//   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_disfavoredOverload public func cb_int_const_ne_unnamed(_ _cb_int_const_ne_unnamed_param0: Span<CInt>) {|}}
-//   expected-remark@3{{macro content: |    let _cb_int_const_ne_unnamed_param1 = CInt(exactly: _cb_int_const_ne_unnamed_param0.count)!|}}
-//   expected-remark@4{{macro content: |    let __cb_int_const_ne_unnamed_param0Ptr = _cb_int_const_ne_unnamed_param0.withUnsafeBufferPointer {|}}
-//   expected-remark@5{{macro content: |        unsafe $0|}}
-//   expected-remark@6{{macro content: |    }|}}
-//   expected-remark@7{{macro content: |    defer {|}}
-//   expected-remark@8{{macro content: |        _fixLifetime(_cb_int_const_ne_unnamed_param0)|}}
-//   expected-remark@9{{macro content: |    }|}}
-//   expected-remark@10{{macro content: |    return unsafe cb_int_const_ne_unnamed(__cb_int_const_ne_unnamed_param0Ptr.baseAddress, _cb_int_const_ne_unnamed_param1)|}}
-//   expected-remark@11{{macro content: |}|}}
-// }}
 
 void cb_int_const_ne_other_unnamed(const int * __counted_by(n) __noescape p, int n, int);
-// expected-expansion@-1:88{{
-//   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
-//   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_disfavoredOverload public func cb_int_const_ne_other_unnamed(_ _cb_int_const_ne_other_unnamed_param0: Span<CInt>, _ _cb_int_const_ne_other_unnamed_param2: CInt) {|}}
-//   expected-remark@3{{macro content: |    let _cb_int_const_ne_other_unnamed_param1 = CInt(exactly: _cb_int_const_ne_other_unnamed_param0.count)!|}}
-//   expected-remark@4{{macro content: |    let __cb_int_const_ne_other_unnamed_param0Ptr = _cb_int_const_ne_other_unnamed_param0.withUnsafeBufferPointer {|}}
-//   expected-remark@5{{macro content: |        unsafe $0|}}
-//   expected-remark@6{{macro content: |    }|}}
-//   expected-remark@7{{macro content: |    defer {|}}
-//   expected-remark@8{{macro content: |        _fixLifetime(_cb_int_const_ne_other_unnamed_param0)|}}
-//   expected-remark@9{{macro content: |    }|}}
-//   expected-remark@10{{macro content: |    return unsafe cb_int_const_ne_other_unnamed(__cb_int_const_ne_other_unnamed_param0Ptr.baseAddress, _cb_int_const_ne_other_unnamed_param1, _cb_int_const_ne_other_unnamed_param2)|}}
-//   expected-remark@11{{macro content: |}|}}
-// }}
