@@ -1,0 +1,20 @@
+// RUN: %empty-directory(%t)
+// RUN: split-file %s %t
+// RUN: %target-swift-frontend -emit-sil -O %t/test.sil -o /dev/null -external-pass-pipeline-filename %t/pipeline.yaml -Xllvm -sil-print-pass-name 2>&1 | %FileCheck %s
+
+// CHECK: stage A pipeline which was read from a file, pass 0: DCE (dce)
+
+//--- test.sil
+sil_stage canonical
+
+sil @test : $@convention(thin) () -> () {
+bb0:
+  %0 = tuple ()
+  return %0
+}
+
+//--- pipeline.yaml
+---
+name:   A pipeline which was read from a file
+passes: [ '"dce"' ]
+...

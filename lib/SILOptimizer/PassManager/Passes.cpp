@@ -193,8 +193,9 @@ void swift::runSILPassesForOnone(SILModule &Module) {
 void swift::runSILOptimizationPassesWithFileSpecification(SILModule &M,
                                                           StringRef Filename) {
   auto &opts = M.getOptions();
+  auto &FS = *M.getASTContext().SourceMgr.getFileSystem();
   executePassPipelinePlan(
-      &M, SILPassPipelinePlan::getPassPipelineFromFile(opts, Filename));
+      &M, SILPassPipelinePlan::getPassPipelineFromFile(opts, Filename, FS));
 }
 
 /// Get the Pass ID enum value from an ID string.
