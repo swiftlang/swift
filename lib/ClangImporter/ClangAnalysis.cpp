@@ -2631,3 +2631,84 @@ ConstructorDecl *
 ClangImporter::getRefCountedPtrBridgingCtor(NominalTypeDecl *smartPtr) {
   return Impl.validateRefCountedPtr(smartPtr).getToSmartPtr();
 }
+
+CxxSendability
+ClangTypeSendability::evaluate(Evaluator &evaluator,
+                               CxxSendabilityDescriptor desc) const {
+  llvm::SmallVector<const clang::RecordDecl *, 4> stack;
+  llvm::SmallPtrSet<const clang::RecordDecl *, 4> seen;
+  bool hasUnknown = false;
+
+  auto maybePushToStack = [&](const clang::RecordDecl *record) {
+    auto *definition = record->getDefinition();
+    if (!definition)
+      hasUnknown = true;
+    else if (seen.insert(definition).second)
+      stack.push_back(definition);
+  };
+
+  maybePushToStack(desc.decl);
+
+  while (!stack.empty()) {
+    auto *record = stack.pop_back_val();
+
+    // '~Sendable' suppresses the conformance.
+    if (hasSwiftAttributeOnAnyRedecl(record, {"~Sendable"}))
+      return CxxSendability::NonSendable;
+    // Explicitly conforms to Sendable.
+    if (hasSwiftAttributeOnAnyRedecl(record, {"@Sendable"}))
+      continue;
+
+    if (auto *cxxRecord = dyn_cast<clang::CXXRecordDecl>(record))
+      for (auto base : cxxRecord->bases()) {
+        if (auto *baseRecord = base.getType()->getAsRecordDecl())
+          maybePushToStack(baseRecord);
+        else
+          hasUnknown = true;
+      }
+
+    for (auto *field : record->fields()) {
+      if (importer::hasSwiftAttribute(field,
+                                      {"nonisolated", "nonisolated(unsafe)"}))
+        continue;
+
+      // Look through sugared types.
+      auto type = field->getType();
+      while (true) {
+        if (auto *arrayTy = type->getAsArrayTypeUnsafe())
+          type = arrayTy->getElementType();
+        else if (auto *atomicTy = type->getAs<clang::AtomicType>())
+          type = atomicTy->getValueType();
+        else
+          break;
+      }
+
+      const clang::Type *ty = type.getCanonicalType().getTypePtr();
+      if (isa<clang::BuiltinType>(ty) || ty->isFunctionPointerType() ||
+          ty->isFunctionReferenceType())
+        continue;
+      if (isa<clang::PointerType, clang::ReferenceType>(ty))
+        return CxxSendability::NonSendable;
+      if (auto *fieldRecord = ty->getAsRecordDecl()) {
+        maybePushToStack(fieldRecord);
+        continue;
+      }
+
+      // We don't know how to handle this type yet.
+      hasUnknown = true;
+    }
+  }
+
+  return hasUnknown ? CxxSendability::Unknown : CxxSendability::Sendable;
+}
+
+void swift::simple_display(llvm::raw_ostream &out,
+                           CxxSendabilityDescriptor desc) {
+  out << "Computing sendability for '";
+  printRecordName(out, desc.decl);
+  out << "'";
+}
+
+SourceLoc swift::extractNearestSourceLoc(CxxSendabilityDescriptor) {
+  return SourceLoc();
+}

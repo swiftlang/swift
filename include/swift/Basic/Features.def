@@ -592,6 +592,9 @@ EXPERIMENTAL_FEATURE(CxxExistentialInterop, false)
 /// -fmodules, including strong external variable definitions.
 EXPERIMENTAL_FEATURE(EmitAllClangModuleInitializers, true)
 
+/// Enable a stricter concurrency model for C and C++ interop.
+EXPERIMENTAL_FEATURE(StrictInteropConcurrency, true)
+
 /// `yielding borrow`/`yielding mutate` single-yield coroutine accessors
 // TODO: When this is turned on by default, take care of:
 // * "TODO" around line 8100 of lib/Parse/ParseDecl.cpp

@@ -17,8 +17,18 @@
 #include "swift/AST/ProtocolConformance.h"
 #include "swift/AST/SourceFile.h"
 #include "swift/Basic/LangOptions.h"
+#include "clang/AST/Decl.h"
 
 using namespace swift;
+
+/// Whether \p nominal was imported from a C or C++ record under
+/// StrictInteropConcurrency in the Swift 6 language mode.
+static bool isStrictlyCheckedClangRecord(NominalTypeDecl *nominal) {
+  auto &ctx = nominal->getASTContext();
+  return ctx.LangOpts.hasFeature(Feature::StrictInteropConcurrency) &&
+         ctx.isLanguageModeAtLeast(LanguageMode::v6) &&
+         isa_and_nonnull<clang::RecordDecl>(nominal->getClangDecl());
+}
 
 ModuleDecl *swift::moduleImportForPreconcurrency(
     NominalTypeDecl *nominal, const DeclContext *fromDC) {
@@ -47,7 +57,8 @@ swift::getConcurrencyDiagnosticBehaviorLimit(NominalTypeDecl *nominal,
   // DISCUSSION: Check this before the conformance lookup below, which has side
   // effects for lazy attributes like @_nonSendable. When that has been cleaned
   // up this paranoia is no longer warranted...
-  if (!importedModule && !nominal->preconcurrency())
+  if (!importedModule &&
+      (!nominal->preconcurrency() || isStrictlyCheckedClangRecord(nominal)))
     return std::nullopt;
 
   // An explicitly non-Sendable type downgrades to a warning, whether it's a
