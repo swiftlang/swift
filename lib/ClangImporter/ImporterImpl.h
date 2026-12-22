@@ -1286,6 +1286,7 @@ public:
     bool hasMemberwiseInitializer = false;
     bool hasZeroInitializableStorage = false;
     bool cxxAccessorsComputed = false; // cxxAccessors has been computed
+    bool declaresNoCxxAccessors = false; // Definitely no computed properties
   };
   static_assert(std::is_trivially_destructible_v<ClangRecordInfo>,
                 "ClangRecordInfo is allocated in the ASTContext");

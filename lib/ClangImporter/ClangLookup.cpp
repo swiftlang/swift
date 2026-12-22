@@ -2127,31 +2127,44 @@ static bool hasComputedPropertyAttr(const clang::CXXMethodDecl *md) {
   return importer::hasSwiftAttribute(md, {"import_computed_property"});
 }
 
-/// If \p method is an opted-in getter or setter, its computed property name and
-/// whether it is the setter; otherwise std::nullopt.
-static std::optional<CxxAccessor>
-classifyCxxAccessor(ASTContext &ctx, const clang::CXXMethodDecl *method) {
-  if (!ctx.LangOpts.CxxInteropGettersSettersAsProperties &&
-      !hasComputedPropertyAttr(method))
-    return std::nullopt;
+/// Append the opted-in C++ getters and setters declared in \a record itself to
+/// \a accessors.
+static void
+appendDeclaredCxxAccessors(ClangImporter::Implementation &Impl,
+                           const clang::CXXRecordDecl *record,
+                           SmallVectorImpl<CxxAccessor> &accessors) {
+  auto &info = Impl.getRecordInfo(record);
+  if (info.declaresNoCxxAccessors)
+    return;
 
-  CXXMethodBridging bridging(method);
-  auto kind = bridging.classify();
-  if (kind != CXXMethodBridging::Kind::getter &&
-      kind != CXXMethodBridging::Kind::setter)
-    return std::nullopt;
+  auto &ctx = Impl.SwiftContext;
+  auto numAccessors = accessors.size();
+  for (const auto *md : record->methods()) {
+    if (!ctx.LangOpts.CxxInteropGettersSettersAsProperties &&
+        !hasComputedPropertyAttr(md))
+      continue;
 
-  // Some names, e.g., get_(), leave no property name.
-  auto name = bridging.importNameAsCamelCaseName();
-  if (name.empty())
-    return std::nullopt;
+    CXXMethodBridging bridging(md);
+    auto kind = bridging.classify();
+    if (kind != CXXMethodBridging::Kind::getter &&
+        kind != CXXMethodBridging::Kind::setter)
+      continue;
 
-  return CxxAccessor{method, ctx.getIdentifier(name),
-                     kind == CXXMethodBridging::Kind::setter};
+    // Some names, e.g., get_(), leave no property name.
+    auto name = bridging.importNameAsCamelCaseName();
+    if (name.empty())
+      continue;
+
+    accessors.push_back(
+        {md, ctx.getIdentifier(name), kind == CXXMethodBridging::Kind::setter});
+  }
+
+  if (accessors.size() == numAccessors)
+    info.declaresNoCxxAccessors = true;
 }
 
-/// The C++ getters and setters declared in \a record or inherited from a base
-/// (except an FRT's Swift superclass). Collected once per record.
+/// The opted-in C++ getters and setters declared in \a record or inherited from
+/// a base (except an FRT's Swift superclass).
 static ArrayRef<CxxAccessor>
 getCxxComputedPropertyAccessors(ClangImporter::Implementation &Impl,
                                 const clang::CXXRecordDecl *record) {
@@ -2178,9 +2191,7 @@ getCxxComputedPropertyAccessors(ClangImporter::Implementation &Impl,
     if (!visited.insert(cur->getCanonicalDecl()).second)
       continue;
 
-    for (const auto *md : cur->methods())
-      if (auto accessor = classifyCxxAccessor(ctx, md))
-        accessors.push_back(*accessor);
+    appendDeclaredCxxAccessors(Impl, cur, accessors);
 
     for (auto base : llvm::reverse(cur->bases())) {
       auto *baseRecord = base.getType()->getAsCXXRecordDecl();
