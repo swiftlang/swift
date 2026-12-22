@@ -6409,3 +6409,82 @@ bb2:
   dealloc_stack %6
   unreachable
 }
+
+sil @use_S_in_guaranteed : $@convention(thin) (@in_guaranteed S) -> ()
+sil @use_C_in_guaranteed : $@convention(thin) (@in_guaranteed C) -> ()
+
+// A dead address projection which is located before the `store` must not prevent dominance of the
+// `store_borrow`.
+// CHECK-LABEL: sil [ossa] @dead_projection_before_store :
+// CHECK-NOT:     store_borrow
+// CHECK-LABEL: } // end sil function 'dead_projection_before_store'
+sil [ossa] @dead_projection_before_store : $@convention(thin) (@guaranteed S) -> () {
+bb0(%0 : @guaranteed $S):
+  %1 = alloc_stack $S
+  %2 = struct_element_addr %1, #S.c
+  %3 = copy_value %0
+  store %3 to [init] %1
+  %5 = function_ref @use_S_in_guaranteed : $@convention(thin) (@in_guaranteed S) -> ()
+  %6 = apply %5(%1) : $@convention(thin) (@in_guaranteed S) -> ()
+  destroy_addr %1
+  dealloc_stack %1
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @used_projection_before_store :
+// CHECK-NOT:     store_borrow
+// CHECK-LABEL: } // end sil function 'used_projection_before_store'
+sil [ossa] @used_projection_before_store : $@convention(thin) (@guaranteed S) -> () {
+bb0(%0 : @guaranteed $S):
+  %1 = alloc_stack $S
+  %2 = struct_element_addr %1, #S.c
+  %3 = copy_value %0
+  store %3 to [init] %1
+  %5 = function_ref @use_C_in_guaranteed : $@convention(thin) (@in_guaranteed C) -> ()
+  %6 = apply %5(%2) : $@convention(thin) (@in_guaranteed C) -> ()
+  destroy_addr %1
+  dealloc_stack %1
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @projection_in_dominating_block :
+// CHECK-NOT:     store_borrow
+// CHECK-LABEL: } // end sil function 'projection_in_dominating_block'
+sil [ossa] @projection_in_dominating_block : $@convention(thin) (@guaranteed S) -> () {
+bb0(%0 : @guaranteed $S):
+  %1 = alloc_stack $S
+  %2 = struct_element_addr %1, #S.c
+  br bb1
+
+bb1:
+  %3 = copy_value %0
+  store %3 to [init] %1
+  %5 = function_ref @use_C_in_guaranteed : $@convention(thin) (@in_guaranteed C) -> ()
+  %6 = apply %5(%2) : $@convention(thin) (@in_guaranteed C) -> ()
+  destroy_addr %1
+  dealloc_stack %1
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @projection_after_store :
+// CHECK:         [[SB:%.*]] = store_borrow %0 to %1
+// CHECK:         [[P:%.*]] = struct_element_addr [[SB]], #S.c
+// CHECK:         apply {{%.*}}([[P]])
+// CHECK:         end_borrow [[SB]]
+// CHECK-LABEL: } // end sil function 'projection_after_store'
+sil [ossa] @projection_after_store : $@convention(thin) (@guaranteed S) -> () {
+bb0(%0 : @guaranteed $S):
+  %1 = alloc_stack $S
+  %3 = copy_value %0
+  store %3 to [init] %1
+  %2 = struct_element_addr %1, #S.c
+  %5 = function_ref @use_C_in_guaranteed : $@convention(thin) (@in_guaranteed C) -> ()
+  %6 = apply %5(%2) : $@convention(thin) (@in_guaranteed C) -> ()
+  destroy_addr %1
+  dealloc_stack %1
+  %r = tuple ()
+  return %r
+}
