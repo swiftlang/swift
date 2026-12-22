@@ -46,8 +46,8 @@ enum ArtificialKind : bool { RealValue = false, ArtificialValue = true };
 ///   implicitly provides one level of indirection.
 /// - DbgValue: llvm.dbg.value (expression evaluated as-is; all derefs are
 ///   explicit).
-/// - DbgDeclareValue: llvm.dbg.declare_value (coro context variant). The
-///   leading DW_OP_deref is stripped like DbgDeclare.
+/// - DbgDeclareValue: llvm.dbg.declare_value (coro context variant). Like
+///   DbgValue, it describes the value and all derefs are explicit.
 enum class AddrDbgInstrKind : uint8_t {
   DbgDeclare,
   DbgValue,
