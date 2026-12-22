@@ -8,6 +8,11 @@ import Swift
 class Foo {
 }
 
+struct S {
+  var a: Foo
+  var b: Int
+}
+
 
 sil [ossa] @_TFC4main3Food : $@convention(method) (@owned Foo) -> @owned Builtin.NativeObject {
 bb0(%0 : @owned $Foo):
@@ -96,6 +101,87 @@ bb0(%0 : @owned $Foo):
   debug_value %2 : $Foo, let, name "unused"
   %5 = tuple ()
   return %5 : $()
+}
+
+sil [ossa] [readonly] @readonly_returns_tuple : $@convention(thin) () -> (@owned S, @owned Foo)
+
+// CHECK-LABEL: sil [ossa] @look_through_destructures :
+// CHECK-NOT:     apply
+// CHECK-NOT:     destructure
+// CHECK-NOT:     destroy_value
+// CHECK:         tuple ()
+// CHECK-NEXT:    return
+// CHECK:       } // end sil function 'look_through_destructures'
+sil [ossa] @look_through_destructures : $@convention(thin) () -> () {
+bb0:
+  %0 = function_ref @readonly_returns_tuple : $@convention(thin) () -> (@owned S, @owned Foo)
+  %1 = apply %0() : $@convention(thin) () -> (@owned S, @owned Foo)
+  (%2, %3) = destructure_tuple %1 : $(S, Foo)
+  (%4, %5) = destructure_struct %2 : $S
+  destroy_value %4 : $Foo
+  destroy_value %3 : $Foo
+  %r = tuple ()
+  return %r : $()
+}
+
+// A destructured value escapes, so the apply cannot be removed.
+// CHECK-LABEL: sil [ossa] @destructure_result_escapes :
+// CHECK:         apply
+// CHECK:         destructure_tuple
+// CHECK:         destructure_struct
+// CHECK:       } // end sil function 'destructure_result_escapes'
+sil [ossa] @destructure_result_escapes : $@convention(thin) () -> @owned Foo {
+bb0:
+  %0 = function_ref @readonly_returns_tuple : $@convention(thin) () -> (@owned S, @owned Foo)
+  %1 = apply %0() : $@convention(thin) () -> (@owned S, @owned Foo)
+  (%2, %3) = destructure_tuple %1 : $(S, Foo)
+  (%4, %5) = destructure_struct %2 : $S
+  destroy_value %4 : $Foo
+  return %3 : $Foo
+}
+
+sil @use_int : $@convention(thin) (Int) -> ()
+
+// A trivial destructured value has a non-ARC use, so the apply cannot be
+// removed.
+// CHECK-LABEL: sil [ossa] @trivial_destructure_result_is_used :
+// CHECK:         apply
+// CHECK:         destructure_tuple
+// CHECK:         ({{%[0-9]+}}, [[I:%[0-9]+]]) = destructure_struct
+// CHECK:         apply {{%[0-9]+}}([[I]])
+// CHECK:       } // end sil function 'trivial_destructure_result_is_used'
+sil [ossa] @trivial_destructure_result_is_used : $@convention(thin) () -> () {
+bb0:
+  %0 = function_ref @readonly_returns_tuple : $@convention(thin) () -> (@owned S, @owned Foo)
+  %1 = apply %0() : $@convention(thin) () -> (@owned S, @owned Foo)
+  (%2, %3) = destructure_tuple %1 : $(S, Foo)
+  (%4, %5) = destructure_struct %2 : $S
+  destroy_value %4 : $Foo
+  destroy_value %3 : $Foo
+  %f = function_ref @use_int : $@convention(thin) (Int) -> ()
+  %u = apply %f(%5) : $@convention(thin) (Int) -> ()
+  %r = tuple ()
+  return %r : $()
+}
+
+// CHECK-LABEL: sil [ossa] @look_through_borrowed_destructure :
+// CHECK-NOT:     apply
+// CHECK-NOT:     begin_borrow
+// CHECK-NOT:     destructure
+// CHECK-NOT:     destroy_value
+// CHECK:         tuple ()
+// CHECK-NEXT:    return
+// CHECK:       } // end sil function 'look_through_borrowed_destructure'
+sil [ossa] @look_through_borrowed_destructure : $@convention(thin) () -> () {
+bb0:
+  %0 = function_ref @readonly_returns_tuple : $@convention(thin) () -> (@owned S, @owned Foo)
+  %1 = apply %0() : $@convention(thin) () -> (@owned S, @owned Foo)
+  %2 = begin_borrow %1 : $(S, Foo)
+  (%3, %4) = destructure_tuple %2 : $(S, Foo)
+  end_borrow %2 : $(S, Foo)
+  destroy_value %1 : $(S, Foo)
+  %r = tuple ()
+  return %r : $()
 }
 
 sil_vtable Foo {
