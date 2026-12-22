@@ -725,28 +725,11 @@ ManagedValue SILGenFunction::emitExistentialErasure(
                                                   conformances[0]);
 
       ManagedValue concreteValue = F(SGFContext());
-      ManagedValue embeddedNSErrorArg = concreteValue.copy(*this, loc);
-      auto getEmbeddedNSErrorTy =
-          getConstantInfo(getTypeExpansionContext(),
-                          SILDeclRef(getEmbeddedNSErrorFn))
-              .SILFnType->substGenericArgs(SGM.M,
-                                           getEmbeddedNSErrorSubstitutions,
-                                           getTypeExpansionContext());
-      SILFunctionConventions getEmbeddedNSErrorConv(
-          getEmbeddedNSErrorTy,
-          SILAddressConventions::forFunction(getFunction()));
-      auto param = getEmbeddedNSErrorConv.getParameters()[0];
-      if (embeddedNSErrorArg.getType().isObject() &&
-          getEmbeddedNSErrorConv.isSILIndirect(param)) {
-        auto tmp = emitTemporaryAllocation(loc, embeddedNSErrorArg.getType());
-        embeddedNSErrorArg.forwardInto(*this, loc, tmp);
-        embeddedNSErrorArg = emitManagedBufferWithCleanup(tmp);
-      }
       ManagedValue potentialNSError =
         emitApplyOfLibraryIntrinsic(loc,
                                     getEmbeddedNSErrorFn,
                                     getEmbeddedNSErrorSubstitutions,
-                                    { embeddedNSErrorArg },
+                                    { concreteValue.copy(*this, loc) },
                                     SGFContext())
           .getAsSingleValue(*this, loc);
 
