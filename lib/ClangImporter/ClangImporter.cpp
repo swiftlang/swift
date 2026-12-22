@@ -946,7 +946,8 @@ getNormalInvocationArguments(std::vector<std::string> &invocationArgStrs,
     llvm::append_values(invocationArgStrs,
                         "-fswift-version-independent-apinotes");
 
-  if (!LangOpts.DisableSafeInteropWrappers)
+  if (!LangOpts.DisableSafeInteropWrappers ||
+      LangOpts.hasFeature(Feature::SafeForeignFunctionImpl))
     invocationArgStrs.push_back("-fexperimental-bounds-safety-attributes");
 
   // Forward sanitizer flags to the Clang importer so C++ code imported by it
@@ -7974,6 +7975,10 @@ static void lookupRelatedFuncs(AbstractFunctionDecl *func,
     doLookup(swiftName);
     if (foreignName)
       doLookup(foreignName);
+    // A safe `@c @implementation` that drops a count has fewer parameters than
+    // the C function it implements, so look that function up by base name too.
+    if (!foreignName && func->isSafeFFImpl())
+      doLookup(swiftName.getBaseName());
   }
 }
 
@@ -8092,37 +8097,12 @@ findFunctionInterfaceAndImplementation(AbstractFunctionDecl *func) {
 
   ASTContext &ctx = func->getASTContext();
   auto *importer = static_cast<ClangImporter *>(ctx.getClangModuleLoader());
-  bool safeImplEnabled =
-      ctx.LangOpts.hasFeature(Feature::SafeForeignFunctionImpl);
+  bool isSafeImpl = func->isSafeFFImpl();
 
   for (ValueDecl *result : results) {
     AbstractFunctionDecl *resultFunc = asFunc(result);
     if (!resultFunc)
       continue;
-
-    // Remap _SwiftifyImport wrapper back to clang import.
-    //
-    // Note: isInMacroExpansionFromClangHeader() is guarded to avoid a request
-    // cycle. For a result loaded from a `.swiftmodule`, it might read the
-    // location from a `.swiftsourceinfo` file, which can cause the cycle
-    // described in lookupRelatedFuncs (#95237). The guard checks for a location
-    // without reading the `.swiftsourceinfo`, so it skips such results. That's
-    // fine: each compilation generates its own Swiftify wrappers for the C
-    // declarations it imports, so a result loaded from a .swiftmodule is never
-    // a wrapper.
-    if (safeImplEnabled &&
-        resultFunc->getLoc(/*SerializedOK=*/false).isValid() &&
-        resultFunc->isInMacroExpansionFromClangHeader()) {
-      const GeneratedSourceInfo *GSI = ctx.SourceMgr.getGeneratedSourceInfo(
-          ctx.SourceMgr.findBufferContainingLoc(resultFunc->getLoc()));
-      if (GSI && GSI->macroName == "_SwiftifyImport") {
-        if (auto headerFunc = dyn_cast_or_null<AbstractFunctionDecl>(
-                resultFunc->getMacroExpansionOriginatingDecl())) {
-          resultFunc = headerFunc;
-          result = resultFunc;
-        }
-      }
-    }
 
     // A virtual method of a foreign reference type is imported as a
     // synthesized `__synthesizedVirtualCall_` dynamic-dispatch thunk; it is
@@ -8134,19 +8114,30 @@ findFunctionInterfaceAndImplementation(AbstractFunctionDecl *func) {
     if (named->getCDeclName() != clangName)
       continue;
 
-    if (resultFunc->hasClangNode()) {
-      // The _SwiftifyImport remapping above can map a safe wrapper back to
-      // the same C decl that is also reached directly, so avoid registering it
-      // as a candidate twice. Finding both only happens when the wrapper keeps
-      // the C function's full name, e.g. with a constant count:
-      //   void foo(const int * __counted_by(4) p);
-      // imports as `foo(_ p: UnsafePointer<CInt>)`, and its wrapper is
-      // `foo(_ p: UnsafeBufferPointer<CInt>)`. Both are `foo(_:)`.
-      if (!llvm::is_contained(candidates, result))
-        candidates.push_back(result);
-    } else if (resultFunc->isObjCImplementation() &&
-               (resultFunc->hasSafeInteropSignature() ==
-                func->hasSafeInteropSignature()))
+    // SafeFFImpl: `func` is a safe `@c @implementation`. `lookupRelatedFuncs`
+    // adds to `results` functions using just the basename (i.e. any functions
+    // that match the name regardless of the number of arguments) so we may get
+    // a bunch of unwanted candidates. The code below drops
+    // candidates/impls we aren't interested in.
+    //
+    // We only need to drop functions where the full name differs. E.g.:
+    // `span_sum(_:)` vs `span_sum(_:_:)`.
+    if (isSafeImpl && resultFunc->getName() != func->getName()) {
+      // Only keep candidates that are the C function that `func` safely
+      // implements.
+      if (!resultFunc->hasClangNode())
+        continue;
+      FuncDecl *expected = evaluateOrDefault(
+          ctx.evaluator, ExpectedSafeFFImplDeclRequest{resultFunc}, nullptr);
+      if (expected && expected->getName() != func->getName())
+        continue;
+    }
+
+    if (resultFunc->hasClangNode())
+      candidates.push_back(result);
+    else if (resultFunc->isObjCImplementation() &&
+             (resultFunc->hasSafeInteropSignature() ==
+              func->hasSafeInteropSignature()))
       impls.push_back(result);
   }
 

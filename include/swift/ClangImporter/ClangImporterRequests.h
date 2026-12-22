@@ -767,6 +767,26 @@ private:
   evaluate(Evaluator &evaluator, CxxRecordDeclDescriptor desc) const;
 };
 
+/// The declaration that a safe `@c @implementation` of an imported function
+/// must match: its name, its parameters with their types and specifiers, and
+/// its result type. It has no body, and its `DeclContext` is the imported
+/// function's, but it isn't added as a member of it, so name lookup never finds
+/// it. Null if the imported function has no safe signature.
+class ExpectedSafeFFImplDeclRequest
+    : public SimpleRequest<ExpectedSafeFFImplDeclRequest,
+                           FuncDecl *(const AbstractFunctionDecl *),
+                           RequestFlags::Cached> {
+public:
+  using SimpleRequest::SimpleRequest;
+  bool isCached() const { return true; }
+
+private:
+  friend SimpleRequest;
+
+  FuncDecl *evaluate(Evaluator &evaluator,
+                     const AbstractFunctionDecl *imported) const;
+};
+
 #define SWIFT_TYPEID_ZONE ClangImporter
 #define SWIFT_TYPEID_HEADER "swift/ClangImporter/ClangImporterTypeIDZone.def"
 #include "swift/Basic/DefineTypeIDZone.h"

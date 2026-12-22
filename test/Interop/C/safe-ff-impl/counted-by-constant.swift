@@ -6,11 +6,9 @@
 
 // RUN: %target-verify-safe-ff-impl %t/test.swift -import-bridging-header %t/test.h -verify-additional-file %t/test.h -enable-experimental-feature SafeForeignFunctionImpl
 
-// With a constant count there's no count parameter to drop, so the
-// _SwiftifyImport wrapper keeps the C function's full name, `foo4(_:)`. Looking
-// up the C declaration that the safe implementation implements then finds the
-// C function twice: directly, and through the wrapper, which is mapped back to
-// it. It must only count as one candidate, so there's no ambiguity.
+// A constant count: there's no count parameter to drop, so the safe
+// `@c @implementation` has the C function's full name, `foo4(_:)`, and
+// SafeFFImpl's C entry point gets the count from the constant.
 
 //--- test.h
 #define __counted_by(x) __attribute__((__counted_by__(x)))
