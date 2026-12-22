@@ -161,6 +161,18 @@ struct RefGetterSetter {
   void setX(const int &v) SWIFT_COMPUTED_PROPERTY { value = v; }
 };
 
+struct ConstRefSetter {
+  int value = 42;
+  int getX() const SWIFT_COMPUTED_PROPERTY { return value; }
+  void setX(const int &v) SWIFT_COMPUTED_PROPERTY { value = v; }
+};
+
+struct MutableRefSetter {
+  int value = 42;
+  int getX() const SWIFT_COMPUTED_PROPERTY { return value; }
+  void setX(int &v) SWIFT_COMPUTED_PROPERTY { value = v; }
+};
+
 struct NonTrivialGetterSetter {
   NonTrivial value = {42};
   NonTrivial getX() SWIFT_COMPUTED_PROPERTY { return value; }

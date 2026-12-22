@@ -65,6 +65,13 @@ NamingTestSuite.test("UpperCaseGetterSetter") {
 //    expectEqual(Object.x.pointee, 2)
 //}
 
+NamingTestSuite.test("const ref setter") {
+    var object = ConstRefSetter()
+    expectEqual(object.x, 42)
+    object.x = 32
+    expectEqual(object.x, 32)
+}
+
 NamingTestSuite.test("ptr") {
     var Object = PtrGetterSetter()
     var i: CInt = 2

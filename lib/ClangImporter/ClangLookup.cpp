@@ -2147,8 +2147,12 @@ static CxxAccessorKind classifyCxxAccessor(const clang::CXXMethodDecl *method) {
     if (method->getNumParams() != 1 || !method->getReturnType()->isVoidType())
       return CxxAccessorKind::None;
 
-    // FIXME: Support setters that take a reference
-    if (method->getParamDecl(0)->getType()->isReferenceType())
+    // A setter can take its value by const reference, but not by mutable or
+    // rvalue reference.
+    auto paramTy = method->getParamDecl(0)->getType();
+    if (paramTy->isReferenceType() &&
+        !(paramTy->isLValueReferenceType() &&
+          paramTy->getPointeeType().isConstQualified()))
       return CxxAccessorKind::None;
 
     return CxxAccessorKind::Setter;

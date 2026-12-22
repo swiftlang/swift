@@ -218,6 +218,26 @@
 // CHECK-NEXT:    var value: CInt
 // CHECK-NEXT:    mutating func getX() -> UnsafePointer<CInt>
 // CHECK-NEXT:    mutating func setX(_ v: CInt)
+// CHECK-NEXT:    @available(*, unavailable, message: "C++ setter has no corresponding getter")
+// CHECK-NEXT:    var x: CInt
+// CHECK-NEXT: }
+
+// CHECK:      struct ConstRefSetter {
+// CHECK-NEXT:    init(value: CInt)
+// CHECK-NEXT:    init()
+// CHECK-NEXT:    var value: CInt
+// CHECK-NEXT:    func getX() -> CInt
+// CHECK-NEXT:    mutating func setX(_ v: CInt)
+// CHECK-NEXT:    var x: CInt
+// CHECK-NEXT: }
+
+// CHECK:      struct MutableRefSetter {
+// CHECK-NEXT:    init(value: CInt)
+// CHECK-NEXT:    init()
+// CHECK-NEXT:    var value: CInt
+// CHECK-NEXT:    func getX() -> CInt
+// CHECK-NEXT:    mutating func setX(_ v: inout CInt)
+// CHECK-NEXT:    var x: CInt { get }
 // CHECK-NEXT: }
 
 // CHECK:      struct NonTrivialGetterSetter {
