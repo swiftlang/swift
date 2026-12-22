@@ -1950,6 +1950,8 @@ bool isFragileClangType(clang::QualType type) {
   // Pointers to non-fragile types are non-fragile.
   if (underlyingTypePtr->isPointerType())
     return isFragileClangType(underlyingTypePtr->getPointeeType());
+  if (auto arrayTy = dyn_cast<clang::ArrayType>(underlyingTypePtr))
+    return isFragileClangType(arrayTy->getElementType());
   if (auto tagDecl = underlyingTypePtr->getAsTagDecl())
     return isFragileClangDecl(tagDecl);
   return true;
