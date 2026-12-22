@@ -424,3 +424,41 @@ bb0:
   %t = tuple ()
   return %t : $()
 }
+
+// Regression test: two `apply`s of the same `witness_method` share an opened
+// existential whose concrete type is a generic parameter, so the
+// `witness_method` cannot be devirtualized. When SILCombine rewrites the first
+// apply to the concrete type, it must not redirect the operand of the sibling
+// apply, because the sibling's substitution map still refers to the opened
+// archetype.
+// Otherwise the sibling fails SIL verification:
+// "operand of 'apply' doesn't match function input type".
+
+protocol Countable : AnyObject {
+  func count() -> Int
+}
+
+// CHECK-LABEL: sil [ossa] @siblingWitnessMethodAppliesOfGenericType :
+// CHECK:         [[O:%.*]] = open_existential_ref
+// CHECK:         [[WM:%.*]] = witness_method $T, #Countable.count
+// CHECK:         apply [[WM]]<T>(
+// CHECK:       bb1:
+// CHECK:         apply [[WM]]<@opened(13, any Countable) Self>([[O]])
+// CHECK-LABEL: } // end sil function 'siblingWitnessMethodAppliesOfGenericType'
+sil [ossa] @siblingWitnessMethodAppliesOfGenericType : $@convention(thin) <T where T : Countable> (@owned T) -> () {
+bb0(%0 : @owned $T):
+  %1 = init_existential_ref %0 : $T : $T, $any Countable
+  %2 = open_existential_ref %1 to $@opened(13, any Countable) Self
+  %3 = witness_method $@opened(13, any Countable) Self, #Countable.count, %2 : $@opened(13, any Countable) Self : $@convention(witness_method: Countable) <τ_0_0 where τ_0_0 : Countable> (@guaranteed τ_0_0) -> Int
+  %4 = apply %3<@opened(13, any Countable) Self>(%2) : $@convention(witness_method: Countable) <τ_0_0 where τ_0_0 : Countable> (@guaranteed τ_0_0) -> Int
+  cond_br undef, bb1, bb2
+bb1:
+  %6 = apply %3<@opened(13, any Countable) Self>(%2) : $@convention(witness_method: Countable) <τ_0_0 where τ_0_0 : Countable> (@guaranteed τ_0_0) -> Int
+  br bb3
+bb2:
+  br bb3
+bb3:
+  destroy_value %2
+  %r = tuple ()
+  return %r : $()
+}
