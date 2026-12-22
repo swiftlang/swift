@@ -6655,6 +6655,9 @@ ERROR(distributed_actor_func_nonisolated, none,
 ERROR(distributed_member_global_actor_isolated, none,
       "%kind0 cannot be isolated to global actor %1",
       (const ValueDecl *, Type))
+ERROR(distributed_isolated_member_global_actor_isolated, none,
+      "distributed actor isolated %kind0 cannot be isolated to global actor %1",
+      (const ValueDecl *, Type))
 ERROR(distributed_member_nonisolated, none,
       "%kind0 cannot be 'nonisolated'",
       (const ValueDecl *))
