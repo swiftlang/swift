@@ -9529,6 +9529,10 @@ bool ClangImporter::isCxxMoveOnlyType(const clang::CXXRecordDecl *decl) {
          CxxValueSemanticsKind::MoveOnly;
 }
 
+FuncDecl *ClangImporter::getCxxMoveFunction(const clang::CXXRecordDecl *decl) {
+  return SwiftDeclSynthesizer(this).makeCxxMoveFunction(decl);
+}
+
 bool ClangImporter::isUnsafeCXXMethod(const FuncDecl *func) {
   if (!func->hasClangNode())
     return false;

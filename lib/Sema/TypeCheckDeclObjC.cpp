@@ -4619,9 +4619,9 @@ private:
     return true;
   }
 
-  /// A parameter's ownership must fit the C++ parameter: a `const T &` is
-  /// `borrowing`, and a non-trivial class passed by value is neither
-  /// `borrowing` nor `consuming`.
+  /// A parameter's ownership must fit the C++ parameter. A `const T &` is
+  /// `borrowing`. A non-trivial class passed by value is not `borrowing`, and
+  /// must be movable if it is consumed.
   bool diagnoseCxxParamOwnership(const clang::FunctionDecl *clangFD,
                                  ValueDecl *cand, StringRef cxxName,
                                  ArrayRef<ParamDecl *> params) {
@@ -4654,16 +4654,39 @@ private:
         return true;
       }
 
-      // The C++ ABI decides whether the callee owns a non-trivial class passed
-      // by value (it does not under Itanium, it does under Microsoft), so
-      // `borrowing` and `consuming` each contradict one ABI.
-      if ((ownership == ValueOwnership::Shared ||
-           ownership == ValueOwnership::Owned) &&
-          importer::isNonTrivialCxxRecord(param->getTypeInContext())) {
+      Type paramTy = param->getTypeInContext();
+      if (!importer::isNonTrivialCxxRecord(paramTy))
+        continue;
+
+      // Under the Microsoft ABI the callee owns a non-trivial class passed by
+      // value, and a `borrowing` parameter would never destroy it. Under the
+      // Itanium ABI the caller owns it, and an `__owned` parameter would
+      // destroy it a second time. The prolog makes `consuming` work under both.
+      if (ownership == ValueOwnership::Shared ||
+          param->getSpecifier() == ParamSpecifier::LegacyOwned) {
         diagnose(param->getStartLoc(), diag::cxx_param_ownership_unsupported,
-                 cand, cxxName, param, ownership == ValueOwnership::Owned)
+                 cand, cxxName, param,
+                 ParamDecl::getSpecifierSpelling(param->getSpecifier()))
             .highlight(param->getSourceRange());
         return true;
+      }
+
+      // The prolog moves a consumed argument, which C++ does not allow for
+      // every class, e.g. one with a deleted move constructor. The rule is the
+      // same on every target.
+      // FIXME: Support non-escapable classes, whose move function has to say
+      // what the lifetime of its result depends on.
+      if (ownership == ValueOwnership::Owned) {
+        bool isEscapable = paramTy->isEscapable();
+        auto *structDecl = paramTy->getStructDecl();
+        auto *record = cast<clang::CXXRecordDecl>(structDecl->getClangDecl());
+        auto *loader = cand->getASTContext().getClangModuleLoader();
+        if (!isEscapable || !loader->getCxxMoveFunction(record)) {
+          diagnose(param->getStartLoc(), diag::cxx_consumed_param_not_movable,
+                   cand, cxxName, param, paramTy, !isEscapable)
+              .highlight(param->getSourceRange());
+          return true;
+        }
       }
     }
     return false;

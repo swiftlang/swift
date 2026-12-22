@@ -45,6 +45,7 @@
 #include "clang/Sema/DelayedDiagnostic.h"
 #include "clang/Sema/DynamicAllocationArgumentsCXX.h"
 #include "clang/Sema/EnterExpressionEvaluationContext.h"
+#include "clang/Sema/Initialization.h"
 #include "clang/Sema/Sema.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Twine.h"
@@ -3634,6 +3635,84 @@ FuncDecl *SwiftDeclSynthesizer::makeBaseClassPointerCastFunction(
 
   // N.B. we need to do another lookup here because the import above may have
   // invalidated the iterator from the beginning of this function.
+  cache[key] = importedFn;
+  return importedFn;
+}
+
+FuncDecl *
+SwiftDeclSynthesizer::makeCxxMoveFunction(const clang::CXXRecordDecl *record) {
+  auto *key = record->getCanonicalDecl();
+  auto &cache = ImporterImpl.synthesizedMoveFunctions;
+
+  if (auto [it, inserted] = cache.try_emplace(key, nullptr); !inserted)
+    return it->second;
+
+  auto &clangCtx = ImporterImpl.getClangASTContext();
+  auto &clangSema = ImporterImpl.getClangSema();
+  ASTContext &ctx = ImporterImpl.SwiftContext;
+
+  clang::SourceLocation loc = record->getLocation();
+  clang::DeclContext *TUDC = clangCtx.getTranslationUnitDecl();
+
+  clang::Sema::SFINAETrap trap(clangSema);
+
+  // Build `T (T &)`.
+  clang::QualType recordTy = clangCtx.getCanonicalTagType(record);
+  clang::QualType refTy = clangCtx.getLValueReferenceType(recordTy);
+  clang::QualType funcTy = clangCtx.getFunctionType(
+      recordTy, {refTy}, clang::FunctionProtoType::ExtProtoInfo());
+
+  // Build a deterministic, unique name from the mangled canonical type of the
+  // record, to avoid collisions in the SwiftLookupTable.
+  clang::DeclarationName declName;
+  {
+    std::string funcName;
+    llvm::raw_string_ostream os(funcName);
+    std::unique_ptr<clang::ItaniumMangleContext> mangler{
+        clang::ItaniumMangleContext::create(clangCtx,
+                                            clangCtx.getDiagnostics())};
+    os << "__swift_interopMove_";
+    mangler->mangleCanonicalTypeName(recordTy, os);
+
+    declName = clang::DeclarationName(&clangCtx.Idents.get(os.str()));
+  }
+
+  auto *moveDecl = createClangFunctionDecl(clangCtx, TUDC, declName, funcTy);
+
+  auto *paramDecl = createClangParmVarDecl(clangCtx, moveDecl, nullptr, refTy);
+  auto *paramRefExpr =
+      createClangDeclRefExpr(clangCtx, paramDecl, recordTy, clang::VK_LValue);
+  moveDecl->setParams({paramDecl});
+
+  // Synthesize `return static_cast<T &&>(from);`. C++ picks the constructor,
+  // which is the copy constructor if the class declares no move constructor.
+  auto castResult = clangSema.BuildCXXNamedCast(
+      loc, clang::tok::kw_static_cast,
+      clangCtx.getTrivialTypeSourceInfo(
+          clangCtx.getRValueReferenceType(recordTy)),
+      paramRefExpr, clang::SourceRange(), clang::SourceRange());
+  if (!castResult.isUsable())
+    return nullptr;
+  auto initResult = clangSema.PerformCopyInitialization(
+      clang::InitializedEntity::InitializeResult(loc, recordTy), loc,
+      castResult.get());
+  if (!initResult.isUsable() || trap.hasErrorOccurred())
+    return nullptr;
+
+  // If the constructor can't throw, say so in the function's type. Otherwise
+  // every call to it from Swift needs an exception landing pad.
+  if (clangSema.canThrow(initResult.get()) == clang::CT_Cannot)
+    clangCtx.adjustExceptionSpec(moveDecl, clang::EST_BasicNoexcept);
+
+  moveDecl->setBody(createClangReturnStmt(clangCtx, initResult.get()));
+
+  ImporterImpl.registerSynthesizedClangDecl(moveDecl, record);
+
+  auto *importedFn = dyn_cast_or_null<FuncDecl>(
+      ctx.getClangModuleLoader()->importDeclDirectly(moveDecl));
+
+  // The import may have grown the cache and invalidated iterators into it, so
+  // look the key up again.
   cache[key] = importedFn;
   return importedFn;
 }

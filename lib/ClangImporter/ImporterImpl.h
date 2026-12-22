@@ -1299,6 +1299,11 @@ public:
       FuncDecl *>
       synthesizedBaseCastFunctions;
 
+  /// Cache of synthesized functions that move-construct a C++ record, keyed by
+  /// the record.
+  llvm::DenseMap<const clang::CXXRecordDecl *, FuncDecl *>
+      synthesizedMoveFunctions;
+
   llvm::DenseMap<const clang::ParmVarDecl*, FuncDecl*> defaultArgGenerators;
 
   bool isDefaultArgSafeToImport(const clang::ParmVarDecl *param);
