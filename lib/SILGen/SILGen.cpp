@@ -1895,10 +1895,12 @@ bool SILGenModule::hasNonTrivialIVars(ClassDecl *cd) {
 
 bool SILGenModule::requiresIVarDestroyer(ClassDecl *cd) {
   // Only needed if we have non-trivial ivars, we're not a root class, and
-  // the superclass is not @objc.
-  return (hasNonTrivialIVars(cd) &&
-          cd->getSuperclassDecl() &&
-          !cd->getSuperclassDecl()->hasClangNode());
+  // the superclass is not @objc, or it is a C++ foreign reference type.
+  if (!hasNonTrivialIVars(cd))
+    return false;
+  auto superclass = cd->getSuperclassDecl();
+  return superclass &&
+         (!superclass->hasClangNode() || superclass->isForeignReferenceType());
 }
 
 /// TODO: This needs a better name.
@@ -1978,6 +1980,12 @@ void SILGenModule::emitDestructor(ClassDecl *cd, DestructorDecl *dd) {
     emitFunctionDefinition(ivarDestroyer,
                            getFunction(ivarDestroyer, ForDefinition));
   }
+
+  // A Swift subclass of a C++ foreign reference type is destroyed by the C++
+  // destructor of its shim, which only calls the ivar destroyer.
+  if (auto superclass = cd->getSuperclassDecl())
+    if (superclass->isForeignReferenceType())
+      return;
 
   // If the class would use the Objective-C allocator, only emit -dealloc.
   if (usesObjCAllocator(cd)) {

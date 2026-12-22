@@ -1,4 +1,7 @@
-// RUN: %target-swift-emit-silgen %s -I %S%{fs-sep}Inputs -cxx-interoperability-mode=default -enable-experimental-feature ForeignReferenceTypeSubclassing -target %target-swift-5.8-abi-triple | %FileCheck %s --check-prefixes=CHECK,CHECK-%target-abi
+// RUN: %empty-directory(%t)
+// RUN: %target-swift-emit-silgen %s -I %S%{fs-sep}Inputs -cxx-interoperability-mode=default -enable-experimental-feature ForeignReferenceTypeSubclassing -target %target-swift-5.8-abi-triple -o %t/subclass-silgen.sil
+// RUN: %FileCheck %s --check-prefixes=CHECK,CHECK-%target-abi < %t/subclass-silgen.sil
+// RUN: %FileCheck %s --check-prefix=CHECK-NODTOR < %t/subclass-silgen.sil
 
 // REQUIRES: swift_feature_ForeignReferenceTypeSubclassing
 
@@ -46,13 +49,12 @@ public final class DefaultSub: SubclassableShared {
 // CHECK-SYSV:  sil {{.*}}[asmname "_ZN17SharedConstructedC2Ei"] [clang SharedConstructed.init] @$sSo17SharedConstructedVyABs5Int32VcfcTo : $@convention(cxx_method) (Int32, @guaranteed SharedConstructed) -> @owned SharedConstructed
 // CHECK-WIN:   sil {{.*}}[asmname "??0SharedConstructed@@{{.*}}"] [clang SharedConstructed.init] @$sSo17SharedConstructedVyABs5Int32VcfcTo : $@convention(cxx_method) (Int32, @guaranteed SharedConstructed) -> @owned SharedConstructed
 
-// The destroying destructor does not chain to the C++ base's destructor: the
-// imported foreign reference type has no Swift deinit, and uses the release
-// operation instead.
-// CHECK-LABEL: sil{{.*}} @$s{{.*}}8FieldSubCfd
-// CHECK-NOT:     function_ref @$s{{.*}}17SharedConstructed
-// CHECK:         unchecked_ref_cast
-// CHECK:         return
+// A Swift subclass of a C++ foreign reference type has no destroying or
+// deallocating destructor: it is destroyed by the C++ destructor of its shim,
+// which calls the ivar destroyer of the class, see `NonTrivialFieldSub`.
+// CHECK-NODTOR-NOT: sil{{.*}} @$s{{.*}}8FieldSubCfd
+// CHECK-NODTOR-NOT: sil{{.*}} @$s{{.*}}8FieldSubCfD
+// CHECK-NODTOR-NOT: #FieldSub.deinit!deallocator
 
 // A synthesized default initializer gets the same treatment.
 // CHECK-LABEL: sil{{.*}} @$s{{.*}}10DefaultSubCACycfc
@@ -216,3 +218,18 @@ public final class SelfReferencingSub: SubclassableShared {
 // CHECK-NOT:     value_metatype
 // CHECK:         metatype $@thin SelfReferencingSub.Type
 // CHECK:         return
+
+// A subclass with stored properties to destroy has an ivar destroyer, which the
+// C++ shim of the class calls from its destructor. Its v-table entry keeps it
+// from being eliminated.
+public final class Payload {}
+public final class NonTrivialFieldSub: SubclassableShared {
+  public var p = Payload()
+}
+// CHECK-LABEL: sil hidden [ossa] @$s{{.*}}18NonTrivialFieldSubCfE : $@convention(method) (@guaranteed NonTrivialFieldSub) -> ()
+// CHECK:         ref_element_addr %0, #NonTrivialFieldSub.p
+// CHECK:         destroy_addr {{.*}}
+// CHECK:         return
+
+// CHECK-LABEL: sil_vtable {{.*}}NonTrivialFieldSub {
+// CHECK:         #NonTrivialFieldSub!ivardestroyer: @$s{{.*}}18NonTrivialFieldSubCfE

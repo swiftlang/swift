@@ -723,6 +723,16 @@ public:
     if (!addClassMetadata(CD))
       return;
 
+    // A Swift subclass of a C++ foreign reference type defines the thunk that
+    // destroys its stored properties, which the C++ shim of the class calls.
+    if (!CD->isForeignReferenceType() &&
+        CD->getForeignReferenceSuperclassOrSelf()) {
+      Mangle::ASTMangler mangler(CD->getASTContext());
+      Visitor.addFunction(
+          mangler.mangleForeignReferenceSubclassDestroyFieldsThunk(CD),
+          SILDeclRef(CD, SILDeclRef::Kind::IVarDestroyer));
+    }
+
     // Emit dispatch thunks for every new vtable entry.
     struct VTableVisitor : public SILVTableVisitor<VTableVisitor> {
       SILSymbolVisitor &Visitor;
@@ -792,6 +802,13 @@ public:
   }
 
   void visitDestructorDecl(DestructorDecl *DD) {
+    // A Swift subclass of a C++ foreign reference type has no destructors: it
+    // is destroyed by the C++ destructor of its shim.
+    if (auto parentClass = DD->getParent()->getSelfClassDecl())
+      if (auto superclass = parentClass->getSuperclassDecl())
+        if (superclass->isForeignReferenceType())
+          return;
+
     // Destructors come in three forms (non-deallocating, deallocating, isolated
     // deallocating) Classes use all three but move only non-class nominal types
     // only use the deallocating one. This is the deallocating one:
