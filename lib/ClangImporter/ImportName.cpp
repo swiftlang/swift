@@ -1784,6 +1784,14 @@ ImportedName NameImporter::importNameImpl(const clang::NamedDecl *D,
       result.info.hasInvalidCustomName = true;
     }
 
+    // ImportAsMemberStatus can't represent a 'self' this far into the
+    // parameter list.
+    if (parsedName.SelfIndex &&
+        *parsedName.SelfIndex > ImportAsMemberStatus::MaxSelfIndex) {
+      skipCustomName = true;
+      result.info.hasInvalidCustomName = true;
+    }
+
     // If we have an Objective-C method that is being mapped to an
     // initializer (e.g., a factory method whose name doesn't fit the
     // convention for factory methods), make sure that it can be
