@@ -3215,7 +3215,11 @@ void PullbackCloner::Implementation::accumulateAdjointValueForOptional(
 /// Exchange the contents of two initialized, disjoint adjoint buffers.
 static void swapAdjointBuffers(SILBuilder &builder, SILLocation loc,
                                SILValue source, SILValue destination) {
-  assert(stripAddressProjections(destination) != source &&
+  // recordValueIfActive skips address projections
+  assert(!Projection::isAddressProjection(source) &&
+         !Projection::isAddressProjection(destination) &&
+         "expected whole adjoint buffers");
+  assert(source != destination &&
          "adjoint buffers in distinct blocks must be disjoint");
 
   auto *tmp = builder.createAllocStack(loc, source->getType().getObjectType());
@@ -3300,7 +3304,6 @@ SILBasicBlock *PullbackCloner::Implementation::buildPullbackSuccessor(
       // loop iteration may read adjBuf before it is assigned again.
       // Preserve its contents when propagating to the predecessor.
       if (adjBuf->getType().isTrivial(getPullback()) ||
-          !isa<AllocStackInst>(adjBuf) ||
           !domInfo->dominates(activeValue->getParentBlock(), origBB)) {
         builder.createCopyAddr(loc, adjBuf, predAdjBuf, IsNotTake,
                                IsNotInitialization);
