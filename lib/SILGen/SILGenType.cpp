@@ -756,8 +756,16 @@ SILFunction *SILGenModule::emitProtocolWitness(
        witnessRef.getFuncDecl()->isDistributed());
   if (shouldUseDistributedThunkWitness) {
     // we may not have a thunk if we're in a protocol?
-    if (witnessRef.getFuncDecl()->getDistributedThunk())
-      witnessRef = witnessRef.getDistributedThunkDeclRef();
+    auto *reqThunk = requirement.getDistributedThunk();
+    auto kind = (reqThunk && reqThunk->isDistributedOnewayThunk())
+                    ? DistributedThunkKind::Oneway
+                    : DistributedThunkKind::Regular;
+    auto *witnessThunk =
+        (kind == DistributedThunkKind::Oneway)
+            ? witnessRef.getFuncDecl()->getDistributedOnewayThunk()
+            : witnessRef.getFuncDecl()->getDistributedThunk();
+    if (witnessThunk)
+      witnessRef = witnessRef.getDistributedThunkDeclRef(kind);
   }
 
   // Work out the lowered function type of the SIL witness thunk.

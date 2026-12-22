@@ -1152,6 +1152,10 @@ void checkDistributedActor(SourceFile *SF, NominalTypeDecl *decl);
 /// Returns `true` if there was an error.
 bool checkDistributedFunc(FuncDecl *func);
 
+/// Diagnose a '@oneway distributed func' whose availability context is lower
+/// than the runtime that supports 'DistributedOnewayActorSystem'.
+void checkDistributedOnewayAvailability(FuncDecl *func);
+
 /// Diagnose a 'distributed' function or computed property, or a stored
 /// instance property on a distributed actor, that is not isolated to its
 /// distributed actor, e.g. because it is isolated to a global actor or

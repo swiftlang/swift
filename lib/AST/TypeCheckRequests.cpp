@@ -2006,6 +2006,18 @@ SourceLoc swift::extractNearestSourceLoc(const TypeRepr *repr) {
 // CustomAttrTypeRequest computation.
 //----------------------------------------------------------------------------//
 
+void swift::simple_display(llvm::raw_ostream &out, DistributedThunkKind kind) {
+  switch (kind) {
+  case DistributedThunkKind::Regular:
+    out << "regular";
+    return;
+  case DistributedThunkKind::Oneway:
+    out << "oneway";
+    return;
+  }
+  llvm_unreachable("bad DistributedThunkKind");
+}
+
 void swift::simple_display(llvm::raw_ostream &out, CustomAttrTypeKind value) {
   switch (value) {
   case CustomAttrTypeKind::NonGeneric:

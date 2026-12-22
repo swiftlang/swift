@@ -1502,14 +1502,26 @@ FuncDecl *AbstractStorageDecl::getDistributedThunk() const {
     return nullptr;
 
   auto mutableThis = const_cast<AbstractStorageDecl *>(this);
-  return evaluateOrDefault(getASTContext().evaluator,
-                           GetDistributedThunkRequest{mutableThis}, nullptr);
+  return evaluateOrDefault(
+      getASTContext().evaluator,
+      GetDistributedThunkRequest{mutableThis, DistributedThunkKind::Regular},
+      nullptr);
 }
 
 FuncDecl*
 AbstractFunctionDecl::getDistributedThunk() const {
-  if (isDistributedThunk())
-    return const_cast<FuncDecl *>(dyn_cast<FuncDecl>(this));
+  if (isDistributedThunk()) {
+    if (auto *FD = dyn_cast<FuncDecl>(this)) {
+      if (FD->isDistributedOnewayThunk()) {
+        if (auto *orig = getDistributedThunkOriginalDecl(
+                const_cast<FuncDecl *>(FD)))
+          return orig->getDistributedThunk();
+        return nullptr;
+      }
+      return const_cast<FuncDecl *>(FD);
+    }
+    return nullptr;
+  }
 
   auto mutableThis = const_cast<AbstractFunctionDecl *>(this);
 
@@ -1529,7 +1541,31 @@ AbstractFunctionDecl::getDistributedThunk() const {
 
   return evaluateOrDefault(
       getASTContext().evaluator,
-      GetDistributedThunkRequest{mutableThis},
+      GetDistributedThunkRequest{mutableThis, DistributedThunkKind::Regular},
+      nullptr);
+}
+
+FuncDecl *
+AbstractFunctionDecl::getDistributedOnewayThunk() const {
+  if (auto *FD = dyn_cast<FuncDecl>(this)) {
+    if (FD->isDistributedOnewayThunk())
+      return const_cast<FuncDecl *>(FD);
+    if (FD->isDistributedThunk()) {
+      if (auto *orig =
+              getDistributedThunkOriginalDecl(const_cast<FuncDecl *>(FD)))
+        return orig->getDistributedOnewayThunk();
+      return nullptr;
+    }
+    if (!FD->hasDistributedOnewayThunk())
+      return nullptr;
+  } else {
+    return nullptr;
+  }
+
+  auto mutableThis = const_cast<AbstractFunctionDecl *>(this);
+  return evaluateOrDefault(
+      getASTContext().evaluator,
+      GetDistributedThunkRequest{mutableThis, DistributedThunkKind::Oneway},
       nullptr);
 }
 
@@ -1541,12 +1577,20 @@ AbstractFunctionDecl *swift::getDistributedThunkOriginalDecl(FuncDecl *thunk) {
   if (auto *accessor = dyn_cast<AccessorDecl>(thunk))
     return accessor->getStorage()->getAccessor(AccessorKind::Get);
 
+  bool isOnewayThunk = thunk->isDistributedOnewayThunk();
   if (auto *nominal = thunk->getDeclContext()->getSelfNominalTypeDecl()) {
     for (auto *member : nominal->lookupDirect(thunk->getName())) {
       auto *afd = dyn_cast<AbstractFunctionDecl>(member);
-      if (afd && afd->isDistributed() && !afd->isDistributedThunk() &&
-          afd->getDistributedThunk() == thunk)
+      if (!afd || !afd->isDistributed() || afd->isDistributedThunk())
+        continue;
+      if (isOnewayThunk) {
+        if (auto *fd = dyn_cast<FuncDecl>(afd);
+            fd && fd->hasDistributedOnewayThunk() &&
+            fd->getDistributedOnewayThunk() == thunk)
+          return afd;
+      } else if (afd->getDistributedThunk() == thunk) {
         return afd;
+      }
     }
   }
   return nullptr;

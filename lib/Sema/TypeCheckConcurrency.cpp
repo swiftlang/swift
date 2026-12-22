@@ -4397,6 +4397,23 @@ namespace {
       bool requiresAsync =
           callOptions.contains(ActorReferenceResult::Flags::AsyncPromotion);
 
+      // A 'nowait' call of a '@oneway' distributed function is a direct call
+      // of the function's synchronous oneway distributed thunk (marked as such
+      // when 'nowait' was lowered), which runs local calls on the actor and
+      // hands remote calls to the actor system without awaiting either. Such a
+      // call throws, like any distributed call, but it is not implicitly
+      // async, so it can be made from a synchronous context.
+      bool isSyncOnewayDistributedCall = false;
+      if (unsatisfiedIsolation->isDistributedActor()) {
+        if (auto *calleeFunc = dyn_cast_or_null<FuncDecl>(calleeDecl)) {
+          if (calleeFunc->hasDistributedOnewayThunk() &&
+              apply->shouldApplyDistributedThunk()) {
+            isSyncOnewayDistributedCall = true;
+            requiresAsync = false;
+          }
+        }
+      }
+
       // If we need to mark the call as implicitly asynchronous, make sure
       // we're in an asynchronous context.
       if (requiresAsync && !getDeclContext()->isAsyncContext()) {
@@ -4459,12 +4476,20 @@ namespace {
         if (usesDistributedThunk &&
             diagnoseNowaitOfNonOnewayDistributedFunction(apply, calleeDecl))
           return true;
+
+        // Even a call on a known-local actor goes through the synchronous
+        // oneway thunk, so that it is enqueued rather than run inline.
+        if (isSyncOnewayDistributedCall) {
+          setThrows = true;
+          usesDistributedThunk = true;
+        }
       }
 
       // Mark as implicitly async/throws/distributed thunk as needed.
       if (requiresAsync || setThrows || usesDistributedThunk) {
         markNearestCallAsImplicitly(
-            unsatisfiedIsolation, setThrows, usesDistributedThunk);
+            isSyncOnewayDistributedCall ? std::nullopt : unsatisfiedIsolation,
+            setThrows, usesDistributedThunk);
       }
 
       // Sendable checking for arguments and results are deferred to region

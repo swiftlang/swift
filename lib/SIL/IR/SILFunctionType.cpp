@@ -5799,9 +5799,10 @@ TypeConverter::getLoweredFormalTypes(SILDeclRef constant,
   if (innerExtInfo.isCoroutine())
     extInfo = extInfo.withCoroutine(true);
 
-  // Distributed thunks are always `async throws`
+  // Regular distributed thunks are `async throws`; synchronous '@oneway'
+  // distributed thunks are `throws` without `async`.
   if (constant.isDistributedThunk()) {
-    extInfo = extInfo.withAsync(true).withThrows(true, Type());
+    extInfo = extInfo.withAsync(constant.hasAsync()).withThrows(true, Type());
   }
 
   // The uncurried function is parameter-isolated if the inner type is.

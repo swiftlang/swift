@@ -207,6 +207,13 @@ private:
       return;
 
     asDerived().addMethod(SILDeclRef(AFD, kind).getDistributedThunkDeclRef());
+
+    // A '@oneway' requirement has a second witness table entry for its
+    // synchronous oneway thunk, used by 'try nowait' calls.
+    if (auto *onewayThunk = AFD->getDistributedOnewayThunk())
+      asDerived().addMethod(
+          SILDeclRef(onewayThunk, kind)
+              .getDistributedThunkDeclRef(DistributedThunkKind::Oneway));
   }
 };
 

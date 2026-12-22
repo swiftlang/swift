@@ -1804,8 +1804,13 @@ swift::lookupValueWitnesses(DeclContext *DC, ValueDecl *req, bool *ignoringNames
       auto func = dyn_cast<AbstractFunctionDecl>(req);
       if (func && func->isDistributedThunk()) {
         if (auto candidate = dyn_cast<AbstractFunctionDecl>(witness)) {
-          if (auto thunk = candidate->getDistributedThunk())
+          auto *reqThunk = dyn_cast<FuncDecl>(func);
+          if (reqThunk && reqThunk->isDistributedOnewayThunk()) {
+            if (auto thunk = candidate->getDistributedOnewayThunk())
+              return thunk;
+          } else if (auto thunk = candidate->getDistributedThunk()) {
             return thunk;
+          }
         }
       }
 

@@ -8,8 +8,6 @@
 // REQUIRES: swift_feature_OnewayCalls
 
 // 'nowait' of a distributed method requires '@oneway' (R7).
-// Calling a '@oneway' distributed method with 'nowait' is not supported yet
-// (lifted in commit 6).
 
 import Distributed
 import FakeDistributedActorSystems
@@ -60,9 +58,8 @@ func testConcrete(_ w: Worker) async throws {
   // expected-error@-2:7{{'nowait' of distributed instance method 'pause()' requires it to be '@oneway'}}
   // expected-note@-3:7{{use 'await' to call distributed instance method 'pause()' and wait for its reply}}{{7-13=await}}
 
-  // '@oneway' distributed calls are not supported yet (until commit 6).
-  nowait w.heartbeat()
-  // expected-error@-1:3{{'nowait' of distributed instance method 'heartbeat()' is not supported yet}}
+  // OK: '@oneway'
+  try nowait w.heartbeat()
 
   // OK: waits for the reply
   try await w.pause()
@@ -74,14 +71,15 @@ func testConcrete(_ w: Worker) async throws {
 func testConcreteSync(_ w: Worker) throws {
   nowait w.pause()
   // expected-error@-1:3{{'nowait' of distributed instance method 'pause()' requires it to be '@oneway'}}
+
+  try nowait w.heartbeat()
 }
 
 // 'await' cannot be combined with 'nowait'
 @available(SwiftStdlib 6.6, *)
 func testAwaitNowait(_ w: Worker) async throws {
-  // expected-error@+1:3{{'await' cannot be combined with 'nowait'}}{{3-9=}}
-  await nowait w.heartbeat()
-  // expected-error@-1:9{{'nowait' of distributed instance method 'heartbeat()' is not supported yet}}
+  // expected-error@+1:7{{'await' cannot be combined with 'nowait'}}{{7-13=}}
+  try await nowait w.heartbeat()
 }
 
 @available(SwiftStdlib 6.6, *)

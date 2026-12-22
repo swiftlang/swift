@@ -1,7 +1,7 @@
 // RUN: %empty-directory(%t)
 // RUN: %target-swift-frontend-emit-module -emit-module-path %t/FakeDistributedActorSystems.swiftmodule -module-name FakeDistributedActorSystems -target %target-swift-5.7-abi-triple %S/../Inputs/FakeDistributedActorSystems.swift
-// RUN: %target-swift-frontend -emit-silgen -target %target-swift-5.7-abi-triple -enable-experimental-feature OnewayCalls -module-name OnewayMangling -I %t %s | %FileCheck %s
-// RUN: %target-swift-frontend -emit-silgen -target %target-swift-5.7-abi-triple -enable-experimental-feature OnewayCalls -D WITH_ATTR -module-name OnewayMangling -I %t %s | %FileCheck %s
+// RUN: %target-swift-frontend -emit-silgen -target %target-swift-5.7-abi-triple -enable-experimental-feature OnewayCalls -module-name OnewayMangling -I %t %s | %FileCheck %s --check-prefixes=CHECK,PLAIN
+// RUN: %target-swift-frontend -emit-silgen -target %target-swift-5.7-abi-triple -enable-experimental-feature OnewayCalls -D WITH_ATTR -module-name OnewayMangling -I %t %s | %FileCheck %s --check-prefixes=CHECK,ONEWAY
 
 // REQUIRES: concurrency
 // REQUIRES: distributed
@@ -22,5 +22,8 @@ distributed actor Worker {
 #endif
   // CHECK-DAG: sil hidden{{.*}} @$s14OnewayMangling6WorkerC4stopyyF : $@convention(method) (@sil_isolated @guaranteed Worker) -> ()
   // CHECK-DAG: sil hidden [thunk] [distributed]{{.*}} @$s14OnewayMangling6WorkerC4stopyyYaKFTE : $@convention(method) @async (@guaranteed Worker) -> @error any Error
+  // PLAIN-NOT: @$s14OnewayMangling6WorkerC4stopyyKFTE
+  // ONEWAY-DAG: sil hidden [thunk] [distributed]{{.*}} @$s14OnewayMangling6WorkerC4stopyyKFTE : $@convention(method) (@guaranteed Worker) -> @error any Error
+  // ONEWAY: string_literal utf8 "$s14OnewayMangling6WorkerC4stopyyYaKFTE"
   distributed func stop() {}
 }

@@ -18,9 +18,9 @@
 
 import Distributed
 
-// CHECK: public protocol Worker : Distributed::DistributedActor {
+// CHECK: public protocol Worker : Distributed::DistributedActor where Self.ActorSystem : Distributed::DistributedOnewayActorSystem {
 @available(SwiftStdlib 6.6, *)
-public protocol Worker: DistributedActor {
+public protocol Worker: DistributedActor where ActorSystem: DistributedOnewayActorSystem {
   // CHECK: #if compiler(>=5.3) && $OnewayCalls
   // CHECK-NEXT: @oneway distributed func tick()
   // CHECK-NEXT: #endif
@@ -49,6 +49,8 @@ func client(_ worker: any Worker) async throws {
   // expected-error@-1:3{{'nowait' of distributed instance method 'status()' requires it to be '@oneway'}}
   // expected-note@-2:3{{use 'try await' to call distributed instance method 'status()' and wait for its reply}}{{3-9=try await}}
 
+  try nowait worker.tick()
+  try nowait worker.log("line")
   try await worker.tick()
   try await worker.log("line")
   try await worker.status()

@@ -12650,6 +12650,14 @@ bool FuncDecl::isOneway() const {
   return getAttrs().hasAttribute<OnewayAttr>();
 }
 
+bool FuncDecl::isDistributedOnewayThunk() const {
+  return isDistributedThunk() && !isa<AccessorDecl>(this) && !hasAsync();
+}
+
+bool FuncDecl::hasDistributedOnewayThunk() const {
+  return isOneway() && isDistributed() && !isa<AccessorDecl>(this);
+}
+
 bool FuncDecl::isStatic() const {
   ASTContext &ctx = getASTContext();
   return evaluateOrDefault(ctx.evaluator,

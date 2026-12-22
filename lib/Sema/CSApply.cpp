@@ -4004,24 +4004,6 @@ namespace {
                            diag::nowait_requires_actor_isolated_callee);
         return expr;
       }
-      // Calling a '@oneway' distributed function with 'nowait' is not supported
-      // yet (lifted in the next commit).
-      if (!expr->isImplicit()) {
-        ValueDecl *callee =
-            call->getCalledValue(/*skipFunctionConversions=*/true);
-        if (!callee)
-          if (auto *selfApply = dyn_cast<SelfApplyExpr>(call->getFn()))
-            callee =
-                selfApply->getCalledValue(/*skipFunctionConversions=*/true);
-        if (auto *calleeFunc = dyn_cast_or_null<FuncDecl>(callee);
-            calleeFunc && calleeFunc->isDistributed() &&
-            calleeFunc->isOneway()) {
-          ctx.Diags.diagnose(expr->getNowaitLoc(),
-                             diag::nowait_distributed_not_supported,
-                             calleeFunc);
-          return expr;
-        }
-      }
 
       // The signature of the callee must be compatible with 'nowait', see
       // 'OnewayCompatibility'. An optional chain around a 'Void' call
@@ -4631,6 +4613,19 @@ namespace {
     ///
     /// Returns the new operand of the 'nowait', or null to keep the
     /// task-based lowering
+    /// Whether \p base is the 'self' of a distributed thunk, which is known
+    /// to be local.
+    static bool isSelfOfDistributedThunk(Expr *base) {
+      if (!base)
+        return false;
+      auto *ref = dyn_cast<DeclRefExpr>(base->getSemanticsProvidingExpr());
+      auto *param = ref ? dyn_cast<ParamDecl>(ref->getDecl()) : nullptr;
+      if (!param || !param->isSelfParameter())
+        return false;
+      auto *func = dyn_cast<AbstractFunctionDecl>(param->getDeclContext());
+      return func && func->isDistributedThunk();
+    }
+
     Expr *lowerSynchronousNowait(ClosureExpr *closure) {
       Expr *body = closure->getSingleExpressionBody();
       if (!body)
@@ -4646,13 +4641,41 @@ namespace {
           break;
       }
 
-      // TODO: Lower a call on an existential plain actor ('any Tellable') too.
-      // Its enqueued closure would have to be isolated to the opened
-      // existential, which the closure's captures do not support yet, so such
-      // a call keeps the task-based lowering, and so does a call in an
-      // optional chain
-      if (isa<OptionalEvaluationExpr>(body) || isa<OpenExistentialExpr>(body))
-        return nullptr;
+      // An optional chain around the call ('nowait a?.f()') skips the call if
+      // the chain fails; the lowered call of a distributed func stays wrapped
+      // in it.
+      auto *optionalEval = dyn_cast<OptionalEvaluationExpr>(body);
+      InjectIntoOptionalExpr *injectIntoOptional = nullptr;
+      if (optionalEval) {
+        body = optionalEval->getSubExpr();
+        injectIntoOptional = dyn_cast<InjectIntoOptionalExpr>(body);
+        if (injectIntoOptional)
+          body = injectIntoOptional->getSubExpr();
+      }
+
+      // A call on an existential receiver is wrapped in the opening of the
+      // existential; the lowered call of a distributed func is wrapped in it
+      // the same way.
+      auto *openExistential = dyn_cast<OpenExistentialExpr>(body);
+      if (openExistential)
+        body = openExistential->getSubExpr();
+      auto wrapInOpenExistential = [&](Expr *lowered) -> Expr * {
+        if (openExistential) {
+          openExistential->setSubExpr(lowered);
+          openExistential->setType(lowered->getType());
+          cs.cacheType(openExistential);
+          lowered = openExistential;
+        }
+        if (optionalEval) {
+          if (injectIntoOptional) {
+            injectIntoOptional->setSubExpr(lowered);
+            lowered = injectIntoOptional;
+          }
+          optionalEval->setSubExpr(lowered);
+          lowered = optionalEval;
+        }
+        return lowered;
+      };
 
       auto *apply = dyn_cast<ApplyExpr>(body);
       if (!apply || isa<SelfApplyExpr>(apply))
@@ -4664,7 +4687,8 @@ namespace {
       if (!calleeVD && selfApply)
         calleeVD = selfApply->getCalledValue(/*skipFunctionConversions=*/true);
       auto *callee = dyn_cast_or_null<FuncDecl>(calleeVD);
-      if (!callee || !isSynchronouslyEnqueuedNowaitCallee(callee))
+      if (!callee || (!callee->hasDistributedOnewayThunk() &&
+                      !isSynchronouslyEnqueuedNowaitCallee(callee)))
         return nullptr;
 
       DeclContext *outerDC = closure->getParent();
@@ -4675,12 +4699,55 @@ namespace {
 
       // Whether the receiver is the actor the calling function is already
       // isolated to, e.g. 'nowait self.f(x)' in one of the actor's methods, or
-      // 'nowait d.f(x)' in a function with an 'isolated d' parameter.
+      // 'nowait d.f(x)' in a function with an 'isolated d' parameter. Such a
+      // distributed actor is known to be local, just like for the actor
+      // isolation checker, which calls a distributed function on it directly
+      // rather than through its distributed thunk.
       //
       // The isolation of closures is only known after this rewrite, so only a
-      // call directly in a function body is recognized
-      bool isCallerActor = getNowaitCallerIsolation(apply, base, outerDC) ==
-                           NowaitCallerIsolation::CallerActorInstance;
+      // call directly in a function body is recognized. A 'nowait' of a
+      // '@oneway' distributed function in a closure, even one isolated to the
+      // actor, conservatively calls its synchronous distributed thunk, and
+      // therefore needs a 'try'.
+      bool isCallerActor =
+          !openExistential && !optionalEval &&
+          getNowaitCallerIsolation(apply, base, outerDC) ==
+              NowaitCallerIsolation::CallerActorInstance;
+
+      // A '@oneway' distributed function: call the synchronous oneway
+      // distributed thunk directly. The actor isolation checker keeps the call
+      // synchronous and marks it as throwing; the thunk is used even for an
+      // actor which is known to be local but not isolated to the caller, so
+      // that the call is always enqueued on the actor rather than run inline.
+      // A 'nowait' on the caller's own actor is a local 'nowait' of the
+      // function itself, like for a plain actor, see below.
+      if (callee->hasDistributedOnewayThunk() && !isCallerActor) {
+        if (!selfApply)
+          return nullptr;
+        // The local branch of the thunk itself enqueues the call on its
+        // known-to-be-local 'self', which must not call the thunk again.
+        if (!isSelfOfDistributedThunk(selfApply->getBase())) {
+          apply->setShouldApplyDistributedThunk(true);
+          apply->setImplicitlyThrows(true);
+          Expr *lowered = wrapInOpenExistential(apply);
+          TypeChecker::contextualizeExpr(lowered, outerDC);
+          return lowered;
+        }
+      }
+
+      // An 'async' '@oneway' distributed function on the caller's own actor
+      // (or on 'self' inside the local branch of its oneway thunk) keeps the
+      // task-based lowering, like any other 'async' callee.
+      if (!isSynchronouslyEnqueuedNowaitCallee(callee))
+        return nullptr;
+
+      // TODO: Lower a call on an existential plain actor ('any Tellable') too.
+      // Its enqueued closure would have to be isolated to the opened
+      // existential, which the closure's captures do not support yet, so such
+      // a call keeps the task-based lowering, and so does a call in an
+      // optional chain
+      if (openExistential || optionalEval)
+        return nullptr;
 
       auto isolation = getActorIsolation(callee);
       bool isActorInstance = isolation.isActorInstanceIsolated() &&
@@ -4700,6 +4767,9 @@ namespace {
         return dyn_cast<FuncDecl>(results.front());
       };
 
+      auto *actorProto = ctx.getProtocol(KnownProtocolKind::Actor);
+      bool isActor = false;
+      bool useEnqueueDistributed = false;
       Type actorTy;
       FuncDecl *enqueueFunc = nullptr;
       if (isActorInstance) {
@@ -4708,19 +4778,21 @@ namespace {
         actorTy = base->getType();
         if (!actorTy || actorTy->hasLValueType())
           return nullptr;
-        // Distributed actors are not 'Actor's (and their non-distributed
-        // methods cannot be called cross-actor anyway), only a call on the
-        // caller's own actor, which needs no 'Actor' conformance, is enqueued
-        // on a distributed actor.
-        //
-        // TODO: Recognize a self-nowait from a closure isolated to the actor.
-        // A self-nowait from a nested closure is lowered like a nowait to another
-        // actor, so passing the actor's own state is conservatively diagnosed
-        // as a nowait
-        auto *actorProto = ctx.getProtocol(KnownProtocolKind::Actor);
-        bool isActor =
+        // Distributed actors are not 'Actor's. A synchronous 'nowait' on the
+        // local 'self' of a distributed thunk uses '_enqueueOnewayDistributed'
+        // in all modes; a same-actor call on a distributed actor uses
+        // '_enqueueOnewayIsolatedAny' (outside Embedded, where erasing to
+        // 'any Actor' is not supported).
+        isActor =
             actorProto && !lookupConformance(actorTy, actorProto).isInvalid();
-        if (!isActor && !isCallerActor)
+        if (!isActor && isSelfOfDistributedThunk(base)) {
+          auto *distProto =
+              ctx.getProtocol(KnownProtocolKind::DistributedActor);
+          if (distProto && !lookupConformance(actorTy, distProto).isInvalid()) {
+            useEnqueueDistributed = true;
+          }
+        }
+        if (!isActor && !isCallerActor && !useEnqueueDistributed)
           return nullptr;
 
         // The '@isolated(any)' closure of '_enqueueOnewayIsolatedAny' erases a
@@ -4728,16 +4800,27 @@ namespace {
         // 'DistributedActor' as 'Actor', which Embedded Swift cannot emit
         // yet. The task-based lowering, which is enqueued on the actor's
         // executor directly, has the same ordering
-        if (!isActor && ctx.LangOpts.hasFeature(Feature::Embedded))
+        if (!isActor && !useEnqueueDistributed &&
+            ctx.LangOpts.hasFeature(Feature::Embedded))
           return nullptr;
 
-        // A call on the caller's own actor is enqueued with a closure which
-        // captures that actor and inherits its isolation, so that the region
-        // checker sees a same-actor use: passing the actor's own state is
-        // fine, just like in a direct call. Otherwise the actor becomes the
-        // closure's 'isolated' parameter
-        enqueueFunc = lookupEnqueueFunc(isCallerActor ? "_enqueueOnewayIsolatedAny"
-                                                      : "_enqueueOneway");
+        if (useEnqueueDistributed) {
+          if (auto *distMod = ctx.getLoadedModule(ctx.Id_Distributed)) {
+            SmallVector<ValueDecl *, 1> results;
+            distMod->lookupValue(ctx.getIdentifier("_enqueueOnewayDistributed"),
+                                 NLKind::QualifiedLookup, results);
+            if (results.size() == 1)
+              enqueueFunc = dyn_cast<FuncDecl>(results.front());
+          }
+        } else {
+          // A call on the caller's own actor is enqueued with a closure which
+          // captures that actor and inherits its isolation, so that the region
+          // checker sees a same-actor use: passing the actor's own state is
+          // fine, just like in a direct call. Otherwise the actor becomes the
+          // closure's 'isolated' parameter
+          enqueueFunc = lookupEnqueueFunc(
+              isCallerActor ? "_enqueueOnewayIsolatedAny" : "_enqueueOneway");
+        }
       } else {
         enqueueFunc = lookupEnqueueFunc("_enqueueOnewayIsolatedAny");
       }

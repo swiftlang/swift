@@ -98,6 +98,22 @@ static Expr *createDistributedResolveCall(ASTContext &C,
 }
 
 
+/// Build the implicit member reference `<base>.<func>` to exactly \p func.
+///
+/// Synthesized code must not look the function up by name: the function may
+/// have overloads, so a lookup by name could be ambiguous.
+static Expr *createExactMemberRef(ASTContext &C, Expr *base,
+                                  AbstractFunctionDecl *func) {
+  // An invalid 'distributed static func' was already diagnosed; keep the
+  // lookup by name so that its thunk fails to type-check gracefully.
+  if (func->isStatic())
+    return UnresolvedDotExpr::createImplicit(C, base, func->getBaseName());
+
+  return new (C) MemberRefExpr(base, /*dotLoc=*/SourceLoc(),
+                               ConcreteDeclRef(func), DeclNameLoc(),
+                               /*implicit=*/true);
+}
+
 /// Mangle the target thunk in a way that we can look up the appropriate record.
 static llvm::StringRef
 mangleDistributedThunkForAccessorRecordName(
@@ -418,6 +434,18 @@ deriveBodyDistributed_thunk(AbstractFunctionDecl *thunk, void *context) {
   Type returnTy = func->getResultInterfaceType();
   auto isVoidReturn = returnTy->isVoid();
 
+  // The synchronous oneway thunk of a '@oneway' distributed function runs
+  // local calls on the actor via an implicit 'nowait' (enqueued without
+  // awaiting) and hands remote calls to the synchronous 'remoteCallOneway'
+  // on 'DistributedOnewayActorSystem'.
+  const bool isSyncOneway = cast<FuncDecl>(thunk)->isDistributedOnewayThunk();
+
+  // If the original function was marked invalid (e.g., invalid redeclaration)
+  // or its '@oneway' attribute was invalidated after synthesis was requested,
+  // leave the thunk body empty rather than failing to typecheck synthesized code.
+  if (func->isInvalid() || (isSyncOneway && !func->hasDistributedOnewayThunk()))
+    return {BraceStmt::createImplicit(C, {}), /*isTypeChecked=*/true};
+
   // === Type:
   StructDecl *RCT = C.getRemoteCallTargetDecl();
   assert(RCT && "Missing RemoteCalLTarget declaration");
@@ -460,6 +488,32 @@ deriveBodyDistributed_thunk(AbstractFunctionDecl *thunk, void *context) {
         ReturnStmt::createImplicit(C, sloc, localPropertyAccess);
     localBranchStmt =
         BraceStmt::create(C, sloc, {returnLocalPropertyAccess}, sloc, implicit);
+  } else if (isSyncOneway) {
+    // A '@oneway' distributed function's synchronous thunk enqueues the local
+    // call without waiting for it. 'CSApply::lowerSynchronousNowait' lowers
+    // this implicit 'NowaitExpr' to '_enqueueOnewayDistributed' for synchronous
+    // functions (in all modes, including Embedded) or a task starting on
+    // 'self' for 'async' functions.
+    //
+    //   nowait self.<func>(<params>)
+    auto selfRefExpr = new (C) DeclRefExpr(selfDecl, dloc, implicit);
+
+    SmallVector<Expr *, 4> forwardingParams;
+    forwardParameters(thunk, forwardingParams);
+    SmallVector<Argument, 4> forwardingArgs;
+    auto *thunkParams = thunk->getParameters();
+    for (unsigned i : indices(forwardingParams)) {
+      forwardingArgs.push_back(
+          Argument(sloc, thunkParams->get(i)->getArgumentName(),
+                   forwardingParams[i]));
+    }
+
+    auto *call = CallExpr::createImplicit(
+        C, createExactMemberRef(C, selfRefExpr, func),
+        ArgumentList::createImplicit(C, forwardingArgs));
+    Expr *localCall = NowaitExpr::createImplicit(C, sloc, call);
+    localBranchStmt =
+        BraceStmt::create(C, sloc, {localCall}, sloc, implicit);
   } else {
     // normal function
     auto selfRefExpr = new (C) DeclRefExpr(selfDecl, dloc, implicit);
@@ -525,8 +579,12 @@ deriveBodyDistributed_thunk(AbstractFunctionDecl *thunk, void *context) {
   }
 
   // --- Mangle the thunk name
+  // Every remote call ('try nowait' or 'try await') uses the identifier of the
+  // regular 'async' thunk, which has the accessor and accessible-function record.
+  AbstractFunctionDecl *identifierThunk =
+      isSyncOneway ? func->getDistributedThunk() : thunk;
   auto mangledAccessorRecordName =
-      mangleDistributedThunkForAccessorRecordName(C, thunk);
+      mangleDistributedThunkForAccessorRecordName(C, identifierThunk);
 
   // === Begin measuring how long encoding the invocation takes. The interval is
   // closed right after 'doneRecording' below, and also on the throwing path out
@@ -795,9 +853,14 @@ deriveBodyDistributed_thunk(AbstractFunctionDecl *thunk, void *context) {
   }
 
   // === Prepare the 'RemoteCallTarget'
-  VarDecl *targetVar = VarDeclBuilder(thunk, C.Id_target)
-                           .introducer(VarDecl::Introducer::Let)
-                           .type(remoteCallTargetTy);
+  // Both thunks of a '@oneway' distributed function set 'isOnewayTarget = true'
+  // on the freshly constructed 'RemoteCallTarget', which requires 'var'.
+  const bool isOnewayTarget = func->hasDistributedOnewayThunk();
+  VarDecl *targetVar =
+      VarDeclBuilder(thunk, C.Id_target)
+          .introducer(isOnewayTarget ? VarDecl::Introducer::Var
+                                     : VarDecl::Introducer::Let)
+          .type(remoteCallTargetTy);
 
   {
     StringLiteralExpr *mangledTargetStringLiteral =
@@ -825,12 +888,29 @@ deriveBodyDistributed_thunk(AbstractFunctionDecl *thunk, void *context) {
 
     remoteBranchStmts.push_back(targetPB);
     remoteBranchStmts.push_back(targetVar);
+
+    // --- Mark the target as a '@oneway' target:
+    //
+    //   target.isOnewayTarget = true
+    if (isOnewayTarget) {
+      auto *targetRef = new (C) DeclRefExpr(
+          ConcreteDeclRef(targetVar), dloc, implicit,
+          AccessSemantics::Ordinary);
+      auto *propRef = UnresolvedDotExpr::createImplicit(
+          C, targetRef, DeclName(C.Id_isOnewayTarget));
+      auto *trueExpr = new (C) BooleanLiteralExpr(true, sloc, implicit);
+      remoteBranchStmts.push_back(
+          new (C) AssignExpr(propRef, sloc, trueExpr, implicit));
+    }
   }
 
-  // === Make the 'remoteCall(Void)(...)'
+  // === Make the 'remoteCall(Void|Oneway)(...)'
   {
     DeclName remoteCallName;
-    if (isVoidReturn) {
+    if (isSyncOneway) {
+      remoteCallName = DeclName(C, C.Id_remoteCallOneway,
+                                {C.Id_on, C.Id_target, C.Id_invocation});
+    } else if (isVoidReturn) {
       remoteCallName =
           DeclName(C, C.Id_remoteCallVoid,
                    {C.Id_on, C.Id_target, C.Id_invocation, C.Id_throwing});
@@ -861,7 +941,9 @@ deriveBodyDistributed_thunk(AbstractFunctionDecl *thunk, void *context) {
         Type(), implicit));
 
     // -- throwing: Err.Type
-    if (func->hasThrows()) {
+    // A '@oneway' function cannot throw, so 'remoteCallOneway' has no
+    // 'throwing:' parameter.
+    if (!isSyncOneway && func->hasThrows()) {
       // Error.self
       auto errorDecl = C.getErrorDecl();
       auto *errorTypeExpr = new (C) DotSelfExpr(
@@ -869,7 +951,7 @@ deriveBodyDistributed_thunk(AbstractFunctionDecl *thunk, void *context) {
           sloc, errorDecl->getDeclaredInterfaceType());
 
       args.push_back(errorTypeExpr);
-    } else {
+    } else if (!isSyncOneway) {
       // Never.self
       auto neverDecl = C.getNeverDecl();
       auto *neverTypeExpr = new (C) DotSelfExpr(
@@ -895,13 +977,14 @@ deriveBodyDistributed_thunk(AbstractFunctionDecl *thunk, void *context) {
       args.push_back(resultTypeExpr);
     }
 
-    assert(args.size() == (isVoidReturn ? 4 : 5));
+    assert(args.size() == (isSyncOneway ? 3 : isVoidReturn ? 4 : 5));
     auto remoteCallArgs = ArgumentList::forImplicitCallTo(
         systemRemoteCallRef->getName(), args, C);
 
     Expr *remoteCallExpr =
         CallExpr::createImplicit(C, systemRemoteCallRef, remoteCallArgs);
-    remoteCallExpr = AwaitExpr::createImplicit(C, sloc, remoteCallExpr);
+    if (!isSyncOneway)
+      remoteCallExpr = AwaitExpr::createImplicit(C, sloc, remoteCallExpr);
     remoteCallExpr = TryExpr::createImplicit(C, sloc, remoteCallExpr);
     // Measure the outbound remote-call interval around exactly this call: the
     // wrapper begins the interval, runs the call, then closes it on both the
@@ -971,6 +1054,14 @@ static void addDistributedThunkIsolationAttributes(FuncDecl *thunk,
 
   auto &C = thunk->getASTContext();
 
+  // The synchronous oneway thunk is plain 'nonisolated': it never hops and
+  // runs on the caller's executor. 'nonisolated(nonsending)' and '@concurrent'
+  // only apply to 'async' functions.
+  if (!thunk->hasAsync()) {
+    thunk->addAttribute(NonisolatedAttr::createImplicit(C));
+    return;
+  }
+
   if (distributedThunkShouldBeNonisolatedNonsending(originalFunc)) {
     thunk->addAttribute(
         NonisolatedAttr::createImplicit(C, NonIsolatedModifier::NonSending));
@@ -985,8 +1076,9 @@ static void addDistributedThunkIsolationAttributes(FuncDecl *thunk,
 /// This is used both to create stub witnesses as well as distributed thunks.
 ///
 /// \param DC The declaration context of the newly created function
-static FuncDecl *createSameSignatureDistributedThunkDecl(DeclContext *DC,
-                                                         FuncDecl *func) {
+static FuncDecl *createSameSignatureDistributedThunkDecl(
+    DeclContext *DC, FuncDecl *func,
+    DistributedThunkKind kind = DistributedThunkKind::Regular) {
   auto &C = func->getASTContext();
 
   // --- Prepare generic parameters
@@ -1041,14 +1133,18 @@ static FuncDecl *createSameSignatureDistributedThunkDecl(DeclContext *DC,
   } else {
     // Let's use the name of a 'distributed func'
     DeclName thunkName = func->getName();
+    bool isAsync = (kind == DistributedThunkKind::Regular);
 
     thunk = FuncDecl::createImplicit(
         C, swift::StaticSpellingKind::None,
         thunkName, SourceLoc(),
-        /*async=*/true, /*throws=*/true, // since it's a distributed thunk
+        /*async=*/isAsync, /*throws=*/true, // since it's a distributed thunk
         /*thrownType=*/Type(),
         genericParamList,
         params, func->getResultInterfaceType(), DC);
+
+    if (func->isOneway())
+      thunk->addAttribute(new (C) OnewayAttr(/*IsImplicit=*/true));
   }
   thunk->setSynthesized(true);
 
@@ -1066,11 +1162,12 @@ static FuncDecl *createSameSignatureDistributedThunkDecl(DeclContext *DC,
   return thunk;
 }
 
-static FuncDecl *createDistributedThunkFunction(FuncDecl *func) {
+static FuncDecl *createDistributedThunkFunction(
+    FuncDecl *func, DistributedThunkKind kind) {
   auto DC = func->getDeclContext();
 
   FuncDecl *thunk =
-      createSameSignatureDistributedThunkDecl(DC, func);
+      createSameSignatureDistributedThunkDecl(DC, func, kind);
   assert(thunk && "couldn't create a distributed thunk");
 
   // Protocol requirements don't have bodies.
@@ -1289,6 +1386,8 @@ createDistributedResolvableProxyAdapterThunkDecl(DeclContext *DC,
       /*async=*/true, /*throws=*/true,
       /*thrownType=*/Type(), genericParamList, params, resultTy, DC);
   thunk->setSynthesized(true);
+  if (func->isOneway())
+    thunk->addAttribute(new (C) OnewayAttr(/*IsImplicit=*/true));
 
   if (isa<ClassDecl>(DC))
     thunk->addAttribute(new (C) FinalAttr(/*isImplicit=*/true));
@@ -2027,10 +2126,13 @@ static bool canSynthesizeDistributedThunk(AbstractFunctionDecl *distributedTarge
 /*********************** SYNTHESIS ENTRY POINTS *******************************/
 /******************************************************************************/
 
-FuncDecl *GetDistributedThunkRequest::evaluate(Evaluator &evaluator,
-                                               Originator originator) const {
+FuncDecl *GetDistributedThunkRequest::evaluate(
+    Evaluator &evaluator, Originator originator,
+    DistributedThunkKind kind) const {
   AbstractFunctionDecl *distributedTarget = nullptr;
   if (auto *storage = dyn_cast<AbstractStorageDecl *>(originator)) {
+    if (kind == DistributedThunkKind::Oneway)
+      return nullptr;
     if (!storage->isDistributed())
       return nullptr;
 
@@ -2046,6 +2148,11 @@ FuncDecl *GetDistributedThunkRequest::evaluate(Evaluator &evaluator,
     distributedTarget = cast<AbstractFunctionDecl *>(originator);
     if (!distributedTarget->isDistributed())
       return nullptr;
+    if (kind == DistributedThunkKind::Oneway) {
+      auto *fd = dyn_cast<FuncDecl>(distributedTarget);
+      if (!fd || !fd->hasDistributedOnewayThunk())
+        return nullptr;
+    }
   }
   assert(distributedTarget);
 
@@ -2079,7 +2186,7 @@ FuncDecl *GetDistributedThunkRequest::evaluate(Evaluator &evaluator,
       return nullptr;
 
     // --- Prepare the "distributed thunk" which does the "maybe remote" dance:
-    return createDistributedThunkFunction(func);
+    return createDistributedThunkFunction(func, kind);
   }
 
   llvm_unreachable("Unable to synthesize distributed thunk");

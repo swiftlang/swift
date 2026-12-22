@@ -3209,6 +3209,8 @@ void AttributeChecker::visitOnewayAttr(OnewayAttr *attr) {
     diagnoseAndRemoveAttr(attr, diag::oneway_requires_nonthrowing, FD);
     return;
   }
+
+  TypeChecker::checkDistributedOnewayAvailability(FD);
 }
 
 void AttributeChecker::visitUsedAttr(UsedAttr *attr) {

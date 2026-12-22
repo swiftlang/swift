@@ -8178,9 +8178,10 @@ RValue RValueEmitter::visitNowaitExpr(NowaitExpr *E, SGFContext C) {
       calleeVD = selfApply->getCalledValue(/*skipFunctionConversions=*/true);
 
     if (auto *calleeFn = dyn_cast_or_null<AbstractFunctionDecl>(calleeVD)) {
-      // A distributed function may be called on a remote actor, which only
-      // its distributed thunk can make the call to
-      if (calleeFn->isDistributed())
+      // A distributed function called through its thunk may be on a remote
+      // actor; a direct local call on an isolated/known-local actor has no
+      // thunk and starts on that actor's executor.
+      if (calleeFn->isDistributed() && call->shouldApplyDistributedThunk())
         return;
 
       ActorIsolation isolation = swift::getActorIsolation(calleeFn);

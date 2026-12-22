@@ -31,7 +31,7 @@
 import Distributed
 
 @available(SwiftStdlib 6.6, *)
-protocol Worker: DistributedActor {
+protocol Worker: DistributedActor where ActorSystem: DistributedOnewayActorSystem {
   @oneway distributed func tick()
   @oneway distributed func log(_ line: String) async
 }

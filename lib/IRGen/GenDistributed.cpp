@@ -493,6 +493,21 @@ void IRGenModule::emitDistributedTargetAccessor(ThunkOrRequirement target) {
   if (Context.LangOpts.hasFeature(Feature::Embedded))
     return;
 
+  // The synchronous oneway thunk of a '@oneway' distributed function or
+  // requirement is never looked up by name at runtime: every remote call
+  // ('try nowait' or 'try await') uses the regular async thunk's identifier,
+  // accessor, and accessible-function record.
+  auto isOnewayThunk = [](AbstractFunctionDecl *decl) {
+    auto *func = dyn_cast_or_null<FuncDecl>(decl);
+    return func && func->isDistributedOnewayThunk();
+  };
+  if (auto *thunk = target.dyn_cast<SILFunction *>()) {
+    if (isOnewayThunk(thunk->getDeclRef().getDistributedThunk()))
+      return;
+  } else if (isOnewayThunk(cast<AbstractFunctionDecl *>(target))) {
+    return;
+  }
+
   LinkEntity accessorRef = getAccessorLinking(target);
 
   // Pick the SIL function to dispatch through. Default = the linked thunk;

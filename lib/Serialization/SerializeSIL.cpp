@@ -920,13 +920,19 @@ static void handleSILDeclRef(Serializer &S, const SILDeclRef &Ref,
   ValueDecl *decl = Ref.getDecl();
   // A distributed thunk cannot be found by cross-reference lookup, so
   // serialize the decl it was synthesized for; the reader re-derives it.
+  // Bit 1 of the foreign field records that the reference is to the oneway
+  // thunk of a '@oneway' distributed function rather than its regular thunk.
+  bool isDistributedOnewayThunk = false;
   if (auto *thunk = Ref.getDistributedThunk())
     if (thunk->isDistributedThunk())
-      if (auto *original = getDistributedThunkOriginalDecl(thunk))
+      if (auto *original = getDistributedThunkOriginalDecl(thunk)) {
+        isDistributedOnewayThunk = thunk->isDistributedOnewayThunk();
         decl = original;
+      }
   ListOfValues.push_back(S.addDeclRef(decl));
   ListOfValues.push_back((unsigned)Ref.kind);
-  ListOfValues.push_back(Ref.isForeign);
+  ListOfValues.push_back(unsigned(Ref.isForeign) |
+                         (unsigned(isDistributedOnewayThunk) << 1));
 }
 
 /// Get an identifier ref for a SILFunction and add it to the list of referenced

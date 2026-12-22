@@ -105,6 +105,11 @@ private:
   // The pointer back to the AST node that produced the callee.
   SILLocation Loc;
 
+  /// Whether this is the callee of a 'nowait' call, which calls the synchronous
+  /// oneway distributed thunk of a '@oneway' distributed requirement rather
+  /// than its regular async thunk.
+  bool IsDistributedNowaitCall = false;
+
   static CanFunctionType
   getSubstFormalInterfaceType(CanAnyFunctionType substFormalType,
                               SubstitutionMap subs) {
@@ -330,6 +335,22 @@ public:
 
   CanFunctionType getSubstFormalType() const {
     return SubstFormalInterfaceType;
+  }
+
+  void setIsDistributedNowaitCall(bool flag) { IsDistributedNowaitCall = flag; }
+
+  /// The constant that a witness method callee is applied through. A witness
+  /// method callee names the requirement, but a call to a distributed
+  /// requirement that goes through a distributed thunk selects either the
+  /// synchronous oneway thunk (for 'try nowait') or the regular async thunk.
+  SILDeclRef getAppliedWitnessMethodConstant(SILGenFunction &SGF) const;
+
+  /// The distributed thunk that this callee calls, or null if it does not call
+  /// one.
+  FuncDecl *getCalledDistributedThunk(SILGenFunction &SGF) const {
+    if (kind == Kind::WitnessMethod)
+      return getAppliedWitnessMethodConstant(SGF).getDistributedThunk();
+    return Constant.getDistributedThunk();
   }
 
   bool requiresSelfValueForDispatch() const {
@@ -1250,17 +1271,10 @@ public:
     return (callee.kind == Callee::Kind::EnumElement);
   }
 
-  /// Is this call dispatched through a distributed thunk?
-  bool callsDistributedThunk() const {
-    if (callee.getMethodName().isDistributedThunk())
-      return true;
-    // A witness method callee still names the requirement; it is redirected
-    // to the requirement's distributed thunk only when the callee value is
-    // emitted (see Callee::getFnValue).
-    if (callee.kind == Callee::Kind::WitnessMethod)
-      if (auto *func = callee.getMethodName().getFuncDecl())
-        return SGF.shouldReplaceConstantForApplyWithDistributedThunk(func);
-    return false;
+  /// The distributed thunk that this call calls, or null if it does not call
+  /// one, see \c Callee::getCalledDistributedThunk
+  FuncDecl *getCalledDistributedThunk() const {
+    return callee.getCalledDistributedThunk(SGF);
   }
 
   /// Sets a flag that indicates whether this call be treated as being 

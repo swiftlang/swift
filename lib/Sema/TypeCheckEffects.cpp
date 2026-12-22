@@ -1736,6 +1736,17 @@ public:
     Expr *calleeFn = nullptr;
     auto fnRef = AbstractFunction::getAppliedFn(E, &calleeFn);
 
+    // A 'nowait' call of an 'async' '@oneway' distributed function calls its
+    // synchronous oneway distributed thunk, which is not 'async'. Any other
+    // call of it calls its regular 'async' thunk.
+    if (fnType->isAsync() && E->shouldApplyDistributedThunk() &&
+        E->isOnewayNowaitOperand()) {
+      auto *calleeFunc = dyn_cast_or_null<FuncDecl>(
+          E->getCalledValue(/*skipFunctionConversions=*/true));
+      if (calleeFunc && calleeFunc->hasDistributedOnewayThunk())
+        fnType = fnType->withExtInfo(fnType->getExtInfo().withAsync(false));
+    }
+
     auto *args = E->getArgs();
     return classifyApply(
         E, fnRef, calleeFn, fnType, args,

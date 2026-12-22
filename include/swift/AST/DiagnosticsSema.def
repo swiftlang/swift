@@ -6992,6 +6992,13 @@ ERROR(oneway_nonescapable_parameter,none,
       (const ValueDecl *))
 ERROR(oneway_requires_distributed_method,none,
       "'@oneway' can only be applied to a distributed method", ())
+ERROR(oneway_distributed_requires_oneway_actor_system,none,
+      "'@oneway' %kind0 requires %select{the actor system|%2}1 to conform to "
+      "'DistributedOnewayActorSystem'",
+      (const ValueDecl *, bool, Type))
+ERROR(oneway_distributed_only_version_newer,none,
+      "'@oneway' %kind0 is only available in %1 %2 or newer",
+      (const ValueDecl *, AvailabilityDomain, AvailabilityRange))
 
 ERROR(nowait_requires_call,none,
       "'nowait' can only be applied to a function call", ())
@@ -7033,9 +7040,6 @@ ERROR(nowait_call_unsupported,none,
 ERROR(nowait_only_version_newer,none,
       "'nowait' is only available in %0 %1 or newer",
       (AvailabilityDomain, AvailabilityRange))
-ERROR(nowait_distributed_not_supported,none,
-      "'nowait' of %kind0 is not supported yet",
-      (const ValueDecl *))
 ERROR(nowait_distributed_requires_oneway,none,
       "'nowait' of %kind0 requires it to be '@oneway'",
       (const ValueDecl *))

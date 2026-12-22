@@ -385,11 +385,7 @@ ManagedValue Callee::getFnValue(SILGenFunction &SGF,
     return fn;
   }
   case Kind::WitnessMethod: {
-    if (auto func = constant->getFuncDecl()) {
-      if (SGF.shouldReplaceConstantForApplyWithDistributedThunk(func)) {
-        constant = constant->getDistributedThunkDeclRef();
-      }
-    }
+    constant = getAppliedWitnessMethodConstant(SGF);
 
     auto constantInfo =
         SGF.getConstantInfo(SGF.getTypeExpansionContext(), *constant);
@@ -477,11 +473,7 @@ CalleeTypeInfo Callee::getTypeInfo(SILGenFunction &SGF) const & {
     return createCalleeTypeInfo(SGF, constant, constantInfo.getSILType());
   }
   case Kind::WitnessMethod: {
-    if (auto func = constant->getFuncDecl()) {
-      if (SGF.shouldReplaceConstantForApplyWithDistributedThunk(func)) {
-        constant = constant->getDistributedThunkDeclRef();
-      }
-    }
+    constant = getAppliedWitnessMethodConstant(SGF);
 
     auto constantInfo =
         SGF.getConstantInfo(SGF.getTypeExpansionContext(), *constant);
@@ -495,6 +487,20 @@ CalleeTypeInfo Callee::getTypeInfo(SILGenFunction &SGF) const & {
   }
   }
   llvm_unreachable("unhandled kind");
+}
+
+SILDeclRef Callee::getAppliedWitnessMethodConstant(SILGenFunction &SGF) const {
+  ASSERT(kind == Kind::WitnessMethod);
+  if (auto func = Constant.getFuncDecl()) {
+    if (SGF.shouldReplaceConstantForApplyWithDistributedThunk(func)) {
+      auto thunkKind =
+          (IsDistributedNowaitCall && func->hasDistributedOnewayThunk())
+              ? DistributedThunkKind::Oneway
+              : DistributedThunkKind::Regular;
+      return Constant.getDistributedThunkDeclRef(thunkKind);
+    }
+  }
+  return Constant;
 }
 
 /// Is this a call to the dynamically replaced function inside of a
@@ -747,6 +753,8 @@ public:
     Callee theCallee = Callee::forWitnessMethod(
         SGF, selfValue.getSubstRValueType(),
         constant, subs, e);
+    theCallee.setIsDistributedNowaitCall(callSite &&
+                                         callSite->isOnewayNowaitOperand());
 
     setSelfParam(std::move(selfValue));
     setCallee(std::move(theCallee));
@@ -811,7 +819,12 @@ public:
 
     SILDeclRef constant = SILDeclRef(afd);
     if (afd->getDistributedThunk()) {
-      constant = SILDeclRef(afd).getDistributedThunkDeclRef();
+      auto thunkKind =
+          (callSite && callSite->isOnewayNowaitOperand() &&
+           afd->getDistributedOnewayThunk())
+              ? DistributedThunkKind::Oneway
+              : DistributedThunkKind::Regular;
+      constant = SILDeclRef(afd).getDistributedThunkDeclRef(thunkKind);
     } else {
       constant = constant.asForeign(requiresForeignEntryPoint(afd));
     }
@@ -839,8 +852,14 @@ public:
 
     // A call to a `distributed` function may need to go through a thunk.
     if (callSite && callSite->shouldApplyDistributedThunk()) {
-      if (afd->getDistributedThunk())
-        return SILDeclRef(afd).getDistributedThunkDeclRef();
+      if (afd->getDistributedThunk()) {
+        auto thunkKind =
+            (callSite->isOnewayNowaitOperand() &&
+             afd->getDistributedOnewayThunk())
+                ? DistributedThunkKind::Oneway
+                : DistributedThunkKind::Regular;
+        return SILDeclRef(afd).getDistributedThunkDeclRef(thunkKind);
+      }
     }
 
     // A call to `@backDeployed` function may need to go through a thunk.
@@ -5204,7 +5223,7 @@ CallEmission CallEmission::forApplyExpr(SILGenFunction &SGF, ApplyExpr *e) {
       //
       // Hopping back to the caller after the call is still handled by the
       // executor breadcrumb emitted for async callees.
-      if (!emission.callsDistributedThunk()) {
+      if (!emission.getCalledDistributedThunk()) {
         emission.setImplicitlyAsync(target);
       }
     } else {

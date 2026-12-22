@@ -6398,6 +6398,17 @@ enum class StorageMutability {
   Initializable
 };
 
+/// The kind of synthesized distributed thunk for a distributed declaration.
+enum class DistributedThunkKind : uint8_t {
+  /// The regular 'async throws' thunk every distributed func and var has,
+  /// called by 'try await' and carrying the remote call identifier, accessor,
+  /// and accessible-function record.
+  Regular,
+  /// The synchronous 'throws' thunk synthesized for a '@oneway' distributed
+  /// func and called by 'try nowait'.
+  Oneway,
+};
+
 /// AbstractStorageDecl - This is the common superclass for VarDecl and
 /// SubscriptDecl, representing potentially settable memory locations.
 class AbstractStorageDecl : public ValueDecl {
@@ -8594,6 +8605,11 @@ public:
   ///         diagnosed errors during type checking.
   FuncDecl *getDistributedThunk() const;
 
+  /// Get the synchronous 'throws' distributed thunk for a '@oneway'
+  /// distributed function, used by 'try nowait'. Returns nullptr if this
+  /// function is not a '@oneway' distributed function (or if synthesis fails).
+  FuncDecl *getDistributedOnewayThunk() const;
+
   /// Get the 'resolvable proxy adapter' thunk used on the recipient side
   /// of a remote call to bridge between the wire-level `@Resolvable`
   /// proxy types (`$P`) and the user-facing `any P` / `some P` types.
@@ -9202,6 +9218,14 @@ public:
   /// with 'nowait'. This does not affect the function type, so a function
   /// which differs from another one only in being '@oneway' redeclares it
   bool isOneway() const;
+
+  /// Whether this function is a synthesized synchronous '@oneway' distributed
+  /// thunk (i.e. 'DistributedThunkKind::Oneway').
+  bool isDistributedOnewayThunk() const;
+
+  /// Whether this function is a '@oneway' distributed method (not an accessor)
+  /// that gets a synchronous oneway distributed thunk.
+  bool hasDistributedOnewayThunk() const;
 
   /// \returns the way 'static'/'class' was spelled in the source.
   StaticSpellingKind getStaticSpelling() const {
