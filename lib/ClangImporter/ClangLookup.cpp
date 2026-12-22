@@ -2124,167 +2124,127 @@ FuncDecl *ClangImporter::Implementation::lookupAndImportOperatorBool(
 namespace {
 using CxxAccessor = ClangImporter::Implementation::ClangRecordInfo::CxxAccessor;
 
-struct CXXMethodBridging {
-  enum class Kind { unknown, getter, setter, subscript };
+/// The case convention of a C++ method name.
+enum class CxxNameKind { Unknown, Snake, Lower, Camel, Title };
 
-  enum class NameKind { unknown, snake, lower, camel, title };
+static CxxNameKind classifyCxxNameKind(StringRef name) {
+  if (name.empty())
+    return CxxNameKind::Unknown;
 
-  explicit CXXMethodBridging(const clang::CXXMethodDecl *method)
-      : method(method) {}
+  bool hasUpper =
+      llvm::any_of(name, [](unsigned char ch) { return std::isupper(ch); });
+  if (name.contains('_'))
+    return hasUpper ? CxxNameKind::Unknown : CxxNameKind::Snake;
+  if (!hasUpper)
+    return CxxNameKind::Lower;
+  return std::islower(name.front()) ? CxxNameKind::Camel : CxxNameKind::Title;
+}
 
-  Kind classify() {
-    if (!method->getDeclName().isIdentifier() || method->isStatic() ||
-        method->isDeleted() || method->isVariadic() ||
-        method->getRefQualifier() == clang::RQ_RValue ||
-        method->hasAttr<clang::SwiftNameAttr>())
-      return Kind::unknown;
+enum class CxxAccessorKind { None, Getter, Setter };
 
-    if (nameIsBlacklist())
-      return Kind::unknown;
+/// Whether \p method is a getter or setter, judging by its name and signature.
+static CxxAccessorKind classifyCxxAccessor(const clang::CXXMethodDecl *method) {
+  if (!method->getDeclName().isIdentifier() || method->isStatic() ||
+      method->isDeleted() || method->isVariadic() ||
+      method->getRefQualifier() == clang::RQ_RValue ||
+      method->hasAttr<clang::SwiftNameAttr>())
+    return CxxAccessorKind::None;
 
-    // This should be handled as snake case. See: rdar://89453010
-    // case. In the future we could
-    //  import these too, though.
-    auto nameKind = classifyNameKind();
-    if (nameKind != NameKind::title && nameKind != NameKind::camel &&
-        nameKind != NameKind::lower && nameKind != NameKind::snake)
-      return Kind::unknown;
+  auto name = method->getName();
 
-    if (getClangName().starts_with_insensitive("set")) {
-      // Setters only have one parameter.
-      if (method->getNumParams() != 1)
-        return Kind::unknown;
+  // Names that start with "get" or "set" but aren't getters or setters.
+  if (llvm::StringSwitch<bool>(name)
+          .CasesLower({"getter", "setter", "get", "set"}, true)
+          .Default(false))
+    return CxxAccessorKind::None;
 
-      // Setters do not return anything.
-      if (!method->getReturnType()->isVoidType())
-        return Kind::unknown;
+  // FIXME: Names that mix snake case and upper case, e.g., Get_X(),
+  //        should be handled as snake case
+  if (classifyCxxNameKind(name) == CxxNameKind::Unknown)
+    return CxxAccessorKind::None;
 
-      // rdar://89453106 (We need to handle imported properties that return a
-      // reference)
-      if (method->getParamDecl(0)->getType()->isReferenceType())
-        return Kind::unknown;
+  if (name.starts_with_insensitive("set")) {
+    // A setter takes one argument and returns nothing.
+    if (method->getNumParams() != 1 || !method->getReturnType()->isVoidType())
+      return CxxAccessorKind::None;
 
-      return Kind::setter;
-    }
+    // FIXME: Support setters that take a reference
+    if (method->getParamDecl(0)->getType()->isReferenceType())
+      return CxxAccessorKind::None;
 
-    // Getters and subscripts cannot return void.
-    if (method->getReturnType()->isVoidType())
-      return Kind::unknown;
-
-    if (getClangName().starts_with_insensitive("get")) {
-      // Getters cannot take arguments.
-      if (method->getNumParams() != 0)
-        return Kind::unknown;
-
-      // rdar://89453106 (We need to handle imported properties that return a
-      // reference)
-      if (method->getReturnType()->isReferenceType())
-        return Kind::unknown;
-
-      return Kind::getter;
-    }
-
-    // rdar://89453187 (Add subscripts clarification to CXXMethod Bridging to
-    // clean up importDecl)
-    return Kind::unknown;
+    return CxxAccessorKind::Setter;
   }
 
-  NameKind classifyNameKind() {
-    bool hasUpper = llvm::any_of(
-        getClangName(), [](unsigned char ch) { return std::isupper(ch); });
+  if (name.starts_with_insensitive("get")) {
+    // A getter takes no arguments and returns something.
+    if (method->getNumParams() != 0 || method->getReturnType()->isVoidType())
+      return CxxAccessorKind::None;
 
-    if (getClangName().empty())
-      return NameKind::unknown;
+    // FIXME: Support getters that return a reference
+    if (method->getReturnType()->isReferenceType())
+      return CxxAccessorKind::None;
 
-    if (getClangName().contains('_'))
-      return hasUpper ? NameKind::unknown : NameKind::snake;
-    if (!hasUpper)
-      return NameKind::lower;
-
-    return islower(getClangName().front()) ? NameKind::camel : NameKind::title;
+    return CxxAccessorKind::Getter;
   }
 
-  llvm::StringRef getClangName() {
-    if (!method->getDeclName().isIdentifier())
-      return "";
+  return CxxAccessorKind::None;
+}
 
-    return method->getName();
-  }
+/// The name of the computed property for the getter or setter \p methodName,
+/// e.g., "fooBar" for getFooBar() or get_foo_bar(). Empty if no name is left
+/// after the "get" or "set" prefix.
+static std::string getCxxComputedPropertyName(StringRef methodName) {
+  auto nameKind = classifyCxxNameKind(methodName);
+  std::string output = methodName.drop_front(3).str();
+  if (output.empty() || nameKind == CxxNameKind::Lower)
+    return output;
 
-  // This should be handled as snake case. See: rdar://89453010
-  std::string importNameAsCamelCaseName() {
-    std::string output;
-    auto kind = classify();
-    if (kind == Kind::getter || kind == Kind::setter) {
-      output = getClangName().drop_front(3).str();
-    } else {
-      output = getClangName().str();
-    }
+  // The first character is always lowercase.
+  output.front() = std::tolower(output.front());
 
-    if (output.empty())
-      return output;
-
-    // No work to do.
-    if (classifyNameKind() == NameKind::lower)
-      return output;
-
-    // The first character is always lowercase.
-    output.front() = std::tolower(output.front());
-
-    if (classifyNameKind() == NameKind::snake) {
-      for (std::size_t i = 0; i < output.size(); i++) {
-        size_t next = i + 1;
-        if (output[i] == '_') {
-          // If the first or last element is an underscore, remove it.
-          if (i == 0 || next == output.size()) {
-            output.erase(i, 1);
-          } else if (next < output.size()) {
-            // If the current element is an underscore, capitalize the element
-            // next to it, and remove the extra element.
-            output[i] = std::toupper(output[next]);
-            output.erase(next, 1);
-          }
+  if (nameKind == CxxNameKind::Snake) {
+    for (std::size_t i = 0; i < output.size(); i++) {
+      size_t next = i + 1;
+      if (output[i] == '_') {
+        // If the first or last element is an underscore, remove it.
+        if (i == 0 || next == output.size()) {
+          output.erase(i, 1);
+        } else if (next < output.size()) {
+          // If the current element is an underscore, capitalize the element
+          // next to it, and remove the extra element.
+          output[i] = std::toupper(output[next]);
+          output.erase(next, 1);
         }
       }
-      return output;
     }
-
-    // We already lowercased the first element, so start at one. Look at the
-    // current element and the next one. To handle cases like UTF8String, start
-    // making all the uppercase characters lower, until we see an upper case
-    // character followed by a lower case character (i.e., "St").
-    for (size_t i = 1; i < output.size(); i++) {
-      size_t next = i + 1;
-
-      // If we see two upper case characters (or an upper case character and a
-      // number) make the current character lower case.
-      if (std::isupper(output[i]) &&
-          (std::isupper(output[next]) || std::isdigit(output[next]))) {
-        output[i] = std::tolower(output[i]);
-        // If we found an upper case character followed by a lower case
-        // character, we went far enough. We're done.
-      } else if (std::isupper(output[i]) && std::islower(output[next])) {
-        break;
-        // If we got to the end of the string, we're done.
-      } else if (std::isupper(output[i]) && next + 1 > output.size()) {
-        output[i] = std::tolower(output[i]);
-        break;
-      }
-    }
-
     return output;
   }
 
-private:
-  const clang::CXXMethodDecl *method = nullptr;
+  // We already lowercased the first element, so start at one. Look at the
+  // current element and the next one. To handle cases like UTF8String, start
+  // making all the uppercase characters lower, until we see an upper case
+  // character followed by a lower case character (i.e., "St").
+  for (size_t i = 1; i < output.size(); i++) {
+    size_t next = i + 1;
 
-  bool nameIsBlacklist() {
-    // Names that start with "get" or "set" but aren't getters or setters.
-    return llvm::StringSwitch<bool>(getClangName())
-        .CasesLower({"getter", "setter", "get", "set"}, true)
-        .Default(false);
+    // If we see two upper case characters (or an upper case character and a
+    // number) make the current character lower case.
+    if (std::isupper(output[i]) &&
+        (std::isupper(output[next]) || std::isdigit(output[next]))) {
+      output[i] = std::tolower(output[i]);
+      // If we found an upper case character followed by a lower case
+      // character, we went far enough. We're done.
+    } else if (std::isupper(output[i]) && std::islower(output[next])) {
+      break;
+      // If we got to the end of the string, we're done.
+    } else if (std::isupper(output[i]) && next + 1 > output.size()) {
+      output[i] = std::tolower(output[i]);
+      break;
+    }
   }
-};
+
+  return output;
+}
 
 static bool hasComputedPropertyAttr(const clang::CXXMethodDecl *md) {
   return importer::hasSwiftAttribute(md, {"import_computed_property"});
@@ -2306,19 +2266,17 @@ appendDeclaredCxxAccessors(ClangImporter::Implementation &Impl,
     if (!hasComputedPropertyAttr(md))
       continue;
 
-    CXXMethodBridging bridging(md);
-    auto kind = bridging.classify();
-    if (kind != CXXMethodBridging::Kind::getter &&
-        kind != CXXMethodBridging::Kind::setter)
+    auto kind = classifyCxxAccessor(md);
+    if (kind == CxxAccessorKind::None)
       continue;
 
     // Some names, e.g., get_(), leave no property name.
-    auto name = bridging.importNameAsCamelCaseName();
+    auto name = getCxxComputedPropertyName(md->getName());
     if (name.empty())
       continue;
 
     accessors.push_back(
-        {md, ctx.getIdentifier(name), kind == CXXMethodBridging::Kind::setter});
+        {md, ctx.getIdentifier(name), kind == CxxAccessorKind::Setter});
   }
 
   if (accessors.size() == numAccessors)
