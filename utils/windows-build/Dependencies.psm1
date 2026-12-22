@@ -233,6 +233,24 @@ $KnownCMakes = @{
       CMakeRoot = [IO.Path]::Combine("cmake-4.4.1-windows-arm64", "cmake-4.4.1-windows-arm64", "share", "cmake-4.4")
       Path = [IO.Path]::Combine("cmake-4.4.1-windows-arm64", "cmake-4.4.1-windows-arm64", "bin", "cmake.exe")
     };
+  };
+  "4.5.2" = @{
+    AMD64 = @{
+      Artifact = "cmake-4.5.2-windows-amd64"
+      URL = "https://github.com/Kitware/CMake/releases/download/v4.5.2/cmake-4.5.2-windows-x86_64.zip"
+      SHA256 = "146CB18047DB605762C0AC1297FC52236D6D03AC0B866A40BBD680534D96D01D"
+      FileName = "cmake-4.5.2-windows-x86_64.zip"
+      CMakeRoot = [IO.Path]::Combine("cmake-4.5.2-windows-amd64", "cmake-4.5.2-windows-x86_64", "share", "cmake-4.5")
+      Path = [IO.Path]::Combine("cmake-4.5.2-windows-amd64", "cmake-4.5.2-windows-x86_64", "bin", "cmake.exe")
+    };
+    ARM64 = @{
+      Artifact = "cmake-4.5.2-windows-arm64"
+      URL = "https://github.com/Kitware/CMake/releases/download/v4.5.2/cmake-4.5.2-windows-arm64.zip"
+      SHA256 = "696FD67EF8458FA2884E2F04062045D042BE4CD6EFF7340BB1103DDA5CDECA81"
+      FileName = "cmake-4.5.2-windows-arm64.zip"
+      CMakeRoot = [IO.Path]::Combine("cmake-4.5.2-windows-arm64", "cmake-4.5.2-windows-arm64", "share", "cmake-4.5")
+      Path = [IO.Path]::Combine("cmake-4.5.2-windows-arm64", "cmake-4.5.2-windows-arm64", "bin", "cmake.exe")
+    };
   }
 }
 
@@ -650,7 +668,7 @@ function Get-Dependencies {
 
     [switch] $IncludeSBoM = $false,
     [string] $SyftVersion = "1.40.0",
-    [string] $CMakeVersion = "4.4.1",
+    [string] $CMakeVersion = "4.5.2",
     [string] $NinjaVersion = "1.13.2",
     [ValidateRange(1, [int]::MaxValue)]
     [int] $DownloadRetryCount = 3,
