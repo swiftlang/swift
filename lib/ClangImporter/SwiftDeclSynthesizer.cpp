@@ -11,7 +11,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "SwiftDeclSynthesizer.h"
-#include "CXXMethodBridging.h"
+#include "ClangSynthesizedDecls.h"
 #include "swift/AST/ASTAllocated.h"
 #include "swift/AST/ASTMangler.h"
 #include "swift/AST/Attr.h"
@@ -28,7 +28,6 @@
 #include "swift/Basic/Assertions.h"
 #include "swift/Basic/SourceLoc.h"
 #include "swift/ClangImporter/ClangImporterRequests.h"
-#include "ClangSynthesizedDecls.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Attrs.inc"
 #include "clang/AST/DeclCXX.h"
@@ -3103,24 +3102,13 @@ synthesizeComputedSetterFromCXXMethod(AbstractFunctionDecl *afd,
   return {body, /*isTypeChecked*/ true};
 }
 
-VarDecl *
-SwiftDeclSynthesizer::makeComputedPropertyFromCXXMethods(FuncDecl *getter,
-                                                         FuncDecl *setter) {
+VarDecl *SwiftDeclSynthesizer::makeComputedPropertyFromCXXMethods(
+    Identifier name, FuncDecl *getter, FuncDecl *setter) {
   auto &ctx = ImporterImpl.SwiftContext;
   auto dc = getter->getDeclContext();
 
-  assert(isa<clang::CXXMethodDecl>(getter->getClangDecl()) &&
-         (!setter || isa<clang::CXXMethodDecl>(setter->getClangDecl())) &&
-         "Functions passed to makeProperty must be imported C++ method decls.");
-
-  CXXMethodBridging bridgingInfo(
-      cast<clang::CXXMethodDecl>(getter->getClangDecl()));
-  assert(bridgingInfo.classify() == CXXMethodBridging::Kind::getter);
-
-  auto importedName = bridgingInfo.importNameAsCamelCaseName();
-  auto result =
-      new (ctx) VarDecl(false, VarDecl::Introducer::Var, getter->getStartLoc(),
-                        ctx.getIdentifier(importedName), dc);
+  auto result = new (ctx)
+      VarDecl(false, VarDecl::Introducer::Var, getter->getStartLoc(), name, dc);
   result->setInterfaceType(getter->getResultInterfaceType());
   result->copyFormalAccessFrom(getter);
   result->setImplInfo(StorageImplInfo::getMutableComputed());
@@ -3154,7 +3142,11 @@ SwiftDeclSynthesizer::makeComputedPropertyFromCXXMethods(FuncDecl *getter,
         /*async*/ false, SourceLoc(),
         /*throws*/ false, SourceLoc(), /*thrownType*/ TypeLoc(),
         setterParamList, setter->getResultInterfaceType(), dc);
-    setterDecl->copyFormalAccessFrom(setter);
+    // The setter cannot be more accessible than the getter.
+    auto setterAccess =
+        std::min(getter->getFormalAccess(), setter->getFormalAccess());
+    setterDecl->setAccess(setterAccess);
+    result->overwriteSetterAccess(setterAccess);
     setterDecl->setImplicit();
     setterDecl->setIsDynamic(false);
     setterDecl->setIsTransparent(true);

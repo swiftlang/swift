@@ -930,11 +930,6 @@ public:
   /// pairs.
   llvm::DenseMap<std::pair<FuncDecl *, FuncDecl *>, SubscriptDecl *> Subscripts;
 
-  llvm::DenseMap<
-      NominalTypeDecl *,
-      llvm::DenseMap<llvm::StringRef, std::pair<FuncDecl *, FuncDecl *>>>
-      GetterSetterMap;
-
   llvm::SmallPtrSet<const clang::Decl *, 1> synthesizedAndAlwaysVisibleDecls;
 
   /// For virtual methods of foreign reference types, whenever a virtual thunk
@@ -1035,6 +1030,16 @@ public:
   /// This function is idempotent, and if successful, ensures the synthesized
   /// __convertToBool() that it returns is a member of \a Record.
   FuncDecl *lookupAndImportOperatorBool(NominalTypeDecl *Struct);
+
+  /// Attempt to synthesize and import the computed property \a name of
+  /// \a Struct from a C++ getter (and setter) declared in its Clang record or
+  /// inherited from a base.
+  VarDecl *lookupAndImportComputedProperty(NominalTypeDecl *Struct,
+                                           Identifier name);
+
+  /// Attempt to synthesize and import all computed properties of \a Struct
+  /// from C++ getters and setters, including inherited ones.
+  void lookupAndImportComputedProperties(NominalTypeDecl *Struct);
 
   /// Attempt to synthesize and import the static factories of a C++ foreign
   /// reference type as Swift initializers, one for each constructor.
@@ -1266,10 +1271,21 @@ public:
     /// The memberwise initializer of a struct.
     LazyMember<ConstructorDecl> memberwiseInit;
 
+    /// A C++ getter or setter that a computed property may be synthesized from.
+    struct CxxAccessor {
+      const clang::CXXMethodDecl *method;
+      Identifier property;
+      bool isSetter;
+    };
+
+    /// Getters and setters declared in this record or inherited from a base.
+    ArrayRef<CxxAccessor> cxxAccessors;
+
     RefCountedPtrInfo refCountedPtr;
 
     bool hasMemberwiseInitializer = false;
     bool hasZeroInitializableStorage = false;
+    bool cxxAccessorsComputed = false; // cxxAccessors has been computed
   };
   static_assert(std::is_trivially_destructible_v<ClangRecordInfo>,
                 "ClangRecordInfo is allocated in the ASTContext");
@@ -1285,6 +1301,11 @@ public:
 
   /// Resets the info for \a record, if any, e.g., when its import fails.
   void resetRecordInfo(const clang::RecordDecl *record);
+
+  /// The computed properties synthesized from C++ getters and setters, keyed by
+  /// the type and property name. Null if synthesis was attempted but failed.
+  llvm::DenseMap<std::pair<const NominalTypeDecl *, Identifier>, VarDecl *>
+      CxxComputedProperties;
 
 private:
   /// The info for each Clang record that the importer has visited, keyed by

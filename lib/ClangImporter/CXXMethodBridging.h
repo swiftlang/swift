@@ -1,6 +1,7 @@
 #ifndef SWIFT_CXXMETHODBRIDGING_H
 #define SWIFT_CXXMETHODBRIDGING_H
 
+#include "clang/AST/Attr.h"
 #include "clang/AST/DeclCXX.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/StringSwitch.h"
@@ -17,6 +18,12 @@ struct CXXMethodBridging {
       : method(method) {}
 
   Kind classify() {
+    if (!method->getDeclName().isIdentifier() || method->isStatic() ||
+        method->isDeleted() || method->isVariadic() ||
+        method->getRefQualifier() == clang::RQ_RValue ||
+        method->hasAttr<clang::SwiftNameAttr>())
+      return Kind::unknown;
+
     if (nameIsBlacklist())
       return Kind::unknown;
 

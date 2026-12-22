@@ -14,6 +14,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "CXXMethodBridging.h"
 #include "ClangSynthesizedDecls.h"
 #include "ImporterImpl.h"
 #include "SwiftDeclSynthesizer.h"
@@ -1377,6 +1378,14 @@ TinyPtrVector<ValueDecl *> ClangRecordMemberLookup::evaluate(
     }
   }
 
+  if (!inheritance && !name.isSpecial()) {
+    // Note: a computed property does not shadow members of the same name,
+    // declared or inherited, so using the name may be ambiguous.
+    if (auto *property = Importer.Impl.lookupAndImportComputedProperty(
+            inheritingDecl, name.getBaseIdentifier()))
+      collector.add(property);
+  }
+
   if (result.empty() && !inheritance) {
     if (name.isSimpleName("pointee")) {
       if (auto *pointee = Importer.Impl.lookupAndImportPointee(inheritingDecl)){
@@ -2109,6 +2118,203 @@ FuncDecl *ClangImporter::Implementation::lookupAndImportOperatorBool(
 
   info.operatorBool.set(func);
   return func;
+}
+
+namespace {
+using CxxAccessor = ClangImporter::Implementation::ClangRecordInfo::CxxAccessor;
+
+static bool hasComputedPropertyAttr(const clang::CXXMethodDecl *md) {
+  return importer::hasSwiftAttribute(md, {"import_computed_property"});
+}
+
+/// If \p method is an opted-in getter or setter, its computed property name and
+/// whether it is the setter; otherwise std::nullopt.
+static std::optional<CxxAccessor>
+classifyCxxAccessor(ASTContext &ctx, const clang::CXXMethodDecl *method) {
+  if (!ctx.LangOpts.CxxInteropGettersSettersAsProperties &&
+      !hasComputedPropertyAttr(method))
+    return std::nullopt;
+
+  CXXMethodBridging bridging(method);
+  auto kind = bridging.classify();
+  if (kind != CXXMethodBridging::Kind::getter &&
+      kind != CXXMethodBridging::Kind::setter)
+    return std::nullopt;
+
+  // Some names, e.g., get_(), leave no property name.
+  auto name = bridging.importNameAsCamelCaseName();
+  if (name.empty())
+    return std::nullopt;
+
+  return CxxAccessor{method, ctx.getIdentifier(name),
+                     kind == CXXMethodBridging::Kind::setter};
+}
+
+/// The C++ getters and setters declared in \a record or inherited from a base
+/// (except an FRT's Swift superclass). Collected once per record.
+static ArrayRef<CxxAccessor>
+getCxxComputedPropertyAccessors(ClangImporter::Implementation &Impl,
+                                const clang::CXXRecordDecl *record) {
+  auto &info = Impl.getRecordInfo(record);
+  if (info.cxxAccessorsComputed)
+    return info.cxxAccessors;
+  info.cxxAccessorsComputed = true;
+
+  auto &ctx = Impl.SwiftContext;
+
+  // An FRT inherits the members of its Swift superclass through the superclass
+  // chain, so that base's accessors are not collected here.
+  const clang::CXXRecordDecl *superclass =
+      evaluateOrDefault(ctx.evaluator,
+                        ForeignReferenceTypeInfoRequest({record}), {})
+          .getPrimarySuperclass();
+
+  // Walk the record and its reachable bases, in declaration order.
+  SmallVector<CxxAccessor, 4> accessors;
+  SmallPtrSet<const clang::RecordDecl *, 4> visited;
+  SmallVector<const clang::CXXRecordDecl *, 4> worklist{record};
+  while (!worklist.empty()) {
+    const auto *cur = worklist.pop_back_val();
+    if (!visited.insert(cur->getCanonicalDecl()).second)
+      continue;
+
+    for (const auto *md : cur->methods())
+      if (auto accessor = classifyCxxAccessor(ctx, md))
+        accessors.push_back(*accessor);
+
+    for (auto base : llvm::reverse(cur->bases())) {
+      auto *baseRecord = base.getType()->getAsCXXRecordDecl();
+      if (baseRecord)
+        baseRecord = baseRecord->getDefinition();
+      if (!baseRecord || importer::isSymbolicCircularBase(cur, baseRecord) ||
+          (superclass &&
+           baseRecord->getCanonicalDecl() == superclass->getCanonicalDecl()))
+        continue;
+      worklist.push_back(baseRecord);
+    }
+  }
+
+  if (!accessors.empty())
+    info.cxxAccessors = ctx.AllocateCopy(accessors);
+  return info.cxxAccessors;
+}
+} // namespace
+
+VarDecl *ClangImporter::Implementation::lookupAndImportComputedProperty(
+    NominalTypeDecl *Struct, Identifier name) {
+  auto *record = dyn_cast<clang::CXXRecordDecl>(Struct->getClangDecl());
+  if (record)
+    record = record->getDefinition();
+  if (!record)
+    return nullptr;
+
+  auto accessors = getCxxComputedPropertyAccessors(*this, record);
+  SmallVector<CxxAccessor, 4> named;
+  bool allDeclaredInRecord = true;
+  for (auto accessor : accessors) {
+    if (accessor.property != name)
+      continue;
+    named.push_back(accessor);
+    if (accessor.method->getDeclContext() != record)
+      allDeclaredInRecord = false;
+  }
+  if (named.empty())
+    return nullptr;
+
+  auto [it, inserted] =
+      CxxComputedProperties.try_emplace({Struct, name}, nullptr);
+  if (!inserted)
+    return it->second;
+
+  // From this point onward, if we return early, future calls to this function
+  // will return null.
+
+  SmallVector<CXXOverload, 2> cxxGetters, cxxSetters;
+  auto addOverload = [&](CxxAccessor accessor, CXXOverload overload) {
+    (accessor.isSetter ? cxxSetters : cxxGetters).push_back(overload);
+  };
+
+  // Accessors declared in the record itself can be used directly.
+  if (allDeclaredInRecord) {
+    for (auto accessor : named)
+      addOverload(accessor, {accessor.method, clang::AS_none});
+  } else {
+    // Look up each spelling from the record, so that C++ name hiding and the
+    // access of inherited accessors apply.
+    SmallVector<clang::DeclarationName, 2> spellings;
+    for (auto accessor : named) {
+      if (!llvm::is_contained(spellings, accessor.method->getDeclName()))
+        spellings.push_back(accessor.method->getDeclName());
+    }
+
+    for (auto spelling : spellings) {
+      auto R = lookupCXXMember(getClangSema(), spelling, record);
+      if (!R)
+        continue;
+      for (auto overload :
+           filterMethodOverloads(*R, record, /*withTemplates=*/false)) {
+
+        // Lookup may yield a different redeclaration than the one in the class
+        // body, e.g., an out-of-line definition, so compare by canonical decl.
+        auto *accessor = llvm::find_if(named, [&](CxxAccessor a) {
+          return a.method->getCanonicalDecl() ==
+                 overload.method->getCanonicalDecl();
+        });
+        if (accessor == named.end())
+          continue;
+
+        // An inherited member that is inaccessible from the record,
+        // e.g., a private member of a base, is found with AS_none.
+        if (overload.method->getDeclContext() != record &&
+            overload.access == clang::AS_none)
+          continue;
+
+        addOverload(*accessor, overload);
+      }
+    }
+  }
+
+  // Do not guess between multiple getters or setters.
+  if (cxxGetters.size() != 1 || cxxSetters.size() > 1)
+    return nullptr;
+
+  auto importAccessor = [&](CXXOverload overload) -> FuncDecl * {
+    auto *func = importUnderlyingFunction(*this, overload, Struct);
+    if (!func || func->getDeclContext() != Struct || func->isUnavailable())
+      return nullptr;
+    return func;
+  };
+
+  auto *getter = importAccessor(cxxGetters.front());
+  if (!getter)
+    return nullptr;
+
+  auto *setter =
+      cxxSetters.empty() ? nullptr : importAccessor(cxxSetters.front());
+  // Use the setter only if it takes what the getter returns.
+  if (setter && !getter->getResultInterfaceType()->isEqual(
+                    setter->getParameters()->get(0)->getTypeInContext()))
+    setter = nullptr;
+
+  auto *property =
+      SwiftDeclSynthesizer(*this).makeComputedPropertyFromCXXMethods(
+          name, getter, setter);
+  markMemberSynthesizedPerType(property);
+  Struct->addMember(property);
+  CxxComputedProperties[{Struct, name}] = property;
+  return property;
+}
+
+void ClangImporter::Implementation::lookupAndImportComputedProperties(
+    NominalTypeDecl *Struct) {
+  auto *record = dyn_cast<clang::CXXRecordDecl>(Struct->getClangDecl());
+  if (record)
+    record = record->getDefinition();
+  if (!record)
+    return;
+
+  for (auto accessor : getCxxComputedPropertyAccessors(*this, record))
+    (void)lookupAndImportComputedProperty(Struct, accessor.property);
 }
 
 const clang::CXXMethodDecl *

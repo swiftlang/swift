@@ -376,7 +376,7 @@ public:
   FuncDecl *makeInstanceToStaticOperatorCallMethod(
       const clang::CXXMethodDecl *clangMethodDecl, CArrayProjection projection);
 
-  VarDecl *makeComputedPropertyFromCXXMethods(FuncDecl *getter,
+  VarDecl *makeComputedPropertyFromCXXMethods(Identifier name, FuncDecl *getter,
                                               FuncDecl *setter);
 
   CallExpr *makeDefaultArgument(const clang::ParmVarDecl *param,
