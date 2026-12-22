@@ -2717,8 +2717,8 @@ bool ExtensionDecl::isForReparenting() const {
 }
 
 /// Whether \p ty (looking through optional sugar) is one of the
-/// standard-library types that `@_SwiftifyImport` generates for a safe wrapper:
-/// a `*Span` or a `Unsafe*BufferPointer`.
+/// standard-library types that a bounds-annotated C pointer can map to: a
+/// `*Span` or a `Unsafe*BufferPointer`.
 static bool isSafeInteropType(Type ty) {
   if (!ty || ty->hasError())
     return false;
@@ -2727,7 +2727,8 @@ static bool isSafeInteropType(Type ty) {
   if (!nominal)
     return false;
 
-  // Only types the forward transform actually produces belong here.
+  // Safe types that `synthesizeExpectedSafeFFImplDecl` can transform unsafe
+  // pointers into.
   ASTContext &ctx = nominal->getASTContext();
   const NominalTypeDecl *safeInteropTypes[] = {
       ctx.getSpanDecl(),

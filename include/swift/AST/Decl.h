@@ -8942,7 +8942,7 @@ public:
   void setYields(YieldList *Yields);
 
   /// Whether any of this function's parameter types is a standard-library type
-  /// that `@_SwiftifyImport` generates for a safe wrapper: a `*Span` or a
+  /// that a bounds-annotated C pointer can map to: a `*Span` or a
   /// `Unsafe*BufferPointer`. Such a signature marks an `@c @implementation`
   /// function as a safe implementation of an imported C function whose unsafe
   /// C entry point is provided by a synthesized `@_AddSafeFFImplPeer` peer.
@@ -8952,8 +8952,7 @@ public:
   bool hasSafeInteropSignature() const;
 
   /// Whether this function's result type is a "safe interop" standard-library
-  /// type. The inverse transform emits no result conversion, so such a result
-  /// is currently unsupported for a safe `@c @implementation`.
+  /// type.
   bool hasSafeInteropResultType() const;
 
   /// Whether this is a Safe Foreign Function Implementation (SafeFFImpl): an

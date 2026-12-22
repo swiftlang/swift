@@ -812,8 +812,9 @@ public:
   /// synthesize and attach an `@_AddSafeFFImplPeer` peer macro invocation that
   /// will expand to a C-callable bridge exposing \p introducedPeerName.
   ///
-  /// The caller must have already established that the corresponding clang decl
-  /// carries bounds/lifetime info to invert (a `_SwiftifyImport` peer exists).
+  /// The caller must have already checked that \p safeSwiftDecl has the
+  /// signature of the expected declaration of the C function it implements
+  /// (see ExpectedSafeFFImplDeclRequest).
   void attachSafeFFImplPeerMacro(AbstractFunctionDecl *safeSwiftDecl,
                                  DeclName introducedPeerName) override;
 
