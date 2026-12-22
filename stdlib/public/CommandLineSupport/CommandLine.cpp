@@ -661,7 +661,7 @@ void _swift_stdlib_withExecutablePath(
     count = end;
   }
 
-  (* body)(executablePath.c_str(), count, bodyContext);
+  (* body)(executablePath.c_str(), count + 1, bodyContext);
 }
 #endif
 
