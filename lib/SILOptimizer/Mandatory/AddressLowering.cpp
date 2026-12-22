@@ -3895,8 +3895,13 @@ void ReturnRewriter::rewriteReturn(ReturnInst *returnInst) {
   } else if (newDirectResults.size() == 1) {
     newReturnVal = newDirectResults[0];
   } else {
+    // The lowered function's result type is expressed in terms of interface
+    // types. The tuple is an instruction in the body, so give it a contextual
+    // type matching its operands.
     newReturnVal = returnBuilder.createTuple(
-        pass.genLoc(), pass.loweredFnConv.getSILResultType(typeCtx),
+        pass.genLoc(),
+        pass.function->mapTypeIntoEnvironment(
+            pass.loweredFnConv.getSILResultType(typeCtx)),
         newDirectResults);
   }
   // Rewrite the returned value.
