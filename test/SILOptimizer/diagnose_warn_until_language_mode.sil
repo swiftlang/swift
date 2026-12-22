@@ -1,3 +1,5 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -test-runner -swift-version 5 -verify -verify-additional-prefix swift5- -o /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -test-runner -swift-version 6 -verify -verify-additional-prefix swift6- -o /dev/null
 // RUN: %target-sil-opt %s -test-runner -swift-version 5 -verify -verify-additional-prefix swift5- -o /dev/null
 // RUN: %target-sil-opt %s -test-runner -swift-version 6 -verify -verify-additional-prefix swift6- -o /dev/null
 

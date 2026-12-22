@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -enforce-exclusivity=unchecked -emit-sil %s > /dev/null
 // RUN: %target-swift-frontend -enforce-exclusivity=unchecked -emit-sil %s | %FileCheck %s
 
 struct Foo: ~Copyable {

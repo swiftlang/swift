@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -primary-file %s -O -emit-sil
 // RUN: %target-swift-frontend -primary-file %s -O -emit-sil
 // Derived from rdar://22936260
 

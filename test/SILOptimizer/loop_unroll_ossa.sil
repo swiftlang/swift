@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all -loop-unroll %s > /dev/null
 // RUN: %target-sil-opt -enable-sil-verify-all -loop-unroll %s | %FileCheck %s
 
 sil_stage canonical

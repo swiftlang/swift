@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil %s
 // RUN: %target-swift-frontend -emit-sil %s
 
 // This is an integration test to ensure that SILGen, DI and the ownership

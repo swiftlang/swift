@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-stdlib -parse-as-library -Xllvm -sil-print-types -emit-sil -O %s > /dev/null
 // RUN: %target-swift-frontend -parse-stdlib -parse-as-library -Xllvm -sil-print-types -emit-sil -O %s | %FileCheck %s
 // REQUIRES: optimized_stdlib,swift_stdlib_no_asserts
 

@@ -1,3 +1,5 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil %s -assume-single-threaded > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil %s -O -assume-single-threaded > /dev/null
 // RUN: %target-swift-frontend -emit-sil %s -assume-single-threaded | %FileCheck %s
 // RUN: %target-swift-frontend -emit-sil %s -O -assume-single-threaded | %FileCheck %s
 

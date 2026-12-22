@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -test-runner -o /dev/null > /dev/null
 // RUN: %target-sil-opt %s -test-runner -o /dev/null 2>&1 | %FileCheck %s
 
 // The elements of the dataflow state that LifetimeResolution tracks for each kind of root.

@@ -1,3 +1,5 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -Xllvm -sil-print-types -emit-sil -sil-verify-all -module-name test -enable-experimental-feature Lifetimes > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -enable-lifetime-resolution %s -Xllvm -sil-print-types -emit-sil -sil-verify-all -module-name test -enable-experimental-feature Lifetimes > /dev/null
 // RUN: %target-swift-frontend %s -Xllvm -sil-print-types -emit-sil \
 // RUN:   -sil-verify-all \
 // RUN:   -module-name test \

@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -enable-experimental-move-only -verify %s -emit-sil
 // RUN: %target-swift-frontend -enable-experimental-move-only -verify %s -emit-sil
 
 // REQUIRES: rdar168066916

@@ -1,3 +1,5 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -existential-specializer -mandatory-performance-optimizations -sil-combine > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -existential-specializer > /dev/null
 // RUN: %target-sil-opt %s -existential-specializer -mandatory-performance-optimizations -sil-combine | %FileCheck %s
 // RUN: %target-sil-opt -enable-sil-verify-all %s -existential-specializer | %FileCheck %s --check-prefix=BORROW
 

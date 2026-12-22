@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -sil-verify-all -parse-as-library -module-name main -target %target-future-triple %s > /dev/null
 // RUN: %target-swift-frontend -emit-sil -O -sil-verify-all -parse-as-library -module-name main -target %target-future-triple %s | %FileCheck %s
 
 // Regression test: when SimplifyAllocStack replaced an existential alloc_stack

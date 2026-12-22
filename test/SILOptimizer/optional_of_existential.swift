@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -module-name=test -Xllvm -sil-print-types -Xllvm -sil-print-transform-blocks=false -emit-sil -primary-file %s > /dev/null
 // RUN: %target-swift-frontend -O -module-name=test -Xllvm -sil-print-types -Xllvm -sil-print-transform-blocks=false -emit-sil -primary-file %s | %FileCheck %s
 
 protocol P { associatedtype A = Int }

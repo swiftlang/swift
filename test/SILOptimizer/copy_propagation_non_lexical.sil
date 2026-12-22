@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -copy-propagation -enable-lexical-lifetimes=false %s > /dev/null
 // RUN: %target-sil-opt -copy-propagation -enable-lexical-lifetimes=false %s | %FileCheck %s
 
 sil_stage canonical

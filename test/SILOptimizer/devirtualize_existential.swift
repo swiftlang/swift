@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -O -Xllvm -sil-disable-pass=FunctionSignatureOpts -module-name=test -emit-sil > /dev/null
 // RUN: %target-swift-frontend %s -O -Xllvm -sil-disable-pass=FunctionSignatureOpts -module-name=test -emit-sil | %FileCheck %s
 
 // RUN: %empty-directory(%t) 

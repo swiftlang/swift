@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -emit-object %s
 // RUN: %target-swift-frontend -emit-sil -O -emit-object %s
 
 // We used to crash on this when trying to devirtualize a call to:

@@ -1,3 +1,5 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -verify -Onone -target %target-swift-6.2-abi-triple %s -o /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -verify -O -target %target-swift-6.2-abi-triple %s -o /dev/null
 // RUN: %target-swift-frontend -emit-sil -verify -Onone -target %target-swift-6.2-abi-triple %s -o /dev/null
 // RUN: %target-swift-frontend -emit-sil -verify -O -target %target-swift-6.2-abi-triple %s -o /dev/null
 

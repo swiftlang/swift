@@ -1,3 +1,4 @@
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values %s -target %target-future-triple -sil-verify-all -verify
 // RUN: %target-swift-emit-sil %s -target %target-future-triple -sil-verify-all -verify
 
 // `is` and `case is T` on a noncopyable existential go through a non-consuming

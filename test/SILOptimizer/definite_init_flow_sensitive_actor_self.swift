@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Xllvm -sil-print-types -emit-sil %s -module-name test -sil-verify-all > /dev/null
 // RUN: %target-swift-frontend -Xllvm -sil-print-types -emit-sil %s -module-name test -sil-verify-all | %FileCheck %s
 // REQUIRES: concurrency
 

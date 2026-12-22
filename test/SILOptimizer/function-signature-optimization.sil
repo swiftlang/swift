@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -module-name=test -function-signature-optimization -enable-experimental-feature Lifetimes %s > /dev/null
 // RUN: %target-sil-opt -module-name=test -function-signature-optimization -enable-experimental-feature Lifetimes %s | %FileCheck %s
 
 // REQUIRES: swift_feature_Lifetimes

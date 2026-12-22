@@ -1,4 +1,5 @@
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name devirt_witness_method_conformance -O -emit-ir  -primary-file %s > /dev/null
 // RUN: %target-swift-frontend -module-name devirt_witness_method_conformance -O -emit-ir  -primary-file %s | %FileCheck %s
 // This is a swift file because the crash doesn't reproduce with SIL.
 @inline(never)

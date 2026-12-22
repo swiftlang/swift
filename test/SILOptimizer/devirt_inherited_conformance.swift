@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O %s -emit-sil -Xllvm -sil-print-transform-blocks=false > /dev/null
 // RUN: %target-swift-frontend -O %s -emit-sil -Xllvm -sil-print-transform-blocks=false | %FileCheck %s
 
 // Make sure that we can dig all the way through the class hierarchy and

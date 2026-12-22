@@ -7,6 +7,12 @@
 // deploys there, so every query folds. The second deploys to SwiftStdlib 5.10,
 // below it, so the queries stay.
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil -target %target-swift-6.0-abi-triple %s > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil -target %target-swift-5.10-abi-triple %s > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -target %target-swift-6.0-abi-triple %s > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -target %target-swift-5.10-abi-triple %s > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -target %target-swift-6.0-abi-triple -module-name Test -emit-module -emit-module-path %t/Test.swiftmodule %s
+// RUN: %sil-opt -enable-sil-opaque-values -target %target-swift-6.0-abi-triple %t/Test.swiftmodule > /dev/null
 // RUN: %target-swift-frontend -O -emit-sil -target %target-swift-6.0-abi-triple %s | %FileCheck %s --check-prefixes=CHECK,FOLDED,INLINABLE-FOLDED
 // RUN: %target-swift-frontend -O -emit-sil -target %target-swift-5.10-abi-triple %s | %FileCheck %s --check-prefixes=CHECK,KEPT,INLINABLE-KEPT
 

@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil -sil-verify-all -module-name test %s > /dev/null
 // RUN: %target-swift-frontend -O -emit-sil -sil-verify-all -module-name test %s | %FileCheck %s
 
 // FunctionSignatureOpts removes the dead index of a borrow accessor, and turns

@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -access-enforcement-opts -debug-only=access-enforcement-opts -verify %s -o /dev/null > /dev/null
 // RUN: %target-sil-opt -access-enforcement-opts -debug-only=access-enforcement-opts -verify %s -o /dev/null 2>&1 | %FileCheck %s
 //
 // REQUIRES: asserts

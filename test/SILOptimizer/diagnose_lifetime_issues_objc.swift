@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil %s -enable-copy-propagation -o /dev/null -verify
 // RUN: %target-swift-frontend -emit-sil %s -enable-copy-propagation -o /dev/null -verify
 // REQUIRES: objc_interop
 

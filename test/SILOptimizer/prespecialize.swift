@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values  %s -Onone -Xllvm -sil-inline-generics=false -emit-sil > /dev/null
 // RUN: %target-swift-frontend  %s -Onone -Xllvm -sil-inline-generics=false -emit-sil | %FileCheck %s
 
 // REQUIRES: optimized_stdlib

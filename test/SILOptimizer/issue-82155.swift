@@ -1,3 +1,4 @@
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values -primary-file %s -O -module-name=test > /dev/null
 // RUN: %target-swift-emit-sil -primary-file %s -O -module-name=test | %FileCheck %s
 
 // Regression test for https://github.com/swiftlang/swift/issues/82155

@@ -1,3 +1,5 @@
+// RUN: not %target-swift-frontend -enable-sil-opaque-values -emit-sil %s -o /dev/null -module-name D -Xllvm -sil-print-closure-groups > /dev/null
+// RUN: not %target-swift-frontend -enable-sil-opaque-values -emit-sil %s -o /dev/null -module-name D -Xllvm -sil-print-pass-name -Xllvm -sil-print-pass-time > /dev/null
 // RUN: %target-swift-frontend -emit-sil %s -o /dev/null -verify
 // RUN: not %target-swift-frontend -emit-sil %s -o /dev/null -module-name D -Xllvm -sil-print-closure-groups 2>&1 | %FileCheck %s --check-prefix=GROUPS
 // RUN: not %target-swift-frontend -emit-sil %s -o /dev/null -module-name D -Xllvm -sil-print-pass-name -Xllvm -sil-print-pass-time 2>&1 | %FileCheck %s --check-prefix=NAMES

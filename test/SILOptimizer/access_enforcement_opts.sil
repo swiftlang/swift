@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -access-enforcement-opts -I %S/Inputs/abi %s > /dev/null
 // RUN: %target-sil-opt -sil-print-types -access-enforcement-opts -I %S/Inputs/abi %s | %FileCheck %s
 
 sil_stage canonical

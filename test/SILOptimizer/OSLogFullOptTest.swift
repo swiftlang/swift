@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-ir -O -enable-copy-propagation -enable-lexical-lifetimes=false -primary-file %s > /dev/null
 // RUN: %target-swift-frontend -emit-ir -O -enable-copy-propagation -enable-lexical-lifetimes=false -primary-file %s | %FileCheck %s --check-prefix=CHECK --check-prefix=CHECK-%target-ptrsize
 //
 // REQUIRES: VENDOR=apple

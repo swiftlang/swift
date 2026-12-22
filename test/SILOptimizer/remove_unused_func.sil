@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -sil-deadfuncelim > /dev/null
 // RUN: %target-sil-opt -enable-sil-verify-all %s -sil-deadfuncelim | %FileCheck --check-prefix=KEEP %s
 // RUN: %target-sil-opt -enable-sil-verify-all %s -sil-deadfuncelim | %FileCheck %s
 

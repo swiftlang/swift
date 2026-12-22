@@ -1,6 +1,7 @@
 // Verify that MoveOnlyTypeEliminator no longer crashes when we have
 // `is` on a `consuming` parameter
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -module-name main %s > /dev/null
 // RUN: %target-swift-frontend -emit-sil -module-name main %s | %FileCheck %s
 //
 // The remaining lines have no FileCheck on purpose: the assertion is that the

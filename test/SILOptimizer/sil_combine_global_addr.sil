@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -enforce-exclusivity=none -enable-sil-verify-all %s -sil-combine -devirtualizer > /dev/null
 // RUN: %target-sil-opt -enforce-exclusivity=none -enable-sil-verify-all %s -sil-combine -devirtualizer | %FileCheck %s
 
 // Test to see if concrete type can be propagated from

@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-move-only-address-checker -enable-sil-verify-all -verify %s > /dev/null
 // RUN: %target-sil-opt -sil-move-only-address-checker -enable-sil-verify-all -verify %s | %FileCheck %s
 
 // Verify move-only diagnostics on unsafe addressors.

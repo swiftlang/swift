@@ -1,3 +1,5 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -copy-propagation -enable-sil-verify-all -module-name Swift %s > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -mandatory-copy-propagation -enable-sil-verify-all -module-name Swift %s > /dev/null
 // RUN: %target-sil-opt -sil-print-types -copy-propagation -enable-sil-verify-all -module-name Swift %s | %FileCheck %s --check-prefixes=CHECK,CHECK-OPT
 // RUN: %target-sil-opt -sil-print-types -mandatory-copy-propagation -enable-sil-verify-all -module-name Swift %s | %FileCheck %s --check-prefixes=CHECK,CHECK-ONONE
 

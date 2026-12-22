@@ -1,3 +1,5 @@
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values -enable-experimental-feature Lifetimes -enable-experimental-feature AddressableParameters -verify %s
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values -enable-lifetime-resolution -enable-experimental-feature Lifetimes -enable-experimental-feature AddressableParameters -verify %s
 // RUN: %target-swift-emit-sil -enable-experimental-feature Lifetimes -enable-experimental-feature AddressableParameters -verify %s
 // RUN: %target-swift-emit-sil -enable-lifetime-resolution -enable-experimental-feature Lifetimes -enable-experimental-feature AddressableParameters -verify %s
 //

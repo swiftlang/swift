@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -module-name=test -emit-sil %s | grep -v debug_value > /dev/null
 // RUN: %target-swift-frontend -O -module-name=test -emit-sil %s | grep -v debug_value | %FileCheck %s
 
 // REQUIRES: objc_interop

@@ -1,3 +1,4 @@
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values -enable-copy-propagation=requested-passes-only -primary-file %s -o /dev/null -verify
 // RUN: %target-swift-emit-sil -enable-copy-propagation=requested-passes-only -primary-file %s -o /dev/null -verify
 
 import Swift

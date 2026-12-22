@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Xllvm -sil-print-types -emit-sil -enable-copy-propagation=false -disable-objc-attr-requires-foundation-module %s > /dev/null
 // RUN: %target-swift-frontend -Xllvm -sil-print-types -emit-sil -enable-copy-propagation=false -disable-objc-attr-requires-foundation-module %s | %FileCheck %s
 
 // Using -enable-copy-propagation=false to pattern match against older SIL

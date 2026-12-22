@@ -1,5 +1,6 @@
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t
+// RUN: %target-sil-opt -enable-sil-opaque-values -I %t %t/test.sil -sil-combine > /dev/null
 // RUN: %target-sil-opt -I %t %t/test.sil -sil-combine | %FileCheck %s
 
 // REQUIRES: objc_interop

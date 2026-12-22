@@ -1,3 +1,5 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values  %s -O -Xllvm -sil-print-types -emit-sil > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values  %s -Osize -Xllvm -sil-print-types -emit-sil > /dev/null
 // RUN: %target-swift-frontend  %s -O -Xllvm -sil-print-types -emit-sil | %FileCheck %s -check-prefix=CHECK-O
 // RUN: %target-swift-frontend  %s -Osize -Xllvm -sil-print-types -emit-sil | %FileCheck %s -check-prefix=CHECK-OSIZE
 

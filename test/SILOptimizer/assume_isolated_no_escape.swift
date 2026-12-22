@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-ir -target %target-swift-5.9-abi-triple -module-name main %s > /dev/null
 // RUN: %target-swift-frontend -O -emit-sil -target %target-swift-5.9-abi-triple -module-name main %s > %t.sil
 // RUN: %FileCheck %s < %t.sil
 // RUN: %FileCheck %s --check-prefix=NOESCAPE < %t.sil

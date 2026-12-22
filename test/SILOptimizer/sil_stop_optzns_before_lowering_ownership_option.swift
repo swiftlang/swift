@@ -1,5 +1,7 @@
 // Test that makes sure the pass pipeline respects the frontend option sil-stop-optzns-before-lowering-ownership
 //
+// RUN: %target-swift-frontend -enable-sil-opaque-values -sil-stop-optzns-before-lowering-ownership -Osize -emit-sil %s > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -sil-stop-optzns-before-lowering-ownership -O -emit-sil %s > /dev/null
 // RUN: %target-swift-frontend -sil-stop-optzns-before-lowering-ownership -Osize -emit-sil %s | %FileCheck %s
 // RUN: %target-swift-frontend -sil-stop-optzns-before-lowering-ownership -O -emit-sil %s | %FileCheck %s
 

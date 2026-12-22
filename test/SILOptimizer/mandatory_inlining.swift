@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -sil-verify-all -primary-file %s -Xllvm -sil-print-types -emit-sil -o - -verify > /dev/null
 // RUN: %target-swift-frontend -sil-verify-all -primary-file %s -Xllvm -sil-print-types -emit-sil -o - -verify | %FileCheck %s
 // RUN: %target-swift-frontend -sil-verify-all -primary-file %s -Xllvm -sil-print-types -emit-sil -o - -verify
 

@@ -1,3 +1,5 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -opt-mode=none  -enable-sil-verify-all %s -destroy-addr-hoisting > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -opt-mode=speed -enable-sil-verify-all %s -destroy-addr-hoisting > /dev/null
 // RUN: %target-sil-opt -opt-mode=none  -enable-sil-verify-all %s -destroy-addr-hoisting | %FileCheck %s --check-prefix=CHECK --check-prefix=CHECKDEB
 // RUN: %target-sil-opt -opt-mode=speed -enable-sil-verify-all %s -destroy-addr-hoisting | %FileCheck %s --check-prefix=CHECK --check-prefix=CHECKOPT
 

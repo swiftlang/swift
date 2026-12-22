@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-sil -O -swift-version 6 -target %target-swift-5.9-abi-triple -o /dev/null
 // RUN: %target-swift-frontend %s -emit-sil -O -swift-version 6 -target %target-swift-5.9-abi-triple -o /dev/null
 
 

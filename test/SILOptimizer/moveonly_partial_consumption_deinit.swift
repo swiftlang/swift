@@ -1,3 +1,4 @@
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values %s -sil-verify-all -verify
 // RUN: %target-swift-emit-sil \
 // RUN:     %s \
 // RUN:     -sil-verify-all \

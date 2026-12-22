@@ -1,3 +1,7 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Xllvm -sil-print-before=definite-init -emit-sil %s -o /dev/null > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Xllvm -sil-print-after=definite-init -emit-sil %s -o /dev/null > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Xllvm -sil-disable-pass=definite-init -Xllvm -sil-print-pass-name -emit-sil %s -o /dev/null > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Xllvm -sil-print-pass-md5=- -emit-sil %s -o /dev/null > /dev/null
 // RUN: %target-swift-frontend -Xllvm -sil-print-before=definite-init -emit-sil %s -o /dev/null 2>&1 | %FileCheck --check-prefix=BEFORE %s
 // RUN: %target-swift-frontend -Xllvm -sil-print-after=definite-init -emit-sil %s -o /dev/null 2>&1 | %FileCheck --check-prefix=AFTER %s
 // RUN: %target-swift-frontend -Xllvm -sil-disable-pass=definite-init -Xllvm -sil-print-pass-name -emit-sil %s -o /dev/null 2>&1 | %FileCheck --check-prefix=DISABLE %s

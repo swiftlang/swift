@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -primary-file %s -emit-sil -O -Xllvm -debug-only=closure-scope -module-name main -o /dev/null > /dev/null
 // RUN: %target-swift-frontend -primary-file %s -emit-sil -O -Xllvm -debug-only=closure-scope -module-name main -o /dev/null 2>&1 | %FileCheck %s
 // REQUIRES: asserts
 

@@ -3,6 +3,12 @@
 
 // First test: computed effects should be serialized if a module is _not_ compiled with -enable-library-evolution.
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -emit-module -emit-module-path=%t/Module.swiftmodule -module-name=Module -DMODULE %s -O -Xllvm -sil-disable-pass=cmo -c -o module.o
+// RUN: %target-sil-opt -enable-sil-opaque-values %t/Module.swiftmodule > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -I%t -module-name=Main -DMAIN %s -O -emit-sil > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -emit-module -emit-module-path=%t/Module.swiftmodule -module-name=Module -DMODULE %s -O -enable-library-evolution -c -o module.o
+// RUN: %target-sil-opt -enable-sil-opaque-values %t/Module.swiftmodule > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -I%t -module-name=Main -DMAIN %s -O -emit-sil > /dev/null
 // RUN: %target-swift-frontend -parse-as-library -emit-module -emit-module-path=%t/Module.swiftmodule -module-name=Module -DMODULE %s -O -Xllvm -sil-disable-pass=cmo -c -o module.o
 // RUN: %target-sil-opt %t/Module.swiftmodule | %FileCheck --check-prefix=CHECK-FR-MODULE %s
 // RUN: %target-swift-frontend -parse-as-library -I%t -module-name=Main -DMAIN %s -O -emit-sil | %FileCheck --check-prefix=CHECK-MAIN --check-prefix=CHECK-FR-MAIN %s

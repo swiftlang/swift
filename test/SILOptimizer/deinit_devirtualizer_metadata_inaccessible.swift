@@ -1,6 +1,10 @@
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -target %target-swift-6.2-abi-triple -emit-module -O -wmo -parse-as-library -module-name Lib -emit-module-path %t/Lib.swiftmodule %t/Lib.swift
+// RUN: %target-swift-frontend -enable-sil-opaque-values -target %target-swift-6.2-abi-triple -emit-sil -O -wmo -module-name main -I %t -sil-verify-all %t/Main.swift > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -target %target-swift-6.2-abi-triple -emit-ir -O -wmo -module-name main -I %t %t/Main.swift > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -target %target-swift-6.2-abi-triple -emit-ir -Onone -wmo -module-name main -I %t %t/Main.swift > /dev/null
 // RUN: %target-swift-frontend -target %target-swift-6.2-abi-triple -emit-module -O -wmo -parse-as-library -module-name Lib -emit-module-path %t/Lib.swiftmodule %t/Lib.swift
 // RUN: %target-swift-frontend -target %target-swift-6.2-abi-triple -emit-sil -O -wmo -module-name main -I %t -sil-verify-all %t/Main.swift | %FileCheck %s
 // RUN: %target-swift-frontend -target %target-swift-6.2-abi-triple -emit-ir -O -wmo -module-name main -I %t %t/Main.swift | %FileCheck --check-prefix=IR %s

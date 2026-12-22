@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O  %s -parse-as-library -emit-sil > /dev/null
 // RUN: %target-swift-frontend -O  %s -parse-as-library -emit-sil | %FileCheck %s
 
 public class BaseClass<T> {

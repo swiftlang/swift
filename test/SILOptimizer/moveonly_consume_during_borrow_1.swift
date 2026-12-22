@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -verify %s
 // RUN: %target-swift-frontend -emit-sil -verify %s
 
 func foo(x: consuming Foo) { // expected-error{{'x' used after consume}}

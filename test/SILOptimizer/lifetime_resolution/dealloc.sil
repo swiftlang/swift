@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -lifetime-resolution -sil-verify-all > /dev/null
 // RUN: %target-sil-opt %s -lifetime-resolution -sil-verify-all | %FileCheck %s
 
 // Storage must be uninitialized where it is deallocated. Whatever is still initialized there, because a take had to

@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -arc-sequence-opts %s
 // RUN: %target-sil-opt -arc-sequence-opts %s
 
 import Builtin

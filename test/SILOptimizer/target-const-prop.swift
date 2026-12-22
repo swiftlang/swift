@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values  -primary-file %s -O -sil-verify-all -module-name=test -emit-sil > /dev/null
 // RUN: %target-swift-frontend  -primary-file %s -O -sil-verify-all -module-name=test -emit-sil | %FileCheck %s
 
 // Make a runtime test to check that the values are correct.

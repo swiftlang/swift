@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -enable-copy-propagation %s -o /dev/null -verify
 // RUN: %target-swift-frontend -emit-sil -enable-copy-propagation %s -o /dev/null -verify
 
 class Delegate {

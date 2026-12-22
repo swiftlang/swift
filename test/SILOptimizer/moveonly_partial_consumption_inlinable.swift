@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -enable-library-evolution -emit-sil -verify %s
 // RUN: %target-swift-frontend -enable-library-evolution -emit-sil -verify %s
 
 public struct Consumable: ~Copyable {}

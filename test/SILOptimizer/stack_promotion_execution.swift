@@ -1,4 +1,6 @@
 // RUN: %empty-directory(%t)
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -module-name main -emit-sil %s > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -module-name main -emit-ir %s > /dev/null
 // RUN: %target-build-swift -O -module-name main %s -o %t/a.out
 // RUN: %target-codesign %t/a.out
 // RUN: %target-run %t/a.out | %FileCheck %s --check-prefix=OUTPUT

@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -test-runner -sil-disable-input-verify %s -o /dev/null > /dev/null
 // RUN: %target-sil-opt -sil-print-types -test-runner -sil-disable-input-verify %s -o /dev/null 2>&1 | %FileCheck %s
 //
 

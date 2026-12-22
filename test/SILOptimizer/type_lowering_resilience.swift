@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -sil-verify-all -O %S/Inputs/type_lowering_resilience_other.swift -primary-file %s -enable-library-evolution
 // RUN: %target-swift-frontend -emit-sil -sil-verify-all -O %S/Inputs/type_lowering_resilience_other.swift -primary-file %s -enable-library-evolution
 
 @inline(__always) public func generic<T>(_ t: T) {

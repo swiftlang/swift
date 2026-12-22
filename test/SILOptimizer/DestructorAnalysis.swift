@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil %s -Xllvm -debug-only=destructor-analysis > /dev/null
 // RUN: %target-swift-frontend -O -emit-sil %s -Xllvm -debug-only=destructor-analysis 2>&1 | %FileCheck %s
 
 // This test depends on asserts because we look at debug output.

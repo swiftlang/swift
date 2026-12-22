@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -simplification -simplify-instruction=unconditional_checked_cast > /dev/null
 // RUN: %target-sil-opt -enable-sil-verify-all %s -simplification -simplify-instruction=unconditional_checked_cast | %FileCheck %s
 
 // REQUIRES: concurrency

@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -enable-lifetime-resolution -sil-verify-all -verify %s -o /dev/null
 // RUN: %target-swift-frontend -emit-sil -enable-lifetime-resolution -sil-verify-all -verify %s -o /dev/null
 
 // The stored properties of `self` in a class initializer may be consumed, after which

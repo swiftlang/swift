@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -simplification -simplify-instruction=raw_pointer_to_ref > /dev/null
 // RUN: %target-sil-opt %s -simplification -simplify-instruction=raw_pointer_to_ref | %FileCheck %s
 
 sil_stage canonical

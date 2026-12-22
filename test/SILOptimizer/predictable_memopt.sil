@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -predictable-memaccess-opts > /dev/null
 // RUN: %target-sil-opt -enable-sil-verify-all %s -predictable-memaccess-opts  | %FileCheck %s
 
 import Builtin

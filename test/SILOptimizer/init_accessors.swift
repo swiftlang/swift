@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -primary-file %s -Onone -Xllvm -sil-print-types -emit-sil -Xllvm -sil-print-types -Xllvm -sil-print-after=raw-sil-inst-lowering -o /dev/null -module-name init_accessors > /dev/null
 // RUN: %target-swift-frontend -primary-file %s -Onone -Xllvm -sil-print-types -emit-sil \
 // RUN:   -Xllvm -sil-print-types -Xllvm -sil-print-after=raw-sil-inst-lowering \
 // RUN:   -o /dev/null -module-name init_accessors 2>&1 | %FileCheck %s

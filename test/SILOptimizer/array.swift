@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -module-name=test -emit-sil -primary-file %s > /dev/null
 // RUN: %target-swift-frontend -O -module-name=test -emit-sil -primary-file %s | %FileCheck %s
 
 // REQUIRES: swift_stdlib_no_asserts

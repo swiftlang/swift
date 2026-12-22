@@ -1,5 +1,6 @@
 // RUN: %empty-directory(%t)
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -Xllvm -sil-print-types -emit-sil -module-name=Lib -package-name Pkg -package-cmo -allow-non-resilient-access -O -wmo -enable-library-evolution -Xllvm -sil-print-types -Xllvm -sil-print-function=s3Lib3fooyS2iF > /dev/null
 // RUN: %target-swift-frontend %s \
 // RUN: -Xllvm -sil-print-types -emit-sil -module-name=Lib -package-name Pkg \
 // RUN: -package-cmo -allow-non-resilient-access \

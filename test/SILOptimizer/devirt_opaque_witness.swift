@@ -1,4 +1,6 @@
 // RUN: %empty-directory(%t)
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-module -emit-module-path %t/opaque_conformance.swiftmodule -primary-file %S/Inputs/opaque_conformance.swift
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -Xllvm -sil-print-types -emit-sil -primary-file %s -I %t -Xllvm -sil-disable-pass=late-deadfuncelim > /dev/null
 // RUN: %target-swift-frontend -emit-module -emit-module-path %t/opaque_conformance.swiftmodule -primary-file %S/Inputs/opaque_conformance.swift
 // RUN: %target-swift-frontend -O -Xllvm -sil-print-types -emit-sil -primary-file %s -I %t -Xllvm -sil-disable-pass=late-deadfuncelim | %FileCheck %s
 

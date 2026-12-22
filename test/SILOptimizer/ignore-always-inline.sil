@@ -1,3 +1,5 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -inline -dce > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -inline -dce -ignore-always-inline > /dev/null
 // RUN: %target-sil-opt -enable-sil-verify-all %s -inline -dce | %FileCheck %s -check-prefix=REGULAR
 // RUN: %target-sil-opt -enable-sil-verify-all %s -inline -dce -ignore-always-inline | %FileCheck %s -check-prefix=IGNORED
 

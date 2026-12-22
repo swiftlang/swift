@@ -1,3 +1,5 @@
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values %s -O -disable-availability-checking -module-name=test > /dev/null
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values %s -Onone -disable-availability-checking -module-name=test > /dev/null
 // RUN: %target-swift-emit-sil %s -O -disable-availability-checking -module-name=test | %FileCheck %s --check-prefix=CHECK --check-prefix=CHECK-OPT
 // RUN: %target-swift-emit-sil %s -Onone -disable-availability-checking -module-name=test | %FileCheck %s --check-prefix=CHECK --check-prefix=CHECK-ONONE
 

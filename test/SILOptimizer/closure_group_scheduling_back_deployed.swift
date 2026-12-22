@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil %s -module-name E -Xllvm -sil-print-closure-groups -o /dev/null > /dev/null
 // RUN: %target-swift-frontend -emit-sil %s -module-name E -Xllvm -sil-print-closure-groups -o /dev/null 2>&1 | %FileCheck %s --check-prefix=GROUPS
 
 // REQUIRES: OS=macosx

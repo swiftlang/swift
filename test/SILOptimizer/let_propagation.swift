@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -primary-file %s  -Xllvm -sil-print-types -emit-sil -O > /dev/null
 // RUN: %target-swift-frontend -primary-file %s  -Xllvm -sil-print-types -emit-sil -O | %FileCheck %s
 
 // Check that LoadStoreOpts can handle "let" variables properly.

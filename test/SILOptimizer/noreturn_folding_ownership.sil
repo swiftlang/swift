@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -module-name Swift -enable-sil-verify-all -noreturn-folding < %s > /dev/null
 // RUN: %target-sil-opt -module-name Swift -enable-sil-verify-all -noreturn-folding < %s | %FileCheck %s
 
 import Builtin

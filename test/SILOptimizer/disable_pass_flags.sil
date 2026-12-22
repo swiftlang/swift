@@ -1,3 +1,10 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-combine %s > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-combine %s -sil-disable-pass=SILCombine > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-combine %s -sil-disable-pass=SILCombine -sil-disable-pass-only-function=test > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-combine %s -sil-disable-pass=SILCombine -sil-disable-pass-only-function=other > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-combine %s -sil-disable-pass=simplify-begin_cow_mutation > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-combine %s -sil-disable-pass=simplify-begin_cow_mutation -sil-disable-pass-only-function=test > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-combine %s -sil-disable-pass=simplify-begin_cow_mutation -sil-disable-pass-only-function=other > /dev/null
 // RUN: %target-sil-opt -sil-combine %s | %FileCheck %s --check-prefix=CHECK_ENABLED
 // RUN: %target-sil-opt -sil-combine %s -sil-disable-pass=SILCombine | %FileCheck %s --check-prefix=CHECK_DISABLED
 // RUN: %target-sil-opt -sil-combine %s -sil-disable-pass=SILCombine -sil-disable-pass-only-function=test | %FileCheck %s --check-prefix=CHECK_DISABLED

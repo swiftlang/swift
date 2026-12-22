@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -enable-library-evolution -Xllvm -sil-print-types -emit-sil %s > /dev/null
 // RUN: %target-swift-frontend -enable-library-evolution -Xllvm -sil-print-types -emit-sil %s | %FileCheck %s
 
 public struct ResilientMemberC {}

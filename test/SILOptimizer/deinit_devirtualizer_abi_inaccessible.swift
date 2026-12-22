@@ -1,6 +1,9 @@
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-module -enable-library-evolution -parse-as-library -module-name Resilient -emit-module-path %t/Resilient.swiftmodule %t/Resilient.swift
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-module -O -wmo -parse-as-library -module-name Lib -I %t -emit-module-path %t/Lib.swiftmodule %t/Lib.swift
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -wmo -module-name main -I %t -sil-verify-all %t/Main.swift > /dev/null
 // RUN: %target-swift-frontend -emit-module -enable-library-evolution -parse-as-library -module-name Resilient -emit-module-path %t/Resilient.swiftmodule %t/Resilient.swift
 // RUN: %target-swift-frontend -emit-module -O -wmo -parse-as-library -module-name Lib -I %t -emit-module-path %t/Lib.swiftmodule %t/Lib.swift
 // RUN: %target-swift-frontend -emit-sil -O -wmo -module-name main -I %t -sil-verify-all %t/Main.swift | %FileCheck %s

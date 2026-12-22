@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -enforce-exclusivity=none -enable-sil-verify-all -sroa-bb-args %s > /dev/null
 // RUN: %target-sil-opt -enforce-exclusivity=none -enable-sil-verify-all -sroa-bb-args %s | %FileCheck %s
 
 // Declare this SIL to be canonical because some tests break raw SIL

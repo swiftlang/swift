@@ -1,3 +1,7 @@
+// RUN: not %target-swift-frontend -enable-sil-opaque-values -DADDRESS_ONLY -emit-sil -verify %s
+// RUN: not %target-swift-frontend -enable-sil-opaque-values -DLOADABLE -emit-sil -verify %s
+// RUN: not %target-swift-frontend -enable-sil-opaque-values -DTRIVIAL -emit-sil -verify %s
+// RUN: not %target-swift-frontend -enable-sil-opaque-values -DEMPTY -emit-sil -verify %s
 // RUN: %target-swift-frontend -DADDRESS_ONLY -emit-sil -verify %s
 // RUN: %target-swift-frontend -DLOADABLE -emit-sil -verify %s
 // RUN: %target-swift-frontend -DTRIVIAL -emit-sil -verify %s

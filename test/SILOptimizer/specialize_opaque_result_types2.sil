@@ -1,4 +1,6 @@
 // RUN: %empty-directory(%t)
+// RUN: %target-swift-frontend -enable-sil-opaque-values -target %target-swift-5.1-abi-triple -primary-file %S/Inputs/specialize_opaque_result_types.swift -enable-library-evolution -module-name A -emit-sib -o %t/A.sib
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -primary-file %s -enable-library-evolution -O -module-name A %t/A.sib -o - > /dev/null
 // RUN: %target-swift-frontend -target %target-swift-5.1-abi-triple -primary-file %S/Inputs/specialize_opaque_result_types.swift -enable-library-evolution -module-name A -emit-sib -o %t/A.sib
 // RUN: %target-swift-frontend -emit-sil -primary-file %s -enable-library-evolution -O -module-name A %t/A.sib -o - | %FileCheck %s
 

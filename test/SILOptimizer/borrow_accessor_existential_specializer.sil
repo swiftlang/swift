@@ -1,3 +1,5 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all -enable-existential-specializer -existential-specializer %s > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -wmo -enable-sil-verify-all -enable-existential-specializer -existential-specializer %s > /dev/null
 // RUN: %target-sil-opt -enable-sil-verify-all -enable-existential-specializer -existential-specializer %s | %FileCheck %s
 // RUN: %target-sil-opt -wmo -enable-sil-verify-all -enable-existential-specializer -existential-specializer %s | %FileCheck %s --check-prefix=CHECK-SELF
 

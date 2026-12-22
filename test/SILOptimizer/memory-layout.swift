@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -experimental-performance-annotations %s -O -sil-verify-all -module-name=test -emit-sil > /dev/null
 // RUN: %target-swift-frontend -experimental-performance-annotations %s -O -sil-verify-all -module-name=test -emit-sil | %FileCheck %s
 
 

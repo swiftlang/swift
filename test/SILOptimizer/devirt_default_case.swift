@@ -1,4 +1,6 @@
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -module-name devirt_default_case -Xllvm -sil-print-types -emit-sil %s > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -module-name devirt_default_case -Xllvm -sil-print-types -emit-sil -enable-testing %s > /dev/null
 // RUN: %target-swift-frontend -O -module-name devirt_default_case -Xllvm -sil-print-types -emit-sil %s | %FileCheck -check-prefix=CHECK -check-prefix=CHECK-NORMAL %s
 // RUN: %target-swift-frontend -O -module-name devirt_default_case -Xllvm -sil-print-types -emit-sil -enable-testing %s | %FileCheck -check-prefix=CHECK -check-prefix=CHECK-TESTABLE %s
 

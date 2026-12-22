@@ -1,4 +1,8 @@
 // RUN: %empty-directory(%t)
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-module -enable-library-evolution -module-name Resilient -o %t %S/Inputs/specialized_witness_table_resilient.swift
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -wmo -module-name test -I %t -emit-sil %s -o %t/test.sil
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Onone -wmo -module-name test -I %t -emit-sil %s > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Osize -wmo -module-name test -I %t -emit-sil %s > /dev/null
 // RUN: %target-swift-frontend -emit-module -enable-library-evolution -module-name Resilient -o %t %S/Inputs/specialized_witness_table_resilient.swift
 // RUN: %target-swift-frontend -O -wmo -module-name test -I %t -emit-sil %s -o %t/test.sil
 // RUN: %FileCheck %s < %t/test.sil

@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -Xllvm -sil-print-types -Xllvm -sil-disable-pass=function-signature-opts -emit-sil -enable-experimental-feature Reparenting %s > /dev/null
 // RUN: %target-swift-frontend -O -Xllvm -sil-print-types -Xllvm -sil-disable-pass=function-signature-opts -emit-sil -enable-experimental-feature Reparenting %s | %FileCheck %s
 
 // REQUIRES: swift_feature_Reparenting

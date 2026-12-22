@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -inline -sil-inline-generics=true > /dev/null
 // RUN: %target-sil-opt -enable-sil-verify-all %s -inline -sil-inline-generics=true | %FileCheck %s
 
 // Check that a function which must not be specialized in Osize mode is not inlined into

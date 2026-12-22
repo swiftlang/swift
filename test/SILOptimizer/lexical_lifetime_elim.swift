@@ -1,3 +1,5 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -parse-as-library -enable-copy-propagation=false -module-name=main %s > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -parse-as-library -enable-lexical-lifetimes=false -module-name=main %s > /dev/null
 // RUN: %target-swift-frontend -emit-sil -O -parse-as-library -enable-copy-propagation=false -module-name=main %s | %FileCheck %s
 // RUN: %target-swift-frontend -emit-sil -O -parse-as-library -enable-lexical-lifetimes=false -module-name=main %s | %FileCheck %s
 

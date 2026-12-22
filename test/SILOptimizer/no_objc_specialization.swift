@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -import-objc-header %S/Inputs/NoObjCSpecialization.h -O -emit-sil %s > /dev/null
 // RUN: %target-swift-frontend -import-objc-header %S/Inputs/NoObjCSpecialization.h -O -emit-sil %s | %FileCheck %s
 
 // REQUIRES: objc_interop

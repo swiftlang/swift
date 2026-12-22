@@ -1,3 +1,4 @@
+// RUN: not %target-swift-frontend -enable-sil-opaque-values -enable-experimental-static-assert -emit-sil %s > /dev/null
 // RUN: not %target-swift-frontend -enable-experimental-static-assert -emit-sil %s 2>&1 | %FileCheck %s
 
 // This is a special FileCheck test for testing that we properly catch that we

@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -sil-verify-all -verify -emit-sil %s
 // RUN: %target-swift-frontend -sil-verify-all -verify -emit-sil %s
 
 struct AO<T> {

@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -verify %s -target %target-swift-6.0-abi-triple
 // RUN: %target-swift-frontend -emit-sil -verify %s -target %target-swift-6.0-abi-triple
 
 struct Box<Wrapped: ~Copyable>: ~Copyable {

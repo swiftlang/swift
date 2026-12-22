@@ -1,5 +1,8 @@
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-module -parse-as-library -enable-library-evolution -module-name MyKit -emit-module-path %t/MyKit.swiftmodule -target %target-cpu-apple-macosx10.15 %t/MyKit.swift
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil -parse-as-library -module-name Client -I %t -target %target-cpu-apple-macosx99 %t/Client.swift > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil -parse-as-library -module-name Client -I %t -target %target-cpu-apple-macosx10.15 %t/Client.swift > /dev/null
 // RUN: %target-swift-frontend -emit-module -parse-as-library -enable-library-evolution -module-name MyKit -emit-module-path %t/MyKit.swiftmodule -target %target-cpu-apple-macosx10.15 %t/MyKit.swift
 // RUN: %target-swift-frontend -O -emit-sil -parse-as-library -module-name Client -I %t -target %target-cpu-apple-macosx99 %t/Client.swift | %FileCheck %t/Client.swift --check-prefix=NEW
 // RUN: %target-swift-frontend -O -emit-sil -parse-as-library -module-name Client -I %t -target %target-cpu-apple-macosx10.15 %t/Client.swift | %FileCheck %t/Client.swift --check-prefix=OLD

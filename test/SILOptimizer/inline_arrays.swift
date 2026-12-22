@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values  -primary-file %s -O -disable-availability-checking -module-name=test -emit-sil -parse-as-library > /dev/null
 // RUN: %target-swift-frontend  -primary-file %s -O -disable-availability-checking -module-name=test -emit-sil -parse-as-library | %FileCheck %s --check-prefix=CHECK --check-prefix=CHECK-OPT
 
 // REQUIRES: swift_stdlib_no_asserts, optimized_stdlib

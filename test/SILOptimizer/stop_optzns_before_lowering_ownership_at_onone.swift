@@ -1,3 +1,5 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-sil -sil-stop-optzns-before-lowering-ownership > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-sil > /dev/null
 // RUN: %target-swift-frontend %s -emit-sil -sil-stop-optzns-before-lowering-ownership | %FileCheck %s
 // RUN: %target-swift-frontend %s -emit-sil | %FileCheck -check-prefix=NEGATIVE %s
 

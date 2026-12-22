@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -performance-constant-propagation %s > /dev/null
 // RUN: %target-sil-opt -performance-constant-propagation %s | %FileCheck %s
 
 // REQUIRES: objc_interop

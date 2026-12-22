@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -enable-experimental-feature OnceFunctions -sil-verify-all %s > /dev/null
 // RUN: %target-swift-frontend -emit-sil -enable-experimental-feature OnceFunctions -sil-verify-all %s | %FileCheck %s
 // RUN: %target-swift-frontend -emit-sil -O -enable-experimental-feature OnceFunctions -sil-verify-all %s -o /dev/null
 

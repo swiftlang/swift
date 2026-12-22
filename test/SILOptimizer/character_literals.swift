@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -disable-readonly-static-objects -O -emit-ir  %s > /dev/null
 // RUN: %target-swift-frontend -parse-as-library -disable-readonly-static-objects -O -emit-ir  %s | %FileCheck %s
 // REQUIRES: swift_stdlib_no_asserts,optimized_stdlib
 // REQUIRES: PTRSIZE=64

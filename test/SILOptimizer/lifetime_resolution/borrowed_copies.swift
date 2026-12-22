@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -enable-lifetime-resolution -sil-verify-all -verify -module-name main %s -Xllvm -sil-print-after=diagnose-resolved-lifetimes -o /dev/null > /dev/null
 // RUN: %target-swift-frontend -emit-sil -enable-lifetime-resolution -sil-verify-all -verify -module-name main %s \
 // RUN:   -Xllvm -sil-print-after=diagnose-resolved-lifetimes -o /dev/null 2>&1 | %FileCheck --enable-var-scope %s
 

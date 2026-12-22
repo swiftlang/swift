@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -mandatory-dead-object-elimination %s > /dev/null
 // RUN: %target-sil-opt -mandatory-dead-object-elimination %s | %FileCheck %s
 
 import Builtin

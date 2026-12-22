@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -sil-thunk-lowering %s > /dev/null
 // RUN: %target-sil-opt -sil-print-types -sil-thunk-lowering %s | %FileCheck %s
 
 // REQUIRES: asserts

@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil %s > /dev/null
 // RUN: %target-swift-frontend -emit-sil %s | %FileCheck %s
 
 // When ClosureLifetimeFixup promotes a closure to the stack, we should

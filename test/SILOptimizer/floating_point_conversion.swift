@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -module-name=test -Xllvm -sil-print-types -emit-sil %s > /dev/null
 // RUN: %target-swift-frontend -O -module-name=test -Xllvm -sil-print-types -emit-sil %s | %FileCheck %s
 
 func convert<

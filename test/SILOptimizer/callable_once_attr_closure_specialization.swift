@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -enable-experimental-feature OnceFunctions -O -Xllvm -sil-print-after=ClosureSpecialization %s -o /dev/null > /dev/null
 // RUN: %target-swift-frontend -emit-sil -enable-experimental-feature OnceFunctions -O -Xllvm -sil-print-after=ClosureSpecialization %s -o /dev/null 2>&1 | %FileCheck %s
 
 // REQUIRES: swift_feature_OnceFunctions

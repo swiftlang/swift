@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all -late-release-hoisting -module-name=test %s > /dev/null
 // RUN: %target-sil-opt -sil-print-types -enable-sil-verify-all -late-release-hoisting -module-name=test %s | %FileCheck %s
 
 

@@ -1,6 +1,6 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -parse-serialized-sil -enable-sil-verify-all -sil-partial-specialization -generic-specializer -save-optimization-record-path=%t.yaml %/s > /dev/null
 // RUN: %target-sil-opt -sil-print-types -parse-serialized-sil -enable-sil-verify-all -sil-partial-specialization -generic-specializer -save-optimization-record-path=%t.yaml %/s | %FileCheck %s
 // RUN: %FileCheck -check-prefix=YAML %s < %t.yaml
-
 sil_stage canonical
 
 import Builtin

@@ -1,3 +1,5 @@
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values -Xllvm -sil-print-types -swift-version 4 -verify %s > /dev/null
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values -Xllvm -sil-print-types -swift-version 5 -verify %s > /dev/null
 // RUN: %target-swift-emit-sil -Xllvm -sil-print-types -swift-version 4 -verify %s | %FileCheck %s
 // RUN: %target-swift-emit-sil -Xllvm -sil-print-types -swift-version 5 -verify %s | %FileCheck %s
 

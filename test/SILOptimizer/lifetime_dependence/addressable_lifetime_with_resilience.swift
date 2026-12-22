@@ -1,3 +1,4 @@
+// RUN: not %target-swift-frontend -enable-sil-opaque-values -enable-experimental-feature AddressableTypes -enable-experimental-feature Lifetimes -enable-library-evolution -emit-sil -verify %s
 // RUN: %target-swift-frontend -enable-experimental-feature AddressableTypes -enable-experimental-feature Lifetimes -enable-library-evolution -emit-sil -verify %s
 
 // REQUIRES: swift_feature_AddressableTypes

@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -enable-experimental-feature MutateAndConsumeInDeinit -verify %s
 // RUN: %target-swift-frontend -emit-sil -enable-experimental-feature MutateAndConsumeInDeinit -verify %s
 
 // REQUIRES: swift_feature_MutateAndConsumeInDeinit

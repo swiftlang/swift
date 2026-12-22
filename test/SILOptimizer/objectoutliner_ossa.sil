@@ -1,3 +1,4 @@
+// RUN: %sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -object-outliner > /dev/null
 // RUN: %sil-opt -enable-sil-verify-all %s -object-outliner | %FileCheck %s
 
 // Note: Intentionally not using %target-sil-opt, because we need at least a

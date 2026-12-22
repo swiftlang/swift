@@ -1,3 +1,4 @@
+// RUN: not --crash %target-swift-frontend -enable-sil-opaque-values -emit-sil -verify %s
 // RUN: %target-swift-frontend -emit-sil -verify %s
 
 func consume<T>(_: consuming T) {}

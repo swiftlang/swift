@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -verify %s -emit-sil -o /dev/null
 // RUN: %target-swift-frontend -verify %s -emit-sil -o /dev/null
 
 // This file tests that we emit good errors for global lets/vars,

@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -parse-as-library -module-name test -emit-sil %s > /dev/null
 // RUN: %target-swift-frontend -O -parse-as-library -module-name test -emit-sil %s | %FileCheck %s
 
 // Check that the EagerSpecializer doesn't crash for partial specializations of

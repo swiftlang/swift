@@ -1,5 +1,7 @@
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t
+// RUN: %target-swift-frontend -enable-sil-opaque-values -enable-experimental-feature OnceFunctions -O -parse-as-library -emit-module %t/Lib.swift -module-name Lib -emit-module-path %t/Lib.swiftmodule
+// RUN: %target-swift-frontend -enable-sil-opaque-values -enable-experimental-feature OnceFunctions -Onone -parse-as-library -I %t -emit-sil -sil-verify-all %t/Client.swift -module-name Client > /dev/null
 // RUN: %target-swift-frontend -enable-experimental-feature OnceFunctions -O -parse-as-library -emit-module %t/Lib.swift -module-name Lib -emit-module-path %t/Lib.swiftmodule
 // RUN: %target-swift-frontend -enable-experimental-feature OnceFunctions -Onone -parse-as-library -I %t -emit-sil -sil-verify-all %t/Client.swift -module-name Client | %FileCheck %s
 

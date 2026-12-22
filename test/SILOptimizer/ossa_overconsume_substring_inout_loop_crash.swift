@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -c -parse-as-library -module-name repro %s -o %t.o
 // RUN: %target-swift-frontend -O -c -parse-as-library -module-name repro %s -o %t.o
 
 

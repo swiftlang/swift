@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -Xllvm -sil-print-types -Xllvm -sil-print-transform-blocks=false -parse-as-library -module-name test_only_cast_to_scalar -emit-sil %s > /dev/null
 // RUN: %target-swift-frontend -O -Xllvm -sil-print-types -Xllvm -sil-print-transform-blocks=false -parse-as-library -module-name test_only_cast_to_scalar -emit-sil %s | %FileCheck %s
 
 // `x is T` lowers to `checked_cast_addr_br test_only` whenever the types are not

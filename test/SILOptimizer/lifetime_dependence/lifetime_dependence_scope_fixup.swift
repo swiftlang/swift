@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -Xllvm -sil-print-types -Xllvm -sil-disable-pass=onone-simplification -emit-sil -enable-experimental-feature Lifetimes -target %target-swift-6.2-abi-triple > /dev/null
 // RUN: %target-swift-frontend %s -Xllvm -sil-print-types -Xllvm -sil-disable-pass=onone-simplification -emit-sil \
 // RUN: -enable-experimental-feature Lifetimes \
 // RUN: -target %target-swift-6.2-abi-triple \

@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -verify %s -o /dev/null -enable-experimental-feature NondeinitableTypes -enable-experimental-feature OnceFunctions
 // RUN: %target-swift-frontend -emit-sil -verify %s -o /dev/null -enable-experimental-feature NondeinitableTypes -enable-experimental-feature OnceFunctions
 
 // REQUIRES: swift_feature_NondeinitableTypes

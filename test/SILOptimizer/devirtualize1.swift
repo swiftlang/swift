@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -O -emit-sil > /dev/null
 // RUN: %target-swift-frontend %s -O -emit-sil | %FileCheck %s
 
 class Bar<T> {

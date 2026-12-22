@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name test -primary-file %s %S/Inputs/mandatory_inlining_devirt_other.swift -Xllvm -sil-print-types -emit-sil -o - > /dev/null
 // RUN: %target-swift-frontend -module-name test -primary-file %s %S/Inputs/mandatory_inlining_devirt_other.swift -Xllvm -sil-print-types -emit-sil -o - | %FileCheck %s
 
 // rdar://45110471

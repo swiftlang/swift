@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -whole-module-optimization %s -emit-sil -sil-verify-all > /dev/null
 // RUN: %target-swift-frontend -O -whole-module-optimization %s -emit-sil -sil-verify-all | %FileCheck %s
 
 // CHECK-NOT: class_method

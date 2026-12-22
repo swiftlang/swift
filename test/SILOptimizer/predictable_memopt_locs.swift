@@ -1,6 +1,6 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Xllvm -sil-print-types -emit-sil -Xllvm -sil-print-debuginfo %s > /dev/null
 // RUN: %target-swift-frontend -Xllvm -sil-print-types -emit-sil -Xllvm -sil-print-debuginfo %s \
 // RUN:  | %FileCheck %s
-
 struct MyStruct {
 	var a = 12
 }

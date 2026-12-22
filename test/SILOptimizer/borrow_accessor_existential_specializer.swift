@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil -sil-verify-all -sil-stop-optzns-before-lowering-ownership -module-name test %s > /dev/null
 // RUN: %target-swift-frontend -O -emit-sil -sil-verify-all -sil-stop-optzns-before-lowering-ownership -module-name test %s | %FileCheck %s
 
 // ExistentialSpecializer turns a borrow accessor with an existential parameter

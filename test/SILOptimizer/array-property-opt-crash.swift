@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -O %s -sil-verify-all -emit-sil -o /dev/null
 // RUN: %target-swift-frontend -parse-as-library -O %s -sil-verify-all -emit-sil -o /dev/null
 
 // Check that ArrayPropertyOpt does not produce illegal SIL.

@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-sil -enable-lifetime-resolution -sil-verify-all
 // RUN: %target-swift-frontend %s -emit-sil -enable-lifetime-resolution -sil-verify-all
 
 // REQUIRES: objc_interop

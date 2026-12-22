@@ -1,3 +1,4 @@
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values -sil-verify-all -verify %s -target %target-swift-5.1-abi-triple
 // RUN: %target-swift-emit-sil -sil-verify-all -verify %s -target %target-swift-5.1-abi-triple
 
 // REQUIRES: concurrency

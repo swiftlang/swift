@@ -1,3 +1,5 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-sil -o /dev/null -verify -disable-availability-checking -enable-experimental-feature Lifetimes -enable-experimental-feature AddressableTypes
+// RUN: %target-swift-frontend -enable-sil-opaque-values -enable-lifetime-resolution %s -emit-sil -o /dev/null -verify -disable-availability-checking -enable-experimental-feature Lifetimes -enable-experimental-feature AddressableTypes
 // RUN: %target-swift-frontend %s -emit-sil -o /dev/null -verify \
 // RUN:   -disable-availability-checking \
 // RUN:   -enable-experimental-feature Lifetimes \

@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -mandatory-redundant-load-elimination -mandatory-dead-object-elimination > /dev/null
 // RUN: %target-sil-opt -sil-print-types -enable-sil-verify-all %s -mandatory-redundant-load-elimination -mandatory-dead-object-elimination  | %FileCheck %s
 
 sil_stage raw

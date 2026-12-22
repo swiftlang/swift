@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -sil-verify-all -c -o /dev/null
 // RUN: %target-swift-frontend %s -sil-verify-all -c -o /dev/null
 
 // This file is suppose to contain programs that are "correct" through emitting

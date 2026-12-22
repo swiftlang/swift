@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil -parse-as-library -module-name test %s > /dev/null
 // RUN: %target-swift-frontend -O -emit-sil -parse-as-library -module-name test %s | %FileCheck %s
 
 // REQUIRES: optimized_stdlib

@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend(mock-sdk: %clang-importer-sdk) -enable-sil-opaque-values -I %S/../ClangImporter/Inputs/custom-modules %s -emit-sil -g > /dev/null
 // RUN: %target-swift-frontend(mock-sdk: %clang-importer-sdk) -I %S/../ClangImporter/Inputs/custom-modules %s -emit-sil -g | %FileCheck %s
 
 // REQUIRES: objc_interop

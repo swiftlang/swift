@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -Onone %s > /dev/null
 // RUN: %target-swift-frontend -emit-sil -Onone %s | %FileCheck %s
 
 // This file contains test cases that shows that we can properly conditional

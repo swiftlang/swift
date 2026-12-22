@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all -closure-specialization %s > /dev/null
 // RUN: %target-sil-opt -enable-sil-verify-all -closure-specialization %s | %FileCheck %s
 
 // Check that end_borrows are inserted for a begin_borrow which is inside the cloned closure value

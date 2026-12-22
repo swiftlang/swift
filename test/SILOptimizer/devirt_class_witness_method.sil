@@ -1,7 +1,7 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %/s -devirtualizer -sil-combine -enable-library-evolution -save-optimization-record-path=%t.opt.yaml > /dev/null
 // RUN: %target-sil-opt -enable-sil-verify-all %/s -devirtualizer -sil-combine -enable-library-evolution -save-optimization-record-path=%t.opt.yaml | %FileCheck %s
 sil_stage canonical
 // RUN: %FileCheck -check-prefix=YAML -input-file=%t.opt.yaml %s
-
 import Builtin
 enum Error { case failed } // case-less would be uninhabited, so 'caller2' would need no try_apply
 protocol P {

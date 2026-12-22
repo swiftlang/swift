@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -primary-file %s -emit-sil -sil-inline-threshold 1000 -sil-verify-all > /dev/null
 // RUN: %target-swift-frontend -O -primary-file %s -emit-sil -sil-inline-threshold 1000 -sil-verify-all | %FileCheck %s
 
 // Make sure that we can dig all the way through the class hierarchy and

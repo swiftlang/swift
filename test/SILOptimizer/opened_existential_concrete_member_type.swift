@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-ir %s
 // RUN: %target-swift-frontend -emit-ir %s
 
 public protocol P1 {}

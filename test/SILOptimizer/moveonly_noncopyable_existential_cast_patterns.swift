@@ -1,3 +1,4 @@
+// RUN: not %target-swift-emit-sil -enable-sil-opaque-values %s -target %target-future-triple -sil-verify-all -verify
 // RUN: %target-swift-emit-sil %s -target %target-future-triple -sil-verify-all -verify
 
 // A cast pattern over a noncopyable existential consumes its subject directly

@@ -1,3 +1,4 @@
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values -O -wmo -sanitize=thread -cxx-interoperability-mode=default -swift-version 6 -I %S/Inputs %s > /dev/null
 // RUN: %target-swift-emit-sil -O -wmo -sanitize=thread -cxx-interoperability-mode=default -swift-version 6 -I %S/Inputs %s | %FileCheck %s
 // REQUIRES: OS=macosx
 

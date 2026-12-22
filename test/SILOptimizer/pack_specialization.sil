@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -module-name A -pack-specialization > /dev/null
 // RUN: %target-sil-opt %s -module-name A -pack-specialization | %FileCheck %s
 
 sil_stage canonical

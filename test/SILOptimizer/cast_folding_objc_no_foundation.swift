@@ -1,4 +1,5 @@
 
+// RUN: %target-swift-frontend(mock-sdk: %clang-importer-sdk) -enable-sil-opaque-values -module-name cast_folding_objc_no_foundation -O -Xllvm -sil-print-types -emit-sil %s > /dev/null
 // RUN: %target-swift-frontend(mock-sdk: %clang-importer-sdk) -module-name cast_folding_objc_no_foundation -O -Xllvm -sil-print-types -emit-sil %s | %FileCheck %s
 // REQUIRES: objc_interop
 

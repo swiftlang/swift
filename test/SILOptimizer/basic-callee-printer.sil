@@ -1,3 +1,5 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-debuginfo -enable-sil-verify-all %s -basic-callee-printer -o /dev/null > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-debuginfo -enable-sil-verify-all %s -wmo -basic-callee-printer -o /dev/null > /dev/null
 // RUN: %target-sil-opt -sil-print-debuginfo -enable-sil-verify-all %s -basic-callee-printer -o /dev/null | %FileCheck --check-prefix=CHECK --check-prefix=CHECK-NOWMO %s
 // RUN: %target-sil-opt -sil-print-debuginfo -enable-sil-verify-all %s -wmo -basic-callee-printer -o /dev/null | %FileCheck --check-prefix=CHECK --check-prefix=CHECK-WMO %s
 

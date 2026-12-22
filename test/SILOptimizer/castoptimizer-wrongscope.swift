@@ -1,5 +1,6 @@
 // REQUIRES: optimized_stdlib
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Xllvm -sil-print-types -emit-sil -o /dev/null %s -Xllvm -sil-print-types -Xllvm -sil-print-debuginfo -Onone -sil-verify-all -Xllvm -sil-print-types -Xllvm -sil-print-after=diagnostic-constant-propagation > /dev/null
 // RUN: %target-swift-frontend -Xllvm -sil-print-types -emit-sil -o /dev/null \
 // RUN:   %s -Xllvm -sil-print-types -Xllvm -sil-print-debuginfo -Onone -sil-verify-all \
 // RUN:   -Xllvm -sil-print-types -Xllvm -sil-print-after=diagnostic-constant-propagation \

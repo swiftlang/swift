@@ -1,5 +1,6 @@
 // rdar://133333278
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -verify %s
 // RUN: %target-swift-frontend -emit-sil -verify %s
 
 public final class List<Element> where Element: ~Copyable {

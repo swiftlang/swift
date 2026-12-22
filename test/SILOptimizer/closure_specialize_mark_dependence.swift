@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -O -emit-sil %s > /dev/null
 // RUN: %target-swift-frontend -parse-as-library -O -emit-sil %s | %FileCheck %s
 
 // A non-escaping closure capturing a ~Escapable value (here a MutableSpan) is wrapped in a

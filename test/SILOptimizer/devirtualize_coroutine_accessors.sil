@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -devirtualizer -enable-callee-allocated-coro-abi %s -enable-sil-verify-all -enable-experimental-feature CoroutineAccessors -enable-experimental-feature CoroutineFunctions > /dev/null
 // RUN: %target-sil-opt \
 // RUN:     -devirtualizer \
 // RUN:     -enable-callee-allocated-coro-abi\

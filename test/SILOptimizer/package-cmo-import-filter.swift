@@ -118,3 +118,9 @@ public struct PubStructForSPI {
     self.pubVarForSPI = arg
   }
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values %t/Utils.swiftmodule -I %t -sil-verify-all -o %t/Utils.sil
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -I %t -L %t %t/Client.swift -package-name Pkg -O -wmo -enable-library-evolution -lUtils -o %t/Client.sil
+// RUN: %target-swift-frontend -enable-sil-opaque-values %t/CoreA.swift -module-name=CoreA -package-name Pkg -parse-as-library -emit-module -emit-module-path %t/CoreA.swiftmodule -I%t -O -wmo -enable-library-evolution
+// RUN: %target-swift-frontend -enable-sil-opaque-values %t/CoreB.swift -module-name=CoreB -package-name Pkg -parse-as-library -emit-module -emit-module-path %t/CoreB.swiftmodule -I%t -O -wmo -enable-library-evolution
+// RUN: %target-swift-frontend -enable-sil-opaque-values %t/UI.swift -module-name=UI -package-name Pkg -parse-as-library -emit-module -experimental-spi-only-imports -emit-module-path %t/UI.swiftmodule -I %t -experimental-package-cmo -experimental-allow-non-resilient-access -O -wmo -enable-library-evolution -Rmodule-loading 2> %t/UI-result.txt
+// RUN: %target-sil-opt -enable-sil-opaque-values %t/UI.swiftmodule -I %t -sil-verify-all -o %t/UI.sil

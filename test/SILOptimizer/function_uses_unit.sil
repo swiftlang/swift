@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -wmo -test-function-uses %s -o /dev/null > /dev/null
 // RUN: %target-sil-opt -wmo -test-function-uses %s -o /dev/null | %FileCheck %s
 
 

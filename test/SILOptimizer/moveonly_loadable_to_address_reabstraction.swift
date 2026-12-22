@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -verify -enable-library-evolution %s
 // RUN: %target-swift-frontend -emit-sil -verify -enable-library-evolution %s
 
 // Verify that call sequences that require reabstracting a noncopyable value

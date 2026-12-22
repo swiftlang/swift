@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -Xllvm -sil-print-transform-blocks=false -module-name src %s > /dev/null
 // RUN: %target-swift-frontend -emit-sil -O -Xllvm -sil-print-transform-blocks=false -module-name src %s | %FileCheck %s
 
 @inline(never)

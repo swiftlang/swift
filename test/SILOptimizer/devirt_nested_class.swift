@@ -1,4 +1,5 @@
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name devirt_nested_class -emit-sil -O %s > /dev/null
 // RUN: %target-swift-frontend -module-name devirt_nested_class -emit-sil -O %s | %FileCheck %s
 
 fileprivate class Outer<T> {

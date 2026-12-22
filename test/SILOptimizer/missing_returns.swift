@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-sil -verify
 // RUN: %target-swift-frontend %s -emit-sil -verify
 
 // MARK: Relocated Test Cases

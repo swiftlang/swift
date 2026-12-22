@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -primary-file %s -parse-as-library -emit-sil -import-objc-header "%S/Inputs/verify_diagnostics_objc_header.h" -o /dev/null -verify -verify-additional-file "%S/Inputs/verify_diagnostics_objc_header.h" -sil-verify-all -module-name test
 // RUN: %target-swift-frontend -primary-file %s -parse-as-library -emit-sil \
 // RUN:   -import-objc-header "%S/Inputs/verify_diagnostics_objc_header.h" \
 // RUN:   -o /dev/null \

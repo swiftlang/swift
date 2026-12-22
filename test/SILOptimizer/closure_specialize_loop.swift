@@ -1,3 +1,4 @@
+// RUN: %{python} %S/../Inputs/timeout.py 20 %target-swift-frontend -enable-sil-opaque-values -O -parse-as-library %s -emit-sil > /dev/null
 // RUN: %{python} %S/../Inputs/timeout.py 20 %target-swift-frontend -O -parse-as-library %s -emit-sil | %FileCheck %s
 
 public func callit() {

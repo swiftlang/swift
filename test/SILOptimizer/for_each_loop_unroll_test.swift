@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Xllvm -sil-print-types -emit-sil -primary-file %s -sil-verify-all > /dev/null
 // RUN: %target-swift-frontend -Xllvm -sil-print-types -emit-sil -primary-file %s -sil-verify-all | %FileCheck %s
 
 // Tests for the ForEachLoopUnroll mandatory optimization pass that unrolls

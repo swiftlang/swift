@@ -1,3 +1,5 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -unavailable-decl-optimization=none -verify %s
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -unavailable-decl-optimization=complete -verify %s
 // RUN: %target-swift-frontend -emit-sil -unavailable-decl-optimization=none -verify %s
 // RUN: %target-swift-frontend -emit-sil -unavailable-decl-optimization=complete -verify %s
 

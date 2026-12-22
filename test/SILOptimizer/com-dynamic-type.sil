@@ -1,4 +1,7 @@
 // RUN: %empty-directory(%t)
+// RUN: %target-swift-frontend -enable-sil-opaque-values -enable-experimental-com-interop -module-name COM -emit-module-path %t/COM.swiftmodule %S/../Inputs/COM.swift
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-experimental-com-interop -I %t -enable-sil-verify-all -common-subexpression-elimination -dce %S/../Inputs/COMDynamicType.sil > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-experimental-com-interop -I %t -compute-side-effects %S/../Inputs/COMDynamicType.sil > /dev/null
 // RUN: %target-swift-frontend -enable-experimental-com-interop -module-name COM -emit-module-path %t/COM.swiftmodule %S/../Inputs/COM.swift
 // RUN: %target-sil-opt -enable-experimental-com-interop -I %t -enable-sil-verify-all -common-subexpression-elimination -dce %S/../Inputs/COMDynamicType.sil | %FileCheck %s
 // RUN: %target-sil-opt -enable-experimental-com-interop -I %t -compute-side-effects %S/../Inputs/COMDynamicType.sil | %FileCheck %s --check-prefix=EFFECTS

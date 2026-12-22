@@ -8,6 +8,8 @@
 // Both optimization levels are checked, because the fold happens in
 // classifyDynamicCast and so applies at -Onone too.
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Onone -Xllvm -sil-print-types -emit-sil %s -enable-experimental-feature Lifetimes > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -Xllvm -sil-print-types -emit-sil %s -enable-experimental-feature Lifetimes > /dev/null
 // RUN: %target-swift-frontend -Onone -Xllvm -sil-print-types -emit-sil %s -enable-experimental-feature Lifetimes | %FileCheck %s
 // RUN: %target-swift-frontend -O -Xllvm -sil-print-types -emit-sil %s -enable-experimental-feature Lifetimes | %FileCheck %s
 

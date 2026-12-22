@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -Xllvm -sil-print-types -emit-sil %s -enable-builtin-module -enable-experimental-feature RawLayout > /dev/null
 // RUN: %target-swift-frontend -O -Xllvm -sil-print-types -emit-sil %s -enable-builtin-module -enable-experimental-feature RawLayout | %FileCheck %s
 
 // REQUIRES: swift_feature_RawLayout

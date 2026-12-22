@@ -1,4 +1,5 @@
 // RUN: %empty-directory(%t)
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name main -emit-sil -o %t/output.sil %s -O -enable-noreturn-prediction -enable-throws-prediction -Xllvm --debug-only=cold-block-info 2> %t/debug.txt
 // RUN: %target-swift-frontend -module-name main -emit-sil -o %t/output.sil %s -O \
 // RUN:   -enable-noreturn-prediction \
 // RUN:   -enable-throws-prediction \

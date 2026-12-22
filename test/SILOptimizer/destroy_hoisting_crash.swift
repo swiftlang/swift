@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O %s -emit-sil -o /dev/null
 // RUN: %target-swift-frontend -O %s -emit-sil -o /dev/null
 
 public struct S {

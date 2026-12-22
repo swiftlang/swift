@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -test-runner -enable-experimental-feature CoroutineFunctions %s -o /dev/null > /dev/null
 // RUN: %target-sil-opt -test-runner -enable-experimental-feature CoroutineFunctions %s -o /dev/null 2>&1 | %FileCheck %s
 
 // REQUIRES: swift_feature_CoroutineFunctions

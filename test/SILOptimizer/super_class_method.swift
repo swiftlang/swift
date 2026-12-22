@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil  %s > /dev/null
 // RUN: %target-swift-frontend -emit-sil  %s | %FileCheck %s
 
 class Parent {

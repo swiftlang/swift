@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -simplification -simplify-instruction=unchecked_ownership_conversion > /dev/null
 // RUN: %target-sil-opt %s -simplification -simplify-instruction=unchecked_ownership_conversion | %FileCheck %s
 
 sil_stage canonical

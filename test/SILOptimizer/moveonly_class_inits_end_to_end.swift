@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name moveonly_class_inits_end_to_end %s -emit-sil -o - > /dev/null
 // RUN: %target-swift-frontend -module-name moveonly_class_inits_end_to_end %s -emit-sil -o - | %FileCheck %s
 // RUN: %target-swift-frontend %s -O -emit-sil -sil-verify-all > /dev/null
 

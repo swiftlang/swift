@@ -1,3 +1,5 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -enable-lifetime-resolution -sil-verify-all -verify -verify-additional-prefix lr- %s
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -disable-lifetime-resolution -verify -verify-additional-prefix di- %s
 // RUN: %target-swift-frontend -emit-sil -enable-lifetime-resolution -sil-verify-all -verify -verify-additional-prefix lr- %s
 // RUN: %target-swift-frontend -emit-sil -disable-lifetime-resolution -verify -verify-additional-prefix di- %s
 

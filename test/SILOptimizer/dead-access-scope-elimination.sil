@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -dead-access-scope-elimination > /dev/null
 // RUN: %target-sil-opt %s -dead-access-scope-elimination | %FileCheck %s
 
 sil_stage canonical

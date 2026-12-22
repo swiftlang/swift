@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -O -emit-sil -verify %s -target %target-swift-6.0-abi-triple
 // RUN: %target-swift-frontend -parse-as-library -O -emit-sil -verify %s -target %target-swift-6.0-abi-triple
 
 extension List {

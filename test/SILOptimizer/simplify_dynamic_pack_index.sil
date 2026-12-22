@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -onone-simplification -simplify-instruction=dynamic_pack_index > /dev/null
 // RUN: %target-sil-opt -enable-sil-verify-all %s -onone-simplification -simplify-instruction=dynamic_pack_index | %FileCheck %s
 
 sil_stage canonical

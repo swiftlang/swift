@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -verify %s -enable-experimental-feature BuiltinModule -sil-verify-all
 // RUN: %target-swift-frontend                                      \
 // RUN:     -emit-sil -verify                                       \
 // RUN:     %s                                                      \

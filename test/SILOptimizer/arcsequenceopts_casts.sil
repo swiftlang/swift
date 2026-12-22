@@ -1,3 +1,5 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -module-name Swift -enable-sil-verify-all -arc-sequence-opts -enable-loop-arc=0 %s > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -module-name Swift -enable-sil-verify-all -arc-sequence-opts -enable-loop-arc=1 %s > /dev/null
 // RUN: %target-sil-opt -module-name Swift -enable-sil-verify-all -arc-sequence-opts -enable-loop-arc=0 %s | %FileCheck %s
 // RUN: %target-sil-opt -module-name Swift -enable-sil-verify-all -arc-sequence-opts -enable-loop-arc=1 %s | %FileCheck %s
 

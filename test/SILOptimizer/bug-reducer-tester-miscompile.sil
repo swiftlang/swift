@@ -15,6 +15,11 @@
 // We use a driver file to ensure that we are not dependent on how main/start
 // are setup on our platform. The c function interface that we use is very
 // standard, so we should be ok to rely on it. Lets compile it.
+// RUN: %target-swift-frontend -enable-sil-opaque-values -c %S/Inputs/bug-reducer-tester-miscompile-driver.swift -o %t/main.o
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -emit-sib -o %t/good.sib -module-name main
+// RUN: %target-swift-frontend -enable-sil-opaque-values -c %t/good.sib -o %t/good.o -module-name main
+// RUN: %target-sil-opt -enable-sil-opaque-values -bug-reducer-tester %s -bug-reducer-tester-failure-kind=miscompile -bug-reducer-tester-target-func='target_func' -emit-sib -o %t/miscompile.sib -module-name main
+// RUN: %target-swift-frontend -enable-sil-opaque-values -c %t/miscompile.sib -o %t/miscompile.o -module-name main
 // RUN: %target-swift-frontend -c %S/Inputs/bug-reducer-tester-miscompile-driver.swift -o %t/main.o
 
 // Now test the base case. We emit a sib file/etc to make sure all of the

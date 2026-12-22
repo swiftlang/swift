@@ -1,4 +1,5 @@
 // RUN: %empty-directory(%t)
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -inline -print-shortest-path-info 2>%t/log >/dev/null
 // RUN: %target-sil-opt %s -inline -print-shortest-path-info 2>%t/log >/dev/null
 // RUN: %FileCheck %s <%t/log
 // REQUIRES: asserts

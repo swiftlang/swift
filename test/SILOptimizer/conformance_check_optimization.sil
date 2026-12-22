@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -wmo %s -conformance-check-optimization > /dev/null
 // RUN: %target-sil-opt -wmo %s -conformance-check-optimization | %FileCheck %s
 
 sil_stage canonical

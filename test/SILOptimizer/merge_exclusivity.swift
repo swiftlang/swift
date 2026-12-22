@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -enforce-exclusivity=checked -Xllvm -sil-print-types -emit-sil  -primary-file %s > /dev/null
 // RUN: %target-swift-frontend -O -enforce-exclusivity=checked -Xllvm -sil-print-types -emit-sil  -primary-file %s | %FileCheck %s --check-prefix=TESTSIL
 // REQUIRES: optimized_stdlib,asserts
 // REQUIRES: swift_stdlib_no_asserts

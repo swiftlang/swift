@@ -1,6 +1,10 @@
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-module -O -wmo -enable-default-cmo -parse-as-library %t/Lib.swift -emit-module-path=%t/Lib.swiftmodule -module-name=Lib
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -sil-verify-all %t/Client.swift -I%t > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-module -O -wmo -cross-module-optimization -parse-as-library %t/Lib.swift -emit-module-path=%t/Lib.swiftmodule -module-name=Lib
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -sil-verify-all %t/Client.swift -I%t > /dev/null
 // RUN: %target-swift-frontend -emit-module -O -wmo -enable-default-cmo -parse-as-library %t/Lib.swift -emit-module-path=%t/Lib.swiftmodule -module-name=Lib
 // RUN: %target-swift-frontend -emit-sil -O -sil-verify-all %t/Client.swift -I%t | %FileCheck %s
 

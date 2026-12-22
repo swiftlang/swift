@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -test-runner -sil-infinite-jump-threading-budget %s > /dev/null
 // RUN: %target-sil-opt -test-runner -sil-infinite-jump-threading-budget %s 2>&1 | %FileCheck %s
 
 import Builtin

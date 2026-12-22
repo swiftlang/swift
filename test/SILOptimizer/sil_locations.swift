@@ -1,5 +1,5 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -primary-file %s -emit-sil -emit-verbose-sil > /dev/null
 // RUN: %target-swift-frontend -primary-file %s -emit-sil -emit-verbose-sil | %FileCheck %s
-
 func searchForMe(_ x: Float) -> Float {
   return x
 }
