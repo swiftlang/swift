@@ -1744,6 +1744,11 @@ bool isFormallyThrownIndirectly(TypeConverter &TC,
 static bool isClangTypeMoreIndirectThanSubstType(TypeConverter &TC,
                                                  const clang::Type *clangTy,
                                                  CanType substTy) {
+  // A `Ref` of a cell is the reference or pointer itself.
+  bool isConstCell;
+  if (importer::getCellReferent(substTy, isConstCell))
+    return false;
+
   // A const pointer argument might have been imported as
   // UnsafePointer, COpaquePointer, or a CF foreign class.
   // (An ObjC class type wouldn't be const-qualified.)
@@ -2195,6 +2200,17 @@ private:
         Foreign.self.isInstance() &&
         formalParamIndex == (int)Foreign.self.getSelfIndex() &&
         !substType->hasReferenceSemantics();
+
+    // A `Ref` of a cell that spells a reference, a pointer or `this` is
+    // passed directly and borrowed from the caller, which keeps it from
+    // escaping.
+    bool isConstCell;
+    if (importer::getCellReferent(substType, isConstCell)) {
+      if (ownership == ValueOwnership::Default &&
+          (origType.isClangType() || isCxxMethodSelf))
+        ownership = ValueOwnership::Shared;
+      isCxxMethodSelf = false;
+    }
 
     ParameterConvention convention;
     if (ownership == ValueOwnership::InOut) {
@@ -2979,15 +2995,6 @@ static CanSILFunctionType getSILFunctionType(
     auto origErrorType = optPair->first;
     auto errorType = optPair->second;
 
-    // If the abstraction pattern asks for an existential error, that becomes
-    // the return type of the abstracted function. Any concrete error type
-    // thrown by the concrete function will be type erased.
-    if (!origErrorType.isTypeParameterOrOpaqueArchetype()
-        && !origErrorType.isTuple()
-        && origErrorType.getType()->isExistentialType()) {
-      errorType = origErrorType.getType();
-    }
-    
     auto &errorTLConv = TC.getTypeLowering(origErrorType, errorType,
                                            TypeExpansionContext::minimal());
 
@@ -4219,8 +4226,16 @@ public:
     if (tl.isTrivial())
       return getTrivialResultConvention(tl, Method);
 
-    // Otherwise, the return type had better be a retainable object pointer.
     auto resultType = Method->getReturnType();
+
+    // A non-retainable, non-CF record imports as a directly-returned
+    // loadable value; take ownership of it.
+    if (!resultType->isObjCRetainableType() &&
+        !isPointerImportedAsClass(tl, resultType) &&
+        isOwnedRecordResult(resultType, OwnedRecordPolicy::AnyRecord))
+      return ResultConvention::Owned;
+
+    // Otherwise, the return type had better be a retainable object pointer.
     assert(resultType->isObjCRetainableType() ||
            isPointerImportedAsClass(tl, resultType));
 
@@ -4589,11 +4604,13 @@ static CanSILFunctionType getSILFunctionTypeForAbstractCFunction(
                             constant, std::nullopt, ProtocolConformanceRef());
 }
 
-/// If \p decl is a `@cxx @implementation` function that implements a C++
-/// method, return that method.
-static const clang::CXXMethodDecl *
-getImplementedCXXMethod(const ValueDecl *decl) {
-  if (!decl->getAttrs().hasAttribute<CxxDeclAttr>())
+/// If \p decl is a `@c` or `@cxx` `@implementation` function, return the C or
+/// C++ function or method it implements.
+static const clang::FunctionDecl *
+getImplementedClangFunction(const ValueDecl *decl) {
+  const auto *cdeclAttr = decl->getAttrs().getAttribute<CDeclAttr>();
+  if (!decl->getAttrs().hasAttribute<CxxDeclAttr>() &&
+      !(cdeclAttr && !cdeclAttr->Underscored))
     return nullptr;
   const Decl *interface = decl->getImplementedObjCDecl();
   if (!interface)
@@ -4603,7 +4620,42 @@ getImplementedCXXMethod(const ValueDecl *decl) {
                                    .getClangModuleLoader()
                                    ->getOriginalForVirtualThunk(thunk))
       interface = original;
-  return dyn_cast_or_null<clang::CXXMethodDecl>(interface->getClangDecl());
+  return dyn_cast_or_null<clang::FunctionDecl>(interface->getClangDecl());
+}
+
+/// If \p decl is a `@cxx @implementation` function that implements a C++
+/// method, return that method.
+static const clang::CXXMethodDecl *
+getImplementedCXXMethod(const ValueDecl *decl) {
+  return dyn_cast_or_null<clang::CXXMethodDecl>(
+      getImplementedClangFunction(decl));
+}
+
+/// Find the imported Objective-C method that Objective-C callers of \p fn
+/// call: Objective-C dispatches by selector, so this is a method of the same
+/// selector declared by its class or a superclass (implemented with
+/// `@objc @implementation` or overridden), or by an imported protocol.
+static const clang::ObjCMethodDecl *
+findObjCMethodBySelector(AbstractFunctionDecl *fn) {
+  auto *classDecl = fn->getDeclContext()->getSelfClassDecl();
+  if (!classDecl || !fn->isObjC())
+    return nullptr;
+  auto find = [&](NominalTypeDecl *nominal) -> const clang::ObjCMethodDecl * {
+    for (auto *decl : nominal->lookupDirect(fn->getObjCSelector(),
+                                            fn->isObjCInstanceMethod()))
+      if (auto *method =
+              dyn_cast_or_null<clang::ObjCMethodDecl>(decl->getClangDecl()))
+        return method;
+    return nullptr;
+  };
+  for (auto *cls = classDecl; cls; cls = cls->getSuperclassDecl())
+    if (auto *method = find(cls))
+      return method;
+  for (auto *proto : classDecl->getAllProtocols())
+    if (proto->hasClangNode())
+      if (auto *method = find(proto))
+        return method;
+  return nullptr;
 }
 
 /// Try to find a clang method declaration for the given function.
@@ -4613,7 +4665,8 @@ static const clang::Decl *findClangMethod(ValueDecl *method) {
       return decl;
 
     if (auto overridden = methodFn->getOverriddenDecl())
-      return findClangMethod(overridden);
+      if (auto *decl = findClangMethod(overridden))
+        return decl;
 
     if (auto *implementedDecl = method->getImplementedObjCDecl())
       if (auto *implementedFunction = implementedDecl->getClangDecl())
@@ -4624,6 +4677,9 @@ static const clang::Decl *findClangMethod(ValueDecl *method) {
     if (auto *decl = constructor->getClangDecl())
       return decl;
   }
+
+  if (auto *fn = dyn_cast<AbstractFunctionDecl>(method))
+    return findObjCMethodBySelector(fn);
 
   return nullptr;
 }
@@ -5554,6 +5610,17 @@ getAbstractionPatternForConstant(TypeConverter &converter, ASTContext &ctx,
           fnType, cxxMethod, bridgedFn->getImportAsMemberStatus());
     }
 
+    // So is a `@c` or `@cxx` implementation of a function or namespace
+    // member.
+    if (const auto *function = getImplementedClangFunction(bridgedFn)) {
+      if (numParameterLists == 1)
+        return AbstractionPattern(fnType, function->getType().getTypePtr());
+      if (const auto *interface = dyn_cast_or_null<AbstractFunctionDecl>(
+              bridgedFn->getImplementedObjCDecl()))
+        return AbstractionPattern::getCurriedCFunctionAsMethod(fnType,
+                                                               interface);
+    }
+
     // If this function only has a C entrypoint, create a Clang type to
     // use when referencing it.
     if (bridgedFn->hasOnlyCEntryPoint()) {
@@ -5703,6 +5770,11 @@ TypeConverter::getLoweredFormalTypes(SILDeclRef constant,
   // Replace the type in the abstraction pattern with the curried type.
   bridgingFnPattern.rewriteType(genericSig, curried);
 
+  // If this is a C++ constructor, the metatype "self" parameter is dropped
+  // below.
+  bool isCxxConstructor = isa_and_nonnull<clang::CXXConstructorDecl>(
+      constant.getDecl()->getClangDecl());
+
   // Build the uncurried function type.
   if (innerExtInfo.isThrowing())
     extInfo = extInfo.withThrows(true, innerExtInfo.getThrownError());
@@ -5714,10 +5786,14 @@ TypeConverter::getLoweredFormalTypes(SILDeclRef constant,
            "We only support uncurrying function types where at most one of the "
            "inner and outer type has lifetime dependencies.");
 
-    auto uncurriedLifetimes = LifetimeDependenceInfo::uncurry(
-        Context, innerExtInfo.getLifetimeDependencies(),
-        /* numInnerParams */ inner.getParams().size(),
-        /* numOuterParams */ curried.getParams().size());
+    // A C++ constructor's dependencies don't index its dropped metatype 'self'.
+    auto uncurriedLifetimes =
+        isCxxConstructor
+            ? innerExtInfo.getLifetimeDependencies()
+            : LifetimeDependenceInfo::uncurry(
+                  Context, innerExtInfo.getLifetimeDependencies(),
+                  /* numInnerParams */ inner.getParams().size(),
+                  /* numOuterParams */ curried.getParams().size());
     extInfo = extInfo.withLifetimeDependencies(uncurriedLifetimes);
   }
   if (innerExtInfo.isCoroutine())
@@ -5734,8 +5810,7 @@ TypeConverter::getLoweredFormalTypes(SILDeclRef constant,
 
   // If this is a C++ constructor, don't add the metatype "self" parameter
   // because we'll never use it and it will cause problems in IRGen.
-  if (isa_and_nonnull<clang::CXXConstructorDecl>(
-          constant.getDecl()->getClangDecl())) {
+  if (isCxxConstructor) {
     // But, make sure it is actually a metatype that we're not adding. If
     // changes to the self parameter are made in the future, this logic may
     // need to be updated.

@@ -18,6 +18,8 @@ using namespace swift;
 
 void DWARFImporterDelegate::anchor() {}
 
+namespace {
+
 /// Represents a Clang module that was "imported" from debug info. Since all the
 /// loading of types is done on demand, this class is effectively empty.
 class DWARFModuleUnit final : public LoadedFile {
@@ -72,10 +74,10 @@ public:
                      ModuleDecl::ImportFilter filter) const override {}
 
   virtual void getImportedModulesForLookup(
-      SmallVectorImpl<ImportedModule> &imports) const override {};
+      SmallVectorImpl<ImportedModule> &imports) const override {}
 
   virtual void collectLinkLibraries(
-      ModuleDecl::LinkLibraryCallback callback) const override {};
+      ModuleDecl::LinkLibraryCallback callback) const override {}
 
   Identifier
   getDiscriminatorForPrivateDecl(const Decl *D) const override {
@@ -99,6 +101,8 @@ public:
     return isa<FileUnit>(DC) && classof(cast<FileUnit>(DC));
   }
 };
+
+} // end anonymous namespace
 
 static_assert(IsTriviallyDestructible<DWARFModuleUnit>::value,
               "DWARFModuleUnits are BumpPtrAllocated; the d'tor is not called");

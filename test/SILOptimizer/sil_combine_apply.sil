@@ -1256,6 +1256,48 @@ bb0(%0 : $Klass, %1 : $Int):
   return %8 : $()
 }
 
+sil @atMostOnceClosureFun : $@convention(thin) (Int) -> Int
+sil @atMostOnceResultThunk : $@convention(thin) (@owned @noescape @callable(once) @callee_owned () -> Int) -> @out Int
+
+// The thunk, which its call consumes, is released through a
+// convert_escape_to_noescape on the other path. The call is combined, and the
+// thunk's capture is released on that path instead.
+//
+// CHECK-LABEL: sil @combine_consumed_closure_released_through_noescape_conversion :
+// CHECK:         [[NOESCAPE:%.*]] = convert_escape_to_noescape
+// CHECK-NOT:     partial_apply
+// CHECK:         [[THUNK:%.*]] = function_ref @atMostOnceResultThunk
+// CHECK-NOT:     partial_apply
+// CHECK:       bb1:
+// CHECK:         apply [[THUNK]]({{%.*}}, [[NOESCAPE]])
+// CHECK:       bb2:
+// CHECK-NEXT:    strong_release [[NOESCAPE]]
+// CHECK:       } // end sil function 'combine_consumed_closure_released_through_noescape_conversion'
+sil @combine_consumed_closure_released_through_noescape_conversion : $@convention(thin) (Int, Builtin.Int1) -> () {
+bb0(%0 : $Int, %1 : $Builtin.Int1):
+  %2 = function_ref @atMostOnceClosureFun : $@convention(thin) (Int) -> Int
+  %3 = partial_apply [called_at_most_once] %2(%0) : $@convention(thin) (Int) -> Int
+  %4 = convert_escape_to_noescape %3 : $@callable(once) @callee_owned () -> Int to $@noescape @callable(once) @callee_owned () -> Int
+  %5 = function_ref @atMostOnceResultThunk : $@convention(thin) (@owned @noescape @callable(once) @callee_owned () -> Int) -> @out Int
+  %6 = partial_apply [called_at_most_once] %5(%4) : $@convention(thin) (@owned @noescape @callable(once) @callee_owned () -> Int) -> @out Int
+  cond_br %1, bb1, bb2
+
+bb1:
+  %8 = alloc_stack $Int
+  %9 = apply %6(%8) : $@callable(once) @callee_owned () -> @out Int
+  dealloc_stack %8 : $*Int
+  br bb3
+
+bb2:
+  %12 = convert_escape_to_noescape %6 : $@callable(once) @callee_owned () -> @out Int to $@noescape @callable(once) @callee_owned () -> @out Int
+  strong_release %12 : $@noescape @callable(once) @callee_owned () -> @out Int
+  br bb3
+
+bb3:
+  %15 = tuple ()
+  return %15 : $()
+}
+
 sil @callOnceBorrowedKlassCapture : $@convention(thin) (Int, @guaranteed Klass) -> ()
 
 // The context of an exactly-once closure borrows a capture that the closure

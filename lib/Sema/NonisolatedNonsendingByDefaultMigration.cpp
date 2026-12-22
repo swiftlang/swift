@@ -86,7 +86,7 @@ void NonisolatedNonsendingByDefaultMigrationTarget::diagnose() const {
   ClosureExpr *closure = nullptr;
   FunctionTypeRepr *functionRepr = nullptr;
 
-  if ((decl = node.dyn_cast<ValueDecl *>())) {
+  if ((decl = dyn_cast<ValueDecl *>(node))) {
     // Diagnose only explicit nodes.
     if (decl->isImplicit()) {
       return;
@@ -121,7 +121,7 @@ void NonisolatedNonsendingByDefaultMigrationTarget::diagnose() const {
         return;
       }
     }
-  } else if (auto *anyClosure = node.dyn_cast<AbstractClosureExpr *>()) {
+  } else if (auto *anyClosure = dyn_cast<AbstractClosureExpr *>(node)) {
     // Diagnose only explicit nodes.
     if (anyClosure->isImplicit()) {
       return;

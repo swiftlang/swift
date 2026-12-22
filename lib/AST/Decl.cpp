@@ -28,6 +28,7 @@
 #include "swift/AST/PlatformKindUtils.h"
 #include "swift/AST/AvailabilityQuery.h"
 #include "swift/AST/CaptureInfo.h"
+#include "swift/AST/CArrayProjection.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/DeclExportabilityVisitor.h"
 #include "swift/AST/DiagnosticEngine.h"
@@ -509,7 +510,7 @@ void Decl::visitAuxiliaryDecls(AuxiliaryDeclCallback callback,
     if (auto *tlcd = dyn_cast<TopLevelCodeDecl>(thisDecl)) {
       if (auto body = tlcd->getBody()) {
         if (body->getNumElements() == 1) {
-          if (auto expr = body->getFirstElement().dyn_cast<Expr *>()) {
+          if (auto expr = dyn_cast<Expr *>(body->getFirstElement())) {
             if (auto expansion = dyn_cast<MacroExpansionExpr>(expr)) {
               if (auto substitute = expansion->getSubstituteDecl())
                 thisDecl = substitute;
@@ -945,7 +946,7 @@ void Decl::forEachDeclToHoist(llvm::function_ref<void(Decl *)> callback) const {
     auto *TLCD = cast<TopLevelCodeDecl>(this);
     if (TLCD->getBody()) {
       for (auto node : TLCD->getBody()->getElements())
-        if (auto *d = node.dyn_cast<Decl *>())
+        if (auto *d = dyn_cast<Decl *>(node))
           d->forEachDeclToHoist(callback);
     }
     break;
@@ -1301,7 +1302,7 @@ Decl *Decl::getMacroExpansionOriginatingDecl() const {
   auto *sf = getModuleContext()->getSourceFileContainingLocation(loc);
   if (!sf || sf->Kind != SourceFileKind::MacroExpansion)
     return nullptr;
-  return sf->getMacroExpansion().dyn_cast<Decl *>();
+  return dyn_cast<Decl *>(sf->getMacroExpansion());
 }
 
 bool Decl::isInMacroExpansionFromClangHeader() const {
@@ -1960,6 +1961,21 @@ bool Decl::isAlwaysWeakImported() const {
   if (isUnavailable())
     return true;
 
+  // A declaration that is introduced in a dynamic custom availability domain
+  // may be missing at runtime, regardless of how the client is deployed, since
+  // custom domains don't have deployment targets. This matches how Clang weak
+  // imports declarations in dynamic domains.
+  // FIXME: [availability] Compare with a deployment target for the domain.
+  auto &ctx = getASTContext();
+  if (hasAnyMatchingActiveAvailableAttr([&](SemanticAvailableAttr attr) {
+        auto *customDomain = attr.getDomain().getCustomDomain();
+        return customDomain &&
+               customDomain->getKind() ==
+                   CustomAvailabilityDomain::Kind::Dynamic &&
+               attr.getIntroducedDomainAndRange(ctx);
+      }))
+    return true;
+
   if (auto *accessor = dyn_cast<AccessorDecl>(this))
     return accessor->getStorage()->isAlwaysWeakImported();
 
@@ -2352,7 +2368,7 @@ InheritedTypes::InheritedTypes(const ExtensionDecl *extensionDecl)
 InheritedTypes::InheritedTypes(
     llvm::PointerUnion<const TypeDecl *, const ExtensionDecl *> decl)
     : Decl(decl) {
-  if (auto *typeDecl = decl.dyn_cast<const TypeDecl *>()) {
+  if (auto *typeDecl = dyn_cast<const TypeDecl *>(decl)) {
     Entries = typeDecl->Inherited;
   } else {
     Entries = cast<const ExtensionDecl *>(decl)->Inherited;
@@ -2373,7 +2389,7 @@ InheritedTypes::InheritedTypes(const class Decl *decl) {
 }
 
 ASTContext &InheritedTypes::getASTContext() const {
-  if (auto typeDecl = Decl.dyn_cast<const TypeDecl *>()) {
+  if (auto typeDecl = dyn_cast<const TypeDecl *>(Decl)) {
     return typeDecl->getASTContext();
   } else {
     return cast<const ExtensionDecl *>(Decl)->getASTContext();
@@ -2385,7 +2401,7 @@ SourceLoc InheritedTypes::getColonLoc() const {
     return SourceLoc();
 
   SourceLoc precedingTok;
-  if (auto typeDecl = Decl.dyn_cast<const TypeDecl *>()) {
+  if (auto typeDecl = dyn_cast<const TypeDecl *>(Decl)) {
     precedingTok = typeDecl->getNameLoc();
   } else {
     auto *ext = cast<const ExtensionDecl *>(Decl);
@@ -2960,15 +2976,17 @@ std::optional<StringRef> Decl::getSection() const {
                            SectionForDeclRequest{this}, std::nullopt);
 }
 
-bool ValueDecl::hasNonUniqueDefinition() const {
+/// Determine whether code with the given code generation model, from the
+/// given module, has no unique definition, so that every module that uses it
+/// emits its own copy.
+static bool hasNonUniqueDefinition(CodeGenerationModel model,
+                                   const ModuleDecl *module) {
   // This only forces the issue in embedded Swift.
-  if (!getASTContext().LangOpts.hasFeature(Feature::Embedded))
+  auto &ctx = module->getASTContext();
+  if (!ctx.LangOpts.hasFeature(Feature::Embedded))
     return false;
 
-  auto *module = getModuleContext();
-  auto &ctx = module->getASTContext();
-
-  switch (getEffectiveCodeGenerationModel()) {
+  switch (model) {
   case CodeGenerationModel::Implementation:
     // When deferring all code generation, declarations are emitted as late
     // as possible, so they must have non-unique definitions.
@@ -2983,6 +3001,16 @@ bool ValueDecl::hasNonUniqueDefinition() const {
     return false;
   }
   llvm_unreachable("covered switch");
+}
+
+bool ValueDecl::hasNonUniqueDefinition() const {
+  return ::hasNonUniqueDefinition(getEffectiveCodeGenerationModel(),
+                                  getModuleContext());
+}
+
+bool DeclContext::hasNonUniqueCode() const {
+  return ::hasNonUniqueDefinition(getCodeGenerationModelOfCode(),
+                                  getParentModule());
 }
 
 PatternBindingDecl::PatternBindingDecl(SourceLoc StaticLoc,
@@ -5243,9 +5271,8 @@ void ValueDecl::setIsObjC(bool value) {
 }
 
 Identifier ExtensionDecl::getObjCCategoryName() const {
-  auto abiRole = ABIRoleInfo(this);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return abiRole.getCounterpart()->getObjCCategoryName();
+  if (auto *api = ABIRoleInfo(this).getAPICounterpart())
+    return api->getObjCCategoryName();
 
   // If there's an @objc attribute, it's authoritative. (ClangImporter
   // attaches one automatically.)
@@ -5507,9 +5534,8 @@ StringRef ValueDecl::getCDeclName() const {
       return importer::getCxxOperatorName(clangDecl->getOverloadedOperator());
   }
 
-  auto abiRole = ABIRoleInfo(this);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return abiRole.getCounterpart()->getCDeclName();
+  if (auto *api = ABIRoleInfo(this).getAPICounterpart())
+    return api->getCDeclName();
 
   // Handle explicit @c/@_cdecl and @cxx attributes. Both store an optional
   // explicit name and fall back to the base identifier when it is empty.
@@ -5572,9 +5598,8 @@ ValueDecl::getObjCRuntimeName(bool skipIsObjCResolution) const {
 
 std::optional<ObjCSelector>
 Decl::getExplicitObjCName(bool allowInvalid) const {
-  auto abiRole = ABIRoleInfo(this);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return abiRole.getCounterpart()->getExplicitObjCName();
+  if (auto *api = ABIRoleInfo(this).getAPICounterpart())
+    return api->getExplicitObjCName();
 
   auto objcAttr = getAttrs().getAttribute<ObjCAttr>(allowInvalid);
   if (objcAttr && !objcAttr->isNameImplicit())
@@ -5824,9 +5849,8 @@ bool ValueDecl::isUsableFromInline() const {
   assert(getFormalAccess() < AccessLevel::Public);
 
   // ABI decls share the access level of their API decl.
-  auto abiRole = ABIRoleInfo(this);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return abiRole.getCounterpart()->isUsableFromInline();
+  if (auto *api = ABIRoleInfo(this).getAPICounterpart())
+    return api->isUsableFromInline();
 
   if (getAttrs().hasAttribute<UsableFromInlineAttr>() ||
       isAlwaysEmittedIntoClient() ||
@@ -6290,9 +6314,8 @@ static bool checkAccessUsingAccessScopes(const DeclContext *useDC,
 static bool
 isObjCMemberImplementation(const ValueDecl *VD,
                            llvm::function_ref<AccessLevel()> getAccessLevel) {
-  auto abiRole = ABIRoleInfo(VD);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return isObjCMemberImplementation(abiRole.getCounterpart(), getAccessLevel);
+  if (auto *api = ABIRoleInfo(VD).getAPICounterpart())
+    return isObjCMemberImplementation(api, getAccessLevel);
 
   if (auto ED = dyn_cast<ExtensionDecl>(VD->getDeclContext()))
     if (ED->isObjCImplementation() && !isa<TypeDecl>(VD)) {
@@ -7957,9 +7980,8 @@ static StringRef mangleObjCRuntimeName(const NominalTypeDecl *nominal,
 
 StringRef ClassDecl::getObjCRuntimeName(
                        llvm::SmallVectorImpl<char> &buffer) const {
-   auto abiRole = ABIRoleInfo(this);
-   if (!abiRole.providesAPI() && abiRole.getCounterpart())
-     return abiRole.getCounterpart()->getObjCRuntimeName(buffer);
+  if (auto *api = ABIRoleInfo(this).getAPICounterpart())
+    return api->getObjCRuntimeName(buffer);
 
   // If there is a Clang declaration, use it's runtime name.
   if (auto objcClass
@@ -8520,9 +8542,8 @@ ProtocolDecl::getPrimaryAssociatedTypes() const {
 
 StringRef ProtocolDecl::getObjCRuntimeName(
                           llvm::SmallVectorImpl<char> &buffer) const {
-   auto abiRole = ABIRoleInfo(this);
-   if (!abiRole.providesAPI() && abiRole.getCounterpart())
-     return abiRole.getCounterpart()->getObjCRuntimeName(buffer);
+  if (auto *api = ABIRoleInfo(this).getAPICounterpart())
+    return api->getObjCRuntimeName(buffer);
 
   // If there is an 'objc' attribute with a name, use that name.
   if (auto objc = getAttrs().getAttribute<ObjCAttr>()) {
@@ -9010,9 +9031,8 @@ getNameFromObjcAttribute(const ObjCAttr *attr, DeclName preferredName) {
 
 ObjCSelector
 AbstractStorageDecl::getObjCGetterSelector(Identifier preferredName) const {
-   auto abiRole = ABIRoleInfo(this);
-   if (!abiRole.providesAPI() && abiRole.getCounterpart())
-     return abiRole.getCounterpart()->getObjCGetterSelector(preferredName);
+  if (auto *api = ABIRoleInfo(this).getAPICounterpart())
+    return api->getObjCGetterSelector(preferredName);
 
   // If the getter has an @objc attribute with a name, use that.
   if (auto getter = getAccessor(AccessorKind::Get)) {
@@ -9044,9 +9064,8 @@ AbstractStorageDecl::getObjCGetterSelector(Identifier preferredName) const {
 
 ObjCSelector
 AbstractStorageDecl::getObjCSetterSelector(Identifier preferredName) const {
-   auto abiRole = ABIRoleInfo(this);
-   if (!abiRole.providesAPI() && abiRole.getCounterpart())
-     return abiRole.getCounterpart()->getObjCSetterSelector(preferredName);
+  if (auto *api = ABIRoleInfo(this).getAPICounterpart())
+    return api->getObjCSetterSelector(preferredName);
 
   // If the setter has an @objc attribute with a name, use that.
   auto setter = getAccessor(AccessorKind::Set);
@@ -10094,9 +10113,8 @@ Type VarDecl::getPropertyWrapperInitValueInterfaceType() const {
 }
 
 Identifier VarDecl::getObjCPropertyName() const {
-   auto abiRole = ABIRoleInfo(this);
-   if (!abiRole.providesAPI() && abiRole.getCounterpart())
-     return abiRole.getCounterpart()->getObjCPropertyName();
+  if (auto *api = ABIRoleInfo(this).getAPICounterpart())
+    return api->getObjCPropertyName();
 
   if (auto attr = getAttrs().getAttribute<ObjCAttr>()) {
     if (auto name = attr->getName())
@@ -10678,7 +10696,7 @@ void ParamDecl::setDefaultExpr(Expr *E) {
     assert(defaultInfo->DefaultArg.isNull() ||
            isa<Expr *>(defaultInfo->DefaultArg));
 
-    auto *const oldE = defaultInfo->DefaultArg.dyn_cast<Expr *>();
+    auto *const oldE = dyn_cast_if_present<Expr *>(defaultInfo->DefaultArg);
     assert((bool)E == (bool)oldE && "Overwrite of non-null default with null");
     assert((!oldE || !oldE->getType() || (bool)E->getType()) &&
            "Overwrite of type-checked default with non-type-checked default");
@@ -11308,45 +11326,6 @@ Type AbstractFunctionDecl::getMethodInterfaceType() const {
   return Ty->castTo<AnyFunctionType>()->getResult();
 }
 
-// These helpers are copied from ImporterImpl.h.
-// FIXME: Refactor C array helpers (these might become Decl methods)
-template <typename DeclTy>
-static DeclTy *getDeclForCounterpartCArrayProjection(const DeclTy *decl) {
-  if (!decl)
-    return nullptr;
-  auto *attr = decl->getAttrs().template getAttribute<CArrayProjectionAttr>();
-  if (!attr || !attr->getCounterpart())
-    return nullptr;
-
-  return dyn_cast_or_null<DeclTy>(attr->getCounterpart());
-}
-
-template <typename DeclTy>
-static DeclTy *getDeclForCArrayProjection(DeclTy *decl,
-                                          CArrayProjection projection) {
-  if (!decl)
-    return nullptr;
-  auto *attr = decl->getAttrs().template getAttribute<CArrayProjectionAttr>();
-  if (!attr || attr->getProjection() == projection)
-    return decl;
-
-  auto *counterpart = getDeclForCounterpartCArrayProjection(decl);
-  if (!counterpart)
-    return nullptr;
-  auto *counterpartAttr =
-      counterpart->getAttrs().template getAttribute<CArrayProjectionAttr>();
-  return counterpartAttr && counterpartAttr->getProjection() == projection
-             ? counterpart : nullptr;
-}
-
-template <typename DeclTy>
-static DeclTy *getDeclForCArrayProjectionMatching(DeclTy *decl,
-                                                  const ValueDecl *reference) {
-  auto *attr = reference->getAttrs().getAttribute<CArrayProjectionAttr>();
-  return attr ? getDeclForCArrayProjection(decl, attr->getProjection())
-              : decl;
-}
-
 AbstractFunctionDecl *AbstractFunctionDecl::getAsyncAlternative() const {
   // Async functions can't have async alternatives
   if (hasAsync())
@@ -11558,7 +11537,7 @@ static BraceStmt *expandBodyMacro(AbstractFunctionDecl *fn) {
     auto macroSourceFile = module->getSourceFileContainingLocation(bufferStart);
 
     if (macroSourceFile->getTopLevelItems().size() == 1) {
-      auto stmt = macroSourceFile->getTopLevelItems()[0].dyn_cast<Stmt *>();
+      auto stmt = dyn_cast<Stmt *>(macroSourceFile->getTopLevelItems()[0]);
       macroExpandedBody = dyn_cast<BraceStmt>(stmt);
     }
   }
@@ -11891,10 +11870,8 @@ AbstractFunctionDecl::getBodyFingerprintIncludingLocalTypeMembers() const {
 ObjCSelector
 AbstractFunctionDecl::getObjCSelector(DeclName preferredName,
                                       bool skipIsObjCResolution) const {
-   auto abiRole = ABIRoleInfo(this);
-   if (!abiRole.providesAPI() && abiRole.getCounterpart())
-     return abiRole.getCounterpart()->getObjCSelector(preferredName,
-                                                      skipIsObjCResolution);
+  if (auto *api = ABIRoleInfo(this).getAPICounterpart())
+    return api->getObjCSelector(preferredName, skipIsObjCResolution);
 
   // FIXME: Forces computation of the Objective-C selector.
   if (!skipIsObjCResolution)
@@ -12175,8 +12152,11 @@ ParamDecl *AbstractFunctionDecl::getImplicitSelfDecl(bool createIfNeeded) {
 }
 
 bool AbstractFunctionDecl::hasSelfInLifetimeDependenceIndices() const {
+  // A constructor template's Clang node is its FunctionTemplateDecl.
+  auto *clangDecl = getClangDecl();
   return isInstanceMethod() &&
-         !isa_and_nonnull<clang::CXXConstructorDecl>(getClangDecl());
+         !isa_and_nonnull<clang::CXXConstructorDecl>(
+             clangDecl ? clangDecl->getAsFunction() : nullptr);
 }
 
 unsigned AbstractFunctionDecl::getLifetimeDependenceResultIndex() const {
@@ -13613,9 +13593,8 @@ bool ClassDecl::isNativeNSObjectSubclass() const {
   // @objc actors implicitly inherit from NSObject.
   if (isActor()) {
     DeclAttributes attrs = getAttrs();
-    auto abiRole = ABIRoleInfo(this);
-    if (!abiRole.providesAPI() && abiRole.getCounterpart())
-      attrs = abiRole.getCounterpart()->getAttrs();
+    if (auto *api = ABIRoleInfo(this).getAPICounterpart())
+      attrs = api->getAttrs();
 
     if (attrs.hasAttribute<ObjCAttr>()) {
       return true;
@@ -13933,7 +13912,7 @@ TypeOrExtensionDecl::TypeOrExtensionDecl(NominalTypeDecl *D) : Decl(D) {}
 TypeOrExtensionDecl::TypeOrExtensionDecl(ExtensionDecl *D) : Decl(D) {}
 
 Decl *TypeOrExtensionDecl::getAsDecl() const {
-  if (auto NTD = Decl.dyn_cast<NominalTypeDecl *>())
+  if (auto NTD = dyn_cast<NominalTypeDecl *>(Decl))
     return NTD;
 
   return cast<ExtensionDecl *>(Decl);
@@ -13943,7 +13922,7 @@ DeclContext *TypeOrExtensionDecl::getAsDeclContext() const {
 }
 
 IterableDeclContext *TypeOrExtensionDecl::getAsIterableDeclContext() const {
-  if (auto nominal = Decl.dyn_cast<NominalTypeDecl *>())
+  if (auto nominal = dyn_cast<NominalTypeDecl *>(Decl))
     return nominal;
 
   return cast<ExtensionDecl *>(Decl);
@@ -14243,7 +14222,8 @@ void MissingDecl::forEachMacroExpandedDecl(MacroExpandedDeclCallback callback) {
   // determine whether it is a declaration or code-item macro, meaning that it
   // can produce declarations. In such cases, expand the macro and use its
   // substituted declaration (a MacroExpansionDecl) instead.
-  if (auto freestanding = macroRef.dyn_cast<FreestandingMacroExpansion *>()) {
+  if (auto freestanding =
+          dyn_cast_if_present<FreestandingMacroExpansion *>(macroRef)) {
     if (auto expr = dyn_cast<MacroExpansionExpr>(freestanding)) {
       bool replacedWithDecl = false;
       if (isa_and_nonnull<TopLevelCodeDecl>(baseDecl)) {
@@ -14282,15 +14262,17 @@ void MissingDecl::forEachMacroExpandedDecl(MacroExpandedDeclCallback callback) {
         : auxiliaryDecl->getInnermostDeclContext()->getParentSourceFile();
     // We only visit auxiliary decls that are macro expansions associated with
     // this macro reference.
-    if (auto *med = macroRef.dyn_cast<FreestandingMacroExpansion *>()) {
+    if (auto *med = dyn_cast<FreestandingMacroExpansion *>(macroRef)) {
       auto medAsDecl = dyn_cast<MacroExpansionDecl>(med);
       auto medAsExpr = dyn_cast<MacroExpansionExpr>(med);
-      if ((!medAsDecl || medAsDecl != sf->getMacroExpansion().dyn_cast<Decl *>()) &&
-          (!medAsExpr || medAsExpr != sf->getMacroExpansion().dyn_cast<Expr *>()))
+      if ((!medAsDecl ||
+           medAsDecl != dyn_cast_if_present<Decl *>(sf->getMacroExpansion())) &&
+          (!medAsExpr ||
+           medAsExpr != dyn_cast_if_present<Expr *>(sf->getMacroExpansion())))
         return;
-    } else if (auto *attr = macroRef.dyn_cast<CustomAttr *>()) {
-     if (attr != sf->getAttachedMacroAttribute())
-       return;
+    } else if (auto *attr = dyn_cast<CustomAttr *>(macroRef)) {
+      if (attr != sf->getAttachedMacroAttribute())
+        return;
     } else {
       return;
     }
@@ -14686,8 +14668,8 @@ MacroDiscriminatorContext MacroDiscriminatorContext::getParentOf(
 #include "swift/Basic/MacroRoles.def"
   {
     auto node = ASTNode::getFromOpaqueValue(generatedSourceInfo->astNode);
-    if (auto expansion = cast_or_null<MacroExpansionExpr>(
-                             node.dyn_cast<Expr *>())) {
+    if (auto expansion =
+            cast_or_null<MacroExpansionExpr>(llvm::dyn_cast<Expr *>(node))) {
       if (!origDC->isChildContextOf(expansion->getDeclContext()))
         return MacroDiscriminatorContext(expansion);
     } else {
@@ -14793,14 +14775,14 @@ void swift::printMemberwiseInit(NominalTypeDecl *nominal,
 
 std::optional<Type>
 CatchNode::getThrownErrorTypeInContext(ASTContext &ctx) const {
-  if (auto func = dyn_cast<AbstractFunctionDecl *>()) {
+  if (auto func = llvm::dyn_cast<AbstractFunctionDecl *>(*this)) {
     if (auto thrownError = func->getEffectiveThrownErrorType())
       return func->mapTypeIntoEnvironment(*thrownError);
 
     return std::nullopt;
   }
 
-  if (auto closure = dyn_cast<ClosureExpr *>()) {
+  if (auto closure = llvm::dyn_cast<ClosureExpr *>(*this)) {
     if (closure->getType())
       return closure->getEffectiveThrownType();
 
@@ -14814,7 +14796,7 @@ CatchNode::getThrownErrorTypeInContext(ASTContext &ctx) const {
     return std::nullopt;
   }
 
-  if (auto doCatch = dyn_cast<DoCatchStmt *>()) {
+  if (auto doCatch = llvm::dyn_cast<DoCatchStmt *>(*this)) {
     if (auto thrownError = doCatch->getCaughtErrorType()) {
       if (thrownError->isNever())
         return std::nullopt;
@@ -14861,13 +14843,13 @@ void swift::simple_display(llvm::raw_ostream &out, CatchNode catchNode) {
 }
 
 SourceLoc swift::extractNearestSourceLoc(CatchNode catchNode) {
-  if (auto func = catchNode.dyn_cast<AbstractFunctionDecl *>())
+  if (auto func = dyn_cast<AbstractFunctionDecl *>(catchNode))
     return func->getLoc();
-  if (auto closure = catchNode.dyn_cast<ClosureExpr *>())
+  if (auto closure = dyn_cast<ClosureExpr *>(catchNode))
     return closure->getLoc();
-  if (auto doCatch = catchNode.dyn_cast<DoCatchStmt *>())
+  if (auto doCatch = dyn_cast<DoCatchStmt *>(catchNode))
     return doCatch->getDoLoc();
-  if (auto tryExpr = catchNode.dyn_cast<AnyTryExpr *>())
+  if (auto tryExpr = dyn_cast<AnyTryExpr *>(catchNode))
     return tryExpr->getTryLoc();
   llvm_unreachable("Unhandled catch node");
 }
@@ -14883,17 +14865,17 @@ bool ExplicitCaughtTypeRequest::isCached() const {
     return false;
 
   // Functions with explicitly-written thrown types need the result cached.
-  if (auto func = catchNode.dyn_cast<AbstractFunctionDecl *>()) {
+  if (auto func = dyn_cast<AbstractFunctionDecl *>(catchNode)) {
     return func->ThrownType.getTypeRepr() != nullptr;
   }
 
   // Closures with explicitly-written thrown types need the result cached.
-  if (auto closure = catchNode.dyn_cast<ClosureExpr *>()) {
+  if (auto closure = dyn_cast<ClosureExpr *>(catchNode)) {
     return closure->ThrownType != nullptr;
   }
 
   // Do..catch with explicitly-written thrown types need the result cached.
-  if (auto doCatch = catchNode.dyn_cast<DoCatchStmt *>()) {
+  if (auto doCatch = dyn_cast<DoCatchStmt *>(catchNode)) {
     return doCatch->getThrowsLoc().isValid();
   }
 
@@ -14911,11 +14893,11 @@ std::optional<Type> ExplicitCaughtTypeRequest::getCachedResult() const {
 
   auto catchNode = std::get<1>(getStorage());
 
-  if (auto func = catchNode.dyn_cast<AbstractFunctionDecl *>()) {
+  if (auto func = dyn_cast<AbstractFunctionDecl *>(catchNode)) {
     return nonnullTypeOrNone(func->ThrownType.getType());
   }
 
-  if (auto closure = catchNode.dyn_cast<ClosureExpr *>()) {
+  if (auto closure = dyn_cast<ClosureExpr *>(catchNode)) {
     if (closure->ThrownType) {
       return nonnullTypeOrNone(closure->ThrownType->getInstanceType());
     }
@@ -14923,7 +14905,7 @@ std::optional<Type> ExplicitCaughtTypeRequest::getCachedResult() const {
     return std::nullopt;
   }
 
-  if (auto doCatch = catchNode.dyn_cast<DoCatchStmt *>()) {
+  if (auto doCatch = dyn_cast<DoCatchStmt *>(catchNode)) {
     return nonnullTypeOrNone(doCatch->ThrownType.getType());
   }
 
@@ -14933,12 +14915,12 @@ std::optional<Type> ExplicitCaughtTypeRequest::getCachedResult() const {
 void ExplicitCaughtTypeRequest::cacheResult(Type type) const {
   auto catchNode = std::get<1>(getStorage());
 
-  if (auto func = catchNode.dyn_cast<AbstractFunctionDecl *>()) {
+  if (auto func = dyn_cast<AbstractFunctionDecl *>(catchNode)) {
     func->ThrownType.setType(type);
     return;
   }
 
-  if (auto closure = catchNode.dyn_cast<ClosureExpr *>()) {
+  if (auto closure = dyn_cast<ClosureExpr *>(catchNode)) {
     if (closure->ThrownType)
       closure->ThrownType->setType(MetatypeType::get(type));
     else
@@ -14947,7 +14929,7 @@ void ExplicitCaughtTypeRequest::cacheResult(Type type) const {
     return;
   }
 
-  if (auto doCatch = catchNode.dyn_cast<DoCatchStmt *>()) {
+  if (auto doCatch = dyn_cast<DoCatchStmt *>(catchNode)) {
     doCatch->ThrownType.setType(type);
     return;
   }

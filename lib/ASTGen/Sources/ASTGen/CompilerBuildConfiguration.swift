@@ -309,8 +309,19 @@ public func configuredRegions(
     ifConfigStack.append(currentIfConfigDecl)
   }
 
+  // The most recent inactive clause. Clauses inside it aren't evaluated, so they aren't recorded, but
+  // `ConfiguredRegions` reports the unparsed ones among them, e.g. a nested `#if compiler(...)`.
+  var lastInactiveClause: IfConfigClauseSyntax? = nil
+
   // Translate all of the configured regions.
   for (ifConfig, state) in regions {
+    if let lastInactiveClause, lastInactiveClause.isAncestor(of: ifConfig) {
+      continue
+    }
+    if state != .active {
+      lastInactiveClause = ifConfig
+    }
+
     // Note that we're handling an #if now.
     if let currentIfConfigDecl = ifConfig.parent?.parent?.as(IfConfigDeclSyntax.self) {
       pushIfConfig(currentIfConfigDecl)

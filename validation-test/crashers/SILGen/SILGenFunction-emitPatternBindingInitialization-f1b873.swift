@@ -1,0 +1,3 @@
+// {"extraArgs":["-enable-library-evolution","-experimental-lazy-typecheck"],"kind":"emit-silgen","signature":"swift::Lowering::SILGenFunction::emitPatternBindingInitialization(swift::Pattern*, swift::Lowering::JumpDest, bool, swift::ProfileCounter, swift::ProfileCounter, std::__1::optional<swift::SILLocation>)","signatureAssert":"Assertion failed: (isa<To>(Val) && \"cast<Ty>() argument of incompatible type!\"), function cast","signatureNext":"Lowering::SILGenFunction::emitPatternBinding"}
+// RUN: not --crash %target-swift-frontend -emit-silgen -o /dev/null -enable-library-evolution -experimental-lazy-typecheck %s
+@section("__DATA,__x") public let (a, b) = c

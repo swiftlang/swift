@@ -585,7 +585,7 @@ public:
     State *getState() {
       ASSERT(!isa<VarDecl *>(stateOrAlias) &&
              "must get state from original AddressableBuffer");
-      return stateOrAlias.dyn_cast<State*>();
+      return dyn_cast_if_present<State *>(stateOrAlias);
     }
     
     ~AddressableBuffer();
@@ -1514,9 +1514,11 @@ public:
   ManagedValue emitGlobalActorIsolation(SILLocation loc,
                                         CanType globalActorType);
 
-  /// Emit a "hoppable" reference to an executor for the opaque isolation
-  /// stored in an @isolated(any) function value.
-  SILValue emitLoadErasedExecutor(SILLocation loc, ManagedValue fn);
+  /// Generate a hop to the opaque isolation stored in an @isolated(any)
+  /// function value. The borrow of the function ends after the hop, so the
+  /// caller can consume the function afterward.
+  ExecutorBreadcrumb emitHopToErasedIsolation(SILLocation loc,
+                                              ManagedValue fn);
 
   /// Load the opaque isolation value from an @isolated(any) function
   /// value.
@@ -1544,6 +1546,19 @@ public:
 
   /// Emit debug info for the artificial error inout argument.
   void emitErrorArgument(SILLocation Loc, unsigned ArgNo);
+
+  /// Returns true if no value of the given type can exist from the point of
+  /// view of this function. A resilient enum with no cases isn't uninhabited,
+  /// since a future version of the enum's module may add cases.
+  bool isUninhabited(Type type);
+
+  /// Returns true if no value of the given type, such as 'Never' or
+  /// '(Never, Int)', can exist from the point of view of this function.
+  bool isStructurallyUninhabited(Type type);
+
+  /// Emit a call to the runtime function that reports a value of an enum case
+  /// that this function doesn't know about, followed by an unreachable.
+  void emitTrapForUnexpectedEnumCase(SILLocation loc, CanType type);
 
   /// emitProlog - Generates prolog code to allocate and clean up mutable
   /// storage for closure captures and local arguments.

@@ -4,6 +4,14 @@ Build synchronization constructs using low-level, primitive operations.
 
 ## Topics
 
+### Mutual Exclusion 
+
+- ``Synchronization/Mutex``
+
+### Disconnected Values
+
+- ``Synchronization/Disconnected``
+
 ### Atomic Values
 
 - ``Synchronization/Atomic``

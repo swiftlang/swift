@@ -280,6 +280,10 @@ public:
   /// entity.
   bool ProfileEntities = false;
 
+  /// Collect only the statistics that measure incremental build performance,
+  /// as IncrementalBuildStatistics.def lists them, in StatsOutputDir.
+  bool IncrementalBuildStats = false;
+
   /// Indicates whether or not an import statement can pick up a Swift source
   /// file (as opposed to a module file).
   bool EnableSourceImport = false;
@@ -658,8 +662,19 @@ public:
     llvm::SmallVector<std::string> AlwaysEnabledDomains;
     /// Domains defined with `-define-disabled-availability-domain=`.
     llvm::SmallVector<std::string> DisabledDomains;
-    /// Domains defined with `-define-dynamic-availability-domain=`.
-    llvm::SmallVector<std::string> DynamicDomains;
+
+    struct DynamicDomain {
+      std::string Name;
+      /// The name of the C function that is called to query availability, or
+      /// an empty string if there isn't one.
+      std::string PredicateSymbol;
+      /// Whether the domain was defined with
+      /// `-define-dynamic-versioned-availability-domain=`.
+      bool IsVersioned;
+    };
+    /// Domains defined with `-define-dynamic-availability-domain=` or
+    /// `-define-dynamic-versioned-availability-domain=`.
+    llvm::SmallVector<DynamicDomain> DynamicDomains;
   };
 
   /// The collection of AvailabilityDomain definitions specified as arguments.

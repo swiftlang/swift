@@ -63,8 +63,12 @@ public struct Cloner<Context: MutatingContext> {
   ///
   /// Unlike the other initializers, this does not clone a region: operands and successor blocks
   /// of the cloned instruction that are not themselves being cloned are reused unchanged.
-  public init(in function: Function, _ context: Context) {
-    self.bridged = BridgedCloner(function.bridged, context._bridged, true)
+  ///
+  /// If `substOpaqueArchetypes` is true, opaque result types in remapped types, conformances, and
+  /// substitution maps are replaced by their underlying types, according to `function`'s type
+  /// expansion context.
+  public init(in function: Function, substOpaqueArchetypes: Bool = false, _ context: Context) {
+    self.bridged = BridgedCloner(function.bridged, context._bridged, true, substOpaqueArchetypes)
     self.context = context
     self.target = .function(function)
   }

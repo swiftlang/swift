@@ -126,7 +126,7 @@ func completeLifetime(of value: Value,
           completeBorrowScope(of: value, getDeadEnd: getDeadEnd, context)
         }
       case .beginApply(let v):
-        if v == (v.definingInstruction as! BeginApplyInst).token {
+        if v == v.coroutineApplySite!.token {
           completeBorrowScope(of: value, getDeadEnd: getDeadEnd, context)
         }
       case .reborrow:

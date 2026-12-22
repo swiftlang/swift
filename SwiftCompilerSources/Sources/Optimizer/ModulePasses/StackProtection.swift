@@ -461,6 +461,11 @@ private extension AccessBase {
         return .objectIfStackPromoted(rta.instance)
       case .argument(let arg):
         return .decidedInCaller(arg)
+      case .valueToAddress(let vta):
+        if let arg = vta.storageValue as? FunctionArgument {
+          return .decidedInCaller(arg)
+        }
+        return .unknown
       case .yield, .pointer, .borrowMutateAccessor:
         return .unknown
       case .index, .unidentified:

@@ -133,10 +133,10 @@ template<typename T, typename U,
             canExtractNearestSourceLoc<T>() &&
             canExtractNearestSourceLoc<U>()>::type>
 SourceLoc extractNearestSourceLoc(const llvm::PointerUnion<T, U> &value) {
-  if (auto first = value.template dyn_cast<T>()) {
+  if (auto first = dyn_cast_if_present<T>(value)) {
     return extractNearestSourceLoc(first);
   }
-  if (auto second = value.template dyn_cast<U>()) {
+  if (auto second = dyn_cast_if_present<U>(value)) {
     return extractNearestSourceLoc(second);
   }
   return SourceLoc();

@@ -1190,9 +1190,7 @@ extension UnsafeMutablePointer where Pointee: ~Copyable {
   ///     referenced by `source` and this pointer must not overlap.
   ///   - count: The number of instances to move from `source` to this
   ///     pointer's memory. `count` must not be negative.
-  @inlinable
-  @_silgen_name("$sSp10moveAssign4from5countySpyxG_SitF")
-  @_preInverseGenerics
+  @export(implementation)
   public func moveUpdate(
     @_nonEphemeral from source: UnsafeMutablePointer, count: Int
   ) {
@@ -1207,6 +1205,16 @@ extension UnsafeMutablePointer where Pointee: ~Copyable {
     // for i in 0..<count {
     //   self[i] = (source + i).move()
     // }
+  }
+
+  @_spi(SwiftStdlibLegacyABI) @available(swift, obsoleted: 1)
+  @usableFromInline
+  @_silgen_name("$sSp10moveAssign4from5countySpyxG_SitF")
+  @_preInverseGenerics
+  internal func __legacy_abi_moveUpdate(
+    @_nonEphemeral from source: UnsafeMutablePointer, count: Int
+  ) {
+    unsafe moveUpdate(from: source, count: count)
   }
 }
 

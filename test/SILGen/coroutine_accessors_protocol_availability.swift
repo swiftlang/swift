@@ -13,6 +13,8 @@
 // A client that may run before the feature (an old deployment target) binds the
 // old (yield_once) witness slots; a client that cannot (a future deployment
 // target) binds the new (yield_once_2) slots.
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values %t/Client.swift -target %target-swift-5.9-abi-triple -module-name Client -enable-experimental-feature CoroutineAccessors -I %t
+// RUN: %target-swift-emit-sil -sil-verify-all -o /dev/null -enable-sil-opaque-values %t/Client.swift -target %target-swift-5.9-abi-triple -module-name Client -enable-experimental-feature CoroutineAccessors -I %t
 // RUN: %target-swift-emit-silgen                           \
 // RUN:     %t/Client.swift                                 \
 // RUN:     -target %target-swift-5.9-abi-triple            \

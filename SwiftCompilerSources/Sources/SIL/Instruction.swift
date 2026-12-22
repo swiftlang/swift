@@ -150,6 +150,10 @@ public class Instruction : CustomStringConvertible, Hashable {
     return bridged.isAllocatingStack()
   }
 
+  public final var isDeallocatingStack: Bool {
+    return bridged.isDeallocatingStack()
+  }
+
   public final var hasUnspecifiedSideEffects: Bool {
     return bridged.mayHaveSideEffects()
   }
@@ -307,7 +311,7 @@ private struct FindPointerOrGlobalWalker : AddressUseDefWalker {
   func rootDef(address: Value, path: UnusedWalkingPath) -> WalkResult {
     let accessBase = AccessBase(baseAddress: address)
     switch accessBase {
-    case .box, .stack, .class, .tail, .argument, .yield, .storeBorrow, .index:
+    case .box, .stack, .class, .tail, .argument, .valueToAddress, .yield, .storeBorrow, .index:
       return .continueWalk
     case .global, .pointer, .borrowMutateAccessor, .unidentified:
       return .abortWalk
@@ -477,8 +481,27 @@ final public class StoreInst : Instruction, StoringInstruction {
   public override var mayCallFunction: Bool { storeOwnership == .assign }
 }
 
-final public class StoreWeakInst : Instruction, StoringInstruction { }
-final public class StoreUnownedInst : Instruction, StoringInstruction { }
+final public class StoreWeakInst : Instruction, StoringInstruction {
+  public var isInitializationOfDestination: Bool {
+    bridged.StoreWeakInst_isInitializationOfDest()
+  }
+  public func set(isInitializationOfDestination: Bool, _ context: some MutatingContext) {
+    context.notifyInstructionsChanged()
+    bridged.StoreWeakInst_setIsInitializationOfDest(isInitializationOfDestination)
+    context.notifyInstructionChanged(self)
+  }
+}
+
+final public class StoreUnownedInst : Instruction, StoringInstruction {
+  public var isInitializationOfDestination: Bool {
+    bridged.StoreUnownedInst_isInitializationOfDest()
+  }
+  public func set(isInitializationOfDestination: Bool, _ context: some MutatingContext) {
+    context.notifyInstructionsChanged()
+    bridged.StoreUnownedInst_setIsInitializationOfDest(isInitializationOfDestination)
+    context.notifyInstructionChanged(self)
+  }
+}
 
 final public class AssignInst : Instruction, StoringInstruction {
   // must match with enum class swift::AssignOwnershipQualifier
@@ -626,6 +649,10 @@ final public class DiagnoseInst : Instruction, UnaryInstruction {
     /// The marked address holds `self` in a derived class initializer, which may be used before `super.init`
     /// initializes its superclass part.
     case missingSuperInit
+    
+    /// The marked address was left partially initialized with an active
+    /// deinit.
+    case partiallyInitializedDeinit
   }
 
   public var kind: DiagnoseKind { DiagnoseKind(rawValue: bridged.Diagnose_getKind())! }
@@ -1752,13 +1779,6 @@ final public class PartialApplyInst : SingleValueInstruction, ApplySite {
   /// non-escaping prior to ClosureLifetimeFixup.
   public var isOnStack: Bool { bridged.PartialApplyInst_isOnStack() }
 
-  /// Prior to ClosureLifetimeFixup, a non-escaping closure is an escaping partial_apply converted by
-  /// convert_escape_to_noescape [not_guaranteed]. If ClosureLifetimeFixup will promote this closure to
-  /// partial_apply [on_stack], return that conversion.
-  public var nonEscapingClosureConversion: ConvertEscapeToNoEscapeInst? {
-    bridged.PartialApplyInst_getNonEscapingClosureConversion().instruction as! ConvertEscapeToNoEscapeInst?
-  }
-
   // Warning: ClosureLifetimeFixup does not promote all non-escaping closures to on-stack. When that promotion fails, it
   // creates a fake destroy of the closure after the captured values that the closure depends on. This is invalid OSSA,
   // so OSSA utilities need to bail-out when isOnStack is false even if hasNoescapeCapture is true to avoid encoutering
@@ -2289,7 +2309,44 @@ final public class BeginUnpairedAccessInst : Instruction {}
 final public class EndUnpairedAccessInst : Instruction {}
 
 
-final public class BeginApplyInst : MultipleValueInstruction, FullApplySite {
+/// A begin_apply or a try_begin_apply.
+public protocol CoroutineApplySite : FullApplySite {
+  var isCalleeAllocated: Bool { get }
+
+  /// The token, which is used by the end_apply, abort_apply or end_borrow that ends the coroutine.
+  var token: Value { get }
+
+  /// The callee-allocated coroutine frame, which must be deallocated after the coroutine ends.
+  var calleeAllocation: Value? { get }
+}
+
+extension CoroutineApplySite {
+  public var endApplyUses: LazyFilterSequence<UseList> {
+    token.uses.lazy.filter { $0.isScopeEndingUse }
+  }
+
+  /// The yielded values of a begin_apply or a try_begin_apply.
+  public var yieldedValues: SingleInlineArray<Value> {
+    var values = SingleInlineArray<Value>()
+    if let beginApply = self as? BeginApplyInst {
+      beginApply.yieldedValues.forEach { values.push($0) }
+    } else if let tryBeginApply = self as? TryBeginApplyInst {
+      tryBeginApply.yieldedValues.forEach { values.push($0) }
+    }
+    return values
+  }
+
+  /// The block in which the coroutine is suspended: the parent block of a begin_apply, or the normal block of a
+  /// try_begin_apply.
+  public var suspendedBlock: BasicBlock {
+    if let tryBeginApply = self as? TryBeginApplyInst {
+      return tryBeginApply.normalBlock
+    }
+    return parentBlock
+  }
+}
+
+final public class BeginApplyInst : MultipleValueInstruction, FullApplySite, CoroutineApplySite {
   public var numArguments: Int { bridged.BeginApplyInst_numArguments() }
   public var isCalleeAllocated: Bool { bridged.BeginApplyInst_isCalleeAllocated() }
 
@@ -2312,8 +2369,8 @@ final public class BeginApplyInst : MultipleValueInstruction, FullApplySite {
 }
 
 final public class EndApplyInst : SingleValueInstruction, UnaryInstruction {
-  public var token: MultipleValueInstructionResult { operand.value as! MultipleValueInstructionResult }
-  public var beginApply: BeginApplyInst { token.parentInstruction as! BeginApplyInst }
+  public var token: Value { operand.value }
+  public var beginApply: any CoroutineApplySite { token.coroutineApplySite! }
 
   public override var mayCallFunction: Bool { true }
 }
@@ -2321,6 +2378,61 @@ final public class EndApplyInst : SingleValueInstruction, UnaryInstruction {
 final public class AbortApplyInst : Instruction, UnaryInstruction {
   public var token: MultipleValueInstructionResult { operand.value as! MultipleValueInstructionResult }
   public var beginApply: BeginApplyInst { token.parentInstruction as! BeginApplyInst }
+}
+
+extension Value {
+  /// The begin_apply or try_begin_apply that produces this value as a yield, token or callee allocation.
+  public var coroutineApplySite: (any CoroutineApplySite)? {
+    switch definingInstructionOrTerminator {
+    case let beginApply as BeginApplyInst:
+      return beginApply
+    case let tryBeginApply as TryBeginApplyInst where parentBlock == tryBeginApply.normalBlock:
+      return tryBeginApply
+    default:
+      return nil
+    }
+  }
+}
+
+/// An address yielded by a begin_apply or a try_begin_apply.
+public struct YieldedAddress : Hashable {
+  public let value: Value
+  private let index: Int
+
+  public init?(_ value: Value) {
+    guard value.type.isAddress else {
+      return nil
+    }
+    switch value {
+    case let result as MultipleValueInstructionResult:
+      guard let beginApply = result.parentInstruction as? BeginApplyInst,
+            result.index < beginApply.yieldedValues.count else {
+        return nil
+      }
+      self.index = result.index
+    case let arg as Argument:
+      guard let tryBeginApply = arg.coroutineApplySite as? TryBeginApplyInst,
+            arg.index < tryBeginApply.yieldedValues.count else {
+        return nil
+      }
+      self.index = arg.index
+    default:
+      return nil
+    }
+    self.value = value
+  }
+
+  public var coroutine: any CoroutineApplySite { value.coroutineApplySite! }
+
+  public var convention: ArgumentConvention { coroutine.yieldConventions[index] }
+
+  public static func ==(lhs: YieldedAddress, rhs: YieldedAddress) -> Bool {
+    lhs.value == rhs.value
+  }
+
+  public func hash(into hasher: inout Hasher) {
+    hasher.combine(value.hashable)
+  }
 }
 
 extension BeginApplyInst : ScopedInstruction {
@@ -2606,6 +2718,34 @@ final public class TryApplyInst : TermInst, FullApplySite {
   public var specializationInfo: ApplyInst.SpecializationInfo { bridged.TryApplyInst_getSpecializationInfo() }
 
   public override var mayCallFunction: Bool { true }
+}
+
+final public class TryBeginApplyInst : TermInst, FullApplySite, CoroutineApplySite {
+  public var numArguments: Int { bridged.TryBeginApplyInst_numArguments() }
+  public var isCalleeAllocated: Bool { true }
+
+  public var normalBlock: BasicBlock { successors[0] }
+  public var errorBlock: BasicBlock { successors[1] }
+
+  public var singleDirectResult: Value? { nil }
+  public var singleDirectErrorResult: Value? { errorBlock.arguments[0] }
+
+  private var numYields: Int { normalBlock.arguments.count - 2 }
+
+  public var token: Value { normalBlock.arguments[numYields] }
+
+  public var calleeAllocation: Value? { normalBlock.arguments[numYields + 1] }
+
+  public var yieldedValues: Slice<ArgumentArray> { normalBlock.arguments[0..<numYields] }
+
+  public override var mayCallFunction: Bool { true }
+}
+
+/// The scope begins in the normal block. There is no scope on the error edge.
+extension TryBeginApplyInst : ScopedInstruction {
+  public var scopeEndingOperands: LazyFilterSequence<UseList> {
+    return token.uses.lazy.filter { $0.isScopeEndingUse }
+  }
 }
 
 final public class BranchInst : TermInst {

@@ -54,19 +54,19 @@ public:
       : SwitchEnumTermInst(const_cast<SILInstruction *>(i)) {}
 
   operator TermInst *() const {
-    if (auto *seai = value.dyn_cast<SwitchEnumAddrInst *>())
+    if (auto *seai = dyn_cast<SwitchEnumAddrInst *>(value))
       return seai;
     return cast<SwitchEnumInst *>(value);
   }
 
   TermInst *operator*() const {
-    if (auto *seai = value.dyn_cast<SwitchEnumAddrInst *>())
+    if (auto *seai = dyn_cast<SwitchEnumAddrInst *>(value))
       return seai;
     return cast<SwitchEnumInst *>(value);
   }
 
   TermInst *operator->() const {
-    if (auto *seai = value.dyn_cast<SwitchEnumAddrInst *>())
+    if (auto *seai = dyn_cast<SwitchEnumAddrInst *>(value))
       return seai;
     return cast<SwitchEnumInst *>(value);
   }
@@ -74,62 +74,62 @@ public:
   operator bool() const { return bool(value); }
 
   SILValue getOperand() {
-    if (auto *sei = value.dyn_cast<SwitchEnumInst *>())
+    if (auto *sei = dyn_cast<SwitchEnumInst *>(value))
       return sei->getOperand();
     return cast<SwitchEnumAddrInst *>(value)->getOperand();
   }
 
   unsigned getNumCases() {
-    if (auto *sei = value.dyn_cast<SwitchEnumInst *>())
+    if (auto *sei = dyn_cast<SwitchEnumInst *>(value))
       return sei->getNumCases();
     return cast<SwitchEnumAddrInst *>(value)->getNumCases();
   }
 
   std::pair<EnumElementDecl *, SILBasicBlock *> getCase(unsigned i) const {
-    if (auto *sei = value.dyn_cast<SwitchEnumInst *>())
+    if (auto *sei = dyn_cast<SwitchEnumInst *>(value))
       return sei->getCase(i);
     return cast<SwitchEnumAddrInst *>(value)->getCase(i);
   }
 
   SILBasicBlock *getCaseDestination(EnumElementDecl *decl) const {
-    if (auto *sei = value.dyn_cast<SwitchEnumInst *>())
+    if (auto *sei = dyn_cast<SwitchEnumInst *>(value))
       return sei->getCaseDestination(decl);
     return cast<SwitchEnumAddrInst *>(value)->getCaseDestination(decl);
   }
 
   ProfileCounter getCaseCount(unsigned i) const {
-    if (auto *sei = value.dyn_cast<SwitchEnumInst *>())
+    if (auto *sei = dyn_cast<SwitchEnumInst *>(value))
       return sei->getCaseCount(i);
     return cast<SwitchEnumAddrInst *>(value)->getCaseCount(i);
   }
 
   ProfileCounter getDefaultCount() const {
-    if (auto *sei = value.dyn_cast<SwitchEnumInst *>())
+    if (auto *sei = dyn_cast<SwitchEnumInst *>(value))
       return sei->getDefaultCount();
     return cast<SwitchEnumAddrInst *>(value)->getDefaultCount();
   }
 
   bool hasDefault() const {
-    if (auto *sei = value.dyn_cast<SwitchEnumInst *>())
+    if (auto *sei = dyn_cast<SwitchEnumInst *>(value))
       return sei->hasDefault();
     return cast<SwitchEnumAddrInst *>(value)->hasDefault();
   }
 
   SILBasicBlock *getDefaultBB() const {
-    if (auto *sei = value.dyn_cast<SwitchEnumInst *>())
+    if (auto *sei = dyn_cast<SwitchEnumInst *>(value))
       return sei->getDefaultBB();
     return cast<SwitchEnumAddrInst *>(value)->getDefaultBB();
   }
 
   NullablePtr<SILBasicBlock> getDefaultBBOrNull() const {
-    if (auto *sei = value.dyn_cast<SwitchEnumInst *>())
+    if (auto *sei = dyn_cast<SwitchEnumInst *>(value))
       return sei->getDefaultBBOrNull();
     return cast<SwitchEnumAddrInst *>(value)->getDefaultBBOrNull();
   }
 
   /// If the default refers to exactly one case decl, return it.
   NullablePtr<EnumElementDecl> getUniqueCaseForDefault() const {
-    if (auto *sei = value.dyn_cast<SwitchEnumInst *>())
+    if (auto *sei = dyn_cast<SwitchEnumInst *>(value))
       return sei->getUniqueCaseForDefault();
     return cast<SwitchEnumAddrInst *>(value)->getUniqueCaseForDefault();
   }
@@ -138,7 +138,7 @@ public:
   /// return it.
   NullablePtr<EnumElementDecl>
   getUniqueCaseForDestination(SILBasicBlock *BB) const {
-    if (auto *sei = value.dyn_cast<SwitchEnumInst *>())
+    if (auto *sei = dyn_cast<SwitchEnumInst *>(value))
       return sei->getUniqueCaseForDestination(BB);
     return cast<SwitchEnumAddrInst *>(value)->getUniqueCaseForDestination(BB);
   }

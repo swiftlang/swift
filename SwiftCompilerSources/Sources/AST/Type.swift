@@ -190,7 +190,6 @@ extension TypeProperties {
   public var isFunction: Bool { rawType.bridged.isFunction() }
   public var isArchetype: Bool { rawType.bridged.isArchetype() }
   public var isExistentialArchetype: Bool { rawType.bridged.isExistentialArchetype() }
-  public var isExistentialArchetypeWithError: Bool { rawType.bridged.isExistentialArchetypeWithError() }
   public var isRootArchetype: Bool { rawType.interfaceTypeOfArchetype.isGenericTypeParameter }
   public var isRootExistentialArchetype: Bool { isExistentialArchetype && isRootArchetype }
   public var isExistential: Bool { rawType.bridged.isExistential() }
@@ -226,11 +225,6 @@ extension TypeProperties {
 
   /// True if this the nominal type `Swift.Optional`.
   public var isOptional: Bool { rawType.bridged.isOptional() }
-
-  /// True if no value of this type can exist, e.g. `Never`, a case-less enum, or a tuple which
-  /// contains such a type. Note that this doesn't take resilience into account: a case-less enum
-  /// from another module can gain cases in a future version of that module.
-  public var isStructurallyUninhabited: Bool { rawType.bridged.isStructurallyUninhabited() }
 
   /// A non-nil result type implies isUnsafe[Raw][Mutable]Pointer. A raw
   /// pointer has a `void` element type.

@@ -301,13 +301,16 @@ protected:
     Representation : 2
   );
 
-  SWIFT_INLINE_BITFIELD_FULL(ProtocolCompositionType, TypeBase, 1+31,
+  SWIFT_INLINE_BITFIELD_FULL(ProtocolCompositionType, TypeBase, 1+1+30,
     /// Whether we have an explicitly-stated class constraint not
     /// implied by any of our members.
     HasExplicitAnyObject : 1,
+    /// Whether we have an explicitly-stated AnyReference constraint not
+    /// implied by any of our members.
+    HasExplicitAnyReference : 1,
 
     /// The number of protocols being composed.
-    Count : 31
+    Count : 30
   );
 
   SWIFT_INLINE_BITFIELD_FULL(ParameterizedProtocolType, TypeBase, 32,
@@ -486,12 +489,32 @@ public:
   /// semantics?
   bool hasReferenceSemantics();
 
-  /// Is this a nominally uninhabited type, such as 'Never'?
-  bool isUninhabited();
+  /// Is this a nominally uninhabited type, such as 'Never', from the point of
+  /// view of code in the given module that has the given resilience expansion?
+  ///
+  /// An enum with no cases is inhabited if it's resilient from that point of
+  /// view, since a future version of its module may add cases.
+  bool isUninhabited(ModuleDecl *useModule, ResilienceExpansion expansion);
 
-  /// Is this an uninhabited type, such as 'Never' or '(Never, Int)'?
-  bool isStructurallyUninhabited();
-  
+  /// Is this a nominally uninhabited type, such as 'Never', from the point of
+  /// view of code in the given context?
+  bool isUninhabited(const DeclContext *useDC);
+
+  /// Is this a nominally uninhabited type, such as 'Never', from the point of
+  /// view of code in the module that defines it? Use this only where there's
+  /// no use site, such as the foreign-language interface of a declaration.
+  bool isUninhabitedInDefiningModule();
+
+  /// Is this an uninhabited type, such as 'Never' or '(Never, Int)', from the
+  /// point of view of code in the given module that has the given resilience
+  /// expansion?
+  bool isStructurallyUninhabited(ModuleDecl *useModule,
+                                 ResilienceExpansion expansion);
+
+  /// Is this an uninhabited type, such as 'Never' or '(Never, Int)', from the
+  /// point of view of code in the given context?
+  bool isStructurallyUninhabited(const DeclContext *useDC);
+
   /// Is this the 'Any' type?
   bool isAny();
 
@@ -657,9 +680,6 @@ public:
   bool hasOpaqueArchetype() const {
     return getRecursiveProperties().hasOpaqueArchetype();
   }
-
-  /// Determine whether the type is an opened existential type with Error inside
-  bool isOpenedExistentialWithError();
 
   /// Retrieve the set of type parameter packs that occur within this type.
   void getTypeParameterPacks(SmallVectorImpl<Type> &rootParameterPacks);
@@ -991,6 +1011,10 @@ public:
   /// If this is a class, check if this class is a foreign reference type.
   bool isForeignReferenceType();
 
+  /// If this is a class, check if this class is a foreign reference type or a
+  /// Swift class that inherits from one.
+  bool isForeignReferenceTypeOrSubclass();
+
   /// Determine whether this type is spelled as the C type \c CFTypeRef, or as
   /// some typealias thereof.
   ///
@@ -1013,6 +1037,15 @@ public:
   /// - class constrained archetypes
   /// - classes
   bool satisfiesClassConstraint();
+
+  /// Determine whether this type satisfies an ObjectReference layout
+  /// constraint.
+  ///
+  /// An ObjectReference layout constraint is satisfied by:
+  /// - every class-constrained type
+  /// - C++ foreign reference types
+  /// - archetypes whose layout constraint implies ObjectReference
+  bool satisfiesObjectReferenceConstraint();
 
   /// Determine whether this type can be used as a base type for AST
   /// name lookup, which is the case for nominal types, existential types,
@@ -1055,22 +1088,16 @@ public:
 
   /// Retrieve the superclass of this type.
   ///
-  /// \param useArchetypes Whether to use context archetypes for outer generic
-  /// parameters if the class is nested inside a generic function.
-  ///
   /// \returns The superclass of this type, or a null type if it has no
   ///          superclass.
-  Type getSuperclass(bool useArchetypes = true);
+  Type getSuperclass();
 
   /// Retrieve the root class of this type by repeatedly retrieving the
   /// superclass.
   ///
-  /// \param useArchetypes Whether to use context archetypes for outer generic
-  /// parameters if the class is nested inside a generic function.
-  ///
   /// \returns The base class of this type, or this type itself if it has no
   ///          superclasses.
-  Type getRootClass(bool useArchetypes = true);
+  Type getRootClass();
 
   /// True if this type is the exact superclass of another type.
   ///
@@ -1098,11 +1125,7 @@ public:
   ///
   /// Calling `C<String, NSObject>`->getSuperclassForDecl(`A`) will return
   /// `A<Int, NSObject>`.
-  ///
-  /// \param useArchetypes Whether to use context archetypes for outer generic
-  /// parameters if the class is nested inside a generic function.
-  Type getSuperclassForDecl(const ClassDecl *classDecl,
-                            bool useArchetypes = true);
+  Type getSuperclassForDecl(const ClassDecl *classDecl);
 
   /// True if this type is the superclass of another type, or a generic
   /// type that could be bound to the superclass.
@@ -1281,12 +1304,10 @@ public:
   /// In Case 2) and 3), the substitution map has the generic signature of the dc,
   /// and not the nominal. In Case 1), this is the same as the no-argument overload
   /// of getContextSubstitutionMap().
-  SubstitutionMap getContextSubstitutionMap(const DeclContext *dc,
-                                            GenericEnvironment *genericEnv=nullptr);
+  SubstitutionMap getContextSubstitutionMap(const DeclContext *dc);
 
   /// Deprecated version of the above.
-  TypeSubstitutionMap getContextSubstitutions(const DeclContext *dc,
-                                              GenericEnvironment *genericEnv=nullptr);
+  TypeSubstitutionMap getContextSubstitutions(const DeclContext *dc);
 
   /// Get the substitutions to apply to the type of the given member as seen
   /// from this base type.
@@ -1387,6 +1408,10 @@ public:
   /// isolation for `@preconcurrency` declarations.
   Type stripConcurrency(bool recurse, bool dropGlobalActor,
                         bool dropIsolation = false);
+
+  /// Whether this type differs from \p other only in what
+  /// `stripConcurrency(/*recurse*/ true, /*dropGlobalActor*/ true)` removes.
+  bool differsOnlyInConcurrency(Type other);
 
   /// Whether this is the AnyObject type.
   bool isAnyObject();
@@ -6802,9 +6827,11 @@ public:
   /// most one ClassType.
   ///
   /// HasExplicitAnyObject is the 'AnyObject' member.
+  /// HasExplicitAnyReference is the 'AnyReference' member.
   static Type get(const ASTContext &C, ArrayRef<Type> Members,
-                  InvertibleProtocolSet Inverses,
-                  bool HasExplicitAnyObject);
+                  InvertibleProtocolSet Inverses, bool HasExplicitAnyObject,
+                  bool HasExplicitAnyReference =
+                      false);
 
   /// Constructs a protocol composition corresponding to the `Any` type.
   static Type theAnyType(const ASTContext &C);
@@ -6817,6 +6844,9 @@ public:
 
   /// Constructs a protocol composition corresponding to the `AnyObject` type.
   static Type theAnyObjectType(const ASTContext &C);
+
+  /// Constructs a protocol composition corresponding to the `AnyReference` type.
+  static Type theAnyReferenceType(const ASTContext &C);
 
   /// Constructs a protocol composition corresponding to the `~IP` type.
   static Type getInverseOf(const ASTContext &C, InvertibleProtocolKind IP);
@@ -6848,17 +6878,23 @@ public:
   bool hasInverse() const { return !Inverses.empty(); }
 
   void Profile(llvm::FoldingSetNodeID &ID) {
-    Profile(ID, getMembers(), getInverses(), hasExplicitAnyObject());
+    Profile(ID, getMembers(), getInverses(), hasExplicitAnyObject(),
+            hasExplicitAnyReference());
   }
-  static void Profile(llvm::FoldingSetNodeID &ID,
-                      ArrayRef<Type> Members,
-                      InvertibleProtocolSet Inverses,
-                      bool HasExplicitAnyObject);
+
+  static void Profile(llvm::FoldingSetNodeID &ID, ArrayRef<Type> Members,
+                      InvertibleProtocolSet Inverses, bool HasExplicitAnyObject,
+                      bool HasExplicitAnyReference);
 
   /// True if the composition requires the concrete conforming type to
   /// be a class, either via a directly-stated superclass constraint or
   /// one of its member protocols being class-constrained.
   bool requiresClass();
+
+  /// True if the class requirement is stated directly via '& AnyReference'.
+  bool hasExplicitAnyReference() const {
+    return Bits.ProtocolCompositionType.HasExplicitAnyReference;
+  }
 
   /// True if the class requirement is stated directly via '& AnyObject'.
   bool hasExplicitAnyObject() const {
@@ -6878,15 +6914,18 @@ private:
   static ProtocolCompositionType *build(const ASTContext &C,
                                         ArrayRef<Type> Members,
                                         InvertibleProtocolSet Inverses,
-                                        bool HasExplicitAnyObject);
+                                        bool HasExplicitAnyObject,
+                                        bool HasExplicitAnyReference);
 
   ProtocolCompositionType(const ASTContext *ctx, ArrayRef<Type> members,
                           InvertibleProtocolSet inverses,
                           bool hasExplicitAnyObject,
+                          bool hasExplicitAnyReference,
                           RecursiveTypeProperties properties)
-    : TypeBase(TypeKind::ProtocolComposition, /*Context=*/ctx, properties),
-      Inverses(inverses) {
+      : TypeBase(TypeKind::ProtocolComposition, /*Context=*/ctx, properties),
+        Inverses(inverses) {
     Bits.ProtocolCompositionType.HasExplicitAnyObject = hasExplicitAnyObject;
+    Bits.ProtocolCompositionType.HasExplicitAnyReference = hasExplicitAnyReference;
     Bits.ProtocolCompositionType.Count = members.size();
     std::uninitialized_copy(members.begin(), members.end(),
                             getTrailingObjects());
@@ -7860,7 +7899,7 @@ public:
   ///
   /// The associated type will only be available after successful type checking.
   AssociatedTypeDecl *getAssocType() const {
-    return NameOrAssocType.dyn_cast<AssociatedTypeDecl *>();
+    return dyn_cast_if_present<AssociatedTypeDecl *>(NameOrAssocType);
   }
 
   // Implement isa/cast/dyncast/etc.

@@ -681,7 +681,7 @@ emitKeyPathComponent(IRGenModule &IGM,
       auto ty = genericEnv->mapTypeIntoEnvironment(baseTy)->getCanonicalType();
       auto archetype = dyn_cast<ArchetypeType>(ty);
       if (archetype && archetype->requiresClass()) {
-        auto superClassTy = ty->getSuperclass(false)->getCanonicalType();
+        auto superClassTy = ty->getSuperclass()->getCanonicalType();
         classDecl = superClassTy->getClassDecl();
         loweredClassTy =
             IGM.getLoweredType(AbstractionPattern::getOpaque(),
@@ -936,7 +936,7 @@ emitKeyPathComponent(IRGenModule &IGM,
         auto ty = genericEnv->mapTypeIntoEnvironment(baseTy)->getCanonicalType();
         auto archetype = dyn_cast<ArchetypeType>(ty);
         if (archetype && archetype->requiresClass()) {
-          auto superClassTy = ty->getSuperclass(false)->getCanonicalType();
+          auto superClassTy = ty->getSuperclass()->getCanonicalType();
           classDecl = superClassTy->getClassDecl();
           loweredClassTy =
               IGM.getLoweredType(AbstractionPattern::getOpaque(),

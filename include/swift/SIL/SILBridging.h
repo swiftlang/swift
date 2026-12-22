@@ -254,6 +254,8 @@ SILFunctionType_getNumIndirectFormalResultsWithError(BridgedCanType);
 
 BRIDGED_INLINE SwiftInt SILFunctionType_getNumPackResults(BridgedCanType);
 
+BRIDGED_INLINE SwiftInt SILFunctionType_getNumDirectFormalResults(BridgedCanType);
+
 SWIFT_IMPORT_UNSAFE BRIDGED_INLINE OptionalBridgedResultInfo SILFunctionType_getErrorResult(BridgedCanType);
 
 SWIFT_IMPORT_UNSAFE BRIDGED_INLINE
@@ -650,7 +652,7 @@ struct BridgedFunction {
   BRIDGED_INLINE void setIsPerformanceConstraint(bool isPerfConstraint) const;
   BRIDGED_INLINE void addSemanticsAttr(BridgedStringRef attrName) const;
   BRIDGED_INLINE bool isResilientNominalDecl(BridgedDeclObj decl) const;
-  BRIDGED_INLINE bool isEffectivelyExhaustiveEnumDecl(BridgedDeclObj decl) const;
+  BRIDGED_INLINE bool isStructurallyUninhabitedType(BridgedASTType type) const;
   BRIDGED_INLINE bool isDestructiveEnumDecl(BridgedDeclObj decl) const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedType getLoweredType(BridgedASTType type, bool maximallyAbstracted) const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedType
@@ -789,6 +791,8 @@ struct BridgedSILDebugVariable {
   BRIDGED_INLINE bool isLet() const;
   BRIDGED_INLINE void clearType();
   BRIDGED_INLINE void clearDIExpr();
+  BRIDGED_INLINE bool isSameVariable(const BridgedSILDebugVariable &other) const;
+  BRIDGED_INLINE SwiftInt getVariableHash() const;
 };
 
 struct BridgedInstruction {
@@ -821,6 +825,7 @@ struct BridgedInstruction {
   BRIDGED_INLINE bool mayHaveSideEffects() const;
   BRIDGED_INLINE bool maySuspend() const;
   BRIDGED_INLINE bool isAllocatingStack() const;
+  BRIDGED_INLINE bool isDeallocatingStack() const;
   BRIDGED_INLINE bool shouldBeForwarding() const;
   BRIDGED_INLINE bool isIdenticalTo(BridgedInstruction inst) const;
   BRIDGED_INLINE SwiftInt getRawIndexInBlock() const;
@@ -972,8 +977,6 @@ struct BridgedInstruction {
   PartialApplyInst_getExecutionSemantics() const;
   BRIDGED_INLINE bool PartialApplyInst_isOnStack() const;
   BRIDGED_INLINE bool PartialApplyInst_hasUnknownResultIsolation() const;
-  SWIFT_IMPORT_UNSAFE BRIDGED_INLINE OptionalBridgedInstruction
-  PartialApplyInst_getNonEscapingClosureConversion() const;
   BRIDGED_INLINE bool PartialApplyInst_isStackAllocationNested() const;
   BRIDGED_INLINE void PartialApplyInst_setStackAllocationIsNested(bool) const;
   BRIDGED_INLINE bool AllocStackInst_hasDynamicLifetime() const;
@@ -993,6 +996,7 @@ struct BridgedInstruction {
   BRIDGED_INLINE SwiftInt BeginApplyInst_numArguments() const;
   BRIDGED_INLINE bool BeginApplyInst_isCalleeAllocated() const;
   BRIDGED_INLINE SwiftInt TryApplyInst_numArguments() const;
+  BRIDGED_INLINE SwiftInt TryBeginApplyInst_numArguments() const;
   BRIDGED_INLINE BridgedArgumentConvention YieldInst_getConvention(BridgedOperand forOperand) const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedBasicBlock YieldInst_getResumeBB() const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedBasicBlock YieldInst_getUnwindBB() const;
@@ -1025,6 +1029,10 @@ struct BridgedInstruction {
   BRIDGED_INLINE void CopyAddrInst_setIsInitializationOfDest(bool isInitializationOfDest) const;
   BRIDGED_INLINE bool TupleAddrConstructorInst_isInitializationOfDest() const;
   BRIDGED_INLINE void TupleAddrConstructorInst_setIsInitializationOfDest(bool isInitializationOfDest) const;
+  BRIDGED_INLINE bool StoreWeakInst_isInitializationOfDest() const;
+  BRIDGED_INLINE void StoreWeakInst_setIsInitializationOfDest(bool isInitializationOfDest) const;
+  BRIDGED_INLINE bool StoreUnownedInst_isInitializationOfDest() const;
+  BRIDGED_INLINE void StoreUnownedInst_setIsInitializationOfDest(bool isInitializationOfDest) const;
   BRIDGED_INLINE bool DeallocBoxInst_isDeadEnd() const;
   BRIDGED_INLINE bool ExplicitCopyAddrInst_isTakeOfSrc() const;
   BRIDGED_INLINE bool ExplicitCopyAddrInst_isInitializationOfDest() const;
@@ -1528,6 +1536,12 @@ struct BridgedBuilder{
       BridgedValueArray arguments, bool isNonThrowing, bool isNonAsync,
       BridgedGenericSpecializationInformation specInfo,
       OptionalBridgedInstruction argLocsFrom) const;
+  SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedInstruction createTryBeginApply(
+      BridgedValue function, BridgedSubstitutionMap subMap,
+      BridgedValueArray arguments, BridgedBasicBlock normalBB,
+      BridgedBasicBlock errorBB,
+      BridgedGenericSpecializationInformation specInfo,
+      OptionalBridgedInstruction argLocsFrom) const;
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE BridgedInstruction createWitnessMethod(BridgedCanType lookupType,
                                           BridgedConformance conformance,
                                           BridgedDeclRef member, BridgedType methodType) const;
@@ -1826,8 +1840,10 @@ struct BridgedCloner {
   /// Unlike the other constructors, operands and successor blocks that are
   /// not themselves being cloned are reused unchanged, i.e. this does not
   /// clone a region.
+  /// If `substOpaqueArchetypes` is true, opaque result types are replaced by
+  /// their underlying types in `function`'s type expansion context.
   BridgedCloner(BridgedFunction function, BridgedContext context,
-                bool forLocalArchetypeRemapping);
+                bool forLocalArchetypeRemapping, bool substOpaqueArchetypes);
   void destroy(BridgedContext context);
   SWIFT_IMPORT_UNSAFE BridgedFunction getCloned() const;
   SWIFT_IMPORT_UNSAFE BridgedBasicBlock getClonedBasicBlock(BridgedBasicBlock originalBasicBlock) const;

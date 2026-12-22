@@ -17,6 +17,7 @@
 #include "swift/AST/NameLookup.h"
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/ASTWalker.h"
+#include "swift/AST/CArrayProjection.h"
 #include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/ConformanceAttributes.h"
 #include "swift/AST/DebuggerClient.h"
@@ -888,6 +889,30 @@ static CanType removeExecutionSemantics(CanType type) {
       ->getCanonicalType();
 }
 
+static CanType removeAddressableParams(CanType type) {
+  auto fnType = dyn_cast<AnyFunctionType>(type);
+  if (!fnType)
+    return type;
+
+  auto newResult = removeAddressableParams(fnType.getResult());
+  if (newResult == fnType.getResult() &&
+      llvm::none_of(fnType->getParams(),
+                    [](const auto &param) { return param.isAddressable(); }))
+    return type;
+
+  SmallVector<AnyFunctionType::Param, 4> newParams;
+  for (const auto &param : fnType->getParams())
+    newParams.push_back(
+        param.withFlags(param.getParameterFlags().withAddressable(false)));
+
+  std::optional<AnyFunctionType::ExtInfo> extInfo;
+  if (fnType->hasExtInfo())
+    extInfo = fnType->getExtInfo();
+  return CanAnyFunctionType::get(fnType.getOptGenericSignature(),
+                                 AnyFunctionType::CanParamArrayRef(newParams),
+                                 fnType.getYields(), newResult, extInfo);
+}
+
 /// Given a set of declarations whose names and generic signatures have matched,
 /// figure out which of these declarations have been shadowed by others.
 static void recordShadowedDeclsAfterSignatureMatch(
@@ -914,6 +939,11 @@ static void recordShadowedDeclsAfterSignatureMatch(
     else
       type = removeExecutionSemantics(
           removeThrownError(decl->getInterfaceType()->getCanonicalType()));
+
+    // Addressability doesn't distinguish overloads. Ignore it so that, e.g., a
+    // Swift declaration shadows an imported C++ one whose `const T &`
+    // parameters (or `self`) the importer marks `@_addressable`.
+    type = removeAddressableParams(type);
 
     // Strip `@Sendable` annotations for declarations that come from
     // or are exposed to Objective-C to make it possible to introduce
@@ -984,16 +1014,13 @@ static void recordShadowedDecls(ArrayRef<ValueDecl *> decls,
   // its counterpart if that one is visible, even if access control would let
   // it through. Hidden storage always loses to the modern projection it backs.
   for (auto decl : decls) {
-    auto *attr = decl->getAttrs().getAttribute<CArrayProjectionAttr>();
-    if (!attr || attr->isVisible(decl->getASTContext()))
+    if (!isHiddenCArrayProjection(decl))
       continue;
-    auto *counterpart = attr->getCounterpart();
+    auto *counterpart = getDeclForCounterpartCArrayProjection(decl);
     if (!counterpart || !llvm::is_contained(decls, counterpart))
       continue;
-    auto *counterpartAttr =
-        counterpart->getAttrs().getAttribute<CArrayProjectionAttr>();
-    if (attr->getProjection() == CArrayProjection::HiddenStorage ||
-        (counterpartAttr && counterpartAttr->isVisible(decl->getASTContext())))
+    if (getEffectiveCArrayProjection(decl) == CArrayProjection::HiddenStorage ||
+        !isHiddenCArrayProjection(counterpart))
       shadowed.insert(decl);
   }
 
@@ -1284,9 +1311,9 @@ resolveTypeDeclsToNominal(Evaluator &evaluator,
 SelfBounds SelfBoundsFromWhereClauseRequest::evaluate(
     Evaluator &evaluator,
     llvm::PointerUnion<const TypeDecl *, const ExtensionDecl *> decl) const {
-  auto *typeDecl = decl.dyn_cast<const TypeDecl *>();
+  auto *typeDecl = dyn_cast<const TypeDecl *>(decl);
   auto *protoDecl = dyn_cast_or_null<const ProtocolDecl>(typeDecl);
-  auto *extDecl = decl.dyn_cast<const ExtensionDecl *>();
+  auto *extDecl = dyn_cast<const ExtensionDecl *>(decl);
 
   const DeclContext *dc =
       protoDecl ? (const DeclContext *)protoDecl : (const DeclContext *)extDecl;
@@ -1348,8 +1375,8 @@ SelfBounds SelfBoundsFromWhereClauseRequest::evaluate(
 
 SelfBounds swift::getSelfBoundsFromWhereClause(
     llvm::PointerUnion<const TypeDecl *, const ExtensionDecl *> decl) {
-  auto *typeDecl = decl.dyn_cast<const TypeDecl *>();
-  auto *extDecl = decl.dyn_cast<const ExtensionDecl *>();
+  auto *typeDecl = dyn_cast<const TypeDecl *>(decl);
+  auto *extDecl = dyn_cast<const ExtensionDecl *>(decl);
   auto &ctx = typeDecl ? typeDecl->getASTContext()
                        : extDecl->getASTContext();
   return evaluateOrDefault(ctx.evaluator,
@@ -3579,7 +3606,7 @@ DirectlyReferencedTypeDecls InheritedDeclsReferencedRequest::evaluate(
   if (auto typeRepr = typeLoc.getTypeRepr()) {
     // Figure out the context in which name lookup will occur.
     DeclContext *dc;
-    if (auto typeDecl = decl.dyn_cast<const TypeDecl *>())
+    if (auto typeDecl = dyn_cast<const TypeDecl *>(decl))
       dc = typeDecl->getInnermostDeclContext();
     else
       dc = (DeclContext *)cast<const ExtensionDecl *>(decl);
@@ -4349,8 +4376,8 @@ void swift::getDirectlyInheritedNominalTypeDecls(
     llvm::PointerUnion<const TypeDecl *, const ExtensionDecl *> decl,
     unsigned i, llvm::SmallVectorImpl<InheritedNominalEntry> &result,
     InvertibleProtocolSet &inverses, bool &anyObject) {
-  auto typeDecl = decl.dyn_cast<const TypeDecl *>();
-  auto extDecl = decl.dyn_cast<const ExtensionDecl *>();
+  auto typeDecl = dyn_cast<const TypeDecl *>(decl);
+  auto extDecl = dyn_cast<const ExtensionDecl *>(decl);
 
   ASTContext &ctx = typeDecl ? typeDecl->getASTContext()
                              : extDecl->getASTContext();
@@ -4415,7 +4442,7 @@ swift::getDirectlyInheritedNominalTypeDecls(
     getDirectlyInheritedNominalTypeDecls(decl, i, result, inverses, anyObject);
   }
 
-  auto *typeDecl = decl.dyn_cast<const TypeDecl *>();
+  auto *typeDecl = dyn_cast<const TypeDecl *>(decl);
   auto *protoDecl = dyn_cast_or_null<ProtocolDecl>(typeDecl);
   if (!protoDecl)
     return result;

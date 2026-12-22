@@ -69,13 +69,20 @@ private func tryPromoteAlloc(_ allocRef: AllocRefInstBase,
     return false
   }
 
-  // Usually resilient classes cannot be promoted anyway, because their initializers are
-  // not visible and let the object appear to escape.
-  if allocRef.type.nominal!.isResilient(in: allocRef.parentFunction) {
+  // The type of an `alloc_ref_dynamic` can be an archetype, e.g. `alloc_ref_dynamic %m, $T`
+  // where `T: SomeClass`. In this case we don't know the actual class - it can be any subclass
+  // which is e.g. resilient or has an isolated deinit.
+  guard let nominal = allocRef.type.nominal else {
     return false
   }
 
-  if let dtor = (allocRef.type.nominal as? ClassDecl)?.destructor {
+  // Usually resilient classes cannot be promoted anyway, because their initializers are
+  // not visible and let the object appear to escape.
+  if nominal.isResilient(in: allocRef.parentFunction) {
+    return false
+  }
+
+  if let dtor = (nominal as? ClassDecl)?.destructor {
     if dtor.isIsolated {
       // Classes (including actors) with isolated deinit can escape implicitly.
       //
@@ -87,7 +94,18 @@ private func tryPromoteAlloc(_ allocRef: AllocRefInstBase,
   }
 
   // The most important check: does the object escape the current function?
-  if allocRef.isEscaping(context) {
+  //
+  // Forming a weak reference to the object counts as an escape. Outside Embedded
+  // Swift, a weak reference makes the runtime allocate a side table for the
+  // object. The object owns its side table and releases it when the object's
+  // memory is freed, which never happens for a stack object. So each weak
+  // reference to a stack promoted object would leak a side table, even if the
+  // weak reference itself is destroyed before the object.
+  //
+  // This catches weak references which are formed in this function. A callee
+  // which forms a weak reference to an argument gets escape effects which let
+  // the argument escape (see ComputeEscapeEffects).
+  if allocRef.isEscaping(using: WeakReferenceEscapes(), context) {
     return false
   }
 
@@ -103,8 +121,9 @@ private func tryPromoteAlloc(_ allocRef: AllocRefInstBase,
   // object that's live and one that's in the middle of deinit, so it refuses
   // all weak references to stack objects.
   //
-  // Thus, in Embedded, any weak reference to the object must block stack
-  // promotion.
+  // Thus, in Embedded, any weak or unowned reference to the object must block
+  // stack promotion. (Weak references are already handled by the escape check
+  // above.)
   if context.options.enableEmbeddedSwift &&
      allocRef.isEscaping(using: FindWeakOrUnownedReference(), context) {
     return false
@@ -247,6 +266,13 @@ private func tryPromoteAlloc(_ allocRef: AllocRefInstBase,
 
   allocRef.setIsStackAllocatable(context)
   return true
+}
+
+/// Treats the forming of a weak reference to the value as an escape.
+private struct WeakReferenceEscapes : EscapeVisitor {
+  mutating func visitUse(operand: Operand, path: EscapePath) -> UseResult {
+    return operand.formsWeakReference ? .abort : .continueWalk
+  }
 }
 
 /// Detects a use which forms a weak or unowned reference to the value.

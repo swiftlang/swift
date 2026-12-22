@@ -1,13 +1,12 @@
-// RUN: %target-swift-emit-ir %s -parse-as-library -enable-experimental-feature Embedded -enable-experimental-feature NoncopyableCasting -target arm64-apple-macos14 -wmo -module-name main | %FileCheck %s --check-prefixes=CHECK,ALLOC
-// RUN: %target-swift-emit-ir %s -parse-as-library -enable-experimental-feature Embedded -enable-experimental-feature NoncopyableCasting -enable-experimental-feature TypedAllocation -target arm64-apple-macos14 -wmo -module-name main | %FileCheck %s --check-prefixes=CHECK,TYPED
-// RUN: %target-swift-emit-ir %s -parse-as-library -enable-experimental-feature Embedded -enable-experimental-feature NoncopyableCasting -no-allocations -target arm64-apple-macos14 -wmo -module-name main | %FileCheck %s --check-prefixes=CHECK,NOALLOC
+// RUN: %target-swift-emit-ir %s -parse-as-library -enable-experimental-feature Embedded -target arm64-apple-macos14 -wmo -module-name main | %FileCheck %s --check-prefixes=CHECK,ALLOC
+// RUN: %target-swift-emit-ir %s -parse-as-library -enable-experimental-feature Embedded -enable-experimental-feature TypedAllocation -target arm64-apple-macos14 -wmo -module-name main | %FileCheck %s --check-prefixes=CHECK,TYPED
+// RUN: %target-swift-emit-ir %s -parse-as-library -enable-experimental-feature Embedded -no-allocations -target arm64-apple-macos14 -wmo -module-name main | %FileCheck %s --check-prefixes=CHECK,NOALLOC
 
 // REQUIRES: OS=macosx
 // REQUIRES: SWIFT_STDLIB_ARCH=arm64
 // REQUIRES: embedded_stdlib
 // REQUIRES: swift_feature_Embedded
 // REQUIRES: swift_feature_TypedAllocation
-// REQUIRES: swift_feature_NoncopyableCasting
 
 // The Embedded casting runtime frees the box of an opaque existential after
 // taking a non-`Copyable` payload out of it, by calling

@@ -1,0 +1,4 @@
+// {"extraArgs":["-experimental-allow-module-with-compiler-errors","-emit-clang-header-path","/dev/null"],"kind":"typecheck","original":"3d0db245","signature":"void llvm::function_ref<void ((anonymous namespace)::ReferencedTypeFinder&, swift::TypeDecl const*)>::callback_fn<(anonymous namespace)::ModuleWriter::writeFunc(swift::FuncDecl const*)::'lambda'((anonymous namespace)::ReferencedTypeFinder&, swift::TypeDecl const*)>(long, (anonymous namespace)::ReferencedTypeFinder&, swift::TypeDecl const*)","signatureAssert":"Assertion failed: (ED->isCCompatibleEnum() || ED->hasClangNode()), function forwardDeclare","signatureNext":"ReferencedTypeFinder::visitNominalType"}
+// RUN: not --crash %target-swift-frontend -typecheck -experimental-allow-module-with-compiler-errors -emit-clang-header-path /dev/null %s
+enum a
+  @_cdecl("") func b -> a

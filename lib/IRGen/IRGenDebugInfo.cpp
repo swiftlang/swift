@@ -559,8 +559,8 @@ public:
       return cast<llvm::MDNode>(CachedInlinedAt->second);
 
     auto L = decodeFileAndLocation(CS->Loc);
-    auto Scope = getOrCreateScope(CS->Parent.dyn_cast<const SILDebugScope *>());
-    if (auto *Fn = CS->Parent.dyn_cast<SILFunction *>())
+    auto Scope = getOrCreateScope(dyn_cast<const SILDebugScope *>(CS->Parent));
+    if (auto *Fn = dyn_cast<SILFunction *>(CS->Parent))
       Scope = getOrCreateScope(Fn->getDebugScope());
     // Pretend transparent functions don't exist.
     if (!Scope)
@@ -577,7 +577,8 @@ private:
   /// Perform a couple of soundness checks on scopes.
   static bool parentScopesAreSane(const SILDebugScope *DS) {
     auto *Parent = DS;
-    while ((Parent = Parent->Parent.dyn_cast<const SILDebugScope *>())) {
+    while (
+        (Parent = dyn_cast_if_present<const SILDebugScope *>(Parent->Parent))) {
       if (!DS->InlinedCallSite)
         assert(!Parent->InlinedCallSite &&
                "non-inlined scope has an inlined parent");
@@ -1053,13 +1054,10 @@ private:
       default:
         return MainFile;
       }
-      if (Scope)
+      if (!Scope)
         return MainFile;
     }
-    if (Scope)
-      return cast<llvm::DIFile>(Scope);
-
-    return MainFile;
+    return cast<llvm::DIFile>(Scope);
   }
 
   static unsigned getStorageSizeInBits(const llvm::DataLayout &DL,
@@ -1427,9 +1425,13 @@ private:
       Members.push_back(member);
     }
 
+    llvm::DINodeArray Annotations = nullptr;
+    if (auto *CD = dyn_cast<ClassDecl>(Decl))
+      Annotations = getClassAnnotations(CD);
     llvm::DICompositeType *DITy = DBuilder.createStructType(
         Scope, Name, File, Line, SizeInBits, AlignInBits, Flags, DerivedFrom,
-        DBuilder.getOrCreateArray(Members), RuntimeLang, nullptr, UniqueID);
+        DBuilder.getOrCreateArray(Members), RuntimeLang, nullptr, UniqueID,
+        /*Specification=*/nullptr, /*NumExtraInhabitants=*/0, Annotations);
 
     if (auto SuperClassTy = UnsubstitutedType->getSuperclass()) {
       auto SuperClassDbgTy = DebugTypeInfo::getFromTypeInfo(
@@ -2045,6 +2047,26 @@ private:
     return llvm::MDNode::get(IGM.getLLVMContext(), Ops);
   }
 
+  /// Annotate what kind of class \p Decl is, which its DIE does not otherwise
+  /// say.
+  llvm::DINodeArray getClassAnnotations(ClassDecl *Decl) {
+    // Foreign reference types are mangled like C structs, so nothing else
+    // tells the debugger that their values are references.
+    if (Decl->isForeignReferenceType())
+      return DBuilder.getOrCreateArray(
+          {createFlagAnnotation("swift.ForeignReferenceType")});
+    // A CF type is a pointer to a struct in the Clang debug info, so nothing
+    // else tells the debugger that it is imported as a class.
+    if (Decl->getForeignClassKind() == ClassDecl::ForeignKind::CFType)
+      return DBuilder.getOrCreateArray({createFlagAnnotation("swift.CFType")});
+    // Instances of this class are reference counted by the Objective-C
+    // runtime.
+    if (Decl->getObjectModel() == ReferenceCounting::ObjC)
+      return DBuilder.getOrCreateArray(
+          {createFlagAnnotation("swift.ObjCClass")});
+    return nullptr;
+  }
+
   llvm::DICompositeType *
   createStruct(llvm::DIScope *Scope, StringRef Name, llvm::DIFile *File,
                unsigned Line, unsigned SizeInBits, unsigned AlignInBits,
@@ -2310,24 +2332,14 @@ private:
       }
 
       unsigned FwdDeclLine = 0;
-      llvm::DINodeArray Annotations = nullptr;
-      // Foreign reference types are mangled like C structs, so nothing else
-      // tells the debugger that their values are references.
-      if (Decl->isForeignReferenceType()) {
-        Annotations = DBuilder.getOrCreateArray(
-            {createFlagAnnotation("swift.ForeignReferenceType")});
-      } else if (Decl->getForeignClassKind() ==
-                 ClassDecl::ForeignKind::CFType) {
-        Annotations =
-            DBuilder.getOrCreateArray({createFlagAnnotation("swift.CFType")});
-      }
+      llvm::DINodeArray Annotations = getClassAnnotations(Decl);
       if (Opts.DebugInfoLevel > IRGenDebugInfoLevel::ASTTypes) {
         if (ClassTy->isSpecialized())
           return createSpecializedStructOrClassType(
               ClassTy, Scope, L.File, L.Line, SizeInBits, AlignInBits,
               Flags, MangledName);
 
-        auto *DIType = createStructType(ClassTy, Decl, Scope, File, L.Line,
+        auto *DIType = createStructType(ClassTy, Decl, Scope, L.File, L.Line,
                                         SizeInBits, AlignInBits, Flags,
                                         MangledName, nullptr, Annotations);
         assert(DIType && "Unexpected null DIType!");
@@ -3719,7 +3731,7 @@ llvm::DIScope *IRGenDebugInfoImpl::getOrCreateScope(const SILDebugScope *DS) {
 
   // If this is an (inlined) function scope, the function may
   // not have been created yet.
-  if (auto *SILFn = DS->Parent.dyn_cast<SILFunction *>()) {
+  if (auto *SILFn = dyn_cast_if_present<SILFunction *>(DS->Parent)) {
     auto *FnScope = SILFn->getDebugScope();
     // FIXME: This is a bug in the SIL deserialization.
     if (!FnScope)
@@ -3824,7 +3836,7 @@ IRGenDebugInfoImpl::emitFunction(const SILDebugScope *DS, llvm::Function *Fn,
 
   // Some IRGen-generated helper functions don't have a corresponding
   // SIL function, hence the dyn_cast.
-  auto *SILFn = DS ? DS->Parent.dyn_cast<SILFunction *>() : nullptr;
+  auto *SILFn = DS ? dyn_cast_if_present<SILFunction *>(DS->Parent) : nullptr;
 
   StringRef LinkageName;
   if (!outlinedFromName.empty())
@@ -3944,7 +3956,8 @@ IRGenDebugInfoImpl::emitFunction(const SILDebugScope *DS, llvm::Function *Fn,
        Rep == SILFunctionTypeRepresentation::WitnessMethod ||
        Rep == SILFunctionTypeRepresentation::CXXMethod ||
        Rep == SILFunctionTypeRepresentation::CFunctionPointer ||
-       Rep == SILFunctionTypeRepresentation::Thin)) {
+       Rep == SILFunctionTypeRepresentation::Thin ||
+       isKeyPathAccessorRepresentation(Rep))) {
     llvm::DISubprogram::DISPFlags SPFlags = llvm::DISubprogram::toSPFlags(
         /*IsLocalToUnit=*/Fn ? Fn->hasInternalLinkage() : true,
         /*IsDefinition=*/false, /*IsOptimized=*/Opts.shouldOptimize());
@@ -4139,7 +4152,7 @@ void IRGenDebugInfoImpl::emitVariableDeclaration(
       Scope = cast<llvm::DILexicalBlock>(Scope)->getScope();
   }
   assert(isa_and_nonnull<llvm::DIScope>(Scope) && "variable has no scope");
-  llvm::DIFile *Unit = getFile(Scope);
+  llvm::DIFile *Unit = VarLoc.File ? VarLoc.File : getFile(Scope);
   llvm::DIType *DITy = getOrCreateType(DbgTy);
   assert(DITy && "could not determine debug type of variable");
   if (VarInfo.Constant)
@@ -4317,7 +4330,7 @@ struct DbgIntrinsicEmitter {
   llvm::DbgRecord *insert(llvm::Value *Addr, llvm::DILocalVariable *VarInfo,
                           llvm::DIExpression *Expr,
                           const llvm::DILocation *DL) {
-    if (auto *Inst = InsertPt.dyn_cast<llvm::Instruction *>()) {
+    if (auto *Inst = dyn_cast<llvm::Instruction *>(InsertPt)) {
       return insert(Addr, VarInfo, Expr, DL, Inst);
     } else {
       return insert(Addr, VarInfo, Expr, DL,
@@ -4480,7 +4493,7 @@ void IRGenDebugInfoImpl::emitDbgIntrinsic(
 
     // Ok, we now have our insert pt. Call the appropriate operations.
     assert(InsertPt);
-    if (auto *InsertBefore = InsertPt.dyn_cast<llvm::Instruction *>()) {
+    if (auto *InsertBefore = dyn_cast<llvm::Instruction *>(InsertPt)) {
       inserter.insert(Storage, Var, Expr, DL, InsertBefore);
     } else {
       inserter.insert(Storage, Var, Expr, DL,

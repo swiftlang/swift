@@ -35,6 +35,11 @@ add_swift_target_library(swiftDistributed ${SWIFT_STDLIB_LIBRARY_BUILD_TYPES} IS
   DistributedMetadata.swift
   LocalTestingDistributedActorSystem.swift
 
+  # Tracing
+  TracingDistributed.swift
+  TracingDistributed.cpp
+  TracingDistributedSignpost.cpp
+
   SWIFT_MODULE_DEPENDS_IOS ${swift_distributed_darwin_dependencies}
   SWIFT_MODULE_DEPENDS_OSX ${swift_distributed_darwin_dependencies}
   SWIFT_MODULE_DEPENDS_TVOS ${swift_distributed_darwin_dependencies}
@@ -93,6 +98,10 @@ if(SWIFT_SHOULD_BUILD_EMBEDDED_STDLIB AND SWIFT_SHOULD_BUILD_EMBEDDED_DISTRIBUTE
   set(SWIFT_STDLIB_STABLE_ABI OFF)
   set(SWIFT_STDLIB_ENABLE_OBJC_INTEROP OFF)
   set(SWIFT_SDK_embedded_THREADING_PACKAGE embedded)
+  set(SWIFT_STDLIB_TRACING FALSE)
+  list(APPEND LLVM_OPTIONAL_SOURCES
+    TracingDistributed.cpp
+    TracingDistributedSignpost.cpp)
 
   # In Embedded Swift, all stdlib APIs should be available always. Replace
   # all availability macros with an empty expansion (`*`).

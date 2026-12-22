@@ -2041,6 +2041,21 @@ void swift::attachSafeFFImplPeerMacroIfNeeded(Decl *decl) {
       !isa_and_nonnull<clang::FunctionDecl>(importedAFD->getClangDecl()))
     return;
 
+  // `@c` cannot implement a function with C++ language linkage; the
+  // ObjCImplementationChecker diagnoses that, so generate no entry point.
+  if (cast<clang::FunctionDecl>(importedAFD->getClangDecl())
+          ->getLanguageLinkage() == clang::CXXLanguageLinkage)
+    return;
+
+  // The safe wrapper may take Span<[Mutable]Cell<T>> parameters, which the
+  // inverse transform does not support yet.
+  // FIXME: support Cell span parameters in `@_AddSafeFFImplPeer`.
+  if (ctx.LangOpts.hasFeature(Feature::SafeInteropCellSpanParameters)) {
+    ctx.Diags.diagnose(AFD->getLoc(),
+                       diag::implementation_safe_cell_span_parameters, AFD);
+    return;
+  }
+
   // A safe-interop result type is not yet supported: the inverse transform
   // emits no result conversion, so the generated C entry point would forward
   // to itself (infinite recursion). Diagnose and stop before attaching the
@@ -2848,10 +2863,16 @@ void AttributeChecker::visitCxxDeclAttr(CxxDeclAttr *attr) {
              attr->getAttrName());
 
   // @cxx may appear on a global function or on a function declared in a Swift
-  // extension of an imported C++ namespace or C++ record.
+  // extension of an imported C++ namespace or C++ record. An instance method
+  // may also be declared in an extension of a `Ref` of a cell of the record,
+  // which is then its `self`.
   auto *dc = D->getDeclContext();
+  bool isConstCell;
+  const auto *fn = dyn_cast<FuncDecl>(D);
+  bool hasCellSelf = fn && fn->isInstanceMember() &&
+                     importer::getCellSelfRecord(dc, isConstCell);
   if (dc->isTypeContext() && !importer::isClangNamespace(dc) &&
-      !importer::isClangCxxRecord(dc))
+      !importer::isClangCxxRecord(dc) && !hasCellSelf)
     diagnose(attr->getLocation(), diag::cxx_invalid_context, attr);
 
   // Reject using both @cxx and @objc on the same decl.
@@ -4859,7 +4880,7 @@ void AttributeChecker::visitDiscardableResultAttr(DiscardableResultAttr *attr) {
   if (auto *FD = dyn_cast<FuncDecl>(D)) {
     if (auto result = FD->getResultInterfaceType()) {
       auto resultIsVoid = result->isVoid();
-      if (resultIsVoid || result->isUninhabited()) {
+      if (resultIsVoid || result->isUninhabited(FD)) {
         diagnoseAndRemoveAttr(attr,
                               diag::discardable_result_on_void_never_function,
                               resultIsVoid);
@@ -6840,8 +6861,12 @@ void AttributeChecker::checkBackDeployedAttrs(
     auto availability = AvailabilityContext::forLocation(
         D->getLoc(), D->getInnermostDeclContext());
 
-    // Unavailable decls cannot be back deployed.
-    if (availability.isUnavailableForDomain(Domain)) {
+    // Unavailable decls cannot be back deployed. Skip this check in
+    // swiftinterfaces, though, since the declaration may have been available
+    // in source. For example, `@_spi_available` is printed as
+    // `@available(..., unavailable)` in public swiftinterfaces.
+    if (availability.isUnavailableForDomain(Domain) &&
+        !D->getDeclContext()->isInSwiftinterface()) {
       diagnose(AtLoc, diag::attr_has_no_effect_on_unavailable_decl, Attr, VD,
                Domain.getRemappedDomain(Ctx));
 
@@ -6972,12 +6997,12 @@ Type TypeChecker::checkReferenceOwnershipAttr(VarDecl *var, Type type,
           .fixItRemove(attr->getRange());
       attr->setInvalid();
     }
-    // Foreign reference types cannot be held as weak references, since the
-    // Swift runtime has no way to make the pointer null when the object is
-    // deallocated.
+    // Foreign reference types and their Swift subclasses cannot be held as
+    // weak references, since the Swift runtime has no way to make the pointer
+    // null when the object is deallocated.
     // Unowned references to foreign reference types are supported.
     if (ownershipKind == ReferenceOwnership::Weak &&
-        underlyingClass->isForeignReferenceType()) {
+        underlyingClass->getForeignReferenceSuperclassOrSelf()) {
       Diags
           .diagnose(attr->getLocation(),
                     diag::invalid_ownership_incompatible_foreign_reference_type,
@@ -7320,6 +7345,8 @@ static bool conformsToDifferentiable(Type type,
   auto &ctx = type->getASTContext();
   auto *differentiableProto =
       ctx.getProtocol(KnownProtocolKind::Differentiable);
+  if (!differentiableProto)
+    return false;
   auto conf = checkConformance(type, differentiableProto);
   if (conf.isInvalid())
     return false;
@@ -8926,13 +8953,14 @@ DerivativeAttrOriginalDeclRequest::evaluate(Evaluator &evaluator,
       attr->setInvalid();
 
   // If the typechecker has resolved the original function, return it.
-  if (auto *FD = attr->OriginalFunctions.dyn_cast<AbstractFunctionDecl **>())
+  if (auto *FD =
+          dyn_cast_if_present<AbstractFunctionDecl **>(attr->OriginalFunctions))
     return llvm::TinyPtrVector<AbstractFunctionDecl *>(
         ArrayRef(FD, attr->NumOriginalFunctions));
 
   // If the function can be lazily resolved, do so now.
   if (auto *ResolverContextData =
-          attr->OriginalFunctions.dyn_cast<uint64_t *>()) {
+          dyn_cast_if_present<uint64_t *>(attr->OriginalFunctions)) {
     assert(attr->Resolver && "resolver must be set");
     llvm::TinyPtrVector<AbstractFunctionDecl *> resolvedAFDs;
     for (auto declID :
@@ -10594,7 +10622,7 @@ FileDefaults FileDefaultsRequest::evaluate(Evaluator &evaluator,
   FileDefaults result;
 
   for (auto item : file->getTopLevelItems()) {
-    auto *FDD = dyn_cast_or_null<FileDefaultDecl>(item.dyn_cast<Decl *>());
+    auto *FDD = dyn_cast_or_null<FileDefaultDecl>(dyn_cast<Decl *>(item));
     if (!FDD)
       continue;
 

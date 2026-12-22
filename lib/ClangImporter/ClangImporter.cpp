@@ -258,29 +258,10 @@ namespace {
         Impl.getClangInstance()->getPreprocessorOpts().ImplicitPCHInclude =
             PCH.value();
         Impl.IsReadingBridgingPCH = true;
-        Impl.setSinglePCHImport(PCH.value());
+        Impl.setSinglePCHImport(PCH);
       }
 
       return true;
-    }
-  };
-
-  class StdStringMemBuffer : public llvm::MemoryBuffer {
-    const std::string storage;
-    const std::string name;
-  public:
-    StdStringMemBuffer(std::string &&source, StringRef name)
-        : storage(std::move(source)), name(name.str()) {
-      init(storage.data(), storage.data() + storage.size(),
-           /*null-terminated=*/true);
-    }
-
-    StringRef getBufferIdentifier() const override {
-      return name;
-    }
-
-    BufferKind getBufferKind() const override {
-      return MemoryBuffer_Malloc;
     }
   };
 
@@ -527,7 +508,7 @@ static inline bool isPCHFilenameExtension(StringRef path) {
 
 /// Disables the IO sandbox for running the Clang driver, which is not
 /// sandboxed, as in clang. A direct cc1 module build only runs the driver to
-/// compute the code generation options for -clang-target.
+/// compute the target options for -clang-target.
 static llvm::sys::sandbox::ScopedSetting
 bypassSandboxForClangDriver(const ASTContext &ctx) {
   ASSERT((!ctx.ClangImporterOpts.DirectClangCC1ModuleBuild ||
@@ -613,9 +594,10 @@ static void addDefaultPICArgument(std::vector<std::string> &invocationArgStrs,
     llvm::append_values(invocationArgStrs, "-fPIC");
 }
 
-void importer::getNormalInvocationArguments(
-    std::vector<std::string> &invocationArgStrs, ASTContext &ctx,
-    bool ignoreClangTarget) {
+/// Add command-line arguments for a normal import of Clang code.
+static void
+getNormalInvocationArguments(std::vector<std::string> &invocationArgStrs,
+                             ASTContext &ctx, bool ignoreClangTarget) {
   const auto &LangOpts = ctx.LangOpts;
   llvm::Triple triple = LangOpts.Target;
   // Use clang specific target triple if given.
@@ -720,6 +702,20 @@ void importer::getNormalInvocationArguments(
   if (LangOpts.EnableCXXInterop && !ctx.CASOpts.HasImmutableFileSystem) {
     if (auto path = getCxxShimModuleMapPath(searchPathOpts, LangOpts, triple,
                                             *ctx.SourceMgr.getFileSystem())) {
+      invocationArgStrs.push_back((Twine("-fmodule-map-file=") + *path).str());
+    }
+  }
+
+  // The resource directory's parent module map declares the modules the
+  // standard library depends on (SwiftShims, SwiftPlatform, ...). Clang
+  // normally discovers it through the `-isystem <resource-dir>` above, but
+  // not when the client disables implicit modules/module map loading.
+  if (!ctx.CASOpts.HasImmutableFileSystem &&
+      !importerOpts.DirectClangCC1ModuleBuild &&
+      !importerOpts.DisableImplicitClangModules &&
+      implicitModuleMapsDisabled(importerOpts.ExtraArgs)) {
+    if (auto path = getResourceDirModuleMapPath(
+            searchPathOpts, *ctx.SourceMgr.getFileSystem())) {
       invocationArgStrs.push_back((Twine("-fmodule-map-file=") + *path).str());
     }
   }
@@ -997,7 +993,8 @@ getEmbedBitcodeInvocationArguments(std::vector<std::string> &invocationArgStrs,
   addDefaultPICArgument(invocationArgStrs, ctx.LangOpts, ctx.LangOpts.Target);
 }
 
-void importer::addCommonInvocationArguments(
+/// Add command-line arguments common to all imports of Clang code.
+static void addCommonInvocationArguments(
     std::vector<std::string> &invocationArgStrs, ASTContext &ctx,
     bool requiresBuiltinHeadersInSystemModules, bool needSystemVFSOverlay,
     bool ignoreClangTarget) {
@@ -1342,7 +1339,7 @@ ClangImporter::getOrCreatePCH(const ClangImporterOptions &ImporterOptions,
     }
   }
 
-  return PCHFilename.value();
+  return PCHFilename;
 }
 
 std::string
@@ -1728,6 +1725,7 @@ std::unique_ptr<ClangImporter> ClangImporter::create(
   auto actualDiagClient = std::make_unique<ClangDiagnosticConsumer>(
       importer->Impl, instance.getDiagnosticOpts(),
       importerOpts.DumpClangDiagnostics);
+  importer->Impl.DiagClient = actualDiagClient.get();
   instance.createVirtualFileSystem(std::move(vfs), actualDiagClient.get());
   instance.createFileManager();
   instance.createDiagnostics(actualDiagClient.release());
@@ -1756,6 +1754,12 @@ std::unique_ptr<ClangImporter> ClangImporter::create(
         ctx, instance.getVirtualFileSystemPtr(), /*forCodeGen=*/true);
     if (!swiftTargetClangInvocation)
       return nullptr;
+    // In direct cc1 mode, ExtraArgs are cc1 arguments and are not passed to
+    // the driver building this invocation. Take the CodeGen options from the
+    // cc1 arguments so options such as '-Xcc -O2' still apply.
+    if (importerOpts.DirectClangCC1ModuleBuild)
+      swiftTargetClangInvocation->getCodeGenOpts() =
+          importer->Impl.Invocation->getCodeGenOpts();
   }
   importer->Impl.configureOptionsForCodeGen(clangDiags, IRGenOpts,
                                             swiftTargetClangInvocation.get());
@@ -2122,7 +2126,7 @@ bool ClangImporter::Implementation::importHeader(
 
   // Wrap all Clang imports under a Swift import decl.
   for (auto &Import : BridgeHeaderTopLevelImports) {
-    if (auto *ClangImport = Import.dyn_cast<clang::ImportDecl*>()) {
+    if (auto *ClangImport = dyn_cast<clang::ImportDecl *>(Import)) {
       Import = createImportDecl(SwiftContext, adapter, ClangImport, {});
     }
   }
@@ -2399,7 +2403,15 @@ ClangImporter::cloneCompilerInstanceForPrecompiling() {
   clonedInstance->setVirtualFileSystem(
       Impl.Instance->getVirtualFileSystemPtr());
   clonedInstance->setFileManager(Impl.Instance->getFileManagerPtr());
-  clonedInstance->createDiagnostics(&Impl.Instance->getDiagnosticClient(),
+
+  // When createDiagnostics was called on the original instance, it may
+  // have chained our diagnostic consumer with one of its own (e.g. for
+  // -serialize-diagnostics). It will do so again when we call createDiagnostics
+  // on the clone, so we pass only our DiagClient here (and not the
+  // instance's current diagnostic consumer) to ensure the clone only
+  // has one copy of any "additional" diagnostics consumers.
+  ASSERT(Impl.DiagClient && "Clang diagnostic consumer not set up");
+  clonedInstance->createDiagnostics(Impl.DiagClient,
                                     /*ShouldOwnClient=*/false);
   clonedInstance->createSourceManager();
   clonedInstance->setTarget(&Impl.Instance->getTarget());
@@ -2741,8 +2753,8 @@ ModuleDecl *ClangImporter::Implementation::loadModuleClang(
   }
 
   auto &diagEngine = Instance->getDiagnostics();
-  auto &rawDiagClient = *diagEngine.getClient();
-  auto &diagClient = static_cast<ClangDiagnosticConsumer &>(rawDiagClient);
+  ASSERT(DiagClient && "Clang diagnostic consumer not set up");
+  auto &diagClient = *DiagClient;
 
   auto loadModule = [&](clang::ModuleIdPath path,
                         clang::Module::NameVisibilityKind visibility)
@@ -3069,7 +3081,26 @@ bool PlatformAvailability::treatDeprecatedAsUnavailable(
 
   case PlatformKind::macCatalyst:
   case PlatformKind::macCatalystApplicationExtension:
-    // ClangImporter does not yet support macCatalyst.
+    if (major == 13) {
+      // When synthesizing a "maccatalyst" availability attribute from an
+      // "ios" availability attribute, clang implicitly clamps
+      // the versions to 13.1. Unfortunately, since Swift checks for iOS 7
+      // as the deprecation version at which declarations should become
+      // unavailable, this causes declarations which should be treated
+      // as unavailable to be treated as deprecated under macCatalyst.
+      // To handle this, look for a clang iOS attribute indicating that
+      // the declaration was deprecated on iOS 7 or earlier. If found,
+      // treat the declaration as unavailable.
+      for (auto *attr : clangDecl->specific_attrs<clang::AvailabilityAttr>()) {
+        if (attr->getPlatform()->getName() != "ios")
+          continue;
+        llvm::VersionTuple iOSVersion = attr->getDeprecated();
+        if (iOSVersion.empty())
+          continue;
+        if (iOSVersion.getMajor() <= 7)
+          return true;
+      }
+    }
     return false;
 
   case PlatformKind::watchOS:
@@ -3119,11 +3150,11 @@ bool PlatformAvailability::treatDeprecatedAsUnavailable(
 
 static CArrayProjection selectCArrayProjection(ASTContext &ctx) {
   // Unconditionally enable modern types.
-  if (ctx.LangOpts.hasFeature(Feature::ModernImportedCArraysOnly))
+  if (ctx.LangOpts.hasFeature(Feature::ImportInlineArraysOnly))
     return CArrayProjection::Modern;
 
   // Enable only if target is high enough to guarantee support.
-  if (ctx.LangOpts.hasFeature(Feature::ModernImportedCArrays)) {
+  if (ctx.LangOpts.hasFeature(Feature::ImportInlineArrays)) {
     auto targetAvailability = AvailabilityRange::forInliningTarget(ctx);
     auto typeAvailability = ctx.getInlineArrayAvailability();
 
@@ -3132,11 +3163,10 @@ static CArrayProjection selectCArrayProjection(ASTContext &ctx) {
     } else {
       // Did the user explicitly enable this? If so, we should warn them they're
       // not getting it.
-      auto langMode = Feature::ModernImportedCArrays.getLanguageMode()
+      auto langMode = Feature::ImportInlineArrays.getLanguageMode()
                           .value_or(LanguageMode::future);
       if (!ctx.LangOpts.isLanguageModeAtLeast(langMode)) {
-        ctx.Diags.diagnose(SourceLoc(),
-                           diag::cannot_enable_modern_imported_c_arrays,
+        ctx.Diags.diagnose(SourceLoc(), diag::cannot_enable_inline_arrays,
                            ctx.getTargetAvailabilityDomain(),
                            targetAvailability, typeAvailability);
       }
@@ -3426,11 +3456,6 @@ ClangImporter::Implementation::exportSourceLoc(SourceLoc loc) {
 SourceLoc
 ClangImporter::Implementation::importSourceLoc(clang::SourceLocation loc) {
   return BuffersForDiagnostics.resolveSourceLocation(Instance->getSourceManager(), loc);
-}
-
-SourceRange
-ClangImporter::Implementation::importSourceRange(clang::SourceRange range) {
-  return SourceRange(importSourceLoc(range.getBegin()), importSourceLoc(range.getEnd()));
 }
 
 #pragma mark Importing names
@@ -3790,27 +3815,6 @@ static bool isVisibleFromModule(const ClangModuleUnit *ModuleFilter,
 
 
 namespace {
-class ClangVectorDeclConsumer : public clang::VisibleDeclConsumer {
-  std::vector<clang::NamedDecl *> results;
-public:
-  ClangVectorDeclConsumer() = default;
-
-  void FoundDecl(clang::NamedDecl *ND, clang::NamedDecl *Hiding,
-                 clang::DeclContext *Ctx, bool InBaseClass) override {
-    if (!ND->getIdentifier())
-      return;
-
-    if (ND->isModulePrivate())
-      return;
-
-    results.push_back(ND);
-  }
-
-  llvm::MutableArrayRef<clang::NamedDecl *> getResults() {
-    return results;
-  }
-};
-
 class FilteringVisibleDeclConsumer : public swift::VisibleDeclConsumer {
   swift::VisibleDeclConsumer &NextConsumer;
   const ClangModuleUnit *ModuleFilter;
@@ -4403,12 +4407,12 @@ bool ClangImporter::Implementation::isVisibleClangEntry(
 
 bool ClangImporter::Implementation::isVisibleClangEntry(
     SwiftLookupTable::SingleEntry entry) const {
-  if (auto clangDecl = entry.dyn_cast<clang::NamedDecl *>()) {
+  if (auto clangDecl = dyn_cast_if_present<clang::NamedDecl *>(entry)) {
     return isVisibleClangEntry(clangDecl);
   }
 
   // If it's a macro from a module, check whether the module has been imported.
-  if (auto moduleMacro = entry.dyn_cast<clang::ModuleMacro *>()) {
+  if (auto moduleMacro = dyn_cast_if_present<clang::ModuleMacro *>(entry)) {
     clang::Module *module = moduleMacro->getOwningModule();
     return module->NameVisibility == clang::Module::AllVisible;
   }
@@ -4447,7 +4451,7 @@ ClangModuleUnit::lookupNestedType(Identifier name,
     // If the entry is not visible, skip it.
     if (!owner.isVisibleClangEntry(entry)) continue;
 
-    auto *clangDecl = entry.dyn_cast<clang::NamedDecl *>();
+    auto *clangDecl = dyn_cast<clang::NamedDecl *>(entry);
     if (!clangDecl)
       continue;
 
@@ -4523,7 +4527,7 @@ void ClangImporter::loadExtensions(NominalTypeDecl *nominal,
         // If the entry is not visible, skip it.
         if (!Impl.isVisibleClangEntry(entry)) continue;
 
-        if (auto decl = entry.dyn_cast<clang::NamedDecl *>()) {
+        if (auto decl = dyn_cast<clang::NamedDecl *>(entry)) {
           // Import the context of this declaration, which has the
           // side effect of creating instantiations.
           (void)Impl.importDeclContextOf(decl, effectiveClangContext);
@@ -4651,16 +4655,16 @@ void ClangModuleUnit::lookupObjCMethods(
     if (objcMethod->isPropertyAccessor())
       (void)owner.importDecl(objcMethod->findPropertyDecl(true),
                              owner.CurrentVersion);
-    Decl *imported = owner.importDecl(objcMethod, owner.CurrentVersion);
-    if (!imported) continue;
-
-    if (auto func = dyn_cast<AbstractFunctionDecl>(imported))
-      results.push_back(func);
-
-    // If there is an alternate declaration, also look at it.
-    for (auto alternate : owner.getAlternateDecls(imported)) {
-      if (auto func = dyn_cast<AbstractFunctionDecl>(alternate))
+    for (auto *imported : getDeclsForAllCArrayProjections(
+             owner.importDecl(objcMethod, owner.CurrentVersion))) {
+      if (auto func = dyn_cast<AbstractFunctionDecl>(imported))
         results.push_back(func);
+
+      // If there is an alternate declaration, also look at it.
+      for (auto alternate : owner.getAlternateDecls(imported)) {
+        if (auto func = dyn_cast<AbstractFunctionDecl>(alternate))
+          results.push_back(func);
+      }
     }
   }
 }
@@ -5069,7 +5073,7 @@ void CArrayProjectionVerifier::verifyCache() {
         fail("ImportedDecls has no entry for a counterpart C array "
              "projection", clangDecl, D);
       }
-      if (*found != importer::getDeclForCArrayProjection(D, projection))
+      if (*found != getDeclForCArrayProjection(D, projection))
         fail("ImportedDecls entry for a C array projection doesn't match "
              "its counterpart", clangDecl, D);
     }
@@ -5338,7 +5342,7 @@ void CArrayProjectionVerifier::verifyCounterpartConsistency(
   // Check the accessors on a stored variable's modern projection. Since they
   // have no counterparts, we must work starting from the stored property.
   if (auto *storedVar = dyn_cast<VarDecl>(counterpart)) {
-    if (storedVar && storedVar->hasStorage()) {
+    if (storedVar->hasStorage()) {
       auto *modernVar = cast<VarDecl>(modern);
       auto *getter = modernVar->getAccessor(AccessorKind::Get);
       auto *setter = modernVar->getAccessor(AccessorKind::Set);
@@ -5453,6 +5457,13 @@ ClangModuleUnit::ClangModuleUnit(ModuleDecl &M,
 StringRef ClangModuleUnit::getModuleDefiningPath() const {
   if (!clangModule || clangModule->DefinitionLoc.isInvalid())
     return "";
+
+  // A module deserialized from a PCM knows the path of its module map without
+  // resolving DefinitionLoc. Resolving it reads the module map as an input
+  // file of the PCM, which is a hard error if that file no longer exists.
+  const clang::Module *topLevel = clangModule->getTopLevelModule();
+  if (topLevel->IsFromModuleFile && !topLevel->PresumedModuleMapFile.empty())
+    return topLevel->PresumedModuleMapFile;
 
   auto &clangSourceMgr = owner.getClangASTContext().getSourceManager();
   return clangSourceMgr.getFilename(clangModule->DefinitionLoc);
@@ -5976,23 +5987,16 @@ bool ClangImporter::Implementation::lookupValue(SwiftLookupTable &table,
         if (isVisibleClangEntry(entry)) {
           if (auto func = dyn_cast_or_null<FuncDecl>(
                   importDeclReal(entry->getMostRecentDecl(), CurrentVersion))) {
-            if (auto synthesizedOperator =
-                    getCXXSynthesizedOperatorFunc(func)) {
-              consumer.foundDecl(synthesizedOperator,
-                                 DeclVisibilityKind::VisibleAtTopLevel);
-              declFound = true;
-            }
-
-            // The other C array projection of the function has an operator
-            // of its own.
-            if (auto *legacyFunc =
-                    importer::getDeclForCounterpartCArrayProjection(func))
-              if (auto legacyOperator =
-                      getCXXSynthesizedOperatorFunc(legacyFunc)) {
-                consumer.foundDecl(legacyOperator,
+            // Each C array projection of the function has an operator of its
+            // own.
+            for (auto projection : getDeclsForAllCArrayProjections(func)) {
+              if (auto synthesizedOperator =
+                      getCXXSynthesizedOperatorFunc(projection)) {
+                consumer.foundDecl(synthesizedOperator,
                                    DeclVisibilityKind::VisibleAtTopLevel);
                 declFound = true;
               }
+            }
           }
         }
       }
@@ -6005,7 +6009,7 @@ bool ClangImporter::Implementation::lookupValue(SwiftLookupTable &table,
 
     ValueDecl *decl = nullptr;
     // If it's a Clang declaration, try to import it.
-    if (auto clangDecl = entry.dyn_cast<clang::NamedDecl *>()) {
+    if (auto clangDecl = dyn_cast<clang::NamedDecl *>(entry)) {
       bool isNamespace = isa<clang::NamespaceDecl>(clangDecl);
       Decl *realDecl =
           importDeclReal(clangDecl->getMostRecentDecl(), CurrentVersion,
@@ -6017,9 +6021,9 @@ bool ClangImporter::Implementation::lookupValue(SwiftLookupTable &table,
       if (!decl) continue;
     } else if (!name.isSpecial()) {
       // Try to import a macro.
-      if (auto modMacro = entry.dyn_cast<clang::ModuleMacro *>())
+      if (auto modMacro = dyn_cast<clang::ModuleMacro *>(entry))
         decl = importMacro(name.getBaseIdentifier(), modMacro);
-      else if (auto clangMacro = entry.dyn_cast<clang::MacroInfo *>())
+      else if (auto clangMacro = dyn_cast<clang::MacroInfo *>(entry))
         decl = importMacro(name.getBaseIdentifier(), clangMacro);
       else
         llvm_unreachable("new kind of lookup table entry");
@@ -6038,41 +6042,43 @@ bool ClangImporter::Implementation::lookupValue(SwiftLookupTable &table,
     // If the name matched, report this result.
     bool anyMatching = false;
 
-    // Use the base name for operators; they likely won't have parameters.
-    auto foundDeclName = decl->getName();
-    if (foundDeclName.isOperator())
-      foundDeclName = foundDeclName.getBaseName();
+    for (auto *projection : getDeclsForAllCArrayProjections(decl)) {
+      // Use the base name for operators; they likely won't have parameters.
+      auto foundDeclName = projection->getName();
+      if (foundDeclName.isOperator())
+        foundDeclName = foundDeclName.getBaseName();
 
-    if (foundDeclName.matchesRef(name) &&
-        decl->getDeclContext()->isModuleScopeContext()) {
-      consumer.foundDecl(decl, DeclVisibilityKind::VisibleAtTopLevel);
-      anyMatching = true;
-    }
-
-    // If there is an alternate declaration and the name matches,
-    // report this result.
-    for (auto alternate : getAlternateDecls(decl)) {
-      if (alternate->getName().matchesRef(name) &&
-          alternate->getDeclContext()->isModuleScopeContext()) {
-        consumer.foundDecl(alternate, DeclVisibilityKind::VisibleAtTopLevel);
+      if (foundDeclName.matchesRef(name) &&
+          projection->getDeclContext()->isModuleScopeContext()) {
+        consumer.foundDecl(projection, DeclVisibilityKind::VisibleAtTopLevel);
         anyMatching = true;
       }
-    }
 
-    // Visit auxiliary declarations to check for name matches.
-    decl->visitAuxiliaryDecls([&](Decl *aux) {
-      if (auto auxValue = dyn_cast<ValueDecl>(aux)) {
-        if (auxValue->getName().matchesRef(name) &&
-            auxValue->getDeclContext()->isModuleScopeContext()) {
-          consumer.foundDecl(auxValue, DeclVisibilityKind::VisibleAtTopLevel);
+      // If there is an alternate declaration and the name matches,
+      // report this result.
+      for (auto alternate : getAlternateDecls(projection)) {
+        if (alternate->getName().matchesRef(name) &&
+            alternate->getDeclContext()->isModuleScopeContext()) {
+          consumer.foundDecl(alternate, DeclVisibilityKind::VisibleAtTopLevel);
           anyMatching = true;
         }
       }
-    });
+
+      // Visit auxiliary declarations to check for name matches.
+      projection->visitAuxiliaryDecls([&](Decl *aux) {
+        if (auto auxValue = dyn_cast<ValueDecl>(aux)) {
+          if (auxValue->getName().matchesRef(name) &&
+              auxValue->getDeclContext()->isModuleScopeContext()) {
+            consumer.foundDecl(auxValue, DeclVisibilityKind::VisibleAtTopLevel);
+            anyMatching = true;
+          }
+        }
+      });
+    }
 
     // If we have a declaration and nothing matched so far, try the names used
     // in other versions of Swift.
-    if (auto clangDecl = entry.dyn_cast<clang::NamedDecl *>()) {
+    if (auto clangDecl = dyn_cast<clang::NamedDecl *>(entry)) {
       const clang::NamedDecl *recentClangDecl =
           clangDecl->getMostRecentDecl();
 
@@ -6103,12 +6109,15 @@ bool ClangImporter::Implementation::lookupValue(SwiftLookupTable &table,
                                                    nameVersion));
         if (!alternateNamedDecl || alternateNamedDecl == decl)
           return;
-        assert(alternateNamedDecl->getName().matchesRef(name) &&
-               "importFullName behaved differently from importDecl");
-        if (alternateNamedDecl->getDeclContext()->isModuleScopeContext()) {
-          consumer.foundDecl(alternateNamedDecl,
-                             DeclVisibilityKind::VisibleAtTopLevel);
-          anyMatching = true;
+        for (auto *projection :
+                 getDeclsForAllCArrayProjections(alternateNamedDecl)) {
+          assert(projection->getName().matchesRef(name) &&
+                 "importFullName behaved differently from importDecl");
+          if (projection->getDeclContext()->isModuleScopeContext()) {
+            consumer.foundDecl(projection,
+                               DeclVisibilityKind::VisibleAtTopLevel);
+            anyMatching = true;
+          }
         }
       });
     }
@@ -6151,20 +6160,23 @@ void ClangImporter::Implementation::lookupObjCMembers(
       if (!decl)
         return false;
 
-      // If the name we found matches, report the declaration.
-      // FIXME: If we didn't need to check alternate decls here, we could avoid
-      // importing the member at all by checking importedName ahead of time.
-      if (decl->getName().matchesRef(name)) {
-        consumer.foundDecl(decl, DeclVisibilityKind::DynamicLookup,
-                           DynamicLookupInfo::AnyObject);
-      }
-
-      // Check for an alternate declaration; if its name matches,
-      // report it.
-      for (auto alternate : getAlternateDecls(decl)) {
-        if (alternate->getName().matchesRef(name)) {
-          consumer.foundDecl(alternate, DeclVisibilityKind::DynamicLookup,
+      for (auto *projection : getDeclsForAllCArrayProjections(decl)) {
+        // If the name we found matches, report the declaration.
+        // FIXME: If we didn't need to check alternate decls here, we could
+        // avoid importing the member at all by checking importedName ahead of
+        // time.
+        if (projection->getName().matchesRef(name)) {
+          consumer.foundDecl(projection, DeclVisibilityKind::DynamicLookup,
                              DynamicLookupInfo::AnyObject);
+        }
+
+        // Check for an alternate declaration; if its name matches,
+        // report it.
+        for (auto alternate : getAlternateDecls(projection)) {
+          if (alternate->getName().matchesRef(name)) {
+            consumer.foundDecl(alternate, DeclVisibilityKind::DynamicLookup,
+                               DynamicLookupInfo::AnyObject);
+          }
         }
       }
       return true;
@@ -6225,7 +6237,7 @@ void ClangImporter::Implementation::diagnoseMemberValue(
 void ClangImporter::Implementation::diagnoseTargetDirectly(
     ImportDiagnosticTarget target,
     llvm::SmallPtrSetImpl<const clang::Decl *> &visited) {
-  if (const clang::Decl *decl = target.dyn_cast<const clang::Decl *>()) {
+  if (const clang::Decl *decl = dyn_cast<const clang::Decl *>(target)) {
     if (visited.insert(decl).second)
       Walker.TraverseDecl(const_cast<clang::Decl *>(decl));
 
@@ -6240,7 +6252,7 @@ void ClangImporter::Implementation::diagnoseTargetDirectly(
       if (*definition && visited.insert(*definition).second)
         Walker.TraverseDecl(const_cast<clang::Decl *>(*definition));
   } else if (const clang::MacroInfo *macro =
-                 target.dyn_cast<const clang::MacroInfo *>()) {
+                 dyn_cast<const clang::MacroInfo *>(target)) {
     Walker.VisitMacro(macro);
   }
 }
@@ -6248,14 +6260,13 @@ void ClangImporter::Implementation::diagnoseTargetDirectly(
 ImportDiagnosticTarget
 ClangImporter::Implementation::importDiagnosticTargetFromLookupTableEntry(
     SwiftLookupTable::SingleEntry entry) {
-  if (clang::NamedDecl *decl = entry.dyn_cast<clang::NamedDecl *>()) {
+  if (clang::NamedDecl *decl = dyn_cast<clang::NamedDecl *>(entry)) {
     return decl;
   }
-  if (const clang::MacroInfo *macro = entry.dyn_cast<clang::MacroInfo *>()) {
+  if (const clang::MacroInfo *macro = dyn_cast<clang::MacroInfo *>(entry)) {
     return macro;
   }
-  if (const clang::ModuleMacro *macro =
-          entry.dyn_cast<clang::ModuleMacro *>()) {
+  if (const clang::ModuleMacro *macro = dyn_cast<clang::ModuleMacro *>(entry)) {
     return macro->getMacroInfo();
   }
   llvm_unreachable("SwiftLookupTable::Single entry must be a NamedDecl, "
@@ -6279,7 +6290,7 @@ bool ClangImporter::Implementation::emitDiagnosticsForTarget(
   for (const auto &entry : llvm::reverse(diags)) {
     clang::SourceLocation loc = entry.loc.isValid() ? entry.loc : fallbackLoc;
     HeaderLoc hdrLoc(loc);
-    if (const auto *declTarget = target.dyn_cast<const clang::Decl *>()) {
+    if (const auto *declTarget = dyn_cast<const clang::Decl *>(target)) {
       if (const auto *func = llvm::dyn_cast<clang::FunctionDecl>(declTarget)) {
         if (func->isTemplateInstantiation()) {
           if (const auto *pattern = func->getTemplateInstantiationPattern()) {
@@ -6361,12 +6372,9 @@ static bool checkConditionalParams(
     const auto &argList = specDecl->getTemplateArgs();
     for (auto argToCheck : argumentsToCheck) {
       auto arg = argList[argToCheck.first];
-      llvm::SmallVector<clang::TemplateArgument, 1> nonPackArgs;
-      if (arg.getKind() == clang::TemplateArgument::Pack) {
-        auto pack = arg.getPackAsArray();
-        nonPackArgs.assign(pack.begin(), pack.end());
-      } else
-        nonPackArgs.push_back(arg);
+      auto nonPackArgs = arg.getKind() == clang::TemplateArgument::Pack
+                             ? arg.getPackAsArray()
+                             : ArrayRef<clang::TemplateArgument>(arg);
       for (auto nonPackArg : nonPackArgs) {
         if (nonPackArg.getKind() != clang::TemplateArgument::Type) {
           if (impl && impl->DiagnosedConditionalAttrParams
@@ -6417,7 +6425,7 @@ getConditionalAttrParams(clang::SwiftAttrAttr *swiftAttr, StringRef attrName) {
 
 static ConditionalAttrParams
 getConditionalAttrParams(const clang::NamedDecl *decl, StringRef attrName) {
-  for (auto *swiftAttr : decl->specific_attrs<clang::SwiftAttrAttr>()) {
+  for (auto *swiftAttr : getSwiftAttrs(decl)) {
     if (swiftAttr->getAttribute().starts_with(attrName))
       return getConditionalAttrParams(swiftAttr, attrName);
   }
@@ -6473,6 +6481,8 @@ canDeriveNonEscapabilityFromMembers(const clang::CXXRecordDecl *decl) {
   return true;
 }
 
+namespace {
+
 /// An escapability verdict, with the reason behind it when it is Unknown.
 ///
 /// The reason is absent on paths that reach Unknown without recording one -- an
@@ -6483,6 +6493,8 @@ struct EscapabilityResult {
   CxxEscapability escapability;
   std::optional<importer::CxxUnknownEscapability> unknown;
 };
+
+} // end anonymous namespace
 
 /// The shared implementation of ClangTypeEscapability.
 static EscapabilityResult
@@ -6817,7 +6829,7 @@ getCalledBaseCxxMethod(ClangImporter &importer, const FuncDecl *baseMember) {
   if (body->getElements().empty())
     return nullptr;
   ReturnStmt *returnStmt = dyn_cast_or_null<ReturnStmt>(
-      body->getElements().front().dyn_cast<Stmt *>());
+      dyn_cast<Stmt *>(body->getElements().front()));
   if (!returnStmt)
     return nullptr;
   Expr *returnExpr = returnStmt->getResult();
@@ -6871,8 +6883,7 @@ static FuncDecl *synthesizeBaseFunctionDeclCall(ClangImporter &importer,
       cast_or_null<FuncDecl>(importer.importDeclDirectly(newClangMethod));
 
   // Switch C array projections if we got the wrong one.
-  return importer::getDeclForCArrayProjectionMatching(forwardingMethod,
-                                                      baseMember);
+  return getDeclForCArrayProjectionMatching(forwardingMethod, baseMember);
 }
 
 // Generates the body of a derived method, that invokes the base
@@ -7606,6 +7617,10 @@ static ValueDecl *cloneBaseMemberDecl(ClangImporter::Implementation &Impl,
   }
 
   if (auto var = dyn_cast<VarDecl>(decl)) {
+    // If the type of the base failed to import, bail.
+    if (var->isInvalid())
+      return nullptr;
+
     auto oldContext = var->getDeclContext();
     auto oldTypeDecl = oldContext->getSelfNominalTypeDecl();
     // FIXME: this is a workaround for rdar://128013193
@@ -7811,6 +7826,20 @@ findContextInterfaceAndImplementation(DeclContext *dc) {
   return constructResult(interfaceDecls, implDecls, classDecl, categoryName);
 }
 
+/// The overloaded operator named \p name, e.g. "operator==", if any.
+static std::optional<clang::OverloadedOperatorKind>
+getCxxOperatorKind(StringRef name) {
+  if (!name.starts_with("operator"))
+    return std::nullopt;
+  for (unsigned i = clang::OO_None + 1; i < clang::NUM_OVERLOADED_OPERATORS;
+       ++i) {
+    auto op = static_cast<clang::OverloadedOperatorKind>(i);
+    if (name == getCxxOperatorName(op))
+      return op;
+  }
+  return std::nullopt;
+}
+
 static void lookupRelatedFuncs(AbstractFunctionDecl *func,
                                llvm::SmallSetVector<ValueDecl *, 4> &results) {
   DeclName swiftName;
@@ -7821,13 +7850,27 @@ static void lookupRelatedFuncs(AbstractFunctionDecl *func,
 
   ASTContext &ctx = func->getASTContext();
 
+  // This runs inside ObjCInterfaceAndImplementationRequest(func). Reading a
+  // deserialized `func`'s location from its .swiftsourceinfo would cause a
+  // request cycle (#95237):
+  //
+  //   ObjCInterfaceAndImplementationRequest(func)
+  //   -> lookupRelatedFuncs(func)
+  //   -> func->getLoc(), which looks `func` up in the .swiftsourceinfo by USR
+  //   -> func's USR, which for an `@implementation` function comes from
+  //      getImplementedObjCDecl()
+  //   -> ObjCInterfaceAndImplementationRequest(func)
+  //
+  // The lookups below don't need a location in another module's sources.
+  SourceLoc loc = func->getLoc(/*SerializedOK=*/false);
+
   // Also look up the C++ name if it differs from the Swift one, or, for a free
   // operator, its Swift spelling.
   DeclName foreignName;
   std::optional<clang::OverloadedOperatorKind> opKind;
   if (func->getAttrs().hasAttribute<CxxDeclAttr>()) {
     StringRef cxxName = func->getCDeclName();
-    opKind = importer::getCxxOperatorKind(cxxName);
+    opKind = getCxxOperatorKind(cxxName);
     if (opKind)
       foreignName =
           DeclName(ctx.getIdentifier(clang::getOperatorSpelling(*opKind)));
@@ -7835,24 +7878,59 @@ static void lookupRelatedFuncs(AbstractFunctionDecl *func,
       foreignName = DeclName(ctx.getIdentifier(cxxName));
   }
 
-  if (auto ty = func->getDeclContext()->getSelfNominalTypeDecl()) {
-    NLOptions options = {NLFlags::IgnoreAccessControl,
+  auto *ty = func->getDeclContext()->getSelfNominalTypeDecl();
+  // An instance method whose `self` is a `Ref` of a cell implements a method
+  // of the C++ record in the cell.
+  bool isConstCell;
+  NominalTypeDecl *cellSelfRecord =
+      func->isInstanceMember()
+          ? importer::getCellSelfRecord(func->getDeclContext(), isConstCell)
+          : nullptr;
+  if (cellSelfRecord)
+    ty = cellSelfRecord;
+
+  if (ty) {
+    NLOptions options = {NLFlags::QualifiedDefault,
+                         NLFlags::IgnoreAccessControl,
                          NLFlags::IgnoreMissingImports};
+    // Lookup in the imported type's context applies module shadowing, which
+    // lets a C++ member shadow the Swift extension members implementing it.
+    if (importer::isClangNamespace(func->getDeclContext()) ||
+        importer::isClangCxxRecord(func->getDeclContext()) || cellSelfRecord)
+      options -= NLFlags::RemoveNonVisible;
+    // The methods of a C++ record are also implemented in extensions of a
+    // `Ref` of a cell of the record.
+    NominalTypeDecl *ref = nullptr;
+    if (isa_and_nonnull<clang::CXXRecordDecl>(ty->getClangDecl()))
+      ref = ctx.getRefDecl();
     auto doLookup = [&](DeclName name) {
-      SmallVector<ValueDecl *, 4> found;
-      ty->lookupQualified({ty}, DeclNameRef(name), func->getLoc(),
-                          (NLFlags::QualifiedDefault) | options, found);
-      for (ValueDecl *vd : found) {
-        // Qualified lookup matches members by base name only, so a compound
-        // query like `foo(_:)` also returns `foo(_:_:)`. Enforce the full
-        // compound name here to support overloads of different arity.
-        if (name.isCompoundName() && isa<AbstractFunctionDecl>(vd) &&
-            vd->getName() != name)
+      for (NominalTypeDecl *nominal : {ty, ref}) {
+        if (!nominal)
           continue;
-        // A member inherited from a base class belongs to another C++ class.
-        if (vd->getDeclContext()->getSelfNominalTypeDecl() != ty)
-          continue;
-        results.insert(vd);
+        SmallVector<ValueDecl *, 4> found;
+        nominal->lookupQualified({nominal}, DeclNameRef(name), loc, options,
+                                 found);
+        for (ValueDecl *vd : found) {
+          // Qualified lookup matches members by base name only, so a compound
+          // query like `foo(_:)` also returns `foo(_:_:)`. Enforce the full
+          // compound name here to support overloads of different arity.
+          if (name.isCompoundName() && isa<AbstractFunctionDecl>(vd) &&
+              vd->getName() != name)
+            continue;
+          const auto *dc = vd->getDeclContext();
+          if (nominal == ty) {
+            // A member inherited from a base class belongs to another C++
+            // class.
+            if (dc->getSelfNominalTypeDecl() != ty)
+              continue;
+          } else {
+            bool isConst;
+            if (!vd->isInstanceMember() ||
+                importer::getCellSelfRecord(dc, isConst) != ty)
+              continue;
+          }
+          results.insert(vd);
+        }
       }
     };
     doLookup(swiftName);
@@ -7877,20 +7955,13 @@ static void lookupRelatedFuncs(AbstractFunctionDecl *func,
                 importer->importDeclDirectly(member)))
           results.insert(imported);
     }
-
-    // Lookup in the imported type's context applies module shadowing, which
-    // can drop members that Swift extensions in the current module add. `func`
-    // is trivially related to itself, so add it to the candidate set.
-    if (importer::isClangNamespace(func->getDeclContext()) ||
-        importer::isClangCxxRecord(func->getDeclContext()))
-      results.insert(func);
   } else {
     UnqualifiedLookupOptions options =
         UnqualifiedLookupFlags::IgnoreAccessControl;
     auto doLookup = [&](DeclName name) {
       UnqualifiedLookupDescriptor descriptor(
-          DeclNameRef(ctx, Identifier(), name), func->getDeclContext(),
-          func->getLoc(), options);
+          DeclNameRef(ctx, Identifier(), name), func->getDeclContext(), loc,
+          options);
       auto lookup = evaluateOrDefault(ctx.evaluator,
                                       UnqualifiedLookupRequest{descriptor}, {});
       for (const auto &result : lookup) {
@@ -7925,11 +7996,22 @@ static bool haveSameParameterTypes(const ValueDecl *a, const ValueDecl *b) {
   auto paramsA = paramsOf(a), paramsB = paramsOf(b);
   if (paramsA.size() != paramsB.size())
     return false;
+  const auto *clangA = dyn_cast_or_null<clang::FunctionDecl>(a->getClangDecl());
+  const auto *clangB = dyn_cast_or_null<clang::FunctionDecl>(b->getClangDecl());
+  // Compare a cell as the parameter it spells.
+  auto typeOf = [](Type type, const clang::FunctionDecl *other,
+                   unsigned index) {
+    if (other && index < other->getNumParams())
+      if (Type projected = importer::getCellParameterProjection(
+              type, other->getParamDecl(index)->getType()))
+        return projected;
+    return type;
+  };
   for (auto i : indices(paramsA)) {
     // Compare canonical types, on the same `getOldType()`s, exactly what
     // `ObjCImplementationChecker` does.
-    if (paramsA[i].getOldType()->getCanonicalType() !=
-        paramsB[i].getOldType()->getCanonicalType())
+    if (typeOf(paramsA[i].getOldType(), clangB, i)->getCanonicalType() !=
+        typeOf(paramsB[i].getOldType(), clangA, i)->getCanonicalType())
       return false;
   }
   return true;
@@ -7952,6 +8034,10 @@ selectImplementedOverloads(const AbstractFunctionDecl *func,
 
   if (selected.size() > 1) {
     auto isMutating = [](const Decl *decl) {
+      // A `Ref` of a `MutableCell` as `self` is a non-const `this`.
+      bool isConstCell;
+      if (importer::getCellSelfRecord(decl->getDeclContext(), isConstCell))
+        return !isConstCell;
       if (const auto *fd = dyn_cast<FuncDecl>(decl))
         return fd->isMutating();
       return false;
@@ -8014,9 +8100,19 @@ findFunctionInterfaceAndImplementation(AbstractFunctionDecl *func) {
     if (!resultFunc)
       continue;
 
-    // Remap _SwiftifyImport wrapper back to clang import
-    if (safeImplEnabled && resultFunc->isInMacroExpansionFromClangHeader() &&
-        resultFunc->getLoc().isValid()) {
+    // Remap _SwiftifyImport wrapper back to clang import.
+    //
+    // Note: isInMacroExpansionFromClangHeader() is guarded to avoid a request
+    // cycle. For a result loaded from a `.swiftmodule`, it might read the
+    // location from a `.swiftsourceinfo` file, which can cause the cycle
+    // described in lookupRelatedFuncs (#95237). The guard checks for a location
+    // without reading the `.swiftsourceinfo`, so it skips such results. That's
+    // fine: each compilation generates its own Swiftify wrappers for the C
+    // declarations it imports, so a result loaded from a .swiftmodule is never
+    // a wrapper.
+    if (safeImplEnabled &&
+        resultFunc->getLoc(/*SerializedOK=*/false).isValid() &&
+        resultFunc->isInMacroExpansionFromClangHeader()) {
       const GeneratedSourceInfo *GSI = ctx.SourceMgr.getGeneratedSourceInfo(
           ctx.SourceMgr.findBufferContainingLoc(resultFunc->getLoc()));
       if (GSI && GSI->macroName == "_SwiftifyImport") {
@@ -8124,10 +8220,8 @@ llvm::TinyPtrVector<Decl *> Decl::getAllImplementedObjCDecls() const {
 
   // ABI-only attributes don't have an `@implementation`, so query the API
   // counterpart and map the results back to ABI decls.
-  auto abiRole = ABIRoleInfo(this);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart()) {
-    auto interfaceDecls =
-        abiRole.getCounterpart()->getAllImplementedObjCDecls();
+  if (auto *api = ABIRoleInfo(this).getAPICounterpart()) {
+    auto interfaceDecls = api->getAllImplementedObjCDecls();
 
     // Map the APIs back to their ABI counterparts (often a no-op)
     for (auto &interfaceDecl : interfaceDecls) {
@@ -8165,9 +8259,8 @@ Decl *Decl::getObjCImplementationDecl() const {
 
   // ABI-only attributes don't have an `@implementation`, so query the API
   // counterpart and map the results back to ABI decls.
-  auto abiRole = ABIRoleInfo(this);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart()) {
-    auto implDecl = abiRole.getCounterpart()->getObjCImplementationDecl();
+  if (auto *api = ABIRoleInfo(this).getAPICounterpart()) {
+    auto implDecl = api->getObjCImplementationDecl();
     return ABIRoleInfo(implDecl).getCounterpart();
   }
 
@@ -8365,17 +8458,13 @@ ClangImporter::Implementation::loadNamedMembers(
 
   if (CD && N.isConstructor()) {
     if (auto *classDecl = dyn_cast<ClassDecl>(D)) {
-      SmallVector<Decl *, 4> ctors;
+      SmallVector<Decl *, 4> decls;
       importInheritedConstructors(cast<clang::ObjCInterfaceDecl>(CD),
-                                  classDecl, ctors);
-      for (auto ctor : ctors) {
-        Members.push_back(cast<ValueDecl>(ctor));
-
+                                  classDecl, decls);
+      for (auto decl : decls) {
         // An initializer with C arrays also has a legacy projection.
-        for (auto *alternate : getAlternateDecls(ctor))
-          if (isa<ConstructorDecl>(alternate) &&
-              alternate->getDeclContext() == classDecl)
-            Members.push_back(alternate);
+        llvm::append_range(
+            Members, getDeclsForAllCArrayProjections(cast<ValueDecl>(decl)));
       }
     }
   }
@@ -8520,9 +8609,9 @@ Type ClangImporter::importVarDeclType(VarDecl *VD) {
   if (!importedType)
     return ErrorType::get(Impl.SwiftContext);
 
-  if (auto attr = VD->getAttrs().getAttribute<CArrayProjectionAttr>()) {
+  if (auto projection = getFormalCArrayProjection(VD)) {
     importedType =
-        importer::computeLegacyCArrayType(importedType, attr->getProjection());
+        importer::computeLegacyCArrayType(importedType, *projection);
     if (!importedType)
       return ErrorType::get(Impl.SwiftContext);
   }
@@ -8817,6 +8906,119 @@ ClangImporter::instantiateCXXClassTemplate(
 
   return dyn_cast_or_null<StructDecl>(
       Impl.importDecl(ctsd, Impl.CurrentVersion));
+}
+
+const clang::CXXRecordDecl *
+ClangImporter::instantiateForeignReferenceSubclassShim(
+    const clang::CXXRecordDecl *base, uint64_t swiftFieldsSize,
+    uint64_t swiftFieldsAlign, const clang::FunctionDecl *destroySwiftFields) {
+  auto &ctx = Impl.SwiftContext;
+
+  // Look up `__SwiftSubclassShim` in CxxShim module.
+  auto cxxShimModule = ctx.getLoadedModule(ctx.getIdentifier(CXX_SHIM_NAME));
+  if (!cxxShimModule)
+    return nullptr;
+
+  SmallVector<ValueDecl *, 1> templateResults;
+  ctx.lookupInModule(cxxShimModule, "__SwiftSubclassShim", templateResults);
+  ASSERT(templateResults.size() == 1 && "must have a single shim template");
+  auto shimTemplate =
+      const_cast<clang::ClassTemplateDecl *>(dyn_cast<clang::ClassTemplateDecl>(
+          templateResults.front()->getClangDecl()));
+
+  ASSERT(destroySwiftFields && "subclass shim without a DestroyFields thunk");
+  auto destroyFn = const_cast<clang::FunctionDecl *>(destroySwiftFields);
+
+  auto &clangCtx = getClangASTContext();
+  clang::QualType baseType = clangCtx.getCanonicalTagType(base);
+  clang::QualType unsignedLongTy = clangCtx.UnsignedLongTy;
+  unsigned unsignedLongWidth = clangCtx.getIntWidth(unsignedLongTy);
+
+  auto integralArg = [&](uint64_t value) {
+    return clang::TemplateArgument(
+        clangCtx,
+        llvm::APSInt(llvm::APInt(unsignedLongWidth, value),
+                     /*isUnsigned=*/true),
+        unsignedLongTy);
+  };
+
+  clang::QualType destroyFnPtrType =
+      clangCtx.getPointerType(destroyFn->getType());
+  clang::TemplateArgument destroyArg(destroyFn, destroyFnPtrType);
+
+  // __SwiftSubclassShim<Base, Size, Align, DestroyFields>
+  SmallVector<clang::TemplateArgument, 4> shimTemplateArgs = {
+      clang::TemplateArgument(baseType), integralArg(swiftFieldsSize),
+      integralArg(swiftFieldsAlign), destroyArg};
+
+  // Find or create the clang specialization. Don't import the type into Swift.
+  llvm::FoldingSetInsertToken insertPosition;
+  auto spec =
+      shimTemplate->findSpecialization(shimTemplateArgs, insertPosition);
+  if (!spec) {
+    spec = clang::ClassTemplateSpecializationDecl::Create(
+        clangCtx, shimTemplate->getTemplatedDecl()->getTagKind(),
+        shimTemplate->getDeclContext(),
+        shimTemplate->getTemplatedDecl()->getBeginLoc(),
+        shimTemplate->getLocation(), shimTemplate, shimTemplateArgs,
+        /*StrictPackMatch=*/false, nullptr);
+    shimTemplate->AddSpecialization(spec, insertPosition);
+  }
+
+  // Instantiate the definition so its layout and member functions exist.
+  if (!spec->hasDefinition()) {
+    clang::Sema &clangSema = Impl.getClangSema();
+    clang::Sema::ContextRAII context(clangSema,
+                                     clangCtx.getTranslationUnitDecl());
+    clangSema.InstantiateClassTemplateSpecialization(
+        spec->getLocation(), spec,
+        clang::TemplateSpecializationKind::TSK_ImplicitInstantiation,
+        /*Complain=*/false, /*PrimaryStrictPackMatch=*/false);
+  }
+
+  return spec;
+}
+
+clang::FunctionDecl *
+ClangImporter::getForeignReferenceSubclassDestroyFieldsThunk(StringRef name) {
+  auto &clangCtx = getClangASTContext();
+  auto clangTU = clangCtx.getTranslationUnitDecl();
+  auto &ident = clangCtx.Idents.get(name);
+  clang::DeclarationName declName(&ident);
+
+  // If thunk already exists, return it.
+  for (auto found : clangTU->lookup(declName))
+    if (auto fn = dyn_cast<clang::FunctionDecl>(found))
+      return fn;
+
+  // Declare `extern "C" void <name>(void *) noexcept`.
+  // External linkage is required for it to be usable as a template argument.
+  clang::FunctionProtoType::ExtProtoInfo epi;
+  epi.ExceptionSpec.Type = clang::ExceptionSpecificationType::EST_BasicNoexcept;
+  clang::QualType fnTy =
+      clangCtx.getFunctionType(clangCtx.VoidTy, {clangCtx.VoidPtrTy}, epi);
+
+  auto linkageSpec = clang::LinkageSpecDecl::Create(
+      clangCtx, clangTU, clang::SourceLocation(), clang::SourceLocation(),
+      clang::LinkageSpecLanguageIDs::C, /*HasBraces=*/false);
+  linkageSpec->setImplicit();
+  clangTU->addDecl(linkageSpec);
+
+  auto fn = clang::FunctionDecl::Create(
+      clangCtx, linkageSpec, clang::SourceLocation(), clang::SourceLocation(),
+      declName, fnTy, clangCtx.getTrivialTypeSourceInfo(fnTy),
+      clang::SC_Extern);
+  auto param = clang::ParmVarDecl::Create(
+      clangCtx, fn, clang::SourceLocation(), clang::SourceLocation(),
+      /*Id=*/nullptr, clangCtx.VoidPtrTy,
+      clangCtx.getTrivialTypeSourceInfo(clangCtx.VoidPtrTy), clang::SC_None,
+      /*DefArg=*/nullptr);
+  param->setImplicit();
+  fn->setParams({param});
+  fn->setImplicit();
+  linkageSpec->addDecl(fn);
+
+  return fn;
 }
 
 // On Windows and 32-bit platforms we need to force "Int" to actually be
@@ -9228,8 +9430,7 @@ ConcreteDeclRef ClangImporter::getCXXFunctionTemplateSpecialization(
   }
 
   // Hop over to the right projection.
-  if (auto *matching =
-          importer::getDeclForCArrayProjectionMatching(newDecl, decl))
+  if (auto *matching = getDeclForCArrayProjectionMatching(newDecl, decl))
     newDecl = matching;
   auto *specialization = newDecl;
 
@@ -9490,15 +9691,14 @@ ValueDecl *ClangImporter::Implementation::importBaseMemberDecl(
 
   // We don't need to clone a hidden storage projection because the modern
   // projection will forward to its base decl, not its counterpart. Fortunately,
-  // this overload of `forEachCArrayProjection()` only asks for legacy
+  // the bool overload of `forEachCArrayProjection()` only asks for legacy
   // projections.
   auto *modernClone = forEachCArrayProjection(
-      decl->getAttrs().hasAttribute<CArrayProjectionAttr>(),
+      getFormalCArrayProjection(decl).has_value(),
       [&](CArrayProjection projection) {
         return importBaseMemberDecl(decl, newContext, inherit, projection,
                                     memberAccess);
-      },
-      /*addAlternate=*/false);
+      });
 
   return getDeclForCArrayProjectionMatching(modernClone, decl);
 }
@@ -9647,6 +9847,11 @@ bool ClangImporter::isMemberSynthesizedPerType(const ValueDecl *decl) {
   return Impl.isMemberSynthesizedPerType(decl);
 }
 
+void ClangImporter::defineConstructorIfNeeded(
+    const clang::CXXConstructorDecl *ctor) {
+  Impl.defineConstructorIfNeeded(ctor);
+}
+
 std::pair<const clang::FunctionDecl *, const clang::FunctionDecl *>
 ClangImporter::getForeignReferenceTypeOperations(
     const clang::RecordDecl *decl) {
@@ -9791,11 +9996,10 @@ importer::getValueDeclsForName(NominalTypeDecl *decl, StringRef name) {
 
 bool importer::hasSwiftAttribute(const clang::Decl *decl,
                                  ArrayRef<StringRef> attrs) {
-  if (llvm::any_of(decl->specific_attrs<clang::SwiftAttrAttr>(),
-                   [&](const clang::SwiftAttrAttr *swiftAttr) {
-                     return llvm::is_contained(attrs,
-                                               swiftAttr->getAttribute());
-                   }))
+  if (llvm::any_of(
+          getSwiftAttrs(decl), [&](const clang::SwiftAttrAttr *swiftAttr) {
+            return llvm::is_contained(attrs, swiftAttr->getAttribute());
+          }))
     return true;
 
   if (auto *P = dyn_cast<clang::ParmVarDecl>(decl)) {
@@ -9903,7 +10107,7 @@ CxxValueSemanticsKind
 importer::getCxxValueSemanticsKind(const clang::Type *type,
                                    ClangImporter::Implementation &Impl) {
   return evaluateOrDefault(Impl.SwiftContext.evaluator,
-                           CxxValueSemantics({type, &Impl}), {});
+                           CxxValueSemantics({type}), {});
 }
 
 /// Recursively checks that there are no pointers in any fields or base classes.
@@ -10071,9 +10275,17 @@ CxxRecordAsSwiftType::evaluate(Evaluator &evaluator,
   return nullptr;
 }
 
-CxxValueSemanticsKind
-CxxValueSemantics::evaluate(Evaluator &evaluator,
-                            CxxValueSemanticsDescriptor desc) const {
+/// The shared implementation of CxxValueSemantics and
+/// diagnoseCxxValueSemantics.
+///
+/// Without \p importerImpl, the traversal stops as soon as the answer is
+/// settled. With it, the traversal visits every type the answer depends on and
+/// emits the diagnostics for each, so that none is skipped because the answer
+/// was settled first.
+static CxxValueSemanticsKind
+computeCxxValueSemantics(Evaluator &evaluator, const clang::Type *type,
+                         ClangImporter::Implementation *importerImpl,
+                         bool diagnoseAll = false) {
 
   // A C++ type can be imported to Swift as Copyable or ~Copyable.
   // We assume a type can be imported as Copyable unless:
@@ -10084,8 +10296,10 @@ CxxValueSemantics::evaluate(Evaluator &evaluator,
   // - It is one of the STL types in `getSTLConditionalParams`, and at least one
   // of its revelant types is ~Copyable
 
-  const auto *type = desc.type->getUnqualifiedDesugaredType();
-  auto *importerImpl = desc.importerImpl;
+  ASSERT((!diagnoseAll || importerImpl) &&
+         "cannot emit diagnostics without importerImpl");
+
+  type = type->getUnqualifiedDesugaredType();
 
   using DeclToCheck = llvm::PointerIntPair<const clang::RecordDecl *, 1, bool>;
 
@@ -10124,6 +10338,7 @@ CxxValueSemantics::evaluate(Evaluator &evaluator,
   maybePushToStack(type, false);
 
   bool hasUnknown = false;
+  bool hasMoveOnly = false;
 
   while (!stack.empty()) {
     auto [recordDecl, isBase] = stack.back();
@@ -10136,8 +10351,7 @@ CxxValueSemantics::evaluate(Evaluator &evaluator,
       auto conditionalParams = getConditionalCopyableAttrParams(recordDecl);
 
       if (!STLParams.empty() || !conditionalParams.empty()) {
-        if (isa<clang::ClassTemplateSpecializationDecl>(recordDecl) &&
-            importerImpl) {
+        if (isa<clang::ClassTemplateSpecializationDecl>(recordDecl)) {
           hasUnknown |= checkConditionalParams<CxxValueSemanticsKind>(
               recordDecl, importerImpl, STLParams, conditionalParams,
               maybePushToStack);
@@ -10148,8 +10362,11 @@ CxxValueSemantics::evaluate(Evaluator &evaluator,
 
     const auto cxxRecordDecl = dyn_cast<clang::CXXRecordDecl>(recordDecl);
     if (!cxxRecordDecl || !recordDecl->isCompleteDefinition()) {
-      if (isExplicitlyNonCopyable)
-        return CxxValueSemanticsKind::MoveOnly;
+      if (isExplicitlyNonCopyable) {
+        hasMoveOnly = true;
+        if (!diagnoseAll)
+          return CxxValueSemanticsKind::MoveOnly;
+      }
       continue;
     }
 
@@ -10191,8 +10408,8 @@ CxxValueSemantics::evaluate(Evaluator &evaluator,
     bool isDestructible = hasDestroyTypeOperations(cxxRecordDecl, isBase);
 
     if (!isDestructible || (!isCopyable && !isMovable)) {
-      if (hasConstructorWithUnsupportedDefaultArgs(cxxRecordDecl) &&
-          importerImpl)
+      if (diagnoseAll &&
+          hasConstructorWithUnsupportedDefaultArgs(cxxRecordDecl))
         importerImpl->addImportDiagnostic(
             cxxRecordDecl, Diagnostic(diag::record_unsupported_default_args),
             cxxRecordDecl->getLocation());
@@ -10200,20 +10417,41 @@ CxxValueSemantics::evaluate(Evaluator &evaluator,
       continue;
     }
 
-    if (isExplicitlyNonCopyable && isMovable)
-      return CxxValueSemanticsKind::MoveOnly;
+    if (isExplicitlyNonCopyable && isMovable) {
+      hasMoveOnly = true;
+      if (!diagnoseAll)
+        return CxxValueSemanticsKind::MoveOnly;
+      continue;
+    }
 
     if (isCopyable)
       continue;
 
-    if (isMovable)
-      return CxxValueSemanticsKind::MoveOnly;
+    if (isMovable) {
+      hasMoveOnly = true;
+      if (!diagnoseAll)
+        return CxxValueSemanticsKind::MoveOnly;
+      continue;
+    }
 
     llvm_unreachable("Could not classify C++ type.");
   }
 
+  if (hasMoveOnly)
+    return CxxValueSemanticsKind::MoveOnly;
   return hasUnknown ? CxxValueSemanticsKind::Unknown
                     : CxxValueSemanticsKind::Copyable;
+}
+
+CxxValueSemanticsKind
+CxxValueSemantics::evaluate(Evaluator &evaluator,
+                            CxxValueSemanticsDescriptor desc) const {
+  return computeCxxValueSemantics(evaluator, desc.type, /*importerImpl=*/nullptr);
+}
+
+void importer::diagnoseCxxValueSemantics(const clang::Type *type,
+                                         ClangImporter::Implementation &Impl) {
+  computeCxxValueSemantics(Impl.SwiftContext.evaluator, type, &Impl, true);
 }
 
 void swift::simple_display(llvm::raw_ostream &out,
@@ -10251,11 +10489,15 @@ SourceLoc swift::extractNearestSourceLoc(ClangDeclExplicitSafetyDescriptor desc)
   return SourceLoc();
 }
 
+namespace {
+
 /// A safety verdict, with the reason behind it when it is Unsafe.
 struct SafetyResult {
   ExplicitSafety safety;
   std::optional<importer::CxxUnsafetyExplanation> unsafe;
 };
+
+} // end anonymous namespace
 
 /// Whether a pointer or reference to \p pointeeType is unsafe. It is, unless it
 /// points to a function or to a foreign reference type, whose lifetime is
@@ -10633,8 +10875,10 @@ ImportPath::Builder ClangImporter::Implementation::getSwiftModulePath(
   return builder;
 }
 
-std::optional<clang::QualType>
-importer::getCxxReferencePointeeTypeOrNone(const clang::Type *type) {
+/// Returns the pointee type if the given type is a C++ `const`
+/// reference type, `None` otherwise.
+static std::optional<clang::QualType>
+getCxxReferencePointeeTypeOrNone(const clang::Type *type) {
   if (type->isReferenceType())
     return type->getPointeeType();
   return {};
@@ -10736,7 +10980,7 @@ importer::getPrivateFileIDAttrs(const clang::CXXRecordDecl *decl) {
   llvm::SmallVector<std::pair<StringRef, clang::SourceLocation>, 1> files;
   constexpr llvm::StringLiteral prefix = "private_fileid:";
 
-  for (const auto *swiftAttr : decl->specific_attrs<clang::SwiftAttrAttr>()) {
+  for (const auto *swiftAttr : getSwiftAttrs(decl)) {
     StringRef attribute = swiftAttr->getAttribute();
     if (attribute.consume_front(prefix))
       files.push_back({attribute, swiftAttr->getLocation()});
@@ -10793,17 +11037,83 @@ StringRef importer::getCxxOperatorName(clang::OverloadedOperatorKind op) {
   llvm_unreachable("unknown overloaded operator kind");
 }
 
-std::optional<clang::OverloadedOperatorKind>
-importer::getCxxOperatorKind(StringRef name) {
-  if (!name.starts_with("operator"))
-    return std::nullopt;
-  for (unsigned i = clang::OO_None + 1; i < clang::NUM_OVERLOADED_OPERATORS;
-       ++i) {
-    auto op = static_cast<clang::OverloadedOperatorKind>(i);
-    if (name == getCxxOperatorName(op))
-      return op;
+Type importer::getCellReferent(Type type, bool &isConst) {
+  if (Type object = type->getOptionalObjectType())
+    type = object;
+  auto *ref = type->getAs<StructType>();
+  if (!ref || !ref->hasGenericArgs() ||
+      ref->getDecl() != ref->getASTContext().getRefDecl())
+    return Type();
+  auto *cell = ref->getGenericArgs()[0]->getAs<StructType>();
+  if (!cell || !cell->hasGenericArgs())
+    return Type();
+  ASTContext &ctx = cell->getASTContext();
+  if (cell->getDecl() == ctx.getCellDecl())
+    isConst = true;
+  else if (cell->getDecl() == ctx.getMutableCellDecl())
+    isConst = false;
+  else
+    return Type();
+  return cell->getGenericArgs()[0];
+}
+
+/// Whether \p type is a `__single` pointer.
+static bool isSinglePointer(clang::QualType type) {
+  if (!type->isPointerType())
+    return false;
+  while (const auto *attributed = type->getAs<clang::AttributedType>()) {
+    if (attributed->getAttrKind() == clang::attr::PtrSingle)
+      return true;
+    type = attributed->getModifiedType();
   }
-  return std::nullopt;
+  return false;
+}
+
+Type importer::getCellParameterProjection(Type type,
+                                          clang::QualType clangType) {
+  bool isConst;
+  Type referent = getCellReferent(type, isConst);
+  bool isReference = clangType->isLValueReferenceType();
+  if (!referent || !(isReference || isSinglePointer(clangType)) ||
+      clangType->getPointeeType().isConstQualified() != isConst)
+    return Type();
+  // A reference or a pointer to a foreign reference type imports as the
+  // object itself.
+  if (clangType->getPointeeType()->isRecordType() &&
+      referent->isForeignReferenceType())
+    return Type();
+  bool isOptional = bool(type->getOptionalObjectType());
+  if (isReference) {
+    // A reference cannot be null.
+    if (isOptional)
+      return Type();
+    return isConst ? referent : InOutType::get(referent);
+  }
+  // A pointer that may be null imports as an optional.
+  Type pointer = referent->wrapInPointer(isConst ? PTK_UnsafePointer
+                                                 : PTK_UnsafeMutablePointer);
+  return isOptional ? Type(OptionalType::get(pointer)) : pointer;
+}
+
+NominalTypeDecl *importer::getCellSelfRecord(const DeclContext *dc,
+                                             bool &isConst) {
+  const auto *ext = dyn_cast<ExtensionDecl>(dc);
+  if (!ext)
+    return nullptr;
+  const auto *ref = ext->getExtendedNominal();
+  if (!ref || ref != ext->getASTContext().getRefDecl())
+    return nullptr;
+  // `Value` is bound by the extension's generic signature.
+  Type self = ext->getSelfInterfaceType();
+  if (auto signature = ext->getGenericSignature())
+    self = signature.getReducedType(self);
+  Type referent = getCellReferent(self, isConst);
+  if (!referent || referent->isForeignReferenceType())
+    return nullptr;
+  auto *record = referent->getAnyNominal();
+  if (!record || !isa_and_nonnull<clang::CXXRecordDecl>(record->getClangDecl()))
+    return nullptr;
+  return record;
 }
 
 bool importer::isSymbolicCircularBase(const clang::CXXRecordDecl *symbolicClass,
@@ -10828,17 +11138,30 @@ static const std::vector<std::vector<std::pair<StringRef, StringRef>>>
          {"escapable_if:", "SWIFT_SELF_CONTAINED_IF"}},
         {{"~Copyable", "SWIFT_NONCOPYABLE"},
          {"copyable_if:", "SWIFT_COPYABLE_IF"}},
-        {{"mutating", "SWIFT_MUTATING"}, {"nonmutating", "'nonmutating'"}}};
+        {{"mutating", "SWIFT_MUTATING"}, {"nonmutating", "'nonmutating'"}},
+        {{"returned_as_retained_by_default",
+          "SWIFT_RETURNED_AS_RETAINED_BY_DEFAULT"},
+         {"returned_as_unretained_by_default",
+          "SWIFT_RETURNED_AS_UNRETAINED_BY_DEFAULT"}},
+        {{"@Sendable", "SWIFT_UNCHECKED_SENDABLE"},
+         {"~Sendable", "'~Sendable'"}}};
 
 static bool isConditionalAttr(StringRef attrName) {
   return attrName == "escapable_if:" || attrName == "copyable_if:";
+}
+
+/// Whether \p attr spells the annotation \p attrName. Conditional annotations
+/// are followed by their parameters.
+static bool matchesSwiftAttr(StringRef attr, StringRef attrName) {
+  return isConditionalAttr(attrName) ? attr.starts_with(attrName)
+                                     : attr == attrName;
 }
 
 StringRef
 importer::getPrettySwiftAttributeName(const clang::SwiftAttrAttr *attr) {
   for (const auto &groupOfAttrs : ConflictingSwiftAttrs)
     for (auto [attrName, annotationName] : groupOfAttrs)
-      if (attr->getAttribute().starts_with(attrName))
+      if (matchesSwiftAttr(attr->getAttribute(), attrName))
         return annotationName;
 
   return attr->getAttribute();
@@ -10848,7 +11171,7 @@ importer::getPrettySwiftAttributeName(const clang::SwiftAttrAttr *attr) {
 static bool isInSwiftAttrGroup(const clang::SwiftAttrAttr *attr,
                                unsigned group) {
   return llvm::any_of(ConflictingSwiftAttrs[group], [&](auto attrAndName) {
-    return attr->getAttribute().starts_with(attrAndName.first);
+    return matchesSwiftAttr(attr->getAttribute(), attrAndName.first);
   });
 }
 
@@ -10868,7 +11191,7 @@ void ClangImporter::Implementation::validateSwiftAttributes(
     unsigned count = 0;
     for (auto [attrName, annotationName] : groupOfAttrs) {
       for (auto *swiftAttr : decl->specific_attrs<clang::SwiftAttrAttr>()) {
-        if (swiftAttr->getAttribute().starts_with(attrName)) {
+        if (matchesSwiftAttr(swiftAttr->getAttribute(), attrName)) {
           found[annotationName].push_back(swiftAttr);
           count += 1;
 
@@ -10890,8 +11213,7 @@ void ClangImporter::Implementation::validateSwiftAttributes(
 
             while (specDecl && !conditionalParams.empty()) {
               auto templateDecl = specDecl->getSpecializedTemplate();
-              for (auto [idx, param] :
-                   llvm::enumerate(*templateDecl->getTemplateParameters()))
+              for (auto *param : *templateDecl->getTemplateParameters())
                 conditionalParams.erase(param->getName());
 
               const clang::DeclContext *dc = specDecl;

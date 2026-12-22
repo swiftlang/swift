@@ -197,6 +197,20 @@ enum ENUM_EXTENSIBILITY_ATTR(open) BridgedFeature {
 };
 
 //===----------------------------------------------------------------------===//
+// MARK: LanguageMode
+//===----------------------------------------------------------------------===//
+
+/// A \c swift::LanguageMode, including the abstract future language mode, or
+/// none.
+enum ENUM_EXTENSIBILITY_ATTR(open) BridgedLanguageMode : size_t {
+#define LANGUAGE_MODE(NAME, MAJOR_VERSION, MINOR_VERSION)                      \
+  BridgedLanguageMode_##NAME,
+#include "swift/Basic/LanguageModes.def"
+  BridgedLanguageMode_future,
+  BridgedLanguageMode_none,
+};
+
+//===----------------------------------------------------------------------===//
 // MARK: StringRef
 //===----------------------------------------------------------------------===//
 

@@ -271,10 +271,6 @@ BridgedASTType BridgedDeclObj::Enum_getRawType() const {
   return {nullptr};
 }
 
-bool BridgedDeclObj::Enum_hasCasesUnavailableDuringLowering() const {
-  return getAs<swift::EnumDecl>()->hasCasesUnavailableDuringLowering();
-}
-
 bool BridgedDeclObj::Struct_hasUnreferenceableStorage() const {
   return getAs<swift::StructDecl>()->hasUnreferenceableStorage();
 }
@@ -535,6 +531,14 @@ void BridgedParamDecl_setImplicit(BridgedParamDecl cDecl) {
   cDecl.unbridged()->setImplicit();
 }
 
+bool BridgedParamDecl_hasName(BridgedParamDecl cDecl) {
+  return cDecl.unbridged()->hasName();
+}
+
+BridgedStringRef BridgedParamDecl_getNameStr(BridgedParamDecl cDecl) {
+  return cDecl.unbridged()->getNameStr();
+}
+
 //===----------------------------------------------------------------------===//
 // MARK: BridgedSubscriptDecl
 //===----------------------------------------------------------------------===//
@@ -632,10 +636,6 @@ bool BridgedASTType::archetypeRequiresClass() const {
 
 bool BridgedASTType::isExistentialArchetype() const {
   return unbridged()->is<swift::ExistentialArchetypeType>();
-}
-
-bool BridgedASTType::isExistentialArchetypeWithError() const {
-  return unbridged()->isOpenedExistentialWithError();
 }
 
 bool BridgedASTType::isExistential() const {
@@ -772,10 +772,6 @@ bool BridgedASTType::isBuiltinFixedWidthInteger(SwiftInt width) const {
 
 bool BridgedASTType::isOptional() const {
   return unbridged()->getCanonicalType()->isOptional();
-}
-
-bool BridgedASTType::isStructurallyUninhabited() const {
-  return unbridged()->isStructurallyUninhabited();
 }
 
 bool BridgedASTType::isUnownedStorageType() const {

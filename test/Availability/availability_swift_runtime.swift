@@ -24,9 +24,24 @@ func alwaysAvailable() {
   }
 }
 
+@available(Swift 6.2, *)
+func availableInSwift6_2Runtime() { }
+
 @available(Swift 6.0, *)
 func availableSwift6() {
   availableInSwift6_0Runtime()
+
+  if #available(Swift 6.2, *) {
+    availableInSwift6_2Runtime()
+  }
+}
+
+func nestedQueries() {
+  if #available(Swift 6.0, *) {
+    if #available(Swift 6.2, *) {
+      availableInSwift6_2Runtime()
+    }
+  }
 }
 
 @available(Swift 6.0, *)

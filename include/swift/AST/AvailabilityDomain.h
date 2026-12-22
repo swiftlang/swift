@@ -430,7 +430,9 @@ private:
   ModuleDecl *mod;
   ValueDecl *decl;
   FuncDecl *predicateFunc;
+  Identifier predicateSymbol;
   Kind kind;
+  bool versioned;
 
   struct {
     /// Whether the "isPermanentlyEnabled" bit has been computed yet.
@@ -443,23 +445,40 @@ private:
   friend class IsCustomAvailabilityDomainPermanentlyEnabled;
 
   CustomAvailabilityDomain(Identifier name, Kind kind, ModuleDecl *mod,
-                           ValueDecl *decl, FuncDecl *predicateFunc);
+                           ValueDecl *decl, FuncDecl *predicateFunc,
+                           bool versioned, Identifier predicateSymbol);
 
 public:
-  static const CustomAvailabilityDomain *get(StringRef name, Kind kind,
-                                             ModuleDecl *mod, ValueDecl *decl,
-                                             FuncDecl *predicateFunc,
-                                             const ASTContext &ctx);
+  /// Returns the domain named `name` in `mod`. If `versioned` is true, the
+  /// domain must be `Dynamic`. A `Dynamic` domain may be queried at runtime by
+  /// calling the C function named `predicateSymbol`.
+  static const CustomAvailabilityDomain *
+  get(StringRef name, Kind kind, ModuleDecl *mod, ValueDecl *decl,
+      FuncDecl *predicateFunc, const ASTContext &ctx, bool versioned = false,
+      StringRef predicateSymbol = StringRef());
 
   Identifier getName() const { return name; }
   Kind getKind() const { return kind; }
   ModuleDecl *getModule() const { return mod; }
   ValueDecl *getDecl() const { return decl; }
 
+  /// Returns true if availability in the domain is specified in terms of
+  /// version ranges.
+  bool isVersioned() const { return versioned; }
+
   /// Returns the function that should be called at runtime to determine whether
   /// the domain is available, or `nullptr` if the domain's availability is not
   /// determined at runtime.
   FuncDecl *getPredicateFunc() const { return predicateFunc; }
+
+  /// Returns the name of the C function that should be called at runtime to
+  /// determine whether the domain is available, or an empty identifier if
+  /// there isn't one. For a versioned domain, the function takes the major,
+  /// minor, and patch components of a version as arguments and returns a
+  /// nonzero `int` if the domain is available at that version. Otherwise, the
+  /// function takes no arguments and returns a nonzero `int` if the domain is
+  /// available.
+  Identifier getPredicateSymbol() const { return predicateSymbol; }
 
   /// Uniquing for `ASTContext`.
   static void Profile(llvm::FoldingSetNodeID &ID, Identifier name,

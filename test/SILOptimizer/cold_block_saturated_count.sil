@@ -1,0 +1,34 @@
+// RUN: %target-sil-opt -enable-sil-verify-all %s -inline | %FileCheck %s
+
+// Check that ColdBlockInfo doesn't crash if the sum of the successor counts
+// of a block overflows (rdar://194716618).
+
+sil_stage canonical
+
+import Builtin
+
+sil @callee : $@convention(thin) () -> Builtin.Int32 {
+bb0:
+  %r = integer_literal $Builtin.Int32, 1
+  return %r : $Builtin.Int32
+}
+
+// CHECK-LABEL: sil @test_saturated_counts
+// CHECK-NOT:     apply
+// CHECK:       } // end sil function 'test_saturated_counts'
+sil @test_saturated_counts : $@convention(thin) (Builtin.Int1) -> Builtin.Int32 {
+bb0(%0 : $Builtin.Int1):
+  cond_br %0, bb1, bb2 !true_count(18446744073709551613) !false_count(18446744073709551613)
+
+bb1:
+  %f = function_ref @callee : $@convention(thin) () -> Builtin.Int32
+  %a = apply %f() : $@convention(thin) () -> Builtin.Int32
+  br bb3(%a : $Builtin.Int32)
+
+bb2:
+  %z = integer_literal $Builtin.Int32, 0
+  br bb3(%z : $Builtin.Int32)
+
+bb3(%r : $Builtin.Int32):
+  return %r : $Builtin.Int32
+}

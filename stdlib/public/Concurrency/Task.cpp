@@ -28,7 +28,7 @@
 #include "TaskLocal.h"
 #include "TaskPrivate.h"
 #include "TaskRegistry.h"
-#include "Tracing.h"
+#include "TracingConcurrency.h"
 #include "swift/ABI/Metadata.h"
 #include "swift/ABI/Task.h"
 #include "swift/ABI/TaskOptions.h"
@@ -2938,12 +2938,9 @@ size_t swift::swift_task_getIsCancelledWithReasonWithFlags(
     reason = task->getCancellationReasonInCurrentContext();
   }
 
-  // The return value must encode the isCancelled and reason into one word.
-  // See Concurrency.h for more details.
-  constexpr size_t isCancelledBit = 1u;
   if (!reason)
-    return 0;
-  return isCancelledBit | (*reason << 1);
+    return CancellationStatus().getOpaqueValue();
+  return CancellationStatus::cancelled(*reason).getOpaqueValue();
 }
 
 template <typename FunctionPtrType>
@@ -3097,7 +3094,7 @@ void swift::swift_continuation_logFailedCheck(const char *message) {
 // This has moved; the implementation is now in the executor; the declaration
 // needs to be here because unlike other things implemented by the executor,
 // this function is a compatibility override hook.
-#if SWIFT_CONCURRENCY_EMBEDDED
+#if SWIFT_CONCURRENCY_EMBEDDED && SWIFT_USE_EMBEDDED_SWIFT_CONCURRENCY_PLATFORM
 SWIFT_RUNTIME_ATTRIBUTE_NORETURN SWIFT_CC(swift)
 static void swift_task_asyncMainDrainQueueImpl() {
   _swift_concurrency_asyncMain();

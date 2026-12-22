@@ -81,6 +81,23 @@ public func addPayloadsToSingletonCases(_ s: Starfish)
 
 ///////////////////////////////////////////////////////////////////////
 
+public enum AddCasesToEmpty {
+#if AFTER
+  case Paws
+  case Tails(Starfish)
+#endif
+}
+
+public func addCasesToEmptyCases(_ s: Starfish) -> [AddCasesToEmpty] {
+#if BEFORE
+  return []
+#else
+  return [.Paws, .Tails(s)]
+#endif
+}
+
+///////////////////////////////////////////////////////////////////////
+
 public enum AddNoPayloadToSinglePayload {
   case Cats(Starfish)
   case Noses

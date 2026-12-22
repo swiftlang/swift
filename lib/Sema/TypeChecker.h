@@ -378,10 +378,7 @@ void checkExistentialTypes(ASTContext &ctx,
 /// \param member The member whose type projection is being computed.
 /// \param baseTy The base type that will be substituted for the 'Self' of the
 /// member.
-/// \param useArchetypes Whether to use context archetypes for outer generic
-/// parameters if the class is nested inside a generic function.
-Type substMemberTypeWithBase(TypeDecl *member, Type baseTy,
-                             bool useArchetypes = true);
+Type substMemberTypeWithBase(TypeDecl *member, Type baseTy);
 
 /// Determine whether this is a "pass-through" typealias, which has the
 /// same type parameters as the nominal type it references and specializes
@@ -717,6 +714,12 @@ void checkDeclCircularity(NominalTypeDecl *decl);
 ///
 /// \param D The declaration to check.
 void checkObjCImplementation(Decl *D);
+
+/// The importer makes lvalue reference parameters and the `self` of C++
+/// methods addressable, so that Swift callers pass the C++ object itself.
+/// Mark those of \p fn the same way if it is a `@cxx @implementation`, so
+/// that its body sees the referent rather than a copy.
+void inferCxxImplementationAddressability(AbstractFunctionDecl *fn);
 
 /// Type check whether the given switch statement exhaustively covers
 /// its domain.
@@ -1139,7 +1142,7 @@ void checkConcurrencyAvailability(SourceRange ReferenceRange,
 ///
 /// An ignored expression is one that is not nested within a larger
 /// expression or statement.
-void checkIgnoredExpr(Expr *E);
+void checkIgnoredExpr(Expr *E, const DeclContext *DC);
 
 /// Type check a 'distributed actor' declaration.
 void checkDistributedActor(SourceFile *SF, NominalTypeDecl *decl);
@@ -1148,6 +1151,15 @@ void checkDistributedActor(SourceFile *SF, NominalTypeDecl *decl);
 ///
 /// Returns `true` if there was an error.
 bool checkDistributedFunc(FuncDecl *func);
+
+/// Diagnose a 'distributed' function or computed property, or a stored
+/// instance property on a distributed actor, that is not isolated to its
+/// distributed actor, e.g. because it is isolated to a global actor or
+/// inferred to be 'nonisolated'. An explicit '@concurrent distributed func'
+/// is allowed.
+///
+/// Returns `true` if there was an error.
+bool checkDistributedMemberIsolation(ValueDecl *decl);
 
 /// If `LangOptions::DebugForbidTypecheckPrefixes` is set and the given decl
 /// name starts with any of those prefixes, an llvm fatal error is triggered.
@@ -1313,6 +1325,10 @@ bool diagnoseInvalidFunctionType(FunctionType *fnTy, SourceLoc loc,
                                  std::optional<FunctionTypeRepr *> repr,
                                  DeclContext *dc,
                                  std::optional<TypeResolutionStage> stage);
+
+/// Emits diagnostics if '_AnyReference' is spelled without the experimental
+/// feature 'AnyReference' enabled. Returns true if a diagnostic was emitted.
+bool diagnoseExperimentalAnyReference(SourceLoc loc, const DeclContext *dc);
 } // namespace TypeChecker
 
 /// Returns the protocol requirement kind of the given declaration.

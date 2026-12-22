@@ -329,7 +329,7 @@ public:
     Implementation &repImpl = rep->getImpl();
 
     // Return the bound type if there is one, otherwise, null.
-    return repImpl.ParentOrFixed.dyn_cast<TypeBase *>();
+    return dyn_cast<TypeBase *>(repImpl.ParentOrFixed);
   }
 
   /// Assign a fixed type to this equivalence class.

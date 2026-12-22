@@ -470,7 +470,12 @@ function Extract-Toolchain {
 
     Invoke-Program subst.exe @("X:", $InstallRoot) -OutNull
     $DriveMapped = $true
-    Get-ChildItem $BundleRoot -Filter "*.msi" -Recurse | ForEach-Object {
+    # The pinned toolchain only builds stage1, which needs the asserts
+    # compilers, the runtime and the SDK. The debugging tools, IDE support,
+    # Python and the noasserts toolchain are skipped to save extraction time.
+    Get-ChildItem $BundleRoot -Filter "*.msi" -Recurse | Where-Object {
+      $_.Name -notmatch "noasserts|^(dbg|ide|python)\."
+    } | ForEach-Object {
       $LogFile = [System.IO.Path]::ChangeExtension($_.Name, "log")
       # Administrative installs do not run rtl.msi's SetDirectory actions.
       $TargetDirectory = if ($_.Name -eq "rtl.msi") { $RuntimeTarget } else { "X:\" }

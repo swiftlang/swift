@@ -449,7 +449,8 @@ public func buildReplacementFunctionBody(
     buffer: buffer,
     moduleName: originalFile.pointee.moduleName,
     fileName: originalFile.pointee.fileName,
-    syntax: Syntax(body)
+    syntax: Syntax(body),
+    generatedKind: .replacedFunctionBody
   )
   let configuredRegions = bodyFile.configuredRegions(astContext: ctx)
 
@@ -471,7 +472,11 @@ public func buildReplacementFunctionBody(
       diagnosticEngine: diagEngine,
       sourceFileBuffer: buffer,
       diagnostic: diagnostic,
-      diagnosticSeverity: parserDiagnosticSeverity(diagnostic, downgradePlaceholderErrorsToWarnings: downgrade)
+      diagnosticSeverity: parserDiagnosticSeverity(
+        diagnostic,
+        downgradePlaceholderErrorsToWarnings: downgrade,
+        isSwift6: ctx.langOpts.isLanguageModeAtLeast(major: 6, minor: 0)
+      )
     )
   }
   visitor.diagnoseAll(configuredRegions.diagnostics)
@@ -549,4 +554,21 @@ public func buildMembers(
   }
   ctx.recordIterableDeclContextParsed()
   return visitor.generateFingerprint(declGroup: declNode).bridged
+}
+
+
+/// The severity to report `diagnostic` with. A specifier such as `sending`,
+/// `isolated` or `_const` written before a parameter name is a warning until
+/// Swift 6, which `SpecifierOnParameterName` does not know about.
+func severityForParserDiagnostic(
+  _ diagnostic: Diagnostic,
+  default severity: DiagnosticSeverity,
+  isSwift6: Bool
+) -> DiagnosticSeverity {
+  if !isSwift6, let message = diagnostic.diagMessage as? SpecifierOnParameterName,
+    message.misplacedSpecifiers.allSatisfy({ ["sending", "isolated", "_const"].contains($0.text) })
+  {
+    return .warning
+  }
+  return severity
 }

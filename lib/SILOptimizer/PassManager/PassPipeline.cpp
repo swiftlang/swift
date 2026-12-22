@@ -232,7 +232,14 @@ static void addMandatoryDiagnosticOptPipeline(SILPassPipelinePlan &P) {
     }
   }
   P.addMandatoryInlining();
-  P.addMandatorySILLinker();
+
+  // Embedded Swift without WMO only happens in SourceKit, which SILGens a
+  // single primary file. Skip any passes that rely on whole-module information.
+  const bool embeddedWithoutWMO =
+      Options.EmbeddedSwift && !Options.EnableWMORequiredDiagnostics;
+
+  if (!embeddedWithoutWMO)
+    P.addMandatorySILLinker();
 
   // Promote loads as necessary to ensure we have enough SSA formation to emit
   // SSA based diagnostics.
@@ -243,7 +250,8 @@ static void addMandatoryDiagnosticOptPipeline(SILPassPipelinePlan &P) {
   // Pass dependencies: this pass depends on MandatoryInlining and Mandatory
   // Linking happening before this pass and ConstantPropagation happening after
   // this pass.
-  P.addOSLogOptimization();
+  if (!embeddedWithoutWMO)
+    P.addOSLogOptimization();
 
   // Diagnostic ConstantPropagation must be rerun on deserialized functions
   // because it is sensitive to the assert configuration.
@@ -280,6 +288,14 @@ static void addMandatoryDiagnosticOptPipeline(SILPassPipelinePlan &P) {
   // before the next module-pass (= MandatoryPerformanceOptimizations) after
   // OSLogOptimization and MandatoryDeadObjectElimination.
   P.addOnoneSimplification();
+
+  // Everything from here on specializes code, relies on specialized code, or
+  // diagnoses Embedded restrictions that only hold after specialization. The
+  // exception is inline(always) inlining, which diagnoses cycles.
+  if (embeddedWithoutWMO) {
+    P.addInlineAlwaysInlining();
+    return;
+  }
 
   // Create the specialized bodies exported by `@specialized(exported: true)`
   // before MandatoryPerformanceOptimizations so that
@@ -913,8 +929,6 @@ static void addLateLoopOptPassPipeline(SILPassPipelinePlan &P) {
   // anymore after the last devirtualizer run.
   P.addLateDeadFunctionAndGlobalElimination();
 
-  // Perform the final lowering transformations.
-  P.addCodeSinking();
   // Optimize access markers for better LICM: might merge accesses
   // It will also set the no_nested_conflict for dynamic accesses
   P.addAccessEnforcementReleaseSinking();
@@ -980,6 +994,9 @@ static void addLastChanceOptPassPipeline(SILPassPipelinePlan &P) {
 
   // In optimized builds, do the inter-procedural analysis in a module pass.
   P.addStackProtection();
+
+  // Sink instructions after all other optimizations, e.g. after LICM.
+  P.addCodeSinking();
 }
 
 static void addSILDebugInfoGeneratorPipeline(SILPassPipelinePlan &P) {
@@ -1110,8 +1127,13 @@ SILPassPipelinePlan::getPerformancePassPipeline(const SILOptions &Options) {
 
   P.addKillInvalidDebugValues();
 
-  // Must run right before the OwnershipModelEliminator because it inserts unsafe ownership conversions.
+  // Must run after all other OSSA optimizations - right before the OwnershipModelEliminator (only
+  // followed by UnownedCopyElimination) - because it inserts unsafe ownership conversions.
   P.addLateCopyToBorrowOptimization();
+
+  // Must run immediately before ownership is lowered: it decides which of the copies which OSSA
+  // requires for unowned values actually need to become a retain/release pair.
+  P.addUnownedCopyElimination();
 
   P.addOwnershipModelEliminator();
 

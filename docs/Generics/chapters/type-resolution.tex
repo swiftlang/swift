@@ -186,7 +186,7 @@ protocol Pair {
 }
 \end{Verbatim}
 
-Associated type declarations are also visible from within the protocol's \index{conforming type}conforming types. Recall that associated types can be \index{type witness}witnessed by generic parameters, member type declarations, or \index{associated type inference!type resolution}inference (\SecRef{type witnesses}). When the type witness is a generic parameter or member type, unqualified lookup will always find the witness \emph{before} the associated type declaration. However, if the type witness is inferred, unqualified lookup will find the associated type declaration:
+Associated type declarations are also visible from within the protocol's \index{conforming type}conforming types. Recall that associated types can be \index{type witness}witnessed by generic parameters, member type declarations, or \index{associated type inference!type resolution}inference (\SecRef{sec:type witnesses}). When the type witness is a generic parameter or member type, unqualified lookup will always find the witness \emph{before} the associated type declaration. However, if the type witness is inferred, unqualified lookup will find the associated type declaration:
 \begin{Verbatim}
 struct S: Pair {
   // Explicit type witness:
@@ -665,7 +665,7 @@ The two type witness projections construct the dependent member types \texttt{\r
 Both sides of our substituted same-type requirement are canonically equal, so we can conclude that all requirements of $G$ are satisfied, and our type representation is valid.
 \end{example}
 
-\begin{algorithm}[Check requirement]\label{reqissatisfied}
+\begin{algorithm}[Check requirement]\label{alg:req satisfied}
 Takes a substituted requirement $R\in\ReqObjCtx{H}$ as input, where the generic signature $H$ is not given explicitly; $R$ may contain primary archetypes of $H$, but not type parameters. Returns true if $R$ is \IndexDefinition{satisfied requirement}satisfied, false otherwise. In the below, \tX\ is the concrete subject type of $R$, so $\tX\in\TypeObjCtx{H}$. We handle each \index{requirement kind}requirement kind as follows:
 \begin{itemize}
 \item For a \index{conformance requirement!checking}\textbf{conformance requirement} $\XP$, we evaluate the \index{global conformance lookup!conformance requirement}global conformance lookup $\PP \otimes \tX$. There are three possible outcomes:
@@ -749,7 +749,7 @@ As output, returns an \emph{unsatisfied} list, and a \emph{failed} list. If both
 \item (Done) If the input list is empty, return.
 \item (Next) Remove the next requirement $R$ from the input list and compute $R\otimes\Sigma$.
 \item (Failed) If $R\otimes\Sigma$ contains error types, move $R$ to the failed list.
-\item (Check) Invoke \AlgRef{reqissatisfied} with $R\otimes\Sigma$. If the requirement is unsatisfied, move $R$ to the unsatisfied list.
+\item (Check) Invoke \AlgRef{alg:req satisfied} with $R\otimes\Sigma$. If the requirement is unsatisfied, move $R$ to the unsatisfied list.
 \item (Loop) Go back to Step~2.
 \end{enumerate}
 \end{algorithm}
@@ -1050,7 +1050,7 @@ See also \SecRef{src:generic signatures}. Requirement substitution:
 \end{itemize}
 Checking requirements:
 \begin{itemize}
-\item \texttt{checkRequirement()} answers if a single requirement is satisfied, implementing \AlgRef{reqissatisfied}. Any \IndexSource{conditional requirement}conditional requirements are returned via a \texttt{SmallVector} supplied by the caller, who must then check these requirements recursively.
+\item \texttt{checkRequirement()} answers if a single requirement is satisfied, implementing \AlgRef{alg:req satisfied}. Any \IndexSource{conditional requirement}conditional requirements are returned via a \texttt{SmallVector} supplied by the caller, who must then check these requirements recursively.
 \item \texttt{checkRequirements()} checks each requirement in an array; if any have their own conditional requirements, those are checked too. This implements \AlgRef{check generic arguments algorithm} for when the caller needs to check a condition without emitting diagnostics. For example, this is used by \texttt{checkConformance()} to check conditional requirements in \SecRef{src:extensions}.
 \end{itemize}
 

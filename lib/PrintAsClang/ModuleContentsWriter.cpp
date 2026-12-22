@@ -170,13 +170,13 @@ static std::string getLocString(const Decl *afd) {
   std::string res;
   llvm::raw_string_ostream os(res);
   afd->getLoc().print(os, afd->getASTContext().SourceMgr);
-  return std::move(os.str());
+  return res;
 }
 
 static std::string getMangledNameString(const Decl *D) {
   auto VD = dyn_cast<ValueDecl>(D);
-  if (!VD && isa<ExtensionDecl>(D))
-    VD = cast<ExtensionDecl>(D)->getExtendedNominal();
+  if (auto *ED = dyn_cast<ExtensionDecl>(D))
+    VD = ED->getExtendedNominal();
   if (!VD)
     return std::string();
   Mangle::ASTMangler mangler(VD->getASTContext());
@@ -329,18 +329,20 @@ static int reverseCompareDecls(Decl * const *lhs, Decl * const *rhs) {
 
   // Mangled names ought to distinguish all value decls, leaving only
   // extensions of the same nominal type beyond this point.
-  if (!isa<ExtensionDecl>(*lhs) || !isa<ExtensionDecl>(*rhs))
+  auto *lhsExt = dyn_cast<ExtensionDecl>(*lhs);
+  auto *rhsExt = dyn_cast<ExtensionDecl>(*rhs);
+  if (!lhsExt || !rhsExt)
     return lastDitchSort(*lhs, *rhs, /*suppressDiagnostic=*/false);
 
   // Break ties in extensions by putting smaller extensions last (in reverse
   // order).
-  auto lhsMembers = cast<ExtensionDecl>(*lhs)->getAllMembers();
-  auto rhsMembers = cast<ExtensionDecl>(*rhs)->getAllMembers();
+  auto lhsMembers = lhsExt->getAllMembers();
+  auto rhsMembers = rhsExt->getAllMembers();
   COMPARE(lhsMembers.size(), rhsMembers.size());
 
   // Or the extension with fewer protocols.
-  auto lhsProtos = cast<ExtensionDecl>(*lhs)->getLocalProtocols();
-  auto rhsProtos = cast<ExtensionDecl>(*rhs)->getLocalProtocols();
+  auto lhsProtos = lhsExt->getLocalProtocols();
+  auto rhsProtos = rhsExt->getLocalProtocols();
   COMPARE(lhsProtos.size(), rhsProtos.size());
 
   // If that fails, arbitrarily pick the extension whose protocols are
@@ -594,12 +596,13 @@ public:
                                                                 printer);
       return;
     }
-    if (!isa<clang::TypeDecl>(clangDecl))
+    auto *clangTypeDecl = dyn_cast<clang::TypeDecl>(clangDecl);
+    if (!clangTypeDecl)
       return;
     // Get the underlying clang type from a type alias decl, record decl, or
     // enum decl.
     auto clangType = clangDecl->getASTContext()
-                         .getTypeDeclType(cast<clang::TypeDecl>(clangDecl))
+                         .getTypeDeclType(clangTypeDecl)
                          .getCanonicalType();
     if (!isa<clang::RecordType, clang::EnumType>(clangType.getTypePtr()))
       return;
@@ -617,7 +620,7 @@ public:
 
   void forwardDeclareType(const TypeDecl *TD) {
     if (outputLangMode == OutputLanguageMode::Cxx) {
-      if (isa<StructDecl>(TD) || isa<EnumDecl>(TD) || isa<ClassDecl>(TD)) {
+      if (isa<StructDecl, EnumDecl, ClassDecl>(TD)) {
         auto *NTD = cast<NominalTypeDecl>(TD);
         if (!addImport(NTD))
           forwardDeclareCxxValueTypeIfNeeded(NTD);
@@ -1030,7 +1033,7 @@ public:
       for (const Decl *D : declsToWrite) {
         if (auto *ED = dyn_cast<ExtensionDecl>(D)) {
           const auto *type = ED->getExtendedNominal();
-          if (isa<StructDecl>(type) || isa<EnumDecl>(type))
+          if (isa<StructDecl, EnumDecl>(type))
             printer.getInteropContext().recordExtensions(type, ED);
         }
       }
@@ -1138,7 +1141,7 @@ public:
         llvm::raw_string_ostream os(sortKey);
         vd->getName().print(os);
         os << ' ' << (unsigned)vd->getDescriptiveKind();
-        return std::move(os.str());
+        return sortKey;
       };
       return getSortKey(lhs) < getSortKey(rhs);
     });

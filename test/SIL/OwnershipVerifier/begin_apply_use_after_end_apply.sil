@@ -64,3 +64,51 @@ bb0:
   %9999 = tuple()
   return %9999 : $()
 }
+
+protocol Error {}
+
+sil @throwing_guaranteed_yield_coroutine : $@yield_once_2 @convention(thin) () -> (@yields @guaranteed Klass, @error any Error)
+sil @throwing_owned_yield_coroutine : $@yield_once_2 @convention(thin) () -> (@yields @owned Klass, @error any Error)
+
+// CHECK-LABEL: Error#: {{[0-9]+}}. Begin Error in Function: 'try_coroutine_guaranteed_yield_used_after_end_apply'
+// CHECK: Found outside of lifetime use?!
+// CHECK: Value: %{{[0-9]+}} = argument of bb1 : $Klass
+// CHECK: Consuming User: %{{[0-9]+}} = end_apply %{{[0-9]+}} as $()
+// CHECK: Non Consuming User:   %{{[0-9]+}} = apply %{{[0-9]+}}(%{{[0-9]+}}) : $@convention(thin) (@guaranteed Klass) -> ()
+// CHECK: Block: bb1
+// CHECK: Error#: {{[0-9]+}}. End Error in Function: 'try_coroutine_guaranteed_yield_used_after_end_apply'
+sil [ossa] @try_coroutine_guaranteed_yield_used_after_end_apply : $@convention(thin) () -> @error any Error {
+bb0:
+  %0 = function_ref @throwing_guaranteed_yield_coroutine : $@yield_once_2 @convention(thin) () -> (@yields @guaranteed Klass, @error any Error)
+  %1 = function_ref @use_klass : $@convention(thin) (@guaranteed Klass) -> ()
+  try_begin_apply %0() : $@yield_once_2 @convention(thin) () -> (@yields @guaranteed Klass, @error any Error), normal bb1, error bb2
+
+bb1(%2 : @guaranteed $Klass, %3 : @guaranteed $Builtin.SILToken, %4 : $*Builtin.SILToken):
+  end_apply %3 as $()
+  dealloc_stack %4 : $*Builtin.SILToken
+  apply %1(%2) : $@convention(thin) (@guaranteed Klass) -> ()
+  %r = tuple ()
+  return %r : $()
+
+bb2(%e : @owned $any Error):
+  throw %e : $any Error
+}
+
+// CHECK-LABEL: Error#: {{[0-9]+}}. Begin Error in Function: 'try_coroutine_owned_yield_leak'
+// CHECK: Owned yield without lifetime ending uses!
+// CHECK: Value: %{{[0-9]+}} = argument of bb1 : $Klass
+// CHECK: Error#: {{[0-9]+}}. End Error in Function: 'try_coroutine_owned_yield_leak'
+sil [ossa] @try_coroutine_owned_yield_leak : $@convention(thin) () -> @error any Error {
+bb0:
+  %0 = function_ref @throwing_owned_yield_coroutine : $@yield_once_2 @convention(thin) () -> (@yields @owned Klass, @error any Error)
+  try_begin_apply %0() : $@yield_once_2 @convention(thin) () -> (@yields @owned Klass, @error any Error), normal bb1, error bb2
+
+bb1(%1 : @owned $Klass, %2 : @guaranteed $Builtin.SILToken, %3 : $*Builtin.SILToken):
+  end_apply %2 as $()
+  dealloc_stack %3 : $*Builtin.SILToken
+  %r = tuple ()
+  return %r : $()
+
+bb2(%e : @owned $any Error):
+  throw %e : $any Error
+}

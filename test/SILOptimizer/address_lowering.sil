@@ -583,16 +583,17 @@ bb0(%0 : @guaranteed $LoadableNontrivial):
 
 sil @f069_borrow_accessor_nontrivial : $@convention(method) <T> (@in_guaranteed Box<T>) -> @guaranteed_address LoadableNontrivial
 
-// Like f067, but the @guaranteed_address result is *non-trivial* loadable. The
-// returned address can point into a temporary that the call tears down as soon
-// as it returns, so the value is copied out of it rather than borrowed in place.
-// A lone copy of the result is served by that reload directly.
+// Like f067, but the @guaranteed_address result is *non-trivial* loadable. It is
+// borrowed in place from the returned address, and the end_borrow that ends the
+// result's scope ends that borrow.
 // CHECK-LABEL: sil [ossa] @f069_call_borrow_nontrivial : $@convention(thin) <T> (@inout Box<T>) -> @owned LoadableNontrivial {
 // CHECK: bb0(%0 : $*Box<T>):
 // CHECK:   [[FN:%.*]] = function_ref @f069_borrow_accessor_nontrivial
 // CHECK:   [[ADR:%.*]] = apply [[FN]]<T>(%0) : $@convention(method) <τ_0_0> (@in_guaranteed Box<τ_0_0>) -> @guaranteed_address LoadableNontrivial
-// CHECK:   [[VAL:%.*]] = load [copy] [[ADR]] : $*LoadableNontrivial
-// CHECK:   return [[VAL]] : $LoadableNontrivial
+// CHECK:   [[BORROW:%.*]] = load_borrow [[ADR]] : $*LoadableNontrivial
+// CHECK:   [[COPY:%.*]] = copy_value [[BORROW]] : $LoadableNontrivial
+// CHECK:   end_borrow [[BORROW]] : $LoadableNontrivial
+// CHECK:   return [[COPY]] : $LoadableNontrivial
 // CHECK-LABEL: } // end sil function 'f069_call_borrow_nontrivial'
 sil [ossa] @f069_call_borrow_nontrivial : $@convention(thin) <T> (@inout Box<T>) -> @owned LoadableNontrivial {
 bb0(%0 : $*Box<T>):
@@ -600,23 +601,21 @@ bb0(%0 : $*Box<T>):
   %2 = load_borrow %0 : $*Box<T>
   %3 = apply %1<T>(%2) : $@convention(method) <T> (@in_guaranteed Box<T>) -> @guaranteed_address LoadableNontrivial
   %4 = copy_value %3 : $LoadableNontrivial
+  end_borrow %3 : $LoadableNontrivial
   end_borrow %2 : $Box<T>
   return %4 : $LoadableNontrivial
 }
 
-// struct_extract forwards guaranteed ownership, so it cannot take the owned
-// copy directly: the copy is borrowed for as long as the result's uses need it,
-// then destroyed.
+// struct_extract forwards the guaranteed borrow, so it reads the field straight
+// out of the borrowed value.
 // CHECK-LABEL: sil [ossa] @f069_call_borrow_nontrivial_extract : $@convention(thin) <T> (@inout Box<T>) -> @owned Klass {
 // CHECK: bb0(%0 : $*Box<T>):
 // CHECK:   [[FN:%.*]] = function_ref @f069_borrow_accessor_nontrivial
 // CHECK:   [[ADR:%.*]] = apply [[FN]]<T>(%0) : $@convention(method) <τ_0_0> (@in_guaranteed Box<τ_0_0>) -> @guaranteed_address LoadableNontrivial
-// CHECK:   [[VAL:%.*]] = load [copy] [[ADR]] : $*LoadableNontrivial
-// CHECK:   [[BORROW:%.*]] = begin_borrow [[VAL]] : $LoadableNontrivial
+// CHECK:   [[BORROW:%.*]] = load_borrow [[ADR]] : $*LoadableNontrivial
 // CHECK:   [[FIELD:%.*]] = struct_extract [[BORROW]] : $LoadableNontrivial, #LoadableNontrivial.x
 // CHECK:   [[COPY:%.*]] = copy_value [[FIELD]] : $Klass
 // CHECK:   end_borrow [[BORROW]] : $LoadableNontrivial
-// CHECK:   destroy_value [[VAL]] : $LoadableNontrivial
 // CHECK:   return [[COPY]] : $Klass
 // CHECK-LABEL: } // end sil function 'f069_call_borrow_nontrivial_extract'
 sil [ossa] @f069_call_borrow_nontrivial_extract : $@convention(thin) <T> (@inout Box<T>) -> @owned Klass {
@@ -626,6 +625,7 @@ bb0(%0 : $*Box<T>):
   %3 = apply %1<T>(%2) : $@convention(method) <T> (@in_guaranteed Box<T>) -> @guaranteed_address LoadableNontrivial
   %4 = struct_extract %3 : $LoadableNontrivial, #LoadableNontrivial.x
   %5 = copy_value %4 : $Klass
+  end_borrow %3 : $LoadableNontrivial
   end_borrow %2 : $Box<T>
   return %5 : $Klass
 }
@@ -1831,6 +1831,78 @@ bb0(%0 : @owned $T):
   return %4 : $()
 }
 
+// A borrow accessor's result copied into a variable. The store into the
+// variable is after end_access, so the copy must be made within the borrow
+// rather than deferred to the store.
+// CHECK-LABEL: sil [ossa] @f275_borrow_accessor_result_stored_to_var : $@convention(thin) <T> (@inout Box<T>) -> () {
+// CHECK: bb0(%0 : $*Box<T>):
+// CHECK:   [[TMP:%.*]] = alloc_stack $T
+// CHECK:   [[VAR:%.*]] = alloc_stack [lexical] [var_decl] $T, var, name "p"
+// CHECK:   [[ACCESS:%.*]] = begin_access [read] [static] %0 : $*Box<T>
+// CHECK:   [[FN:%.*]] = function_ref @f062_borrow_accessor : $@convention(method) <τ_0_0> (@in_guaranteed Box<τ_0_0>) -> @guaranteed_address τ_0_0
+// CHECK:   [[BORROWED:%.*]] = apply [[FN]]<T>([[ACCESS]]) : $@convention(method) <τ_0_0> (@in_guaranteed Box<τ_0_0>) -> @guaranteed_address τ_0_0
+// CHECK:   copy_addr [[BORROWED]] to [init] [[TMP]] : $*T
+// CHECK:   end_access [[ACCESS]] : $*Box<T>
+// CHECK:   copy_addr [take] [[TMP]] to [init] [[VAR]] : $*T
+// CHECK-LABEL: } // end sil function 'f275_borrow_accessor_result_stored_to_var'
+sil [ossa] @f275_borrow_accessor_result_stored_to_var : $@convention(thin) <T> (@inout Box<T>) -> () {
+bb0(%0 : $*Box<T>):
+  %1 = alloc_stack [lexical] [var_decl] $T, var, name "p"
+  %2 = begin_access [read] [static] %0 : $*Box<T>
+  %3 = function_ref @f062_borrow_accessor : $@convention(method) <T> (@in_guaranteed Box<T>) -> @guaranteed_address T
+  %4 = load_borrow %2 : $*Box<T>
+  %5 = apply %3<T>(%4) : $@convention(method) <T> (@in_guaranteed Box<T>) -> @guaranteed_address T
+  %6 = copy_value %5 : $T
+  end_borrow %5 : $T
+  end_access %2 : $*Box<T>
+  store %6 to [init] %1 : $*T
+  end_borrow %4 : $Box<T>
+  destroy_addr %1 : $*T
+  dealloc_stack %1 : $*T
+  %7 = tuple ()
+  return %7 : $()
+}
+
+// A borrow accessor returning a struct, whose field is then copied into a
+// variable. The field is extracted from the borrowed result. The store into the
+// variable is after end_access, so the copy must be made within the borrow.
+sil [ossa] @f276_borrow_accessor_pair : $@convention(method) <T> (@in_guaranteed Box<Pair<T>>) -> @guaranteed_address Pair<T> {
+bb0(%0 : @guaranteed $Box<Pair<T>>):
+  %1 = struct_extract %0 : $Box<Pair<T>>, #Box.t
+  return %1 : $Pair<T>
+}
+
+// CHECK-LABEL: sil [ossa] @f277_borrow_accessor_result_field_stored_to_var : $@convention(thin) <T> (@inout Box<Pair<T>>) -> () {
+// CHECK: bb0(%0 : $*Box<Pair<T>>):
+// CHECK:   [[TMP:%.*]] = alloc_stack $T
+// CHECK:   [[VAR:%.*]] = alloc_stack [lexical] [var_decl] $T, var, name "p"
+// CHECK:   [[ACCESS:%.*]] = begin_access [read] [static] %0 : $*Box<Pair<T>>
+// CHECK:   [[FN:%.*]] = function_ref @f276_borrow_accessor_pair : $@convention(method) <τ_0_0> (@in_guaranteed Box<Pair<τ_0_0>>) -> @guaranteed_address Pair<τ_0_0>
+// CHECK:   [[BORROWED:%.*]] = apply [[FN]]<T>([[ACCESS]]) : $@convention(method) <τ_0_0> (@in_guaranteed Box<Pair<τ_0_0>>) -> @guaranteed_address Pair<τ_0_0>
+// CHECK:   [[FIELD:%.*]] = struct_element_addr [[BORROWED]] : $*Pair<T>, #Pair.x
+// CHECK:   copy_addr [[FIELD]] to [init] [[TMP]] : $*T
+// CHECK:   end_access [[ACCESS]] : $*Box<Pair<T>>
+// CHECK:   copy_addr [take] [[TMP]] to [init] [[VAR]] : $*T
+// CHECK-LABEL: } // end sil function 'f277_borrow_accessor_result_field_stored_to_var'
+sil [ossa] @f277_borrow_accessor_result_field_stored_to_var : $@convention(thin) <T> (@inout Box<Pair<T>>) -> () {
+bb0(%0 : $*Box<Pair<T>>):
+  %1 = alloc_stack [lexical] [var_decl] $T, var, name "p"
+  %2 = begin_access [read] [static] %0 : $*Box<Pair<T>>
+  %3 = function_ref @f276_borrow_accessor_pair : $@convention(method) <T> (@in_guaranteed Box<Pair<T>>) -> @guaranteed_address Pair<T>
+  %4 = load_borrow %2 : $*Box<Pair<T>>
+  %5 = apply %3<T>(%4) : $@convention(method) <T> (@in_guaranteed Box<Pair<T>>) -> @guaranteed_address Pair<T>
+  %6 = struct_extract %5 : $Pair<T>, #Pair.x
+  %7 = copy_value %6 : $T
+  end_borrow %5 : $Pair<T>
+  end_access %2 : $*Box<Pair<T>>
+  store %7 to [init] %1 : $*T
+  end_borrow %4 : $Box<Pair<T>>
+  destroy_addr %1 : $*T
+  dealloc_stack %1 : $*T
+  %8 = tuple ()
+  return %8 : $()
+}
+
 // CHECK-LABEL: sil [ossa] @fixeeLifetime : {{.*}} {
 // CHECK:       {{bb[0-9]+}}([[ADDR:%[^,]+]] : $*T):
 // CHECK:         fix_lifetime [[ADDR]]
@@ -2786,9 +2858,9 @@ enum PairEnum<T> {
 // CHECK:         [[INSTANCE:%[^,]+]] = unchecked_inplace_enum_data_addr
 // CHECK:         [[KLASS_ADDR:%[^,]+]] = tuple_element_addr [[INSTANCE]] {{.*}}, 0
 // CHECK:         [[KLASS:%[^,]+]] = load_borrow [[KLASS_ADDR]]
+// CHECK:         end_borrow [[KLASS]]
 // CHECK:         [[ANY_ADDR:%[^,]+]] = tuple_element_addr [[INSTANCE]] {{.*}}, 1
 // CHECK:         apply undef<Any>([[ANY_ADDR]])
-// CHECK:         end_borrow [[KLASS]]
 // CHECK:         destroy_addr [[INSTANCE]]
 // CHECK-LABEL: } // end sil function 'test_destructure_tuple_1_guaranteed'
 sil [ossa] @test_destructure_tuple_1_guaranteed : $@convention(thin) () -> () {
@@ -2998,6 +3070,40 @@ bb0(%0 : @guaranteed $U):
   dealloc_stack %1 : $*T
   %3 = tuple ()
   return %3 : $()
+}
+
+// A guaranteed address-only value is forwarded by mark_dependence without a
+// copy, so the dependence is marked on its storage.
+// CHECK-LABEL: sil hidden [ossa] @test_mark_dependence_guaranteed_opaque_dep :
+// CHECK:       bb0(%0 : $*T, %1 : $*U):
+// CHECK:         mark_dependence_addr [unresolved] %0 : $*T on %1 : $*U
+// CHECK:         apply {{%[^,]+}}<T>(%0)
+// CHECK-LABEL: } // end sil function 'test_mark_dependence_guaranteed_opaque_dep'
+sil hidden [ossa] @test_mark_dependence_guaranteed_opaque_dep : $@convention(thin) <T, U> (@in_guaranteed T, @in_guaranteed U) -> () {
+bb0(%0 : @guaranteed $T, %1 : @guaranteed $U):
+  %2 = mark_dependence [unresolved] %0 : $T on %1 : $U
+  %3 = function_ref @takeInGuaranteed : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> ()
+  %4 = apply %3<T>(%2) : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> ()
+  %5 = tuple ()
+  return %5 : $()
+}
+
+// CHECK-LABEL: sil hidden [ossa] @test_mark_dependence_guaranteed_opaque_yield :
+// CHECK:         ([[Y:%[^,]+]], [[TOK:%[^ ]+]]) = begin_apply
+// CHECK:         mark_dependence_addr [unresolved] [[Y]] : $*T on [[TOK]] : $Builtin.SILToken
+// CHECK:         copy_addr [[Y]] to [init] {{%[^ ]+}} : $*T
+// CHECK:         end_apply [[TOK]] as $()
+// CHECK-LABEL: } // end sil function 'test_mark_dependence_guaranteed_opaque_yield'
+sil hidden [ossa] @test_mark_dependence_guaranteed_opaque_yield : $@convention(thin) <T> (@guaranteed TestGeneric<T>) -> () {
+bb0(%0 : @guaranteed $TestGeneric<T>):
+  %1 = class_method %0 : $TestGeneric<T>, #TestGeneric.borrowedGeneric!read : <T> (TestGeneric<T>) -> @yield_once () yields (T) -> (), $@yield_once @convention(method) <τ_0_0> (@guaranteed TestGeneric<τ_0_0>) -> @yields @in_guaranteed τ_0_0
+  (%2, %3) = begin_apply %1<T>(%0) : $@yield_once @convention(method) <τ_0_0> (@guaranteed TestGeneric<τ_0_0>) -> @yields @in_guaranteed τ_0_0
+  %4 = mark_dependence [unresolved] %2 : $T on %3 : $Builtin.SILToken
+  %5 = copy_value %4 : $T
+  end_apply %3 as $()
+  destroy_value %5 : $T
+  %6 = tuple ()
+  return %6 : $()
 }
 
 // CHECK-LABEL: sil hidden [ossa] @test_mark_dependence_opaque_dep_opaque_base :
@@ -3475,7 +3581,7 @@ bb0(%0 : @guaranteed $T):
 // CHECK: } // end sil function 'test_unconditional_checked_cast1'
 sil hidden [ossa] @test_unconditional_checked_cast1 : $@convention(thin) <T> (Int) -> @out T {
 bb0(%0 : $Int):
-  %2 = unconditional_checked_cast %0 : $Int to T
+  %2 = unconditional_checked_cast Int in %0 : $Int to T
   return %2 : $T
 }
 
@@ -3491,7 +3597,7 @@ bb0(%0 : $Int):
 sil hidden [ossa] @test_unconditional_checked_cast2 : $@convention(thin) <T> (@in_guaranteed T) -> Int {
 bb0(%0 : @guaranteed $T):
   %2 = copy_value %0 : $T
-  %3 = unconditional_checked_cast %2 : $T to Int
+  %3 = unconditional_checked_cast T in %2 : $T to Int
   return %3 : $Int
 }
 
@@ -3511,7 +3617,7 @@ bb0(%0 : @guaranteed $T):
 sil hidden [ossa] @test_unconditional_checked_cast3 : $@convention(thin) <T, U> (@in_guaranteed T) -> @out U {
 bb0(%0 : @guaranteed $T):
   %2 = copy_value %0 : $T
-  %3 = unconditional_checked_cast %2 : $T to U
+  %3 = unconditional_checked_cast T in %2 : $T to U
   %4 = begin_borrow [lexical] %3 : $U
   %6 = copy_value %4 : $U
   end_borrow %4 : $U
@@ -3531,7 +3637,7 @@ bb0(%0 : @guaranteed $T):
 // CHECK-LABEL: } // end sil function 'test_unconditional_checked_cast4'
 sil hidden [ossa] @test_unconditional_checked_cast4 : $@convention(thin) (@owned AnyObject) -> () {
 entry(%instance : @owned $AnyObject):
-  %casted = unconditional_checked_cast %instance : $AnyObject to any AnyObject.Type
+  %casted = unconditional_checked_cast AnyObject in %instance : $AnyObject to any AnyObject.Type
   %retval = tuple ()
   return %retval : $()
 }
@@ -3547,7 +3653,7 @@ entry(%instance : @owned $AnyObject):
 // CHECK-LABEL: } // end sil function 'test_unconditional_checked_cast5'
 sil [ossa] @test_unconditional_checked_cast5 : $@convention(thin) <T> (@in T) -> () {
 entry(%instance : @owned $T):
-  %casted = unconditional_checked_cast %instance : $T to any AnyObject.Type
+  %casted = unconditional_checked_cast T in %instance : $T to any AnyObject.Type
   %retval = tuple ()
   return %retval : $()
 }
@@ -3561,7 +3667,7 @@ entry(%instance : @owned $T):
 // CHECK-LABEL: } // end sil function 'test_unconditional_checked_cast6'
 sil [ossa] @test_unconditional_checked_cast6 : $@convention(method) <T> (@in T) -> () {
 bb0(%instance : @owned $T):
-  %klass = unconditional_checked_cast %instance : $T to Klass
+  %klass = unconditional_checked_cast T in %instance : $T to Klass
   destroy_value %klass : $Klass
   %retval = tuple ()
   return %retval : $()
@@ -4144,4 +4250,83 @@ bb2:
 bb3:
   %11 = tuple ()
   return %11 : $()
+}
+
+// A destructure that is only executed on one path must end the load_borrow of
+// a loadable element where the load_borrow dominates. The enclosing
+// @guaranteed argument's scope ends at the return, which bb2 doesn't dominate.
+//
+// CHECK-LABEL: sil [ossa] @zziDestructureTupleLoadableElementConditional : $@convention(thin) <T> (@in_guaranteed (Klass, T), Builtin.Int1) -> () {
+// CHECK:       bb0(%0 : $*(Klass, T), %1 : $Builtin.Int1):
+// CHECK:         cond_br %1, [[THEN:bb[0-9]+]], [[ELSE:bb[0-9]+]]
+// CHECK:       [[THEN]]:
+// CHECK:         [[ELT:%[^ ]+]] = tuple_element_addr %0 : $*(Klass, T), 0
+// CHECK:         [[LB:%[^ ]+]] = load_borrow [[ELT]] : $*Klass
+// CHECK:         apply {{%[^(]+}}([[LB]])
+// CHECK-NEXT:    end_borrow [[LB]] : $Klass
+// CHECK-NEXT:    br [[JOIN:bb[0-9]+]]
+// CHECK:       [[JOIN]]:
+// CHECK-NOT:     end_borrow
+// CHECK:       } // end sil function 'zziDestructureTupleLoadableElementConditional'
+sil [ossa] @zziDestructureTupleLoadableElementConditional : $@convention(thin) <T> (@in_guaranteed (Klass, T), Bool) -> () {
+bb0(%0 : @guaranteed $(Klass, T), %1 : $Bool):
+  cond_br %1, bb1, bb2
+
+bb1:
+  (%3, %4) = destructure_tuple %0 : $(Klass, T)
+  %5 = function_ref @zzbExtractUseKlass : $@convention(thin) (@guaranteed Klass) -> ()
+  %6 = apply %5(%3) : $@convention(thin) (@guaranteed Klass) -> ()
+  br bb3
+
+bb2:
+  br bb3
+
+bb3:
+  %9 = tuple ()
+  return %9 : $()
+}
+
+// A destructure that is only executed on one path, whose loadable element is an
+// indirect enum, must keep the element's load_borrow alive until the address
+// projected out of the payload box has been used. The enclosing @guaranteed
+// argument's scope ends at the return, which the destructure doesn't dominate,
+// so the end_borrow can't be placed there.
+//
+// CHECK-LABEL: sil [ossa] @zziDestructureTupleProjectedBoxConditional : {{.*}} {
+// CHECK:       bb0(%0 : $*(RE<T>, T), %1 : $Builtin.Int1):
+// CHECK:         [[ELT_ADDR:%[^,]+]] = tuple_element_addr %0 : $*(RE<T>, T), 0
+// CHECK:         [[ELT:%[^,]+]] = load_borrow [[ELT_ADDR]] : $*RE<T>
+// CHECK:         switch_enum [[ELT]] : $RE<T>, case #RE.recursive!enumelt: [[RECURSIVE:bb[0-9]+]], case #RE.other!enumelt: [[OTHER:bb[0-9]+]]
+// CHECK:       [[OTHER]]([[BOX:%[^,]+]] :
+// CHECK:         [[BOX_ADDR:%[^,]+]] = project_box [[BOX]]
+// CHECK:         [[OBJ:%[^,]+]] = load_borrow [[BOX_ADDR]] : $*AnyObject
+// CHECK:         [[COPY:%[^,]+]] = copy_value [[OBJ]] : $AnyObject
+// CHECK:         end_borrow [[OBJ]] : $AnyObject
+// CHECK:         end_borrow [[ELT]] : $RE<T>
+// CHECK-LABEL: } // end sil function 'zziDestructureTupleProjectedBoxConditional'
+sil [ossa] @zziDestructureTupleProjectedBoxConditional : $@convention(thin) <T> (@in_guaranteed (RE<T>, T), Bool) -> () {
+bb0(%0 : @guaranteed $(RE<T>, T), %1 : $Bool):
+  cond_br %1, bb1, bb5
+
+bb1:
+  (%3, %4) = destructure_tuple %0 : $(RE<T>, T)
+  switch_enum %3 : $RE<T>, case #RE.recursive!enumelt: bb2, case #RE.other!enumelt: bb3
+
+bb2(%6 : @guaranteed $<Tau> { var (RE<Tau>, Tau) } <T>):
+  br bb4
+
+bb3(%8 : @guaranteed $<Tau> { var AnyObject } <T>):
+  %9 = project_box %8 : $<Tau> { var AnyObject } <T>, 0
+  %10 = load_borrow %9 : $*AnyObject
+  %11 = copy_value %10 : $AnyObject
+  end_borrow %10 : $AnyObject
+  destroy_value %11 : $AnyObject
+  br bb4
+
+bb5:
+  br bb4
+
+bb4:
+  %14 = tuple ()
+  return %14 : $()
 }

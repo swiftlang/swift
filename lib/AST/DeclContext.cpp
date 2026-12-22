@@ -323,12 +323,12 @@ DeclContext *DeclContext::getParentForLookup() const {
     // generic parameters not present in the protocol's generic signature.
     return getModuleScopeContext();
   }
-  if (isa<NominalTypeDecl>(this)) {
-    // If we are inside a nominal type that is inside a protocol,
-    // skip the protocol.
-    if (getParent()->getSelfProtocolDecl())
-      return getModuleScopeContext();
+  if (isUnsupportedNestedNominal()) {
+    // If we are inside a nominal type that is inside a protocol or generic
+    // function, go to the top level.
+    return getModuleScopeContext();
   }
+
   return getParent();
 }
 
@@ -656,6 +656,40 @@ swift::FragileFunctionKindRequest::evaluate(Evaluator &evaluator,
   }
 
   return {FragileFunctionKind::None};
+}
+
+CodeGenerationModel
+DeclContext::getCodeGenerationModelOfCode(const ValueDecl **decl) const {
+  // Find the outermost declaration whose body or initializer contains this
+  // context.
+  const DeclContext *dc = this;
+  while (dc->isLocalContext()) {
+    const ValueDecl *owner = nullptr;
+    if (auto *init = dyn_cast<DefaultArgumentInitializer>(dc)) {
+      // Default argument generators are always emitted into clients.
+      if (decl)
+        *decl = cast<ValueDecl>(init->getParent()->getAsDecl());
+      return CodeGenerationModel::Implementation;
+    } else if (auto *init = dyn_cast<PatternBindingInitializer>(dc)) {
+      owner = init->getBinding()->getAnchoringVarDecl(init->getBindingIndex());
+    } else if (auto *AFD = dyn_cast<AbstractFunctionDecl>(dc)) {
+      owner = AFD;
+    }
+
+    if (owner && !owner->getDeclContext()->isLocalContext()) {
+      if (decl)
+        *decl = owner;
+      return owner->getEffectiveCodeGenerationModel();
+    }
+
+    dc = dc->getParent();
+  }
+
+  if (decl)
+    *decl = nullptr;
+  if (auto *contextDecl = dc->getAsDecl())
+    return contextDecl->getEffectiveCodeGenerationModel();
+  return dc->getParentModule()->codeGenerationModel();
 }
 
 /// Determine whether the innermost context is generic.
@@ -1852,6 +1886,20 @@ bool DeclContext::isInSpecializeExtensionContext() const {
 
 bool DeclContext::isUnsupportedNestedProtocol() const {
   return isa<ProtocolDecl>(this) && getParent()->isGenericContext();
+}
+
+bool DeclContext::isUnsupportedNestedNominal() const {
+  if (!isa<NominalTypeDecl>(this))
+    return false;
+
+  auto *parent = getParent();
+  if (parent->isLocalContext() && parent->isGenericContext())
+    return true;
+
+  if (parent->getSelfProtocolDecl())
+    return true;
+
+  return false;
 }
 
 bool DeclContext::isAlwaysAvailableConformanceContext() const {

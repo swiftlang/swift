@@ -578,7 +578,7 @@ We infer the requirement $\ConfReq{\rT}{Hashable}$ when we build the generic sig
 
 \section{Opaque Type Witnesses}\label{reference opaque archetype}
 
-Recall the discussion of \index{type witness!opaque result type}type witnesses from \SecRef{type witnesses}, and \index{associated type inference!opaque result type}associated type inference from \SecRef{associated type inference}. We will now see that if a \index{value requirement}value requirement in a protocol returns an associated type, and a \index{candidate value witness!opaque result type}candidate value witness returns an opaque archetype, associated type inference will deduce that the type witness is this opaque archetype. Therefore, an \index{opaque archetype!type witness}opaque archetype can witness an associated type requirement in a conformance.
+Recall the discussion of \index{type witness!opaque result type}type witnesses from \SecRef{sec:type witnesses}, and \index{associated type inference!opaque result type}associated type inference from \SecRef{associated type inference}. We will now see that if a \index{value requirement}value requirement in a protocol returns an associated type, and a \index{candidate value witness!opaque result type}candidate value witness returns an opaque archetype, associated type inference will deduce that the type witness is this opaque archetype. Therefore, an \index{opaque archetype!type witness}opaque archetype can witness an associated type requirement in a conformance.
 
 \begin{example}\label{opaque archetype witness example}
 The \index{normal conformance!opaque type witness}normal conformance \index{horse}$\ConfReq{Horses}{Sequence}$ shown below witnesses the \nElement\ and \nIterator\ associated types with a pair of opaque archetypes:
@@ -912,7 +912,7 @@ Receives a type expansion context and a type.
 \item Otherwise, recursively transform~$\Sigma$ with \AlgRef{unwrap opaque substitution map algorithm} and form a new opaque archetype with the transformed substitution map.
 \end{enumerate}
 
-\item For an \index{existential archetype}\textbf{existential archetype} $\Et \otimes \Sigma$:  transform $\Sigma$ with \AlgRef{unwrap opaque substitution map algorithm}. (We will meet existential archetypes in \SecRef{sec:opening existentials}.)
+\item For an \index{existential archetype}\textbf{existential archetype} $\Et \otimes \Sigma$:  transform $\Sigma$ with \AlgRef{unwrap opaque substitution map algorithm}. (We will meet existential archetypes in \SecRef{sec:existential opening}.)
 
 \item For \textbf{every other type} \tX: recursively transform the child types of \tX\ if any, and construct a new type with the transformed children.
 \end{itemize}

@@ -774,6 +774,7 @@ Added: _$sSo19_SwiftStdlibVersionasE6v6_2_0ABvpZMV
 Added: _$sSo19_SwiftStdlibVersionasE6v6_3_0ABvpZMV
 Added: _$sSo19_SwiftStdlibVersionasE6v6_4_0ABvpZMV
 Added: _$sSo19_SwiftStdlibVersionasE6v6_5_0ABvpZMV
+Added: _$sSo19_SwiftStdlibVersionasE6v6_6_0ABvpZMV
 Added: _$sSBsE5radixSivpZMV
 Added: _$sSFsE8ulpOfOnexvpZMV
 Added: _$sSUsE8isSignedSbvpZMV
@@ -963,6 +964,7 @@ Added: _$ss13_SwiftifyInfoO13sizedByOrNullyABs01_A4ExprO_SStcABmFWC
 Added: _$ss13_SwiftifyInfoO15countedByOrNullyABs01_A4ExprO_SStcABmFWC
 Added: _$ss13_SwiftifyInfoO18lifetimeDependenceyABs01_A4ExprO_AEs01_D4TypeOtcABmFWC
 Added: _$ss13_SwiftifyInfoO9referenceyABs01_A4ExprO_tcABmFWC
+Added: _$ss13_SwiftifyInfoO8cellSpanyABs01_A4ExprO_tcABmFWC
 Added: _$ss13_SwiftifyInfoOMa
 Added: _$ss13_SwiftifyInfoOMn
 Added: _$ss13_SwiftifyInfoON
@@ -1220,6 +1222,8 @@ Added: _$ss24BorrowingIteratorAdapterVyxGs0aB8ProtocolsMc
 Added: _$ss25BorrowingIteratorProtocolMp
 Added: _$ss25BorrowingIteratorProtocolP4skip2byS2i_t7FailureQzYKFTj
 Added: _$ss25BorrowingIteratorProtocolP4skip2byS2i_t7FailureQzYKFTq
+Added: _$ss25BorrowingIteratorProtocolP4skip2byS2iz_t7FailureQzYKFTj
+Added: _$ss25BorrowingIteratorProtocolP4skip2byS2iz_t7FailureQzYKFTq
 Added: _$ss25BorrowingIteratorProtocolP7FailureAB_s5ErrorTn
 Added: _$ss25BorrowingIteratorProtocolP8nextSpan8maxCounts0E0Vy7ElementQzGSi_t7FailureQzYKFTj
 Added: _$ss25BorrowingIteratorProtocolP8nextSpan8maxCounts0E0Vy7ElementQzGSi_t7FailureQzYKFTq
@@ -1386,11 +1390,8 @@ Added: _swift_tupleWitnesses_pod_noninline
 // Recover the dynamic type of a COM interface through ISwiftObject.
 Added: _swift_getCOMDynamicType
 
-// Cell and ConstCell
+// Cell and MutableCell
 Added: _$ss4CellVMa
 Added: _$ss4CellVMn
-Added: _$ss9ConstCellVMa
-Added: _$ss9ConstCellVMn
-
-// Removed: _createOffsetBasedKeyPath
-Removed: _$ss25_createOffsetBasedKeyPath4root5value6offsets03AnydE0CypXp_ypXpSitF
+Added: _$ss11MutableCellVMa
+Added: _$ss11MutableCellVMn

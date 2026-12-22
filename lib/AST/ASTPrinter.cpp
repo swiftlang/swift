@@ -16,6 +16,7 @@
 #include "swift/AST/ASTPrinter.h"
 #include "FeatureSet.h"
 #include "swift/AST/ASTContext.h"
+#include "swift/AST/CArrayProjection.h"
 #include "swift/AST/ASTMangler.h"
 #include "swift/AST/ASTVisitor.h"
 #include "swift/AST/ActorIsolation.h"
@@ -377,9 +378,16 @@ PrintOptions PrintOptions::printSwiftInterfaceFile(ModuleDecl *ModuleToPrint,
       }
 
       // Skip C-exported @implementation functions along with the attribute.
+      // Clients call them via the imported C declarations that they implement
+      // so they don't need to be exported.
+      //
+      // A Safe Foreign Function Implementation (SafeFFImpl) is the exception:
+      // no C declaration declares its Swift signature, and clients can call it
+      // directly, so print it.
       if (auto AFD = dyn_cast<AbstractFunctionDecl>(D)) {
         if (options.excludeAttrKind(DeclAttrKind::ObjCImplementation) &&
-            AFD->isObjCImplementation() && AFD->getCDeclKind())
+            AFD->isObjCImplementation() && AFD->getCDeclKind() &&
+            !AFD->isSafeFFImpl())
           return false;
       }
 
@@ -495,7 +503,7 @@ TypeTransformContext::TypeTransformContext(Type T)
 
 TypeTransformContext::TypeTransformContext(TypeOrExtensionDecl D)
     : BaseType(nullptr), Decl(D) {
-  if (auto NTD = Decl.Decl.dyn_cast<NominalTypeDecl *>())
+  if (auto NTD = dyn_cast<NominalTypeDecl *>(Decl.Decl))
     BaseType = NTD->getDeclaredTypeInContext().getPointer();
   else {
     auto *ED = cast<ExtensionDecl *>(Decl.Decl);
@@ -1675,6 +1683,20 @@ void PrintAST::printAttributes(const Decl *D) {
     }
   }
 
+  // Suppress @c on a Safe Foreign Function Implementation
+  // (SafeFFImpl) printed without @implementation. Without @implementation, @c
+  // would declare an ordinary C function but it wouldn't be allowed because it
+  // uses Safe non-C types in its interface.
+  // TODO: This is here specifically for generating `.swiftinterface` files
+  // but the correct design needs to be decided for other users of this code
+  // (#95293).
+  if (auto *AFD = dyn_cast<AbstractFunctionDecl>(D)) {
+    if (AFD->isSafeFFImpl() &&
+        Options.excludeAttrKind(DeclAttrKind::ObjCImplementation)) {
+      scope.Options.ExcludeAttrList.push_back(DeclAttrKind::CDecl);
+    }
+  }
+
   // We will handle ownership specifiers separately.
   if (isa<FuncDecl>(D)) {
     scope.Options.ExcludeAttrList.push_back(DeclAttrKind::Mutating);
@@ -2686,11 +2708,8 @@ bool ShouldPrintChecker::shouldPrint(const Decl *D,
     }
   }
 
-  if (Options.SkipHiddenCArrayProjections) {
-    if (auto cArrayAttr = D->getAttrs().getAttribute<CArrayProjectionAttr>())
-      if (!cArrayAttr->isVisible(D->getASTContext()))
-        return false;
-  }
+  if (Options.SkipHiddenCArrayProjections && isHiddenCArrayProjection(D))
+    return false;
 
   if (Options.SkipPrivateSystemDecls &&
       D->isPrivateSystemDecl(!Options.SkipUnderscoredSystemProtocols))
@@ -4595,6 +4614,14 @@ printParameterFlags(ASTPrinter &printer, const PrintOptions &options,
   if (!options.excludeAttrKind(TypeAttrKind::NoDerivative) &&
       flags.isNoDerivative())
     printer.printAttrName("@noDerivative ");
+  // Only print `@_addressable` on parameters of Swift declarations. The clang
+  // importer implicitly marks C++ reference parameters as addressable, which
+  // is not expressible in source (e.g. `inout @_addressable T`) and gets
+  // re-derived when the clang declaration is imported again.
+  if (!options.excludeAttrKind(TypeAttrKind::Addressable) &&
+      flags.isAddressable() && param &&
+      !param->getModuleContext()->isNonSwiftModule())
+    printer.printAttrName("@_addressable ");
 
   // `inout` implies `@escaping`
   if (flags.getOwnershipSpecifier() != ParamSpecifier::InOut) {
@@ -4609,10 +4636,13 @@ printParameterFlags(ASTPrinter &printer, const PrintOptions &options,
 void PrintAST::visitVarDecl(VarDecl *decl) {
   printDocumentationComment(decl);
   // Print @_hasStorage when the attribute is not already
-  // on, decl has storage and it is on a class.
+  // on, decl has storage and it is in a struct or class. An ABI-only
+  // counterpart reports the storage of its API counterpart, but `@abi`
+  // forbids the attribute.
   if (Options.PrintForSIL && decl->hasStorage() &&
       isStructOrClassContext(decl->getDeclContext()) &&
-      !decl->getAttrs().hasAttribute<HasStorageAttr>())
+      !decl->getAttrs().hasAttribute<HasStorageAttr>() &&
+      ABIRoleInfo(decl).providesAPI())
     Printer << "@_hasStorage ";
   printAttributes(decl);
   printAccess(decl);
@@ -4885,9 +4915,9 @@ bool PrintAST::printASTNodes(const ArrayRef<ASTNode> &Elements,
     PrintedSomething = true;
     Printer.printNewline();
     indent();
-    if (auto decl = element.dyn_cast<Decl*>()) {
+    if (auto decl = dyn_cast<Decl *>(element)) {
       printDeclWithAuxiliaryDecls(decl);
-    } else if (auto stmt = element.dyn_cast<Stmt*>()) {
+    } else if (auto stmt = dyn_cast<Stmt *>(element)) {
       visit(stmt);
     } else {
       visit(cast<Expr *>(element));
@@ -6359,7 +6389,7 @@ void PrintAST::visitReturnStmt(ReturnStmt *stmt) {
   if (!stmt->hasResult()) {
     if (auto *FD = dyn_cast<AbstractFunctionDecl>(Current)) {
       if (auto *Body = FD->getBody()) {
-        if (Body->getLastElement().dyn_cast<Stmt *>() == stmt) {
+        if (dyn_cast<Stmt *>(Body->getLastElement()) == stmt) {
           // Don't print empty return.
           return;
         }
@@ -8323,6 +8353,9 @@ public:
     if (T->hasExplicitAnyObject())
       printSpecial("AnyObject");
 
+    if (T->hasExplicitAnyReference())
+      printSpecial("_AnyReference");
+
     for (auto ip : T->getInverses())
       printSpecial(getProtocolName(getKnownProtocolKind(ip)), true);
 
@@ -8814,6 +8847,7 @@ void LayoutConstraintInfo::print(ASTPrinter &Printer,
   case LayoutConstraintKind::UnknownLayout:
   case LayoutConstraintKind::RefCountedObject:
   case LayoutConstraintKind::NativeRefCountedObject:
+  case LayoutConstraintKind::ObjectReference:
   case LayoutConstraintKind::Class:
   case LayoutConstraintKind::NativeClass:
   case LayoutConstraintKind::Trivial:
@@ -9272,7 +9306,8 @@ static Type stripParameterizedProtocolArgs(Type type) {
       return ProtocolCompositionType::get(
           type->getASTContext(), processedMembers,
           compositionType->getInverses(),
-          compositionType->hasExplicitAnyObject());
+          compositionType->hasExplicitAnyObject(),
+          compositionType->hasExplicitAnyReference());
     }
     return type;
   }

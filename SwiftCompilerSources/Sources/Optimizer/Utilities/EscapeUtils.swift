@@ -199,6 +199,24 @@ extension EscapeVisitorWithResult {
 // in debug builds (rdar://117413192)
 struct DefaultVisitor : EscapeVisitor {}
 
+extension Operand {
+  /// True if the instruction forms a weak reference to the object which is the value of this
+  /// operand, e.g. `store_weak %object to %weakAddr`.
+  ///
+  /// Except in Embedded Swift, forming a weak reference to an object allocates a side table
+  /// for the object, which the object owns until its memory is freed.
+  var formsWeakReference: Bool {
+    switch instruction {
+    case let storeWeak as StoreWeakInst:
+      return self == storeWeak.sourceOperand
+    case is WeakCopyValueInst:
+      return true
+    default:
+      return false
+    }
+  }
+}
+
 struct EscapeUtilityTypes {
 
   enum WalkingDirection {
@@ -684,8 +702,8 @@ fileprivate struct EscapeWalker<V: EscapeVisitor> : ValueDefUseWalker,
 
     // Indirect arguments cannot escape the function, but loaded values from such can.
     if argOp.value.type.isAddress && !followLoads(at: path) {
-      if let beginApply = apply as? BeginApplyInst {
-        // begin_apply can yield an address value.
+      if let beginApply = apply as? any CoroutineApplySite {
+        // begin_apply and try_begin_apply can yield an address value.
         if !indirectResultEscapes(of: beginApply, path: path) {
           return .continueWalk
         }
@@ -780,7 +798,7 @@ fileprivate struct EscapeWalker<V: EscapeVisitor> : ValueDefUseWalker,
     return resultDep.isAddressable(for: argOp.value)
   }
 
-  private mutating func indirectResultEscapes(of beginApply: BeginApplyInst, path: Path) -> Bool {
+  private mutating func indirectResultEscapes(of beginApply: any CoroutineApplySite, path: Path) -> Bool {
     for result in beginApply.yieldedValues where result.type.isAddress {
       if walkDownUses(ofAddress: result, path: path) == .abortWalk {
         return true

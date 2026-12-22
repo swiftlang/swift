@@ -1035,6 +1035,11 @@ ERROR(cannot_import_embedded_module,none,
 ERROR(cannot_import_non_embedded_module,none,
       "module %0 cannot be imported in embedded Swift mode",
       (Identifier))
+GROUPED_WARNING(skipping_non_embedded_module_for_clang_module,
+                NonEmbeddedModuleSkipped, none,
+                "skipping non-embedded Swift module %0 and loading underlying "
+                "Clang module instead",
+                (Identifier))
 ERROR(volatile_is_experimental,none,
       "importing _Volatile module requires '-enable-experimental-feature Volatile'", ())
 
@@ -2077,6 +2082,10 @@ ERROR(implementation_safe_result,none,
       "safe-interop '@implementation' of %kind0 does not yet support a "
       "safe-interop result type %1",
       (ValueDecl *, Type))
+ERROR(implementation_safe_cell_span_parameters,none,
+      "safe-interop '@implementation' of %kind0 is not yet supported with "
+      "experimental feature 'SafeInteropCellSpanParameters'",
+      (ValueDecl *))
 ERROR(attr_objc_implementation_no_conformance,none,
       "'@objc @implementation' extension cannot add conformance to %0; "
       "add this conformance %select{with an ordinary extension|"
@@ -2333,9 +2342,18 @@ ERROR(cxx_override_attr_not_superclass,none,
       (const ValueDecl *, const clang::NamedDecl *, const ValueDecl *))
 ERROR(cxx_self_ownership_unsupported,none,
       "%kindonly0 cannot be marked '@cxx' because 'self' is "
-      "'%select{borrowing|consuming}1'; a C++ method receives 'this' from its "
-      "caller, so the implementation must take 'self' with default ownership",
+      "'%select{borrowing|consuming|mutating}1'; a C++ method receives 'this' "
+      "from its caller, so the implementation must take 'self' with default "
+      "ownership",
       (const AbstractFunctionDecl *, unsigned))
+ERROR(cxx_func_requires_cxx_attr,none,
+      "%kind0 must be marked '@cxx' instead of %1 to implement C++ function "
+      "'%2'",
+      (ValueDecl *, DeclAttribute, StringRef))
+NOTE(cxx_func_cxx_linkage_here,none,
+     "'%0' has C++ language linkage; declare it 'extern \"C\"' to implement "
+     "it with %1",
+     (StringRef, DeclAttribute))
 ERROR(cxx_invalid_context,none,
       "%0 can only be applied to global functions or functions in extensions "
       "of C++ namespaces, structs, and classes", (DeclAttribute))
@@ -2353,6 +2371,11 @@ ERROR(cxx_mutating_mismatch,none,
       "%kind0 should%select{|| not}1 be 'mutating' to match "
       "%select{non-'const' ||'const' }1%kindonly2 declared by the header",
       (ValueDecl *, unsigned, const ValueDecl *))
+ERROR(cxx_cell_self_constness_mismatch,none,
+      "%kind0 should be declared in an extension of a 'Ref' of a "
+      "'%select{MutableCell|Cell}1' to match %select{non-'const'|'const'}1 "
+      "%kindonly2 declared by the header",
+      (ValueDecl *, bool, const ValueDecl *))
 ERROR(cxx_param_ownership_unsupported,none,
       "%kind0 cannot implement C++ function '%1' because parameter %2 of "
       "non-trivial C++ class type is '%select{borrowing|consuming}3'",
@@ -2368,10 +2391,18 @@ ERROR(cxx_rvalue_references_unsupported,none,
 ERROR(cxx_references_require_unsafe,none,
       "%kind0 must be marked '@unsafe' to implement C++ function '%1'",
       (ValueDecl *, StringRef))
+GROUPED_WARNING(cxx_self_requires_unsafe,CxxImplementationUnsafeSelf,none,
+                "%kind0 should be marked '@unsafe' to implement C++ function "
+                "'%1'",
+                (ValueDecl *, StringRef))
 NOTE(cxx_reference_param_aliasing,none,
      "C++ callers may %select{modify %kind0 through another reference during "
      "the call|violate exclusive access to 'inout' %kind0}1",
      (ValueDecl *, bool))
+NOTE(cxx_self_aliasing,none,
+     "C++ code may %select{modify 'self' through another reference during "
+     "the call|violate exclusive access to 'self' during the call}0",
+     (bool))
 NOTE(cxx_reference_param_declared_here,none,
      "%select{parameter|%1}0 declared as a C++ reference here",
      (bool, const clang::NamedDecl *))
@@ -3432,6 +3463,11 @@ ERROR(type_is_not_a_class,none,
       "%0 requires that %1 be a class type", (Type, Type, Type))
 NOTE(anyobject_requirement,none,
      "requirement specified as %0 : 'AnyObject'%2", (Type, Type, StringRef))
+ERROR(type_is_not_a_reference, none,
+      "%0 requires that %1 be a class or foreign reference type",
+      (Type, Type, Type))
+NOTE(anyreference_requirement, none,
+     "requirement specified as %0 : '_AnyReference'%2", (Type, Type, StringRef))
 ERROR(non_class_cannot_conform_to_class_protocol,none,
       "non-class type %0 cannot conform to class protocol %1",
       (Type, Type))
@@ -4384,6 +4420,19 @@ ERROR(conformance_from_implementation_only_module,none,
       (Type, Identifier, unsigned, Identifier, unsigned))
 NOTE(assoc_conformance_from_implementation_only_module,none,
      "in associated type %0 (inferred as %1)", (Type, Type))
+GROUPED_ERROR(witness_from_hidden_module,WitnessFromHiddenImport,none,
+      "cannot use %kind0 to satisfy a requirement of protocol %1 in "
+      "%select{a public or '@usableFromInline'|an SPI}2 conformance; "
+      "%select{%3 has been imported as implementation-only|"
+      "it is an SPI imported from %3|"
+      "%error|"
+      "%3 was imported for SPI only|"
+      "%error|"
+      "%error|"
+      "it was imported via the internal bridging header|"
+      "%3 was not imported publicly|"
+      "%error}4",
+      (const ValueDecl *, const ValueDecl *, bool, Identifier, unsigned))
 ERROR(unexportable_clang_function_type,none,
       "cannot export the underlying C type of the function type %0; "
       "it may use anonymous types or types defined outside of a module",
@@ -4616,11 +4665,9 @@ ERROR(dynamic_self_stored_property_init,none,
       "covariant 'Self' type cannot be referenced from a stored property initializer", ())
 ERROR(dynamic_self_default_arg,none,
       "covariant 'Self' type cannot be referenced from a default argument expression", ())
-
-// Experimental types
-
-ERROR(type_requires_experimental_feature,none,
-      "using '%0' requires an experimental feature; use '-enable-experimental-feature %1'",
+ERROR(type_requires_experimental_feature, none,
+      "using '%0' requires an experimental feature; use "
+      "'-enable-experimental-feature %1'",
       (StringRef, StringRef))
 
 //------------------------------------------------------------------------------
@@ -6605,6 +6652,18 @@ ERROR(nonisolated_distributed_actor_storage,none,
 ERROR(distributed_actor_func_nonisolated, none,
       "cannot declare method %0 as both 'nonisolated' and 'distributed'",
       (DeclName))
+ERROR(distributed_member_global_actor_isolated, none,
+      "%kind0 cannot be isolated to global actor %1",
+      (const ValueDecl *, Type))
+ERROR(distributed_isolated_member_global_actor_isolated, none,
+      "distributed actor isolated %kind0 cannot be isolated to global actor %1",
+      (const ValueDecl *, Type))
+ERROR(distributed_member_nonisolated, none,
+      "%kind0 cannot be 'nonisolated'",
+      (const ValueDecl *))
+NOTE(distributed_member_isolation_from_extension, none,
+     "isolation inherited from this extension",
+     ())
 ERROR(distributed_actor_func_inout, none,
       "cannot declare 'inout' argument %0 in %kind1",
       (DeclName, const ValueDecl *))
@@ -8449,7 +8508,7 @@ ERROR(non_exhaustive_switch_unknown_only,none,
       "switch covers known cases, but %0 may have additional unknown values"
       "%select{|, possibly added in future versions}1", (Type, bool))
 
-GROUPED_ERROR(exhaustive_switch_replace_default_with_unknown,StrictExhaustiveSwitches,none,
+GROUPED_WARNING(exhaustive_switch_replace_default_with_unknown,StrictExhaustiveSwitches,none,
       "switch covers all known cases of %0 before reaching 'default'; "
       "replace with '@unknown default'",
       (Type))
@@ -9224,8 +9283,6 @@ ERROR(noncopyable_effectful_getter,none,
       (const AccessorDecl *))
 ERROR(noncopyable_enums_do_not_support_indirect,none,
       "non-'Copyable' enum %0 cannot be marked indirect or have indirect cases yet", (Identifier))
-ERROR(noncopyable_cast,none,
-      "non-'Copyable' types cannot be conditionally cast", ())
 ERROR(noncopyable_objc_enum, none,
       "non-'Copyable' enums cannot be marked '@objc'", ())
 ERROR(moveOnly_not_allowed_here,none,
@@ -9506,6 +9563,10 @@ ERROR(lifetime_dependence_cannot_infer_no_candidates, none,
       "non-'Escapable' or 'Escapable' with a borrowing ownership", (StringRef))
 ERROR(lifetime_dependence_cannot_infer_ambiguous_candidate, none,
       "cannot infer lifetime dependence%0, multiple parameters qualify as a candidate", (StringRef))
+ERROR(lifetime_dependence_borrowing_getter_with_setter, none,
+      "a getter that borrows 'self' cannot be combined with a setter on a "
+      "non-'Escapable' type; use '@_lifetime(copy self)' on the getter",
+      ())
 
 //===----------------------------------------------------------------------===//
 //                             MARK: Sending
@@ -9695,6 +9756,11 @@ GROUPED_ERROR(dynamic_cast_involving_protocol_in_embedded_swift,
               "cannot perform a dynamic cast to a type involving %kind0 in Embedded Swift",
               (const Decl *))
 
+GROUPED_ERROR(keypath_protocol_member_in_embedded_swift,
+              EmbeddedRestrictions, none,
+              "cannot form a key path to protocol member %0 in Embedded Swift",
+              (const ValueDecl *))
+
 GROUPED_WARNING(open_existential_in_embedded_swift,
                 EmbeddedRestrictions, none,
                 "cannot open existential type %0 in Embedded Swift",
@@ -9772,6 +9838,10 @@ ERROR(attr_abi_extra_attr,none,
 ERROR(attr_abi_forbidden_attr,none,
       "unused '%0' %select{attribute|modifier}1 in '@abi'",
       (StringRef, bool))
+GROUPED_WARNING(attr_abi_unused_attr_on_api,UnusedAttributeOutsideABI,none,
+                "%0 has no effect on a declaration with '@abi'; "
+                "%select{move it into '@abi'|remove it}1",
+                (DeclAttribute, /*abiHasAttr=*/bool))
 
 ERROR(attr_abi_mismatched_attr,none,
       "'%0' %select{attribute|modifier}1 in '@abi' should match '%2'",
@@ -10118,6 +10188,10 @@ ERROR(single_yield_operator,none,
       "operator functions cannot be single-yield functions", ())
 ERROR(single_yield_async_unsupported,none,
       "single-yield functions cannot be '%0'", (StringRef))
+ERROR(single_yield_tuple_unsupported,none,
+      "single-yield functions cannot yield a tuple", ())
+ERROR(single_yield_typed_throws_unsupported,none,
+      "single-yield functions throwing %0 are not supported yet", (Type))
 ERROR(single_yield_function_type_unsupported,none,
       "single-yield function types are not yet supported", ())
 ERROR(yield_type_invalid_position,none,

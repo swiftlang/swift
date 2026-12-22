@@ -190,6 +190,7 @@ private func optimize(function: Function, _ context: FunctionPassContext, _ modu
                                  history: &specializationHistory, moduleContext) {
         worklist.pushIfNotVisited($0)
       }
+      worklist.addVTableMethods(forClassType: type, moduleContext)
     }
   }
 
@@ -443,6 +444,11 @@ private func shouldInline(apply: FullApplySite, callee: Function, alreadyInlined
   if let beginApply = apply as? BeginApplyInst,
      !beginApply.canInline
   {
+    return false
+  }
+
+  // TODO: Inline try_begin_apply.
+  if apply is TryBeginApplyInst {
     return false
   }
 
@@ -726,18 +732,6 @@ extension FunctionWorklist {
         default:
           break
         }
-      case let alloc as AllocRefInst:
-        if context.options.enableEmbeddedSwift {
-          addVTableMethods(forClassType: alloc.type, context)
-        }
-      case let metatype as MetatypeInst:
-        if context.options.enableEmbeddedSwift {
-          let instanceType = metatype.type.loweredInstanceTypeOfMetatype(in: function)
-          if instanceType.isClass {
-            addVTableMethods(forClassType: instanceType, context)
-          }
-        }
-
       default:
         break
       }
@@ -745,6 +739,9 @@ extension FunctionWorklist {
   }
 
   mutating func addVTableMethods(forClassType classType: Type, _ context: ModulePassContext) {
+    if let superClassType = classType.superClassType {
+      addVTableMethods(forClassType: superClassType, context)
+    }
     guard let vtable = classType.isGenericAtAnyLevel ?
                         context.lookupSpecializedVTable(for: classType) :
                         context.lookupVTable(for: classType.nominal!)

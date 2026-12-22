@@ -1375,7 +1375,7 @@ public:
   }
 
   void visitEndApplyInst(EndApplyInst *eai) {
-    BeginApplyInst *bai = eai->getBeginApply();
+    auto *bai = cast<BeginApplyInst>(eai->getBeginApply().getInstruction());
     assert(getPullbackInfo().shouldDifferentiateApplySite(bai));
 
     // Replace a call to a function with a call to its pullback.
@@ -1854,11 +1854,7 @@ public:
       auto adjVal = materializeAdjointDirect(getAdjointValue(bb, inst), loc);
       // Allocate a local buffer and store the adjoint value. This buffer will
       // be used for accumulation into the adjoint buffer.
-      auto adjBuf = builder.createAllocStack(loc, adjVal->getType(), {},
-                                             DoesNotHaveDynamicLifetime,
-                                             IsNotLexical, IsNotFromVarDecl,
-                                             DoesNotUseMoveableValueDebugInfo,
-                                             /* skipVarDeclAssert = */ true);
+      auto adjBuf = builder.createAllocStack(loc, adjVal->getType());
       auto copy = builder.emitCopyValueOperation(loc, adjVal);
       builder.emitStoreValueOperation(loc, copy, adjBuf,
                                       StoreOwnershipQualifier::Init);

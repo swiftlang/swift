@@ -135,7 +135,7 @@ SILModule::SILModule(llvm::PointerUnion<FileUnit *, ModuleDecl *> context,
       prespecializedFunctionDeclsImported(false), SerializeSILAction(),
       Types(TC) {
   assert(!context.isNull());
-  if (auto *file = context.dyn_cast<FileUnit *>()) {
+  if (auto *file = dyn_cast<FileUnit *>(context)) {
     AssociatedDeclContext = file;
   } else {
     AssociatedDeclContext = cast<ModuleDecl *>(context);
@@ -1065,9 +1065,10 @@ void SILModule::serialize() {
   setSerialized();
 }
 
-void SILModule::installSILRemarkStreamer() {
+void SILModule::installSILRemarkStreamer(
+    llvm::raw_ostream &stream, ArrayRef<llvm::raw_ostream *> auxStreams) {
   assert(!silRemarkStreamer && "SIL Remark Streamer is already installed!");
-  silRemarkStreamer = SILRemarkStreamer::create(*this);
+  silRemarkStreamer = SILRemarkStreamer::create(*this, stream, auxStreams);
 }
 
 void SILModule::promoteLinkages() {

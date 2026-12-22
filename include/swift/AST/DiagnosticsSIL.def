@@ -300,6 +300,8 @@ NOTE(initial_value_provided_in_let_decl,none,
 ERROR(definite_init_bug_unknown_storage,none,
       "initialization of this value cannot be verified. This is a compiler bug. "
       "Please file a bug with a small example of the bug", ())
+ERROR(partially_initialized_deinit,none,
+      "noncopyable value '%0' has a 'deinit', so its members cannot be consumed from without being reinitialized", (StringRef))
 ERROR(mutation_of_property_of_immutable_value,none,
       "cannot mutate %select{property %0|subscript}1 of immutable value '%2'",
       (DeclBaseName, bool, StringRef))
@@ -506,6 +508,12 @@ ERROR(specialized_declaration_body_unavailable,none,
       "available to this module unless it's '@inlinable' or its module is "
       "built with cross-module optimization|which can't be specialized, e.g. "
       "because it's 'dynamic' or '@_optimize(none)'}1", (DeclName, bool))
+
+ERROR(specialize_target_body_unavailable,none,
+      "cannot export a specialization of '%0' because its body is not "
+      "available in this compilation unit; it requires whole-module "
+      "compilation, or '@inlinable' if defined in another module",
+      (StringRef))
 
 // Arithmetic diagnostics.
 ERROR(integer_conversion_overflow,none,
@@ -824,6 +832,11 @@ NOTE(switch_value_case_doesnt_yield, none, "missing yield in the %0 case",
 NOTE(try_branch_doesnt_yield, none, "missing yield when error is "
      "%select{not |}0thrown", (bool))
 
+ERROR(throw_after_yield, none,
+      "cannot throw after the function yields", ())
+
+NOTE(throw_after_yield_yield_here, none, "function yields here", ())
+
 // OS log optimization diagnostics.
 
 ERROR(oslog_constant_eval_trap, none, "%0", (StringRef))
@@ -968,8 +981,8 @@ ERROR(sil_movechecking_value_called_in_a_loop, none,
 ERROR(sil_movechecking_use_after_partial_consume, none,
       "cannot use '%0' after partial consume", (StringRef))
 ERROR(sil_movechecking_notconsumable_but_assignable_was_consumed, none,
-      "cannot consume non-'Copyable' stored property '%0' %select{of a class|that is global}1",
-      (StringRef, bool))
+      "cannot consume non-'Copyable' stored property '%0' %select{of a class|that is global|of a 'Copyable' struct}1",
+      (StringRef, unsigned))
 ERROR(sil_movechecking_cannot_destructure_has_deinit, none,
       "cannot partially consume '%0' when it has a deinitializer",
       (StringRef))

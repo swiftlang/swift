@@ -467,9 +467,13 @@ public:
             getOpASTType(Ty->getCanonicalType()));
       }
     }
-    // Don't remap variable locations.
+    // Never remap `VarInfo->Loc`. The source location of the variable never
+    // changes.
+    // The scope is remapped based on `remapVariableScope`: cloning a
+    // debug_value within a function is generally not remapped, but inling
+    // a function requires remapping all scopes.
     if (VarInfo->Scope)
-      VarInfo->Scope = getOpScope(VarInfo->Scope);
+      VarInfo->Scope = asImpl().remapVariableScope(VarInfo->Scope);
   }
 
   ProtocolConformanceRef getOpConformance(ProtocolConformanceRef conformance) {
@@ -569,6 +573,10 @@ protected:
     return asImpl().remapLocation(Loc);
   }
   const SILDebugScope *remapScope(const SILDebugScope *DS) { return DS; }
+
+  const SILDebugScope *remapVariableScope(const SILDebugScope *DS) {
+    return getOpScope(DS);
+  }
 
   bool shouldSubstOpaqueArchetypes() const { return false; }
 
@@ -1180,14 +1188,8 @@ SILCloner<ImplClass>::visitAllocStackInst(AllocStackInst *Inst) {
     dynamicLifetime = HasDynamicLifetime;
   }
   auto *NewInst = getBuilder().createAllocStack(
-      Loc, clonedType, VarInfo,
-      dynamicLifetime, Inst->isLexical(), Inst->isFromVarDecl(),
-      Inst->usesMoveableValueDebugInfo()
-#ifndef NDEBUG
-          ,
-      true
-#endif
-  );
+      Loc, clonedType, VarInfo, dynamicLifetime, Inst->isLexical(),
+      Inst->isFromVarDecl(), Inst->usesMoveableValueDebugInfo());
   NewInst->setStackAllocationIsNested(Inst->isStackAllocationNested());
   recordClonedInstruction(Inst, NewInst);
 }
@@ -1269,8 +1271,7 @@ SILCloner<ImplClass>::visitAllocBoxInst(AllocBoxInst *Inst) {
       getBuilder().createAllocBox(
           Loc, this->getOpType(Inst->getType()).template castTo<SILBoxType>(),
           VarInfo, Inst->hasDynamicLifetime(), Inst->emitReflectionMetadata(),
-          Inst->usesMoveableValueDebugInfo(),
-          /*skipVarDeclAssert*/ true, Inst->hasPointerEscape(),
+          Inst->usesMoveableValueDebugInfo(), Inst->hasPointerEscape(),
           Inst->isInferredImmutable()));
 }
 
@@ -1352,6 +1353,32 @@ SILCloner<ImplClass>::visitTryApplyInst(TryApplyInst *Inst) {
   getBuilder().setCurrentDebugScope(getOpScope(Inst->getDebugScope()));
   recordClonedInstruction(
       Inst, getBuilder().createTryApply(
+                getOpLocation(Inst->getLoc()), getOpValue(Inst->getCallee()),
+                getOpSubstitutionMap(Inst->getSubstitutionMap()), Args,
+                getOpBasicBlock(Inst->getNormalBB()),
+                getOpBasicBlock(Inst->getErrorBB()), Inst->getApplyOptions(),
+                GenericSpecializationInformation::create(Inst, getBuilder()),
+                /*isolationCrossing=*/std::nullopt,
+                /*normalCount=*/ProfileCounter(),
+                /*errorCount=*/ProfileCounter(),
+                ArgLocs ? std::optional<ArrayRef<SILLocation>>(*ArgLocs)
+                        : std::nullopt));
+}
+
+template<typename ImplClass>
+void
+SILCloner<ImplClass>::visitTryBeginApplyInst(TryBeginApplyInst *Inst) {
+  auto Args = getOpValueArray<8>(Inst->getArguments());
+  std::optional<SmallVector<SILLocation, 8>> ArgLocs;
+  if (auto srcLocs = Inst->getArgumentLocs()) {
+    ArgLocs.emplace();
+    ArgLocs->reserve(srcLocs->size());
+    for (auto en : llvm::enumerate(*srcLocs))
+      ArgLocs->push_back(getOpArgumentLocation(en.value(), en.index()));
+  }
+  getBuilder().setCurrentDebugScope(getOpScope(Inst->getDebugScope()));
+  recordClonedInstruction(
+      Inst, getBuilder().createTryBeginApply(
                 getOpLocation(Inst->getLoc()), getOpValue(Inst->getCallee()),
                 getOpSubstitutionMap(Inst->getSubstitutionMap()), Args,
                 getOpBasicBlock(Inst->getNormalBB()),
@@ -2316,13 +2343,14 @@ SILCloner<ImplClass>::visitUnconditionalCheckedCastInst(
                                           UnconditionalCheckedCastInst *Inst) {
   SILLocation OpLoc = getOpLocation(Inst->getLoc());
   SILValue OpValue = getOpValue(Inst->getOperand());
+  CanType OpSourceFormalType = getOpASTType(Inst->getSourceFormalType());
   SILType OpLoweredType = getOpType(Inst->getTargetLoweredType());
   CanType OpFormalType = getOpASTType(Inst->getTargetFormalType());
   getBuilder().setCurrentDebugScope(getOpScope(Inst->getDebugScope()));
   recordClonedInstruction(Inst,
                           getBuilder().createUnconditionalCheckedCast(
                               OpLoc, Inst->getCheckedCastOptions(), OpValue,
-                              OpLoweredType, OpFormalType,
+                              OpSourceFormalType, OpLoweredType, OpFormalType,
                               getBuilder().hasOwnership()
                                   ? Inst->getForwardingOwnershipKind()
                                   : ValueOwnershipKind(OwnershipKind::None)));

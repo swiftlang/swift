@@ -39,9 +39,8 @@ getNameForObjC(const ValueDecl *VD, CustomNamesOnly_t customNamesOnly) {
   assert(isa<ClassDecl>(VD) || isa<ProtocolDecl>(VD) || isa<StructDecl>(VD) ||
          isa<EnumDecl>(VD) || isa<EnumElementDecl>(VD) ||
          isa<TypeAliasDecl>(VD));
-  auto abiRole = ABIRoleInfo(VD);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return getNameForObjC(abiRole.getCounterpart(), customNamesOnly);
+  if (auto *api = ABIRoleInfo(VD).getAPICounterpart())
+    return getNameForObjC(api, customNamesOnly);
 
   if (auto objc = VD->getAttrs().getAttribute<ObjCAttr>()) {
     if (auto name = objc->getName()) {
@@ -79,9 +78,8 @@ getErrorDomainStringForObjC(const EnumDecl *ED) {
   // Should have already been diagnosed as diag::objc_enum_generic.
   assert(!ED->isGenericContext() && "Trying to bridge generic enum error to Obj-C");
 
-  auto abiRole = ABIRoleInfo(ED);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return getErrorDomainStringForObjC(abiRole.getCounterpart());
+  if (auto *api = ABIRoleInfo(ED).getAPICounterpart())
+    return getErrorDomainStringForObjC(api);
 
   SmallVector<const NominalTypeDecl *, 4> outerTypes;
   for (const NominalTypeDecl * D = ED;
@@ -106,10 +104,8 @@ getErrorDomainStringForObjC(const EnumDecl *ED) {
 bool swift::objc_translation::
 printSwiftEnumElemNameInObjC(const EnumElementDecl *EL, llvm::raw_ostream &OS,
                              Identifier PreferredName) {
-  auto abiRole = ABIRoleInfo(EL);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return printSwiftEnumElemNameInObjC(abiRole.getCounterpart(), OS,
-                                        PreferredName);
+  if (auto *api = ABIRoleInfo(EL).getAPICounterpart())
+    return printSwiftEnumElemNameInObjC(api, OS, PreferredName);
 
   StringRef ElemName = getNameForObjC(EL, CustomNamesOnly);
   if (!ElemName.empty()) {
@@ -129,9 +125,8 @@ printSwiftEnumElemNameInObjC(const EnumElementDecl *EL, llvm::raw_ostream &OS,
 
 std::pair<Identifier, ObjCSelector> swift::objc_translation::
 getObjCNameForSwiftDecl(const ValueDecl *VD, DeclName PreferredName){
-  auto abiRole = ABIRoleInfo(VD);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return getObjCNameForSwiftDecl(abiRole.getCounterpart(), PreferredName);
+  if (auto *api = ABIRoleInfo(VD).getAPICounterpart())
+    return getObjCNameForSwiftDecl(api, PreferredName);
 
   ASTContext &Ctx = VD->getASTContext();
   Identifier BaseName;
@@ -186,9 +181,8 @@ isVisibleToObjC(const ValueDecl *VD, AccessLevel minRequiredAccess,
 StringRef
 swift::cxx_translation::getNameForCxx(const ValueDecl *VD,
                                       CustomNamesOnly_t customNamesOnly) {
-  auto abiRole = ABIRoleInfo(VD);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return getNameForCxx(abiRole.getCounterpart(), customNamesOnly);
+  if (auto *api = ABIRoleInfo(VD).getAPICounterpart())
+    return getNameForCxx(api, customNamesOnly);
 
   ASTContext& ctx = VD->getASTContext();
 
@@ -333,9 +327,8 @@ bool swift::cxx_translation::isNoncopyableValueTypeExposableToCxx(Type type) {
 swift::cxx_translation::DeclRepresentation
 swift::cxx_translation::getDeclRepresentation(
     const ValueDecl *VD, NominalTypeLayoutQueries *layoutQueries) {
-  auto abiRole = ABIRoleInfo(VD);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return getDeclRepresentation(abiRole.getCounterpart(), layoutQueries);
+  if (auto *api = ABIRoleInfo(VD).getAPICounterpart())
+    return getDeclRepresentation(api, layoutQueries);
 
   if (getActorIsolation(const_cast<ValueDecl *>(VD)).isActorIsolated())
     return {Unsupported, UnrepresentableIsolatedInActor};

@@ -74,7 +74,7 @@ public:
   /// conversion expression), when a conversion from the thrown error type
   /// to the context error type is required.
   std::optional<std::pair<OpaqueValueExpr *, Expr *>> getConversion() const {
-    if (auto conversion = storage.dyn_cast<Conversion *>()) {
+    if (auto conversion = dyn_cast_if_present<Conversion *>(storage)) {
       return std::make_pair(conversion->thrownError, conversion->conversion);
     }
 

@@ -219,3 +219,80 @@ TEST(TestSwiftRemangler, InvalidUTF8Identifier) {
     ASSERT_FALSE(b.remangleSuccess(infixOperator(text)));
   }
 }
+
+/// A mangled name for a struct `A` nested \p Depth levels inside itself, with
+/// every level's generic argument list bound at once. Demangling it rebuilds the
+/// context chain with one recursive call per nesting level.
+static std::string nestedBoundGeneric(unsigned Depth) {
+  std::string Mangled = "$s4main";
+  for (unsigned I = 0; I < Depth; ++I)
+    Mangled += "1AV";
+  Mangled += "y";
+  Mangled += std::string(Depth - 1, '_');
+  Mangled += "G";
+  return Mangled;
+}
+
+TEST(TestSwiftRemangler, NestingDepthLimit) {
+  using namespace swift::Demangle;
+
+  // Nesting past the demangler's limit fails instead of recursing until the
+  // stack is exhausted.
+  Demangler Dem;
+  ASSERT_EQ(Dem.demangleSymbol(nestedBoundGeneric(100000)), nullptr);
+  ASSERT_FALSE(Dem.isTooComplex());
+
+  // Nesting the demangler does handle still demangles.
+  Demangler UnderDem;
+  ASSERT_NE(UnderDem.demangleSymbol(nestedBoundGeneric(100)), nullptr);
+}
+
+TEST(TestSwiftRemangler, LoweredNestingDepthLimit) {
+  using namespace swift::Demangle;
+
+  // Callers parsing untrusted names, such as the distributed runtime demangling
+  // a target identifier, can tighten the limit below the default.
+  Demangler Dem;
+  Dem.setDepthLimit(64);
+  ASSERT_EQ(Dem.demangleSymbol(nestedBoundGeneric(100)), nullptr);
+
+  Demangler DefaultDem;
+  ASSERT_NE(DefaultDem.demangleSymbol(nestedBoundGeneric(100)), nullptr);
+}
+
+/// A mangled name for a function \p Signature whose parameter is `Int` wrapped
+/// in \p Depth levels of Optional. Each `Sg` nests the type a few tree levels
+/// deeper, and looking for the function's opaque return types walks that tree
+/// with one recursive call per level. `1fyy` returns `()`, `1fyQr` returns
+/// `some P`.
+static std::string nestedOptionalParameter(const char *Signature,
+                                           unsigned Depth) {
+  std::string Mangled = std::string("$s4main") + Signature + "Si";
+  for (unsigned I = 0; I < Depth; ++I)
+    Mangled += "Sg";
+  Mangled += "F";
+  return Mangled;
+}
+
+TEST(TestSwiftRemangler, OpaqueReturnTypeWalkDepthLimit) {
+  using namespace swift::Demangle;
+
+  // A type tree nested past the demangler's limit fails instead of recursing
+  // until the stack is exhausted.
+  Demangler Dem;
+  ASSERT_EQ(Dem.demangleSymbol(nestedOptionalParameter("1fyy", 100000)),
+            nullptr);
+  Demangler OpaqueDem;
+  ASSERT_EQ(OpaqueDem.demangleSymbol(nestedOptionalParameter("1fyQr", 1000)),
+            nullptr);
+
+  // Nesting under the limit still demangles, and a lowered limit applies to
+  // the walk too.
+  Demangler UnderDem;
+  ASSERT_NE(UnderDem.demangleSymbol(nestedOptionalParameter("1fyy", 100)),
+            nullptr);
+  Demangler LoweredDem;
+  LoweredDem.setDepthLimit(64);
+  ASSERT_EQ(LoweredDem.demangleSymbol(nestedOptionalParameter("1fyy", 100)),
+            nullptr);
+}

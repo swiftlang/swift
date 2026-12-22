@@ -1704,9 +1704,16 @@ protected:
     switch (accessor->getAccessorKind()) {
     case AccessorKind::Read:
     case AccessorKind::YieldingBorrow:
+      // A read wrapping an 'unsafeAddress' accessor yields an address projected
+      // out of the borrowed 'self'.
+      if (storage->getReadImpl() == ReadImplKind::Address)
+        return LifetimeDependenceKind::Scope;
+      // Other reads are synthesized as calls to the getter.
+      wrappedAccessorKind = AccessorKind::Get;
+      break;
     case AccessorKind::Modify:
     case AccessorKind::YieldingMutate:
-      // read/modify are syntesized as calls to the getter.
+      // modify is synthesized as a call to the getter.
       wrappedAccessorKind = AccessorKind::Get;
       break;
     case AccessorKind::Get:
@@ -2254,15 +2261,16 @@ void LifetimeDependenceInfo::dump() const {
 LifetimeDependentInterface::LifetimeDependentInterface(
     AbstractFunctionDecl *afd, AnyFunctionType *interface)
     : interface(interface),
-      implicitSelfType(afd->isInstanceMethod()
+      implicitSelfType(afd->hasSelfInLifetimeDependenceIndices()
                            ? std::optional(afd->getImplicitSelfDecl()
                                                ->toFunctionParam()
                                                .getPlainType())
                            : std::nullopt),
       // Instance methods' lifetime dependencies are attached to the outer type
       // of the method's interface (see LifetimeDependentInterface), so we must
-      // get them from there, rather than the normal interface type.
-      lifetimes(afd->isInstanceMethod()
+      // get them from there, rather than the normal interface type. Imported
+      // C++ constructors are like static methods.
+      lifetimes(afd->hasSelfInLifetimeDependenceIndices()
                     ? afd->getInterfaceType()
                           ->castTo<AnyFunctionType>()
                           ->getLifetimeDependencies()

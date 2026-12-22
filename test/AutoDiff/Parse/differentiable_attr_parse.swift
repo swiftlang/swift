@@ -150,13 +150,13 @@ func two(x: Float, y: Float) -> Float {
 }
 
 // expected-error @+1 {{unexpected ',' separator}} {{32-33=}}
-@differentiable(reverse, wrt: 0,)
+@differentiable(reverse, wrt: 0,) //
 func two(x: Float, y: Float) -> Float {
   return x + y
 }
 
-// expected-error @+1 {{expected ')' in 'differentiable' attribute}}
-@differentiable(reverse, wrt: (x)
+// expected-cparser-error @+1 {{expected ')' in 'differentiable' attribute}} expected-astgen-error@+1 {{expected ')' to end attribute}}
+@differentiable(reverse, wrt: (x) // expected-astgen-note {{to match this opening '('}}
 func bar(_ x: Float, _: Float) -> Float {
   return 1 + x
 }
@@ -179,7 +179,7 @@ func bar(_ x: Float, _: Float) -> Float {
   return 1 + x
 }
 
-// expected-error @+1 {{unexpected ',' separator}} {{34-35=}}
+// expected-cparser-error @+1 {{unexpected ',' separator}} {{34-35=}} expected-astgen-error@+1 {{expected ':' or '==' to indicate a conformance or same-type requirement}}
 @differentiable(reverse, wrt: (x), where T)
 func bar<T : Numeric>(_ x: T, _: T) -> T {
     return 1 + x

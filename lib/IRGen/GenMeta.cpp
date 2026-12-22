@@ -264,8 +264,19 @@ static Flags getMethodDescriptorFlags(ValueDecl *fn) {
   auto kindAndIsCalleeAllocatedCoroutine =
       [&]() -> std::pair<typename Flags::Kind, bool> {
     auto accessor = dyn_cast<AccessorDecl>(fn);
-    if (!accessor)
+    if (!accessor) {
+      // A single-yield function is described like the yielding accessor with
+      // the same kind of yield.
+      if (auto *func = dyn_cast<FuncDecl>(fn)) {
+        if (func->isSingleYieldFunction()) {
+          if (func->getSingleYieldType().isInOut()) {
+            return {Flags::Kind::ModifyCoroutine, true};
+          }
+          return {Flags::Kind::ReadCoroutine, true};
+        }
+      }
       return {Flags::Kind::Method, false};
+    }
     switch (accessor->getAccessorKind()) {
     case AccessorKind::Get:
       return {Flags::Kind::Getter, false};
@@ -322,13 +333,10 @@ static void buildMethodDescriptorFields(IRGenModule &IGM,
   if (func->shouldUseObjCDispatch())
     flags = flags.withIsDynamic(true);
 
-  auto *accessor = dyn_cast<AccessorDecl>(func);
-
   // Include the pointer-auth discriminator.
   if (auto &schema =
           func->hasAsync() ? IGM.getOptions().PointerAuth.AsyncSwiftClassMethods
-          : accessor &&
-                  requiresFeatureCoroutineAccessors(accessor->getAccessorKind())
+          : fn.isCalleeAllocatedCoroutine()
               ? IGM.getOptions().PointerAuth.CoroSwiftClassMethods
               : IGM.getOptions().PointerAuth.SwiftClassMethods) {
     auto discriminator =
@@ -801,10 +809,10 @@ namespace {
     PointerUnion<DeclContext *, VarDecl *> Name;
   
     DeclContext *getInnermostDeclContext() {
-      if (auto DC = Name.dyn_cast<DeclContext *>()) {
+      if (auto DC = dyn_cast<DeclContext *>(Name)) {
         return DC;
       }
-      if (auto VD = Name.dyn_cast<VarDecl *>()) {
+      if (auto VD = dyn_cast<VarDecl *>(Name)) {
         return VD->getInnermostDeclContext();
       }
       llvm_unreachable("unknown name kind");
@@ -2128,6 +2136,14 @@ namespace {
       return cast<ClassDecl>(Type);
     }
 
+    /// Whether the class has foreign metadata rather than Swift class metadata,
+    /// which is also the case for a Swift subclass of a C++ foreign reference
+    /// type.
+    bool hasForeignMetadata() {
+      return getType()->isForeign() ||
+             getType()->getForeignReferenceSuperclassOrSelf();
+    }
+
     // Non-null unless the type is foreign.
     ClassMetadataLayout *MetadataLayout = nullptr;
 
@@ -2152,7 +2168,7 @@ namespace {
         VTable(IGM.getSILModule().lookUpVTable(getType())),
         Resilient(IGM.hasResilientMetadata(Type, ResilienceExpansion::Minimal)) {
 
-      if (getType()->isForeign())
+      if (hasForeignMetadata())
         return;
 
       MetadataLayout = &IGM.getClassMetadataLayout(Type);
@@ -2213,7 +2229,7 @@ namespace {
 
       setCommonFlags(flags);
 
-      if (!getType()->isForeign()) {
+      if (!hasForeignMetadata()) {
         if (MetadataLayout->areImmediateMembersNegative())
           flags.class_setAreImmediateMembersNegative(true);
 
@@ -2257,7 +2273,7 @@ namespace {
       // is a foreign class.
       if ((IGM.IRGen.Opts.ReflectionMetadata !=
            ReflectionMetadataMode::Runtime) ||
-          getType()->isForeign()) {
+          hasForeignMetadata()) {
         B.addInt32(0);
         return;
       }
@@ -4799,15 +4815,13 @@ namespace {
                                          NotForDefinition);
         }
       } else {
-        auto *accessor = dyn_cast<AccessorDecl>(afd);
         // The method is removed by dead method elimination.
         // It should be never called. We add a pointer to an error function.
         if (afd->hasAsync()) {
           ptr = llvm::ConstantExpr::getBitCast(
               IGM.getOrCreateDeadAsyncMethodErrorFunctionPointer(),
               IGM.FunctionPtrTy);
-        } else if (accessor && requiresFeatureCoroutineAccessors(
-                                   accessor->getAccessorKind())) {
+        } else if (fn.isCalleeAllocatedCoroutine()) {
           ptr = llvm::ConstantExpr::getBitCast(
               IGM.getDeletedCalleeAllocatedCoroutineMethodErrorCoroFunctionPointer(),
               IGM.FunctionPtrTy);
@@ -4822,11 +4836,9 @@ namespace {
         VTableEntriesForVFE.push_back(std::pair<Size, SILDeclRef>(offset, fn));
       }
 
-      auto *accessor = dyn_cast<AccessorDecl>(afd);
       PointerAuthSchema schema =
           afd->hasAsync() ? IGM.getOptions().PointerAuth.AsyncSwiftClassMethods
-          : accessor &&
-                  requiresFeatureCoroutineAccessors(accessor->getAccessorKind())
+          : fn.isCalleeAllocatedCoroutine()
               ? IGM.getOptions().PointerAuth.CoroSwiftClassMethods
               : IGM.getOptions().PointerAuth.SwiftClassMethods;
       B.addSignedPointer(ptr, schema, fn);
@@ -5467,7 +5479,7 @@ namespace {
     bool shouldAddNullSuperclass() { return false; }
 
     CanType getSuperclassTypeForMetadata() {
-      return getSuperclassForMetadata(IGM, type, /*useArchetypes=*/false);
+      return getSuperclassForMetadata(IGM, type);
     }
 
     llvm::Constant *getSuperclassMetadata(CanType superclass) {
@@ -7420,8 +7432,9 @@ namespace {
     ForeignReferenceTypeMetadataBuilder(IRGenModule &IGM, ClassDecl *target,
                                         ConstantStructBuilder &B)
         : ForeignMetadataBuilderBase(IGM, target, B) {
-      assert(getTargetType()->isForeignReferenceType() &&
-             "foreign reference type metadata build must be used on foreign reference types.");
+      assert(Target->getForeignReferenceSuperclassOrSelf() &&
+             "foreign reference type metadata build must be used on foreign "
+             "reference types and their subclasses");
 
       if (IGM.getOptions().LazyInitializeClassMetadata)
         CanBeConstant = false;
@@ -7556,6 +7569,27 @@ bool irgen::requiresForeignTypeMetadata(NominalTypeDecl *decl) {
 
   return isa<ClangModuleUnit>(decl->getModuleScopeContext()) &&
     !isa<ProtocolDecl>(decl);
+}
+
+void irgen::emitForeignReferenceSubclassMetadata(IRGenModule &IGM,
+                                                 ClassDecl *classDecl) {
+  assert(!classDecl->isForeignReferenceType() &&
+         classDecl->getForeignReferenceSuperclassOrSelf() &&
+         "not a Swift subclass of a foreign reference type");
+  auto type = classDecl->getDeclaredType()->getCanonicalType();
+
+  // The metadata has the layout of foreign reference type metadata.
+  ConstantInitBuilder builder(IGM);
+  auto init = builder.beginStruct();
+  init.setPacked(true);
+
+  ForeignReferenceTypeMetadataBuilder metadataBuilder(IGM, classDecl, init);
+  metadataBuilder.layout();
+
+  IGM.defineTypeMetadata(type, /*isPattern=*/false,
+                         metadataBuilder.canBeConstant(),
+                         init.finishAndCreateFuture());
+  createDirectTypeMetadataAccessFunction(IGM, type, /*allow existing*/ false);
 }
 
 llvm::Function *
@@ -8115,6 +8149,9 @@ GenericArgumentMetadata irgen::addGenericRequirements(
 
     switch (kind) {
     case RequirementKind::Layout:
+      // For now, we skip emitting metadata for ObjectReference.
+      if (requirement.getLayoutConstraint()->isObjectReference())
+        break;
       ++metadata.NumRequirements;
 
       switch (requirement.getLayoutConstraint()->getKind()) {

@@ -85,13 +85,13 @@ bb0(%0 : @owned $C, %1 : @owned $C & P):
 // CHECK-NEXT:  [[RESULT:%.*]] = call { ptr, ptr } @dynamic_cast_existential_1_superclass_unconditional(ptr %0, ptr [[METATYPE]], ptr [[SUPERCLASS]], {{.*}} @"$s21subclass_existentials1RMp"
 // CHECK-NEXT:  [[VALUE_ADDR:%.*]] = extractvalue { ptr, ptr } [[RESULT]], 0
 // CHECK-NEXT:  [[WTABLE:%.*]] = extractvalue { ptr, ptr } [[RESULT]], 1
-  %2 = unconditional_checked_cast %0 : $C to D & R
+  %2 = unconditional_checked_cast C in %0 : $C to D & R
 
 // CHECK-NEXT:  call void @swift_release(ptr [[VALUE_ADDR]])
   destroy_value %2 : $D & R
 
 // CHECK-NEXT:  [[RESULT:%.*]] = call ptr @swift_dynamicCastClassUnconditional(ptr %1, ptr [[SUPERCLASS]], {{.*}})
-  %3 = unconditional_checked_cast %1 : $C & P to D
+  %3 = unconditional_checked_cast C & P in %1 : $C & P to D
 
 // CHECK-NEXT:  call void @swift_release(ptr [[RESULT]])
   destroy_value %3 : $D
@@ -129,7 +129,7 @@ bb0(%0 : @owned $C):
 // CHECK-NEXT:  [[RESULT:%.*]] = call { ptr, ptr } @dynamic_cast_existential_1_unconditional(ptr %0, ptr [[METATYPE]], {{.*}} @"$s21subclass_existentials1PMp"
 // CHECK-NEXT:  [[VALUE_ADDR:%.*]] = extractvalue { ptr, ptr } [[RESULT]], 0
 // CHECK-NEXT:  [[WTABLE:%.*]] = extractvalue { ptr, ptr } [[RESULT]], 1
-  %2 = unconditional_checked_cast %0 : $C to C & P
+  %2 = unconditional_checked_cast C in %0 : $C to C & P
 
 // CHECK-NEXT:  call void @swift_release(ptr [[VALUE_ADDR]])
   destroy_value %2 : $C & P
@@ -163,10 +163,10 @@ bb0(%0 : $@thick C.Type, %1 : $@thick (C & P).Type):
 // CHECK-NEXT:  [[RESULT:%.*]] = call { ptr, ptr } @dynamic_cast_existential_1_superclass_unconditional(ptr %0, ptr %0, ptr [[SUPERCLASS]], {{.*}} @"$s21subclass_existentials1RMp"
 // CHECK-NEXT:  [[VALUE_ADDR:%.*]] = extractvalue { ptr, ptr } [[RESULT]], 0
 // CHECK-NEXT:  [[WTABLE:%.*]] = extractvalue { ptr, ptr } [[RESULT]], 1
-  %2 = unconditional_checked_cast %0 : $@thick C.Type to @thick (D & R).Type
+  %2 = unconditional_checked_cast @thick C.Type in %0 : $@thick C.Type to @thick (D & R).Type
 
 // CHECK-NEXT:  [[RESULT:%.*]] = call ptr @swift_dynamicCastMetatypeUnconditional(ptr %1, ptr [[SUPERCLASS]], {{.*}})
-  %3 = unconditional_checked_cast %1 : $@thick (C & P).Type to @thick D.Type
+  %3 = unconditional_checked_cast @thick (C & P).Type in %1 : $@thick (C & P).Type to @thick D.Type
 
 // CHECK-NEXT:  ret void
   %result = tuple ()
@@ -180,7 +180,7 @@ bb0(%0 : $@thick C.Type):
 // CHECK:  [[RESULT:%.*]] = call { ptr, ptr } @dynamic_cast_existential_1_unconditional(ptr %0, ptr %0, {{.*}} @"$s21subclass_existentials1PMp"
 // CHECK-NEXT:  [[VALUE_ADDR:%.*]] = extractvalue { ptr, ptr } [[RESULT]], 0
 // CHECK-NEXT:  [[WTABLE:%.*]] = extractvalue { ptr, ptr } [[RESULT]], 1
-  %2 = unconditional_checked_cast %0 : $@thick C.Type to @thick (C & P).Type
+  %2 = unconditional_checked_cast @thick C.Type in %0 : $@thick C.Type to @thick (C & P).Type
 
 // CHECK-NEXT:  ret void
   %result = tuple ()

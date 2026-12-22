@@ -764,7 +764,7 @@ static void emitBasicLocsRecord(llvm::BitstreamWriter &Out,
   const decl_locs_block::BasicDeclLocsLayout DeclLocsList(Out);
   BasicDeclLocsTableWriter Writer(USRWriter, FWriter, DocWriter,
                                   getFileSystem(MSF));
-  if (auto *SF = MSF.dyn_cast<SourceFile*>()) {
+  if (auto *SF = dyn_cast<SourceFile *>(MSF)) {
     SF->walk(Writer);
   } else {
     cast<ModuleDecl *>(MSF)->walk(Writer);
@@ -838,7 +838,7 @@ static void emitFileListRecord(llvm::BitstreamWriter &Out,
     }
   } writer(FWriter, options, getFileSystem(MSF));
 
-  if (SourceFile *SF = MSF.dyn_cast<SourceFile *>()) {
+  if (SourceFile *SF = dyn_cast<SourceFile *>(MSF)) {
     writer.emitSourceFileInfo(BasicSourceFileInfo(SF));
   } else {
     auto *M = cast<ModuleDecl *>(MSF);

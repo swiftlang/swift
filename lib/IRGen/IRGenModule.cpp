@@ -805,8 +805,8 @@ IRGenModule::~IRGenModule() {
   // llvm::remarks::RemarkStreamer's destructor asserts has happened. This is
   // the last chance to do so for pipelines that install a remark streamer but
   // never reach performLLVM, such as sil-opt running a command-line-selected
-  // pass pipeline with -save-optimization-record. Note that RemarkStream, the
-  // file the serializer writes to, is a member and thus still alive here.
+  // pass pipeline with -save-optimization-record. The file the serializer
+  // writes to is owned by the caller of the pipeline, so it is still open here.
   if (LLVMContext && LLVMContext->getMainRemarkStreamer())
     llvm::finalizeLLVMOptimizationRemarks(*LLVMContext);
 
@@ -1665,36 +1665,42 @@ GeneratedModule IRGenModule::intoGeneratedModule() && {
   return GeneratedModule{
       std::move(LLVMContext),
       std::unique_ptr<llvm::Module>{ClangCodeGen->ReleaseModule()},
-      std::move(TargetMachine), std::move(RemarkStream)};
+      std::move(TargetMachine)};
+}
+
+bool irgen::isEmbeddedWitnessTableEmittedLazily(SILWitnessTable *wt,
+                                                SILModule &m) {
+  // Witness tables are always emitted lazily in embedded swift, except for
+  // @export(interface) conformances, which have a unique strong definition
+  // in the owning module.
+
+  // The module that owns an exported conformance specialization emits its
+  // witness table.
+  if (SpecializedAttr::isExportedConformanceSpecialization(
+          wt->getConformance()))
+    return SpecializedAttr::getExportedTypeSpecializationOwner(
+               wt->getConformance()->getType()->getCanonicalType()) !=
+           m.getSwiftModule();
+  if (auto *normal =
+          dyn_cast<NormalProtocolConformance>(wt->getConformance())) {
+    switch (normal->getEffectiveCodeGenerationModel()) {
+    case CodeGenerationModel::Interface:
+      return false;
+    case CodeGenerationModel::Implementation:
+    case CodeGenerationModel::Inlinable:
+      return true;
+    }
+  }
+
+  return true;
 }
 
 bool IRGenerator::canEmitWitnessTableLazily(SILWitnessTable *wt) {
   if (Opts.UseJIT)
     return false;
 
-  // witness tables are always emitted lazily in embedded swift, except for
-  // @export(interface) conformances, which have a unique strong definition
-  // in the owning module.
-  if (SIL.getASTContext().LangOpts.hasFeature(Feature::Embedded)) {
-    // The module that owns an exported conformance specialization emits its
-    // witness table.
-    if (SpecializedAttr::isExportedConformanceSpecialization(
-            wt->getConformance()))
-      return SpecializedAttr::getExportedTypeSpecializationOwner(
-                 wt->getConformance()->getType()->getCanonicalType()) !=
-             SIL.getSwiftModule();
-    if (auto *normal = dyn_cast<NormalProtocolConformance>(wt->getConformance())) {
-      switch (normal->getEffectiveCodeGenerationModel()) {
-        case CodeGenerationModel::Interface:
-          return false;
-        case CodeGenerationModel::Implementation:
-        case CodeGenerationModel::Inlinable:
-          return true;
-      }
-    }
-
-    return true;
-  }
+  if (SIL.getASTContext().LangOpts.hasFeature(Feature::Embedded))
+    return isEmbeddedWitnessTableEmittedLazily(wt, SIL);
 
   // The conformances of a back-deployed type from another module are only
   // emitted where the type is used, and must provide conformance records

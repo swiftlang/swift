@@ -745,7 +745,6 @@ public:
   const SILAddressConventions silConv;
   ModuleDecl *ObjCModule = nullptr;
   ModuleDecl *ClangImporterModule = nullptr;
-  std::unique_ptr<llvm::raw_fd_ostream> RemarkStream;
 
   llvm::StringMap<ModuleDecl*> OriginalModules;
   llvm::SmallString<128> OutputFilename;
@@ -1869,6 +1868,7 @@ public:
   emitCanonicalTypeProtocolConformance(const ConformanceDescription &record);
   void emitNestedTypeDecls(DeclRange members);
   void emitClangDecl(const clang::Decl *decl);
+  void emitClangModuleInitializers();
 
   void finalizeClangCodeGen();
   void finishEmitAfterTopLevel();

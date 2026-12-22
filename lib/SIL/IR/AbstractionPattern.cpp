@@ -1306,6 +1306,12 @@ AbstractionPattern AbstractionPattern::getFunctionResultType() const {
                                             ->getType()
                                             ->getPointeeType()
                                             ->getAs<clang::FunctionProtoType>();
+
+      // The importer gives an unprototyped callback, such as 'void (^)()' in
+      // Objective-C, no parameters, so there is no result to abstract.
+      if (!callbackParamTy)
+        return AbstractionPattern(
+            TupleType::getEmpty(getType()->getASTContext()));
       
       // The result comprises the non-error argument(s) to the callback, if
       // any.
@@ -1444,7 +1450,12 @@ AbstractionPattern::getFunctionThrownErrorType(
                           (*substErrorType)->getCanonicalType());
   }
 
-  if (!substErrorType) {
+  // An existential error pattern erases the substituted error type.
+  if (!optOrigErrorType->isTypeParameterOrOpaqueArchetype() &&
+      !optOrigErrorType->isTuple() &&
+      optOrigErrorType->getType()->isExistentialType()) {
+    substErrorType = optOrigErrorType->getType();
+  } else if (!substErrorType) {
     substErrorType = optOrigErrorType->getEffectiveThrownErrorType();
   }
 
@@ -2614,6 +2625,7 @@ public:
       
       case LayoutConstraintKind::UnknownLayout:
       case LayoutConstraintKind::Trivial:
+      case LayoutConstraintKind::ObjectReference:
         // These constraints don't really constrain the ABI, so we can
         // eliminate them.
         layout = LayoutConstraint();
@@ -2941,8 +2953,16 @@ public:
   CanType visitExistentialType(CanExistentialType exist,
                                AbstractionPattern pattern) {
     // Avoid walking into the constraint type if we can help it.
+    // This must also take the abstraction pattern into account. If the
+    // pattern contains type parameters, e.g. `any P<A, C>`, we must walk into
+    // the constraint type even if the substituted type is concrete, e.g.
+    // `any P<Int, Int>`. Otherwise lowering the concrete type would produce a
+    // different SIL type than substituting the lowered generic type.
+    CanType origType = pattern.getType();
     if (!exist->hasTypeParameter() && !exist->hasArchetype() &&
-        !exist->hasOpaqueArchetype()) {
+        !exist->hasOpaqueArchetype() &&
+        !origType->hasTypeParameter() && !origType->hasArchetype() &&
+        !origType->hasOpaqueArchetype()) {
       return CanType(exist);
     }
 
@@ -2988,7 +3008,8 @@ public:
         TC.Context,
         substMembers,
         pct->getInverses(),
-        pct->hasExplicitAnyObject()));
+        pct->hasExplicitAnyObject(),
+        pct->hasExplicitAnyReference()));
   }
 
   /// Visit a tuple pattern.  Note that, because of vanishing tuples,

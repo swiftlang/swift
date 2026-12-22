@@ -38,15 +38,6 @@ public:
 
   enum FormattingStyle { LLVM, Swift };
 
-  /// The format in which diagnostics are written to a supplementary output.
-  enum class SerializedFormat {
-    /// A binary format built on LLVM's bitstream container.
-    LLVMBitcode,
-
-    /// The Static Analysis Results Interchange Format, a JSON-based standard.
-    SARIF,
-  };
-
   /// Indicates whether to allow diagnostics for \c <unknown> locations if
   /// \c VerifyMode is not \c NoVerify.
   bool VerifyIgnoreUnknown = false;
@@ -110,7 +101,12 @@ public:
   /// Rules for escalating warnings to errors
   llvm::SmallVector<WarningGroupBehaviorRule, 4> WarningGroupControlRules;
 
-  /// Unknown warning group names specified via -Werror or -Wwarning.
+  /// Rules for enabling or disabling auditing of warning groups
+  /// (`-Waudit <group>`, `-Wno-audit <group>`)
+  llvm::SmallVector<WarningGroupAuditRule, 4> WarningGroupAuditRules;
+
+  /// Unknown warning group names specified via -Werror, -Wwarning, -Waudit or
+  /// -Wno-audit.
   /// These will be diagnosed when the DiagnosticEngine is configured.
   llvm::SmallVector<std::string, 1> UnknownWarningGroups;
 
@@ -122,9 +118,6 @@ public:
   /// Whether to emit diagnostics in the terse LLVM style or in a more
   /// descriptive style that's specific to Swift.
   FormattingStyle PrintedFormattingStyle = FormattingStyle::Swift;
-
-  /// The format used when serializing diagnostics to a supplementary output.
-  SerializedFormat SerializedDiagnosticsFormat = SerializedFormat::LLVMBitcode;
 
   /// Whether to emit macro expansion buffers into separate, temporary files.
   bool EmitMacroExpansionFiles = true;
@@ -143,6 +136,19 @@ public:
   /// expected-$NAME{error,note,warning,remark} as well as the normal expected-
   /// prefixes.
   std::vector<std::string> AdditionalDiagnosticVerifierPrefixes;
+
+  /// An additional verifier prefix that depends on whether a language feature
+  /// is enabled, from `-verify-additional-prefix-if-feature
+  /// <feature>:<on-prefix>:<off-prefix>`.
+  struct ConditionalVerifierPrefix {
+    std::string FeatureName;
+    std::string OnPrefix;
+    std::string OffPrefix;
+  };
+
+  /// Prefixes to add to AdditionalDiagnosticVerifierPrefixes once the language
+  /// options, and so the enabled features, are known.
+  std::vector<ConditionalVerifierPrefix> ConditionalDiagnosticVerifierPrefixes;
 
   /// Return a hash code of any components from these options that should
   /// contribute to a Swift Bridging PCH hash.

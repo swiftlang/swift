@@ -296,11 +296,11 @@ public:
   }
   
   void appendAnonymousDescriptorName(PointerUnion<DeclContext*, VarDecl*> Name){
-    if (auto DC = Name.dyn_cast<DeclContext *>()) {
+    if (auto DC = dyn_cast<DeclContext *>(Name)) {
       BaseEntitySignature nullBase(nullptr);
       return appendContext(DC, nullBase, StringRef());
     }
-    if (auto VD = Name.dyn_cast<VarDecl *>()) {
+    if (auto VD = dyn_cast<VarDecl *>(Name)) {
       return appendEntity(VD);
     }
     llvm_unreachable("unknown kind");

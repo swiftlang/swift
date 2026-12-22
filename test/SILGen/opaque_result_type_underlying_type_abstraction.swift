@@ -1,3 +1,7 @@
+// FIXME: crashes (assertion failure) under opaque values
+// RUN: not --crash %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values -target %target-swift-5.1-abi-triple %s
+// REQUIRES: asserts
+
 // RUN: %target-swift-emit-silgen -target %target-swift-5.1-abi-triple %s | %FileCheck %s
 
 // CHECK-LABEL: sil {{.*}}9withTuple

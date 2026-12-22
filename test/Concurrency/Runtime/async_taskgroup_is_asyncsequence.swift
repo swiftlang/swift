@@ -1,5 +1,6 @@
 // RUN: %target-run-simple-swift( -target %target-swift-5.1-abi-triple -parse-as-library) | %FileCheck %s --dump-input=always
 // RUN: %target-run-simple-swift( -target %target-swift-5.1-abi-triple -parse-as-library -strict-concurrency=complete -enable-upcoming-feature NonisolatedNonsendingByDefault)  | %FileCheck %s --dump-input=always
+// RUN: %target-run-simple-swift( -target %target-swift-5.1-abi-triple -parse-as-library -O) | %FileCheck %s --dump-input=always
 // REQUIRES: swift_feature_NonisolatedNonsendingByDefault
 
 // REQUIRES: executable_test
@@ -83,6 +84,52 @@ func test_asyncSequence_labelledTuples() async {
   print("result: \(sum)")
 }
 
+enum TupleResultError: Error { case boom }
+
+@inline(never)
+func suspendThenEcho(_ n: Int) async throws -> Int {
+  await Task.yield()
+  if n.isMultiple(of: 4) { throw TupleResultError.boom }
+  return n
+}
+
+// Reproducer and regression test for: https://github.com/swiftlang/swift/issues/95520
+// In which storing a value into partially synchronously and the latter part of it
+// after an await would corrupt the tuple storage.
+@available(SwiftStdlib 5.1, *)
+func test_asyncSequence_tupleElementsStoredBeforeSuspension() async {
+  print(#function)
+
+  let sum = await withTaskGroup(of: (Int, String, Result<Int, any Error>).self, returning: Int.self) { group in
+    for n in 1...10 {
+      let name = "child-\(n)"
+      group.addTask {
+        do {
+          return (n, name, .success(try await suspendThenEcho(n)))
+        } catch {
+          return (n, name, .failure(error))
+        }
+      }
+    }
+
+    var sum = 0
+    for await (n, name, result) in group {
+      precondition(name == "child-\(n)", "unexpected name '\(name)' for child \(n)")
+      switch result {
+      case .success(let value):
+        precondition(value == n, "unexpected value \(value) for child \(n)")
+      case .failure:
+        precondition(n.isMultiple(of: 4), "unexpected failure for child \(n)")
+      }
+      sum += n
+    }
+
+    return sum
+  }
+
+  print("result: \(sum)")
+}
+
 @available(SwiftStdlib 5.1, *)
 @main struct Main {
   static func main() async {
@@ -97,5 +144,9 @@ func test_asyncSequence_labelledTuples() async {
     await test_asyncSequence_labelledTuples()
     // CHECK: test_asyncSequence_labelledTuples()
     // CHECK: result: 65
+
+    await test_asyncSequence_tupleElementsStoredBeforeSuspension()
+    // CHECK: test_asyncSequence_tupleElementsStoredBeforeSuspension()
+    // CHECK: result: 55
   }
 }

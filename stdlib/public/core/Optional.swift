@@ -172,7 +172,78 @@ extension Optional where Wrapped: ~Copyable & ~Escapable {
   }
 }
 
+extension Optional where Wrapped: ~Copyable {
+  /// Returns a borrowed reference to the payload within the optional, if there
+  /// is one.
+  @available(SwiftStdlib 6.2, *)
+  @export(implementation)
+  @_transparent
+  public var ref: Ref<Wrapped>? {
+    @_lifetime(borrow self)
+    get {
+      switch self {
+      case .some(let wrapped):
+        return Ref(wrapped)
+  
+      case .none:
+        return nil
+      }
+    }
+  }
+
+  /// Returns the mutable reference to the payload within the optional, if there
+  /// is one.
+  @available(SwiftStdlib 5.0, *)
+  @export(implementation)
+  public var mutableRef: MutableRef<Wrapped>? {
+    @_lifetime(&self)
+    @_transparent
+    mutating get {
+      if self == nil {
+        return nil
+      }
+    
+      let ptr = unsafe UnsafeMutablePointer<Wrapped>(
+        Builtin.unprotectedAddressOf(&self)
+      )
+      return unsafe MutableRef(unsafeAddress: ptr, mutating: &self)
+    }
+  }
+
+  /// Sets the value of the optional to the passed in new value while returning
+  /// a mutable reference to that value inside the optional.
+  ///
+  /// If there's already a value within the optional, that value is destroyed.
+  ///
+  /// - Parameter new: The new payload value to put into the optional.
+  /// - Returns: A mutable reference inside the optional to its newly inserted
+  ///   payload.
+  @available(SwiftStdlib 5.0, *)
+  @export(implementation)
+  @_lifetime(&self)
+  @_transparent
+  public mutating func put(_ new: consuming Wrapped) -> MutableRef<Wrapped> {
+    self = .some(new)
+    return unsafe mutableRef.unsafelyUnwrapped
+  }
+}
+
 extension Optional {
+  @_spi(SwiftStdlibLegacyABI) @available(swift, obsoleted: 1)
+  @usableFromInline
+  internal func map<U>(
+    _ transform: (Wrapped) throws -> U
+  ) rethrows -> U? {
+    switch self {
+    case .some(let y):
+      return .some(try transform(y))
+    case .none:
+      return .none
+    }
+  }
+}
+
+extension Optional where Wrapped: ~Copyable & ~Escapable {
   /// Evaluates the given closure when this `Optional` instance is not `nil`,
   /// passing the unwrapped value as a parameter.
   ///
@@ -195,35 +266,7 @@ extension Optional {
   /// - Returns: The result of the given closure. If this instance is `nil`,
   ///   returns `nil`.
   @export(implementation)
-  public func map<E: Error, U: ~Copyable>(
-    _ transform: (Wrapped) throws(E) -> U
-  ) throws(E) -> U? {
-    switch self {
-    case .some(let y):
-      return .some(try transform(y))
-    case .none:
-      return .none
-    }
-  }
-
-  @_spi(SwiftStdlibLegacyABI) @available(swift, obsoleted: 1)
-  @usableFromInline
-  internal func map<U>(
-    _ transform: (Wrapped) throws -> U
-  ) rethrows -> U? {
-    switch self {
-    case .some(let y):
-      return .some(try transform(y))
-    case .none:
-      return .none
-    }
-  }
-}
-
-extension Optional where Wrapped: ~Copyable {
-  // FIXME(NCG): Make this public.
-  @export(implementation)
-  public consuming func _consumingMap<U: ~Copyable, E: Error>(
+  public consuming func map<U: ~Copyable, E: Error>(
     _ transform: (consuming Wrapped) throws(E) -> U
   ) throws(E) -> U? {
     switch consume self {
@@ -233,22 +276,24 @@ extension Optional where Wrapped: ~Copyable {
       return .none
     }
   }
+}
 
-  // FIXME(NCG): Make this public.
-  @export(implementation)
-  public borrowing func _borrowingMap<U: ~Copyable, E: Error>(
-    _ transform: (borrowing Wrapped) throws(E) -> U
-  ) throws(E) -> U? {
+extension Optional {
+  @_spi(SwiftStdlibLegacyABI) @available(swift, obsoleted: 1)
+  @usableFromInline
+  internal func flatMap<U>(
+    _ transform: (Wrapped) throws -> U?
+  ) rethrows -> U? {
     switch self {
     case .some(let y):
-      return .some(try transform(y))
+      return try transform(y)
     case .none:
       return .none
     }
   }
 }
 
-extension Optional {
+extension Optional where Wrapped: ~Copyable & ~Escapable {
   /// Evaluates the given closure when this `Optional` instance is not `nil`,
   /// passing the unwrapped value as a parameter.
   ///
@@ -269,35 +314,7 @@ extension Optional {
   /// - Returns: The result of the given closure. If this instance is `nil`,
   ///   returns `nil`.
   @export(implementation)
-  public func flatMap<E: Error, U: ~Copyable>(
-    _ transform: (Wrapped) throws(E) -> U?
-  ) throws(E) -> U? {
-    switch self {
-    case .some(let y):
-      return try transform(y)
-    case .none:
-      return .none
-    }
-  }
-
-  @_spi(SwiftStdlibLegacyABI) @available(swift, obsoleted: 1)
-  @usableFromInline
-  internal func flatMap<U>(
-    _ transform: (Wrapped) throws -> U?
-  ) rethrows -> U? {
-    switch self {
-    case .some(let y):
-      return try transform(y)
-    case .none:
-      return .none
-    }
-  }
-}
-
-extension Optional where Wrapped: ~Copyable {
-  // FIXME(NCG): Make this public.
-  @export(implementation)
-  public consuming func _consumingFlatMap<U: ~Copyable, E: Error>(
+  public consuming func flatMap<U: ~Copyable, E: Error>(
     _ transform: (consuming Wrapped) throws(E) -> U?
   ) throws(E) -> U? {
     switch consume self {
@@ -307,22 +324,9 @@ extension Optional where Wrapped: ~Copyable {
       return .none
     }
   }
-
-  // FIXME(NCG): Make this public.
-  @export(implementation)
-  public func _borrowingFlatMap<U: ~Copyable, E: Error>(
-    _ transform: (borrowing Wrapped) throws(E) -> U?
-  ) throws(E) -> U? {
-    switch self {
-    case .some(let y):
-      return try transform(y)
-    case .none:
-      return .none
-    }
-  }
 }
 
-extension Optional where Wrapped: ~Escapable {
+extension Optional where Wrapped: ~Copyable & ~Escapable {
   /// The wrapped value of this instance, unwrapped without checking whether
   /// the instance is `nil`.
   ///
@@ -347,15 +351,12 @@ extension Optional where Wrapped: ~Escapable {
   ///   will never be equal to `nil` and only after you've tried using the
   ///   postfix `!` operator.
   @inlinable
-  @_preInverseGenerics
   @unsafe
+  @_preInverseGenerics
   public var unsafelyUnwrapped: Wrapped {
-    // FIXME: Generalize this for ~Copyable wrapped types. Note that the current
-    // implementation is copying the value, so that generalization will need to
-    // be emitted into clients -- `@_preInverseGenerics` will not cut it.
     @inline(__always)
     @_lifetime(copy self)
-    get {
+    consuming get {
       if let x = self {
         return x
       }
@@ -365,30 +366,17 @@ extension Optional where Wrapped: ~Escapable {
 }
 
 extension Optional where Wrapped: ~Copyable & ~Escapable {
-  // FIXME(NCG): Do we want this? It seems like we do. Make this public.
-  @export(implementation)
-  @_lifetime(copy self)
-  public consuming func _consumingUnsafelyUnwrap() -> Wrapped {
-    switch consume self {
-    case .some(let x):
-      return x
-    case .none:
-      _debugPreconditionFailure("consumingUsafelyUnwrap of nil optional")
-    }
-  }
-}
-
-extension Optional where Wrapped: ~Escapable {
   /// - Returns: `unsafelyUnwrapped`.
   ///
   /// This version is for internal stdlib use; it avoids any checking
   /// overhead for users, even in Debug builds.
   @inlinable
+  @unsafe
   @_preInverseGenerics
   internal var _unsafelyUnwrappedUnchecked: Wrapped {
     @inline(__always)
     @_lifetime(copy self)
-    get {
+    consuming get {
       if let x = self {
         return x
       }
@@ -397,34 +385,117 @@ extension Optional where Wrapped: ~Escapable {
   }
 }
 
-extension Optional where Wrapped: ~Copyable & ~Escapable {
-  /// - Returns: `unsafelyUnwrapped`.
-  ///
-  /// This version is for internal stdlib use; it avoids any checking
-  /// overhead for users, even in Debug builds.
-  @export(implementation)
-  @_lifetime(copy self)
-  internal consuming func _consumingUncheckedUnwrapped() -> Wrapped {
-    if let x = self {
-      return x
-    }
-    _internalInvariantFailure("_uncheckedUnwrapped of nil optional")
-  }
-}
-
 @available(SwiftCompatibilitySpan 5.0, *)
 @_originallyDefinedIn(module: "Swift;CompatibilitySpan", SwiftCompatibilitySpan 6.2)
 extension Optional where Wrapped: ~Copyable & Escapable {
+  @available(*, deprecated, renamed: "getter:span()")
   @export(implementation)
   @_addressableSelf
   @_lifetime(borrow self)
-  public func _span() -> Span<Wrapped> {
-    if self == nil {
-      return Span()
+  public func _span() -> Span<Wrapped> { span }
+
+  /// A span over the wrapped value of this instance.
+  ///
+  /// The span contains a single element when this instance has a wrapped
+  /// value, and is empty when this instance is `nil`.
+  ///
+  /// - Returns: A `Span` over the wrapped value of this instance.
+  ///
+  /// - Complexity: O(1)
+  @export(implementation)
+  public var span: Span<Wrapped> {
+    @_addressableSelf
+    @_lifetime(borrow self)
+    borrowing get {
+      let count = (self == nil) ? 0 : 1
+      let address = Builtin.unprotectedAddressOfBorrow(self)
+      let span = unsafe Span<Wrapped>(
+        _unchecked: UnsafePointer(address), count: count
+      )
+      return unsafe _overrideLifetime(span, borrowing: self)
     }
-    let a = Builtin.unprotectedAddressOfBorrow(self)
-    let s = unsafe Span<Wrapped>(_unsafeStart: .init(a), count: 1)
-    return unsafe _overrideLifetime(s, borrowing: self)
+  }
+
+  /// A mutable span over the wrapped value of this instance.
+  ///
+  /// The span contains a single element when this instance has a wrapped
+  /// value, and is empty when this instance is `nil`.
+  ///
+  /// - Returns: A `MutableSpan` over the wrapped value of this instance.
+  ///
+  /// - Complexity: O(1)
+  @export(implementation)
+  public var mutableSpan: MutableSpan<Wrapped> {
+    @_lifetime(&self)
+    mutating get {
+      let count = (self == nil) ? 0 : 1
+      let address = Builtin.unprotectedAddressOf(&self)
+      let span = unsafe MutableSpan<Wrapped>(
+        _unchecked: UnsafeMutablePointer(address), count: count
+      )
+      return unsafe _overrideLifetime(span, mutating: &self)
+    }
+  }
+
+  /// Edit this instance through a closure with an output span over its storage.
+  ///
+  /// This method calls its function argument exactly once, allowing it to
+  /// change or remove the wrapped value, or to supply one if this instance
+  /// is `nil`. The span it is given has a capacity of one, and initially holds
+  /// one element if this instance has a wrapped value, or none if it is `nil`.
+  /// The argument is free to remove or add an item; however, it is not
+  /// allowed to replace the span or change its capacity. Appending more than
+  /// one item is a runtime error.
+  ///
+  /// When the function argument finishes (whether by returning or throwing an
+  /// error) this instance is updated to match the final contents of the output
+  /// span: it becomes `nil` if the span was left empty, and it wraps the item
+  /// the span holds otherwise.
+  ///
+  ///     var number: Int? = nil
+  ///
+  ///     number.edit { n in
+  ///       if n.isEmpty { n.append(6) }
+  ///     }
+  ///     print(number)
+  ///     // Prints "Optional(6)"
+  ///
+  ///     number.edit { n in
+  ///       n.removeAll()
+  ///     }
+  ///     print(number)
+  ///     // Prints "nil"
+  ///
+  /// - Parameter body: A function that edits the wrapped value of this
+  ///   instance through an `OutputSpan` argument. This method invokes this
+  ///   function exactly once.
+  /// - Returns: This method returns the result of its function argument.
+  /// - Complexity: Adds O(1) overhead to the complexity of the function
+  ///   argument.
+  @export(implementation)
+  public mutating func edit<E: Error, R: ~Copyable>(
+    _ body: (inout OutputSpan<Wrapped>) throws(E) -> R
+  ) throws(E) -> R {
+    let count = (self == nil) ? 0 : 1
+    let address = Builtin.unprotectedAddressOf(&self)
+    let storage = unsafe UnsafeMutableBufferPointer<Wrapped>(
+      start: .init(address), count: 1
+    )
+    var span = unsafe OutputSpan(buffer: storage, initializedCount: count)
+    defer {
+      let initializedCount = unsafe span.finalize(for: storage)
+      span = OutputSpan()
+
+      let sp = unsafe UnsafeMutablePointer<Self>(address)
+      if initializedCount == 0 {
+        // overwrite the storage with `nil` regardless of the previous state.
+        unsafe sp.initialize(to: nil)
+      } else {
+        let newValue = unsafe storage.moveElement(from: 0)
+        unsafe sp.initialize(to: consume newValue)
+      }
+    }
+    return try body(&span)
   }
 }
 

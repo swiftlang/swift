@@ -11,6 +11,8 @@
 // without the callee-allocated coro ABI *both* accessors lower to `@yield_once`.
 // See coroutine_accessors_yielding_synthesis.swift for that ABI matrix.
 
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values %s -enable-experimental-feature CoroutineAccessors -module-name m
+// RUN: %target-swift-emit-sil -sil-verify-all -o /dev/null -enable-sil-opaque-values %s -enable-experimental-feature CoroutineAccessors -module-name m
 // RUN: %target-swift-emit-silgen %s                          \
 // RUN:     -enable-experimental-feature CoroutineAccessors   \
 // RUN:     -module-name m                                    \

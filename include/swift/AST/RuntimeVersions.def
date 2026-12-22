@@ -187,6 +187,11 @@ RUNTIME_VERSION(
   FUTURE
 )
 
+RUNTIME_VERSION(
+  (6, 6),
+  FUTURE
+)
+
 END_MAJOR_VERSION(6)
 
 // .......................................................................... //

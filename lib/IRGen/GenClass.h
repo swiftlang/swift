@@ -88,8 +88,7 @@ namespace irgen {
 
   ClassDecl *getSuperclassDeclForMetadata(IRGenModule &IGM, ClassDecl *theClass);
   CanType getSuperclassForMetadata(IRGenModule &IGM, ClassDecl *theClass);
-  CanType getSuperclassForMetadata(IRGenModule &IGM, CanType theClass,
-                                   bool useArchetypes = true);
+  CanType getSuperclassForMetadata(IRGenModule &IGM, CanType theClass);
 
   enum class ClassMetadataStrategy {
     /// Does the given class have resilient ancestry, or is the class itself
@@ -165,6 +164,12 @@ namespace irgen {
   /// allocated on the stack or -1, if the object is allocated on the heap.
   llvm::Value *emitClassAllocation(IRGenFunction &IGF, SILType selfType,
                   bool objc, bool isBare, int &StackAllocSize, TailArraysRef TailArrays);
+
+  /// Point the C++ v-table pointers of \p self, a Swift class that subclasses
+  /// a C++ foreign reference type, at the v-tables of its class.
+  void emitCXXForeignReferenceSubclassVTablesInitialization(IRGenFunction &IGF,
+                                                            SILType selfType,
+                                                            llvm::Value *self);
 
   /// Emit an allocation of a class using a metadata value.
   llvm::Value *emitClassAllocationDynamic(IRGenFunction &IGF,

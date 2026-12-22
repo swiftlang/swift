@@ -35,6 +35,10 @@ class Z {
 class DerivedZ : Z {
 }
 
+class WeakHolder {
+  @_hasStorage weak var w: X?
+}
+
 class LinkedNode {
   @_hasStorage var next: LinkedNode;
   @_hasStorage var x: X;
@@ -452,3 +456,49 @@ bb0(%0 : $*Wrapper, %1 : @owned $Klass):
   return %r
 }
 
+// Forming a weak reference to an argument lets it escape: the weak reference
+// gives the object a side table, which a stack promoted object must not get.
+// CHECK-LABEL: sil [ossa] @weak_reference_to_argument : $@convention(thin) (@guaranteed X) -> () {
+// CHECK-NEXT:  {{^[^[]}}
+sil [ossa] @weak_reference_to_argument : $@convention(thin) (@guaranteed X) -> () {
+bb0(%0 : @guaranteed $X):
+  %1 = alloc_stack $@sil_weak Optional<X>
+  %2 = enum $Optional<X>, #Optional.some!enumelt, %0
+  store_weak %2 to [init] %1
+  destroy_addr %1
+  dealloc_stack %1
+  %r = tuple ()
+  return %r
+}
+
+// Only the weakly referenced content escapes.
+// CHECK-LABEL: sil [ossa] @weak_reference_to_argument_content : $@convention(thin) (@guaranteed Z) -> () {
+// CHECK-NEXT:  [%0: noescape]
+// CHECK-NEXT:  {{^[^[]}}
+sil [ossa] @weak_reference_to_argument_content : $@convention(thin) (@guaranteed Z) -> () {
+bb0(%0 : @guaranteed $Z):
+  %1 = ref_element_addr %0, #Z.y
+  %2 = load [copy] %1
+  %3 = alloc_stack $@sil_weak Optional<Y>
+  %4 = enum $Optional<Y>, #Optional.some!enumelt, %2
+  store_weak %4 to [init] %3
+  destroy_addr %3
+  dealloc_stack %3
+  destroy_value %4
+  %r = tuple ()
+  return %r
+}
+
+// Storing to a weak field of an argument doesn't let the argument escape, but
+// the stored object escapes.
+// CHECK-LABEL: sil [ossa] @weak_field_of_argument : $@convention(thin) (@guaranteed WeakHolder, @guaranteed X) -> () {
+// CHECK-NEXT:  [%0: noescape **]
+// CHECK-NEXT:  {{^[^[]}}
+sil [ossa] @weak_field_of_argument : $@convention(thin) (@guaranteed WeakHolder, @guaranteed X) -> () {
+bb0(%0 : @guaranteed $WeakHolder, %1 : @guaranteed $X):
+  %2 = ref_element_addr %0, #WeakHolder.w
+  %3 = enum $Optional<X>, #Optional.some!enumelt, %1
+  store_weak %3 to %2
+  %r = tuple ()
+  return %r
+}

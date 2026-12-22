@@ -177,3 +177,30 @@ bb0:
   %9999 = tuple()
   return %9999 : $()
 }
+
+sil @throwing_inout_coroutine : $@yield_once_2 @convention(thin) () -> (@yields @inout Int64, @error any Error)
+
+// The base of an address yielded by a try_begin_apply is the yield.
+//
+// CHECK-LABEL: begin running test 1 of 1 on testTryBeginApplyYield: accesspath with: @trace[0]
+// CHECK:       Access path for: [[Y:%[0-9]+]] = argument of bb1 : $*Int64
+// CHECK-NEXT:    base: [[Y]] = argument of bb1 : $*Int64
+// CHECK-NEXT:  Exact Use:   {{%[0-9]+}} = load [trivial] [[Y]] : $*Int64
+// CHECK-NEXT:  end running test 1 of 1 on testTryBeginApplyYield: accesspath with: @trace[0]
+sil [ossa] @testTryBeginApplyYield : $@convention(thin) () -> @error any Error {
+bb0:
+  specify_test "accesspath @trace[0]"
+  %f = function_ref @throwing_inout_coroutine : $@yield_once_2 @convention(thin) () -> (@yields @inout Int64, @error any Error)
+  try_begin_apply %f() : $@yield_once_2 @convention(thin) () -> (@yields @inout Int64, @error any Error), normal bb1, error bb2
+
+bb1(%yield : $*Int64, %token : @guaranteed $Builtin.SILToken, %alloc : $*Builtin.SILToken):
+  debug_value [trace] %yield : $*Int64
+  %l = load [trivial] %yield : $*Int64
+  end_apply %token as $()
+  dealloc_stack %alloc : $*Builtin.SILToken
+  %r = tuple ()
+  return %r : $()
+
+bb2(%e : @owned $any Error):
+  throw %e : $any Error
+}

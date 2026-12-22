@@ -157,6 +157,15 @@ addImplicitCodingKeys(NominalTypeDecl *target,
   enumDecl->setSynthesized();
   enumDecl->setAccess(AccessLevel::Private);
 
+  // Codable is unavailable in Embedded Swift, so the synthesized coding keys
+  // are as well.
+  if (C.LangOpts.hasFeature(Feature::Embedded)) {
+    auto *attr = AvailableAttr::createUnavailableInEmbedded(C, SourceLoc(),
+                                                            SourceRange());
+    attr->setImplicit();
+    enumDecl->addAttribute(attr);
+  }
+
   // For classes which inherit from something Encodable or Decodable, we
   // provide case `super` as the first key (to be used in encoding super).
   auto *classDecl = dyn_cast<ClassDecl>(target);
@@ -423,6 +432,36 @@ static bool validateCodingKeysEnum_enum(const DerivedConformance &derived,
   }
 
   return casesAreValid;
+}
+
+/// Synthesizes the CodingKeys enum (and, for enums, the per-case CodingKeys
+/// enums) in Embedded Swift, where Codable is unavailable.
+///
+/// The synthesized witnesses don't use the keys, but they're still created so
+/// that unavailable code can refer to them. Unlike \c validateCodingKeysEnum,
+/// this doesn't check that the stored properties are Codable, because the
+/// standard library types don't conform to Codable in Embedded Swift.
+static void
+addImplicitCodingKeysForEmbedded(const DerivedConformance &derived) {
+  auto &C = derived.Context;
+  auto *nominal = derived.Nominal;
+
+  if (nominal->lookupDirect(DeclName(C.Id_CodingKeys)).empty())
+    addImplicitCodingKeys(nominal);
+
+  auto *enumDecl = dyn_cast<EnumDecl>(nominal);
+  if (!enumDecl)
+    return;
+
+  auto *codingKeysEnum = lookupEvaluatedCodingKeysEnum(C, enumDecl);
+  if (!codingKeysEnum)
+    return;
+
+  for (auto *elementDecl : enumDecl->getAllElements()) {
+    auto cckIdentifier = caseCodingKeysIdentifier(C, elementDecl);
+    if (enumDecl->lookupDirect(DeclName(cckIdentifier)).empty())
+      (void)addImplicitCaseCodingKeys(enumDecl, elementDecl, codingKeysEnum);
+  }
 }
 
 /// Looks up and validates a CodingKeys enum for the given DerivedConformance.
@@ -788,6 +827,24 @@ static Expr *createEncodeCall(ASTContext &C, Type codingKeysType,
   return wrapInUnsafe(C, tryExpr);
 }
 
+/// Synthesizes a trapping body for `encode(to:)` or `init(from:)` in
+/// Embedded Swift.
+///
+/// Codable is not supported in Embedded Swift. The standard library only
+/// provides unavailable stubs for the protocols, so conformances can only
+/// exist in code that is unavailable in Embedded Swift and the real
+/// encoding/decoding logic could not be type-checked. The witnesses still
+/// need bodies, so they just trap.
+static std::pair<BraceStmt *, bool>
+deriveBodyCodable_embedded(AbstractFunctionDecl *funcDecl, void *) {
+  auto &C = funcDecl->getASTContext();
+  auto *callExpr =
+      DerivedConformance::createDiagnoseUnavailableCodeReachedCallExpr(C);
+  auto *body = BraceStmt::create(C, SourceLoc(), {callExpr}, SourceLoc(),
+                                 /*implicit=*/true);
+  return {body, /*isTypeChecked=*/true};
+}
+
 /// Synthesizes the body for `func encode(to encoder: Encoder) throws`.
 ///
 /// \param encodeDecl The function decl whose body to synthesize.
@@ -1053,6 +1110,8 @@ deriveBodyEncodable_enum_encode(AbstractFunctionDecl *encodeDecl, void *) {
 
   auto *funcDC = cast<DeclContext>(encodeDecl);
   auto &C = funcDC->getASTContext();
+  auto availabilityContext =
+      availabilityContextForDerivedMembers(conformanceDC);
 
   // We'll want the CodingKeys enum for this type, potentially looking through
   // a typealias.
@@ -1093,13 +1152,15 @@ deriveBodyEncodable_enum_encode(AbstractFunctionDecl *encodeDecl, void *) {
           -> std::tuple<EnumElementDecl *, BraceStmt *> {
         SmallVector<ASTNode, 3> caseStatements;
 
-        if (elt->isUnavailable()) {
-          // This case is not encodable because it is unavailable and therefore
-          // should not be instantiable at runtime. Skipping this case will
-          // result in the SIL pipeline giving the switch a default case for
-          // unexpected values.
+        // This case is not encodable because it can never be instantiated at
+        // runtime. Skipping this case will result in the SIL pipeline giving
+        // the switch a default case for unexpected values. A case that may be
+        // unavailable at runtime must be encodable, because the derived
+        // `init(from:)` decodes it when it is available.
+        SmallVector<AvailabilityQuery, 1> availabilityQueries;
+        if (!checkAvailabilityForElement(elt, availabilityContext,
+                                         availabilityQueries))
           return std::make_tuple(nullptr, nullptr);
-        }
 
         if (!codingKeyCase) {
           // This case should not be encodable, so throw an error if an attempt
@@ -1223,7 +1284,9 @@ static FuncDecl *deriveEncodable_encode(DerivedConformance &derived) {
       conformanceDC);
   encodeDecl->setSynthesized();
 
-  if (dyn_cast<EnumDecl>(derived.Nominal)) {
+  if (C.LangOpts.hasFeature(Feature::Embedded)) {
+    encodeDecl->setBodySynthesizer(deriveBodyCodable_embedded);
+  } else if (dyn_cast<EnumDecl>(derived.Nominal)) {
     encodeDecl->setBodySynthesizer(deriveBodyEncodable_enum_encode);
   } else {
     encodeDecl->setBodySynthesizer(deriveBodyEncodable_encode);
@@ -1528,12 +1591,14 @@ deriveBodyDecodable_enum_init(AbstractFunctionDecl *initDecl, void *) {
   //   case bar(x: Int)
   //   case baz(y: String)
   //   @available(*, unavailable) case qux(z: Double)
+  //   @available(iOS 10, *) case quux
   //
   //   // Already derived by this point if possible.
   //   @derived enum CodingKeys : CodingKey {
   //     case bar
   //     case baz
   //     case qux
+  //     case quux
   //
   //     @derived enum BarCodingKeys : CodingKey {
   //       case x
@@ -1545,6 +1610,9 @@ deriveBodyDecodable_enum_init(AbstractFunctionDecl *initDecl, void *) {
   //
   //     @derived enum QuxCodingKeys : CodingKey {
   //       case z
+  //     }
+  //
+  //     @derived enum QuuxCodingKeys : CodingKey {
   //     }
   //   }
   //
@@ -1571,9 +1639,20 @@ deriveBodyDecodable_enum_init(AbstractFunctionDecl *initDecl, void *) {
   //     case .qux:
   //       throw DecodingError.dataCorrupted(
   //         DecodingError.Context(
-  //           codingPath: decoder.codingPath,
+  //           codingPath: container.codingPath,
   //           debugDescription: "Unavailable enum element encountered.")
   //       )
+  //     case .quux:
+  //       guard #available(iOS 10, *) else {
+  //         throw DecodingError.dataCorrupted(
+  //           DecodingError.Context(
+  //             codingPath: container.codingPath,
+  //             debugDescription: "Unavailable enum element encountered.")
+  //         )
+  //       }
+  //       let nestedContainer = try container.nestedContainer(
+  //           keyedBy: QuuxCodingKeys.self, forKey: .quux)
+  //       self = .quux
   //     }
   //   }
 
@@ -1583,6 +1662,8 @@ deriveBodyDecodable_enum_init(AbstractFunctionDecl *initDecl, void *) {
 
   auto *funcDC = cast<DeclContext>(initDecl);
   auto &C = funcDC->getASTContext();
+  auto availabilityContext =
+      availabilityContextForDerivedMembers(conformanceDC);
 
   // We'll want the CodingKeys enum for this type, potentially looking through
   // a typealias.
@@ -1690,23 +1771,41 @@ deriveBodyDecodable_enum_init(AbstractFunctionDecl *initDecl, void *) {
           if (!codingKeyCase)
             return std::make_tuple(nullptr, nullptr);
 
-          if (elt->isUnavailable()) {
-            // generate:
-            //       throw DecodingError.dataCorrupted(
-            //         DecodingError.Context(
-            //           codingPath: decoder.codingPath,
-            //           debugDescription: "...")
-            auto *throwStmt = createThrowCodingErrorStmt(
+          // generate:
+          //       throw DecodingError.dataCorrupted(
+          //         DecodingError.Context(
+          //           codingPath: decoder.codingPath,
+          //           debugDescription: "...")
+          auto createThrowUnavailableStmt = [&]() {
+            return createThrowCodingErrorStmt(
                 C, containerExpr, C.getDecodingErrorDecl(), C.Id_dataCorrupted,
                 std::nullopt, "Unavailable enum element encountered.");
+          };
 
-            auto body =
-                BraceStmt::create(C, SourceLoc(), {throwStmt}, SourceLoc());
+          // An element that can never be instantiated at runtime can't be
+          // decoded.
+          SmallVector<AvailabilityQuery, 1> availabilityQueries;
+          if (!checkAvailabilityForElement(elt, availabilityContext,
+                                           availabilityQueries)) {
+            auto body = BraceStmt::create(
+                C, SourceLoc(), {createThrowUnavailableStmt()}, SourceLoc());
 
             return std::make_tuple(codingKeyCase, body);
           }
 
           llvm::SmallVector<ASTNode, 3> caseStatements;
+
+          // An element that may be unavailable at runtime can only be decoded
+          // when it is available.
+          //
+          // generate:
+          //       guard #available(...) else {
+          //         throw DecodingError.dataCorrupted(...)
+          //       }
+          for (auto const &query : availabilityQueries)
+            caseStatements.push_back(
+                DerivedConformance::createAvailabilityQueryGuard(
+                    C, query, createThrowUnavailableStmt()));
           auto caseIdentifier = caseCodingKeysIdentifier(C, elt);
           auto *caseCodingKeys =
               lookupEvaluatedCodingKeysEnum(C, targetEnum, caseIdentifier);
@@ -1867,7 +1966,9 @@ static ValueDecl *deriveDecodable_init(DerivedConformance &derived) {
   initDecl->setImplicit();
   initDecl->setSynthesized();
 
-  if (dyn_cast<EnumDecl>(derived.Nominal)) {
+  if (C.LangOpts.hasFeature(Feature::Embedded)) {
+    initDecl->setBodySynthesizer(&deriveBodyCodable_embedded);
+  } else if (dyn_cast<EnumDecl>(derived.Nominal)) {
     initDecl->setBodySynthesizer(&deriveBodyDecodable_enum_init);
   } else {
     initDecl->setBodySynthesizer(&deriveBodyDecodable_init);
@@ -1909,11 +2010,15 @@ static bool canSynthesize(DerivedConformance &derived, ValueDecl *requirement,
   // synthesize CodingKeys.
   auto proto = derived.Protocol;
   auto *classDecl = dyn_cast<ClassDecl>(derived.Nominal);
+
   if (proto->isSpecificProtocol(KnownProtocolKind::Decodable) && classDecl) {
-    if (auto *superclassDecl = classDecl->getSuperclassDecl()) {
+    if (auto superclassType = classDecl->getSuperclass()) {
       DeclName memberName;
-      auto superType = superclassDecl->getDeclaredInterfaceType();
-      if (checkConformance(superType, proto)) {
+
+      auto superclassTypeInContext = classDecl->mapTypeIntoEnvironment(superclassType);
+      auto *superclassDecl = superclassType->getAnyNominal();
+
+      if (checkConformance(superclassTypeInContext, proto)) {
         // super.init(from:) must be accessible.
         memberName = cast<ConstructorDecl>(requirement)->getName();
       } else {
@@ -1925,8 +2030,10 @@ static bool canSynthesize(DerivedConformance &derived, ValueDecl *requirement,
                      ArrayRef<Identifier>());
       }
 
+      // Perform the lookup from inside the superclass, so that we can find
+      // inaccessible members below and diagnose them specially below.
       auto result =
-          TypeChecker::lookupMember(superclassDecl, superType,
+          TypeChecker::lookupMember(superclassDecl, superclassTypeInContext,
                                     DeclNameRef(memberName));
 
       if (result.empty()) {
@@ -2082,6 +2189,14 @@ ValueDecl *DerivedConformance::deriveEncodable(ValueDecl *requirement) {
   if (checkAndDiagnoseDisallowedContext(requirement))
     return nullptr;
 
+  // Codable is not supported in Embedded Swift, so the witness only traps.
+  // Synthesize CodingKeys, but don't check the stored properties: the
+  // standard library types don't conform to Codable there.
+  if (Context.LangOpts.hasFeature(Feature::Embedded)) {
+    addImplicitCodingKeysForEmbedded(*this);
+    return deriveEncodable_encode(*this);
+  }
+
   // Check other preconditions for synthesized conformance.
   // This synthesizes a CodingKeys enum if possible.
   DelayedNotes delayedNotes;
@@ -2112,6 +2227,14 @@ ValueDecl *DerivedConformance::deriveDecodable(ValueDecl *requirement) {
 
   if (checkAndDiagnoseDisallowedContext(requirement))
     return nullptr;
+
+  // Codable is not supported in Embedded Swift, so the witness only traps.
+  // Synthesize CodingKeys, but don't check the stored properties: the
+  // standard library types don't conform to Codable there.
+  if (Context.LangOpts.hasFeature(Feature::Embedded)) {
+    addImplicitCodingKeysForEmbedded(*this);
+    return deriveDecodable_init(*this);
+  }
 
   // Check other preconditions for synthesized conformance.
   // This synthesizes a CodingKeys enum if possible.

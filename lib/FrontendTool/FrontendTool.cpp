@@ -328,8 +328,9 @@ static void countASTStats(UnifiedStatsReporter &Stats,
   // importer's aggregate + per-module memory. Snapshots taken here at
   // end-of-pipeline while both ASTContexts and the importer are still alive.
   C.SwiftASTContextBytes = AST.getTotalMemory();
-  if (auto *clangImporter =
-          static_cast<ClangImporter *>(AST.getClangModuleLoader())) {
+  auto *clangImporter =
+      static_cast<ClangImporter *>(AST.getClangModuleLoader());
+  if (clangImporter && Stats.isCollectingSubsystem("ClangImporter")) {
     auto clangStats = clangImporter->getClangMemoryStats();
     C.ClangASTContextBytes = clangStats.astContextBytes;
     C.ClangModuleBufferBytesMMap = clangStats.moduleBufferMMapBytes;
@@ -341,8 +342,10 @@ static void countASTStats(UnifiedStatsReporter &Stats,
     C.ClangTotalBytes =
         clangStats.astContextBytes + clangStats.moduleBufferMallocBytes;
 
+    // The incremental build statistics are all in the stats file, so they
+    // don't add a file of their own.
     const auto &FEOpts = Instance.getInvocation().getFrontendOptions();
-    if (!FEOpts.StatsOutputDir.empty())
+    if (!FEOpts.StatsOutputDir.empty() && !FEOpts.IncrementalBuildStats)
       writeClangModuleMemoryJSON(FEOpts.StatsOutputDir, FEOpts.ModuleName,
                                  clangStats);
   }
@@ -352,6 +355,11 @@ static void countASTStats(UnifiedStatsReporter &Stats,
     C.NumIncrementalDependencies = D->getIncrementalDependencies().size();
     C.NumMacroPluginDependencies = D->getMacroPluginDependencies().size();
   }
+
+  // The rest walks every primary file's references and declarations, so skip
+  // it when no AST counter is collected.
+  if (!Stats.isCollectingSubsystem("AST"))
+    return;
 
   for (auto SF : Instance.getPrimarySourceFiles()) {
     auto &Ctx = SF->getASTContext();
@@ -374,6 +382,10 @@ static void countASTStats(UnifiedStatsReporter &Stats,
       }
     });
   }
+
+  // The incremental build statistics need only the referenced names.
+  if (Stats.isCollectingIncrementalBuildStatsOnly())
+    return;
 
   if (!Instance.getPrimarySourceFiles().empty()) {
     for (auto SF : Instance.getPrimarySourceFiles())
@@ -829,6 +841,22 @@ static bool writeTBDIfNeeded(CompilerInstance &Instance) {
   if (!frontendOpts.InputsAndOutputs.isWholeModule()) {
     Instance.getDiags().diagnose(SourceLoc(),
                                  diag::tbd_only_supported_in_whole_module);
+    return false;
+  }
+
+  // In Embedded Swift, the SIL optimizer decides which symbols the module
+  // defines, so the TBD file is written from the SIL once it has run
+  // cross-module optimization. See performCompileStepsPostSILGenImpl.
+  if (Invocation.getLangOptions().hasFeature(Feature::Embedded)) {
+    auto action = frontendOpts.RequestedAction;
+    if (!FrontendOptions::doesActionGenerateSIL(action) ||
+        action == FrontendOptions::ActionType::EmitSILGen ||
+        action == FrontendOptions::ActionType::EmitSILGenOSSA ||
+        action == FrontendOptions::ActionType::EmitSIBGen) {
+      Instance.getDiags().diagnose(
+          SourceLoc(), diag::tbd_embedded_requires_sil_optimization);
+      return true;
+    }
     return false;
   }
 
@@ -2321,7 +2349,7 @@ generateIR(const IRGenOptions &IRGenOpts, const TBDGenOptions &TBDOpts,
            ArrayRef<std::string> parallelOutputFilenames,
            ArrayRef<std::string> parallelIROutputFilenames,
            std::optional<llvm::cas::ObjectRef> cacheKeyForJob) {
-  if (auto *SF = MSF.dyn_cast<SourceFile *>())
+  if (auto *SF = dyn_cast<SourceFile *>(MSF))
     return performIRGeneration(SF, IRGenOpts, TBDOpts, std::move(SM),
                                OutputFilename, PSPs, std::move(CAS),
                                SF->getPrivateDiscriminator().str(), &HashGlobal,
@@ -2358,9 +2386,9 @@ static bool processCommandLineAndRunImmediately(CompilerInstance &Instance,
 }
 #endif
 
-static bool validateTBDIfNeeded(const CompilerInvocation &Invocation,
-                                ModuleOrSourceFile MSF,
-                                const llvm::Module &IRModule) {
+/// Whether the TBD file of the module should be validated against its IR.
+static bool shouldValidateTBD(const CompilerInvocation &Invocation,
+                              ModuleOrSourceFile MSF) {
   const auto mode = Invocation.getFrontendOptions().ValidateTBDAgainstIR;
   const bool canPerformTBDValidation = [&]() {
     // If the user has requested we skip validation, honor it.
@@ -2368,13 +2396,10 @@ static bool validateTBDIfNeeded(const CompilerInvocation &Invocation,
       return false;
     }
 
-    // Embedded Swift only validates the TBD when explicitly requested. It
-    // always uses cross-module optimization, which can give strong
-    // definitions to internal declarations that TBDGen cannot predict.
+    // Embedded Swift computes the TBD file from the SIL of the whole module.
     bool isEmbedded = Invocation.getLangOptions().hasFeature(Feature::Embedded);
-    if (isEmbedded && mode == FrontendOptions::TBDValidationMode::Default) {
+    if (isEmbedded && !isa<ModuleDecl *>(MSF))
       return false;
-    }
 
     // Cross-module optimization does not support TBD.
     if (!isEmbedded && (Invocation.getSILOptions().CMOMode ==
@@ -2396,7 +2421,7 @@ static bool validateTBDIfNeeded(const CompilerInvocation &Invocation,
     // Modules with SIB files cannot be validated. This is because SIB files
     // may have serialized hand-crafted SIL definitions that are invisible to
     // TBDGen as it is an AST-only traversal.
-    if (auto *mod = MSF.dyn_cast<ModuleDecl *>()) {
+    if (auto *mod = dyn_cast<ModuleDecl *>(MSF)) {
       bool hasSIB = llvm::any_of(mod->getFiles(), [](const FileUnit *File) -> bool {
         auto SASTF = dyn_cast<SerializedASTFile>(File);
         return SASTF && SASTF->isSIB();
@@ -2422,10 +2447,22 @@ static bool validateTBDIfNeeded(const CompilerInvocation &Invocation,
     return true;
   }();
 
-  if (!canPerformTBDValidation) {
-    return false;
-  }
+  return canPerformTBDValidation;
+}
 
+/// Validates the TBD file of the module against its IR, if requested.
+///
+/// \param embeddedSymbols In Embedded Swift, the symbols of the TBD file,
+/// which were computed from the SIL of the module.
+static bool
+validateTBDIfNeeded(const CompilerInvocation &Invocation,
+                    ModuleOrSourceFile MSF, const llvm::Module &IRModule,
+                    const std::optional<std::vector<std::string>>
+                        &embeddedSymbols) {
+  if (!shouldValidateTBD(Invocation, MSF))
+    return false;
+
+  const auto mode = Invocation.getFrontendOptions().ValidateTBDAgainstIR;
   const bool diagnoseExtraSymbolsInTBD = [mode]() {
     switch (mode) {
     case FrontendOptions::TBDValidationMode::None:
@@ -2439,11 +2476,19 @@ static bool validateTBDIfNeeded(const CompilerInvocation &Invocation,
     llvm_unreachable("invalid mode");
   }();
 
+  if (Invocation.getLangOptions().hasFeature(Feature::Embedded)) {
+    if (!embeddedSymbols)
+      return false;
+
+    return validateTBDSymbols(cast<ModuleDecl *>(MSF), *embeddedSymbols,
+                              IRModule, diagnoseExtraSymbolsInTBD);
+  }
+
   TBDGenOptions Opts = Invocation.getTBDGenOptions();
   // Ignore embedded symbols from external modules for validation to remove
   // noise from e.g. statically-linked libraries.
   Opts.embedSymbolsFromModules.clear();
-  if (auto *SF = MSF.dyn_cast<SourceFile *>()) {
+  if (auto *SF = dyn_cast<SourceFile *>(MSF)) {
     return validateTBD(SF, IRModule, Opts, diagnoseExtraSymbolsInTBD);
   } else {
     return validateTBD(cast<ModuleDecl *>(MSF), IRModule, Opts,
@@ -2523,18 +2568,23 @@ static bool generateCode(CompilerInstance &Instance, StringRef OutputFilename,
                      Instance.getOutputBackend(), Instance.getStatsReporter());
 }
 
-static bool performCompileStepsPostSILGen(
+/// \param OptRecordStreams The streams of the optimization records, if any:
+/// the record of \p SM, followed by the records of the other LLVM modules in
+/// multi-threaded WMO (SILOptions::AuxOptRecordFiles).
+static bool performCompileStepsPostSILGenImpl(
     CompilerInstance &Instance, std::unique_ptr<SILModule> SM,
     ModuleOrSourceFile MSF, const PrimarySpecificPaths &PSPs, int &ReturnValue,
     FrontendObserver *observer, ArrayRef<const char *> CommandLineArgs,
-    ArrayRef<PrimarySpecificPaths> auxPSPs) {
+    ArrayRef<PrimarySpecificPaths> auxPSPs,
+    ArrayRef<llvm::raw_ostream *> OptRecordStreams) {
 
   auto *Stats = Instance.getASTContext().Stats;
   SWIFT_DEFER {
     if (Stats)
       Stats->flushTracesAndProfiles();
   };
-  FrontendStatsTracer tracer(Stats, "SIL-and-LLVM-processing");
+  FrontendStatsTracer tracer(Stats, "SIL-and-LLVM-processing",
+                             /*IsIncrementalBuildEvent=*/true);
 
   const auto &Invocation = Instance.getInvocation();
   const auto &opts = Invocation.getFrontendOptions();
@@ -2543,7 +2593,7 @@ static bool performCompileStepsPostSILGen(
   const IRGenOptions &IRGenOpts = Invocation.getIRGenOptions();
 
   std::optional<BufferIndirectlyCausingDiagnosticRAII> ricd;
-  if (auto *SF = MSF.dyn_cast<SourceFile *>())
+  if (auto *SF = dyn_cast<SourceFile *>(MSF))
     ricd.emplace(*SF);
 
   if (observer)
@@ -2553,7 +2603,7 @@ static bool performCompileStepsPostSILGen(
   if (Instance.isCancellationRequested())
     return true;
 
-  if (Stats)
+  if (Stats && Stats->isCollectingSubsystem("SILModule"))
     countStatsPostSILGen(*Stats, *SM);
 
   // We've been told to emit SIL after SILGen, so write it now.
@@ -2573,7 +2623,9 @@ static bool performCompileStepsPostSILGen(
     return Context.hadError();
   }
 
-  SM->installSILRemarkStreamer();
+  if (!OptRecordStreams.empty())
+    SM->installSILRemarkStreamer(*OptRecordStreams.front(),
+                                 OptRecordStreams.drop_front());
 
   // This is the action to be used to serialize SILModule.
   // It may be invoked multiple times, but it will perform
@@ -2581,7 +2633,38 @@ static bool performCompileStepsPostSILGen(
   // after high-level optimizations or after all optimizations are
   // done, depending on the compiler setting.
 
+  // In Embedded Swift, the symbols of the module are determined from the SIL
+  // after cross-module optimization.
+  std::optional<std::vector<std::string>> EmbeddedTBDSymbols;
+  auto ComputeEmbeddedTBDSymbols = [&]() {
+    if (!Context.LangOpts.hasFeature(Feature::Embedded))
+      return;
+
+    const bool emitTBD = opts.InputsAndOutputs.hasTBDPath() &&
+                         opts.InputsAndOutputs.isWholeModule();
+    if (!emitTBD && !shouldValidateTBD(Invocation, MSF))
+      return;
+
+    const auto &TBDOpts = Invocation.getTBDGenOptions();
+    if (!emitTBD) {
+      EmbeddedTBDSymbols = writeTBDFileFromSIL(*SM, /*os=*/nullptr, TBDOpts);
+      return;
+    }
+
+    withOutputPath(Instance.getDiags(), Instance.getOutputBackend(),
+                   Invocation.getTBDPathForWholeModule(),
+                   [&](raw_ostream &out) -> bool {
+                     EmbeddedTBDSymbols =
+                         writeTBDFileFromSIL(*SM, &out, TBDOpts);
+                     return false;
+                   });
+  };
+
   auto SerializeSILModuleAction = [&]() {
+    // Serialization happens right after cross-module optimization, which is
+    // when the symbols of an Embedded Swift module are known.
+    ComputeEmbeddedTBDSymbols();
+
     const SupplementaryOutputPaths &outs = PSPs.SupplementaryOutputs;
     if (outs.ModuleOutputPath.empty())
       return;
@@ -2794,7 +2877,8 @@ static bool performCompileStepsPostSILGen(
   if (!IRModule)
     return Instance.getDiags().hadAnyError();
 
-  if (validateTBDIfNeeded(Invocation, MSF, *IRModule.getModule()))
+  if (validateTBDIfNeeded(Invocation, MSF, *IRModule.getModule(),
+                          EmbeddedTBDSymbols))
     return true;
 
   if (IRGenOpts.UseSingleModuleLLVMEmission) {
@@ -2806,6 +2890,60 @@ static bool performCompileStepsPostSILGen(
 
   return generateCode(Instance, OutputFilename, IRModule.getModule(),
                       HashGlobal);
+}
+
+/// Runs the compilation steps after SILGen, writing the optimization records
+/// requested by the options of \p SM.
+///
+/// The SIL optimizer, IRGen and LLVM write to the records until the remarks
+/// are finalized at the end of these steps, so the records are opened before
+/// and closed after them. They are only kept if the steps succeed.
+static bool performCompileStepsPostSILGen(
+    CompilerInstance &Instance, std::unique_ptr<SILModule> SM,
+    ModuleOrSourceFile MSF, const PrimarySpecificPaths &PSPs, int &ReturnValue,
+    FrontendObserver *observer, ArrayRef<const char *> CommandLineArgs,
+    ArrayRef<PrimarySpecificPaths> auxPSPs) {
+  auto &Diags = Instance.getDiags();
+  const auto &SILOpts = SM->getOptions();
+
+  // Open the records through the output backend, so that compilation caching
+  // stores and replays them like the other outputs.
+  SmallVector<llvm::vfs::OutputFile, 1> OptRecords;
+  SmallVector<llvm::raw_ostream *, 1> OptRecordStreams;
+  if (!SILOpts.OptRecordFile.empty()) {
+    SmallVector<StringRef, 1> Paths = {SILOpts.OptRecordFile};
+    Paths.append(SILOpts.AuxOptRecordFiles.begin(),
+                 SILOpts.AuxOptRecordFiles.end());
+    for (StringRef Path : Paths) {
+      auto File = Instance.getOutputBackend().createFile(Path);
+      if (!File) {
+        Diags.diagnose(SourceLoc(), diag::cannot_open_file, Path,
+                       toString(File.takeError()));
+        return true;
+      }
+      OptRecords.push_back(std::move(*File));
+    }
+    for (auto &File : OptRecords)
+      OptRecordStreams.push_back(&File.getOS());
+  }
+
+  bool HadError = performCompileStepsPostSILGenImpl(
+      Instance, std::move(SM), MSF, PSPs, ReturnValue, observer,
+      CommandLineArgs, auxPSPs, OptRecordStreams);
+
+  // The remarks are finalized now, so close the records.
+  for (auto &File : OptRecords) {
+    if (HadError) {
+      consumeError(File.discard());
+      continue;
+    }
+    if (auto Err = File.keep()) {
+      Diags.diagnose(SourceLoc(), diag::error_closing_output, File.getPath(),
+                     toString(std::move(Err)));
+      HadError = true;
+    }
+  }
+  return HadError;
 }
 
 static void emitIndexDataForSourceFile(SourceFile *PrimarySourceFile,

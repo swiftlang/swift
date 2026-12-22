@@ -64,6 +64,86 @@ SILDebugLocation SILGenBuilder::getSILDebugLocation(SILLocation Loc,
 //                             SILValue APIs
 //===----------------------------------------------------------------------===//
 
+/// When the frontend generates synthesized conformances it generates a
+/// fully-typechecked AST without source locations. This means that the
+/// ASTScope-based mechanism to generate SILDebugScopes doesn't work, which
+/// means we can't disambiguate local variables in different lexical
+/// scopes. To avoid a verification error later in the pipeline, drop all
+/// variables without a proper source location. \p Var.Loc must be set.
+static bool shouldDropVariable(const SILDebugVariable &Var) {
+  ASSERT(Var.Loc && "the variable location must be set");
+  return !Var.ArgNo && Var.Loc->isSynthesizedAST();
+}
+
+/// Substitute anonymous function arguments with "_$ArgNo", or return nullopt
+/// if the variable is dropped. \p Var.Loc must be set. \p Name provides the
+/// storage for the new name and must outlive the returned variable.
+static std::optional<SILDebugVariable>
+substituteAnonymousArgs(llvm::SmallString<4> &Name,
+                        std::optional<SILDebugVariable> Var) {
+  if (!Var)
+    return Var;
+  if (shouldDropVariable(*Var))
+    return {};
+  if (!Var->ArgNo || !Var->Name.empty())
+    return Var;
+
+  auto *VD = Var->getDecl();
+  if (VD && !VD->getName().empty())
+    return Var;
+
+  llvm::raw_svector_ostream(Name) << '_' << (Var->ArgNo - 1);
+  Var->Name = Name;
+  return Var;
+}
+
+DebugValueInst *SILGenBuilder::emitDebugDescription(SILLocation Loc,
+                                                    SILValue src,
+                                                    SILDebugVariable Var) {
+  // Don't apply location overrides on variables.
+  if (!Var.Loc)
+    Var.Loc = Loc.strippedForDebugVariable();
+  if (shouldDropVariable(Var))
+    return nullptr;
+
+  if (src->getType().isAddress()) {
+    Var.DIExpr.prependElements(
+        {SILDIExprElement::createOperator(SILDIExprOperator::Dereference)});
+  }
+  llvm::SmallString<4> Name;
+  return createDebugValue(Loc, src, *substituteAnonymousArgs(Name, Var));
+}
+
+AllocStackInst *SILGenBuilder::createAllocStack(
+    SILLocation Loc, SILType elementType, std::optional<SILDebugVariable> Var,
+    HasDynamicLifetime_t dynamic, IsLexical_t isLexical,
+    IsFromVarDecl_t isFromVarDecl, UsesMoveableValueDebugInfo_t wasMoved) {
+  // Don't apply location overrides on variables.
+  if (Var && !Var->Loc)
+    Var->Loc = Loc.strippedForDebugVariable();
+  llvm::SmallString<4> Name;
+  std::optional<SILDebugVariable> SubstitutedVar =
+      substituteAnonymousArgs(Name, Var);
+  return SILBuilder::createAllocStack(Loc, elementType, SubstitutedVar, dynamic,
+                                      isLexical, isFromVarDecl, wasMoved);
+}
+
+AllocBoxInst *SILGenBuilder::createAllocBox(
+    SILLocation Loc, CanSILBoxType BoxType, std::optional<SILDebugVariable> Var,
+    HasDynamicLifetime_t hasDynamicLifetime, bool reflection,
+    UsesMoveableValueDebugInfo_t usesMoveableValueDebugInfo,
+    HasPointerEscape_t hasPointerEscape, bool inferredImmutable) {
+  // Don't apply location overrides on variables.
+  if (Var && !Var->Loc)
+    Var->Loc = Loc.strippedForDebugVariable();
+  llvm::SmallString<4> Name;
+  std::optional<SILDebugVariable> SubstitutedVar =
+      substituteAnonymousArgs(Name, Var);
+  return SILBuilder::createAllocBox(
+      Loc, BoxType, SubstitutedVar, hasDynamicLifetime, reflection,
+      usesMoveableValueDebugInfo, hasPointerEscape, inferredImmutable);
+}
+
 PartialApplyInst *SILGenBuilder::createPartialApply(
     SILLocation Loc, SILValue Fn, SubstitutionMap Subs, ArrayRef<SILValue> Args,
     ParameterConvention CalleeConvention,
@@ -716,12 +796,10 @@ ManagedValue SILGenBuilder::createEnum(SILLocation loc, ManagedValue payload,
 }
 
 ManagedValue SILGenBuilder::createUnconditionalCheckedCast(
-    SILLocation loc, CheckedCastInstOptions options,
-    ManagedValue op, SILType destLoweredTy, CanType destFormalTy) {
-  SILValue result =
-      createUnconditionalCheckedCast(loc, options,
-                                     op.forward(SGF),
-                                     destLoweredTy, destFormalTy);
+    SILLocation loc, CheckedCastInstOptions options, ManagedValue op,
+    CanType srcFormalTy, SILType destLoweredTy, CanType destFormalTy) {
+  SILValue result = createUnconditionalCheckedCast(
+      loc, options, op.forward(SGF), srcFormalTy, destLoweredTy, destFormalTy);
   return SGF.emitManagedRValueWithCleanup(result);
 }
 

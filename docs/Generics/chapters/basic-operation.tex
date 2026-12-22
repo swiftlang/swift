@@ -10,7 +10,7 @@
 
 We use the proper noun \IndexDefinition{requirement machine}``the Requirement Machine'' to mean the compiler component responsible for this reasoning, while \index{requirement machine}\emph{a} requirement machine---a common noun---is an \emph{instance} of a data structure containing those rewrite rules that describe a specific generic signature or protocol.
 
-In this chapter, we will gain a high-level overview of how requirement machines operate, without saying anything about what goes on inside. Understanding their inner workings will take two more chapters. \ChapRef{chap:monoids} introduces the theory of finitely-presented monoids and string rewriting, and \ChapRef{chap:symbols terms rules} details the translation of requirements into rewrite rules.
+In this chapter, we will gain a high-level overview of how requirement machines operate, without saying anything about what' inside. Understanding the inner workings of a requirement machine will take two more chapters. \ChapRef{chap:monoids} introduces the theory of finitely presented monoids and string rewriting, and \ChapRef{chap:symbols terms rules} details the translation of requirements into rewrite rules.
 
 \smallskip
 
@@ -135,7 +135,7 @@ For this optimization to work, the requirements as the user wrote them must gene
 \begin{enumerate}
 \item Minimization always outputs a list of \index{well-formed requirement}well-formed requirements, meaning they only refer to valid type parameters (\SecRef{generic signature validity}). If any of the user-written requirements are not well-formed, we drop them, so we output a list of minimal requirements that generates a different theory.
 
-\item When two requirements are in \index{conflicting requirement}conflict such that both cannot be simultaneously satisfied (\DefRef{conflicting req def}), we sometimes drop one or the other. A new query machine will, again, not include the conflicting requirements.
+\item When two requirements are in \index{conflicting requirement}conflict such that both cannot be simultaneously satisfied, we sometimes drop one or the other. We will discuss this in \SecRef{sec:concrete types}. A new query machine will, again, not consider any such dropped requirements.
 
 \item As we will see in \SecRef{sec:word problem}, completion may fail if the user-written requirements are too complex to reason about. In this case the minimization machine outputs an empty list of minimal requirements.
 
@@ -456,12 +456,12 @@ As input, takes a vertex $v$, and a callback to output the successor vertices of
 \item Otherwise, $\Number{w}<\Number{v}$, so we have a frond or cross-link. If $\OnStack{w}$ is true, set $\Lowlink{v}\leftarrow\min(\Lowlink{v},\Number{w})$.
 \end{enumerate}
 \item (Not root?) If $\Lowlink{v}\neq\Number{v}$, return.
-\item (Root) Assign the next unused component ID to $v$, and add $v$ to this component ID.
-\item (Add vertex) Pop a vertex $v'$ from the stack (which must be non-empty at this point) and clear $\OnStack{v'}$. Add $v'$ to the component of $v$, and associate the component ID with $v'$.
-\item (Repeat) If the stack is not empty, go back to Step~7. Otherwise, return.
+\item (Root) Create a new component with the next unused component ID, and add $v$ to this component.
+\item (Pop) Pop a vertex $v'$ from the stack (which must be non-empty at this point) and clear $\OnStack{v'}$.
+\item (Record) If $v' \neq v$, add $v'$ to the component of $v$, and go back to Step~7. Otherwise, the component of $v$ is now complete. Return.
 \end{enumerate}
 \end{algorithm}
-After the outermost recursive call returns, the stack will always be empty. Note that while this algorithm is recursive, it is not re-entrant; in particular, the act of getting the successors of a vertex must not trigger the computation of the same strongly connected components. This is enforced in Step~2. In our case, this can happen because getting the successors of a protocol performs type resolution; in practice this should be extremely difficult to hit, so for simplicity we report a fatal error and exit the compiler instead of attempting to recover.
+After the outermost recursive call returns, the stack will always be empty. Note that while this algorithm is recursive, it is not re-entrant; in particular, the act of getting the successors of a vertex must not trigger the computation of the same strongly connected components. This is enforced in Step~2. In our case, this can happen because getting the successors of a protocol performs \index{type resolution!cycle}type resolution; in practice this should be extremely difficult to hit, so for simplicity we report a fatal error and exit the compiler instead of attempting to recover.
 
 \paragraph{Protocol components.} We maintain two tables in the \index{rewrite context}rewrite context:
 \begin{enumerate}
@@ -521,8 +521,7 @@ More generally, the argument to this \index{frontend flag}flag is a comma-separa
 \item \texttt{add}, \texttt{completion}: \ChapRef{chap:completion}.
 \item \texttt{property-map}: \ChapRef{chap:property map}.
 \item \texttt{concrete-unification}, \texttt{conflicting-rules}: \SecRef{sec:concrete types}
-\item \texttt{concretize-nested-types},\\
-\texttt{conditional-requirements}: \SecRef{sec:concrete conformances}.
+\item \texttt{concretize-nested-types}: \SecRef{sec:rqm type witnesses}.
 \item \texttt{concrete-contraction}: \SecRef{sec:concrete contraction}.
 \item \texttt{homotopy-reduction}, \texttt{homotopy-reduction-detail},\\
 \texttt{propagate-requirement-ids}: \ChapRef{chap:minimization}.
@@ -547,7 +546,7 @@ Key source files:
 \begin{itemize}
 \item \SourceFile{lib/AST/RequirementMachine/}
 \end{itemize}
-The Requirement Machine implementation is private to \texttt{lib/AST/}. The remainder of the compiler interacts with it indirectly, through the generic signature query methods on \texttt{GenericSignature} (\SecRef{src:generic signatures}) and the various requests for building new generic signatures (\SecRef{src:building generic signatures}).
+The Requirement Machine implementation is private to \texttt{lib/AST/}. The remainder of the compiler interacts with it indirectly, through generic signature queries (\SecRef{src:generic signatures}) and the various requests for building new generic signatures (\SecRef{src:building generic signatures}).
 
 \subsection*{The Rewrite Context}
 
@@ -572,12 +571,16 @@ A \IndexSource{rewrite context}singleton object to manage requirement machines, 
 \IndexSource{protocol dependency graph}
 \item \texttt{getProtocolComponentImpl()} is a private helper which returns the \IndexSource{protocol component}protocol component containing the given protocol.
 \item \texttt{getProtocolComponentRec()} implements \IndexSource{Tarjan's algorithm}Tarjan's algorithm (\AlgRef{tarjan}) for computing the \IndexSource{strongly connected component}strongly connected components of the protocol dependency graph.
+\end{itemize}
+These two methods are used to \index{request cycle}break cycles in \index{associated type inference!request cycle}associated type inference, since otherwise re-entrant construction triggers an assertion in the compiler:
+\begin{itemize}
 \item \texttt{isRecursivelyConstructingRequirementMachine(CanGenericSignature)}\\
 returns true if we are currently constructing a query machine for this generic signature.
 \item \texttt{isRecursivelyConstructingRequirementMachine(ProtocolDecl *)}\\
 returns true if we are currently constructing a protocol machine for the given protocol's component.
-
-These two methods are used to \index{request cycle}break cycles in \index{associated type inference!request cycle}associated type inference, since otherwise re-entrant construction triggers an assertion in the compiler.
+\end{itemize}
+These two methods install a minimization machine, to avoid rebuilding a query machine for a generic signature that was previously constructed from user-written requirements:
+\begin{itemize}
 \item
 \verb|installRequirementMachine(CanGenericSignature,|\\
 \verb|                          std::unique_ptr<RequirementMachine>)|\\
@@ -593,7 +596,7 @@ See also \SecRef{src:generic signatures}.
 \begin{itemize}
 \item \texttt{getRequirementMachine()} returns the query machine for this \IndexSource{generic signature!requirement machine}generic signature, by asking the rewrite context to produce one and then \index{memoization}caching the result in an instance variable of the \texttt{GenericSignatureImpl} instance itself.
 
-This method is used by the implementation of \IndexSource{generic signature query}generic signature queries; apart from that, there should be no reason to reach inside the requirement machine instance from elsewhere in the compiler.
+This method is used by the implementation of \IndexSource{generic signature query}generic signature queries; apart from that, query machines are not accessed from elsewhere in the compiler.
 \end{itemize}
 
 \IndexSource{protocol dependencies request}
@@ -608,12 +611,18 @@ See also \SecRef{src:declarations}.
 
 \IndexSource{requirement machine}
 \apiref{rewriting::RequirementMachine}{class}
-A list of rewrite rules and a property map. See also \SecRef{src:symbols terms rules} and \SecRef{src:property map}. Entry points for initializing a requirement machine, called by the rewrite context and various requests:
+A list of rewrite rules and a property map. See also \SecRef{src:symbols terms rules} and \SecRef{src:property map}.
+
+Various entry points initialize a requirement machine. These are called by the rewrite context and various requests:
 \begin{itemize}
 \item \texttt{initWithGenericSignature()} initializes a new \IndexSource{query machine}query machine from the requirements of an existing generic signature.
 \item \texttt{initWithWrittenRequirements()} initializes a new \IndexSource{minimization machine}minimization machine from user-written requirements when building a new generic signature.
 \item \texttt{initWithProtocolSignatureRequirements()} initializes a new \IndexSource{protocol machine}protocol machine from the \IndexSource{requirement signature}requirement signature of each protocol of a protocol component.
 \item \texttt{initWithProtocolWrittenRequirements()} initializes a new \IndexSource{protocol minimization machine}protocol minimization machine from the user-written requirements in each protocol of a protocol component.
+\end{itemize}
+The above then call the following:
+\begin{itemize}
+\item \texttt{performCompletion()}, which repeatedly invokes the Knuth-Bendix completion algorithm (\texttt{performKnuthBendix()}, or \AlgRef{alg:knuthbendix}) followed by property map construction (\texttt{buildPropertyMap()}, or \AlgRef{alg:build property map}), until fixed point.
 \end{itemize}
 Taking a requirement machine apart:
 \begin{itemize}
@@ -623,7 +632,7 @@ Taking a requirement machine apart:
 Miscellaneous:
 \begin{itemize}
 \item \texttt{verify()} checks various invariants after construction.
-\item \texttt{dump()} dumps the \texttt{RewriteSystem} and \texttt{PropertyMap}.
+\item \texttt{dump()} prints all rewrite rules in the \texttt{RewriteSystem}, together with the contents of the \texttt{PropertyMap}.
 \end{itemize}
 
 \subsection*{Requests}
@@ -632,23 +641,24 @@ Key source files:
 \begin{itemize}
 \item \SourceFile{lib/AST/RequirementMachine/RequirementMachineRequests.cpp}
 \end{itemize}
-
-The evaluation functions for the below requests are implemented in the Requirement Machine.
+The evaluation functions for various request evaluator requests are implemented in the Requirement Machine. These requests were discussed in \SecRef{src:generic signatures}. Recall the following:
+\begin{itemize}
+\item \texttt{GenericContext::getGenericSignature()} evaluates the\\ \texttt{InferredGenericSignatureRequest}.
+\item \texttt{swift::buildGenericSignature()} evaluates the\\ \texttt{AbstractGenericSignatureRequest}.
+\item \texttt{ProtocolDecl::getRequirementSignature()} evaluates the\\ \texttt{RequirementSignatureRequest}.
+\end{itemize}
 
 \IndexSource{inferred generic signature request}
 \apiref{InferredGenericSignatureRequest::evaluate}{method}
 Evaluation function for building a new generic signature from requirements written in source. Constructs a minimization machine.
 
-This ultimately implements the \texttt{GenericContext::getGenericSignature()} method; see \SecRef{src:generic signatures}.
-
 \IndexSource{abstract generic signature request}
 \apiref{AbstractGenericSignatureRequest::evaluate}{method}
-Evaluation function for building a new generic signature from a list of generic parameters and requirements. Constructs a minimization machine. This ultimately implements the \texttt{buildGenericSignature()} function; see \SecRef{src:building generic signatures}.
+Evaluation function for building a new generic signature from a list of generic parameters and requirements. Constructs a minimization machine.
 
 \IndexSource{requirement signature request}
 \apiref{RequirementSignatureRequest::evaluate}{method}
 Evaluation function for obtaining the requirement signature of a protocol. This either deserializes the requirement signature, or constructs a protocol minimization machine from user-written requirements and uses it to build a new requirement signature.
-This ultimately implements the \texttt{ProtocolDecl::getRequirementSignature()} method; see \SecRef{src:generic signatures}.
 
 \subsection*{Debugging}
 

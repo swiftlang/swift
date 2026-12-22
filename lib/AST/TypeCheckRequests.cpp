@@ -43,7 +43,7 @@ namespace swift {
 void swift::simple_display(
     llvm::raw_ostream &out,
     const llvm::PointerUnion<const TypeDecl *, const ExtensionDecl *> &value) {
-  if (auto type = value.dyn_cast<const TypeDecl *>()) {
+  if (auto type = dyn_cast<const TypeDecl *>(value)) {
     type->dumpRef(out);
     return;
   }
@@ -55,7 +55,7 @@ void swift::simple_display(
 void swift::simple_display(
     llvm::raw_ostream &out,
     const llvm::PointerUnion<ValueDecl *, ExtensionDecl *> &declOrExtension) {
-  if (auto *value = declOrExtension.dyn_cast<ValueDecl *>()) {
+  if (auto *value = dyn_cast<ValueDecl *>(declOrExtension)) {
     simple_display(out, value);
     return;
   }
@@ -130,7 +130,7 @@ const InheritedEntry &InheritedTypeRequest::getInheritedEntry() const {
 
 ASTContext &InheritedTypeRequest::getASTContext() const {
   auto declUnion = std::get<0>(getStorage());
-  if (auto *td = declUnion.dyn_cast<const TypeDecl *>()) {
+  if (auto *td = dyn_cast<const TypeDecl *>(declUnion)) {
     return td->getASTContext();
   }
   return cast<const ExtensionDecl *>(declUnion)->getASTContext();
@@ -478,13 +478,14 @@ WhereClauseOwner::WhereClauseOwner(AssociatedTypeDecl *atd)
       source(atd->getTrailingWhereClause()) {}
 
 SourceLoc WhereClauseOwner::getLoc() const {
-  if (auto genericParams = source.dyn_cast<GenericParamList *>()) {
+  if (auto genericParams = dyn_cast_if_present<GenericParamList *>(source)) {
     return genericParams->getWhereLoc();
-  } else if (auto attr = source.dyn_cast<AbstractSpecializeAttr *>()) {
+  } else if (auto attr =
+                 dyn_cast_if_present<AbstractSpecializeAttr *>(source)) {
     return attr->getLocation();
-  } else if (auto attr = source.dyn_cast<DifferentiableAttr *>()) {
+  } else if (auto attr = dyn_cast_if_present<DifferentiableAttr *>(source)) {
     return attr->getLocation();
-  } else if (auto where = source.dyn_cast<TrailingWhereClause *>()) {
+  } else if (auto where = dyn_cast_if_present<TrailingWhereClause *>(source)) {
     return where->getWhereLoc();
   }
 
@@ -495,7 +496,8 @@ void swift::simple_display(llvm::raw_ostream &out,
                            const WhereClauseOwner &owner) {
   if (isa<TrailingWhereClause *>(owner.source)) {
     simple_display(out, owner.dc->getAsDecl());
-  } else if (auto attr = owner.source.dyn_cast<AbstractSpecializeAttr *>()) {
+  } else if (auto attr =
+                 dyn_cast_if_present<AbstractSpecializeAttr *>(owner.source)) {
     if (attr->isPublic())
       out << "@specialized";
     else
@@ -521,12 +523,12 @@ void RequirementRequest::noteCycleStep(DiagnosticEngine &diags) const {
 }
 
 MutableArrayRef<RequirementRepr> WhereClauseOwner::getRequirements() const {
-  if (const auto genericParams = source.dyn_cast<GenericParamList *>()) {
+  if (const auto genericParams = dyn_cast<GenericParamList *>(source)) {
     return genericParams->getRequirements();
-  } else if (const auto attr = source.dyn_cast<AbstractSpecializeAttr *>()) {
+  } else if (const auto attr = dyn_cast<AbstractSpecializeAttr *>(source)) {
     if (auto whereClause = attr->getTrailingWhereClause())
       return whereClause->getRequirements();
-  } else if (const auto attr = source.dyn_cast<DifferentiableAttr *>()) {
+  } else if (const auto attr = dyn_cast<DifferentiableAttr *>(source)) {
     if (auto whereClause = attr->getWhereClause())
       return whereClause->getRequirements();
   } else if (const auto whereClause = cast<TrailingWhereClause *>(source)) {
@@ -1604,7 +1606,7 @@ std::optional<Expr *> CallerSideDefaultArgExprRequest::getCachedResult() const {
   auto storage = defaultExpr->ContextOrCallerSideExpr;
   assert(!storage.isNull());
 
-  if (auto *expr = storage.dyn_cast<Expr *>())
+  if (auto *expr = dyn_cast<Expr *>(storage))
     return expr;
 
   return std::nullopt;
@@ -2304,7 +2306,7 @@ void IsolationSource::printForDiagnostics(
     break;
   }
 
-  auto *decl = inferenceSource.dyn_cast<Decl *>();
+  auto *decl = dyn_cast<Decl *>(inferenceSource);
   os << Decl::getDescriptiveKindName(decl->getDescriptiveKind());
   if (auto *vd = dyn_cast<ValueDecl>(decl)) {
     os << " " << openingQuotationMark;
@@ -2347,7 +2349,7 @@ GlobalActorAttributeRequest::getCachedResult() const {
   auto storage = getStorage();
   auto subject = std::get<0>(storage);
 
-  if (auto decl = subject.dyn_cast<Decl *>()) {
+  if (auto decl = dyn_cast<Decl *>(subject)) {
     if (decl->hasNoGlobalActorAttribute())
       return std::optional(std::optional<CustomAttrNominalPair>());
 
@@ -2366,7 +2368,7 @@ GlobalActorAttributeRequest::cacheResult(std::optional<CustomAttrNominalPair> va
   auto storage = getStorage();
   auto subject = std::get<0>(storage);
 
-  if (auto decl = subject.dyn_cast<Decl *>()) {
+  if (auto decl = dyn_cast<Decl *>(subject)) {
     if (!value) {
       decl->setHasNoGlobalActorAttribute();
       return;
@@ -2389,9 +2391,9 @@ GlobalActorAttributeRequest::cacheResult(std::optional<CustomAttrNominalPair> va
 //----------------------------------------------------------------------------//
 
 DeclNameRef UnresolvedMacroReference::getMacroName() const {
-  if (auto *expansion = pointer.dyn_cast<FreestandingMacroExpansion *>())
+  if (auto *expansion = dyn_cast<FreestandingMacroExpansion *>(pointer))
     return expansion->getMacroName();
-  if (auto *attr = pointer.dyn_cast<CustomAttr *>()) {
+  if (auto *attr = dyn_cast<CustomAttr *>(pointer)) {
     auto [_, macro] = attr->destructureMacroRef();
     if (!macro)
       return DeclNameRef();
@@ -2401,17 +2403,17 @@ DeclNameRef UnresolvedMacroReference::getMacroName() const {
 }
 
 SourceLoc UnresolvedMacroReference::getSigilLoc() const {
-  if (auto *expansion = pointer.dyn_cast<FreestandingMacroExpansion *>())
+  if (auto *expansion = dyn_cast<FreestandingMacroExpansion *>(pointer))
     return expansion->getPoundLoc();
-  if (auto *attr = pointer.dyn_cast<CustomAttr *>())
+  if (auto *attr = dyn_cast<CustomAttr *>(pointer))
     return attr->getRangeWithAt().Start;
   llvm_unreachable("Unhandled case");
 }
 
 DeclNameRef UnresolvedMacroReference::getModuleName() const {
-  if (auto *expansion = pointer.dyn_cast<FreestandingMacroExpansion *>())
+  if (auto *expansion = dyn_cast<FreestandingMacroExpansion *>(pointer))
     return expansion->getModuleName();
-  if (auto *attr = pointer.dyn_cast<CustomAttr *>()) {
+  if (auto *attr = dyn_cast<CustomAttr *>(pointer)) {
     auto [module, _] = attr->destructureMacroRef();
     if (!module)
       return DeclNameRef();
@@ -2421,9 +2423,9 @@ DeclNameRef UnresolvedMacroReference::getModuleName() const {
 }
 
 DeclNameLoc UnresolvedMacroReference::getModuleNameLoc() const {
-  if (auto *expansion = pointer.dyn_cast<FreestandingMacroExpansion *>())
+  if (auto *expansion = dyn_cast<FreestandingMacroExpansion *>(pointer))
     return expansion->getModuleNameLoc();
-  if (auto *attr = pointer.dyn_cast<CustomAttr *>()) {
+  if (auto *attr = dyn_cast<CustomAttr *>(pointer)) {
     auto [module, _] = attr->destructureMacroRef();
     if (!module)
       return DeclNameLoc();
@@ -2433,9 +2435,9 @@ DeclNameLoc UnresolvedMacroReference::getModuleNameLoc() const {
 }
 
 DeclNameLoc UnresolvedMacroReference::getMacroNameLoc() const {
-  if (auto *expansion = pointer.dyn_cast<FreestandingMacroExpansion *>())
+  if (auto *expansion = dyn_cast<FreestandingMacroExpansion *>(pointer))
     return expansion->getMacroNameLoc();
-  if (auto *attr = pointer.dyn_cast<CustomAttr *>()) {
+  if (auto *attr = dyn_cast<CustomAttr *>(pointer)) {
     auto [_, macro] = attr->destructureMacroRef();
     if (!macro)
       return DeclNameLoc();
@@ -2445,10 +2447,10 @@ DeclNameLoc UnresolvedMacroReference::getMacroNameLoc() const {
 }
 
 SourceRange UnresolvedMacroReference::getGenericArgsRange() const {
-  if (auto *expansion = pointer.dyn_cast<FreestandingMacroExpansion *>())
+  if (auto *expansion = dyn_cast<FreestandingMacroExpansion *>(pointer))
     return expansion->getGenericArgsRange();
 
-  if (auto *attr = pointer.dyn_cast<CustomAttr *>()) {
+  if (auto *attr = dyn_cast<CustomAttr *>(pointer)) {
     auto [_, macro] = attr->destructureMacroRef();
     if (!macro)
       return SourceRange();
@@ -2460,10 +2462,10 @@ SourceRange UnresolvedMacroReference::getGenericArgsRange() const {
 }
 
 ArrayRef<TypeRepr *> UnresolvedMacroReference::getGenericArgs() const {
-  if (auto *expansion = pointer.dyn_cast<FreestandingMacroExpansion *>())
+  if (auto *expansion = dyn_cast<FreestandingMacroExpansion *>(pointer))
     return expansion->getGenericArgs();
 
-  if (auto *attr = pointer.dyn_cast<CustomAttr *>()) {
+  if (auto *attr = dyn_cast<CustomAttr *>(pointer)) {
     auto [_, macro] = attr->destructureMacroRef();
     if (!macro)
       return {};
@@ -2475,17 +2477,17 @@ ArrayRef<TypeRepr *> UnresolvedMacroReference::getGenericArgs() const {
 }
 
 ArgumentList *UnresolvedMacroReference::getArgs() const {
-  if (auto *expansion = pointer.dyn_cast<FreestandingMacroExpansion *>())
+  if (auto *expansion = dyn_cast<FreestandingMacroExpansion *>(pointer))
     return expansion->getArgs();
-  if (auto *attr = pointer.dyn_cast<CustomAttr *>())
+  if (auto *attr = dyn_cast<CustomAttr *>(pointer))
     return attr->getArgs();
   llvm_unreachable("Unhandled case");
 }
 
 DeclContext *UnresolvedMacroReference::getDeclContext() const {
-  if (auto *expansion = pointer.dyn_cast<FreestandingMacroExpansion *>())
+  if (auto *expansion = dyn_cast<FreestandingMacroExpansion *>(pointer))
     return expansion->getDeclContext();
-  if (auto *attr = pointer.dyn_cast<CustomAttr *>())
+  if (auto *attr = dyn_cast<CustomAttr *>(pointer))
     return attr->getOwner().getDeclContext();
   llvm_unreachable("Unhandled case");
 }
@@ -2870,7 +2872,7 @@ std::optional<StringRef> SectionForDeclRequest::evaluate(
     Evaluator &evaluator,
     llvm::PointerUnion<const Decl *, const AbstractClosureExpr *>
         declOrClosure) const {
-  if (auto closure = declOrClosure.dyn_cast<const AbstractClosureExpr *>()) {
+  if (auto closure = dyn_cast<const AbstractClosureExpr *>(declOrClosure)) {
     // An explicit '@section' on the closure wins.
     if (auto explicitClosure = dyn_cast<ClosureExpr>(closure)) {
       if (auto attr = explicitClosure->getAttrs().getAttribute<SectionAttr>())
@@ -3179,4 +3181,26 @@ void DesugarForEachStmtRequest::cacheResult(BraceStmt *stmt) const {
   auto *fes = std::get<0>(getStorage());
   fes->desugaredStmtAndComputed.setInt(true);
   fes->setDesugaredStmt(stmt);
+}
+
+//----------------------------------------------------------------------------//
+// NominalScopeSignatureRequest computation.
+//----------------------------------------------------------------------------//
+
+std::optional<ScopeSignature>
+NominalScopeSignatureRequest::getCachedResult() const {
+  auto *decl = std::get<0>(getStorage());
+  if (decl->hasNoScopeParams())
+    return ScopeSignature();
+  return decl->getASTContext().evaluator.getCachedNonEmptyOutput(*this);
+}
+
+void NominalScopeSignatureRequest::cacheResult(ScopeSignature signature) const {
+  auto *decl = std::get<0>(getStorage());
+  if (signature.empty()) {
+    decl->setHasNoScopeParams();
+    return;
+  }
+  decl->getASTContext().evaluator.cacheNonEmptyOutput(*this,
+                                                      std::move(signature));
 }

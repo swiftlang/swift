@@ -416,6 +416,18 @@ public:
   static bool isAnyPassDisabled();
   static bool disablePassesForFunction(SILFunction *function);
 
+  /// Returns the pass number of the currently running pass, or -1 if no pass
+  /// is running.
+  ///
+  /// This is intended to be called from a crash handler. The returned number
+  /// can be passed to `-sil-print-before=<n>` to print the SIL before the
+  /// crashing pass.
+  static int getRunningPassNumber();
+
+  /// Returns true if the currently running pass (see `getRunningPassNumber`)
+  /// is a module pass.
+  static bool isRunningModulePass();
+
   /// Runs the verification which is implemented in the SwiftCompilerSources
   /// (Verification.swift). This includes ownership verification, i.e. checking
   /// that all values with ownership have a linear lifetime.

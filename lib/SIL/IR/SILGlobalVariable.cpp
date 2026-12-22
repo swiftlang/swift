@@ -44,10 +44,12 @@ SILGlobalVariable *SILGlobalVariable::create(SILModule &M, SILLinkage linkage,
 }
 
 ModuleDecl *SILGlobalVariable::getParentModule() const {
-  if (auto parentModule = DeclCtxOrParentModule.dyn_cast<ModuleDecl *>())
+  if (auto parentModule =
+          dyn_cast_if_present<ModuleDecl *>(DeclCtxOrParentModule))
     return parentModule;
 
-  if (auto declContext = DeclCtxOrParentModule.dyn_cast<DeclContext *>())
+  if (auto declContext =
+          dyn_cast_if_present<DeclContext *>(DeclCtxOrParentModule))
     return declContext->getParentModule();
 
   return getModule().getSwiftModule();
@@ -57,7 +59,8 @@ DeclContext *SILGlobalVariable::getDeclContext() const {
   if (auto var = getDecl())
     return var->getDeclContext();
 
-  if (auto declContext = DeclCtxOrParentModule.dyn_cast<DeclContext *>())
+  if (auto declContext =
+          dyn_cast_if_present<DeclContext *>(DeclCtxOrParentModule))
     return declContext;
 
   return nullptr;

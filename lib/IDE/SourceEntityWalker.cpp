@@ -1091,11 +1091,11 @@ bool SourceEntityWalker::walk(DeclContext *DC) {
 }
 
 bool SourceEntityWalker::walk(ASTNode N) {
-  if (auto *E = N.dyn_cast<Expr*>())
+  if (auto *E = dyn_cast<Expr *>(N))
     return walk(E);
-  if (auto *S = N.dyn_cast<Stmt*>())
+  if (auto *S = dyn_cast<Stmt *>(N))
     return walk(S);
-  if (auto *D = N.dyn_cast<Decl*>())
+  if (auto *D = dyn_cast<Decl *>(N))
     return walk(D);
 
   llvm_unreachable("unsupported AST node");

@@ -486,7 +486,7 @@ namespace {
 } // end anonymous namespace
 
 static ModuleDecl *getModule(ModuleOrSourceFile DC) {
-  if (auto M = DC.dyn_cast<ModuleDecl *>())
+  if (auto M = dyn_cast<ModuleDecl *>(DC))
     return M;
   return cast<SourceFile *>(DC)->getParentModule();
 }
@@ -889,6 +889,7 @@ void Serializer::writeBlockInfoBlock() {
   BLOCK_RECORD(options_block, PUBLIC_MODULE_NAME);
   BLOCK_RECORD(options_block, SWIFT_INTERFACE_COMPILER_VERSION);
   BLOCK_RECORD(options_block, LIBRARY_LEVEL);
+  BLOCK_RECORD(options_block, ORIGINALLY_DEFINED_IN_MODULE_NAME);
 
   BLOCK(INPUT_BLOCK);
   BLOCK_RECORD(input_block, IMPORTED_MODULE);
@@ -1254,6 +1255,20 @@ void Serializer::writeHeader() {
       options_block::LibraryLevelLayout LibLevel(Out);
       LibLevel.emit(ScratchRecord,
                     unsigned(M->getASTContext().LangOpts.LibraryLevel));
+
+      // Record the modules that decls were originally defined in, so that
+      // clients can find decls by mangled names that use those module names.
+      llvm::SetVector<Identifier> originalModuleNames;
+      if (SF)
+        SF->collectOriginallyDefinedInModuleNames(originalModuleNames);
+      else
+        M->collectOriginallyDefinedInModuleNames(originalModuleNames);
+      if (!originalModuleNames.empty()) {
+        options_block::OriginallyDefinedInModuleNameLayout OriginalModuleName(
+            Out);
+        for (auto name : originalModuleNames)
+          OriginalModuleName.emit(ScratchRecord, name.str());
+      }
 
       if (M->isAggressiveCMOEnabled()) {
         options_block::AggressiveCMOEnabledLayout AggressiveCMOEnabled(Out);
@@ -1804,6 +1819,9 @@ void Serializer::serializeGenericRequirements(
       case LayoutConstraintKind::TrivialOfAtMostSize:
         rawKind = LayoutRequirementKind::TrivialOfAtMostSize;
         break;
+      case LayoutConstraintKind::ObjectReference:
+        rawKind = LayoutRequirementKind::ObjectReference;
+        break;
       case LayoutConstraintKind::Class:
         rawKind = LayoutRequirementKind::Class;
         break;
@@ -2209,9 +2227,14 @@ Serializer::writeASTBlockEntity(ProtocolConformance *conformance) {
     auto typeID = addTypeRef(builtin->getType());
     auto protocolID = addDeclRef(builtin->getProtocol());
 
+    SmallVector<uint64_t, 16> rawData;
+    serializeGenericRequirements(builtin->getConditionalRequirements(),
+                                 rawData);
+
     BuiltinProtocolConformanceLayout::emitRecord(
         Out, ScratchRecord, abbrCode, typeID, protocolID,
-        static_cast<unsigned>(builtin->getBuiltinConformanceKind()));
+        static_cast<unsigned>(builtin->getBuiltinConformanceKind()),
+        rawData);
     break;
   }
 }
@@ -5373,18 +5396,21 @@ public:
     for (Type dependency : collectDependenciesFromType(ty->getCanonicalType()))
       nameComponentsAndDependencies.push_back(S.addTypeRef(dependency));
 
-    // We only serialize the raw values of @objc enums, because they're part
-    // of the ABI. That isn't the case for Swift enums.
+    // We only serialize the raw values of @objc and @c enums, because they're
+    // part of the ABI. That isn't the case for Swift enums.
     auto rawValueKind = EnumElementRawValueKind::None;
     bool isNegative = false, isRawValueImplicit = false;
     StringRef RawValueText;
-    if (elem->getParentEnum()->isObjC()) {
-      // Currently ObjC enums always have integer raw values.
-      rawValueKind = EnumElementRawValueKind::IntegerLiteral;
-      auto ILE = cast<IntegerLiteralExpr>(elem->getRawValueExpr());
-      RawValueText = ILE->getDigitsText();
-      isNegative = ILE->isNegative();
-      isRawValueImplicit = ILE->isImplicit();
+    if (elem->getParentEnum()->isCCompatibleEnum()) {
+      // Valid C-compatible enums always have integer raw values. An invalid
+      // enum, or a @c enum that was loaded from a module interface, may not.
+      if (auto ILE =
+              dyn_cast_or_null<IntegerLiteralExpr>(elem->getRawValueExpr())) {
+        rawValueKind = EnumElementRawValueKind::IntegerLiteral;
+        RawValueText = ILE->getDigitsText();
+        isNegative = ILE->isNegative();
+        isRawValueImplicit = ILE->isImplicit();
+      }
     }
 
     unsigned abbrCode = S.DeclTypeAbbrCodes[EnumElementLayout::Code];
@@ -6553,7 +6579,8 @@ public:
         S.DeclTypeAbbrCodes[ProtocolCompositionTypeLayout::Code];
     ProtocolCompositionTypeLayout::emitRecord(
         S.Out, S.ScratchRecord, abbrCode, composition->hasExplicitAnyObject(),
-        inverseCopyable, inverseEscapable, inverseDeinitable, protocols);
+        composition->hasExplicitAnyReference(), inverseCopyable,
+        inverseEscapable, inverseDeinitable, protocols);
   }
 
   void
@@ -8012,7 +8039,7 @@ SerializerBase::SerializerBase(ArrayRef<unsigned char> signature,
     Out.Emit(byte, 8);
 
   this->M = getModule(DC);
-  this->SF = DC.dyn_cast<SourceFile *>();
+  this->SF = dyn_cast<SourceFile *>(DC);
 }
 
 void Serializer::writeToStream(

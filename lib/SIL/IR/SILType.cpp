@@ -526,8 +526,9 @@ SILType SILType::getFieldType(VarDecl *field, TypeConverter &TC,
       TC.getLoweredRValueType(context, origFieldTy, substFieldTy);
 
   // If this type is not a class type, then we propagate "move only"-ness to the
-  // field. Example:
-  if (!getClassDecl() && isMoveOnlyWrapped())
+  // field. A copyable C++ record can have a noncopyable field, which is
+  // already checked and must not be wrapped.
+  if (!getClassDecl() && isMoveOnlyWrapped() && loweredTy->isCopyable())
     loweredTy = SILMoveOnlyWrappedType::get(loweredTy);
 
   if (isAddress() || getClassDecl() != nullptr) {
@@ -871,8 +872,13 @@ bool SILAddressConventions::isThrownIndirectlyInSIL(SILType type,
 
 bool SILFunctionType::isNoReturnFunction(SILModule &M,
                                          TypeExpansionContext context) const {
+  // A function returning a resilient enum with no cases may return a value of
+  // a case that a future version of the enum's module adds.
   for (unsigned i = 0, e = getNumResults(); i < e; ++i) {
-    if (getResults()[i].getReturnValueType(M, this, context)->isUninhabited())
+    if (getResults()[i]
+            .getReturnValueType(M, this, context)
+            ->isUninhabited(M.getSwiftModule(),
+                            context.getResilienceExpansion()))
       return true;
   }
 

@@ -463,7 +463,9 @@ public:
   }
 
   /// Like getNumDirectSILResults but @out tuples, which are not flattened in
-  /// the return type, are recursively flattened in the count.
+  /// the return type, are recursively flattened in the count, except results of a
+  /// borrow or mutate accessors which are never flattened, so they
+  /// count as one.
   template <bool _ = false>
   unsigned getNumExpandedDirectSILResults(TypeExpansionContext context) const;
 
@@ -652,6 +654,9 @@ unsigned SILFunctionConventions::getNumExpandedDirectSILResults(
     TypeExpansionContext context) const {
   if (silConv.useLoweredAddresses())
     return funcTy->getNumDirectFormalResults();
+  // A borrow or mutate accessor's single result is kept whole, not flattened.
+  if (hasAddressResult() || hasGuaranteedResult())
+    return getNumDirectSILResults();
   unsigned retval = 0;
   // Worklist of elements to flatten or count.
   SmallVector<SILType, 4> flattenedElements;
@@ -734,8 +739,7 @@ SILAddressConventions::getFunctionConventions(CanSILFunctionType funcTy) {
 
 inline bool SILAddressConventions::isTypeIndirectForIndirectParamConvention(
     CanType paramTy, bool loweredAddresses) {
-  return (loweredAddresses || paramTy->isOpenedExistentialWithError() ||
-          paramTy->hasAnyPack());
+  return (loweredAddresses || paramTy->hasAnyPack());
 }
 
 inline bool SILAddressConventions::isIndirectSILParam(SILParameterInfo param,
@@ -772,8 +776,8 @@ inline bool SILAddressConventions::isIndirectSILResult(SILResultInfo result,
                                                       bool loweredAddresses) {
   switch (result.getConvention()) {
   case ResultConvention::Indirect:
-    return (loweredAddresses ||
-            result.getInterfaceType()->isOpenedExistentialWithError());
+    // Without lowered addresses, an indirect result is a direct value.
+    return loweredAddresses;
   case ResultConvention::Pack:
     return true;
   case ResultConvention::Owned:

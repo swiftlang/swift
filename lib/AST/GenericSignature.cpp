@@ -385,7 +385,8 @@ GenericSignatureImpl::getLocalRequirements(Type depType) const {
 
 ASTContext &GenericSignatureImpl::getASTContext() const {
   // Canonical signatures store the ASTContext directly.
-  if (auto ctx = CanonicalSignatureOrASTContext.dyn_cast<ASTContext *>())
+  if (auto ctx =
+          dyn_cast_if_present<ASTContext *>(CanonicalSignatureOrASTContext))
     return *ctx;
 
   // For everything else, just get it from the generic parameter.
@@ -821,8 +822,13 @@ Type GenericSignatureImpl::getUpperBound(Type type,
     types.push_back(baseType);
   }
 
+  // ProtocolCompositionType::get() drops '& _AnyReference' if it's redundant.
+  auto layout = getLayoutConstraint(type);
+  bool hasExplicitAnyReference = layout && layout->isObjectReference();
+
   return ProtocolCompositionType::get(ctx, types, inverses,
-                                      hasExplicitAnyObject);
+                                      hasExplicitAnyObject,
+                                      hasExplicitAnyReference);
 }
 
 Type GenericSignatureImpl::getExistentialType(Type paramTy) const {

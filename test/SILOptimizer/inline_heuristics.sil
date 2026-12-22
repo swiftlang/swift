@@ -24,6 +24,16 @@ struct Cont2 {
 	var tp: (Int32, (Int32) -> Int32)
 }
 
+struct InnerPair {
+  var x: Int64
+  var y: Int64
+  var obj: C
+}
+
+struct OuterPair {
+  var inner: InnerPair
+}
+
 enum E {
 	case A
 	case B((Int32) -> Int32)
@@ -151,6 +161,55 @@ bb0(%0 : @guaranteed $Cont):
   %3 = struct $Int32 (%2 : $Builtin.Int32)
   %4 = apply %1(%3) : $@callee_guaranteed (Int32) -> Int32
   return %4 : $Int32
+}
+
+
+// The constant tracker must not leave a modified projection stack behind if it
+// cannot find the stored value of a load. Here the store matches the outer
+// `#OuterPair.inner` projection of the load but not the inner `#InnerPair.y`
+// projection. The def-use walk then continues with the value hint of the
+// `load_borrow`, which must not see the `#InnerPair.y` projection on top of
+// the stack (rdar://194715957).
+
+// CHECK-LABEL: sil [ossa] @testValueHintWithMismatchingStore
+// CHECK:       } // end sil function 'testValueHintWithMismatchingStore'
+
+sil [ossa] @testValueHintWithMismatchingStore : $@convention(thin) (@inout OuterPair, @guaranteed InnerPair) -> () {
+bb0(%0 : $*OuterPair, %1 : @guaranteed $InnerPair):
+  %2 = function_ref @valueHintWithMismatchingStore : $@convention(thin) (@inout OuterPair, @guaranteed InnerPair) -> ()
+  %3 = apply %2(%0, %1) : $@convention(thin) (@inout OuterPair, @guaranteed InnerPair) -> ()
+  %4 = tuple ()
+  return %4 : $()
+}
+
+sil [ossa] @valueHintWithMismatchingStore : $@convention(thin) (@inout OuterPair, @guaranteed InnerPair) -> () {
+bb0(%0 : $*OuterPair, %1 : @guaranteed $InnerPair):
+  %2 = struct_element_addr %0 : $*OuterPair, #OuterPair.inner
+  %3 = struct_element_addr %2 : $*InnerPair, #InnerPair.x
+  %4 = integer_literal $Builtin.Int64, 1
+  %5 = struct $Int64 (%4 : $Builtin.Int64)
+  store %5 to [trivial] %3 : $*Int64
+  %6 = struct $OuterPair (%1 : $InnerPair)
+  %7 = unchecked_ownership %6, forwarding: @none
+  %8 = load_borrow %0 : $*OuterPair, value_hint %7 : $OuterPair
+  %9 = struct_extract %8 : $OuterPair, #OuterPair.inner
+  %10 = struct_extract %9 : $InnerPair, #InnerPair.y
+  %11 = struct_extract %10 : $Int64, #Int64._value
+  end_borrow %8 : $OuterPair
+  %13 = builtin "cmp_eq_Int64"(%11 : $Builtin.Int64, %4 : $Builtin.Int64) : $Builtin.Int1
+  cond_br %13, bb1, bb2
+
+bb1:
+  %c1 = builtin "assert_configuration"() : $Builtin.Int32
+  br bb3
+
+bb2:
+  %c2 = builtin "assert_configuration"() : $Builtin.Int32
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r : $()
 }
 
 

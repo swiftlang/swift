@@ -25,6 +25,10 @@ import SIL
 /// ```
 /// The pass does not try to change or re-compute _defined_ effects.
 ///
+/// An argument to which the function forms a weak reference is treated as escaping, even if
+/// the weak reference does not outlive the function. Forming a weak reference allocates a side
+/// table for the object, which must not happen for a stack promoted object (see StackPromotion).
+///
 let computeEscapeEffects = FunctionPass(name: "compute-escape-effects") {
   (function: Function, context: FunctionPassContext) in
 
@@ -43,6 +47,9 @@ let computeEscapeEffects = FunctionPass(name: "compute-escape-effects") {
 
     struct IgnoreRecursiveCallVisitor : EscapeVisitor {
       func visitUse(operand: Operand, path: EscapePath) -> UseResult {
+        if operand.formsWeakReference {
+          return .abort
+        }
         return isOperandOfRecursiveCall(operand) ? .ignore : .continueWalk
       }
     }
@@ -170,6 +177,9 @@ private struct ArgEffectsVisitor : EscapeVisitorWithResult {
   var result = EscapeDestination.notSet
 
   mutating func visitUse(operand: Operand, path: EscapePath) -> UseResult {
+    if operand.formsWeakReference {
+      return .abort
+    }
     if operand.instruction is ReturnInstruction {
       // The argument escapes to the function return
       if path.followStores {

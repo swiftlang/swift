@@ -1601,20 +1601,49 @@ void ConstraintSystem::print(raw_ostream &out) const {
 
 /// Determine the semantics of a checked cast operation.
 
-static bool isConcreteNoncopyable(Type type) {
+static bool conformsTo(Type type, InvertibleProtocolKind ip) {
+  return ip == InvertibleProtocolKind::Copyable ? type->isCopyable()
+                                                : type->isEscapable();
+}
+
+/// Whether a value of the given type can't conform to the invertible protocol
+/// \p ip, whatever its dynamic type.
+///
+/// An Optional, an existential, or a type involving generic parameters might
+/// have a dynamic type that conforms, except for a function type, whose
+/// conformance doesn't depend on its generic arguments, or a generic type that
+/// never conforms.
+static bool isConcretelyNonconforming(Type type, InvertibleProtocolKind ip) {
   type = type->getWithoutSpecifierType();
-  return type->isNoncopyable() && !type->getOptionalObjectType() &&
-         !type->isAnyExistentialType() && !type->hasArchetype() &&
-         !type->hasTypeParameter() && !type->hasOpenedExistential() &&
-         !type->hasError();
+  if (conformsTo(type, ip) || type->getOptionalObjectType() ||
+      type->isAnyExistentialType() || type->hasError())
+    return false;
+
+  if (!type->hasArchetype() && !type->hasTypeParameter() &&
+      !type->hasOpenedExistential())
+    return true;
+
+  if (type->is<AnyFunctionType>())
+    return true;
+  auto *nominal = type->getAnyNominal();
+  return nominal &&
+         nominal->canConformTo(ip) == TypeDecl::CanBeInvertible::Never;
+}
+
+/// Whether a cast from \p fromType to \p toType can never succeed because of
+/// the invertible protocol \p ip: a value that can't conform can't become one
+/// that does, and a value that conforms (or a container) can't hold one that
+/// can't.
+static bool isStaticallyImpossibleCast(Type fromType, Type toType,
+                                       InvertibleProtocolKind ip) {
+  return (isConcretelyNonconforming(fromType, ip) && conformsTo(toType, ip)) ||
+         (conformsTo(fromType, ip) && isConcretelyNonconforming(toType, ip));
 }
 
 bool TypeChecker::isStaticallyImpossibleNoncopyableCast(Type fromType,
                                                         Type toType) {
-  // A concrete non-`Copyable` value can't become a `Copyable` one, and a
-  // `Copyable` value (or container) can't hold a concrete non-`Copyable` one.
-  return (isConcreteNoncopyable(fromType) && toType->isCopyable()) ||
-         (fromType->isCopyable() && isConcreteNoncopyable(toType));
+  return isStaticallyImpossibleCast(fromType, toType,
+                                    InvertibleProtocolKind::Copyable);
 }
 
 std::optional<CheckedCastKind>
@@ -1628,6 +1657,52 @@ TypeChecker::noncopyableOptionalPayloadCastKind(Type fromType, Type toType,
                               CheckedCastContextKind::None, dc);
 }
 
+/// Whether a dynamic cast from \p fromType to \p toType takes the bridging
+/// conversion that `isObjCBridgedTo()` accepts.
+///
+/// An explicit `x as P` may bridge `x` to its Objective-C class and then
+/// convert that object to the existential `P`.  A dynamic cast takes that path
+/// only if `P` is class-bound and `x` conforms to `_ObjectiveCBridgeable`.  The
+/// runtime bridges an `Error` to `NSError` only for an `NSError` or `NSObject`
+/// destination, and it does not box a value to satisfy a protocol.  So
+/// `error is CustomStringConvertible` is false for an error type that does not
+/// conform, even though `NSError` does.
+static bool dynamicCastFollowsObjCBridging(Type fromType, Type toType,
+                                           DeclContext *dc) {
+  fromType = fromType->lookThroughAllOptionalTypes();
+  toType = toType->lookThroughAllOptionalTypes();
+
+  // Collections are bridged element by element.
+  if (auto fromElt = fromType->getArrayElementType())
+    if (auto toElt = toType->getArrayElementType())
+      return dynamicCastFollowsObjCBridging(fromElt, toElt, dc);
+  if (auto fromKeyValue = ConstraintSystem::isDictionaryType(fromType))
+    if (auto toKeyValue = ConstraintSystem::isDictionaryType(toType))
+      return dynamicCastFollowsObjCBridging(fromKeyValue->first,
+                                            toKeyValue->first, dc) &&
+             dynamicCastFollowsObjCBridging(fromKeyValue->second,
+                                            toKeyValue->second, dc);
+  if (auto fromElt = ConstraintSystem::isSetType(fromType))
+    if (auto toElt = ConstraintSystem::isSetType(toType))
+      return dynamicCastFollowsObjCBridging(*fromElt, *toElt, dc);
+
+  // Only a conversion into an existential is in question.
+  if (!toType->isExistentialType() || toType->isAnyObject())
+    return true;
+
+  // A collection's elements might convert without bridging.
+  if (TypeChecker::isConvertibleTo(fromType, toType, dc))
+    return true;
+
+  if (!toType->getExistentialLayout().requiresClass())
+    return false;
+
+  auto *bridgeable = dc->getASTContext().getProtocol(
+      KnownProtocolKind::ObjectiveCBridgeable);
+  return bridgeable &&
+         checkConformance(fromType, bridgeable, /*allowMissing=*/false);
+}
+
 CheckedCastKind
 TypeChecker::typeCheckCheckedCast(Type fromType, Type toType,
                                   CheckedCastContextKind contextKind,
@@ -1639,18 +1714,12 @@ TypeChecker::typeCheckCheckedCast(Type fromType, Type toType,
   }
 
   // Everything remaining is some form of dynamic cast.
-  bool noncopyableCastingEnabled =
-      dc->getASTContext().LangOpts.hasFeature(Feature::NoncopyableCasting);
   bool involvesMetatype =
       fromType->is<AnyMetatypeType>() || toType->is<AnyMetatypeType>();
   bool involvesNoncopyable =
       fromType->getMetatypeInstanceType()->isNoncopyable() ||
       toType->getMetatypeInstanceType()->isNoncopyable();
 
-  if (involvesNoncopyable && !noncopyableCastingEnabled) {
-    // A noncopyable cast got here without being enabled...
-    return CheckedCastKind::Unresolved;
-  }
   if (involvesMetatype && involvesNoncopyable) {
     // Noncopyable metatypes and casts between noncopyables and metatypes
     return CheckedCastKind::Unresolved;
@@ -1658,30 +1727,23 @@ TypeChecker::typeCheckCheckedCast(Type fromType, Type toType,
 
   // A cast the runtime would always answer "no" is reported as such, so the
   // caller warns that it always fails.
-  if (involvesNoncopyable &&
-      isStaticallyImpossibleNoncopyableCast(fromType, toType))
+  if (isStaticallyImpossibleCast(fromType, toType,
+                                 InvertibleProtocolKind::Copyable) ||
+      isStaticallyImpossibleCast(fromType, toType,
+                                 InvertibleProtocolKind::Escapable))
     return CheckedCastKind::Unresolved;
 
-  // Anything bridges to AnyObject
-  if (toType->isAnyObject()) {
-    if (!fromType->isEscapable()) {
-      // ... except some ~Escapable values that can't be boxed at all.
-      return CheckedCastKind::Unresolved;
-    }
-    // ... and ~Copyable values that cannot be copied into a box
-    if (fromType->isNoncopyable()) {
-      if (fromType->isExistentialType()) {
-        // `~Copyable` existential might hold a `Copyable` payload
-        return CheckedCastKind::ValueCast;
-      } else {
-        // Otherwise, a value cannot be boxed without copying
-        return CheckedCastKind::Unresolved;
-      }
-    }
+  // Anything that's `Copyable` and `Escapable` bridges to AnyObject. Anything
+  // else that gets this far might still have a dynamic type that is, so it's
+  // left to the runtime like any other cast to an existential (see below).
+  if (toType->isAnyObject() && fromType->isCopyable() &&
+      fromType->isEscapable())
     return CheckedCastKind::BridgingCoercion;
-  }
 
-  if (isObjCBridgedTo(fromType, toType, dc)){
+  // A bridging conversion always succeeds only if the runtime takes it too.
+  // Otherwise, treat this like any other dynamic cast.
+  if (isObjCBridgedTo(fromType, toType, dc) &&
+      dynamicCastFollowsObjCBridging(fromType, toType, dc)) {
     return CheckedCastKind::BridgingCoercion;
   }
 
@@ -1899,15 +1961,6 @@ TypeChecker::typeCheckCheckedCast(Type fromType, Type toType,
       return CheckedCastKind::ValueCast;
     }
   }
-
-  // We've handled all valid casts to `Any` above, so ...
-  // In particular, neither `~Copyable` nor `~Escapable` values
-  // can go into `Any`.
-  if (toType->isAny())
-    return failed();
-
-  assert(!toType->isAnyObject() &&
-         "casts to 'AnyObject' should've been handled above");
 
   // A cast from a function type to an existential type (except `Any`)
   // or an archetype type (with constraints) cannot succeed

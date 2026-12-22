@@ -21,9 +21,144 @@ extension CopyValueInst : OnoneSimplifiable, SILCombineSimplifiable {
       return
     }
     if !context.preserveDebugInfo {
+      if tryRemoveCopyOfOwnedValue(copy: self, context) {
+        return
+      }
       tryRemoveProjectedCopy(copy: self, context)
     }
   }
+}
+
+/// Remove a `copy_value` of an owned value - or of a borrow of an owned value - if the copy
+/// outlives the owned value.
+///
+/// ```
+///   %2 = begin_borrow %1
+///   %3 = copy_value %2                   // to be removed
+///   %4 = some_forwarding_instructions %3
+///   end_borrow %2                        // last use of the owned value
+///   use %4
+///   destroy_value %1                     // end of lifetime of the owned value
+///   destroy_value %4
+/// ```
+/// ->
+/// ```
+///   %2 = begin_borrow %1
+///   end_borrow %2
+///   %4 = some_forwarding_instructions %1 // moved after the last use of the owned value
+///   use %4
+///   destroy_value %4
+/// ```
+///
+/// The same is done if the `copy_value` directly copies the owned value (`copy_value %1`).
+///
+/// This extends the owned value's lifetime to the end of the copy's lifetime. It never shortens
+/// any lifetime.
+///
+/// Preconditions:
+///   * The `destroy_value` of the owned value must be in the same basic block as the `copy_value`
+///   * There are no uses of the copy or its forwarding instructions before the last use of the
+///     owned value
+///   * The lifetime of the copy (or its forwarding instructions) doesn't end before the
+///     `destroy_value` of the owned value. Otherwise the owned value's lifetime would be shortened,
+///     which can move its deinit across a deinit barrier.
+///   * If the copy itself is the last use of the owned value, the owned value must be destroyed
+///     immediately after the copy (ignoring debug instructions).
+///   * The owned value has no borrowing uses other than `begin_borrow` and no interior pointer,
+///     pointer escape or unowned forwarding uses (see `findLastUse`).
+///
+private func tryRemoveCopyOfOwnedValue(copy: CopyValueInst, _ context: SimplifyContext) -> Bool {
+  let block = copy.parentBlock
+
+  let ownedValue: Value
+  if let beginBorrow = copy.fromValue as? BeginBorrowInst {
+    ownedValue = beginBorrow.borrowedValue
+  } else {
+    ownedValue = copy.fromValue
+  }
+
+  guard ownedValue.ownership == .owned,
+        // Find the destroy_value of the owned value in the same block as copy.
+        let destroy = ownedValue.uses.users(ofType: DestroyValueInst.self).first(where: { $0.parentBlock == block }),
+        let lastUse = findLastUse(of: ownedValue, before: destroy),
+        copy.dominatesInBlock(lastUse),
+        // If the copy itself is the last use, the owned value must be destroyed immediately after the
+        // copy. Otherwise the copy could be destroyed before the owned value, and replacing the copy
+        // would shorten the owned value's lifetime:
+        //   %2 = copy_value %1
+        //   destroy_value %1
+        lastUse != copy || copy.isImmediatelyFollowed(by: destroy),
+        let boundary = lastUse.next,
+        checkForwardingChain(from: copy, outsideLiverangeEndingAt: boundary),
+        !lifetimeOfForwardingChain(startingAt: copy, endsBefore: destroy)
+  else {
+    return false
+  }
+
+  moveForwardingChain(from: copy, before: boundary, context)
+
+  copy.replace(with: ownedValue, context)
+
+  context.erase(instruction: destroy)
+  return true
+}
+
+private extension Instruction {
+  /// True if `other` is the next instruction, ignoring debug instructions.
+  func isImmediatelyFollowed(by other: Instruction) -> Bool {
+    var inst = next
+    while let i = inst, i is DebugValueInst {
+      inst = i.next
+    }
+    return inst == other
+  }
+}
+
+/// Returns the last instruction before `destroy` in the block which uses `ownedValue`, including
+/// the ends of borrow scopes of `ownedValue`.
+/// Returns nil if `ownedValue` has borrowing uses other than `begin_borrow`, or interior pointer,
+/// pointer escape or unowned forwarding uses, because the effects of such uses can extend beyond
+/// the using instruction.
+private func findLastUse(of ownedValue: Value, before destroy: DestroyValueInst) -> Instruction? {
+  var lastUse: Instruction? = nil
+
+  func update(with inst: Instruction) {
+    // Uses in other blocks are located before the destroy's block or outside the value's lifetime.
+    // Also some kind of uses, e.g. `debug_value`, can be located after the destroy.
+    guard inst.parentBlock == destroy.parentBlock,
+          inst.strictlyDominatesInBlock(destroy)
+    else {
+      return
+    }
+    if let current = lastUse, !current.strictlyDominatesInBlock(inst) {
+      return
+    }
+    lastUse = inst
+  }
+
+  for use in ownedValue.uses where use.instruction != destroy {
+    if let beginBorrow = use.instruction as? BeginBorrowInst {
+      for endInst in beginBorrow.endInstructions {
+        update(with: endInst)
+      }
+    } else {
+      switch use.ownership {
+      case .borrow:
+        // Other borrowing instructions (e.g. `begin_apply`, `partial_apply [on_stack]`,
+        // `mark_dependence [nonescaping]`) keep `ownedValue` alive beyond the instruction itself.
+        // For simplicity we don't compute the ends of their scopes.
+        return nil
+      case .interiorPointer, .anyInteriorPointer, .pointerEscape, .bitwiseEscape, .forwardingUnowned:
+        // The result of such an instruction (e.g. an address projection or an unowned reference)
+        // can be used after the instruction - and those uses depend on `ownedValue` being alive.
+        return nil
+      default:
+        break
+      }
+    }
+    update(with: use.instruction)
+  }
+  return lastUse
 }
 
 /// Remove a `copy_value` from a projected owned value which outlives the enclosing owned value.
@@ -42,6 +177,8 @@ extension CopyValueInst : OnoneSimplifiable, SILCombineSimplifiable {
 /// The copied value can then be replaced by the corresponding element of the destructure.
 /// The remaining elements are element-wise destroyed.
 /// Any forwarding instructions of the copied value are moved out of the owned value's liferange.
+/// Reference casts (`upcast`, `unchecked_ref_cast`) between the projections and the `copy_value`
+/// are re-created on the destructured element.
 
 /// ```
 ///   %2 = begin_borrow %1
@@ -60,7 +197,7 @@ extension CopyValueInst : OnoneSimplifiable, SILCombineSimplifiable {
 private func tryRemoveProjectedCopy(copy: CopyValueInst, _ context: SimplifyContext) {
   let block = copy.parentBlock
 
-  let (projectionPath, root) = getProjectionPath(of: copy.fromValue)
+  let (projectionPath, root) = getProjectionPath(of: copy.fromValue.lookThroughReferenceCasts)
 
   guard !projectionPath.isEmpty,
         projectionPath.isMaterializable,
@@ -78,7 +215,7 @@ private func tryRemoveProjectedCopy(copy: CopyValueInst, _ context: SimplifyCont
     return
   }
 
-  guard checkForwardingChain(from: copy, to: destroy) else {
+  guard checkForwardingChain(from: copy, outsideLiverangeEndingAt: destroy) else {
     return
   }
 
@@ -99,26 +236,29 @@ private func tryRemoveProjectedCopy(copy: CopyValueInst, _ context: SimplifyCont
 
   let builder = Builder(before: destroy, context)
   let finalFieldElement = createDestructureChain(of: ownedValue, path: projectionPath, builder)
+  let castedElement = createReferenceCasts(of: copy.fromValue, on: finalFieldElement, builder)
 
   moveForwardingChain(from: copy, before: destroy, context)
 
-  copy.replace(with: finalFieldElement, context)
+  copy.replace(with: castedElement, context)
 
   context.erase(instruction: destroy)
 }
 
 /// Returns true if every non-forwarding, non-debug use of `copy` and its forwarding
-/// chain is outside the owned value's liverange which ends at `destroy`.
-private func checkForwardingChain(from value: Value, to destroy: DestroyValueInst) -> Bool {
+/// chain is outside the owned value's liverange, i.e. at or after `boundary`.
+/// Forwarding instructions with multiple operands, e.g. `struct`, are accepted if all other
+/// operands have "none" ownership, because those can be moved together with the instruction.
+private func checkForwardingChain(from value: Value, outsideLiverangeEndingAt boundary: Instruction) -> Bool {
   for use in value.uses.ignoreDebugUses {
     let user = use.instruction
-    if user.parentBlock != destroy.parentBlock || destroy.strictlyDominatesInBlock(user) {
+    if user.parentBlock != boundary.parentBlock || boundary.dominatesInBlock(user) {
       continue
     }
     guard let fwdInst = user as? (SingleValueInstruction & ForwardingInstruction),
-          fwdInst.singleForwardedOperand == use,
-          fwdInst.operands.count == 1,
-          checkForwardingChain(from: fwdInst, to: destroy)
+          fwdInst.forwardedOperands.contains(where: { $0 == use }),
+          fwdInst.operands.allSatisfy({ $0 == use || $0.value.ownership == .none }),
+          checkForwardingChain(from: fwdInst, outsideLiverangeEndingAt: boundary)
     else {
       return false
     }
@@ -126,25 +266,75 @@ private func checkForwardingChain(from value: Value, to destroy: DestroyValueIns
   return true
 }
 
+/// Returns true if the lifetime of `value` or of a forwarding instruction in its forwarding chain
+/// ends before `destroy` in the same block.
+/// In contrast to `checkForwardingChain`, this follows all kind of forwarding instructions, because
+/// it is only used as a conservative bail-out check.
+private func lifetimeOfForwardingChain(startingAt value: Value, endsBefore destroy: Instruction) -> Bool {
+  for use in value.uses.ignoreDebugUses {
+    let user = use.instruction
+    if let fwdInst = user as? (SingleValueInstruction & ForwardingInstruction),
+       fwdInst.forwardedOperands.contains(where: { $0 == use })
+    {
+      if lifetimeOfForwardingChain(startingAt: fwdInst, endsBefore: destroy) {
+        return true
+      }
+    } else if use.endsLifetime,
+              user.parentBlock == destroy.parentBlock,
+              user.strictlyDominatesInBlock(destroy)
+    {
+      return true
+    }
+  }
+  return false
+}
+
 /// Moves every forwarding instruction in the chain starting at `copy` to just
-/// before `destroy`.
+/// before `boundary`.
 private func moveForwardingChain(from value: Value,
-                                 before destroy: DestroyValueInst,
+                                 before boundary: Instruction,
                                  _ context: SimplifyContext) {
   for use in value.uses {
     let user = use.instruction
-    if user.parentBlock != destroy.parentBlock || destroy.strictlyDominatesInBlock(user) {
+    if user.parentBlock != boundary.parentBlock || boundary.dominatesInBlock(user) {
       continue
     }
     switch user {
     case let debugValue as DebugValueInst:
-      debugValue.move(before: destroy, context)
+      debugValue.move(before: boundary, context)
     case let fwdInst as (SingleValueInstruction & ForwardingInstruction):
-      fwdInst.move(before: destroy, context)
-      moveForwardingChain(from: fwdInst, before: destroy, context)
+      fwdInst.move(before: boundary, context)
+      moveForwardingChain(from: fwdInst, before: boundary, context)
     default:
       fatalError("unhandled user")
     }
+  }
+}
+
+private extension Value {
+  var lookThroughReferenceCasts: Value {
+    switch self {
+    case let upcast as UpcastInst:
+      return upcast.fromInstance.lookThroughReferenceCasts
+    case let refCast as UncheckedRefCastInst:
+      return refCast.fromInstance.lookThroughReferenceCasts
+    default:
+      return self
+    }
+  }
+}
+
+/// Re-creates the reference casts of `value` (see `lookThroughReferenceCasts`) on `element`.
+private func createReferenceCasts(of value: Value, on element: Value, _ builder: Builder) -> Value {
+  switch value {
+  case let upcast as UpcastInst:
+    let operand = createReferenceCasts(of: upcast.fromInstance, on: element, builder)
+    return builder.createUpcast(from: operand, to: upcast.type)
+  case let refCast as UncheckedRefCastInst:
+    let operand = createReferenceCasts(of: refCast.fromInstance, on: element, builder)
+    return builder.createUncheckedRefCast(from: operand, to: refCast.type)
+  default:
+    return element
   }
 }
 

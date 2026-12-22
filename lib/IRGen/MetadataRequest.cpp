@@ -678,7 +678,10 @@ static MetadataResponse emitNominalMetadataRef(IRGenFunction &IGF,
       assert(hasKnownSwiftMetadata(IGF.IGM, c) ||
              (IGF.IGM.isEmbeddedWithExistentials() &&
               c->isForeignReferenceType()));
-      metadata = emitIdempotentClassMetadataInitialization(IGF, metadata);
+      // The metadata of a Swift subclass of a C++ foreign reference type is not
+      // a class object.
+      if (!c->getForeignReferenceSuperclassOrSelf())
+        metadata = emitIdempotentClassMetadataInitialization(IGF, metadata);
     }
     auto response = MetadataResponse::forComplete(metadata);
     IGF.setScopedLocalTypeMetadata(theType, response);
@@ -822,8 +825,7 @@ bool irgen::isSpecializedNominalTypeMetadataStaticallyAddressable(
       return false;
     }
     if (theClass->getSuperclassDecl()) {
-      auto superclassType =
-          type->getSuperclass(/*useArchetypes=*/false)->getCanonicalType();
+      auto superclassType = type->getSuperclass()->getCanonicalType();
       if (!isCanonicalInitializableTypeMetadataStaticallyAddressable(
               IGM, superclassType) &&
           !tryEmitConstantHeapMetadataRef(
@@ -2873,7 +2875,7 @@ irgen::emitCanonicalSpecializedGenericTypeMetadataAccessFunction(
           IGF, argument, initializedTypes);
     }
   }
-  Type superclassType = theType->getSuperclass(/*useArchetypes=*/false);
+  Type superclassType = theType->getSuperclass();
   if (superclassType) {
     emitIdempotentCanonicalSpecializedClassMetadataInitializationComponent(
         IGF, superclassType->getCanonicalType(), initializedTypes);

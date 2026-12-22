@@ -551,3 +551,17 @@ func testProtocolComposition(_ x: P & Q, _ y: Q & R) {
   y(0, 1)
   y("a", "b")
 }
+
+//===----------------------------------------------------------------------===//
+// Overloading
+//===----------------------------------------------------------------------===//
+
+func overloadedFnDynamicCallable(_: Int) -> () -> Callable {
+  return { Callable() }
+}
+
+func overloadedFnDynamicCallable(_: String) -> () -> Callable {
+  return { Callable() }
+}
+
+_ = overloadedFnDynamicCallable(0)()()

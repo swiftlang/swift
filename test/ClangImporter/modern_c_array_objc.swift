@@ -2,16 +2,16 @@
 
 // REQUIRES: objc_interop
 // REQUIRES: concurrency
-// REQUIRES: swift_feature_ModernImportedCArrays
-// REQUIRES: swift_feature_ModernImportedCArraysOnly
+// REQUIRES: swift_feature_ImportInlineArrays
+// REQUIRES: swift_feature_ImportInlineArraysOnly
 // REQUIRES: swift_feature_ObjCAttrAllowsCArrays
 
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t
 
-// RUN: %target-swift-frontend(mock-sdk: %clang-importer-sdk) -typecheck -verify -verify-ignore-unrelated %t/typecheck.swift -I %t/include -enable-experimental-feature ModernImportedCArrays -target %target-has-inline-array-triple -verify-additional-prefix modern-c-array- -enable-experimental-feature ObjCAttrAllowsCArrays
-// RUN: %target-swift-frontend(mock-sdk: %clang-importer-sdk) -typecheck -verify %t/representability.swift -I %t/include -enable-experimental-feature ModernImportedCArrays -target %target-has-inline-array-triple -parse-as-library -enable-experimental-feature ObjCAttrAllowsCArrays
-// RUN: %target-swift-frontend(mock-sdk: %clang-importer-sdk) -emit-sil %t/codegen.swift -I %t/include -enable-experimental-feature ModernImportedCArrays -target %target-has-inline-array-triple -DMODERN_C_ARRAYS -o /dev/null -enable-experimental-feature ObjCAttrAllowsCArrays
+// RUN: %target-swift-frontend(mock-sdk: %clang-importer-sdk) -typecheck -verify -verify-ignore-unrelated %t/typecheck.swift -I %t/include -enable-experimental-feature ImportInlineArrays -target %target-has-inline-array-triple -verify-additional-prefix modern-c-array- -enable-experimental-feature ObjCAttrAllowsCArrays
+// RUN: %target-swift-frontend(mock-sdk: %clang-importer-sdk) -typecheck -verify %t/representability.swift -I %t/include -enable-experimental-feature ImportInlineArrays -target %target-has-inline-array-triple -parse-as-library -enable-experimental-feature ObjCAttrAllowsCArrays
+// RUN: %target-swift-frontend(mock-sdk: %clang-importer-sdk) -emit-sil %t/codegen.swift -I %t/include -enable-experimental-feature ImportInlineArrays -target %target-has-inline-array-triple -DMODERN_C_ARRAYS -o /dev/null -enable-experimental-feature ObjCAttrAllowsCArrays
 
 // RUN: %target-swift-frontend(mock-sdk: %clang-importer-sdk) -typecheck -verify -verify-ignore-unrelated %t/typecheck.swift -I %t/include -verify-additional-prefix legacy-c-array- -enable-experimental-feature ObjCAttrAllowsCArrays
 // RUN: %target-swift-frontend(mock-sdk: %clang-importer-sdk) -typecheck -verify %t/representability.swift -I %t/include -parse-as-library -enable-experimental-feature ObjCAttrAllowsCArrays
@@ -19,9 +19,9 @@
 
 // RUN: %target-swift-frontend(mock-sdk: %clang-importer-sdk) -typecheck -verify %t/disabled.swift -I %t/include
 
-// RUN: %target-swift-frontend(mock-sdk: %clang-importer-sdk) -typecheck -verify -verify-ignore-unrelated %t/availability.swift -I %t/include -enable-experimental-feature ModernImportedCArraysOnly
+// RUN: %target-swift-frontend(mock-sdk: %clang-importer-sdk) -typecheck -verify -verify-ignore-unrelated %t/availability.swift -I %t/include -enable-experimental-feature ImportInlineArraysOnly
 
-// RUN: %target-swift-ide-test(mock-sdk: %clang-importer-sdk) -print-module -module-to-print=CLib -source-filename=x -I %t/include --access-filter-private -enable-experimental-feature ModernImportedCArraysOnly -target %target-has-inline-array-triple | %FileCheck %s
+// RUN: %target-swift-ide-test(mock-sdk: %clang-importer-sdk) -print-module -module-to-print=CLib -source-filename=x -I %t/include --access-filter-private -enable-experimental-feature ImportInlineArraysOnly -target %target-has-inline-array-triple | %FileCheck %s
 
 //--- include/module.modulemap
 module CLib {

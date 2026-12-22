@@ -361,7 +361,9 @@ public struct NonEscapingClosureDefUseWalker {
   }
 
   public mutating func walkDown(closure: PartialApplyInst) -> WalkResult {
-    assert(!closure.mayEscape || closure.nonEscapingClosureConversion != nil)
+    // Prior to ClosureLifetimeFixup, the closure may instead be an escaping closure that ClosureLifetimeFixup will
+    // promote. nonEscapingClosureConversion is in the Optimizer module, so this cannot be checked here:
+    // assert(!closure.mayEscape || closure.nonEscapingClosureConversion != nil)
     return walkDownUses(of: closure, using: nil)
   }
 

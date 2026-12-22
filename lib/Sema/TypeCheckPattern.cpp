@@ -52,7 +52,7 @@ static EnumElementDecl *extractEnumElement(DeclContext *DC, SourceLoc UseLoc,
   if (!body || body->getNumElements() != 1)
     return nullptr;
 
-  auto *retStmtRaw = body->getFirstElement().dyn_cast<Stmt *>();
+  auto *retStmtRaw = dyn_cast<Stmt *>(body->getFirstElement());
   auto *retStmt = dyn_cast_or_null<ReturnStmt>(retStmtRaw);
   if (!retStmt)
     return nullptr;
@@ -1295,7 +1295,7 @@ Pattern *TypeChecker::coercePatternToType(
     } else if (auto MTT = diagTy->getAs<AnyMetatypeType>()) {
       if (MTT->getInstanceType()->isAnyObject())
         shouldRequireType = true;
-    } else if (diagTy->isStructurallyUninhabited() &&
+    } else if (diagTy->isStructurallyUninhabited(dc) &&
                !(options.contains(TypeResolutionFlags::SilenceNeverWarnings) &&
                  type->isNever())) {
       shouldRequireType = true;
@@ -1313,7 +1313,7 @@ Pattern *TypeChecker::coercePatternToType(
       if (BST->isArray())
         shouldRequireType = BST->getGenericArgs()[0]->isVoid();
     }
-    
+
     if (shouldRequireType &&
         !options.is(TypeResolverContext::ForEachStmt) &&
         !options.is(TypeResolverContext::EditorPlaceholderExpr) &&

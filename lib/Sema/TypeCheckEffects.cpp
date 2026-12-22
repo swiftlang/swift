@@ -3369,7 +3369,7 @@ public:
     SourceRange highlight;
 
     // Generate more specific messages in some cases.
-    if (auto e = dyn_cast_or_null<ApplyExpr>(E.dyn_cast<Expr*>())) {
+    if (auto e = dyn_cast_or_null<ApplyExpr>(dyn_cast<Expr *>(E))) {
       if (isa<PrefixUnaryExpr>(e) || isa<PostfixUnaryExpr>(e) ||
           isa<BinaryExpr>(e)) {
         loc = e->getFn()->getStartLoc();
@@ -3591,7 +3591,7 @@ public:
   }
 
   void diagnoseAsyncInIllegalContext(DiagnosticEngine &Diags, ASTNode node) {
-    if (auto *e = node.dyn_cast<Expr*>()) {
+    if (auto *e = dyn_cast<Expr *>(node)) {
       if (isa<ApplyExpr>(e)) {
         Diags.diagnose(e->getLoc(), diag::async_call_in_illegal_context,
                        static_cast<unsigned>(getKind()));
@@ -3609,7 +3609,7 @@ public:
         }
       }
     } else if (auto patternBinding = dyn_cast_or_null<PatternBindingDecl>(
-                   node.dyn_cast<Decl *>())) {
+                   dyn_cast<Decl *>(node))) {
       if (patternBinding->isAsyncLet()) {
         Diags.diagnose(patternBinding->getLoc(),
                        diag::async_let_binding_illegal_context,
@@ -3638,7 +3638,7 @@ public:
     // If this is an apply of a defer body, emit a special diagnostic. We must
     // check this before we check `isImplicit` below since these are always
     // implicit!
-    if (auto *applyExpr = dyn_cast_or_null<ApplyExpr>(node.dyn_cast<Expr*>())) {
+    if (auto *applyExpr = dyn_cast_or_null<ApplyExpr>(dyn_cast<Expr *>(node))) {
       auto *calledDecl = applyExpr->getCalledValue(/*skipConversions=*/true);
       if (auto *fnDecl = dyn_cast_or_null<FuncDecl>(calledDecl)) {
         if (fnDecl->isDeferBody()) {
@@ -4562,7 +4562,7 @@ private:
       // Diagnose async calls that are outside of an await context.
       else if (!(Flags.has(ContextFlags::IsAsyncCovered) ||
                  Flags.has(ContextFlags::InAsyncLet))) {
-        Expr *expr = E.dyn_cast<Expr*>();
+        Expr *expr = dyn_cast<Expr *>(E);
         Expr *anchor = walkToAnchor(expr, parentMap,
                                     CurContext.getInterpolatedString(),
                                     /*stopAtAutoClosure=*/true,
@@ -4590,7 +4590,7 @@ private:
 
       // If the unsafe use isn't covered, record the uses
       if (!Flags.has(ContextFlags::IsUnsafeCovered)) {
-        Expr *expr = E.dyn_cast<Expr*>();
+        Expr *expr = dyn_cast<Expr *>(E);
         Expr *anchor = walkToAnchor(expr, parentMap,
                                     CurContext.getInterpolatedString(),
                                     /*stopAtAutoClosure=*/false,
@@ -4634,7 +4634,7 @@ private:
       // We set the throwing bit of an apply expr after performing this
       // analysis, so ensure we don't emit duplicate diagnostics for functions
       // that have been queued multiple times.
-      if (auto expr = E.dyn_cast<Expr*>())
+      if (auto expr = dyn_cast<Expr *>(E))
         if (auto apply = dyn_cast<ApplyExpr>(expr))
           if (apply->isThrowsSet())
             break;

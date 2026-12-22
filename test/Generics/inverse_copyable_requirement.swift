@@ -173,58 +173,34 @@ func checkCasting(_ b: any Box, _ mo: borrowing MO, _ a: Any) {
   _ = b as MO // expected-error {{cannot convert value of type 'any Box' to type 'MO' in coercion}}
 
   _ = MO() is AnyHashable // expected-warning {{cast from 'MO' to unrelated type 'AnyHashable' always fails}}
-  // expected-error@-1 {{non-'Copyable' types cannot be conditionally cast}}
   _ = MO() is AnyObject // expected-warning {{cast from 'MO' to unrelated type 'AnyObject' always fails}}
-  // expected-error@-1 {{non-'Copyable' types cannot be conditionally cast}}
   _ = MO() is Any // expected-warning {{cast from 'MO' to unrelated type 'Any' always fails}}
-  // expected-error@-1 {{non-'Copyable' types cannot be conditionally cast}}
   _ = MO() is P // expected-warning {{cast from 'MO' to unrelated type 'any P' always fails}}
-  // expected-error@-1 {{non-'Copyable' types cannot be conditionally cast}}
   _ = MO() is MO // expected-warning {{'is' test is always true}}
-  // expected-error@-1 {{non-'Copyable' types cannot be conditionally cast}}
 
   _ = 5 is MO // expected-warning {{cast from 'Int' to unrelated type 'MO' always fails}}
-  // expected-error@-1 {{non-'Copyable' types cannot be conditionally cast}}
   _ = a is MO // expected-warning {{cast from 'Any' to unrelated type 'MO' always fails}}
-  // expected-error@-1 {{non-'Copyable' types cannot be conditionally cast}}
   _ = b is MO // expected-warning {{cast from 'any Box' to unrelated type 'MO' always fails}}
-  // expected-error@-1 {{non-'Copyable' types cannot be conditionally cast}}
 
   _ = MO() as! AnyHashable // expected-warning {{cast from 'MO' to unrelated type 'AnyHashable' always fails}}
-  // expected-error@-1 {{non-'Copyable' types cannot be conditionally cast}}
   _ = MO() as! AnyObject // expected-warning {{cast from 'MO' to unrelated type 'AnyObject' always fails}}
-  // expected-error@-1 {{non-'Copyable' types cannot be conditionally cast}}
   _ = MO() as! Any // expected-warning {{cast from 'MO' to unrelated type 'Any' always fails}}
-  // expected-error@-1 {{non-'Copyable' types cannot be conditionally cast}}
   _ = MO() as! P // expected-warning {{cast from 'MO' to unrelated type 'any P' always fails}}
-  // expected-error@-1 {{non-'Copyable' types cannot be conditionally cast}}
   _ = MO() as! MO // expected-warning {{forced cast of 'MO' to same type has no effect}}
-  // expected-error@-1 {{non-'Copyable' types cannot be conditionally cast}}
 
   _ = 5 as! MO // expected-warning {{cast from 'Int' to unrelated type 'MO' always fails}}
-  // expected-error@-1 {{non-'Copyable' types cannot be conditionally cast}}
   _ = a as! MO // expected-warning {{cast from 'Any' to unrelated type 'MO' always fails}}
-  // expected-error@-1 {{non-'Copyable' types cannot be conditionally cast}}
   _ = b as! MO // expected-warning {{cast from 'any Box' to unrelated type 'MO' always fails}}
-  // expected-error@-1 {{non-'Copyable' types cannot be conditionally cast}}
 
   _ = MO() as? AnyHashable // expected-warning {{cast from 'MO' to unrelated type 'AnyHashable' always fails}}
-  // expected-error@-1 {{non-'Copyable' types cannot be conditionally cast}}
   _ = MO() as? AnyObject // expected-warning {{cast from 'MO' to unrelated type 'AnyObject' always fails}}
-  // expected-error@-1 {{non-'Copyable' types cannot be conditionally cast}}
   _ = MO() as? Any // expected-warning {{cast from 'MO' to unrelated type 'Any' always fails}}
-  // expected-error@-1 {{non-'Copyable' types cannot be conditionally cast}}
   _ = MO() as? P // expected-warning {{cast from 'MO' to unrelated type 'any P' always fails}}
-  // expected-error@-1 {{non-'Copyable' types cannot be conditionally cast}}
   _ = MO() as? MO // expected-warning {{conditional cast from 'MO' to 'MO' always succeeds}}
-  // expected-error@-1 {{non-'Copyable' types cannot be conditionally cast}}
 
   _ = 5 as? MO // expected-warning {{cast from 'Int' to unrelated type 'MO' always fails}}
-  // expected-error@-1 {{non-'Copyable' types cannot be conditionally cast}}
   _ = a as? MO // expected-warning {{cast from 'Any' to unrelated type 'MO' always fails}}
-  // expected-error@-1 {{non-'Copyable' types cannot be conditionally cast}}
   _ = b as? MO // expected-warning {{cast from 'any Box' to unrelated type 'MO' always fails}}
-  // expected-error@-1 {{non-'Copyable' types cannot be conditionally cast}}
 
 }
 

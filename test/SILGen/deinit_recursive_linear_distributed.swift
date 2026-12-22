@@ -1,5 +1,7 @@
 // RUN: %empty-directory(%t)
 // RUN: %target-swift-frontend-emit-module -emit-module-path %t/FakeDistributedActorSystems.swiftmodule -module-name FakeDistributedActorSystems -target %target-swift-5.7-abi-triple %S/../Distributed/Inputs/FakeDistributedActorSystems.swift
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values -Xllvm -sil-print-types -target %target-swift-5.7-abi-triple -I %t %s
+// RUN: %target-swift-emit-sil -sil-verify-all -o /dev/null -enable-sil-opaque-values -Xllvm -sil-print-types -target %target-swift-5.7-abi-triple -I %t %s
 // RUN: %target-swift-emit-silgen -Xllvm -sil-print-types -target %target-swift-5.7-abi-triple -I %t %s | %FileCheck %s
 
 // REQUIRES: concurrency

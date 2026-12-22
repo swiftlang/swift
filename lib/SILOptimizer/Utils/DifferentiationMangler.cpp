@@ -107,8 +107,8 @@ std::string DifferentiationMangler::mangleLinearMap(
 
 static NodePointer mangleDerivativeFunctionSubsetParametersThunkAsNode(
     StringRef originalName, Type toType, Demangle::AutoDiffFunctionKind kind,
-    IndexSubset *fromParamIndices, IndexSubset *fromResultIndices,
-    IndexSubset *toParamIndices, Demangler &demangler) {
+    const AutoDiffConfig &fromConfig, const AutoDiffConfig &toConfig,
+    Demangler &demangler) {
   assert(isMangledName(originalName));
   auto demangledOrig = demangler.demangleSymbol(originalName);
   assert(demangledOrig && "Should only be called when the original "
@@ -130,17 +130,18 @@ static NodePointer mangleDerivativeFunctionSubsetParametersThunkAsNode(
           Node::Kind::AutoDiffFunctionKind, (Node::IndexType)kind),
       demangler);
   thunk->addChild(
-      demangler.createNode(
-          Node::Kind::IndexSubset, fromParamIndices->getString()),
+      demangler.createNode(Node::Kind::IndexSubset,
+                           fromConfig.parameterIndices->getString()),
       demangler);
-  thunk->addChild(
-      demangler.createNode(
-          Node::Kind::IndexSubset, fromResultIndices->getString()),
-      demangler);
-  thunk->addChild(
-      demangler.createNode(
-          Node::Kind::IndexSubset, toParamIndices->getString()),
-      demangler);
+  thunk->addChild(demangler.createNode(Node::Kind::IndexSubset,
+                                       fromConfig.resultIndices->getString()),
+                  demangler);
+  thunk->addChild(demangler.createNode(Node::Kind::IndexSubset,
+                                       toConfig.parameterIndices->getString()),
+                  demangler);
+  thunk->addChild(demangler.createNode(Node::Kind::IndexSubset,
+                                       toConfig.resultIndices->getString()),
+                  demangler);
   auto root = demangler.createNode(Node::Kind::Global);
   root->addChild(thunk, demangler);
   return root;
@@ -150,16 +151,14 @@ std::string
 DifferentiationMangler::mangleDerivativeFunctionSubsetParametersThunk(
     StringRef originalName, CanType toType,
     AutoDiffDerivativeFunctionKind linearMapKind,
-    IndexSubset *fromParamIndices, IndexSubset *fromResultIndices,
-    IndexSubset *toParamIndices) {
+    const AutoDiffConfig &fromConfig, const AutoDiffConfig &toConfig) {
   beginMangling();
   auto kind = getAutoDiffFunctionKind(linearMapKind);
   // If the original function is mangled, mangle the tree.
   if (isMangledName(originalName)) {
     Demangler demangler;
     auto node = mangleDerivativeFunctionSubsetParametersThunkAsNode(
-        originalName, toType, kind, fromParamIndices, fromResultIndices,
-        toParamIndices, demangler);
+        originalName, toType, kind, fromConfig, toConfig, demangler);
     auto mangling = Demangle::mangleNode(node, Flavor);
     assert(mangling.isSuccess());
     return mangling.result();
@@ -171,12 +170,14 @@ DifferentiationMangler::mangleDerivativeFunctionSubsetParametersThunk(
   appendType(toType, nullptr);
   auto kindCode = (char)kind;
   appendOperator("TJS", StringRef(&kindCode, 1));
-  appendIndexSubset(fromParamIndices);
+  appendIndexSubset(fromConfig.parameterIndices);
   appendOperator("p");
-  appendIndexSubset(fromResultIndices);
+  appendIndexSubset(fromConfig.resultIndices);
   appendOperator("r");
-  appendIndexSubset(toParamIndices);
+  appendIndexSubset(toConfig.parameterIndices);
   appendOperator("P");
+  appendIndexSubset(toConfig.resultIndices);
+  appendOperator("R");
   return finalize();
 }
 
@@ -195,5 +196,7 @@ std::string DifferentiationMangler::mangleLinearMapSubsetParametersThunk(
   appendOperator("r");
   appendIndexSubset(toConfig.parameterIndices);
   appendOperator("P");
+  appendIndexSubset(toConfig.resultIndices);
+  appendOperator("R");
   return finalize();
 }

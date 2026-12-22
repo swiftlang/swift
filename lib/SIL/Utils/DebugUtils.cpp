@@ -23,7 +23,7 @@ bool swift::hasNonTrivialNonDebugTransitiveUsers(
   llvm::SmallPtrSet<SILInstruction *, 8> SeenInsts;
 
   // Initialize our worklist.
-  if (auto *A = V.dyn_cast<SILArgument *>()) {
+  if (auto *A = dyn_cast<SILArgument *>(V)) {
     for (Operand *Op : getNonDebugUses(SILValue(A))) {
       auto *User = Op->getUser();
       if (!SeenInsts.insert(User).second)

@@ -27,6 +27,11 @@ void freeCxxFunctionTakesIntPointer(int * _Nullable);
 
 void freeCxxFunctionTakesStructPointer(int, CxxStruct * _Nullable);
 
+struct StructWithArrays {
+    int ints[2];
+    CxxStruct cxxStructs[2];
+};
+
 //--- test.swift
 
 import CxxModule
@@ -47,4 +52,10 @@ public func publicFuncPublicBody() {
 
     // expected-error@+1 {{global function 'freeCxxFunctionTakesStructPointer' cannot be used in an '@inlinable' function because C++ APIs from imported module 'CxxModule' do not support library evolution}}
     freeCxxFunctionTakesStructPointer(0, nil)
+}
+
+@inlinable
+public func accessArrayFields(_ s: StructWithArrays) {
+    let _ = s.ints // ok
+    let _ = s.cxxStructs // expected-error {{property 'cxxStructs' cannot be used in an '@inlinable' function because C++ APIs from imported module 'CxxModule' do not support library evolution}}
 }

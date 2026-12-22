@@ -1,11 +1,10 @@
 // RUN: %empty-directory(%t)
 // RUN: %target-swift-frontend -emit-module-path %t/COM.swiftmodule -module-name COM -enable-experimental-com-interop %S/../Inputs/COM.swift
-// RUN: %if swift_feature_NoncopyableCasting %{ %target-swift-frontend %s -enable-experimental-feature NoncopyableCasting \
+// RUN: %target-swift-frontend %s \
 // RUN:     -emit-sil -verify \
 // RUN:     -target %target-future-triple \
 // RUN:     -enable-experimental-com-interop -I %t \
-// RUN:     -enable-experimental-feature OnceFunctions \
-// RUN: %}
+// RUN:     -enable-experimental-feature OnceFunctions
 
 // REQUIRES: swift_feature_OnceFunctions
 // REQUIRES: PTRSIZE=64

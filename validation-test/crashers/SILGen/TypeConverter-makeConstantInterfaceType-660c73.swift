@@ -1,0 +1,3 @@
+// {"extraArgs":["-parse-as-library","-enable-library-evolution","-experimental-lazy-typecheck"],"kind":"emit-silgen","signature":"swift::Lowering::TypeConverter::makeConstantInterfaceType(swift::SILDeclRef)","signatureAssert":"Assertion failed: (var->hasStorage() && \"constant ref to computed global var\"), function makeConstantInterfaceType","signatureNext":"Lowering::TypeConverter::getConstantInfo"}
+// RUN: not --crash %target-swift-frontend -emit-silgen -o /dev/null -parse-as-library -enable-library-evolution -experimental-lazy-typecheck %s
+@TaskLocal @_silgen_name("x") public var b: Int = 0

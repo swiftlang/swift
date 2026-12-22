@@ -27,6 +27,7 @@
 #include "swift/AST/ScopeRestrictions.h"
 #include "swift/AST/TypeAlignments.h"
 #include "llvm/ADT/PointerIntPair.h"
+#include "llvm/ADT/bit.h"
 #include "llvm/Support/raw_ostream.h"
 #include <optional>
 
@@ -41,10 +42,15 @@ namespace swift {
 class AnyFunctionType;
 class ASTExtInfo;
 class ASTExtInfoBuilder;
+template <typename Derived>
+class ASTExtInfoMethods;
 class ClangModuleLoader;
 class FunctionType;
 class SILExtInfo;
 class SILExtInfoBuilder;
+class SILExtInfoStorage;
+template <typename Derived>
+class SILExtInfoMethods;
 class SILFunctionType;
 enum class SILFunctionTypeRepresentation : uint8_t;
 } // namespace swift
@@ -258,7 +264,12 @@ class ClangTypeInfo {
   friend FunctionType;
   friend SILFunctionType;
   friend ASTExtInfoBuilder;
+  template <typename Derived>
+  friend class ASTExtInfoMethods;
   friend SILExtInfoBuilder;
+  friend SILExtInfoStorage;
+  template <typename Derived>
+  friend class SILExtInfoMethods;
 
   // [NOTE: ClangTypeInfo-contents]
   // We preserve a full clang::Type *, not a clang::FunctionType * as:
@@ -633,13 +644,14 @@ enum : unsigned {
   NumTypeDependenceKinds = unsigned(TypeDependenceKind::Last) + 1
 };
 
-// MARK: - ASTExtInfoBuilder
-/// A builder type for creating an \c ASTExtInfo.
-///
-/// The main API public includes the \c withXYZ and \p build() methods.
-class ASTExtInfoBuilder {
+// MARK: - ASTExtInfoStorage
+/// The fields and getters for \c ASTExtInfo or \c ASTExtInfoBuilder.
+class ASTExtInfoStorage {
   friend AnyFunctionType;
+  friend ASTExtInfoBuilder;
   friend ASTExtInfo;
+  template <typename Derived>
+  friend class ASTExtInfoMethods;
 
   // If bits are added or removed, then TypeBase::NumAFTExtInfoBits
   // and NumMaskBits must be updated, and they must match.
@@ -700,7 +712,7 @@ private:
 
   using Representation = FunctionTypeRepresentation;
 
-  ASTExtInfoBuilder(unsigned bits, ClangTypeInfo clangTypeInfo,
+  ASTExtInfoStorage(unsigned bits, ClangTypeInfo clangTypeInfo,
                     Type globalActor, Type thrownError,
                     ArrayRef<TypeDependency> typeDependencies,
                     ArrayRef<LifetimeDependenceInfo> lifetimeDependencies,
@@ -708,55 +720,24 @@ private:
       : bits(bits), scopeSignature(scopeSignature),
         clangTypeInfo(clangTypeInfo), globalActor(globalActor),
         thrownError(thrownError), typeDependencies(typeDependencies),
-        lifetimeDependencies(lifetimeDependencies) {
-    assert(isThrowing() || !thrownError);
-    assert(hasGlobalActorFromBits(bits) == !globalActor.isNull());
+        lifetimeDependencies(lifetimeDependencies) {}
+
+  // Private so that an ASTExtInfo can't be assigned a builder's unchecked
+  // storage.
+  ASTExtInfoStorage(const ASTExtInfoStorage &) = default;
+  ASTExtInfoStorage &operator=(const ASTExtInfoStorage &) = default;
+
+  constexpr unsigned getBits() const { return bits; }
+
+  template <unsigned Mask>
+  void setBits(unsigned value) {
+    bits = (bits & ~Mask) | (value << llvm::countr_zero_constexpr(Mask));
   }
 
-public:
-  /// An ExtInfoBuilder for a typical Swift function: @convention(swift),
-  /// @escaping, non-throwing, non-differentiable.
-  ASTExtInfoBuilder()
-      : ASTExtInfoBuilder(Representation::Swift, false, false, Type(),
-                          DifferentiabilityKind::NonDifferentiable, nullptr,
-                          FunctionTypeIsolation::forNonIsolated(),
-                          {} /* LifetimeDependenceInfo */,
-                          false /*sendingResult*/,
-                          std::nullopt /*executionSemantics*/) {}
-
-  // Constructor for polymorphic type.
-  ASTExtInfoBuilder(Representation rep, bool throws, Type thrownError)
-      : ASTExtInfoBuilder(rep, false, throws, thrownError,
-                          DifferentiabilityKind::NonDifferentiable, nullptr,
-                          FunctionTypeIsolation::forNonIsolated(),
-                          {} /* LifetimeDependenceInfo */,
-                          false /*sendingResult*/,
-                          std::nullopt /*executionSemantics*/) {}
-
-  // Constructor with almost no defaults.
-  ASTExtInfoBuilder(Representation rep, bool isNoEscape, bool throws,
-                    Type thrownError, DifferentiabilityKind diffKind,
-                    const clang::Type *type, FunctionTypeIsolation isolation,
-                    ArrayRef<LifetimeDependenceInfo> lifetimeDependencies,
-                    bool sendingResult,
-                    std::optional<ExecutionSemantics> executionSemantics)
-      : ASTExtInfoBuilder(
-            ((unsigned)rep) | (isNoEscape ? NoEscapeMask : 0) |
-            (throws ? ThrowsMask : 0) |
-            (((unsigned)diffKind << DifferentiabilityMaskOffset) &
-             DifferentiabilityMask) |
-            (unsigned(isolation.getKind()) << IsolationMaskOffset) |
-            (sendingResult ? SendingResultMask : 0) |
-            (encodeExecutionSemantics(executionSemantics)
-             << ExecutionSemanticsMaskOffset),
-            ClangTypeInfo(type), isolation.getOpaqueType(), thrownError,
-            /*typeDependencies*/ {}, lifetimeDependencies, ScopeSignature()) {}
-
+protected:
   void checkInvariants() const;
 
-  /// Check if \c this is well-formed and create an ExtInfo.
-  ASTExtInfo build() const;
-
+public:
   constexpr Representation getRepresentation() const {
     unsigned rawRep = bits & RepresentationMask;
     return Representation(rawRep);
@@ -906,149 +887,6 @@ public:
     return isThickRepresentation(getSILRepresentation());
   }
 
-  // Note that we don't have setters. That is by design, use
-  // the following with methods instead of mutating these objects.
-  [[nodiscard]]
-  ASTExtInfoBuilder withRepresentation(Representation rep) const {
-    return ASTExtInfoBuilder(
-        (bits & ~RepresentationMask) | (unsigned)rep,
-        shouldStoreClangType(rep) ? clangTypeInfo : ClangTypeInfo(),
-        globalActor, thrownError, typeDependencies, lifetimeDependencies,
-        scopeSignature);
-  }
-  [[nodiscard]]
-  ASTExtInfoBuilder withNoEscape(bool noEscape = true) const {
-    return ASTExtInfoBuilder(
-        noEscape ? (bits | NoEscapeMask) : (bits & ~NoEscapeMask),
-        clangTypeInfo, globalActor, thrownError, typeDependencies,
-        lifetimeDependencies, scopeSignature);
-  }
-  [[nodiscard]]
-  ASTExtInfoBuilder withSendable(bool concurrent = true) const {
-    return ASTExtInfoBuilder(
-        concurrent ? (bits | SendableMask) : (bits & ~SendableMask),
-        clangTypeInfo, globalActor, thrownError, typeDependencies,
-        lifetimeDependencies, scopeSignature);
-  }
-  [[nodiscard]]
-  ASTExtInfoBuilder withAsync(bool async = true) const {
-    return ASTExtInfoBuilder(
-        async ? (bits | AsyncMask) : (bits & ~AsyncMask), clangTypeInfo,
-        globalActor, thrownError, typeDependencies, lifetimeDependencies,
-        scopeSignature);
-  }
-  [[nodiscard]]
-  ASTExtInfoBuilder withThrows(bool throws, Type thrownError) const {
-    assert(throws || !thrownError);
-    return ASTExtInfoBuilder(
-        throws ? (bits | ThrowsMask) : (bits & ~ThrowsMask), clangTypeInfo,
-        globalActor, thrownError, typeDependencies, lifetimeDependencies,
-        scopeSignature);
-  }
-
-  /// Sets the type that \p kind depends on, or removes the dependence if
-  /// \p type is null.
-  [[nodiscard]] ASTExtInfoBuilder withTypeDependency(TypeDependenceKind kind,
-                                                     Type type) const;
-
-  [[nodiscard]]
-  ASTExtInfoBuilder withThrows() const {
-    return withThrows(true, Type());
-  }
-
-  [[nodiscard]] ASTExtInfoBuilder withSendingResult(bool sending = true) const {
-    return ASTExtInfoBuilder(
-        sending ? (bits | SendingResultMask) : (bits & ~SendingResultMask),
-        clangTypeInfo, globalActor, thrownError, typeDependencies,
-        lifetimeDependencies, scopeSignature);
-  }
-
-  [[nodiscard]]
-  ASTExtInfoBuilder withCoroutine(bool coroutine = true) const {
-    return ASTExtInfoBuilder(
-        coroutine ? (bits | CoroutineMask) : (bits & ~CoroutineMask),
-        clangTypeInfo, globalActor, thrownError, typeDependencies,
-        lifetimeDependencies, scopeSignature);
-  }
-
-  [[nodiscard]]
-  ASTExtInfoBuilder
-  withDifferentiabilityKind(DifferentiabilityKind differentiability) const {
-    return ASTExtInfoBuilder(
-        (bits & ~DifferentiabilityMask) |
-            ((unsigned)differentiability << DifferentiabilityMaskOffset),
-        clangTypeInfo, globalActor, thrownError, typeDependencies,
-        lifetimeDependencies, scopeSignature);
-  }
-  [[nodiscard]]
-  ASTExtInfoBuilder withClangFunctionType(const clang::Type *type) const {
-    return ASTExtInfoBuilder(bits, ClangTypeInfo(type), globalActor,
-                             thrownError, typeDependencies,
-                             lifetimeDependencies, scopeSignature);
-  }
-
-  /// Put a SIL representation in the ExtInfo.
-  ///
-  /// SIL type lowering transiently generates AST function types with SIL
-  /// representations. However, they shouldn't persist in the AST, and
-  /// don't need to be parsed, printed, or serialized.
-  [[nodiscard]]
-  ASTExtInfoBuilder
-  withSILRepresentation(SILFunctionTypeRepresentation rep) const {
-    return ASTExtInfoBuilder(
-        (bits & ~RepresentationMask) | (unsigned)rep,
-        shouldStoreClangType(rep) ? clangTypeInfo : ClangTypeInfo(),
-        globalActor, thrownError, typeDependencies, lifetimeDependencies,
-        scopeSignature);
-  }
-
-  /// \p lifetimeDependencies should be arena allocated and not a temporary
-  /// Function types are allocated on the are arena and their ExtInfo should be
-  /// valid throughout their lifetime.
-  [[nodiscard]] ASTExtInfoBuilder withLifetimeDependencies(
-      llvm::ArrayRef<LifetimeDependenceInfo> lifetimeDependencies) const {
-    return ASTExtInfoBuilder(
-        bits, clangTypeInfo, globalActor, thrownError, typeDependencies,
-        lifetimeDependencies, scopeSignature);
-  }
-
-  [[nodiscard]] ASTExtInfoBuilder withLifetimeDependencies(
-      SmallVectorImpl<LifetimeDependenceInfo> lifetimeDependencies) const =
-      delete;
-
-  [[nodiscard]]
-  ASTExtInfoBuilder withIsolation(FunctionTypeIsolation isolation) const {
-    return ASTExtInfoBuilder(
-        (bits & ~IsolationMask) |
-            (unsigned(isolation.getKind()) << IsolationMaskOffset),
-        clangTypeInfo, isolation.getOpaqueType(), thrownError,
-        typeDependencies,
-        lifetimeDependencies, scopeSignature);
-  }
-
-  [[nodiscard]] ASTExtInfoBuilder withHasInOutResult() const {
-    return ASTExtInfoBuilder((bits | InOutResultMask), clangTypeInfo,
-                             globalActor, thrownError, typeDependencies,
-                             lifetimeDependencies, scopeSignature);
-  }
-
-  [[nodiscard]] ASTExtInfoBuilder withExecutionSemantics(
-      std::optional<ExecutionSemantics> executionSemantics) const {
-    return ASTExtInfoBuilder(
-        (bits & ~ExecutionSemanticsMask) |
-            (encodeExecutionSemantics(executionSemantics)
-             << ExecutionSemanticsMaskOffset),
-        clangTypeInfo, globalActor, thrownError, typeDependencies,
-        lifetimeDependencies, scopeSignature);
-  }
-
-  [[nodiscard]] ASTExtInfoBuilder
-  withScopeSignature(ScopeSignature scopeSignature) const {
-    return ASTExtInfoBuilder(bits, clangTypeInfo, globalActor, thrownError,
-                             typeDependencies, lifetimeDependencies,
-                             scopeSignature);
-  }
-
   void Profile(llvm::FoldingSetNodeID &ID) const {
     ID.AddInteger(bits);
     ID.AddPointer(clangTypeInfo.getType());
@@ -1063,8 +901,154 @@ public:
     }
     scopeSignature.Profile(ID);
   }
+}; // end ASTExtInfoStorage
 
-  bool isEqualTo(ASTExtInfoBuilder other, bool useClangTypes) const {
+// MARK: - ASTExtInfoMethods
+/// The \c withX methods of \c ASTExtInfoBuilder and \c ASTExtInfo. Each
+/// returns a copy of \p Derived with one property changed.
+template <typename Derived>
+class ASTExtInfoMethods : public ASTExtInfoStorage {
+protected:
+  explicit ASTExtInfoMethods(ASTExtInfoStorage storage)
+      : ASTExtInfoStorage(storage) {}
+
+private:
+  template <unsigned Mask>
+  Derived withBits(unsigned value) const {
+    ASTExtInfoStorage result = *this;
+    result.setBits<Mask>(value);
+    return Derived(result);
+  }
+
+  template <auto Field, typename T>
+  Derived withField(T value) const {
+    ASTExtInfoStorage result = *this;
+    result.*Field = value;
+    return Derived(result);
+  }
+
+public:
+  // Note that we don't have setters. That is by design, use
+  // the following with methods instead of mutating these objects.
+  [[nodiscard]]
+  Derived withRepresentation(Representation rep) const {
+    ASTExtInfoStorage result = *this;
+    result.setBits<RepresentationMask>(unsigned(rep));
+    if (!shouldStoreClangType(rep))
+      result.clangTypeInfo = ClangTypeInfo();
+    return Derived(result);
+  }
+  [[nodiscard]]
+  Derived withNoEscape(bool noEscape = true) const {
+    return withBits<NoEscapeMask>(noEscape);
+  }
+  [[nodiscard]]
+  Derived withSendable(bool concurrent = true) const {
+    return withBits<SendableMask>(concurrent);
+  }
+  [[nodiscard]]
+  Derived withAsync(bool async = true) const {
+    return withBits<AsyncMask>(async);
+  }
+  [[nodiscard]]
+  Derived withThrows(bool throws, Type thrownError) const {
+    assert(throws || !thrownError);
+    ASTExtInfoStorage result = *this;
+    result.setBits<ThrowsMask>(throws);
+    result.thrownError = thrownError;
+    return Derived(result);
+  }
+
+  /// Sets the type that \p kind depends on, or removes the dependence if
+  /// \p type is null.
+  [[nodiscard]] Derived withTypeDependency(TypeDependenceKind kind,
+                                           Type type) const;
+
+  [[nodiscard]]
+  Derived withThrows() const {
+    return withThrows(true, Type());
+  }
+
+  [[nodiscard]] Derived withSendingResult(bool sending = true) const {
+    return withBits<SendingResultMask>(sending);
+  }
+
+  [[nodiscard]]
+  Derived withCoroutine(bool coroutine = true) const {
+    return withBits<CoroutineMask>(coroutine);
+  }
+
+  [[nodiscard]]
+  Derived
+  withDifferentiabilityKind(DifferentiabilityKind differentiability) const {
+    return withBits<DifferentiabilityMask>(unsigned(differentiability));
+  }
+  [[nodiscard]]
+  Derived withClangFunctionType(const clang::Type *type) const {
+    return withField<&ASTExtInfoStorage::clangTypeInfo>(ClangTypeInfo(type));
+  }
+
+  /// Put a SIL representation in the ExtInfo.
+  ///
+  /// SIL type lowering transiently generates AST function types with SIL
+  /// representations. However, they shouldn't persist in the AST, and
+  /// don't need to be parsed, printed, or serialized.
+  [[nodiscard]]
+  Derived withSILRepresentation(SILFunctionTypeRepresentation rep) const {
+    ASTExtInfoStorage result = *this;
+    result.setBits<RepresentationMask>(unsigned(rep));
+    if (!shouldStoreClangType(rep))
+      result.clangTypeInfo = ClangTypeInfo();
+    return Derived(result);
+  }
+
+  /// \p lifetimeDependencies should be arena allocated and not a temporary
+  /// Function types are allocated on the are arena and their ExtInfo should be
+  /// valid throughout their lifetime.
+  [[nodiscard]] Derived withLifetimeDependencies(
+      llvm::ArrayRef<LifetimeDependenceInfo> lifetimeDependencies) const {
+    return withField<&ASTExtInfoStorage::lifetimeDependencies>(
+        lifetimeDependencies);
+  }
+
+  [[nodiscard]] Derived withLifetimeDependencies(
+      SmallVectorImpl<LifetimeDependenceInfo> lifetimeDependencies) const =
+      delete;
+
+  [[nodiscard]]
+  Derived withIsolation(FunctionTypeIsolation isolation) const {
+    ASTExtInfoStorage result = *this;
+    result.setBits<IsolationMask>(unsigned(isolation.getKind()));
+    result.globalActor = isolation.getOpaqueType();
+    return Derived(result);
+  }
+
+  [[nodiscard]]
+  Derived withoutIsolation() const {
+    return withIsolation(FunctionTypeIsolation::forNonIsolated());
+  }
+
+  [[nodiscard]]
+  Derived withGlobalActor(Type globalActor) const {
+    return withIsolation(FunctionTypeIsolation::forGlobalActor(globalActor));
+  }
+
+  [[nodiscard]] Derived withHasInOutResult() const {
+    return withBits<InOutResultMask>(true);
+  }
+
+  [[nodiscard]] Derived withExecutionSemantics(
+      std::optional<ExecutionSemantics> executionSemantics) const {
+    return withBits<ExecutionSemanticsMask>(
+        encodeExecutionSemantics(executionSemantics));
+  }
+
+  [[nodiscard]] Derived
+  withScopeSignature(ScopeSignature scopeSignature) const {
+    return withField<&ASTExtInfoStorage::scopeSignature>(scopeSignature);
+  }
+
+  bool isEqualTo(Derived other, bool useClangTypes) const {
     return bits == other.bits &&
            (useClangTypes ? (clangTypeInfo == other.clangTypeInfo) : true) &&
            globalActor.getPointer() == other.globalActor.getPointer() &&
@@ -1072,6 +1056,60 @@ public:
            lifetimeDependencies == other.lifetimeDependencies &&
            scopeSignature == other.scopeSignature;
   }
+}; // end ASTExtInfoMethods
+
+// MARK: - ASTExtInfoBuilder
+/// A builder type for creating an \c ASTExtInfo.
+///
+/// The main API public includes the \c withXYZ and \p build() methods.
+class ASTExtInfoBuilder : public ASTExtInfoMethods<ASTExtInfoBuilder> {
+  friend ASTExtInfoMethods<ASTExtInfoBuilder>;
+  friend ASTExtInfo;
+
+  explicit ASTExtInfoBuilder(ASTExtInfoStorage storage)
+      : ASTExtInfoMethods(storage) {}
+
+public:
+  /// An ExtInfoBuilder for a typical Swift function: @convention(swift),
+  /// @escaping, non-throwing, non-differentiable.
+  ASTExtInfoBuilder()
+      : ASTExtInfoBuilder(Representation::Swift, false, false, Type(),
+                          DifferentiabilityKind::NonDifferentiable, nullptr,
+                          FunctionTypeIsolation::forNonIsolated(),
+                          {} /* LifetimeDependenceInfo */,
+                          false /*sendingResult*/,
+                          std::nullopt /*executionSemantics*/) {}
+
+  // Constructor for polymorphic type.
+  ASTExtInfoBuilder(Representation rep, bool throws, Type thrownError)
+      : ASTExtInfoBuilder(rep, false, throws, thrownError,
+                          DifferentiabilityKind::NonDifferentiable, nullptr,
+                          FunctionTypeIsolation::forNonIsolated(),
+                          {} /* LifetimeDependenceInfo */,
+                          false /*sendingResult*/,
+                          std::nullopt /*executionSemantics*/) {}
+
+  // Constructor with almost no defaults.
+  ASTExtInfoBuilder(Representation rep, bool isNoEscape, bool throws,
+                    Type thrownError, DifferentiabilityKind diffKind,
+                    const clang::Type *type, FunctionTypeIsolation isolation,
+                    ArrayRef<LifetimeDependenceInfo> lifetimeDependencies,
+                    bool sendingResult,
+                    std::optional<ExecutionSemantics> executionSemantics)
+      : ASTExtInfoBuilder(ASTExtInfoStorage(
+            ((unsigned)rep) | (isNoEscape ? NoEscapeMask : 0) |
+                (throws ? ThrowsMask : 0) |
+                (((unsigned)diffKind << DifferentiabilityMaskOffset) &
+                 DifferentiabilityMask) |
+                (unsigned(isolation.getKind()) << IsolationMaskOffset) |
+                (sendingResult ? SendingResultMask : 0) |
+                (encodeExecutionSemantics(executionSemantics)
+                 << ExecutionSemanticsMaskOffset),
+            ClangTypeInfo(type), isolation.getOpaqueType(), thrownError,
+            /*typeDependencies*/ {}, lifetimeDependencies, ScopeSignature())) {}
+
+  /// Check if \c this is well-formed and create an ExtInfo.
+  ASTExtInfo build() const;
 }; // end ASTExtInfoBuilder
 
 // MARK: - ASTExtInfo
@@ -1082,230 +1120,35 @@ public:
 /// \code
 /// extInfo.intoBuilder().withX(x).withY(y).build()
 /// \endcode
-class ASTExtInfo {
+///
+/// Each \c withX on an \c ASTExtInfo checks its invariants, and is equivalent
+/// to making a builder and calling \c build immediately. To change several
+/// properties, chain them on a builder from \c intoBuilder().
+class ASTExtInfo : public ASTExtInfoMethods<ASTExtInfo> {
+  friend ASTExtInfoMethods<ASTExtInfo>;
   friend ASTExtInfoBuilder;
   friend AnyFunctionType;
 
-  ASTExtInfoBuilder builder;
-
-  // Only for use by ASTExtInfoBuilder::build. Don't use it elsewhere!
-  ASTExtInfo(ASTExtInfoBuilder builder) : builder(builder) {}
+  explicit ASTExtInfo(ASTExtInfoStorage storage) : ASTExtInfoMethods(storage) {
+    checkInvariants();
+  }
 
   ASTExtInfo(unsigned bits, ClangTypeInfo clangTypeInfo, Type globalActor,
              Type thrownError,
              ArrayRef<ASTExtInfoBuilder::TypeDependency> typeDependencies,
              llvm::ArrayRef<LifetimeDependenceInfo> lifetimeDependenceInfo,
              ScopeSignature scopeSignature)
-      : builder(bits, clangTypeInfo, globalActor, thrownError, typeDependencies,
-                lifetimeDependenceInfo, scopeSignature) {
-    builder.checkInvariants();
-  };
+      : ASTExtInfo(ASTExtInfoStorage(bits, clangTypeInfo, globalActor,
+                                     thrownError, typeDependencies,
+                                     lifetimeDependenceInfo, scopeSignature)) {}
 
 public:
   /// An ExtInfo for a typical Swift function: @convention(swift), @escaping,
   /// non-throwing, non-differentiable.
-  ASTExtInfo() : builder() { builder.checkInvariants(); };
+  ASTExtInfo() : ASTExtInfo(ASTExtInfoBuilder()) {}
 
   /// Create a builder with the same state as \c this.
-  ASTExtInfoBuilder intoBuilder() const { return builder; }
-
-private:
-  constexpr unsigned getBits() const { return builder.bits; }
-
-public:
-  constexpr FunctionTypeRepresentation getRepresentation() const {
-    return builder.getRepresentation();
-  }
-
-  constexpr SILFunctionTypeRepresentation getSILRepresentation() const {
-    return builder.getSILRepresentation();
-  }
-
-  constexpr bool isNoEscape() const { return builder.isNoEscape(); }
-
-  constexpr bool isSendable() const { return builder.isSendable(); }
-
-  constexpr bool isAsync() const { return builder.isAsync(); }
-
-  constexpr bool isThrowing() const { return builder.isThrowing(); }
-
-  constexpr bool isCoroutine() const { return builder.isCoroutine(); }
-
-  constexpr bool hasSendingResult() const { return builder.hasSendingResult(); }
-
-  constexpr DifferentiabilityKind getDifferentiabilityKind() const {
-    return builder.getDifferentiabilityKind();
-  }
-
-  constexpr bool isDifferentiable() const { return builder.isDifferentiable(); }
-
-  ClangTypeInfo getClangTypeInfo() const { return builder.getClangTypeInfo(); }
-
-  constexpr bool hasSelfParam() const { return builder.hasSelfParam(); }
-
-  constexpr bool hasContext() const { return builder.hasContext(); }
-
-  Type getGlobalActor() const { return builder.getGlobalActor(); }
-  Type getThrownError() const { return builder.getThrownError(); }
-
-  /// The type that \p kind of the function depends on, if any. This is only
-  /// used within the constraint system, and will contain type variables if
-  /// present.
-  Type getTypeDependencyFor(TypeDependenceKind kind) const {
-    return builder.getTypeDependencyFor(kind);
-  }
-
-  ArrayRef<ASTExtInfoBuilder::TypeDependency> getTypeDependencies() const {
-    return builder.getTypeDependencies();
-  }
-
-  ArrayRef<LifetimeDependenceInfo> getLifetimeDependencies() const {
-    return builder.getLifetimeDependencies();
-  }
-
-  ScopeSignature getScopeSignature() const {
-    return builder.getScopeSignature();
-  }
-
-  FunctionTypeIsolation getIsolation() const { return builder.getIsolation(); }
-
-  constexpr bool hasInOutResult() const { return builder.hasInOutResult(); }
-
-  constexpr std::optional<ExecutionSemantics> getExecutionSemantics() const {
-    return builder.getExecutionSemantics();
-  }
-
-  /// Returns true if values of this function type can be called at most once.
-  /// This is true for function types that may either be called exactly once or
-  /// at most once.
-  constexpr bool hasCalledAtMostOnceSemantics() const {
-    return builder.hasCalledAtMostOnceSemantics();
-  }
-
-  /// Returns true if values of this function type must be called exactly
-  /// once, which is true only for exactly-once function types.
-  constexpr bool isCalledOnce() const { return builder.isCalledOnce(); }
-
-  /// Returns true if values of this function type can't be copied.
-  constexpr bool isNoncopyable() const { return builder.isNoncopyable(); }
-
-  /// Returns true if values of this function type can't be destroyed
-  /// implicitly.
-  constexpr bool isNondeinitable() const { return builder.isNondeinitable(); }
-
-  /// Returns true if calling a value of this function type consumes the value.
-  constexpr bool isCallConsuming() const { return builder.isCallConsuming(); }
-
-  /// Helper method for changing the representation.
-  ///
-  /// Prefer using \c ASTExtInfoBuilder::withRepresentation for chaining.
-  [[nodiscard]]
-  ASTExtInfo withRepresentation(ASTExtInfoBuilder::Representation rep) const {
-    return builder.withRepresentation(rep).build();
-  }
-
-  /// Helper method for changing only the noEscape field.
-  ///
-  /// Prefer using \c ASTExtInfoBuilder::withNoEscape for chaining.
-  [[nodiscard]]
-  ASTExtInfo withNoEscape(bool noEscape = true) const {
-    return builder.withNoEscape(noEscape).build();
-  }
-
-  /// Helper method for changing only the concurrent field.
-  ///
-  /// Prefer using \c ASTExtInfoBuilder::withSendable for chaining.
-  [[nodiscard]]
-  ASTExtInfo withSendable(bool isSendable = true) const {
-    return builder.withSendable(isSendable).build();
-  }
-
-  /// Helper method for changing only the throws field.
-  ///
-  /// Prefer using \c ASTExtInfoBuilder::withThrows for chaining.
-  [[nodiscard]]
-  ASTExtInfo withThrows(bool throws, Type thrownError) const {
-    return builder.withThrows(throws, thrownError).build();
-  }
-
-  /// Helper method for changing only the throws field.
-  ///
-  /// Prefer using \c ASTExtInfoBuilder::withThrows for chaining.
-  [[nodiscard]]
-  ASTExtInfo withThrows() const {
-    return builder.withThrows(true, Type()).build();
-  }
-
-  /// Helper method for changing only the coroutine field.
-  ///
-  /// Prefer using \c ASTExtInfoBuilder::withCoroutine for chaining.
-  [[nodiscard]]
-  ASTExtInfo withCoroutine(bool coroutine = true) const {
-    return builder.withCoroutine(coroutine).build();
-  }
-
-  /// Helper method for changing only the async field.
-  ///
-  /// Prefer using \c ASTExtInfoBuilder::withAsync for chaining.
-  [[nodiscard]]
-  ASTExtInfo withAsync(bool async = true) const {
-    return builder.withAsync(async).build();
-  }
-
-  [[nodiscard]] ASTExtInfo withTypeDependency(TypeDependenceKind kind,
-                                              Type type) const {
-    return builder.withTypeDependency(kind, type).build();
-  }
-
-  [[nodiscard]] ASTExtInfo withSendingResult(bool sending = true) const {
-    return builder.withSendingResult(sending).build();
-  }
-
-  [[nodiscard]]
-  ASTExtInfo withIsolation(FunctionTypeIsolation isolation) const {
-    return builder.withIsolation(isolation).build();
-  }
-
-  [[nodiscard]]
-  ASTExtInfo withoutIsolation() const {
-    return builder.withIsolation(FunctionTypeIsolation::forNonIsolated())
-      .build();
-  }
-
-  [[nodiscard]]
-  ASTExtInfo withGlobalActor(Type globalActor) const {
-    return builder.withIsolation(
-             FunctionTypeIsolation::forGlobalActor(globalActor))
-      .build();
-  }
-
-  /// \p lifetimeDependencies should be arena allocated and not a temporary
-  /// Function types are allocated on the are arena and their ExtInfo should be
-  /// valid throughout their lifetime.
-  [[nodiscard]] ASTExtInfo withLifetimeDependencies(
-      ArrayRef<LifetimeDependenceInfo> lifetimeDependencies) const {
-    return builder.withLifetimeDependencies(lifetimeDependencies).build();
-  }
-
-  [[nodiscard]] ASTExtInfo withLifetimeDependencies(
-      SmallVectorImpl<LifetimeDependenceInfo> lifetimeDependencies) const =
-      delete;
-
-  [[nodiscard]] ASTExtInfo withExecutionSemantics(
-      std::optional<ExecutionSemantics> executionSemantics) const {
-    return builder.withExecutionSemantics(executionSemantics).build();
-  }
-
-  [[nodiscard]] ASTExtInfo
-  withScopeSignature(ScopeSignature scopeSignature) const {
-    return builder.withScopeSignature(scopeSignature).build();
-  }
-
-  void Profile(llvm::FoldingSetNodeID &ID) const { builder.Profile(ID); }
-
-  bool isEqualTo(ASTExtInfo other, bool useClangTypes) const {
-    return builder.isEqualTo(other.builder, useClangTypes);
-  }
+  ASTExtInfoBuilder intoBuilder() const { return ASTExtInfoBuilder(*this); }
 }; // end ASTExtInfo
 
 // MARK: - SILFunctionLanguage
@@ -1345,13 +1188,14 @@ SILFunctionLanguage getSILFunctionLanguage(SILFunctionTypeRepresentation rep) {
   llvm_unreachable("Unhandled SILFunctionTypeRepresentation in switch.");
 }
 
-// MARK: - SILExtInfoBuilder
-/// A builder type for creating an \c SILExtInfo.
-///
-/// The main API public includes the \c withXYZ and \p build() methods.
-class SILExtInfoBuilder {
-  friend SILExtInfo;
+// MARK: - SILExtInfoStorage
+/// The fields and getters for \c SILExtInfo or \c SILExtInfoBuilder.
+class SILExtInfoStorage {
   friend SILFunctionType;
+  friend SILExtInfoBuilder;
+  friend SILExtInfo;
+  template <typename Derived>
+  friend class SILExtInfoMethods;
 
   // If bits are added or removed, then TypeBase::SILFunctionTypeBits
   // and NumMaskBits must be updated, and they must match.
@@ -1387,7 +1231,7 @@ class SILExtInfoBuilder {
   using Language = SILFunctionLanguage;
   using Representation = SILFunctionTypeRepresentation;
 
-  SILExtInfoBuilder(unsigned bits, ClangTypeInfo clangTypeInfo,
+  SILExtInfoStorage(unsigned bits, ClangTypeInfo clangTypeInfo,
                     ArrayRef<LifetimeDependenceInfo> lifetimeDependencies)
       : bits(bits), clangTypeInfo(clangTypeInfo.getCanonical()),
         lifetimeDependencies(lifetimeDependencies) {}
@@ -1412,43 +1256,17 @@ class SILExtInfoBuilder {
             DifferentiabilityMask);
   }
 
-public:
-  /// An ExtInfoBuilder for a typical Swift function: thick, @escaping,
-  /// non-pseudogeneric, non-differentiable.
-  SILExtInfoBuilder()
-      : SILExtInfoBuilder(makeBits(SILFunctionTypeRepresentation::Thick, false,
-                                   false, false, false, false, std::nullopt,
-                                   SILFunctionTypeIsolation::forUnknown(),
-                                   DifferentiabilityKind::NonDifferentiable),
-                          ClangTypeInfo(nullptr),
-                          /*LifetimeDependenceInfo*/ {}) {}
+  constexpr unsigned getBits() const { return bits; }
 
-  SILExtInfoBuilder(Representation rep, bool isPseudogeneric, bool isNoEscape,
-                    bool isSendable, bool isAsync, bool isUnimplementable,
-                    std::optional<ExecutionSemantics> executionSemantics,
-                    SILFunctionTypeIsolation isolation,
-                    DifferentiabilityKind diffKind, const clang::Type *type,
-                    ArrayRef<LifetimeDependenceInfo> lifetimeDependenceInfo)
-      : SILExtInfoBuilder(makeBits(rep, isPseudogeneric, isNoEscape, isSendable,
-                                   isAsync, isUnimplementable,
-                                   executionSemantics, isolation, diffKind),
-                          ClangTypeInfo(type), lifetimeDependenceInfo) {}
+  template <unsigned Mask>
+  void setBits(unsigned value) {
+    bits = (bits & ~Mask) | (value << llvm::countr_zero_constexpr(Mask));
+  }
 
-  // Constructor for polymorphic type.
-  SILExtInfoBuilder(ASTExtInfoBuilder info, bool isPseudogeneric)
-      : SILExtInfoBuilder(
-            makeBits(info.getSILRepresentation(), isPseudogeneric,
-                     info.isNoEscape(), info.isSendable(), info.isAsync(),
-                     /*unimplementable*/ false, info.getExecutionSemantics(),
-                     SILFunctionTypeIsolation::fromAST(info.getIsolation()),
-                     info.getDifferentiabilityKind()),
-            info.getClangTypeInfo(), info.getLifetimeDependencies()) {}
-
+protected:
   void checkInvariants() const;
 
-  /// Check if \c this is well-formed and create an ExtInfo.
-  SILExtInfo build() const;
-
+public:
   /// What is the abstract representation of this function value?
   constexpr Representation getRepresentation() const {
     return Representation(bits & RepresentationMask);
@@ -1591,67 +1409,90 @@ public:
     llvm_unreachable("Unhandled Representation in switch.");
   }
 
+  void Profile(llvm::FoldingSetNodeID &ID) const {
+    ID.AddInteger(bits);
+    ID.AddPointer(clangTypeInfo.getType());
+    for (auto info : lifetimeDependencies) {
+      info.Profile(ID);
+    }
+  }
+}; // end SILExtInfoStorage
+
+// MARK: - SILExtInfoMethods
+/// The \c withX methods of \c SILExtInfoBuilder and \c SILExtInfo. Each
+/// returns a copy of \p Derived with one property changed.
+template <typename Derived>
+class SILExtInfoMethods : public SILExtInfoStorage {
+protected:
+  explicit SILExtInfoMethods(SILExtInfoStorage storage)
+      : SILExtInfoStorage(storage) {}
+
+private:
+  // TODO: Share withBits, withField, setBits implementation with ASTExtInfo by
+  // moving to FlagSet.
+  template <unsigned Mask>
+  Derived withBits(unsigned value) const {
+    SILExtInfoStorage result = *this;
+    result.setBits<Mask>(value);
+    return Derived(result);
+  }
+
+  template <auto Field, typename T>
+  Derived withField(T value) const {
+    SILExtInfoStorage result = *this;
+    result.*Field = value;
+    return Derived(result);
+  }
+
+public:
   // Note that we don't have setters. That is by design, use
   // the following with methods instead of mutating these objects.
   [[nodiscard]]
-  SILExtInfoBuilder withRepresentation(Representation rep) const {
-    return SILExtInfoBuilder((bits & ~RepresentationMask) | (unsigned)rep,
-                             shouldStoreClangType(rep) ? clangTypeInfo
-                                                       : ClangTypeInfo(),
-                             lifetimeDependencies);
+  Derived withRepresentation(Representation rep) const {
+    SILExtInfoStorage result = *this;
+    result.setBits<RepresentationMask>(unsigned(rep));
+    if (!shouldStoreClangType(rep))
+      result.clangTypeInfo = ClangTypeInfo();
+    return Derived(result);
   }
   [[nodiscard]]
-  SILExtInfoBuilder withIsPseudogeneric(bool isPseudogeneric = true) const {
-    return SILExtInfoBuilder(isPseudogeneric ? (bits | PseudogenericMask)
-                                             : (bits & ~PseudogenericMask),
-                             clangTypeInfo, lifetimeDependencies);
+  Derived withIsPseudogeneric(bool isPseudogeneric = true) const {
+    return withBits<PseudogenericMask>(isPseudogeneric);
   }
   [[nodiscard]]
-  SILExtInfoBuilder withNoEscape(bool noEscape = true) const {
-    return SILExtInfoBuilder(noEscape ? (bits | NoEscapeMask)
-                                      : (bits & ~NoEscapeMask),
-                             clangTypeInfo, lifetimeDependencies);
+  Derived withNoEscape(bool noEscape = true) const {
+    return withBits<NoEscapeMask>(noEscape);
   }
   [[nodiscard]]
-  SILExtInfoBuilder withSendable(bool isSendable = true) const {
-    return SILExtInfoBuilder(isSendable ? (bits | SendableMask)
-                                        : (bits & ~SendableMask),
-                             clangTypeInfo, lifetimeDependencies);
+  Derived withSendable(bool isSendable = true) const {
+    return withBits<SendableMask>(isSendable);
   }
 
   [[nodiscard]]
-  SILExtInfoBuilder withAsync(bool isAsync = true) const {
-    return SILExtInfoBuilder(isAsync ? (bits | AsyncMask) : (bits & ~AsyncMask),
-                             clangTypeInfo, lifetimeDependencies);
+  Derived withAsync(bool isAsync = true) const {
+    return withBits<AsyncMask>(isAsync);
   }
 
   [[nodiscard]]
-  SILExtInfoBuilder withNonisolatedNonsending(bool isolated = true) const {
-    return SILExtInfoBuilder(isolated
-                                 ? (bits | NonisolatedNonsendingIsolationMask)
-                                 : (bits & ~NonisolatedNonsendingIsolationMask),
-                             clangTypeInfo, lifetimeDependencies);
+  Derived withNonisolatedNonsending(bool isolated = true) const {
+    return withBits<NonisolatedNonsendingIsolationMask>(isolated);
   }
 
-  [[nodiscard]] SILExtInfoBuilder withExecutionSemantics(
+  [[nodiscard]] Derived withExecutionSemantics(
       std::optional<ExecutionSemantics> executionSemantics) const {
-    return SILExtInfoBuilder((bits & ~ExecutionSemanticsMask) |
-                                 (encodeExecutionSemantics(executionSemantics)
-                                  << ExecutionSemanticsMaskOffset),
-                             clangTypeInfo, lifetimeDependencies);
+    return withBits<ExecutionSemanticsMask>(
+        encodeExecutionSemantics(executionSemantics));
   }
 
   [[nodiscard]]
-  SILExtInfoBuilder withErasedIsolation(bool erased = true) const {
-    return SILExtInfoBuilder(erased ? (bits | ErasedIsolationMask)
-                                    : (bits & ~ErasedIsolationMask),
-                             clangTypeInfo, lifetimeDependencies);
+  Derived withErasedIsolation(bool erased = true) const {
+    return withBits<ErasedIsolationMask>(erased);
   }
   [[nodiscard]]
-  SILExtInfoBuilder withIsolation(SILFunctionTypeIsolation isolation) const {
+  Derived withIsolation(SILFunctionTypeIsolation isolation) const {
     switch (isolation.getKind()) {
     case SILFunctionTypeIsolation::Unknown:
-      return *this;
+      return static_cast<const Derived &>(*this);
     case SILFunctionTypeIsolation::NonisolatedNonsending:
       return withNonisolatedNonsending(true);
     case SILFunctionTypeIsolation::Erased:
@@ -1660,50 +1501,87 @@ public:
     llvm_unreachable("bad kind");
   }
   [[nodiscard]]
-  SILExtInfoBuilder withUnimplementable(bool isUnimplementable = true) const {
-    return SILExtInfoBuilder(isUnimplementable ? (bits | UnimplementableMask)
-                                               : (bits & ~UnimplementableMask),
-                             clangTypeInfo, lifetimeDependencies);
+  Derived withUnimplementable(bool isUnimplementable = true) const {
+    return withBits<UnimplementableMask>(isUnimplementable);
   }
 
   [[nodiscard]]
-  SILExtInfoBuilder
+  Derived
   withDifferentiabilityKind(DifferentiabilityKind differentiability) const {
-    return SILExtInfoBuilder(
-        (bits & ~DifferentiabilityMask) |
-            ((unsigned)differentiability << DifferentiabilityMaskOffset),
-        clangTypeInfo, lifetimeDependencies);
+    return withBits<DifferentiabilityMask>(unsigned(differentiability));
   }
   [[nodiscard]]
-  SILExtInfoBuilder withClangFunctionType(const clang::Type *type) const {
-    return SILExtInfoBuilder(bits, ClangTypeInfo(type).getCanonical(),
-                             lifetimeDependencies);
+  Derived withClangFunctionType(const clang::Type *type) const {
+    return withField<&SILExtInfoStorage::clangTypeInfo>(
+        ClangTypeInfo(type).getCanonical());
   }
 
   /// \p lifetimeDependencies should be arena allocated and not a temporary
   /// Function types are allocated on the are arena and their ExtInfo should be
   /// valid throughout their lifetime.
-  [[nodiscard]] SILExtInfoBuilder withLifetimeDependencies(
+  [[nodiscard]] Derived withLifetimeDependencies(
       ArrayRef<LifetimeDependenceInfo> lifetimeDependenceInfo) const {
-    return SILExtInfoBuilder(bits, clangTypeInfo, lifetimeDependenceInfo);
+    return withField<&SILExtInfoStorage::lifetimeDependencies>(
+        lifetimeDependenceInfo);
   }
 
-  [[nodiscard]] ASTExtInfoBuilder withLifetimeDependencies(
+  [[nodiscard]] Derived withLifetimeDependencies(
       SmallVectorImpl<LifetimeDependenceInfo> lifetimeDependencies) const =
       delete;
 
-  void Profile(llvm::FoldingSetNodeID &ID) const {
-    ID.AddInteger(bits);
-    ID.AddPointer(clangTypeInfo.getType());
-    for (auto info : lifetimeDependencies) {
-      info.Profile(ID);
-    }
-  }
-
-  bool isEqualTo(SILExtInfoBuilder other, bool useClangTypes) const {
+  bool isEqualTo(Derived other, bool useClangTypes) const {
     return bits == other.bits &&
            (useClangTypes ? (clangTypeInfo == other.clangTypeInfo) : true);
   }
+}; // end SILExtInfoMethods
+
+// MARK: - SILExtInfoBuilder
+/// A builder type for creating an \c SILExtInfo.
+///
+/// The main API public includes the \c withXYZ and \p build() methods.
+class SILExtInfoBuilder : public SILExtInfoMethods<SILExtInfoBuilder> {
+  friend SILExtInfoMethods<SILExtInfoBuilder>;
+  friend SILExtInfo;
+
+  explicit SILExtInfoBuilder(SILExtInfoStorage storage)
+      : SILExtInfoMethods(storage) {}
+
+public:
+  /// An ExtInfoBuilder for a typical Swift function: thick, @escaping,
+  /// non-pseudogeneric, non-differentiable.
+  SILExtInfoBuilder()
+      : SILExtInfoBuilder(SILExtInfoStorage(
+            makeBits(SILFunctionTypeRepresentation::Thick, false, false, false,
+                     false, false, std::nullopt,
+                     SILFunctionTypeIsolation::forUnknown(),
+                     DifferentiabilityKind::NonDifferentiable),
+            ClangTypeInfo(nullptr),
+            /*LifetimeDependenceInfo*/ {})) {}
+
+  SILExtInfoBuilder(Representation rep, bool isPseudogeneric, bool isNoEscape,
+                    bool isSendable, bool isAsync, bool isUnimplementable,
+                    std::optional<ExecutionSemantics> executionSemantics,
+                    SILFunctionTypeIsolation isolation,
+                    DifferentiabilityKind diffKind, const clang::Type *type,
+                    ArrayRef<LifetimeDependenceInfo> lifetimeDependenceInfo)
+      : SILExtInfoBuilder(
+            SILExtInfoStorage(makeBits(rep, isPseudogeneric, isNoEscape,
+                                       isSendable, isAsync, isUnimplementable,
+                                       executionSemantics, isolation, diffKind),
+                              ClangTypeInfo(type), lifetimeDependenceInfo)) {}
+
+  // Constructor for polymorphic type.
+  SILExtInfoBuilder(ASTExtInfoBuilder info, bool isPseudogeneric)
+      : SILExtInfoBuilder(SILExtInfoStorage(
+            makeBits(info.getSILRepresentation(), isPseudogeneric,
+                     info.isNoEscape(), info.isSendable(), info.isAsync(),
+                     /*unimplementable*/ false, info.getExecutionSemantics(),
+                     SILFunctionTypeIsolation::fromAST(info.getIsolation()),
+                     info.getDifferentiabilityKind()),
+            info.getClangTypeInfo(), info.getLifetimeDependencies())) {}
+
+  /// Check if \c this is well-formed and create an ExtInfo.
+  SILExtInfo build() const;
 }; // end SILExtInfoBuilder
 
 // MARK: - SILExtInfo
@@ -1714,30 +1592,31 @@ public:
 /// \code
 /// extInfo.intoBuilder().withX(x).withY(y).build()
 /// \endcode
-class SILExtInfo {
+///
+/// Each \c withX on a \c SILExtInfo checks its invariants, and is equivalent
+/// to making a builder and calling \c build immediately. To change several
+/// properties, chain them on a builder from \c intoBuilder().
+class SILExtInfo : public SILExtInfoMethods<SILExtInfo> {
+  friend SILExtInfoMethods<SILExtInfo>;
   friend SILExtInfoBuilder;
   friend SILFunctionType;
 
-  SILExtInfoBuilder builder;
-
-  // Only for use by SILExtInfoBuilder::build. Don't use it elsewhere!
-  SILExtInfo(SILExtInfoBuilder builder) : builder(builder) {}
+  explicit SILExtInfo(SILExtInfoStorage storage) : SILExtInfoMethods(storage) {
+    checkInvariants();
+  }
 
   SILExtInfo(unsigned bits, ClangTypeInfo clangTypeInfo,
              llvm::ArrayRef<LifetimeDependenceInfo> lifetimeDependencies)
-      : builder(bits, clangTypeInfo, lifetimeDependencies) {
-    builder.checkInvariants();
-  };
+      : SILExtInfo(
+            SILExtInfoStorage(bits, clangTypeInfo, lifetimeDependencies)) {}
 
 public:
   /// An ExtInfo for a typical Swift function: thick, @escaping,
   /// non-pseudogeneric, non-differentiable.
-  SILExtInfo() : builder() { builder.checkInvariants(); };
+  SILExtInfo() : SILExtInfo(SILExtInfoBuilder()) {}
 
   SILExtInfo(ASTExtInfo info, bool isPseudogeneric)
-      : builder(info.intoBuilder(), isPseudogeneric) {
-    builder.checkInvariants();
-  }
+      : SILExtInfo(SILExtInfoBuilder(info.intoBuilder(), isPseudogeneric)) {}
 
   /// A default ExtInfo but with a Thin convention.
   static SILExtInfo getThin() {
@@ -1750,133 +1629,7 @@ public:
   }
 
   /// Create a builder with the same state as \c this.
-  SILExtInfoBuilder intoBuilder() const { return builder; }
-
-private:
-  constexpr unsigned getBits() const { return builder.bits; }
-
-public:
-  constexpr SILFunctionTypeRepresentation getRepresentation() const {
-    return builder.getRepresentation();
-  }
-
-  constexpr SILFunctionLanguage getLanguage() const {
-    return builder.getLanguage();
-  }
-
-  constexpr bool isPseudogeneric() const { return builder.isPseudogeneric(); }
-
-  constexpr bool isNoEscape() const { return builder.isNoEscape(); }
-
-  constexpr bool isSendable() const { return builder.isSendable(); }
-
-  constexpr bool isAsync() const { return builder.isAsync(); }
-
-  constexpr bool isUnimplementable() const {
-    return builder.isUnimplementable();
-  }
-
-  constexpr std::optional<ExecutionSemantics> getExecutionSemantics() const {
-    return builder.getExecutionSemantics();
-  }
-
-  /// Returns true if values of this function type can be called at most once.
-  /// This is true for function types that may either be called exactly once or
-  /// at most once.
-  constexpr bool hasCalledAtMostOnceSemantics() const {
-    return builder.hasCalledAtMostOnceSemantics();
-  }
-
-  /// Returns true if values of this function type must be called exactly
-  /// once, which is true only for exactly-once function types.
-  constexpr bool isCalledOnce() const { return builder.isCalledOnce(); }
-
-  /// Returns true if values of this function type can't be copied.
-  constexpr bool isNoncopyable() const { return builder.isNoncopyable(); }
-
-  /// Returns true if values of this function type can't be destroyed
-  /// implicitly.
-  constexpr bool isNondeinitable() const { return builder.isNondeinitable(); }
-
-  /// Returns true if calling a value of this function type consumes the value.
-  constexpr bool isCallConsuming() const { return builder.isCallConsuming(); }
-
-  constexpr bool hasNonisolatedNonsendingIsolation() const {
-    return builder.hasNonisolatedNonsendingIsolation();
-  }
-  constexpr bool hasErasedIsolation() const {
-    return builder.hasErasedIsolation();
-  }
-  SILFunctionTypeIsolation getIsolation() const {
-    return builder.getIsolation();
-  }
-
-  constexpr DifferentiabilityKind getDifferentiabilityKind() const {
-    return builder.getDifferentiabilityKind();
-  }
-
-  constexpr bool isDifferentiable() const { return builder.isDifferentiable(); }
-
-  ClangTypeInfo getClangTypeInfo() const { return builder.getClangTypeInfo(); }
-
-  ArrayRef<LifetimeDependenceInfo> getLifetimeDependencies() const {
-    return builder.getLifetimeDependencies();
-  }
-
-  constexpr bool hasSelfParam() const { return builder.hasSelfParam(); }
-
-  constexpr bool hasContext() const { return builder.hasContext(); }
-
-  /// Helper method for changing the Representation.
-  ///
-  /// Prefer using \c SILExtInfoBuilder::withRepresentation for chaining.
-  SILExtInfo withRepresentation(SILExtInfoBuilder::Representation rep) const {
-    return builder.withRepresentation(rep).build();
-  }
-
-  /// Helper method for changing only the NoEscape field.
-  ///
-  /// Prefer using \c SILExtInfoBuilder::withNoEscape for chaining.
-  SILExtInfo withNoEscape(bool noEscape = true) const {
-    return builder.withNoEscape(noEscape).build();
-  }
-  
-  SILExtInfo withSendable(bool isSendable = true) const {
-    return builder.withSendable(isSendable).build();
-  }
-
-  SILExtInfo withAsync(bool isAsync = true) const {
-    return builder.withAsync(isAsync).build();
-  }
-
-  SILExtInfo withNonisolatedNonsendingIsolation(bool isolation = true) const {
-    return builder.withNonisolatedNonsending(isolation).build();
-  }
-
-  SILExtInfo withErasedIsolation(bool erased = true) const {
-    return builder.withErasedIsolation(erased).build();
-  }
-
-  SILExtInfo withUnimplementable(bool isUnimplementable = true) const {
-    return builder.withUnimplementable(isUnimplementable).build();
-  }
-
-  /// \p lifetimeDependencies should be arena allocated and not a temporary
-  /// Function types are allocated on the are arena and their ExtInfo should be
-  /// valid throughout their lifetime.
-  SILExtInfo withLifetimeDependencies(
-      ArrayRef<LifetimeDependenceInfo> lifetimeDependencies) const {
-    return builder.withLifetimeDependencies(lifetimeDependencies);
-  }
-
-  SILExtInfo withLifetimeDependencies(SmallVectorImpl<LifetimeDependenceInfo>
-                                          lifetimeDependencies) const = delete;
-
-  void Profile(llvm::FoldingSetNodeID &ID) const { builder.Profile(ID); }
-
-  bool isEqualTo(SILExtInfo other, bool useClangTypes) const {
-    return builder.isEqualTo(other.builder, useClangTypes);
-  }
+  SILExtInfoBuilder intoBuilder() const { return SILExtInfoBuilder(*this); }
 
   std::optional<UnexpectedClangTypeError> checkClangType() const;
 };

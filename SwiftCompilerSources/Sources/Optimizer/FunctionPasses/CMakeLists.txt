@@ -17,6 +17,7 @@ swift_compiler_sources(Optimizer
   ConstantCapturePropagation.swift
   CleanupDebugSteps.swift
   ClosureSpecialization.swift
+  CodeSinking.swift
   ComputeEscapeEffects.swift
   ComputeSideEffects.swift
   CondFailOptimization.swift
@@ -62,5 +63,6 @@ swift_compiler_sources(Optimizer
   TrivialOwnershipElimination.swift
   Verifier.swift
   PackTypeElimination.swift
+  UnownedCopyElimination.swift
   PackSpecialization.swift
 )

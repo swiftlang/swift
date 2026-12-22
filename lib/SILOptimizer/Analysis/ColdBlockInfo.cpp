@@ -117,6 +117,7 @@ static bool isColdTerminator(const TermInst *term) {
   case TermKind::CheckedCastBranchInst:
   case TermKind::CheckedCastAddrBranchInst:
   case TermKind::TryApplyInst:
+  case TermKind::TryBeginApplyInst:
   case TermKind::YieldInst:
   case TermKind::ReturnInst:
   case TermKind::ReturnBorrowInst:
@@ -304,9 +305,13 @@ bool ColdBlockInfo::inferFromEdgeProfile(SILBasicBlock *BB) {
     }
 
     succCount.push_back(count);
-    auto didSaturate = totalCount.add_saturating(count);
-    ASSERT(!didSaturate && "should rescale the profile data first");
-    (void)didSaturate;
+    if (totalCount.add_saturating(count)) {
+      // The sum of the counts doesn't fit, so we cannot compute meaningful
+      // probabilities. Skip this block and let other heuristics handle it.
+      LLVM_DEBUG(llvm::dbgs() << "ColdBlockInfo: profile counts saturate for "
+                              << toString(BB) << " (skipping)\n");
+      return false;
+    }
   }
 
   TermInst::ConstSuccessorListTy succs = BB->getSuccessors();

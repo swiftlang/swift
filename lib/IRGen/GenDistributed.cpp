@@ -99,7 +99,7 @@ using ThunkOrRequirement = llvm::PointerUnion<SILFunction *, AbstractFunctionDec
 
 static LinkEntity
 getAccessorLinking(ThunkOrRequirement accessorFor) {
-  if (auto *method = accessorFor.dyn_cast<SILFunction *>()) {
+  if (auto *method = dyn_cast<SILFunction *>(accessorFor)) {
     assert(method->isDistributed());
     return LinkEntity::forDistributedTargetAccessor(method);
   }
@@ -227,7 +227,7 @@ public:
   AccessorTarget(IRGenFunction &IGF, ThunkOrRequirement target,
                  SILFunction *dispatchTo)
       : IGF(IGF), Target(target), DispatchTo(dispatchTo) {
-    if (auto *thunk = target.dyn_cast<SILFunction *>()) {
+    if (auto *thunk = dyn_cast<SILFunction *>(target)) {
       // Use the dispatch target's lowered type so argument decoding,
       // result handling, etc. all speak its signature.
       Type = (DispatchTo ? DispatchTo : thunk)->getLoweredFunctionType();
@@ -241,16 +241,14 @@ public:
   }
 
   DeclContext *getDeclContext() const {
-    if (auto *thunk = Target.dyn_cast<SILFunction *>())
+    if (auto *thunk = dyn_cast<SILFunction *>(Target))
       return thunk->getDeclContext();
     return cast<AbstractFunctionDecl *>(Target);
   }
 
   /// The SIL function the accessor was generated for, when one exists.
   /// Null when the accessor is being emitted for a protocol requirement.
-  SILFunction *getThunk() const {
-    return Target.dyn_cast<SILFunction *>();
-  }
+  SILFunction *getThunk() const { return dyn_cast<SILFunction *>(Target); }
 
   CanSILFunctionType getType() const { return Type; }
 
@@ -504,7 +502,7 @@ void IRGenModule::emitDistributedTargetAccessor(ThunkOrRequirement target) {
   // result-buffer juggling is needed. The linking identity (the symbol
   // emitted into the accessor record) stays the regular thunk's name.
   SILFunction *dispatchTo = nullptr;
-  if (auto *thunk = target.dyn_cast<SILFunction *>()) {
+  if (auto *thunk = dyn_cast<SILFunction *>(target)) {
     if (auto *afd = thunk->getDeclRef().getAbstractFunctionDecl()) {
       if (auto *adapter = findResolvableProxyAdapterThunkDecl(afd))
         dispatchTo = getSILModule().lookUpFunction(SILDeclRef(adapter));
@@ -514,7 +512,7 @@ void IRGenModule::emitDistributedTargetAccessor(ThunkOrRequirement target) {
   // Determine whether the target thunk has a leading isolated `Builtin.ImplicitActor`.
   // If so, the accessor must gain an additional leading `isolated (any Actor)?` parameter.
   CanSILFunctionType targetTy;
-  if (auto *thunk = target.dyn_cast<SILFunction *>()) {
+  if (auto *thunk = dyn_cast<SILFunction *>(target)) {
     targetTy = (dispatchTo ? dispatchTo : thunk)->getLoweredFunctionType();
   } else {
     auto *requirement = cast<AbstractFunctionDecl *>(target);
@@ -1229,7 +1227,7 @@ void DistributedAccessor::emit() {
 FunctionPointer AccessorTarget::getPointerToTarget(llvm::Value *actorSelf) {
   auto &IGM = IGF.IGM;
 
-  if (auto *thunk = Target.dyn_cast<SILFunction *>()) {
+  if (auto *thunk = dyn_cast<SILFunction *>(Target)) {
     // Dispatch through the explicit redirect when present (decided by the
     // caller in `IRGenModule::emitDistributedTargetAccessor`), otherwise
     // through `Target`'s SIL function directly.

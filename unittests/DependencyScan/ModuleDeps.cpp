@@ -257,8 +257,8 @@ public func overlayFuncA() { }\n"));
   auto queryBContext = ScannerTool.createScanQueryContext(CommandB, {},
                                                           InitializationDiagnostics);
   // Ensure that scans that only differ in module name have distinct scanning context hashes
-  ASSERT_NE(queryAContext->ScanInstance.get()->getInvocation().getModuleScanningHash(),
-            queryBContext->ScanInstance.get()->getInvocation().getModuleScanningHash());
+  ASSERT_NE(queryAContext->ScanInstance.get()->getModuleScanningHash(),
+            queryBContext->ScanInstance.get()->getModuleScanningHash());
 }
 
 namespace {
@@ -350,9 +350,7 @@ public func funcA() { }\n"));
 
     ModuleDependenciesCache ScanCache(
         QueryContext->ScanInstance.get()->getMainModule()->getNameStr().str(),
-        QueryContext->ScanInstance.get()
-            ->getInvocation()
-            .getModuleScanningHash());
+        QueryContext->ScanInstance.get()->getModuleScanningHash());
     auto DependenciesOrErr =
         performModuleScan(*ScanningService, ScanCache, *QueryContext);
 

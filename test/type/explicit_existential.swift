@@ -101,6 +101,16 @@ do {
   }
 }
 
+func testCaughtErrorType() {
+  enum CaughtError: Error { case failed }
+
+  do throws(Error) { throw CaughtError.failed } catch {}
+  // expected-explicit-any-warning@-1 {{use of protocol 'Error' as a type must be written 'any Error'; this will be an error in a future Swift language mode}}{{13-18=any Error}}
+  // expected-explicit-any-adopt-warning@-2 {{use of protocol 'Error' as a type must be written 'any Error'}}{{documentation-file=existential-any}}{{13-18=any Error}}
+
+  do throws(any Error) { throw CaughtError.failed } catch {}
+}
+
 func testHasAssoc(_ x: Any, _: any HasAssoc) {
   if let p = x as? any HasAssoc {
     p.foo()
@@ -203,7 +213,7 @@ protocol P3 {}
 do {
   // Test that we don't accidentally misparse an 'any' type as a 'some' type
   // and vice versa.
-  let _: P1 & any P2 // expected-error {{'any' should appear at the beginning of a composition}} {{15-19=}} {{10-10=any }}
+  let _: P1 & any P2 // expected-cparser-error {{'any' should appear at the beginning of a composition}} {{15-19=}} {{10-10=any }} expected-astgen-error {{'any' should appear at the beginning of a composition}} {{15-19=}} {{10-12=any P1}}
   let _: any P1 & any P2 // expected-error {{'any' should appear at the beginning of a composition}} {{19-23=}}
   let _: any P1 & P2 & any P3 // expected-error {{'any' should appear at the beginning of a composition}} {{24-28=}}
   let _: any P1 & some P2 // expected-error {{'some' should appear at the beginning of a composition}} {{19-24=}}

@@ -332,7 +332,7 @@ public:
   ClangImporter &operator=(const ClangImporter &) = delete;
   ClangImporter &operator=(ClangImporter &&) = delete;
 
-  ~ClangImporter();
+  ~ClangImporter() override;
 
   /// Create a new clang::DependencyCollector customized to
   /// ClangImporter's specific uses.
@@ -419,6 +419,24 @@ public:
   StructDecl *
   instantiateCXXClassTemplate(clang::ClassTemplateDecl *decl,
                       ArrayRef<clang::TemplateArgument> arguments) override;
+
+  /// Instantiate `__SwiftSubclassShim<Base, Size, Align, DestroyFields>`
+  /// which provides the backing storage for a Swift class which subclasses the
+  /// C++ foreign reference type \p base and adds \p swiftFieldsSize bytes of
+  /// stored properties.
+  ///
+  /// The shim's virtual destructor calls \p destroySwiftFields to destroy the
+  /// Swift stored properties.
+  const clang::CXXRecordDecl *instantiateForeignReferenceSubclassShim(
+      const clang::CXXRecordDecl *base, uint64_t swiftFieldsSize,
+      uint64_t swiftFieldsAlign, const clang::FunctionDecl *destroySwiftFields);
+
+  /// Get or create the declaration of a Clang function, to be used as the
+  /// `DestroyFields` callback of a subclass shim.
+  ///
+  /// IRGen defines it in the module of the subclass.
+  clang::FunctionDecl *
+  getForeignReferenceSubclassDestroyFieldsThunk(StringRef name);
 
   ConcreteDeclRef getCXXFunctionTemplateSpecialization(SubstitutionMap subst,
                                                        ValueDecl *decl,
@@ -841,11 +859,17 @@ public:
   ValueDecl *getForwardingSource(const ValueDecl *decl) override;
   ValueDecl *getCalledBaseCxxMethod(const ValueDecl *decl) override;
   bool isMemberSynthesizedPerType(const ValueDecl *decl) override;
+  void defineConstructorIfNeeded(const clang::CXXConstructorDecl *) override;
 
   std::pair<const clang::FunctionDecl *, const clang::FunctionDecl *>
   getForeignReferenceTypeOperations(const clang::RecordDecl *decl) override;
 
-  UnusableForeignType exposesUnusableForeignType(Type type) override;
+  void recordDeclForUnusableForeignTypeCheck(const Decl *D) override;
+
+  void recordExprForUnusableForeignTypeCheck(const Expr *E,
+                                             const DeclContext *DC) override;
+
+  void diagnoseUnusableForeignTypes() override;
 
   const clang::CXXMethodDecl *
   lookupCXXAssignmentOperator(const clang::CXXRecordDecl *decl, bool isMove);
@@ -916,11 +940,6 @@ bool isCxxStdModule(const clang::Module *module);
 /// (std_vector, std_iosfwd, etc).
 bool isCxxStdModule(StringRef moduleName, bool IsSystem);
 
-/// Returns the pointee type if the given type is a C++ `const`
-/// reference type, `None` otherwise.
-std::optional<clang::QualType>
-getCxxReferencePointeeTypeOrNone(const clang::Type *type);
-
 /// How a C++ reference parameter is represented in Swift.
 enum class CxxReferenceParameterKind {
   /// `const T&` / `const T&&`: `borrowing T`.
@@ -947,6 +966,22 @@ classifyCxxReferenceParameter(clang::QualType type);
 /// Determine whether the given Clang record declaration has an attribute that
 /// makes it import as a reference types. Does not check its bases, if any.
 bool hasImportReferenceAttr(const clang::RecordDecl *decl);
+
+/// The declaration whose swift_attrs apply to \p decl. That is \p decl itself,
+/// except for a class template specialization that has not been instantiated
+/// yet: it carries none of the attributes of its template, so they are read
+/// from the template's pattern instead. This is only done when that pattern is
+/// known, i.e. when the template has no partial specializations; otherwise the
+/// pattern is only decided on instantiation, and \p decl is returned as is.
+///
+/// A partial specialization that only becomes visible after the answer was
+/// used (e.g. from a module imported later) is not accounted for.
+const clang::Decl *getSwiftAttrSource(const clang::Decl *decl);
+
+/// The swift_attrs that apply to \p decl; see getSwiftAttrSource.
+inline auto getSwiftAttrs(const clang::Decl *decl) {
+  return getSwiftAttrSource(decl)->specific_attrs<clang::SwiftAttrAttr>();
+}
 
 /// Whether any declaration of \p decl carries one of the given swift_attrs.
 /// Within a translation unit a swift_attr propagates to later redeclarations
@@ -1051,8 +1086,21 @@ bool isClangCxxRecord(const DeclContext *dc);
 /// The C++ name of an overloaded operator, e.g. "operator==".
 StringRef getCxxOperatorName(clang::OverloadedOperatorKind op);
 
-/// The overloaded operator named \p name, e.g. "operator==", if any.
-std::optional<clang::OverloadedOperatorKind> getCxxOperatorKind(StringRef name);
+/// If \p type is a `Ref<MutableCell<T>>` or a `Ref<Cell<T>>`, or an optional
+/// one, returns `T` and sets \p isConst.
+Type getCellReferent(Type type, bool &isConst);
+
+/// If \p type, a parameter type of an `@implementation` function, spells the
+/// reference or `__single` pointer \p clangType as a `Ref` of a cell, returns
+/// the imported type of that parameter. An optional `Ref` spells a pointer
+/// that may be null.
+Type getCellParameterProjection(Type type, clang::QualType clangType);
+
+/// If \p dc is an extension of `Ref<MutableCell<T>>` or `Ref<Cell<T>>` where
+/// `T` is a C++ struct or class imported as a value type, returns `T`'s
+/// declaration and sets \p isConst. An instance method declared there takes
+/// the `this` of a method of `T` as its `self`.
+NominalTypeDecl *getCellSelfRecord(const DeclContext *dc, bool &isConst);
 
 /// Enumerate and import all members of the C++ namespace represented by
 /// \p namespaceEnum, invoking \p emit once for each newly imported member.
@@ -1088,27 +1136,6 @@ void forEachCXXNamespaceMember(EnumDecl *namespaceEnum,
 bool isSymbolicCircularBase(const clang::CXXRecordDecl *templatedClass,
                             const clang::RecordDecl *base);
 
-/// Match a `[[swift_attr("...")]]` annotation on the given Clang decl.
-///
-/// \param decl The Clang declaration to inspect.
-/// \param patterns List of (attribute name, value) pairs.
-/// \returns The value for the first matching attribute, or `std::nullopt`.
-template <typename T>
-std::optional<T>
-matchSwiftAttr(const clang::Decl *decl,
-               llvm::ArrayRef<std::pair<llvm::StringRef, T>> patterns) {
-  if (!decl)
-    return std::nullopt;
-
-  for (const auto *swiftAttr : decl->specific_attrs<clang::SwiftAttrAttr>()) {
-    for (const auto &p : patterns) {
-      if (swiftAttr->getAttribute() == p.first)
-        return p.second;
-    }
-  }
-  return std::nullopt;
-}
-
 /// Determines the foreign reference ownership convention for the return value
 /// using `SWIFT_RETURNS_(UN)RETAINED` on the API; falls back to
 /// `SWIFT_RETURNED_AS_(UN)RETAINED_BY_DEFAULT` on the pointee record type.
@@ -1117,21 +1144,6 @@ matchSwiftAttr(const clang::Decl *decl,
 /// \returns Matched `ResultConvention`, or `std::nullopt` if none applies.
 std::optional<ResultConvention>
 getOwnershipOfReturnedFRT(const clang::NamedDecl *decl, ASTContext &ctx);
-
-/// Determines the ownership convention of functions that return libkern's
-/// OSMetaClassBase or one of its subclasses.
-///
-/// - Methods which start with "get" or "Get" are assumed to be getters.
-///   They return at "+0" and the caller is not responsible for releasing the
-///   returned object.
-///
-/// - All other methods are assumed to return at "+1", and the caller is
-///   responsible for releasing the returned object.
-///
-/// \param decl The Clang function or method declaration to inspect.
-/// \returns Matched `ResultConvention`, or `std::nullopt` if none applies.
-std::optional<ResultConvention>
-getLibkernOwnershipOfReturnedFRT(const clang::NamedDecl *decl, ASTContext &ctx);
 
 /// Iterator categories, based on the std iterator tags
 enum class CxxIteratorCategory {

@@ -82,6 +82,8 @@ struct AddressWithAccessPath {
     switch accessPath.base {
     case .argument(let arg):
       return arg.convention == .indirectInGuaranteed
+    case .valueToAddress(let vta):
+      return (vta.storageValue as? FunctionArgument)?.convention == .indirectInGuaranteed
     default:
       return false
     }
@@ -395,7 +397,7 @@ struct AliasAnalysis {
 
     case let endApply as EndApplyInst:
       let beginApply = endApply.beginApply
-      if case .yield(let addr) = memLoc.accessBase, addr.parentInstruction == beginApply {
+      if case .yield(let addr) = memLoc.accessBase, addr.coroutine == beginApply {
         // The lifetime of yielded values always end at the end_apply. This is required because a yielded
         // address is non-aliasing inside the begin/end_apply scope, but might be aliasing after the end_apply.
         // For example, if the callee yields an `ref_element_addr` (which is encapsulated in a begin/end_access).
@@ -406,7 +408,7 @@ struct AliasAnalysis {
 
     case let abortApply as AbortApplyInst:
       let beginApply = abortApply.beginApply
-      if case .yield(let addr) = memLoc.accessBase, addr.parentInstruction == beginApply {
+      if case .yield(let addr) = memLoc.accessBase, addr.coroutine == beginApply {
         // See the comment for `end_apply` above.
         return .worstEffects
       }
@@ -513,7 +515,7 @@ struct AliasAnalysis {
     case .stack, .global, .argument, .storeBorrow:
       // Those access bases cannot be interior pointers of a borrowed value
       return .noEffects
-    case .pointer, .borrowMutateAccessor, .index, .unidentified, .yield:
+    case .pointer, .borrowMutateAccessor, .valueToAddress, .index, .unidentified, .yield:
       // We don't know anything about this address -> get the conservative effects
       return defaultEffects(of: endBorrow, on: memLoc)
     case .box, .class, .tail:

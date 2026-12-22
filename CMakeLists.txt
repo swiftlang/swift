@@ -1035,6 +1035,22 @@ else()
   swift_common_unified_build_config(SWIFT)
 endif()
 
+# HandleLLVMOptions puts C/C++ compiler-driver flags (-Wl,..., -fuse-ld=...)
+# into CMAKE_{SHARED,MODULE}_LINKER_FLAGS, which swiftc rejects. CMake passes
+# these variables to Swift library links when CMP0157 is NEW, but not when it
+# is OLD, so restrict them to non-Swift links to get the same behavior for
+# either policy setting.
+set(SWIFT_C_CXX_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS}")
+foreach(_swift_link_type SHARED MODULE)
+  separate_arguments(_swift_link_flags NATIVE_COMMAND
+    "${CMAKE_${_swift_link_type}_LINKER_FLAGS}")
+  set(CMAKE_${_swift_link_type}_LINKER_FLAGS "")
+  foreach(_swift_link_flag IN LISTS _swift_link_flags)
+    add_link_options("$<$<AND:$<NOT:$<LINK_LANGUAGE:Swift>>,$<STREQUAL:$<TARGET_PROPERTY:TYPE>,${_swift_link_type}_LIBRARY>>:${_swift_link_flag}>")
+  endforeach()
+endforeach()
+unset(_swift_link_flags)
+
 # Mirror HandleLLVMOptions.cmake's LLVM_ENABLE_INDEX_STORE behavior for the
 # Swift compile language. HandleLLVMOptions only appends -index-store-path to
 # CMAKE_C_FLAGS / CMAKE_CXX_FLAGS, so swiftc invocations would otherwise miss
@@ -1133,6 +1149,18 @@ endif()
 
 if(SWIFT_BUILD_SARIF)
   add_definitions(-DSWIFT_BUILD_SARIF)
+endif()
+
+option(SWIFT_ENABLE_ASTGEN_BY_DEFAULT
+  "Parse source files with the swift-syntax parser and ASTGen unless \
+-disable-experimental-feature ParserASTGen is passed"
+  FALSE)
+if(SWIFT_ENABLE_ASTGEN_BY_DEFAULT)
+  if(NOT SWIFT_BUILD_SWIFT_SYNTAX)
+    message(FATAL_ERROR
+      "SWIFT_ENABLE_ASTGEN_BY_DEFAULT requires SWIFT_BUILD_SWIFT_SYNTAX")
+  endif()
+  add_definitions(-DSWIFT_ENABLE_ASTGEN_BY_DEFAULT)
 endif()
 
 if(SWIFT_BUILD_IMMEDIATE_MODE)

@@ -589,6 +589,24 @@ public struct Builder {
     }
     return notifyNew(apply.getAs(BeginApplyInst.self))
   }
+
+  @discardableResult
+  public func createTryBeginApply(
+    function: Value,
+    _ substitutionMap: SubstitutionMap,
+    arguments: [Value],
+    normalBlock: BasicBlock,
+    errorBlock: BasicBlock,
+    specializationInfo: ApplyInst.SpecializationInfo = ApplyInst.SpecializationInfo(),
+    argumentLocationsFrom: ApplySite? = nil
+  ) -> TryBeginApplyInst {
+    let apply = arguments.withBridgedValues { valuesRef in
+      bridged.createTryBeginApply(function.bridged, substitutionMap.bridged, valuesRef,
+                                  normalBlock.bridged, errorBlock.bridged, specializationInfo,
+                                  argumentLocationsFrom.bridged)
+    }
+    return notifyNew(apply.getAs(TryBeginApplyInst.self))
+  }
   
   public func createWitnessMethod(lookupType: CanonicalType,
                                   conformance: Conformance,
@@ -932,7 +950,7 @@ public struct Builder {
   }
 
   @discardableResult
-  public func createEndApply(beginApply: BeginApplyInst) -> EndApplyInst {
+  public func createEndApply(beginApply: any CoroutineApplySite) -> EndApplyInst {
     let endApply = bridged.createEndApply(beginApply.token.bridged)
     return notifyNew(endApply.getAs(EndApplyInst.self))
   }

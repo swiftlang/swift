@@ -1703,7 +1703,7 @@ static bool isMainDispatchQueueMember(ConstraintLocator *locator) {
       !locator->isLastElement<LocatorPathElt::Member>())
     return false;
 
-  auto expr = locator->getAnchor().dyn_cast<Expr *>();
+  auto expr = dyn_cast_if_present<Expr *>(locator->getAnchor());
   if (!expr)
     return false;
 

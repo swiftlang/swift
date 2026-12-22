@@ -44,6 +44,7 @@ struct ApplySiteKind {
     PartialApplyInst = unsigned(SILInstructionKind::PartialApplyInst),
     TryApplyInst = unsigned(SILInstructionKind::TryApplyInst),
     BeginApplyInst = unsigned(SILInstructionKind::BeginApplyInst),
+    TryBeginApplyInst = unsigned(SILInstructionKind::TryBeginApplyInst),
   } value;
 
   explicit ApplySiteKind(SILInstructionKind kind) {
@@ -72,6 +73,8 @@ private:
       return ApplySiteKind::TryApplyInst;
     case SILInstructionKind::BeginApplyInst:
       return ApplySiteKind::BeginApplyInst;
+    case SILInstructionKind::TryBeginApplyInst:
+      return ApplySiteKind::TryBeginApplyInst;
     default:
       return std::nullopt;
     }
@@ -95,6 +98,7 @@ public:
   ApplySite(PartialApplyInst *inst) : Inst(inst) {}
   ApplySite(TryApplyInst *inst) : Inst(inst) {}
   ApplySite(BeginApplyInst *inst) : Inst(inst) {}
+  ApplySite(TryBeginApplyInst *inst) : Inst(inst) {}
 
   SILModule &getModule() const { return Inst->getModule(); }
 
@@ -110,6 +114,8 @@ public:
       return ApplySite(cast<BeginApplyInst>(inst));
     case ApplySiteKind::TryApplyInst:
       return ApplySite(cast<TryApplyInst>(inst));
+    case ApplySiteKind::TryBeginApplyInst:
+      return ApplySite(cast<TryBeginApplyInst>(inst));
     case ApplySiteKind::PartialApplyInst:
       return ApplySite(cast<PartialApplyInst>(inst));
     }
@@ -146,6 +152,8 @@ public:
       return cast<PartialApplyInst>(Inst)->OPERATION;                          \
     case ApplySiteKind::TryApplyInst:                                          \
       return cast<TryApplyInst>(Inst)->OPERATION;                              \
+    case ApplySiteKind::TryBeginApplyInst:                                     \
+      return cast<TryBeginApplyInst>(Inst)->OPERATION;                         \
     }                                                                          \
     llvm_unreachable("covered switch");                                        \
   } while (0)
@@ -427,6 +435,7 @@ private:
     case ApplySiteKind::ApplyInst:
     case ApplySiteKind::BeginApplyInst:
     case ApplySiteKind::TryApplyInst:
+    case ApplySiteKind::TryBeginApplyInst:
       return 0;
     case ApplySiteKind::PartialApplyInst:
       // The arguments to partial_apply are a suffix of the partial_apply's
@@ -581,6 +590,8 @@ public:
       return cast<BeginApplyInst>(Inst)->hasSelfArgument();
     case ApplySiteKind::TryApplyInst:
       return cast<TryApplyInst>(Inst)->hasSelfArgument();
+    case ApplySiteKind::TryBeginApplyInst:
+      return cast<TryBeginApplyInst>(Inst)->hasSelfArgument();
     case ApplySiteKind::PartialApplyInst:
       llvm_unreachable("unhandled case");
     }
@@ -596,6 +607,8 @@ public:
       return cast<BeginApplyInst>(Inst)->getSelfArgument();
     case ApplySiteKind::TryApplyInst:
       return cast<TryApplyInst>(Inst)->getSelfArgument();
+    case ApplySiteKind::TryBeginApplyInst:
+      return cast<TryBeginApplyInst>(Inst)->getSelfArgument();
     case ApplySiteKind::PartialApplyInst:
       llvm_unreachable("unhandled case");
     }
@@ -611,6 +624,8 @@ public:
       return cast<BeginApplyInst>(Inst)->getSelfArgumentOperand();
     case ApplySiteKind::TryApplyInst:
       return cast<TryApplyInst>(Inst)->getSelfArgumentOperand();
+    case ApplySiteKind::TryBeginApplyInst:
+      return cast<TryBeginApplyInst>(Inst)->getSelfArgumentOperand();
     case ApplySiteKind::PartialApplyInst:
       llvm_unreachable("Unhandled cast");
     }
@@ -626,6 +641,8 @@ public:
       return cast<BeginApplyInst>(Inst)->getIsolatedArgumentOperandOrNullPtr();
     case ApplySiteKind::TryApplyInst:
       return cast<TryApplyInst>(Inst)->getIsolatedArgumentOperandOrNullPtr();
+    case ApplySiteKind::TryBeginApplyInst:
+      return cast<TryBeginApplyInst>(Inst)->getIsolatedArgumentOperandOrNullPtr();
     case ApplySiteKind::PartialApplyInst:
       llvm_unreachable("Unhandled case");
     }
@@ -641,6 +658,8 @@ public:
       return cast<BeginApplyInst>(Inst)->getArgumentsWithoutSelf();
     case ApplySiteKind::TryApplyInst:
       return cast<TryApplyInst>(Inst)->getArgumentsWithoutSelf();
+    case ApplySiteKind::TryBeginApplyInst:
+      return cast<TryBeginApplyInst>(Inst)->getArgumentsWithoutSelf();
     case ApplySiteKind::PartialApplyInst:
       llvm_unreachable("Unhandled case");
     }
@@ -656,6 +675,8 @@ public:
       return cast<BeginApplyInst>(Inst)->getOperandsWithoutSelf();
     case ApplySiteKind::TryApplyInst:
       return cast<TryApplyInst>(Inst)->getOperandsWithoutSelf();
+    case ApplySiteKind::TryBeginApplyInst:
+      return cast<TryBeginApplyInst>(Inst)->getOperandsWithoutSelf();
     case ApplySiteKind::PartialApplyInst:
       llvm_unreachable("Unhandled case");
     }
@@ -670,6 +691,8 @@ public:
       return cast<BeginApplyInst>(Inst)->getOperandsWithoutSelf();
     case ApplySiteKind::TryApplyInst:
       return cast<TryApplyInst>(Inst)->getOperandsWithoutSelf();
+    case ApplySiteKind::TryBeginApplyInst:
+      return cast<TryBeginApplyInst>(Inst)->getOperandsWithoutSelf();
     case ApplySiteKind::PartialApplyInst:
       llvm_unreachable("Unhandled case");
     }
@@ -682,6 +705,7 @@ public:
       return cast<ApplyInst>(Inst)->hasGuaranteedResult();
     case ApplySiteKind::BeginApplyInst:
     case ApplySiteKind::TryApplyInst:
+    case ApplySiteKind::TryBeginApplyInst:
     case ApplySiteKind::PartialApplyInst:
       return false;
     }
@@ -694,6 +718,7 @@ public:
       return cast<ApplyInst>(Inst)->hasAddressResult();
     case ApplySiteKind::BeginApplyInst:
     case ApplySiteKind::TryApplyInst:
+    case ApplySiteKind::TryBeginApplyInst:
     case ApplySiteKind::PartialApplyInst:
       return false;
     }
@@ -716,6 +741,8 @@ public:
       return cast<BeginApplyInst>(Inst)->getApplyOptions();
     case ApplySiteKind::TryApplyInst:
       return cast<TryApplyInst>(Inst)->getApplyOptions();
+    case ApplySiteKind::TryBeginApplyInst:
+      return cast<TryBeginApplyInst>(Inst)->getApplyOptions();
     case ApplySiteKind::PartialApplyInst:
       return ApplyOptions();
     }
@@ -825,6 +852,7 @@ struct FullApplySiteKind {
     ApplyInst = unsigned(SILInstructionKind::ApplyInst),
     TryApplyInst = unsigned(SILInstructionKind::TryApplyInst),
     BeginApplyInst = unsigned(SILInstructionKind::BeginApplyInst),
+    TryBeginApplyInst = unsigned(SILInstructionKind::TryBeginApplyInst),
   } value;
 
   explicit FullApplySiteKind(SILInstructionKind kind) {
@@ -852,6 +880,8 @@ private:
       return FullApplySiteKind::TryApplyInst;
     case SILInstructionKind::BeginApplyInst:
       return FullApplySiteKind::BeginApplyInst;
+    case SILInstructionKind::TryBeginApplyInst:
+      return FullApplySiteKind::TryBeginApplyInst;
     default:
       return std::nullopt;
     }
@@ -870,6 +900,7 @@ public:
   FullApplySite(ApplyInst *inst) : ApplySite(inst) {}
   FullApplySite(BeginApplyInst *inst) : ApplySite(inst) {}
   FullApplySite(TryApplyInst *inst) : ApplySite(inst) {}
+  FullApplySite(TryBeginApplyInst *inst) : ApplySite(inst) {}
 
   static FullApplySite isa(SILInstruction *inst) {
     auto kind = FullApplySiteKind::fromNodeKind(inst->getKind());
@@ -882,6 +913,8 @@ public:
       return FullApplySite(cast<BeginApplyInst>(inst));
     case FullApplySiteKind::TryApplyInst:
       return FullApplySite(cast<TryApplyInst>(inst));
+    case FullApplySiteKind::TryBeginApplyInst:
+      return FullApplySite(cast<TryBeginApplyInst>(inst));
     }
     llvm_unreachable("covered switch");
   }
@@ -916,9 +949,9 @@ public:
     switch (getKind()) {
     case FullApplySiteKind::ApplyInst:
       return SILValue(cast<ApplyInst>(getInstruction()));
-    case FullApplySiteKind::BeginApplyInst: {
+    case FullApplySiteKind::BeginApplyInst:
+    case FullApplySiteKind::TryBeginApplyInst:
       return SILValue();
-    }
     case FullApplySiteKind::TryApplyInst: {
       auto *normalBlock = cast<TryApplyInst>(getInstruction())->getNormalBB();
       assert(normalBlock->getNumArguments() == 1 &&
@@ -935,11 +968,12 @@ public:
     case FullApplySiteKind::ApplyInst:
     case FullApplySiteKind::BeginApplyInst:
       return SILValue();
-    case FullApplySiteKind::TryApplyInst: {
+    case FullApplySiteKind::TryApplyInst:
+    case FullApplySiteKind::TryBeginApplyInst: {
       if (getNumIndirectSILErrorResults())
         return SILValue(); // Not a direct @error convention.
 
-      auto *errBlock = cast<TryApplyInst>(getInstruction())->getErrorBB();
+      auto *errBlock = cast<TryApplyInstBase>(getInstruction())->getErrorBB();
       assert(errBlock->getNumArguments() == 1 &&
              "Expected this try_apply to have a single direct error result");
       return errBlock->getArgument(0);
@@ -988,6 +1022,8 @@ public:
       return cast<ApplyInst>(getInstruction())->getInoutArguments();
     case FullApplySiteKind::TryApplyInst:
       return cast<TryApplyInst>(getInstruction())->getInoutArguments();
+    case FullApplySiteKind::TryBeginApplyInst:
+      return cast<TryBeginApplyInst>(getInstruction())->getInoutArguments();
     case FullApplySiteKind::BeginApplyInst:
       return cast<BeginApplyInst>(getInstruction())->getInoutArguments();
     }
@@ -1000,6 +1036,8 @@ public:
       return cast<ApplyInst>(getInstruction())->getAutoDiffSemanticResultArguments();
     case FullApplySiteKind::TryApplyInst:
       return cast<TryApplyInst>(getInstruction())->getAutoDiffSemanticResultArguments();
+    case FullApplySiteKind::TryBeginApplyInst:
+      return cast<TryBeginApplyInst>(getInstruction())->getAutoDiffSemanticResultArguments();
     case FullApplySiteKind::BeginApplyInst:
       return cast<BeginApplyInst>(getInstruction())->getAutoDiffSemanticResultArguments();
     }
@@ -1019,6 +1057,7 @@ public:
     case FullApplySiteKind::TryApplyInst:
       return false;
     case FullApplySiteKind::BeginApplyInst:
+    case FullApplySiteKind::TryBeginApplyInst:
       return true;
     }
     llvm_unreachable("Covered switch isn't covered?!");
@@ -1047,6 +1086,8 @@ public:
       return cast<TryApplyInst>(**this)->getIsolationCrossing();
     case FullApplySiteKind::BeginApplyInst:
       return cast<BeginApplyInst>(**this)->getIsolationCrossing();
+    case FullApplySiteKind::TryBeginApplyInst:
+      return cast<TryBeginApplyInst>(**this)->getIsolationCrossing();
     }
     llvm_unreachable("covered switch");
   }
@@ -1059,6 +1100,8 @@ public:
       return cast<TryApplyInst>(**this)->getSubstitutionMap();
     case FullApplySiteKind::BeginApplyInst:
       return cast<BeginApplyInst>(**this)->getSubstitutionMap();
+    case FullApplySiteKind::TryBeginApplyInst:
+      return cast<TryBeginApplyInst>(**this)->getSubstitutionMap();
     }
     llvm_unreachable("covered switch");
   }
@@ -1085,6 +1128,122 @@ public:
 
   static bool classof(const SILInstruction *inst) {
     return bool(FullApplySiteKind::fromNodeKind(inst->getKind()));
+  }
+};
+
+//===----------------------------------------------------------------------===//
+//                             CoroutineApplySite
+//===----------------------------------------------------------------------===//
+
+/// A begin_apply or a try_begin_apply.
+class CoroutineApplySite : public FullApplySite {
+public:
+  CoroutineApplySite() : FullApplySite() {}
+  explicit CoroutineApplySite(SILInstruction *inst) : FullApplySite(inst) {
+    assert(classof(inst) && "not a coroutine apply instruction?");
+  }
+  CoroutineApplySite(BeginApplyInst *inst) : FullApplySite(inst) {}
+  CoroutineApplySite(TryBeginApplyInst *inst) : FullApplySite(inst) {}
+
+  static CoroutineApplySite isa(SILInstruction *inst) {
+    if (auto *bai = dyn_cast<BeginApplyInst>(inst)) {
+      return bai;
+    }
+    if (auto *tbai = dyn_cast<TryBeginApplyInst>(inst)) {
+      return tbai;
+    }
+    return CoroutineApplySite();
+  }
+
+  /// Returns the coroutine apply site whose token is \p value, or an empty
+  /// site if \p value is not a token.
+  static CoroutineApplySite forToken(SILValue value);
+
+  /// Returns the coroutine apply site that yields \p value, or an empty site
+  /// if \p value is not a yielded value.
+  static CoroutineApplySite forYieldedValue(SILValue value);
+
+  bool isCalleeAllocated() const {
+    return getSubstCalleeType()->isCalleeAllocatedCoroutine();
+  }
+
+  SILValue getToken() const {
+    if (auto *bai = dyn_cast<BeginApplyInst>(getInstruction())) {
+      return bai->getTokenResult();
+    }
+    return cast<TryBeginApplyInst>(getInstruction())->getTokenArgument();
+  }
+
+  /// Returns null if the coroutine is not callee-allocated.
+  SILValue getCalleeAllocation() const {
+    if (auto *bai = dyn_cast<BeginApplyInst>(getInstruction())) {
+      return bai->getCalleeAllocationResult();
+    }
+    return cast<TryBeginApplyInst>(getInstruction())
+        ->getCalleeAllocationArgument();
+  }
+
+  unsigned getNumYields() const {
+    return getSubstCalleeType()->getNumYields();
+  }
+
+  SILValue getYieldedValue(unsigned index) const {
+    if (auto *bai = dyn_cast<BeginApplyInst>(getInstruction())) {
+      return bai->getYieldedValues()[index];
+    }
+    return cast<TryBeginApplyInst>(getInstruction())->getYieldedValues()[index];
+  }
+
+  void getYieldedValues(SmallVectorImpl<SILValue> &values) const {
+    for (unsigned i : range(getNumYields())) {
+      values.push_back(getYieldedValue(i));
+    }
+  }
+
+  EndApplyRange getEndApplyUses() const {
+    return makeOptionalTransformRange(getToken()->getUses(), EndApplyFilter());
+  }
+
+  /// The block in which the coroutine is suspended: the parent block of a
+  /// begin_apply, or the normal block of a try_begin_apply.
+  SILBasicBlock *getSuspendedBlock() const {
+    if (auto *tbai = dyn_cast<TryBeginApplyInst>(getInstruction())) {
+      return tbai->getNormalBB();
+    }
+    return getParent();
+  }
+
+  /// True if the coroutine's end points are not yet in their final place.
+  /// try_begin_apply is never unresolved.
+  bool isUnresolved() const {
+    if (auto *bai = dyn_cast<BeginApplyInst>(getInstruction())) {
+      return bai->isUnresolved();
+    }
+    return false;
+  }
+
+  void getCoroutineEndPoints(
+      SmallVectorImpl<EndApplyInst *> &endApplyInsts,
+      SmallVectorImpl<AbortApplyInst *> &abortApplyInsts,
+      SmallVectorImpl<EndBorrowInst *> *endBorrowInsts = nullptr) const {
+    for (auto *use : getEndApplyUses()) {
+      auto *user = use->getUser();
+      if (auto *end = dyn_cast<EndApplyInst>(user)) {
+        endApplyInsts.push_back(end);
+        continue;
+      }
+      if (auto *abort = dyn_cast<AbortApplyInst>(user)) {
+        abortApplyInsts.push_back(abort);
+        continue;
+      }
+      if (endBorrowInsts) {
+        endBorrowInsts->push_back(cast<EndBorrowInst>(user));
+      }
+    }
+  }
+
+  static bool classof(const SILInstruction *inst) {
+    return ::llvm::isa<BeginApplyInst, TryBeginApplyInst>(inst);
   }
 };
 
@@ -1165,6 +1324,10 @@ namespace swift {
 
 inline FullApplySite ApplySite::asFullApplySite() const {
   return FullApplySite::isa(getInstruction());
+}
+
+inline CoroutineApplySite EndApplyInst::getBeginApply() const {
+  return CoroutineApplySite::forToken(getToken());
 }
 
 inline bool ApplySite::isIndirectResultOperand(const Operand &op) const {

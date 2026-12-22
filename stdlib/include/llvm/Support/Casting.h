@@ -369,6 +369,60 @@ dyn_cast_or_null(Y *Val) {
   return (Val && isa<X>(Val)) ? cast<X>(Val) : nullptr;
 }
 
+// isa_and_present<X>, cast_if_present<X> and dyn_cast_if_present<X> - Forward
+// to isa_and_nonnull, cast_or_null and dyn_cast_or_null, respectively, for
+// source compatibility with newer LLVM.
+//
+template <typename... X, class Y>
+[[nodiscard]] inline bool isa_and_present(const Y &Val) {
+  return isa_and_nonnull<X...>(Val);
+}
+
+template <class X, class Y>
+[[nodiscard]] inline std::enable_if_t<
+    !is_simple_type<Y>::value, typename cast_retty<X, const Y>::ret_type>
+cast_if_present(const Y &Val) {
+  return cast_or_null<X>(Val);
+}
+
+template <class X, class Y>
+[[nodiscard]] inline std::enable_if_t<!is_simple_type<Y>::value,
+                                       typename cast_retty<X, Y>::ret_type>
+cast_if_present(Y &Val) {
+  return cast_or_null<X>(Val);
+}
+
+template <class X, class Y>
+[[nodiscard]] inline typename cast_retty<X, Y *>::ret_type
+cast_if_present(Y *Val) {
+  return cast_or_null<X>(Val);
+}
+
+template <class X, class Y>
+[[nodiscard]] inline typename cast_retty<X, std::unique_ptr<Y>>::ret_type
+cast_if_present(std::unique_ptr<Y> &&Val) {
+  return cast_or_null<X>(std::move(Val));
+}
+
+template <class X, class Y>
+inline std::enable_if_t<!is_simple_type<Y>::value,
+                        typename cast_retty<X, const Y>::ret_type>
+dyn_cast_if_present(const Y &Val) {
+  return dyn_cast_or_null<X>(Val);
+}
+
+template <class X, class Y>
+inline std::enable_if_t<!is_simple_type<Y>::value,
+                        typename cast_retty<X, Y>::ret_type>
+dyn_cast_if_present(Y &Val) {
+  return dyn_cast_or_null<X>(Val);
+}
+
+template <class X, class Y>
+inline typename cast_retty<X, Y *>::ret_type dyn_cast_if_present(Y *Val) {
+  return dyn_cast_or_null<X>(Val);
+}
+
 // unique_dyn_cast<X> - Given a unique_ptr<Y>, try to return a unique_ptr<X>,
 // taking ownership of the input pointer iff isa<X>(Val) is true.  If the
 // cast is successful, From refers to nullptr on exit and the casted value

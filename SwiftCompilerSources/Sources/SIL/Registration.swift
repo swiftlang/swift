@@ -261,6 +261,7 @@ private func registerSILClasses() {
   register(YieldInst.self)
   register(UnwindInst.self)
   register(TryApplyInst.self)
+  register(TryBeginApplyInst.self)
   register(BranchInst.self)
   register(CondBranchInst.self)
   register(SwitchValueInst.self)

@@ -1726,18 +1726,7 @@ bool SILIsolationInfo::isSendable(SILValue value) {
 }
 
 // Check if the passed in type is NonSendable.
-//
-// NOTE: We special case RawPointer and NativeObject to ensure they are
-// treated as non-Sendable and strict checking is applied to it.
 bool SILIsolationInfo::isNonSendableType(SILType type, SILFunction *fn) {
-  // Treat Builtin.NativeObject, Builtin.RawPointer, and Builtin.BridgeObject as
-  // non-Sendable.
-  if (type.getASTType()->is<BuiltinNativeObjectType>() ||
-      type.getASTType()->is<BuiltinRawPointerType>() ||
-      type.getASTType()->is<BuiltinBridgeObjectType>()) {
-    return true;
-  }
-
   // Treat Builtin.SILToken as Sendable. It cannot escape from the current
   // function. We should change isSendable to hardwire this.
   if (type.getASTType()->is<SILTokenType>()) {
@@ -1791,8 +1780,10 @@ SILIsolationInfo SILIsolationInfo::getFunctionIsolation(SILFunction *fn) {
   }
 
   if (isolation.isActorInstanceIsolated()) {
-    return SILIsolationInfo::getActorInstanceIsolated(
-        SILValue(), cast<SILFunctionArgument>(fn->maybeGetIsolatedArgument()));
+    if (auto *isolatedArg = dyn_cast_or_null<SILFunctionArgument>(
+            fn->maybeGetIsolatedArgument()))
+      return SILIsolationInfo::getActorInstanceIsolated(SILValue(),
+                                                        isolatedArg);
   }
 
   return {};
@@ -1814,15 +1805,6 @@ bool SILIsolationInfo::canInferSendingForClosureCapture(
   auto *closureTy = closure->getType()->castTo<FunctionType>();
   if (!closureTy->getExtInfo().isNoEscape())
     return false;
-
-  // FIXME: An isolated closure that sends a capture which shares its isolation
-  // isn't diagnosed, so don't extend the inference to isolated autoclosures
-  // (rdar://194590724).
-  if (isa<AutoClosureExpr>(closure)) {
-    auto isolation = closure->getActorIsolation();
-    if (isolation.isActorIsolated() || isolation.isNonisolatedNonsending())
-      return false;
-  }
 
   // Listing a value in a capture list without `sending` opts it out of the
   // inference, like in a regular closure. This includes the capture list of an

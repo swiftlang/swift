@@ -44,7 +44,9 @@
 #include "llvm/Support/ManagedStatic.h"
 #include "llvm/Support/SaveAndRestore.h"
 #include "llvm/Support/raw_ostream.h"
+#include <atomic>
 #include <fstream>
+#include <limits>
 
 #ifndef SWIFT_ENABLE_SWIFT_IN_SWIFT
 #error "Building the compiler without Swift sources is not supported anymore"
@@ -135,6 +137,13 @@ llvm::cl::opt<std::string> SILBreakOnPass(
     "sil-break-on-pass", llvm::cl::init(""),
     llvm::cl::desc("Break before running a particular function pass"));
 
+/// In contrast to `-sil-break-on-pass`, this option reliably crashes the
+/// compiler (a debug trap can be continued, e.g. on x86 after an `int3`).
+/// This is used for testing the compiler's crash handling.
+llvm::cl::opt<std::string> SILCrashOnPass(
+    "sil-crash-on-pass", llvm::cl::init(""), llvm::cl::Hidden,
+    llvm::cl::desc("Crash before running a particular pass (for testing)"));
+
 llvm::cl::opt<std::string>
     SILBreakBeforePassCount("sil-break-before-pass-count", llvm::cl::init(""),
                             llvm::cl::desc("Break before running pass number"));
@@ -151,7 +160,9 @@ llvm::cl::opt<std::string>
 llvm::cl::list<std::string>
     SILPrintBefore("sil-print-before", llvm::cl::CommaSeparated,
                    llvm::cl::desc("Print out the sil before passes which "
-                                  "contain a string from this list."));
+                                  "contain a string from this list. A number "
+                                  "in the list selects the pass with this "
+                                  "pass number."));
 
 llvm::cl::list<std::string>
     SILPrintAfter("sil-print-after", llvm::cl::CommaSeparated,
@@ -325,6 +336,15 @@ static bool passMatches(SILTransform *T,
   });
 }
 
+/// True if one of \p Passes is a number which is equal to \p passNumber.
+static bool passNumberMatches(unsigned passNumber,
+                              const llvm::cl::list<std::string> &Passes) {
+  return llvm::any_of(Passes, [&](const std::string &Str) {
+    unsigned n;
+    return !StringRef(Str).getAsInteger(10, n) && n == passNumber;
+  });
+}
+
 bool SILPassManager::doPrintBefore(SILTransform *T, SILFunction *F) {
   if (NumPassesRun == maxNumPassesToRun - 1 && SILPrintLast &&
       maxNumSubpassesToRun == UINT_MAX && !isMandatory)
@@ -334,6 +354,10 @@ bool SILPassManager::doPrintBefore(SILTransform *T, SILFunction *F) {
     return false;
 
   if (passMatches(T, SILPrintBefore))
+    return true;
+  // Note that pass numbers are not unique across pass pipelines. The SIL
+  // might be printed for passes in multiple pipelines.
+  if (passNumberMatches(NumPassesRun, SILPrintBefore))
     return true;
   if (!SILPrintBefore.empty())
     return false;
@@ -520,6 +544,59 @@ void SILPassManager::parseBreakBeforePassCount(StringRef countsStr) {
   }
 }
 
+/// The pass number of the currently running pass, or -1.
+static std::atomic<int> runningPassNumber(-1);
+
+/// True if the currently running pass (`runningPassNumber`) is a module pass.
+static std::atomic<bool> runningPassIsModulePass(false);
+
+int SILPassManager::getRunningPassNumber() {
+  return runningPassNumber.load(std::memory_order_relaxed);
+}
+
+bool SILPassManager::isRunningModulePass() {
+  return runningPassIsModulePass.load(std::memory_order_relaxed);
+}
+
+namespace {
+
+/// Records the number of the running pass in `runningPassNumber` for the
+/// lifetime of this object.
+///
+/// If pass pipelines are nested, only the outermost pass is recorded.
+class RunningPassRecorder {
+  bool recorded = false;
+
+public:
+  RunningPassRecorder(unsigned passNumber, bool isModulePass) {
+    if (passNumber > (unsigned)std::numeric_limits<int>::max())
+      return;
+    // Nested pipelines run on the same thread, so a load-then-store is
+    // sufficient (no compare-exchange needed). Relaxed atomics compile to
+    // plain loads/stores and avoid data races in case multiple compiler
+    // instances run in the same process.
+    if (runningPassNumber.load(std::memory_order_relaxed) != -1)
+      return;
+    runningPassIsModulePass.store(isModulePass, std::memory_order_relaxed);
+    runningPassNumber.store((int)passNumber, std::memory_order_relaxed);
+    recorded = true;
+  }
+
+  ~RunningPassRecorder() {
+    if (recorded) {
+      runningPassIsModulePass.store(false, std::memory_order_relaxed);
+      runningPassNumber.store(-1, std::memory_order_relaxed);
+    }
+  }
+
+  RunningPassRecorder(const RunningPassRecorder &) =
+      delete;
+  RunningPassRecorder &
+  operator=(const RunningPassRecorder &) = delete;
+};
+
+} // end anonymous namespace
+
 bool SILPassManager::continueTransforming() {
   if (isMandatory)
     return true;
@@ -622,6 +699,13 @@ bool SILPassManager::analysesUnlocked() {
       return false;
 
   return true;
+}
+
+/// Crashes the compiler if \p T is selected by `-sil-crash-on-pass`.
+static void crashIfRequested(SILTransform *T) {
+  if (!SILCrashOnPass.empty() &&
+      (T->getID() == SILCrashOnPass || T->getTag() == SILCrashOnPass))
+    LLVM_BUILTIN_TRAP;
 }
 
 // Test the function and pass names we're given against the debug
@@ -780,6 +864,7 @@ void SILPassManager::beforePassOnFunction(unsigned TransIdx, SILFunction *F) {
   }
   if (breakBeforeRunning(F->getName(), T))
     LLVM_BUILTIN_DEBUGTRAP;
+  crashIfRequested(T);
   if (forceVerify(T))
     forcePrecomputeAnalyses(F);
 }
@@ -820,6 +905,7 @@ void SILPassManager::runPassOnFunction(unsigned TransIdx, SILFunction *F) {
   SFT->injectFunction(F);
 
   PrettyStackTraceSILFunctionTransform X(SFT, NumPassesRun);
+  RunningPassRecorder runningPass(NumPassesRun, /*isModulePass=*/ false);
   DebugPrintEnabler DebugPrint(NumPassesRun);
 
   // If nothing changed since the last run of this pass, we can skip this
@@ -1037,6 +1123,7 @@ void SILPassManager::runModulePass(unsigned TransIdx) {
   SMT->injectModule(Mod);
 
   PrettyStackTraceSILModuleTransform X(SMT, NumPassesRun);
+  RunningPassRecorder runningPass(NumPassesRun, /*isModulePass=*/ true);
   DebugPrintEnabler DebugPrint(NumPassesRun);
 
   updateSILModuleStatsBeforeTransform(*Mod, SMT, *this, NumPassesRun);
@@ -1054,6 +1141,8 @@ void SILPassManager::runModulePass(unsigned TransIdx) {
 
   if (verifyBefore(SMT))
     verifyModule();
+
+  crashIfRequested(SMT);
 
   std::chrono::nanoseconds duration =
       runTransformBody(SMT, [&] { SMT->run(); });
@@ -1447,6 +1536,7 @@ void SILPassManager::runClosureGroupPass(unsigned TransIdx) {
   T->injectPassManager(this);
 
   PrettyStackTraceSILClosureGroupTransform X(T, NumPassesRun, firstMember);
+  RunningPassRecorder runningPass(NumPassesRun, /*isModulePass=*/ false);
   DebugPrintEnabler DebugPrint(NumPassesRun);
   updateSILModuleStatsBeforeTransform(*Mod, T, *this, NumPassesRun);
 

@@ -2683,6 +2683,22 @@ static void fixUpUsesOfRetypedClosure(SILValue closure, SILType oldType) {
   }
 }
 
+/// Replaces the uses of \p oldYield, a yield of the original callee, with
+/// \p newYield, the same yield of the specialized callee, converted back to
+/// \p originalType.
+static void replaceSpecializedYield(SILValue oldYield, SILValue newYield,
+                                    CanType originalType, SILLocation loc,
+                                    SILBuilder &builder) {
+  SILType newType;
+  if (newYield->getType().isObject()) {
+    newType = SILType::getPrimitiveObjectType(originalType);
+  } else {
+    newType = SILType::getPrimitiveAddressType(originalType);
+  }
+  auto converted = fixSpecializedReturnType(newYield, newType, loc, builder);
+  oldYield->replaceAllUsesWith(converted);
+}
+
 /// Create a new apply based on an old one, but with a different
 /// function being applied.
 ApplySite
@@ -2815,19 +2831,40 @@ swift::replaceWithSpecializedCallee(ApplySite applySite, SILValue callee,
 
       auto it = typeReplacements.getYieldTypeReplacements().find(index);
       if (it != typeReplacements.getYieldTypeReplacements().end()) {
-        SILType newType;
-        if (newYield->getType().isObject()) {
-          newType = SILType::getPrimitiveObjectType(it->second);
-        } else {
-          newType = SILType::getPrimitiveAddressType(it->second);
-        }
-        auto converted =
-            fixSpecializedReturnType(newYield, newType, loc, builder);
-        oldYield->replaceAllUsesWith(converted);
+        replaceSpecializedYield(oldYield, newYield, it->second, loc, builder);
       }
     }
     bai->replaceAllUsesPairwiseWith(newBAI);
     return newBAI;
+  }
+  case ApplySiteKind::TryBeginApplyInst: {
+    auto *tbai = cast<TryBeginApplyInst>(applySite);
+    assert(!resultOut);
+    SILBasicBlock *normalBB = tbai->getNormalBB();
+    SILBasicBlock *errorBB = tbai->getErrorBB();
+    FullApplySite(tbai).insertAfterApplication(
+        [&](SILBuilder &argBuilder) {
+          cleanupCallArguments(argBuilder, loc, arguments,
+                               argsNeedingEndBorrow);
+        });
+    auto *newTBAI = builder.createTryBeginApply(loc, callee, subs, arguments,
+                                                normalBB, errorBB,
+                                                tbai->getApplyOptions());
+    SmallVector<SILType, 4> newTypes;
+    SmallVector<ValueOwnershipKind, 4> newOwnerships;
+    TryBeginApplyInst::getNormalBlockArgumentTypes(
+        *tbai->getFunction(), newTBAI->getSubstCalleeType(), newTypes,
+        newOwnerships);
+    builder.setInsertionPoint(normalBB->begin());
+    for (auto [index, originalType] :
+         typeReplacements.getYieldTypeReplacements()) {
+      auto *oldYield = normalBB->getArgument(index);
+      auto *newYield = normalBB->insertPhiArgument(index, newTypes[index],
+                                                   newOwnerships[index]);
+      replaceSpecializedYield(oldYield, newYield, originalType, loc, builder);
+      normalBB->eraseArgument(index + 1);
+    }
+    return newTBAI;
   }
   case ApplySiteKind::PartialApplyInst: {
     auto *pai = cast<PartialApplyInst>(applySite);

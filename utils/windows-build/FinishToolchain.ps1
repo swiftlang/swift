@@ -5,9 +5,10 @@ Finishes the toolchains in the image.
 .DESCRIPTION
 After BuildToolchain.ps1 -Mode Stage2, and -Mode Stage2NoAsserts with
 -IncludeNoAsserts, completes the layout of each toolchain in the image, writes
-its ToolchainInfo.plist, and binds its executables to the Swift runtime of the
-SDK of the host with side-by-side assemblies. It runs again when the SDK of the host was
-built again after the toolchain, which the tests need.
+its ToolchainInfo.plist, binds its executables to the Swift runtime of the
+SDK of the host with side-by-side assemblies, and patches the compilers to use
+mimalloc. It runs again when the SDK of the host was built again after the
+toolchain, which the tests need.
 
 .PARAMETER SourceCache
 The path to a directory where projects contributing to the Swift toolchain have
@@ -50,6 +51,9 @@ Build the helpers with MSVC rather than with the pinned toolchain.
 .PARAMETER IncludeNoAsserts
 Also finish the toolchain without assertions.
 
+.PARAMETER DebugInfo
+Build mimalloc with debug information.
+
 .PARAMETER Summary
 Display a build time summary at the end of the build.
 
@@ -84,6 +88,7 @@ param
   [object] $UseHostToolchain = $true,
   [switch] $IncludeNoAsserts = $false,
 
+  [switch] $DebugInfo,
   [switch] $Summary,
   [switch] $Trace
 )
@@ -100,7 +105,8 @@ if ($UseHostToolchain -is [string]) {
 Initialize-BuildTimings -Summary:$Summary -Trace:$Trace
 $Dependencies = Get-Dependencies -ArtifactCache $ArtifactCache -HostArchName $HostArchName
 $BuildConfig = New-BuildConfig -Dependencies $Dependencies -SourceCache $SourceCache -BinaryCache $BinaryCache `
-  -BuildRoot $BuildRoot -ProductVersion $ProductVersion -HostArchName $HostArchName -UseHostToolchain $UseHostToolchain
+  -BuildRoot $BuildRoot -ProductVersion $ProductVersion -HostArchName $HostArchName -UseHostToolchain $UseHostToolchain `
+  -DebugInfo:$DebugInfo
 $KnownPlatforms = $BuildConfig.KnownPlatforms
 $HostPlatform = $BuildConfig.HostPlatform
 $BuildPlatform = $BuildConfig.BuildPlatform
@@ -553,6 +559,115 @@ function Stage-WindowsToolchainSxS([Hashtable] $Platform,
   }
 }
 
+# Reference: https://github.com/microsoft/mimalloc/tree/dev/bin#minject
+function Build-mimalloc() {
+  [CmdletBinding(PositionalBinding = $false)]
+  param
+  (
+    [Parameter(Position = 0, Mandatory = $true)]
+    [hashtable]$Platform
+  )
+
+  $MimallocBinaryCache = "$BinaryCache\$($Platform.Triple)\mimalloc"
+  # Match the architecture baselines in mimalloc's Visual Studio projects.
+  # MI_OPT_ARCH may select a newer ARM architecture as mimalloc evolves.
+  $MimallocArchitectureFlag = switch ($Platform.Architecture.ShortName) {
+    "x64" { "/arch:AVX2" }
+    "arm64" { "/arch:armv8.2" }
+    default { throw "Unsupported mimalloc architecture '$($Platform.Architecture.ShortName)'" }
+  }
+
+  $ToolchainRoots = @($Platform.ToolchainInstallRoot)
+  if ($IncludeNoAsserts) {
+    $ToolchainRoots += $Platform.NoAssertsToolchainInstallRoot
+  }
+
+  foreach ($ToolchainRoot in $ToolchainRoots) {
+    Invoke-CMakeProject $BuildConfig `
+      -Src "$SourceCache\mimalloc" `
+      -Bin $MimallocBinaryCache `
+      -InstallTo "$ToolchainRoot\usr" `
+      -Platform $Platform `
+      -CCompiler "MSVC.C" `
+      -CXXCompiler "MSVC.CXX" `
+      -Defines @{
+        CMAKE_CXX_FLAGS = @($MimallocArchitectureFlag);
+        MI_BUILD_OBJECT = "NO";
+        MI_BUILD_SHARED = "YES";
+        MI_BUILD_STATIC = "NO";
+        MI_BUILD_TESTS = "NO";
+        MI_NO_OPT_ARCH = "YES";
+      }
+  }
+}
+
+function Patch-mimalloc() {
+  [CmdletBinding(PositionalBinding = $false)]
+  param
+  (
+    [Parameter(Position = 0, Mandatory = $true)]
+    [hashtable]$Platform
+  )
+
+  $BuildSuffix = if ($BuildPlatform -eq $KnownPlatforms["WindowsX64"]) { "" } else { "-arm64" }
+
+  $Tools = @(
+    "swift.exe",
+    "swiftc.exe",
+    "swift-api-digester.exe",
+    "swift-autolink-extract.exe",
+    "swift-driver.exe",
+    "swift-frontend.exe",
+    "swift-symbolgraph-extract.exe",
+    "swift-synthesize-interface.exe",
+    "clang.exe",
+    "clang++.exe",
+    "clang-cache.exe",
+    "clang-cl.exe",
+    "clang-cpp.exe",
+    "lld.exe",
+    "lld-link.exe",
+    "ld.lld.exe",
+    "ld64.lld.exe",
+    "wasm-ld.exe"
+  )
+  $Binaries = $Tools | ForEach-Object {[IO.Path]::Combine($Platform.ToolchainInstallRoot, "usr", "bin", $_)}
+  if ($IncludeNoAsserts) {
+    $NoAssertBinaries = $Tools | ForEach-Object {[IO.Path]::Combine($Platform.NoAssertsToolchainInstallRoot, "usr", "bin", $_)}
+    $Binaries = $Binaries + $NoAssertBinaries
+  }
+
+  $minject = "$SourceCache\mimalloc\bin\minject$BuildSuffix"
+  # minject creates an intermediate path by extending the input filename.
+  # Stage the input under a short name to avoid its pathname-length bug.
+  $PatchBinary = [IO.Path]::Combine([IO.Path]::GetDirectoryName($minject), "binary.exe")
+
+  try {
+    foreach ($Binary in $Binaries) {
+      $Name = [IO.Path]::GetFileName($Binary)
+
+      Copy-Item -Force -LiteralPath $Binary -Destination $PatchBinary
+      Invoke-Program $minject @("-f", "-i", $PatchBinary)
+      Copy-Item -Force -LiteralPath $PatchBinary -Destination $Binary
+
+      # Log the import table
+      $LogFile = "$BinaryCache\$($Platform.Triple)\mimalloc\minject-log-$Name.txt"
+      Invoke-Program $minject @("-l", $Binary) -OutFile $LogFile
+
+      # Verify patching
+      $Found = Select-String -Path $LogFile -Pattern "mimalloc"
+      if (-not $Found) {
+        Get-Content $LogFile | Out-Host
+        throw "Failed to patch mimalloc for $Name"
+      }
+    }
+  } finally {
+    if (Test-Path -LiteralPath $PatchBinary) {
+      Remove-Item -Force -LiteralPath $PatchBinary
+    }
+  }
+}
+
 try {
 
 # TODO: Do this in the CMake builds of the projects instead.
@@ -573,6 +688,11 @@ if ($HostPlatform.OS -eq [OS]::Windows) {
     }
   }
 }
+
+# Patching rewrites the compilers, so it comes after the last step that writes
+# them. minject leaves the executables that it already patched as they are.
+Measure-OperationTime $HostPlatform Build-mimalloc { Build-mimalloc $HostPlatform }
+Measure-OperationTime $HostPlatform Patch-mimalloc { Patch-mimalloc $HostPlatform }
 
 } catch {
   Write-BuildError $_

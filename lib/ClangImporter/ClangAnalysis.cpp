@@ -3,13 +3,17 @@
 #include "ImporterImpl.h"
 #include "SwiftDeclSynthesizer.h"
 #include "swift/AST/ArgumentList.h"
+#include "swift/AST/ASTWalker.h"
 #include "swift/AST/Attr.h"
 #include "swift/AST/DiagnosticsClangImporter.h"
 #include "swift/AST/Expr.h"
+#include "swift/AST/Initializer.h"
 #include "swift/AST/ParameterList.h"
+#include "swift/AST/Pattern.h"
 #include "swift/AST/TypeWalker.h"
 #include "swift/AST/Types.h"
 #include "swift/Basic/Defer.h"
+#include "swift/Basic/Statistic.h"
 #include "swift/ClangImporter/ClangImporter.h"
 #include "swift/ClangImporter/ClangImporterRequests.h"
 #include "clang/AST/Attr.h"
@@ -34,11 +38,45 @@ bool importer::hasImportReferenceAttr(const clang::RecordDecl *decl) {
   return hasSwiftAttribute(decl, {"import_reference"});
 }
 
+const clang::Decl *importer::getSwiftAttrSource(const clang::Decl *decl) {
+  // An explicit specialization has its own attributes, and an instantiated one
+  // has those of its pattern.
+  auto *spec = dyn_cast<clang::ClassTemplateSpecializationDecl>(decl);
+  if (!spec || spec->getSpecializationKind() != clang::TSK_Undeclared ||
+      spec->hasDefinition())
+    return decl;
+
+  auto *tmpl = spec->getSpecializedTemplate();
+  llvm::SmallVector<clang::ClassTemplatePartialSpecializationDecl *, 1>
+      partialSpecs;
+  tmpl->getPartialSpecializations(partialSpecs);
+  if (!partialSpecs.empty())
+    return decl;
+
+  // A member template of a class template specialization is instantiated
+  // without its swift_attrs, so find the template it was instantiated from, as
+  // Sema does when picking the pattern.
+  while (!tmpl->isMemberSpecialization()) {
+    auto *from = tmpl->getInstantiatedFromMemberTemplate();
+    if (!from)
+      break;
+    tmpl = from;
+  }
+
+  // Attributes propagate to later redeclarations only, and the template seen
+  // when the specialization was named may be an earlier one.
+  auto *pattern = tmpl->getTemplatedDecl();
+  if (auto *definition = pattern->getDefinition())
+    return definition;
+  return pattern->getMostRecentDecl();
+}
+
 bool importer::hasSwiftAttributeOnAnyRedecl(const clang::RecordDecl *decl,
                                             ArrayRef<StringRef> attrs) {
-  return llvm::any_of(decl->redecls(), [&](const clang::Decl *redecl) {
-    return hasSwiftAttribute(redecl, attrs);
-  });
+  return llvm::any_of(getSwiftAttrSource(decl)->redecls(),
+                      [&](const clang::Decl *redecl) {
+                        return hasSwiftAttribute(redecl, attrs);
+                      });
 }
 
 bool importer::isForeignReferenceRecord(const clang::RecordDecl *decl,
@@ -57,11 +95,7 @@ bool importer::isForeignReferenceRecord(const clang::RecordDecl *decl,
 }
 
 bool importer::hasImportAsOpaquePointerAttr(const clang::RecordDecl *decl) {
-  return llvm::any_of(decl->specific_attrs<clang::SwiftAttrAttr>(),
-                      [](const clang::SwiftAttrAttr *swiftAttr) {
-                        return swiftAttr->getAttribute() ==
-                               "import_opaque_pointer";
-                      });
+  return hasSwiftAttribute(decl, {"import_opaque_pointer"});
 }
 
 //===----------------------------------------------------------------------===//
@@ -178,7 +212,7 @@ struct RetainReleaseInfo {
     // the whole chain. Key on the attribute string, so that a copy inherited by
     // a later redeclaration is not counted as a second annotation.
     llvm::SmallDenseSet<StringRef, 2> seen;
-    for (auto *redecl : decl->redecls()) {
+    for (auto *redecl : getSwiftAttrSource(decl)->redecls()) {
       for (auto *attr : redecl->specific_attrs<clang::SwiftAttrAttr>()) {
         StringRef attrStr = attr->getAttribute();
         StringRef name = attrStr;
@@ -349,6 +383,8 @@ class ForeignReferenceTypeChecker {
   /// Whether \p base is non-null and has an offset of zero from \c checkedDecl.
   bool isPresentAndAtOffsetZero(const clang::CXXRecordDecl *base) const {
     ASSERT(checkedDecl);
+    if (checkedDecl->isInvalidDecl())
+      return false;
     if (base == nullptr)
       return false;
     auto &clangCtx = checkedDecl->getASTContext();
@@ -569,117 +605,42 @@ getReturnTypeAsRecordDeclPtr(const clang::NamedDecl *ND) {
   return retTy->getPointeeType()->getAsRecordDecl();
 }
 
-static void diagnoseMissingReturnsRetained(ClangImporter::Implementation &Impl,
-                                           const ValueDecl *func,
-                                           SourceLoc callSiteLoc) {
-  auto &ctx = Impl.SwiftContext;
-  auto *clangFunc = cast<clang::NamedDecl>(func->getClangDecl());
+/// Match a `[[swift_attr("...")]]` annotation on the given Clang decl.
+///
+/// \param decl The Clang declaration to inspect.
+/// \param patterns List of (attribute name, value) pairs.
+/// \returns The value for the first matching attribute, or `std::nullopt`.
+template <typename T>
+static std::optional<T>
+matchSwiftAttr(const clang::Decl *decl,
+               llvm::ArrayRef<std::pair<llvm::StringRef, T>> patterns) {
+  if (!decl)
+    return std::nullopt;
 
-  if (!isa<clang::FunctionDecl, clang::ObjCMethodDecl>(clangFunc))
-    // Ownership attrs are not yet supported for non-(functions|ObjCMethods),
-    // in particular clang::BlockDecls and clang::VarDecls of function/block
-    // pointers, so we exclude them from these diagnostics.
-    //
-    // Furthermore, we do not diagnose clang::FunctionTemplateDecls here;
-    // instead, we need to diagnose calls to their specializations.
-    return;
-
-  if (const auto *methodDecl = dyn_cast<clang::CXXMethodDecl>(clangFunc)) {
-    ASSERT((!isa<clang::CXXDeductionGuideDecl, clang::CXXDestructorDecl>(
-               clangFunc)) &&
-           "C++ deduction guides and destructors can't be called in Swift");
-
-    if (methodDecl->isOverloadedOperator())
-      return; // Ownership attrs are not yet supported for overloaded operators
-
-    if (!methodDecl->isUserProvided())
-      return; // Implicit methods shouldn't be diagnosed because users can't
-              // annotate them
-  }
-
-  auto attrInfo = importer::ReturnOwnershipInfo(clangFunc);
-  if (attrInfo.hasRetainAttr())
-    return; // function is annotated, so it can't be missing
-
-  auto *recordDecl = getReturnTypeAsRecordDeclPtr(clangFunc);
-  if (!recordDecl)
-    return; // Not returning a pointer to a clang::RecordDecl
-
-  auto info =
-      evaluateOrDefault(Impl.SwiftContext.evaluator,
-                        ForeignReferenceTypeInfoRequest({recordDecl}), {});
-  if (!info.isReference() || info.isImmortal())
-    return; // recordDecl is not a shared reference type
-
-  if (importer::matchSwiftAttr<bool>(
-          info.getDecl(), {{"returned_as_unretained_by_default", true}}))
-    return;
-
-  // If this returns OSMetaClassBase or one of its subclasses, rely on libkern's
-  // ownership rules.
-  if (importer::getLibkernOwnershipOfReturnedFRT(clangFunc, ctx))
-    return;
-
-  // If we reached here, then we have a call to an unannotated, Clang-imported
-  // function that returns a pointer to a shared reference type that doesn't
-  // have a default return ownership convention. Emit diagnostics.
-
-  ctx.Diags.diagnose(callSiteLoc, diag::unannotated_cxx_func_returning_frt,
-                     func);
-
-  Impl.diagnose(HeaderLoc{clangFunc->getLocation()},
-                diag::unannotated_cxx_func_returning_frt_suggestion, func);
-}
-
-void ClangImporter::checkCalledClangFunction(const ValueDecl *func,
-                                             SourceLoc callSiteLoc) {
-  diagnoseMissingReturnsRetained(Impl, func, callSiteLoc);
-}
-
-std::optional<ResultConvention>
-swift::importer::getOwnershipOfReturnedFRT(const clang::NamedDecl *decl,
-                                           ASTContext &ctx) {
-
-  auto attrInfo = importer::ReturnOwnershipInfo(decl);
-  if (attrInfo.hasReturnsUnretained)
-    return ResultConvention::Unowned;
-
-  if (attrInfo.hasReturnsRetained)
-    return ResultConvention::Owned;
-
-  if (auto *recordDecl = getReturnTypeAsRecordDeclPtr(decl)) {
-    if (auto convention = importer::matchSwiftAttr<ResultConvention>(
-            recordDecl,
-            {{"returned_as_unretained_by_default", ResultConvention::Unowned}}))
-      return convention.value();
-
-    if (auto convention = getLibkernOwnershipOfReturnedFRT(decl, ctx))
-      return convention.value();
-
-    // FIXME: this is only here to preserve legacy behavior; we really shouldn't
-    //        consider returned_as_unretained_by_default annotations on anything
-    //        other than the "canonical" FRT base (the one whose retain/release
-    //        methods we use)
-    if (auto *cxxRecordDecl = dyn_cast<clang::CXXRecordDecl>(recordDecl);
-        cxxRecordDecl && cxxRecordDecl->hasDefinition()) {
-      auto hasAttr = false;
-      cxxRecordDecl->forallBases([&hasAttr](auto *base) {
-        hasAttr =
-            hasAttr || importer::matchSwiftAttr<bool>(
-                           base, {{"returned_as_unretained_by_default", true}});
-        return true;
-      });
-      if (hasAttr)
-        return ResultConvention::Unowned;
+  for (const auto *swiftAttr : getSwiftAttrs(decl)) {
+    for (const auto &p : patterns) {
+      if (swiftAttr->getAttribute() == p.first)
+        return p.second;
     }
   }
-
   return std::nullopt;
 }
 
-std::optional<ResultConvention>
-swift::importer::getLibkernOwnershipOfReturnedFRT(const clang::NamedDecl *decl,
-                                                  ASTContext &ctx) {
+/// Determines the ownership convention of functions that return libkern's
+/// OSMetaClassBase or one of its subclasses.
+///
+/// - Methods which start with "get" or "Get" are assumed to be getters.
+///   They return at "+0" and the caller is not responsible for releasing the
+///   returned object.
+///
+/// - All other methods are assumed to return at "+1", and the caller is
+///   responsible for releasing the returned object.
+///
+/// \param decl The Clang function or method declaration to inspect.
+/// \returns Matched `ResultConvention`, or `std::nullopt` if none applies.
+static std::optional<ResultConvention>
+getLibkernOwnershipOfReturnedFRT(const clang::NamedDecl *decl,
+                                 ASTContext &ctx) {
   auto *func = dyn_cast<clang::FunctionDecl>(decl);
   if (!func)
     return std::nullopt;
@@ -731,6 +692,119 @@ swift::importer::getLibkernOwnershipOfReturnedFRT(const clang::NamedDecl *decl,
     return ResultConvention::Owned;
 
   return ResultConvention::Unowned;
+}
+
+/// Returns the convention given by SWIFT_RETURNED_AS_(UN)RETAINED_BY_DEFAULT
+/// on \p decl itself, ignoring its bases.
+static std::optional<ResultConvention>
+getDefaultReturnConvention(const clang::Decl *decl) {
+  return matchSwiftAttr<ResultConvention>(
+      decl, {{"returned_as_unretained_by_default", ResultConvention::Unowned},
+             {"returned_as_retained_by_default", ResultConvention::Owned}});
+}
+
+static void diagnoseMissingReturnsRetained(ClangImporter::Implementation &Impl,
+                                           const ValueDecl *func,
+                                           SourceLoc callSiteLoc) {
+  auto &ctx = Impl.SwiftContext;
+  auto *clangFunc = cast<clang::NamedDecl>(func->getClangDecl());
+
+  if (!isa<clang::FunctionDecl, clang::ObjCMethodDecl>(clangFunc))
+    // Ownership attrs are not yet supported for non-(functions|ObjCMethods),
+    // in particular clang::BlockDecls and clang::VarDecls of function/block
+    // pointers, so we exclude them from these diagnostics.
+    //
+    // Furthermore, we do not diagnose clang::FunctionTemplateDecls here;
+    // instead, we need to diagnose calls to their specializations.
+    return;
+
+  if (const auto *methodDecl = dyn_cast<clang::CXXMethodDecl>(clangFunc)) {
+    ASSERT((!isa<clang::CXXDeductionGuideDecl, clang::CXXDestructorDecl>(
+               clangFunc)) &&
+           "C++ deduction guides and destructors can't be called in Swift");
+
+    if (methodDecl->isOverloadedOperator())
+      return; // Ownership attrs are not yet supported for overloaded operators
+
+    if (!methodDecl->isUserProvided())
+      return; // Implicit methods shouldn't be diagnosed because users can't
+              // annotate them
+  }
+
+  auto attrInfo = importer::ReturnOwnershipInfo(clangFunc);
+  if (attrInfo.hasRetainAttr())
+    return; // function is annotated, so it can't be missing
+
+  auto *recordDecl = getReturnTypeAsRecordDeclPtr(clangFunc);
+  if (!recordDecl)
+    return; // Not returning a pointer to a clang::RecordDecl
+
+  auto info =
+      evaluateOrDefault(Impl.SwiftContext.evaluator,
+                        ForeignReferenceTypeInfoRequest({recordDecl}), {});
+  if (!info.isReference() || info.isImmortal())
+    return; // recordDecl is not a shared reference type
+
+  if (getDefaultReturnConvention(info.getDecl()))
+    return;
+
+  // If this returns OSMetaClassBase or one of its subclasses, rely on libkern's
+  // ownership rules.
+  if (getLibkernOwnershipOfReturnedFRT(clangFunc, ctx))
+    return;
+
+  // If we reached here, then we have a call to an unannotated, Clang-imported
+  // function that returns a pointer to a shared reference type that doesn't
+  // have a default return ownership convention. Emit diagnostics.
+
+  ctx.Diags.diagnose(callSiteLoc, diag::unannotated_cxx_func_returning_frt,
+                     func);
+
+  Impl.diagnose(HeaderLoc{clangFunc->getLocation()},
+                diag::unannotated_cxx_func_returning_frt_suggestion, func);
+}
+
+void ClangImporter::checkCalledClangFunction(const ValueDecl *func,
+                                             SourceLoc callSiteLoc) {
+  diagnoseMissingReturnsRetained(Impl, func, callSiteLoc);
+}
+
+std::optional<ResultConvention>
+swift::importer::getOwnershipOfReturnedFRT(const clang::NamedDecl *decl,
+                                           ASTContext &ctx) {
+
+  auto attrInfo = importer::ReturnOwnershipInfo(decl);
+  if (attrInfo.hasReturnsUnretained)
+    return ResultConvention::Unowned;
+
+  if (attrInfo.hasReturnsRetained)
+    return ResultConvention::Owned;
+
+  if (auto *recordDecl = getReturnTypeAsRecordDeclPtr(decl)) {
+    if (auto convention = getDefaultReturnConvention(recordDecl))
+      return convention;
+
+    if (auto convention = getLibkernOwnershipOfReturnedFRT(decl, ctx))
+      return convention;
+
+    // FIXME: this is only here to preserve legacy behavior; we really shouldn't
+    //        consider returned_as_unretained_by_default annotations on anything
+    //        other than the "canonical" FRT base (the one whose retain/release
+    //        methods we use)
+    if (auto *cxxRecordDecl = dyn_cast<clang::CXXRecordDecl>(recordDecl);
+        cxxRecordDecl && cxxRecordDecl->hasDefinition()) {
+      std::optional<ResultConvention> baseConvention;
+      cxxRecordDecl->forallBases([&baseConvention](auto *base) {
+        if (!baseConvention)
+          baseConvention = getDefaultReturnConvention(base);
+        return true;
+      });
+      if (baseConvention)
+        return baseConvention;
+    }
+  }
+
+  return std::nullopt;
 }
 
 //===----------------------------------------------------------------------===//
@@ -939,6 +1013,8 @@ synthesizeForwardingRefCountMethod(clang::CXXRecordDecl *clangDecl,
     auto call =
         clangSema.BuildCallExpr(nullptr, fnExpr, clang::SourceLocation(),
                                 {argExpr}, clang::SourceLocation());
+    if (!call.isUsable())
+      return nullptr;
     method->setBody(clang::CompoundStmt::Create(
         clangCtx, {call.get()}, clang::FPOptionsOverride(), loc, loc));
   }
@@ -1046,10 +1122,7 @@ void importer::checkRetainReleaseFunctions(
         const_cast<clang::CXXRecordDecl *>(Decl));
   };
 
-  // An FRT by inheritance must have a reachable definition; check that here.
-  // (A directly-annotated FRT may be forward-declared.)
-  if (baseCxxRecordDecl &&
-      (!isReachable(cxxRecordDecl) || !isReachable(baseCxxRecordDecl))) {
+  auto markUnreachable = [&]() {
     Impl.markUnavailable(classDecl,
                          "foreign reference type '" +
                              classDecl->getNameStr().str() +
@@ -1057,6 +1130,13 @@ void importer::checkRetainReleaseFunctions(
     Impl.UnusableForeignTypes[classDecl] = UnusableForeignType(
         classDecl,
         UnusableForeignType::Reason::UnreachableForeignReferenceType);
+  };
+
+  // An FRT by inheritance must have a reachable definition; check that here.
+  // (A directly-annotated FRT may be forward-declared.)
+  if (baseCxxRecordDecl &&
+      (!isReachable(cxxRecordDecl) || !isReachable(baseCxxRecordDecl))) {
+    markUnreachable();
     return;
   }
 
@@ -1074,15 +1154,9 @@ void importer::checkRetainReleaseFunctions(
   // Look through a cloned (inherited) member to the original base method,
   // without forcing any synthesis (getCalledBaseCxxMethod would call
   // getBody()).
-  auto baseClangFn = [&](ValueDecl *op, bool *cloned = nullptr) {
-    if (auto *original = Impl.getOriginalForClonedMember(op)) {
+  auto baseClangFn = [&](ValueDecl *op) {
+    if (auto *original = Impl.getOriginalForClonedMember(op))
       op = original;
-      if (cloned)
-        *cloned = true;
-    } else {
-      if (cloned)
-        *cloned = false;
-    }
     return dyn_cast_or_null<clang::FunctionDecl>(op->getClangDecl());
   };
 
@@ -1094,26 +1168,47 @@ void importer::checkRetainReleaseFunctions(
         baseClangFn(retainOp), baseClangFn(releaseOp), Impl);
   } else if (!baseCxxRecordDecl && retainOp && releaseOp) {
     // FRT annotation appears directly on clangDecl/cxxDecl.
-    bool retainCloned = false, releaseCloned = false;
-    retainFn = baseClangFn(retainOp, &retainCloned);
-    releaseFn = baseClangFn(releaseOp, &releaseCloned);
+    retainFn = baseClangFn(retainOp);
+    releaseFn = baseClangFn(releaseOp);
 
-    // Even if cxxDecl was itself directly annotated, its retain/release may
-    // still be inherited from some (reachable) base. If so, synthesize
-    // forwarding retain/release methods as well.
-    if (cxxRecordDecl && (retainCloned || releaseCloned) &&
-        isReachable(cxxRecordDecl)) {
-      auto *cxxDeclMut = const_cast<clang::CXXRecordDecl *>(cxxRecordDecl);
-      if (retainCloned) {
-        if (auto *retainThunk =
-                synthesizeForwardingRefCountMethod(cxxDeclMut, retainFn, Impl))
-          retainFn = retainThunk;
+    // Operations that take a base of the FRT are only usable through the FRT's
+    // definition, since converting to the base depends on its layout.
+    auto takesBase = [&](const clang::FunctionDecl *fn) {
+      if (!cxxRecordDecl || !fn)
+        return false;
+
+      const clang::CXXRecordDecl *self = nullptr;
+      if (auto *method = dyn_cast<clang::CXXMethodDecl>(fn)) {
+        self = method->getParent();
+      } else if (fn->getNumParams() == 1) {
+        self = fn->getParamDecl(0)->getType()->getPointeeCXXRecordDecl();
       }
-      if (releaseCloned) {
-        if (auto *releaseThunk =
-                synthesizeForwardingRefCountMethod(cxxDeclMut, releaseFn, Impl))
-          releaseFn = releaseThunk;
-      }
+      // An operation taking anything else is invalid and diagnosed elsewhere.
+      if (!self ||
+          self->getCanonicalDecl() == cxxRecordDecl->getCanonicalDecl())
+        return false;
+      auto *def = cxxRecordDecl->getDefinition();
+      return !def || def->isDerivedFrom(self);
+    };
+    bool retainTakesBase = takesBase(retainFn);
+    bool releaseTakesBase = takesBase(releaseFn);
+    if ((retainTakesBase || releaseTakesBase) && !isReachable(cxxRecordDecl)) {
+      markUnreachable();
+      return;
+    }
+
+    // Swift passes a pointer to the FRT, so wrap base operations inside
+    // forwarding methods on the FRT that convert `this` to the base.
+    auto *cxxDeclMut = const_cast<clang::CXXRecordDecl *>(cxxRecordDecl);
+    if (retainTakesBase) {
+      if (auto *retainThunk =
+              synthesizeForwardingRefCountMethod(cxxDeclMut, retainFn, Impl))
+        retainFn = retainThunk;
+    }
+    if (releaseTakesBase) {
+      if (auto *releaseThunk =
+              synthesizeForwardingRefCountMethod(cxxDeclMut, releaseFn, Impl))
+        releaseFn = releaseThunk;
     }
   }
   Impl.setForeignReferenceTypeOperations(recordDecl, retainFn, releaseFn);
@@ -1199,35 +1294,89 @@ static bool isUnsafePointer(const NominalTypeDecl *nominal) {
          nominal == ctx.getUnsafeMutableBufferPointerDecl();
 }
 
-/// Calls \p fn on each nominal type that values of \p type hold by value, i.e.,
-/// each nominal type in \p type except pointees of unsafe pointers, and
-/// parameter and result types of C function pointers. Stops when \p fn returns
-/// true.
+/// Calls \p fn on each nominal type that values of \p type hold by value,
+/// i.e., each nominal type in \p type except parent types of nested types,
+/// pointees of unsafe pointers, and parameter and result types of C function
+/// pointers. Stops when \p fn returns true.
+///
+/// If \p usableTypes is non-null, skips the types in it, and adds each type in
+/// \p type for which \p fn returned false for every nominal type it holds. So
+/// \p fn must return the same result whenever it is called on a nominal type.
 static void
 forEachNominalHeldByValue(Type type,
-                          llvm::function_ref<bool(NominalTypeDecl *)> fn) {
+                          llvm::function_ref<bool(NominalTypeDecl *)> fn,
+                          UsableForeignTypeCache *usableTypes = nullptr) {
   class Walker : public TypeWalker {
     llvm::function_ref<bool(NominalTypeDecl *)> Fn;
+    UsableForeignTypeCache *UsableTypes;
+
+    /// Skips the children of \p ty, which holds no other nominal type that
+    /// \p Fn needs to be called on.
+    Action skipUsable(Type ty) {
+      if (UsableTypes)
+        UsableTypes->insert(ty->getCanonicalType());
+      return Action::SkipNode;
+    }
+
   public:
-    explicit Walker(llvm::function_ref<bool(NominalTypeDecl *)> fn) : Fn(fn) {}
+    Walker(llvm::function_ref<bool(NominalTypeDecl *)> fn,
+           UsableForeignTypeCache *usableTypes)
+        : Fn(fn), UsableTypes(usableTypes) {}
+
     Action walkToTypePre(Type ty) override {
+      if (UsableTypes && UsableTypes->contains(ty->getCanonicalType()))
+        return Action::SkipNode;
+
       // Copying a C function pointer doesn't copy any values of its parameter
       // or result types.
       if (auto *fnTy = ty->getAs<AnyFunctionType>())
         if (fnTy->getRepresentation() ==
             FunctionTypeRepresentation::CFunctionPointer)
-          return Action::SkipNode;
+          return skipUsable(ty);
 
-      auto *nominal = ty->getAnyNominal();
-      if (!nominal)
+      if (auto *nominal = ty->getAnyNominal()) {
+        if (Fn(nominal))
+          return Action::Stop;
+
+        // A nominal type that is neither generic nor nested holds no other
+        // type.
+        auto *nominalTy = ty->getAs<NominalType>();
+        if (nominalTy && !nominalTy->hasGenericArgs() &&
+            !nominalTy->getParent())
+          return skipUsable(ty);
+
+        if (isUnsafePointer(nominal))
+          return skipUsable(ty);
+      }
+
+      // A value of Outer<T>.Inner does not hold an Outer<T>, so do not visit
+      // parent types. Inner's storage may use T, though, so visit generic
+      // arguments of parent types.
+      auto *genericTy = ty->getAs<AnyGenericType>();
+      if (!genericTy)
         return Action::Continue;
-      if (Fn(nominal))
-        return Action::Stop;
-      return isUnsafePointer(nominal) ? Action::SkipNode : Action::Continue;
+      for (auto *level = genericTy; level;) {
+        if (auto *levelNominalTy = dyn_cast<NominalType>(level)) {
+          for (Type arg : levelNominalTy->getGenericArgs()) {
+            if (arg.walk(*this))
+              return Action::Stop;
+          }
+        }
+        Type parent = level->getParent();
+        level = parent ? parent->getAs<AnyGenericType>() : nullptr;
+      }
+      return skipUsable(ty);
+    }
+
+    Action walkToTypePost(Type ty) override {
+      // Reached only if Fn returned false for every nominal type in ty.
+      if (UsableTypes)
+        UsableTypes->insert(ty->getCanonicalType());
+      return Action::Continue;
     }
   };
 
-  type->getCanonicalType().walk(Walker(fn));
+  type->getCanonicalType().walk(Walker(fn, usableTypes));
 }
 
 bool importer::hasExposedStorage(const NominalTypeDecl *nominal) {
@@ -1311,6 +1460,9 @@ private:
   }
 
   void visitStorage(NominalTypeDecl *nominal) {
+    if (auto *stats = Impl.SwiftContext.Stats)
+      ++stats->getFrontendCounters().UnusableForeignTypeStorageVisits;
+
     unsigned index = NextIndex++;
     Nodes[nominal] = {index, index, UnusableForeignType()};
     Stack.push_back(nominal);
@@ -1372,38 +1524,270 @@ private:
 };
 } // end anonymous namespace
 
-UnusableForeignType
-ClangImporter::Implementation::exposesUnusableForeignType(Type type) {
+UnusableForeignType ClangImporter::Implementation::exposesUnusableForeignType(
+    CanType type, UsableForeignTypeCache &usableTypes) {
   if (UnusableForeignTypes.empty() || !type || type->hasError())
     return UnusableForeignType();
 
+  if (auto *stats = SwiftContext.Stats)
+    ++stats->getFrontendCounters().UnusableForeignTypeQueries;
+
+  if (usableTypes.contains(type))
+    return UnusableForeignType();
+
   UnusableForeignType found;
-  forEachNominalHeldByValue(type, [&](NominalTypeDecl *nominal) {
-    found = UnusableForeignTypeFinder(*this).find(nominal);
-    return bool(found);
-  });
+  forEachNominalHeldByValue(
+      type,
+      [&](NominalTypeDecl *nominal) {
+        // Avoid constructing a finder if the result is already known.
+        if (nominal->hasNoExposedUnusableForeignTypes())
+          return false;
+        auto known = UnusableForeignTypes.find(nominal);
+        if (known != UnusableForeignTypes.end()) {
+          found = known->second;
+          return true;
+        }
+        found = UnusableForeignTypeFinder(*this).find(nominal);
+        return bool(found);
+      },
+      &usableTypes);
   return found;
 }
 
-UnusableForeignType ClangImporter::exposesUnusableForeignType(Type type) {
-  return Impl.exposesUnusableForeignType(type);
+/// Returns the outermost function, property, or top-level code enclosing \p DC,
+/// or null if \p DC is a type, an extension, or a file.
+///
+/// An accessor counts as the declaration of its storage, e.g., the getter of a
+/// lazy property, which contains the property's initializer.
+static const Decl *getOutermostEnclosingDecl(const DeclContext *DC) {
+  const Decl *result = nullptr;
+  for (; !DC->isModuleScopeContext() && !DC->isTypeContext();
+       DC = DC->getParent()) {
+    if (auto *accessor = dyn_cast_or_null<AccessorDecl>(DC->getAsDecl())) {
+      auto *storage = accessor->getStorage();
+      auto *var = dyn_cast<VarDecl>(storage);
+      auto *binding = var ? var->getParentPatternBinding() : nullptr;
+      result = binding ? static_cast<const Decl *>(binding) : storage;
+    } else if (auto *D = DC->getAsDecl()) {
+      result = D;
+    } else if (auto *init = dyn_cast<PatternBindingInitializer>(DC)) {
+      result = init->getBinding();
+    }
+  }
+  return result;
+}
+
+/// Diagnoses a use of \p type at \p loc in \p DC if it exposes an unusable
+/// foreign type, at most once per unusable type in the outermost declaration
+/// enclosing \p DC, or in \p fallbackEnclosing if there is none. Returns true
+/// if \p type exposes an unusable type.
+static bool diagnoseUnusableForeignTypeUse(ClangImporter::Implementation &Impl,
+                                           UsableForeignTypeCache &usableTypes,
+                                           Type type, SourceLoc loc,
+                                           const DeclContext *DC,
+                                           const Decl *fallbackEnclosing) {
+  if (!type || type->hasError() || loc.isInvalid())
+    return false;
+  type = type->getWithoutSpecifierType();
+  UnusableForeignType unusable =
+      Impl.exposesUnusableForeignType(type->getCanonicalType(), usableTypes);
+  if (!unusable)
+    return false;
+
+  // Encountered some unusable foreign type. Diagnose it once per outermost
+  // enclosing declaration.
+  auto *decl = unusable.getDecl();
+  const Decl *enclosing = getOutermostEnclosingDecl(DC);
+  if (!enclosing)
+    enclosing = fallbackEnclosing;
+  if (enclosing &&
+      !Impl.DiagnosedUnusableForeignTypes.insert({enclosing, decl}).second)
+    return true; // Already diagnosed
+  Impl.SwiftContext.Diags.diagnose(loc, diag::unusable_foreign_type_use, type,
+                                   decl,
+                                   static_cast<unsigned>(unusable.getReason()));
+  return true;
+}
+
+/// Whether \c diagnoseUnusableForeignTypesInDecl checks the signature of \p D.
+static bool hasSignatureCheckedForUnusableForeignTypes(const Decl *D) {
+  // Accessors are covered by their storage declaration.
+  if (D->isImplicit() || isa<AccessorDecl>(D))
+    return false;
+
+  // The initializers of a pattern binding are checked instead of its
+  // variables, so only a binding with an uninitialized entry is checked.
+  if (auto *PBD = dyn_cast<PatternBindingDecl>(D)) {
+    for (auto i : range(PBD->getNumPatternEntries())) {
+      if (!PBD->isExplicitlyInitialized(i))
+        return true;
+    }
+    return false;
+  }
+
+  return isa<AbstractFunctionDecl, SubscriptDecl, EnumElementDecl,
+             ExtensionDecl, TypeAliasDecl>(D);
+}
+
+/// Diagnoses the types in the signature of \p D that expose unusable foreign
+/// types.
+static void
+diagnoseUnusableForeignTypesInDecl(ClangImporter::Implementation &Impl,
+                                   UsableForeignTypeCache &usableTypes,
+                                   const Decl *D) {
+  if (!hasSignatureCheckedForUnusableForeignTypes(D) || D->isInvalid()) {
+    return;
+  }
+  auto check = [&](Type type, SourceLoc loc) {
+    diagnoseUnusableForeignTypeUse(Impl, usableTypes, type,
+                                   loc.isValid() ? loc : D->getLoc(),
+                                   D->getDeclContext(),
+                                   /*fallbackEnclosing=*/D);
+  };
+  auto checkParams = [&check](const ParameterList *params) {
+    if (params) {
+      for (auto *param : *params)
+        check(param->getInterfaceType(), param->getStartLoc());
+    }
+  };
+
+  if (auto *PBD = dyn_cast<PatternBindingDecl>(D)) {
+    for (auto i : range(PBD->getNumPatternEntries())) {
+      // The initializer expression is diagnosed instead.
+      if (PBD->isExplicitlyInitialized(i))
+        continue;
+      PBD->getPattern(i)->forEachVariable(
+          [&](VarDecl *var) { check(var->getInterfaceType(), var->getLoc()); });
+    }
+    return;
+  }
+
+  if (auto *AFD = dyn_cast<AbstractFunctionDecl>(D)) {
+    // 'self' is covered by the extension or type declaration.
+    checkParams(AFD->getParameters());
+    if (auto *FD = dyn_cast<FuncDecl>(AFD))
+      check(FD->getResultInterfaceType(), FD->getLoc());
+    return;
+  }
+
+  if (auto *SD = dyn_cast<SubscriptDecl>(D)) {
+    checkParams(SD->getIndices());
+    check(SD->getElementInterfaceType(), SD->getLoc());
+    return;
+  }
+
+  if (auto *EED = dyn_cast<EnumElementDecl>(D)) {
+    checkParams(EED->getParameterList());
+    return;
+  }
+
+  if (auto *ED = dyn_cast<ExtensionDecl>(D)) {
+    check(ED->getExtendedType(), ED->getLoc());
+    return;
+  }
+
+  if (auto *TAD = dyn_cast<TypeAliasDecl>(D)) {
+    check(TAD->getUnderlyingType(), TAD->getLoc());
+    return;
+  }
+}
+
+/// Diagnoses the innermost subexpression of \p E, a type-checked expression in
+/// \p DC, whose type exposes an unusable foreign type.
+static void
+diagnoseUnusableForeignTypesInExpr(ClangImporter::Implementation &Impl,
+                                   UsableForeignTypeCache &usableTypes,
+                                   const Expr *E, const DeclContext *DC) {
+  class DiagnoseWalker : public ASTWalker {
+    ClangImporter::Implementation &Impl;
+    UsableForeignTypeCache &UsableTypes;
+    const DeclContext *DC;
+
+  public:
+    DiagnoseWalker(ClangImporter::Implementation &Impl,
+                   UsableForeignTypeCache &usableTypes, const DeclContext *DC)
+        : Impl(Impl), UsableTypes(usableTypes), DC(DC) {}
+
+    // Nested local declarations other than pattern bindings, and macro
+    // expansions, are type-checked separately, so they are diagnosed
+    // separately.
+    PreWalkAction walkToDeclPre(Decl *D) override {
+      return Action::VisitChildrenIf(isa<PatternBindingDecl>(D) ||
+                                     isa<MacroExpansionDecl>(D));
+    }
+
+    MacroWalking getMacroWalkingBehavior() const override {
+      return MacroWalking::Arguments;
+    }
+
+    // Type annotations and closure parameter lists contain no expressions.
+    PreWalkAction walkToTypeReprPre(TypeRepr *T) override {
+      return Action::SkipNode();
+    }
+    PreWalkAction walkToParameterListPre(ParameterList *PL) override {
+      return Action::SkipNode();
+    }
+
+    // Post-order, so that the error is on the innermost offending expression.
+    PostWalkResult<Expr *> walkToExprPost(Expr *E) override {
+      if (diagnoseUnusableForeignTypeUse(Impl, UsableTypes, E->getType(),
+                                         E->getLoc(), DC,
+                                         /*fallbackEnclosing=*/nullptr))
+        return Action::Stop();
+      return Action::Continue(E);
+    }
+  };
+
+  DiagnoseWalker walker(Impl, usableTypes, DC);
+  const_cast<Expr *>(E)->walk(walker);
+}
+
+void ClangImporter::recordDeclForUnusableForeignTypeCheck(const Decl *D) {
+  if (hasSignatureCheckedForUnusableForeignTypes(D))
+    Impl.PendingUnusableForeignTypeChecks.emplace_back(D);
+}
+
+void ClangImporter::recordExprForUnusableForeignTypeCheck(
+    const Expr *E, const DeclContext *DC) {
+  Impl.PendingUnusableForeignTypeChecks.emplace_back(E, DC);
+}
+
+void ClangImporter::diagnoseUnusableForeignTypes() {
+  // Nothing can expose an unusable type if no imported type is unusable.
+  // Keep the checks, in case a later call imports one.
+  auto &pending = Impl.PendingUnusableForeignTypeChecks;
+  if (pending.empty() || Impl.UnusableForeignTypes.empty())
+    return;
+
+  FrontendStatsTracer tracer(Impl.SwiftContext.Stats,
+                             "diagnose-unusable-foreign-types");
+  UsableForeignTypeCache usableTypes;
+  // A check may type-check code that was not type-checked yet, which records
+  // more checks.
+  while (!pending.empty()) {
+    std::vector<PendingUnusableForeignTypeCheck> checks;
+    checks.swap(pending);
+    for (auto &check : checks) {
+      if (auto *decl = check.getDecl()) {
+        diagnoseUnusableForeignTypesInDecl(Impl, usableTypes, decl);
+      } else {
+        auto [expr, dc] = check.getExpr();
+        diagnoseUnusableForeignTypesInExpr(Impl, usableTypes, expr, dc);
+      }
+    }
+  }
 }
 
 //===----------------------------------------------------------------------===//
 // Unsafe projection ("__fooUnsafe") analysis
 //===----------------------------------------------------------------------===//
 
-/// Is \a type a pointer or reference to a foreign reference type?
-static bool clangTypeIsForeignReference(const clang::QualType type,
-                                        ASTContext &ctx) {
+bool importer::clangTypeIsForeignReference(const clang::QualType type,
+                                           ASTContext &ctx) {
   if (!type->isPointerOrReferenceType())
     return false;
   auto *pointee = type->getPointeeType().getCanonicalType()->getAsRecordDecl();
-  if (!pointee)
-    return false;
-  auto info = evaluateOrDefault(ctx.evaluator,
-                                ForeignReferenceTypeInfoRequest({pointee}), {});
-  return info.isReference();
+  return pointee && isForeignReferenceRecord(pointee, ctx.evaluator);
 }
 
 static bool hasCustomCopyOrMoveConstructor(const clang::CXXRecordDecl *decl) {
@@ -1617,6 +2001,91 @@ importer::getRedundantReturnsIndependentValue(const clang::FunctionDecl *decl,
       return std::nullopt;
 
   return result;
+}
+
+const clang::SwiftAttrAttr *
+importer::getStableViewAttr(const clang::FunctionDecl *decl) {
+  // The importer may import an earlier redeclaration than the annotated one,
+  // e.g. the declaration of a member function rather than its out-of-line
+  // definition. The most recent one inherits the annotations of all others.
+  for (const auto *attr :
+       decl->getMostRecentDecl()->specific_attrs<clang::SwiftAttrAttr>())
+    if (attr->getAttribute() == "stable_view")
+      return attr;
+  return nullptr;
+}
+
+std::optional<importer::RedundantStableView>
+importer::getRedundantStableView(const clang::FunctionDecl *decl,
+                                 ASTContext &ctx) {
+  if (decl->isImplicit() || !getStableViewAttr(decl))
+    return std::nullopt;
+
+  using Kind = RedundantStableView;
+  if (isa<clang::CXXConstructorDecl>(decl))
+    return Kind::Constructor;
+
+  const clang::FunctionDecl *pattern = decl->getTemplateInstantiationPattern();
+
+  // Only a std::span, a __counted_by pointer, a reference or a __single pointer
+  // can be wrapped in cells, which C++ can mutate through aliases.
+  if (!pattern || !pattern->getReturnType()->isInstantiationDependentType()) {
+    clang::QualType resultType = decl->getReturnType();
+    // A __single pointer is only wrapped if it is imported as an
+    // Unsafe[Mutable]Pointer<T>, i.e. points to a complete object type that is
+    // not a foreign reference type.
+    auto isWrappableSinglePointer = [&] {
+      if (!isSinglePointerType(resultType))
+        return false;
+      clang::QualType pointee = resultType->getPointeeType();
+      return !pointee->isIncompleteType() && !pointee->isFunctionType() &&
+             !clangTypeIsForeignReference(resultType, ctx);
+    };
+    if (resultType->isLValueReferenceType() || isWrappableSinglePointer()) {
+      if (decl->isOverloadedOperator())
+        return Kind::OverloadedOperator;
+    } else {
+      const auto *CAT = resultType->getAs<clang::CountAttributedType>();
+      const auto *record = resultType->getAsTagDecl();
+      bool isStdSpan =
+          record && record->isInStdNamespace() && record->getName() == "span";
+      if (!isStdSpan && (!CAT || CAT->isCountInBytes()))
+        return Kind::UnsupportedResult;
+    }
+  }
+
+  // The type of 'this' if it is a 'lifetimebound' source.
+  auto getLifetimeboundThisType = [](const clang::FunctionDecl *fn) {
+    const auto *method = dyn_cast<clang::CXXMethodDecl>(fn);
+    if (!method || !method->isImplicitObjectMemberFunction() ||
+        !getFirstImplicitObjectParamAnnotation<clang::LifetimeBoundAttr>(
+            method))
+      return clang::QualType();
+    return method->getThisType();
+  };
+
+  // Whether a 'lifetimebound' source is a foreign reference type may depend on
+  // the template arguments. This includes 'this' in a member of a class
+  // template.
+  if (pattern) {
+    clang::QualType thisType = getLifetimeboundThisType(pattern);
+    if (!thisType.isNull() && thisType->isInstantiationDependentType())
+      return std::nullopt;
+    for (const auto *param : pattern->parameters())
+      if (param->hasAttr<clang::LifetimeBoundAttr>() &&
+          param->getType()->isInstantiationDependentType())
+        return std::nullopt;
+  }
+
+  clang::QualType thisType = getLifetimeboundThisType(decl);
+  if (!thisType.isNull() && clangTypeIsForeignReference(thisType, ctx))
+    return std::nullopt;
+  if (llvm::any_of(decl->parameters(), [&](const clang::ParmVarDecl *param) {
+        return param->hasAttr<clang::LifetimeBoundAttr>() &&
+               clangTypeIsForeignReference(param->getType(), ctx);
+      }))
+    return std::nullopt;
+  return Kind::NoForeignReferenceSource;
 }
 
 /// Whether a note at \p loc would land in a system header. Such a note names
@@ -1888,11 +2357,10 @@ CustomAttr *importer::getRefCountedPtrAttr(Decl *decl) {
 
 /// Whether \p decl is annotated with SWIFT_REFCOUNTED_PTR
 static bool hasRefCountedPtrSwiftAttr(const clang::CXXRecordDecl *decl) {
-  return llvm::any_of(decl->specific_attrs<clang::SwiftAttrAttr>(),
-                      [](const clang::SwiftAttrAttr *attr) {
-                        return attr->getAttribute().starts_with(
-                            "@_refCountedPtr");
-                      });
+  return llvm::any_of(
+      getSwiftAttrs(decl), [](const clang::SwiftAttrAttr *attr) {
+        return attr->getAttribute().starts_with("@_refCountedPtr");
+      });
 }
 
 ClangImporter::Implementation::RefCountedPtrInfo
@@ -1903,10 +2371,12 @@ ClangImporter::Implementation::validateRefCountedPtr(NominalTypeDecl *Record) {
   if (!customAttr)
     return RefCountedPtrInfo::notAnnotated();
 
-  auto [it, inserted] = refCountedPtrInfoCache.try_emplace(
-      Record, RefCountedPtrInfo::notAnnotated());
-  if (!inserted)
-    return it->second;
+  auto &info = getRecordInfo(Record);
+  if (info.refCountedPtr.isValidated())
+    return info.refCountedPtr;
+
+  // Until we cache the result below, reentrant calls return this placeholder.
+  info.refCountedPtr = RefCountedPtrInfo::notAnnotated();
 
   StringRef toRawPtrName;
   for (auto arg : *customAttr->getArgs()) {
@@ -1917,8 +2387,8 @@ ClangImporter::Implementation::validateRefCountedPtr(NominalTypeDecl *Record) {
   }
 
   if (toRawPtrName.empty()) {
-    it->second = RefCountedPtrInfo::missingRawPtr();
-    return it->second;
+    info.refCountedPtr = RefCountedPtrInfo::missingRawPtr();
+    return info.refCountedPtr;
   }
 
   // What we will build RefCountedPtrInfo result out of
@@ -1963,6 +2433,7 @@ ClangImporter::Implementation::validateRefCountedPtr(NominalTypeDecl *Record) {
     // deleted ctors aren't bridgeable. The selected constructor is
     // relied on during SILGen to introduce implicit bridging.
     std::optional<int> selectedRank;
+    declareImplicitConstructors(clangRecord);
     for (auto *clangCtor : clangRecord->ctors()) {
       if (clangCtor->isDeleted() || clangCtor->getNumParams() != 1)
         continue;
@@ -1977,6 +2448,9 @@ ClangImporter::Implementation::validateRefCountedPtr(NominalTypeDecl *Record) {
         // Not a pointer or lvalue reference (e.g., rvalue ref).
         continue;
       }
+
+      if (clangCtor->isInvalidDecl())
+        continue;
 
       auto *ctor = dyn_cast_or_null<ConstructorDecl>(
           importDecl(clangCtor, CurrentVersion));
@@ -2006,13 +2480,10 @@ ClangImporter::Implementation::validateRefCountedPtr(NominalTypeDecl *Record) {
     }
   }
 
-  // The iterator from the try_emplace() above may have been invalidated by now,
-  // so look up Record again
-  return refCountedPtrInfoCache
-      .insert_or_assign(Record, RefCountedPtrInfo(toRawPtrName, toRawPtrFunc,
-                                                  toRawPtrError, toSmartPtrCtor,
-                                                  toSmartPtrError))
-      .first->second;
+  info.refCountedPtr =
+      RefCountedPtrInfo(toRawPtrName, toRawPtrFunc, toRawPtrError,
+                        toSmartPtrCtor, toSmartPtrError);
+  return info.refCountedPtr;
 }
 
 bool ClangImporter::Implementation::RefCountedPtrInfo::diagnose(
@@ -2047,6 +2518,8 @@ bool ClangImporter::Implementation::RefCountedPtrInfo::diagnose(
     note(diag::refcounted_ptr_torawpointer_wrong_signature,
          toRawPtrAndError.getPointer());
     break;
+  case Error::NotYetValidated:
+    llvm_unreachable("diagnosing an unvalidated annotation");
   }
 
   switch (toSmartPtrAndError.getInt()) {
@@ -2064,6 +2537,8 @@ bool ClangImporter::Implementation::RefCountedPtrInfo::diagnose(
     break;
   case Error::NotAFunction:
     llvm_unreachable("a constructor is always a function");
+  case Error::NotYetValidated:
+    llvm_unreachable("diagnosing an unvalidated annotation");
   }
 
   return diagnosed;
@@ -2084,13 +2559,13 @@ VarDecl *ClangImporter::Implementation::lookupAndImportAsReference(
     // and SWIFT_REFCOUNTED_PTR annotations
     return nullptr;
 
-  if (auto [it, inserted] =
-          importedAsReferenceCache.try_emplace(Record, nullptr);
-      !inserted)
-    return it->second;
+  auto &info = getRecordInfo(Record);
+  if (info.asReference.isLoaded())
+    return info.asReference.get();
 
   // Note: from here onward, if we return early or re-enter this function for
-  // Record before returning, callers will pick up the nullptr cached earlier
+  // Record before returning, callers will pick up the nullptr cached here
+  info.asReference.set(nullptr);
 
   FuncDecl *toRawPtrFunc = nullptr;
   if (isAnnotated) {
@@ -2148,12 +2623,92 @@ VarDecl *ClangImporter::Implementation::lookupAndImportAsReference(
   markMemberSynthesizedPerType(asReference);
   Record->addMember(asReference);
 
-  // The iterator from the try_emplace() above may have been invalidated
-  importedAsReferenceCache[Record] = asReference;
+  info.asReference.set(asReference);
   return asReference;
 }
 
 ConstructorDecl *
 ClangImporter::getRefCountedPtrBridgingCtor(NominalTypeDecl *smartPtr) {
   return Impl.validateRefCountedPtr(smartPtr).getToSmartPtr();
+}
+
+CxxSendability
+ClangTypeSendability::evaluate(Evaluator &evaluator,
+                               CxxSendabilityDescriptor desc) const {
+  llvm::SmallVector<const clang::RecordDecl *, 4> stack;
+  llvm::SmallPtrSet<const clang::RecordDecl *, 4> seen;
+  bool hasUnknown = false;
+
+  auto maybePushToStack = [&](const clang::RecordDecl *record) {
+    auto *definition = record->getDefinition();
+    if (!definition)
+      hasUnknown = true;
+    else if (seen.insert(definition).second)
+      stack.push_back(definition);
+  };
+
+  maybePushToStack(desc.decl);
+
+  while (!stack.empty()) {
+    auto *record = stack.pop_back_val();
+
+    // '~Sendable' suppresses the conformance.
+    if (hasSwiftAttributeOnAnyRedecl(record, {"~Sendable"}))
+      return CxxSendability::NonSendable;
+    // Explicitly conforms to Sendable.
+    if (hasSwiftAttributeOnAnyRedecl(record, {"@Sendable"}))
+      continue;
+
+    if (auto *cxxRecord = dyn_cast<clang::CXXRecordDecl>(record))
+      for (auto base : cxxRecord->bases()) {
+        if (auto *baseRecord = base.getType()->getAsRecordDecl())
+          maybePushToStack(baseRecord);
+        else
+          hasUnknown = true;
+      }
+
+    for (auto *field : record->fields()) {
+      if (importer::hasSwiftAttribute(field,
+                                      {"nonisolated", "nonisolated(unsafe)"}))
+        continue;
+
+      // Look through sugared types.
+      auto type = field->getType();
+      while (true) {
+        if (auto *arrayTy = type->getAsArrayTypeUnsafe())
+          type = arrayTy->getElementType();
+        else if (auto *atomicTy = type->getAs<clang::AtomicType>())
+          type = atomicTy->getValueType();
+        else
+          break;
+      }
+
+      const clang::Type *ty = type.getCanonicalType().getTypePtr();
+      if (isa<clang::BuiltinType>(ty) || ty->isFunctionPointerType() ||
+          ty->isFunctionReferenceType())
+        continue;
+      if (isa<clang::PointerType, clang::ReferenceType>(ty))
+        return CxxSendability::NonSendable;
+      if (auto *fieldRecord = ty->getAsRecordDecl()) {
+        maybePushToStack(fieldRecord);
+        continue;
+      }
+
+      // We don't know how to handle this type yet.
+      hasUnknown = true;
+    }
+  }
+
+  return hasUnknown ? CxxSendability::Unknown : CxxSendability::Sendable;
+}
+
+void swift::simple_display(llvm::raw_ostream &out,
+                           CxxSendabilityDescriptor desc) {
+  out << "Computing sendability for '";
+  printRecordName(out, desc.decl);
+  out << "'";
+}
+
+SourceLoc swift::extractNearestSourceLoc(CxxSendabilityDescriptor) {
+  return SourceLoc();
 }

@@ -1,28 +1,28 @@
 // Test the various modes of the modern C array flag
 
-// ModernImportedCArrays, default target
+// ImportInlineArrays, default target
 // C arrays are imported as tuples, as though the feature flag was not used.
-// RUN: %target-typecheck-verify-swift %clang-importer-sdk -enable-experimental-feature ModernImportedCArrays -verify-additional-prefix not-an-inline-array- -verify-additional-prefix flag-ignored-
+// RUN: %target-typecheck-verify-swift %clang-importer-sdk -enable-experimental-feature ImportInlineArrays -verify-additional-prefix not-an-inline-array- -verify-additional-prefix flag-ignored-
 
-// ModernImportedCArrays, high enough target
+// ImportInlineArrays, high enough target
 // C arrays are imported as InlineArrays.
-// RUN: %target-typecheck-verify-swift %clang-importer-sdk -enable-experimental-feature ModernImportedCArrays -target %target-has-inline-array-triple -verify-additional-prefix not-a-tuple-
+// RUN: %target-typecheck-verify-swift %clang-importer-sdk -enable-experimental-feature ImportInlineArrays -target %target-has-inline-array-triple -verify-additional-prefix not-a-tuple-
 
-// ModernImportedCArraysOnly, default target
+// ImportInlineArraysOnly, default target
 // C arrays are imported as InlineArrays, but are only partially available.
-// RUN: %target-typecheck-verify-swift %clang-importer-sdk -enable-experimental-feature ModernImportedCArraysOnly -verify-additional-prefix not-a-tuple- -verify-additional-prefix not-available-
+// RUN: %target-typecheck-verify-swift %clang-importer-sdk -enable-experimental-feature ImportInlineArraysOnly -verify-additional-prefix not-a-tuple- -verify-additional-prefix not-available-
 
-// ModernImportedCArraysOnly, high enough target
+// ImportInlineArraysOnly, high enough target
 // C arrays are imported as InlineArrays and are fully available.
-// RUN: %target-typecheck-verify-swift %clang-importer-sdk -enable-experimental-feature ModernImportedCArraysOnly -target %target-has-inline-array-triple -verify-additional-prefix not-a-tuple-
+// RUN: %target-typecheck-verify-swift %clang-importer-sdk -enable-experimental-feature ImportInlineArraysOnly -target %target-has-inline-array-triple -verify-additional-prefix not-a-tuple-
 
 // REQUIRES: VENDOR=apple
-// REQUIRES: swift_feature_ModernImportedCArrays
-// REQUIRES: swift_feature_ModernImportedCArraysOnly
+// REQUIRES: swift_feature_ImportInlineArrays
+// REQUIRES: swift_feature_ImportInlineArraysOnly
 
 import Foundation
 
-// expected-flag-ignored-warning@<unknown> {{feature 'ModernImportedCArrays' disabled: module can run on }}
+// expected-flag-ignored-warning@<unknown> {{feature 'ImportInlineArrays' disabled: module can run on }}
 
 // expected-not-available-note@+1 {{add '@available' attribute to enclosing global function}}
 func fn(_ state: NSFastEnumerationState) {

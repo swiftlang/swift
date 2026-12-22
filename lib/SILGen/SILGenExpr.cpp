@@ -30,6 +30,7 @@
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/ASTMangler.h"
 #include "swift/AST/Builtins.h"
+#include "swift/AST/CArrayProjection.h"
 #include "swift/AST/CanTypeVisitor.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/Decl.h"
@@ -1211,13 +1212,7 @@ SILValue SILGenFunction::emitTemporaryAllocation(SILLocation loc, SILType ty,
     if (auto *VD = loc.getAsASTNode<VarDecl>())
       DbgVar = SILDebugVariable(VD->isLet(), 0);
   auto *alloc =
-      B.createAllocStack(loc, ty, DbgVar, dynamic, isLexical, isFromVarDecl,
-                         DoesNotUseMoveableValueDebugInfo
-#ifndef NDEBUG
-                         ,
-                         !generateDebugInfo
-#endif
-      );
+      B.createAllocStack(loc, ty, DbgVar, dynamic, isLexical, isFromVarDecl);
   enterDeallocStackCleanup(alloc);
   return alloc;
 }
@@ -8277,9 +8272,9 @@ RValue RValueEmitter::visitMacroExpansionExpr(MacroExpansionExpr *E,
   else if (auto *MED = E->getSubstituteDecl()) {
     Mangle::ASTMangler mangler(MED->getASTContext());
     MED->forEachExpandedNode([&](ASTNode node) {
-      if (auto *expr = node.dyn_cast<Expr *>())
+      if (auto *expr = dyn_cast<Expr *>(node))
         visit(expr, C);
-      else if (auto *stmt = node.dyn_cast<Stmt *>())
+      else if (auto *stmt = dyn_cast<Stmt *>(node))
         SGF.emitStmt(stmt);
       else
         SGF.visit(cast<Decl *>(node));
@@ -8466,7 +8461,7 @@ void SILGenFunction::emitIgnoredExpr(Expr *E) {
   if (auto *LE = dyn_cast<LoadExpr>(E)) {
     LValue lv = emitLValue(LE->getSubExpr(), SGFAccessKind::IgnoredRead);
 
-    if (LE->getType()->isStructurallyUninhabited()) {
+    if (isStructurallyUninhabited(LE->getType())) {
       // If the lvalue is structurally uninhabited, we emit the load so that
       // DI will see any uses before initialization. It should not be possible
       // to ever really load such a value, so this should result in some sort

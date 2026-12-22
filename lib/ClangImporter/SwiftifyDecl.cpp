@@ -571,6 +571,16 @@ SwiftifiableSizedByPointerType(const clang::ASTContext &ctx, Type swiftType,
   return isByteSized;
 }
 
+// Whether _SwiftifyImport can transform a pointer of type \p swiftType with
+// this attribute.
+static bool isSupportedCountedByPointer(const clang::ASTContext &ctx,
+                                        const clang::CountAttributedType *CAT,
+                                        Type swiftType) {
+  return CAT->isCountInBytes()
+             ? SwiftifiableSizedByPointerType(ctx, swiftType, CAT)
+             : !ConcretePointeeType(swiftType).isNull();
+}
+
 struct SwiftifyInfoPrinter {
   static const ssize_t SELF_PARAM_INDEX = -2;
   static const ssize_t RETURN_VALUE_INDEX = -1;
@@ -678,18 +688,10 @@ struct SwiftifyInfoFunctionPrinter : public SwiftifyInfoPrinter {
                             DiagnosedMissingNullableAsEmptySpanParam),
         Impl(Impl), MappedDecl(MappedDecl) {}
 
-  // Whether printCountedBy supports the type of this attribute's pointer.
-  bool isSupportedCountedByPointer(const clang::CountAttributedType *CAT,
-                                   Type swiftType) {
-    return CAT->isCountInBytes()
-               ? SwiftifiableSizedByPointerType(ctx, swiftType, CAT)
-               : !ConcretePointeeType(swiftType).isNull();
-  }
-
   // Whether printCountedBy supports this attribute.
   bool canPrintCountedBy(const clang::CountAttributedType *CAT,
                          Type swiftType) {
-    return isSupportedCountedByPointer(CAT, swiftType) &&
+    return isSupportedCountedByPointer(ctx, CAT, swiftType) &&
            SwiftCountExprEmitter(Impl, MappedDecl)
                .computeSwiftCountExpr(CAT->getCountExpr());
   }
@@ -697,7 +699,7 @@ struct SwiftifyInfoFunctionPrinter : public SwiftifyInfoPrinter {
   bool printCountedBy(const clang::CountAttributedType *CAT, Type swiftType,
                       ssize_t pointerIndex, bool isImplicitlyUnwrapped) {
     // Step 1: check if we support this attribute
-    if (!isSupportedCountedByPointer(CAT, swiftType))
+    if (!isSupportedCountedByPointer(ctx, CAT, swiftType))
       return false;
     bool isSizedBy = CAT->isCountInBytes();
     SwiftCountExprEmitter emitter(Impl, MappedDecl);
@@ -746,28 +748,45 @@ struct SwiftifyInfoFunctionPrinter : public SwiftifyInfoPrinter {
     out << ".reference(pointer: .return)";
     refAvailabilityDecl = "Ref";
     // The macro needs to see the pointer type behind typedefs like
-    // `using reference = value_type &`.
-    if (swiftReturnType.getPointer() != swiftReturnType->getDesugaredType())
-      registerTypeMapping(swiftReturnType);
+    // `using reference = value_type &`. It looks through the Optional of a
+    // nullable pointer itself, since the Optional may be spelled `T!`.
+    Type pointerType = swiftReturnType->lookThroughSingleOptionalType();
+    if (pointerType.getPointer() != pointerType->getDesugaredType())
+      registerTypeMapping(pointerType);
   }
 
   // Makes printRefAvailability pass refAvailability, which makes the macro
-  // expose a returned span as Span<[Const]Cell<T>>.
+  // expose a returned span as Span<[Mutable]Cell<T>>.
   void requestCellSpanReturn() { refAvailabilityDecl = "Cell"; }
 
-  // Whether the macro can wrap C++ references in Ref<Cell<T>>.
+  // Whether the macro can wrap C++ references in Ref<[Mutable]Cell<T>>.
   bool hasReferenceSupport() {
     return hasSwiftifyInfoCase("reference") &&
            hasMacroParameter("refAvailability");
   }
 
-  // Whether the macro can expose returned spans as Span<[Const]Cell<T>>.
+  // Whether the macro can expose returned spans as Span<[Mutable]Cell<T>>.
   bool hasCellSpanSupport() {
     return hasMacroParameter("refAvailability") &&
-           getKnownSingleDecl(SwiftContext, "Cell");
+           getKnownSingleDecl(SwiftContext, "MutableCell");
   }
 
-  // Ref is newer than Cell, ConstCell and Span, and Cell's availability is
+  // Whether the macro can expose span parameters as Span<[Mutable]Cell<T>>.
+  bool hasCellSpanParamSupport() {
+    return hasSwiftifyInfoCase("cellSpan") && hasCellSpanSupport();
+  }
+
+  void printCellSpanParam(ssize_t pointerIndex) {
+    printSeparator();
+    out << ".cellSpan(pointer: ";
+    printParamOrReturn(pointerIndex);
+    out << ")";
+    // A reference return is printed after the parameters, and replaces this
+    // with Ref, which is newer than Cell.
+    refAvailabilityDecl = "Cell";
+  }
+
+  // Ref is newer than Cell, MutableCell and Span, and Cell's availability is
   // equivalent to Span's, so this covers the whole wrapper. It is printed even
   // without availability info, since it also selects the Cell-based wrapper.
   void printRefAvailability() {
@@ -924,7 +943,7 @@ struct ForwardDeclaredConcreteTypeVisitor : public TypeWalker {
   const clang::Module *Owner;
 
   explicit ForwardDeclaredConcreteTypeVisitor(const clang::Module *Owner)
-      : Owner(Owner){};
+      : Owner(Owner) {}
 
   Action walkToTypePre(Type ty) override {
     DLOG("Walking type:\n");
@@ -1080,9 +1099,6 @@ static bool swiftifyImpl(ClangImporter::Implementation &Self,
              CxxEscapability::NonEscapable;
     };
 
-    auto dependsOnClass = [](const ParamDecl *fromParam) {
-      return fromParam->getInterfaceType()->isAnyClassReferenceType();
-    };
     clang::QualType clangReturnTy = ClangDecl->getReturnType();
     bool returnIsStdSpan = isStdSpanType(clangReturnTy);
     ClangBoundsInfo returnBoundsInfo =
@@ -1099,19 +1115,22 @@ static bool swiftifyImpl(ClangImporter::Implementation &Self,
     else
       ABORT("Unexpected AbstractFunctionDecl subclass.");
 
-    // A C++ lvalue reference imported as Unsafe[Mutable]Pointer<T> can be
-    // wrapped in Ref<[Const]Cell<T>> if it has lifetime info. Functions
-    // returning a reference that are imported as initializers return a copy,
-    // so only plain functions qualify.
+    // A C++ lvalue reference or a __single pointer imported as
+    // Unsafe[Mutable]Pointer<T> can be wrapped in Ref<[Mutable]Cell<T>> if it
+    // has lifetime info. A nullable pointer is wrapped in an Optional.
+    // Functions returning a reference that are imported as initializers return
+    // a copy, so only plain functions qualify.
+    const auto *ClangFunc = dyn_cast<clang::FunctionDecl>(ClangDecl);
     bool returnIsReference = false;
-    if (isa<FuncDecl>(MappedDecl) && clangReturnTy->isLValueReferenceType()) {
+    if (isa<FuncDecl>(MappedDecl) && (clangReturnTy->isLValueReferenceType() ||
+                                      isSinglePointerType(clangReturnTy))) {
       if (!Self.SwiftContext.LangOpts.hasFeature(Feature::Cells))
         DLOG("Reference return value needs the Cells feature\n");
       else if (ConcretePointeeType(swiftReturnTy).isNull())
-        DLOG("Reference return value not imported as a pointer\n");
+        DLOG("Reference return value not imported as a typed pointer\n");
       else if (isNonEscapable(clangReturnTy->getPointeeType()))
         DLOG("Reference to ~Escapable type cannot be stored in a Cell\n");
-      else if (cast<clang::FunctionDecl>(ClangDecl)->isOverloadedOperator())
+      else if (ClangFunc && ClangFunc->isOverloadedOperator())
         // The operator functions are hidden behind subscripts and operators.
         DLOG("Reference returned by an overloaded operator\n");
       else if (!printer.hasReferenceSupport())
@@ -1119,7 +1138,8 @@ static bool swiftifyImpl(ClangImporter::Implementation &Self,
       else
         returnIsReference = true;
       // Clang rejects nullability on references, and API notes cannot add it.
-      ASSERT(!returnIsReference || !swiftReturnTy->getOptionalObjectType());
+      ASSERT(!returnIsReference || clangReturnTy->isPointerType() ||
+             !swiftReturnTy->getOptionalObjectType());
     }
     bool returnValueCanBeNonEscapable =
         returnValueIsNonEscapable || returnHasBoundsInfo || returnIsReference;
@@ -1127,7 +1147,7 @@ static bool swiftifyImpl(ClangImporter::Implementation &Self,
     const bool LegacyLifetimebound =
         Self.SwiftContext.LangOpts.hasFeature(Feature::SafeInteropWrappers);
     // Outside the legacy SafeInteropWrappers mode, a returned std::span or
-    // __counted_by pointer is exposed as Span<[Const]Cell<T>>, since C++ may
+    // __counted_by pointer is exposed as Span<[Mutable]Cell<T>>, since C++ may
     // mutate the elements through aliases while the span is alive. Functions
     // imported as initializers cannot bind the result to a variable.
     bool returnIsCellSpan = false;
@@ -1153,14 +1173,48 @@ static bool swiftifyImpl(ClangImporter::Implementation &Self,
     // values wrapped in cells.
     const bool LifetimeboundSupported =
         LegacyLifetimebound || returnIsCellSpan || returnIsReference;
+    // The legacy mode keeps the [Mutable]Span<T> parameter signatures.
+    const bool CellSpanParams =
+        !LegacyLifetimebound &&
+        Self.SwiftContext.LangOpts.hasFeature(Feature::Cells) &&
+        Self.SwiftContext.LangOpts.hasFeature(
+            Feature::SafeInteropCellSpanParameters) &&
+        printer.hasCellSpanParamSupport();
+
+    // Class instances are shared, so C++ could free the storage the return
+    // value points into through an alias while the return value is alive.
+    // SWIFT_STABLE_VIEW promises that this storage lives as long as the
+    // foreign reference type instance does. C++ can still mutate the storage
+    // through an alias, so the return value must also be wrapped in cells.
+    const bool returnIsInCells = returnIsCellSpan || returnIsReference;
+    const bool honorStableView =
+        returnIsInCells && ClangFunc && getStableViewAttr(ClangFunc);
+    auto isUnstableClassDependence = [&](const ParamDecl *fromParam,
+                                         clang::QualType clangTy) {
+      // A pointer to a class is imported as an optional.
+      Type type =
+          fromParam->getInterfaceType()->lookThroughSingleOptionalType();
+      if (!type->isAnyClassReferenceType())
+        return false;
+      // This is the test that the warning for a redundant SWIFT_STABLE_VIEW
+      // uses. It excludes e.g. a reference to a pointer, which the callee can
+      // point elsewhere.
+      return !honorStableView ||
+             !clangTypeIsForeignReference(clangTy, Self.SwiftContext);
+    };
+    // The legacy mode does not express a dependence on a class, so the return
+    // value keeps its unsafe type. If another dependence would make the return
+    // value safe, the wrapper would omit the dependence on the class.
+    bool skippedClassDependence = false;
 
     bool returnHasLifetimeInfo = false;
     if (getFirstImplicitObjectParamAnnotation<clang::LifetimeBoundAttr>(
             ClangDecl)) {
       DLOG("Found lifetimebound attribute on implicit 'this'\n");
       if (LifetimeboundSupported) {
-        if (!dependsOnClass(
-                MappedDecl->getImplicitSelfDecl(/*createIfNeeded*/ true))) {
+        if (!isUnstableClassDependence(
+                MappedDecl->getImplicitSelfDecl(/*createIfNeeded*/ true),
+                cast<clang::CXXMethodDecl>(ClangDecl)->getThisType())) {
           if (returnValueCanBeNonEscapable) {
             printer.printLifetimeboundReturn(
                 SwiftifyInfoPrinter::SELF_PARAM_INDEX, true);
@@ -1173,6 +1227,7 @@ static bool swiftifyImpl(ClangImporter::Implementation &Self,
           return false;
         } else {
           DLOG("lifetimebound ignored because it depends on a class\n");
+          skippedClassDependence = true;
         }
       } else {
         DLOG("lifetimebound not yet supported by stable feature-set - "
@@ -1259,7 +1314,7 @@ static bool swiftifyImpl(ClangImporter::Implementation &Self,
           return false;
         }
         DLOG("Found lifetimebound attribute\n");
-        if (!dependsOnClass(swiftParam)) {
+        if (!isUnstableClassDependence(swiftParam, clangParamTy)) {
           if (returnValueCanBeNonEscapable) {
             // If this parameter has bounds info we will tranform it into a
             // Span, so then it will no longer be Escapable.
@@ -1278,11 +1333,34 @@ static bool swiftifyImpl(ClangImporter::Implementation &Self,
           return false;
         } else {
           DLOG("lifetimebound ignored because it depends on a class\n");
+          skippedClassDependence = true;
         }
       }
       if (UnaliasedInstantiationVisitor::checkTemplates(
               clangParamTy, paramHasLifetimeInfo, paramIsStdSpan)) {
         return false;
+      }
+      // C++ has no exclusivity, so C++ APIs are expected to handle aliased
+      // arguments. Expose a noescape span parameter that is not the source of
+      // a lifetime dependence (not lifetimebound) as Span<[Mutable]Cell<T>>,
+      // which lets Swift pass aliased buffers. A restrict pointer rules out
+      // aliasing, so it keeps the [inout Mutable]Span<T> signature.
+      if (CellSpanParams && bounds.nonescaping &&
+          !clangParam->template hasAttr<clang::LifetimeBoundAttr>() &&
+          mappedIndex != SwiftifyInfoPrinter::SELF_PARAM_INDEX &&
+          (paramIsStdSpan || (bounds.CAT && paramHasBoundsInfo &&
+                              !bounds.CAT->isCountInBytes()))) {
+        clang::QualType elementTy = paramIsStdSpan
+                                        ? getStdSpanElementType(clangParamTy)
+                                        : clangParamTy->getPointeeType();
+        if (clangParamTy.isRestrictQualified())
+          DLOG("restrict parameter rules out aliasing, keeping [Mutable]Span\n");
+        else if (elementTy.isNull())
+          DLOG("Span parameter cannot be wrapped in cells\n");
+        else if (isNonEscapable(elementTy))
+          DLOG("~Escapable elements cannot be stored in a Cell\n");
+        else
+          printer.printCellSpanParam(mappedIndex);
       }
       if (paramIsStdSpan && paramHasLifetimeInfo) {
         DLOG("Found both std::span and lifetime info\n");
@@ -1291,6 +1369,11 @@ static bool swiftifyImpl(ClangImporter::Implementation &Self,
     }
     if (!returnHasLifetimeInfo && returnValueIsNonEscapable) {
       DLOG("~Escapable return value without lifetime info\n");
+      return false;
+    }
+
+    if (skippedClassDependence && returnHasLifetimeInfo) {
+      DLOG("Return value with lifetime info also depends on a class\n");
       return false;
     }
 
@@ -1733,22 +1816,52 @@ std::string emitSafeValueBinding(ClangImporter::Implementation &Impl,
   return bindingName;
 }
 
-/// Derive per-parameter bounds/nonescaping info by walking \p clangFD into
-/// \p infos, and flag the parameters referenced purely as another parameter's
-/// count (which are dropped from the forwarding call). \p infos is indexed by
-/// clang parameter position (`clangFD->getNumParams()` entries).
-void deriveParamInfo(const clang::FunctionDecl *clangFD,
+/// Derive per-parameter bounds/nonescaping info by walking \p clangFD, which
+/// is imported as \p importedAFD, into \p infos, and flag the parameters
+/// referenced purely as another parameter's count (which are dropped from the
+/// forwarding call). \p infos is indexed by clang parameter position
+/// (`clangFD->getNumParams()` entries). Returns false if a parameter has a
+/// bounds annotation that can't be transformed.
+bool deriveParamInfo(ClangImporter::Implementation &Impl,
+                     const AbstractFunctionDecl *importedAFD,
+                     const clang::FunctionDecl *clangFD,
                      llvm::SmallVectorImpl<SafeFFImplParamInfo> &infos) {
   DLOG_SCOPE("Deriving parameter info\n");
   assert(infos.empty());
-  for (const clang::ParmVarDecl *clangParam : clangFD->parameters())
-    infos.push_back(SafeFFImplParamInfo{ClangBoundsInfo::forParam(clangParam)});
+  SwiftCountExprEmitter SCEE(Impl, importedAFD);
+  for (const clang::ParmVarDecl *clangParam : clangFD->parameters()) {
+    SafeFFImplParamInfo info{ClangBoundsInfo::forParam(clangParam)};
+    if (!info.CAT) {
+      infos.push_back(info);
+      continue;
+    }
+
+    // _SwiftifyImport keeps a pointer it can't transform with its imported
+    // type. Don't replicate that here.
+    // Supporting a partially safe `@c @implementation` interface that could be
+    // made safe in the future doesn't make sense. If we allowed them now it
+    // would result in a source break for adopters of SafeFFImpl when we add
+    // support for more kinds of counted_by-like parameters in the future.
+    Type importedParamTy = getImportedParamType(importedAFD, clangParam);
+    if (!isSupportedCountedByPointer(clangFD->getASTContext(), info.CAT,
+                                     importedParamTy)) {
+      DLOG("Not a supported counted_by-like annotation\n");
+      return false;
+    }
+    if (!SCEE.computeSwiftCountExpr(info.CAT->getCountExpr())) {
+      DLOG("Count expression cannot be represented in Swift\n");
+      return false;
+    }
+
+    infos.push_back(info);
+  }
 
   // A bound may refer to a later parameter, so the elided parameters can only
   // be flagged once every entry exists.
   for (const SafeFFImplParamInfo &info : infos)
     if (std::optional<unsigned> idx = info.getReferencedParamIndex())
       infos[*idx].isElidedBoundsParam = true;
+  return true;
 }
 
 /// Emit the generated peer's `@c @implementation func NAME(PARAMS) -> RET {`
@@ -1949,7 +2062,8 @@ std::string SafeFFImplMacro::expandAttached(ASTContext &ctx,
   }
 
   llvm::SmallVector<SafeFFImplParamInfo, 16> infos;
-  deriveParamInfo(clangFD, infos);
+  if (!deriveParamInfo(Impl, importedAFD, clangFD, infos))
+    return cannotLower(safeDecl);
 
   Type resultTy = importedFD->getResultInterfaceType();
   if (resultTy && resultTy->isVoid())

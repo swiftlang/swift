@@ -2249,7 +2249,7 @@ bb0(%0 : @guaranteed $Container):
   %1 = function_ref @useC : $@convention(thin) (@guaranteed C) -> ()
   %2 = ref_element_addr [immutable] %0 : $Container, #Container.b
   %3 = load_borrow %2 : $*Base
-  %4 = unconditional_checked_cast %3 : $Base to Derived
+  %4 = unconditional_checked_cast Base in %3 : $Base to Derived
   %5 = upcast %4 : $Derived to $Base
   %6 = ref_element_addr [immutable] %5 : $Base, #Base.c
   %7 = load [copy] %6 : $*C
@@ -5149,6 +5149,33 @@ bb0(%0 : $*TwoCAndInt, %1 : @owned $CAndInt):
   return %r
 }
 
+enum NonTrivialEnum {
+  case a
+  case b(C)
+}
+
+struct IntNonTrivialEnumAndC {
+  var i: Int
+  var e: NonTrivialEnum
+  var c: C
+}
+
+// The `enum` has no ownership, but its type is not trivial.
+// CHECK-LABEL: sil [ossa] @dont_remove_store_with_non_trivial_none_field :
+// CHECK:         load [copy]
+// CHECK:         store {{%.*}} to [assign] %0
+// CHECK:       } // end sil function 'dont_remove_store_with_non_trivial_none_field'
+sil [ossa] @dont_remove_store_with_non_trivial_none_field : $@convention(thin) (@inout IntNonTrivialEnumAndC, Int) -> () {
+bb0(%0 : $*IntNonTrivialEnumAndC, %1 : $Int):
+  %2 = enum $NonTrivialEnum, #NonTrivialEnum.a!enumelt
+  %3 = struct_element_addr %0, #IntNonTrivialEnumAndC.c
+  %4 = load [copy] %3
+  %5 = struct $IntNonTrivialEnumAndC (%1, %2, %4)
+  store %5 to [assign] %0
+  %r = tuple ()
+  return %r
+}
+
 // The store's destination is not the same location as the loaded address.
 // CHECK-LABEL: sil [ossa] @dont_remove_store_to_containing_address :
 // CHECK:         load [copy]
@@ -6075,6 +6102,38 @@ bb1:
 
 bb2:
   %6 = apply %2(%1) : $@convention(thin) (@owned NativeObjectPair) -> ()
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r
+}
+
+struct NCWithObject: ~Copyable {
+  var obj: Builtin.NativeObject
+}
+
+sil @consume_nc_with_object : $@convention(thin) (@owned NCWithObject) -> ()
+
+// A copyable value which is forwarded into a non-copyable struct cannot be copied at the consuming use.
+// CHECK-LABEL: sil [ossa] @dont_copy_non_copyable_forwarded_value_at_consuming_use :
+// CHECK:       bb0(%0 : @guaranteed $Builtin.NativeObject):
+// CHECK-NEXT:    copy_value %0
+// CHECK-NOT:     copy_value
+// CHECK:       } // end sil function 'dont_copy_non_copyable_forwarded_value_at_consuming_use'
+sil [ossa] @dont_copy_non_copyable_forwarded_value_at_consuming_use : $@convention(thin) (@guaranteed Builtin.NativeObject) -> () {
+bb0(%0 : @guaranteed $Builtin.NativeObject):
+  %1 = copy_value %0
+  %2 = struct $NCWithObject (%1)
+  cond_br undef, bb1, bb2
+
+bb1:
+  destroy_value %2
+  br bb3
+
+bb2:
+  %6 = function_ref @consume_nc_with_object : $@convention(thin) (@owned NCWithObject) -> ()
+  %7 = apply %6(%2) : $@convention(thin) (@owned NCWithObject) -> ()
   br bb3
 
 bb3:

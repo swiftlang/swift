@@ -105,6 +105,7 @@ sil @use_a : $@convention(thin) (@owned A) -> ()
 sil @use_twofield : $@convention(thin) (@owned TwoField) -> ()
 sil @init_twofield : $@convention(thin) (@thin TwoField.Type) -> @owned TwoField
 sil @get_nontrivialstruct : $@convention(thin) () -> @owned NonTrivialStruct
+sil @consume_klass_in : $@convention(thin) (@in Klass) -> ()
 sil [ossa] @get_array : $@convention(thin) () -> @owned MyArray<MyStruct>
 
 // We have a bug in the old projection code which this test case exposes.
@@ -1597,6 +1598,44 @@ bb3:
   return %4 : $Klass
 }
 
+// A lifetime border is located at an `end_borrow` of the `load_borrow`, because the instruction
+// before it reads the memory. The `load_borrow` is not fully contained in the liverange and
+// therefore the `load [take]` cannot be optimized.
+// CHECK-LABEL: @load_take_with_lifetime_border_at_end_borrow :
+// CHECK:         store %0 to [init] [[S:%.*]] : $*Klass
+// CHECK-NEXT:    [[LB:%.*]] = load_borrow [[S]]
+// CHECK:       bb1:
+// CHECK:         apply
+// CHECK-NEXT:    end_borrow [[LB]]
+// CHECK:       bb2:
+// CHECK-NEXT:    end_borrow [[LB]]
+// CHECK:       bb3:
+// CHECK-NEXT:    [[L:%.*]] = load [take] [[S]]
+// CHECK:         return [[L]]
+// CHECK:       } // end sil function 'load_take_with_lifetime_border_at_end_borrow'
+sil [ossa] @load_take_with_lifetime_border_at_end_borrow : $@convention(thin) (@owned Klass, Builtin.Int1) -> @owned Klass {
+bb0(%0 : @owned $Klass, %1 : $Builtin.Int1):
+  %2 = alloc_stack $Klass
+  store %0 to [init] %2 : $*Klass
+  %3 = load_borrow %2 : $*Klass
+  cond_br %1, bb1, bb2
+
+bb1:
+  %5 = function_ref @test_rle_in_guaranteed_callee : $@convention(thin) (@in_guaranteed Klass) -> ()
+  %6 = apply %5(%2) : $@convention(thin) (@in_guaranteed Klass) -> ()
+  end_borrow %3 : $Klass
+  br bb3
+
+bb2:
+  end_borrow %3 : $Klass
+  br bb3
+
+bb3:
+  %10 = load [take] %2 : $*Klass
+  dealloc_stack %2 : $*Klass
+  return %10 : $Klass
+}
+
 // With multiple available values the contained `load_borrow` borrows the phi which the
 // SSA updater creates for the available values.
 // CHECK-LABEL: @load_take_with_contained_load_borrow_multiple_available_values :
@@ -2302,4 +2341,40 @@ bb0(%0 : @owned $Klass, %1 : @owned $Klass):
   destroy_addr %8
   dealloc_stack %2
   return %7
+}
+
+// The available value of the `load [take]` is the store which immediately follows the load (via the
+// loop back-edge). Both, the store and the load are deleted. The pass must not visit the deleted load
+// when continuing the instruction iteration from the deleted store.
+// CHECK-LABEL: sil [ossa] @load_take_available_from_following_store :
+// CHECK:       bb1([[A:%.*]] : @owned $Klass, [[B:%.*]] : @owned $Klass):
+// CHECK-NEXT:    cond_br %2, bb2, bb3
+// CHECK:       bb2:
+// CHECK-NEXT:    br bb1([[B]] : $Klass, [[A]] : $Klass)
+// CHECK:       bb3:
+// CHECK-NEXT:    store [[A]] to [init] %3
+// CHECK-NEXT:    destroy_value [[B]]
+// CHECK-NOT:     load
+// CHECK:       } // end sil function 'load_take_available_from_following_store'
+sil [ossa] @load_take_available_from_following_store : $@convention(thin) (@owned Klass, @owned Klass, Builtin.Int1) -> () {
+bb0(%0 : @owned $Klass, %1 : @owned $Klass, %2 : $Builtin.Int1):
+  %3 = alloc_stack $Klass
+  store %0 to [init] %3
+  br bb1(%1)
+
+bb1(%5 : @owned $Klass):
+  %6 = load [take] %3
+  store %5 to [init] %3
+  cond_br %2, bb2, bb3
+
+bb2:
+  br bb1(%6)
+
+bb3:
+  destroy_value %6
+  %f = function_ref @consume_klass_in : $@convention(thin) (@in Klass) -> ()
+  %a = apply %f(%3) : $@convention(thin) (@in Klass) -> ()
+  dealloc_stack %3
+  %r = tuple ()
+  return %r
 }

@@ -114,7 +114,7 @@ getScopeAttrs(ArrayRef<TypeRepr *> reprs) {
     repr->findIf([&](TypeRepr *nested) {
       if (auto *attributed = dyn_cast<AttributedTypeRepr>(nested))
         for (auto attr : attributed->getAttrs())
-          if (auto *typeAttr = attr.dyn_cast<TypeAttribute *>();
+          if (auto *typeAttr = dyn_cast_if_present<TypeAttribute *>(attr);
               isa_and_nonnull<ScopedTypeAttr, AccessScopeTypeAttr>(typeAttr))
             attrs.push_back(typeAttr);
       return false;
@@ -402,12 +402,12 @@ Type swift::applyScopedAttr(const ScopeBinder &binder, ScopedTypeAttr *attr,
   // FIXME: Diagnose scope restrictions on types without scope parameters,
   // such as escapable types and function types.
   auto *nominal = ty->getAs<NominalType>();
-  if (!nominal || getNumScopeParams(nominal->getDecl()) == 0)
+  if (!nominal || nominal->getDecl()->getScopeSignature().empty())
     return ty;
   // TODO: Whether a type with several scope parameters elides each argument
   // into its own scope parameter decides whether a type's scope also needs
   // the argument's index.
-  ASSERT(getNumScopeParams(nominal->getDecl()) == 1 &&
+  ASSERT(nominal->getDecl()->getScopeSignature().getNumParams() == 1 &&
          "a type has at most one scope parameter");
 
   if (nominal->hasScopeArgs()) {
@@ -703,6 +703,31 @@ void swift::checkScopedSignature(AbstractFunctionDecl *fn) {
       if (auto *binding = getAccessBinding(ctx.Diags, repr))
         checkAccess(fn, param, binding->getAttrLoc());
   }
+}
+
+//===----------------------------------------------------------------------===//
+// MARK: - Nominal types
+//===----------------------------------------------------------------------===//
+
+ScopeSignature
+NominalScopeSignatureRequest::evaluate(Evaluator &evaluator,
+                                       NominalTypeDecl *decl) const {
+  if (!scopeRestrictionsEnabled(decl))
+    return ScopeSignature();
+  if (!isa<StructDecl>(decl) && !isa<EnumDecl>(decl))
+    return ScopeSignature();
+  // FIXME: Support scope parameters on generic types. Code that rebuilds a
+  // nominal type with new generic arguments drops its scopes (e.g.
+  // `stripConcurrency`, `TypeOfReference`, `SILTypeSubstitution`).
+  if (decl->isGenericContext())
+    return ScopeSignature();
+  // A conditionally non-escapable type is restricted by the scopes of its
+  // generic arguments instead.
+  if (decl->canBeEscapable() != TypeDecl::CanBeInvertible::Never)
+    return ScopeSignature();
+  // TODO: Give a type one scope parameter per independently scoped stored
+  // property.
+  return ScopeSignature(1);
 }
 
 //===----------------------------------------------------------------------===//

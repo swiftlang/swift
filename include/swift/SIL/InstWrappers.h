@@ -61,7 +61,7 @@ struct LoadOperation {
   /// TODO: Rather than use an optional here, we should include an invalid
   /// representation in LoadOwnershipQualifier.
   std::optional<LoadOwnershipQualifier> getOwnershipQualifier() const {
-    if (value.dyn_cast<LoadBorrowInst *>()) {
+    if (dyn_cast<LoadBorrowInst *>(value)) {
       return std::nullopt;
     }
 
@@ -178,19 +178,19 @@ public:
       : SelectEnumOperation(const_cast<SILInstruction *>(i)) {}
 
   operator SingleValueInstruction *() const {
-    if (auto *seai = value.dyn_cast<SelectEnumAddrInst *>())
+    if (auto *seai = dyn_cast<SelectEnumAddrInst *>(value))
       return seai;
     return cast<SelectEnumInst *>(value);
   }
 
   SingleValueInstruction *operator*() const {
-    if (auto *seai = value.dyn_cast<SelectEnumAddrInst *>())
+    if (auto *seai = dyn_cast<SelectEnumAddrInst *>(value))
       return seai;
     return cast<SelectEnumInst *>(value);
   }
 
   SingleValueInstruction *operator->() const {
-    if (auto *seai = value.dyn_cast<SelectEnumAddrInst *>())
+    if (auto *seai = dyn_cast<SelectEnumAddrInst *>(value))
       return seai;
     return cast<SelectEnumInst *>(value);
   }
@@ -198,7 +198,7 @@ public:
   operator bool() const { return bool(value); }
 
   SILValue getOperand() {
-    if (auto *sei = value.dyn_cast<SelectEnumInst *>())
+    if (auto *sei = dyn_cast<SelectEnumInst *>(value))
       return sei->getOperand();
     return cast<SelectEnumAddrInst *>(value)->getOperand();
   }
@@ -206,25 +206,25 @@ public:
   SILValue getEnumOperand() { return getOperand(); }
 
   const Operand &getEnumOperandRef() {
-    if (auto *sei = value.dyn_cast<SelectEnumInst *>())
+    if (auto *sei = dyn_cast<SelectEnumInst *>(value))
       return sei->getEnumOperandRef();
     return cast<SelectEnumAddrInst *>(value)->getEnumOperandRef();
   }
 
   unsigned getNumCases() const {
-    if (auto *sei = value.dyn_cast<SelectEnumInst *>())
+    if (auto *sei = dyn_cast<SelectEnumInst *>(value))
       return sei->getNumCases();
     return cast<SelectEnumAddrInst *>(value)->getNumCases();
   }
 
   std::pair<EnumElementDecl *, SILValue> getCase(unsigned i) const {
-    if (auto *sei = value.dyn_cast<SelectEnumInst *>())
+    if (auto *sei = dyn_cast<SelectEnumInst *>(value))
       return sei->getCase(i);
     return cast<SelectEnumAddrInst *>(value)->getCase(i);
   }
 
   std::pair<EnumElementDecl *, Operand *> getCaseOperand(unsigned i) const {
-    if (auto *sei = value.dyn_cast<SelectEnumInst *>())
+    if (auto *sei = dyn_cast<SelectEnumInst *>(value))
       return sei->getCaseOperand(i);
     return cast<SelectEnumAddrInst *>(value)->getCaseOperand(i);
   }
@@ -232,13 +232,13 @@ public:
   /// Return the value that will be used as the result for the specified enum
   /// case.
   SILValue getCaseResult(EnumElementDecl *D) {
-    if (auto *sei = value.dyn_cast<SelectEnumInst *>())
+    if (auto *sei = dyn_cast<SelectEnumInst *>(value))
       return sei->getCaseResult(D);
     return cast<SelectEnumAddrInst *>(value)->getCaseResult(D);
   }
 
   Operand *getCaseResultOperand(EnumElementDecl *D) {
-    if (auto *sei = value.dyn_cast<SelectEnumInst *>())
+    if (auto *sei = dyn_cast<SelectEnumInst *>(value))
       return sei->getCaseResultOperand(D);
     return cast<SelectEnumAddrInst *>(value)->getCaseResultOperand(D);
   }
@@ -247,19 +247,19 @@ public:
   NullablePtr<EnumElementDecl> getUniqueCaseForDefault();
 
   bool hasDefault() const {
-    if (auto *sei = value.dyn_cast<SelectEnumInst *>())
+    if (auto *sei = dyn_cast<SelectEnumInst *>(value))
       return sei->hasDefault();
     return cast<SelectEnumAddrInst *>(value)->hasDefault();
   }
 
   SILValue getDefaultResult() const {
-    if (auto *sei = value.dyn_cast<SelectEnumInst *>())
+    if (auto *sei = dyn_cast<SelectEnumInst *>(value))
       return sei->getDefaultResult();
     return cast<SelectEnumAddrInst *>(value)->getDefaultResult();
   }
 
   Operand *getDefaultResultOperand() const {
-    if (auto *sei = value.dyn_cast<SelectEnumInst *>())
+    if (auto *sei = dyn_cast<SelectEnumInst *>(value))
       return sei->getDefaultResultOperand();
     return cast<SelectEnumAddrInst *>(value)->getDefaultResultOperand();
   }

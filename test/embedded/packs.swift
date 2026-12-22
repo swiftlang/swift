@@ -141,6 +141,17 @@ public func throwInPackExpansion<each T: BinaryInteger>(s: repeat each T) throws
   _ = try (repeat throwIfSixteenBits(each s))
 }
 
+// rdar://194622786: Wrapping each optional element in an existential projects
+// the payload address of an in-loop stack allocation, and uses it after the
+// switch on the element.
+public func optionalPackElementsToExistentials<each T: BinaryInteger>(s: repeat (each T)?) {
+  var arr: [(any BinaryInteger)?] = []
+  repeat arr.append(each s)
+  for elem in arr {
+    if let elem { print(elem.description) } else { print("nil") }
+  }
+}
+
 // Issue #89581
 struct Values<each Value> {
   var values: (repeat each Value)
@@ -314,5 +325,10 @@ struct Main {
     print(wrappedValues.values.0.getInner())
     print(wrappedValues.values.1.getInner())
     print(wrappedValues.values.2.getInner())
+
+    // CHECK: 1
+    // CHECK-NEXT: nil
+    // CHECK-NEXT: 3
+    optionalPackElementsToExistentials(s: UInt64(1), Int?.none, Int8(3))
   }
 }

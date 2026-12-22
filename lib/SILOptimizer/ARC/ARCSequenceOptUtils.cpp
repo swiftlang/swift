@@ -35,6 +35,7 @@ bool isARCSignificantTerminator(TermInst *TI) {
   case TermKind::YieldInst:
   case TermKind::AwaitAsyncContinuationInst:
   case TermKind::TryApplyInst:
+  case TermKind::TryBeginApplyInst:
   case TermKind::SwitchValueInst:
   case TermKind::SwitchEnumInst:
   case TermKind::SwitchEnumAddrInst:

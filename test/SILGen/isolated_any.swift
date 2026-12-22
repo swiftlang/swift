@@ -1,5 +1,11 @@
 // RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values %s
 // RUN: %target-swift-frontend -Xllvm -sil-print-types -emit-silgen %s -module-name test -swift-version 6 -target %target-swift-5.1-abi-triple | %FileCheck %s
+// RUN: %if swift_feature_OnceFunctions %{ %target-swift-frontend -emit-silgen -enable-experimental-feature OnceFunctions \
+// RUN:   %s -module-name test -swift-version 6 -target %target-swift-5.1-abi-triple -D ONCE_FUNCTIONS \
+// RUN:   | %FileCheck %s --check-prefix=ONCE %}
+// RUN: %if swift_feature_OnceFunctions %{ %target-swift-frontend -emit-sil -enable-experimental-feature OnceFunctions \
+// RUN:   %s -o /dev/null -module-name test -swift-version 6 -target %target-swift-5.1-abi-triple -D ONCE_FUNCTIONS %}
+
 // REQUIRES: concurrency
 // REQUIRES: asserts
 
@@ -10,10 +16,10 @@
 // CHECK-NEXT:    [[FN_BORROW1:%.*]] = begin_borrow [[FN_COPY]] :
 // CHECK-NEXT:    [[ISOLATION:%.*]] = function_extract_isolation [[FN_BORROW1]] :
 // CHECK-NEXT:    hop_to_executor [[ISOLATION]] : $Optional<any Actor>
+// CHECK-NEXT:    end_borrow [[FN_BORROW1]]
 // CHECK-NEXT:    [[FN_BORROW2:%.*]] = begin_borrow [[FN_COPY]] :
 // CHECK-NEXT:    apply [[FN_BORROW2]]()
 // CHECK-NEXT:    end_borrow [[FN_BORROW2]]
-// CHECK-NEXT:    end_borrow [[FN_BORROW1]]
 // CHECK-NEXT:    hop_to_executor [[NIL_EXECUTOR]]
 func callSync(fn: @isolated(any) @Sendable () -> ()) async {
   await fn()
@@ -253,7 +259,7 @@ actor MyActor {
 func asyncAction() async {}
 
 func takeAsyncIsolatedAny(fn: @escaping @isolated(any) @Sendable () async -> ()) {}
-func takeAsyncIsolatedAnyAutoclosure(_: @autoclosure @isolated(any) () async -> Void) async {}
+nonisolated(nonsending) func takeAsyncIsolatedAnyAutoclosure(_: @autoclosure @isolated(any) () async -> Void) async {}
 func takeInheritingAsyncIsolatedAny(@_inheritActorContext fn: @escaping @isolated(any) @Sendable () async -> ()) {}
 
 // CHECK-LABEL: sil hidden [ossa] @$s4test0A28EraseAsyncNonIsolatedClosureyyF
@@ -620,3 +626,109 @@ func extractIsolationFromTupleElement(pair: (@isolated(any) @Sendable () -> Void
 func extractIsolationFromBorrowingParam(fn: borrowing @escaping @isolated(any) @Sendable () -> Void) -> (any Actor)? {
   fn.isolation
 }
+
+#if ONCE_FUNCTIONS
+
+// Calling a synchronous @isolated(any) once function consumes the function,
+// so the borrow that extracts its isolation must end before the call.
+
+// ONCE-LABEL: sil hidden [ossa] @$s4test14callOnceNonescyyyyYAXEOnYaF :
+// ONCE:          [[COPY:%.*]] = {{copy_value|load \[copy\]}}
+// ONCE:          [[BORROW:%.*]] = begin_borrow [[COPY]]
+// ONCE:          [[ISOLATION:%.*]] = function_extract_isolation [[BORROW]]
+// ONCE:          hop_to_executor [[ISOLATION]]
+// ONCE-NEXT:     end_borrow [[BORROW]]
+// ONCE-NEXT:     apply [[COPY]]()
+// ONCE:        } // end sil function '$s4test14callOnceNonescyyyyYAXEOnYaF'
+func callOnceNonesc(_ g: consuming @isolated(any) @once () -> Void) async {
+  await g()
+}
+
+// ONCE-LABEL: sil hidden [ossa] @$s4test14callOnceEscapeyyyyYAXOnYaF :
+// ONCE:          [[COPY:%.*]] = {{copy_value|load \[copy\]}}
+// ONCE:          [[BORROW:%.*]] = begin_borrow [[COPY]]
+// ONCE:          [[ISOLATION:%.*]] = function_extract_isolation [[BORROW]]
+// ONCE:          hop_to_executor [[ISOLATION]]
+// ONCE-NEXT:     end_borrow [[BORROW]]
+// ONCE-NEXT:     apply [[COPY]]()
+// ONCE:        } // end sil function '$s4test14callOnceEscapeyyyyYAXOnYaF'
+func callOnceEscape(
+  _ g: consuming @escaping @isolated(any) @once () -> Void
+) async {
+  await g()
+}
+
+// ONCE-LABEL: sil hidden [ossa] @$s4test18callCallableNonescyyyyYAXEOonYaF :
+// ONCE:          [[COPY:%.*]] = {{copy_value|load \[copy\]}}
+// ONCE:          [[BORROW:%.*]] = begin_borrow [[COPY]]
+// ONCE:          [[ISOLATION:%.*]] = function_extract_isolation [[BORROW]]
+// ONCE:          hop_to_executor [[ISOLATION]]
+// ONCE-NEXT:     end_borrow [[BORROW]]
+// ONCE-NEXT:     apply [[COPY]]()
+// ONCE:        } // end sil function '$s4test18callCallableNonescyyyyYAXEOonYaF'
+func callCallableNonesc(
+  _ g: consuming @isolated(any) @callable(once) () -> Void
+) async {
+  await g()
+}
+
+// ONCE-LABEL: sil hidden [ossa] @$s4test18callCallableEscapeyyyyYAXOonYaF :
+// ONCE:          [[COPY:%.*]] = {{copy_value|load \[copy\]}}
+// ONCE:          [[BORROW:%.*]] = begin_borrow [[COPY]]
+// ONCE:          [[ISOLATION:%.*]] = function_extract_isolation [[BORROW]]
+// ONCE:          hop_to_executor [[ISOLATION]]
+// ONCE-NEXT:     end_borrow [[BORROW]]
+// ONCE-NEXT:     apply [[COPY]]()
+// ONCE:        } // end sil function '$s4test18callCallableEscapeyyyyYAXOonYaF'
+func callCallableEscape(
+  _ g: consuming @escaping @isolated(any) @callable(once) () -> Void
+) async {
+  await g()
+}
+
+// Converting to a nonisolated async function emits a thunk that hops to the
+// isolation of the input function and then calls it.
+
+// ONCE-LABEL: sil shared [transparent] [serialized] [reabstraction_thunk] [ossa] @$sIeAOx_IeOxH_TR :
+// ONCE:        bb0([[FN:%.*]] : @owned $@isolated(any) @once @callee_owned () -> ()):
+// ONCE:          [[BORROW:%.*]] = begin_borrow [[FN]]
+// ONCE:          [[ISOLATION:%.*]] = function_extract_isolation [[BORROW]]
+// ONCE:          hop_to_executor [[ISOLATION]]
+// ONCE-NEXT:     end_borrow [[BORROW]]
+// ONCE-NEXT:     apply [[FN]]()
+// ONCE:        } // end sil function '$sIeAOx_IeOxH_TR'
+func eraseOnce(
+  _ g: consuming @escaping @isolated(any) @once () -> Void
+) -> @once () async -> Void {
+  return g
+}
+
+// ONCE-LABEL: sil shared [transparent] [serialized] [reabstraction_thunk] [ossa] @$sIeAOox_IeOoxH_TR :
+// ONCE:        bb0([[FN:%.*]] : @owned $@isolated(any) @callable(once) @callee_owned () -> ()):
+// ONCE:          [[BORROW:%.*]] = begin_borrow [[FN]]
+// ONCE:          [[ISOLATION:%.*]] = function_extract_isolation [[BORROW]]
+// ONCE:          hop_to_executor [[ISOLATION]]
+// ONCE-NEXT:     end_borrow [[BORROW]]
+// ONCE-NEXT:     apply [[FN]]()
+// ONCE:        } // end sil function '$sIeAOox_IeOoxH_TR'
+func eraseCallableOnce(
+  _ g: consuming @escaping @isolated(any) @callable(once) () -> Void
+) -> @callable(once) () async -> Void {
+  return g
+}
+
+// Converting to an @isolated(any) async function emits a thunk that hops to
+// the isolation captured for the output, so it doesn't borrow the input.
+
+// ONCE-LABEL: sil shared [transparent] [serialized] [reabstraction_thunk] [ossa] @$sIeAOx_IeAOxH_TR :
+// ONCE:        bb0([[ISOLATION:%.*]] : @guaranteed $Optional<any Actor>, [[FN:%.*]] : @owned $@isolated(any) @once @callee_owned () -> ()):
+// ONCE-NEXT:     hop_to_executor [[ISOLATION]]
+// ONCE-NEXT:     apply [[FN]]()
+// ONCE:        } // end sil function '$sIeAOx_IeAOxH_TR'
+func keepErasedOnce(
+  _ g: consuming @escaping @isolated(any) @once () -> Void
+) -> @isolated(any) @once () async -> Void {
+  return g
+}
+
+#endif

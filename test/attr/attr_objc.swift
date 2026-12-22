@@ -180,7 +180,7 @@ func subject_genericFunc<T>(t: T) { // A top-level @objc function cannot be gene
   func subject_instanceFunc() {}
 }
 
-func subject_funcParam(a: @objc Int) { // expected-error {{attribute can only be applied to declarations, not types}} {{1-1=@objc }} {{27-33=}}
+func subject_funcParam(a: @objc Int) { // expected-cparser-error {{attribute can only be applied to declarations, not types}} {{1-1=@objc }} {{27-33=}} expected-astgen-error {{attribute can only be applied to declarations, not types}}{{27-33=}}
 }
 
 @objc // bad-access-note-move{{subject_struct}} expected-error {{'@objc' attribute cannot be applied to this declaration}} {{1-7=}}
@@ -457,10 +457,10 @@ class ConcreteContext3 {
 }
 
 func genericContext1<T>(_: T) {
-  @objc // expected-error {{generic subclasses of '@objc' classes cannot have an explicit '@objc' because they are not directly visible from Objective-C}} {{3-9=}}
+  @objc
   class subject_inGenericContext {} // expected-error {{type 'subject_inGenericContext' cannot be nested in generic function 'genericContext1'}}
 
-  @objc // expected-error {{generic subclasses of '@objc' classes cannot have an explicit '@objc'}} {{3-9=}}
+  @objc
   class subject_inGenericContext2 : Class_ObjC1 {} // expected-error {{type 'subject_inGenericContext2' cannot be nested in generic function 'genericContext1'}}
 
   class subject_constructor_inGenericContext { // expected-error {{type 'subject_constructor_inGenericContext' cannot be nested in generic function 'genericContext1'}}
@@ -2014,10 +2014,10 @@ extension PlainClass {
   func set(_: Float, green: Float, blue: Float, alpha: Float) { }
 
   // CHECK-LABEL: @objc(createWithRed:green:blue:alpha:) dynamic class func createWith
-  @objc(createWithRed:green blue:alpha)
+  @objc(createWithRed:green blue:alpha) // expected-astgen-error {{'@objc' method name provides names for 3 arguments, but method has 4 parameters}}
   class func createWithRed(_: Float, green: Float, blue: Float, alpha: Float) { }
-  // expected-error@-2{{missing ':' after selector piece in '@objc'}}{{28-28=:}}
-  // expected-error@-3{{missing ':' after selector piece in '@objc'}}{{39-39=:}}
+  // expected-cparser-error@-2{{missing ':' after selector piece in '@objc'}}{{28-28=:}} expected-astgen-error@-2 {{expected ':' in Objective-C selector piece}}
+  // expected-cparser-error@-3{{missing ':' after selector piece in '@objc'}}{{39-39=:}} expected-astgen-error@-3 {{unexpected code 'blue' in Objective-C selector piece}}
 
   // CHECK-LABEL: @objc(::) dynamic func badlyNamed
   @objc(::) // access-note-move{{PlainClass.badlyNamed(_:y:)}}

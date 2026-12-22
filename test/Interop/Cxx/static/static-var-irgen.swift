@@ -7,39 +7,42 @@ public func initStaticVars() -> CInt {
     + staticConstInlineInit + staticNonTrivial.val + staticConstNonTrivial.val
 }
 
-// CHECK: @{{_ZL9staticVar|staticVar}} = internal global i32 2, align 4
-// CHECK: @{{_ZL13staticVarInit|staticVarInit}} = internal global i32 0, align 4
+// Dynamic initializers are emitted in declaration order, as in C++, before
+// anything Swift references.
+
 // CHECK: @{{_ZL19staticVarInlineInit|staticVarInlineInit}} = internal global i32 0, align 4
-// CHECK: @{{_ZL15staticConstInit|staticConstInit}} = internal global i32 0, align 4
+// CHECK: @{{_ZL13staticVarInit|staticVarInit}} = internal global i32 0, align 4
 // CHECK: @{{_ZL21staticConstInlineInit|staticConstInlineInit}} = internal global i32 0, align 4
+// CHECK: @{{_ZL15staticConstInit|staticConstInit}} = internal global i32 0, align 4
 // CHECK: @{{_ZL16staticNonTrivial|staticNonTrivial}} = internal global %class.NonTrivial zeroinitializer, align 4
 // CHECK: @{{_ZL21staticConstNonTrivial|staticConstNonTrivial}} = internal global %class.NonTrivial zeroinitializer, align 4
+// CHECK: @{{_ZL9staticVar|staticVar}} = internal global i32 2, align 4
 
-// CHECK: define internal void @{{__cxx_global_var_init|"\?\?__EstaticVarInit@@YAXXZ"}}()
-// CHECK: %call = call {{.*}}i32 @{{_Z13makeStaticVarv|"\?makeStaticVar@@YAHXZ"}}()
-// CHECK: store i32 %call, ptr @{{_ZL13staticVarInit|staticVarInit}}, align 4
-
-// CHECK: declare {{.*}}i32 @{{_Z13makeStaticVarv|"\?makeStaticVar@@YAHXZ"}}()
-
-// CHECK: define internal void @{{__cxx_global_var_init.1|"\?\?__EstaticVarInlineInit@@YAXXZ"}}()
+// CHECK: define internal void @{{__cxx_global_var_init|"\?\?__EstaticVarInlineInit@@YAXXZ"}}()
 // CHECK: %call = call {{.*}}i32 @{{_Z19inlineMakeStaticVarv|"\?inlineMakeStaticVar@@YAHXZ"}}()
 // CHECK: store i32 %call, ptr @{{_ZL19staticVarInlineInit|staticVarInlineInit}}, align 4
 
 // CHECK: define {{.*}}i32 @{{_Z19inlineMakeStaticVarv|"\?inlineMakeStaticVar@@YAHXZ"}}()
 // CHECK: ret i32 8
 
-// CHECK: define internal void @{{__cxx_global_var_init.2|"\?\?__EstaticConstInit@@YAXXZ"}}()
-// CHECK: %call = call {{.*}}i32 @{{_Z15makeStaticConstv|"\?makeStaticConst@@YAHXZ"}}()
-// CHECK: store i32 %call, ptr @{{_ZL15staticConstInit|staticConstInit}}, align 4
+// CHECK: define internal void @{{__cxx_global_var_init.1|"\?\?__EstaticVarInit@@YAXXZ"}}()
+// CHECK: %call = call {{.*}}i32 @{{_Z13makeStaticVarv|"\?makeStaticVar@@YAHXZ"}}()
+// CHECK: store i32 %call, ptr @{{_ZL13staticVarInit|staticVarInit}}, align 4
 
-// CHECK: declare {{.*}}i32 @{{_Z15makeStaticConstv|"\?makeStaticConst@@YAHXZ"}}()
+// CHECK: declare {{.*}}i32 @{{_Z13makeStaticVarv|"\?makeStaticVar@@YAHXZ"}}()
 
-// CHECK: define internal void @{{__cxx_global_var_init.3|"\?\?__EstaticConstInlineInit@@YAXXZ"}}()
+// CHECK: define internal void @{{__cxx_global_var_init.2|"\?\?__EstaticConstInlineInit@@YAXXZ"}}()
 // CHECK: %call = call {{.*}}i32 @{{_Z21inlineMakeStaticConstv|"\?inlineMakeStaticConst@@YAHXZ"}}()
 // CHECK: store i32 %call, ptr @{{_ZL21staticConstInlineInit|staticConstInlineInit}}, align 4
 
 // CHECK: define {{.*}}i32 @{{_Z21inlineMakeStaticConstv|"\?inlineMakeStaticConst@@YAHXZ"}}()
 // CHECK: ret i32 16
+
+// CHECK: define internal void @{{__cxx_global_var_init.3|"\?\?__EstaticConstInit@@YAXXZ"}}()
+// CHECK: %call = call {{.*}}i32 @{{_Z15makeStaticConstv|"\?makeStaticConst@@YAHXZ"}}()
+// CHECK: store i32 %call, ptr @{{_ZL15staticConstInit|staticConstInit}}, align 4
+
+// CHECK: declare {{.*}}i32 @{{_Z15makeStaticConstv|"\?makeStaticConst@@YAHXZ"}}()
 
 // CHECK: define internal void @{{__cxx_global_var_init.4|"\?\?__EstaticNonTrivial@@YAXXZ"}}()
 // CHECK: call{{.*}} {{void|ptr}} {{@_ZN10NonTrivialC[12]Ei\(ptr .*@_ZL16staticNonTrivial, i32 .*1024\)|@"\?\?0NonTrivial@@QEAA@H@Z"\(ptr .*@staticNonTrivial, i32 .*1024\)}}
@@ -88,9 +91,9 @@ public func passingVarAsInout() {
 // CHECK: call swiftcc void @"$s4main11modifyInoutyys5Int32VzF"(ptr noalias align 4 captures(none) dereferenceable(4) @{{_ZL9staticVar|staticVar}})
 
 // CHECK: define internal void @_GLOBAL__sub_I__swift_imported_modules_()
-// CHECK: call void @{{__cxx_global_var_init|"\?\?__EstaticVarInit@@YAXXZ"}}()
-// CHECK: call void @{{__cxx_global_var_init.1|"\?\?__EstaticVarInlineInit@@YAXXZ"}}()
-// CHECK: call void @{{__cxx_global_var_init.2|"\?\?__EstaticConstInit@@YAXXZ"}}()
-// CHECK: call void @{{__cxx_global_var_init.3|"\?\?__EstaticConstInlineInit@@YAXXZ"}}()
+// CHECK: call void @{{__cxx_global_var_init|"\?\?__EstaticVarInlineInit@@YAXXZ"}}()
+// CHECK: call void @{{__cxx_global_var_init.1|"\?\?__EstaticVarInit@@YAXXZ"}}()
+// CHECK: call void @{{__cxx_global_var_init.2|"\?\?__EstaticConstInlineInit@@YAXXZ"}}()
+// CHECK: call void @{{__cxx_global_var_init.3|"\?\?__EstaticConstInit@@YAXXZ"}}()
 // CHECK: call void @{{__cxx_global_var_init.4|"\?\?__EstaticNonTrivial@@YAXXZ"}}()
 // CHECK: call void @{{__cxx_global_var_init.5|"\?\?__EstaticConstNonTrivial@@YAXXZ"}}()

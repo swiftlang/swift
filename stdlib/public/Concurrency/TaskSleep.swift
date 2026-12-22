@@ -152,7 +152,7 @@ extension Task where Success == Never, Failure == Never {
 
     /// Deallocates the underlying storage.
     func deallocate() {
-      unsafe wordPtr.deallocate()
+      unsafe UnsafeMutableBufferPointer(start: wordPtr, count: 1).deallocate()
     }
   }
 

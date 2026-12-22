@@ -63,15 +63,7 @@ public struct FunctionConvention : CustomStringConvertible {
       return false
     }
     let errorType = errorResult.getReturnValueType(ofFunctionType: functionType, in: function)
-    guard errorType.isStructurallyUninhabited else {
-      return false
-    }
-    if let enumDecl = errorType.nominal as? EnumDecl {
-      // Being case-less today is not enough: a resilient enum can gain cases in a future version of
-      // its module, and cases which are unavailable during lowering can still exist at runtime.
-      return !enumDecl.hasCasesUnavailableDuringLowering && enumDecl.isEffectivelyExhaustive(in: function)
-    }
-    return true
+    return errorType.isStructurallyUninhabited(in: function)
   }
 
   /// Number of indirect results including the error.
@@ -81,6 +73,14 @@ public struct FunctionConvention : CustomStringConvertible {
     return hasLoweredAddresses
     ? SILFunctionType_getNumIndirectFormalResultsWithError(functionType.bridged)
     : SILFunctionType_getNumPackResults(functionType.bridged)
+  }
+
+  /// Number of results returned directly, excluding the error.
+  /// Matches SILFunctionConventions::getNumDirectSILResults.
+  public var directSILResultCount: Int {
+    return hasLoweredAddresses
+    ? SILFunctionType_getNumDirectFormalResults(functionType.bridged)
+    : formalResults.count - SILFunctionType_getNumPackResults(functionType.bridged)
   }
 
   /// Returns the indirect result - including the error - at `index`.
@@ -200,7 +200,7 @@ public struct ResultInfo : CustomStringConvertible {
   public var isSILIndirect: Bool {
     switch convention {
     case .indirect:
-      return hasLoweredAddresses || type.isExistentialArchetypeWithError
+      return hasLoweredAddresses
     case .pack:
       return true
     case .owned, .unowned, .unownedInnerPointer, .autoreleased, .guaranteed, .guaranteedAddress, .inout:
@@ -279,7 +279,7 @@ public struct ParameterInfo : CustomStringConvertible {
   public var isSILIndirect: Bool {
     switch convention {
     case .indirectIn, .indirectInGuaranteed:
-      return hasLoweredAddresses || type.isExistentialArchetypeWithError
+      return hasLoweredAddresses
     case .indirectInout, .indirectInoutAliasable, .indirectInCXX:
       return true
     case .directOwned, .directUnowned, .directGuaranteed:

@@ -754,6 +754,13 @@ SILCombiner::recursivelyCollectARCUsers(UserListTy &Uses, ValueBase *Value) {
       if (recursivelyCollectARCUsers(Uses, cast<SingleValueInstruction>(Inst)))
         continue;
     }
+    if (isa<DestructureStructInst>(Inst) || isa<DestructureTupleInst>(Inst)) {
+      Uses.push_back(Inst);
+      if (llvm::all_of(Inst->getResults(), [&](SILValue result) {
+            return recursivelyCollectARCUsers(Uses, result);
+          }))
+        continue;
+    }
     return false;
   }
   return true;
@@ -1773,7 +1780,7 @@ SILCombiner::propagateConcreteTypeOfInitExistential(FullApplySite Apply) {
 ///    => metatype @thick ContiguousArrayStorage<Int>.Type
 /// We know that `getContiguousArrayStorageType` will not return the AnyObject
 /// type optimization for any non class or objc existential type instantiation
-/// or a C++ foreign reference type.
+/// or a C++ foreign reference type or its Swift subclass.
 static bool shouldReplaceCallByMetadataConstructor(CanType storageMetaTy) {
   auto metaTy = dyn_cast<MetatypeType>(storageMetaTy);
   if (!metaTy || metaTy->getRepresentation() != MetatypeRepresentation::Thick)
@@ -1794,7 +1801,7 @@ static bool shouldReplaceCallByMetadataConstructor(CanType storageMetaTy) {
   if (ty->getStructDecl() || ty->getEnumDecl() ||
       isa<BuiltinVectorType>(ty) || isa<BuiltinIntegerType>(ty) ||
       isa<BuiltinFloatType>(ty) || isa<TupleType>(ty) ||
-      isa<AnyFunctionType>(ty) || ty->isForeignReferenceType() ||
+      isa<AnyFunctionType>(ty) || ty->isForeignReferenceTypeOrSubclass() ||
       (ty->isAnyExistentialType() && !ty->isObjCExistentialType()))
     return true;
 

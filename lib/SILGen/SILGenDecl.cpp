@@ -628,10 +628,7 @@ public:
     std::optional<SILDebugVariable> DbgVar;
     if (generateDebugInfo)
       DbgVar = SILDebugVariable(decl->isImmutable(), ArgNo);
-    Box = SGF.B.createAllocBox(
-        decl, boxType, DbgVar, DoesNotHaveDynamicLifetime,
-        /*reflection*/ false, DoesNotUseMoveableValueDebugInfo,
-        !generateDebugInfo);
+    Box = SGF.B.createAllocBox(decl, boxType, DbgVar);
 
     // Mark the memory as uninitialized, so DI will track it for us.
     if (kind)
@@ -2178,9 +2175,9 @@ void SILGenFunction::visitVarDecl(VarDecl *D) {
 
 void SILGenFunction::visitMacroExpansionDecl(MacroExpansionDecl *D) {
   D->forEachExpandedNode([&](ASTNode node) {
-    if (auto *expr = node.dyn_cast<Expr *>())
+    if (auto *expr = dyn_cast<Expr *>(node))
       emitIgnoredExpr(expr);
-    else if (auto *stmt = node.dyn_cast<Stmt *>())
+    else if (auto *stmt = dyn_cast<Stmt *>(node))
       emitStmt(stmt);
     else
       visit(cast<Decl *>(node));
@@ -2907,14 +2904,7 @@ SILGenFunction::getVariableAddressableBuffer(VarDecl *decl,
     if (value->getType().isMoveOnlyWrapped()) {
       allocStackTy = allocStackTy.addingMoveOnlyWrapper();
     }
-    allocStack = B.createAllocStack(decl,
-                                allocStackTy,
-                                std::nullopt,
-                                DoesNotHaveDynamicLifetime,
-                                IsNotLexical,
-                                IsNotFromVarDecl,
-                                DoesNotUseMoveableValueDebugInfo,
-                                /*skipVarDeclAssert*/ true);
+    allocStack = B.createAllocStack(decl, allocStackTy);
   }
   {
     SavedInsertionPointRAII save(B);
@@ -3014,7 +3004,7 @@ SILGenFunction::AddressableBuffer::~AddressableBuffer() {
   for (auto &cleanupPoint : cleanupPoints) {
     cleanupPoint.inst->eraseFromParent();
   }
-  if (auto state = stateOrAlias.dyn_cast<State*>()) {
+  if (auto state = dyn_cast_if_present<State *>(stateOrAlias)) {
     delete state;
   }
 }

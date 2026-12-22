@@ -147,8 +147,7 @@ bool AvailabilityDomain::isVersioned() const {
   case Kind::Platform:
     return true;
   case Kind::Custom:
-    // FIXME: [availability] Support versioned custom availability domains
-    return false;
+    return getCustomDomain()->isVersioned();
   }
   llvm_unreachable("covered switch");
 }
@@ -653,16 +652,17 @@ bool StableAvailabilityDomainComparator::operator()(
   llvm_unreachable("covered switch");
 }
 
-CustomAvailabilityDomain::CustomAvailabilityDomain(Identifier name, Kind kind,
-                                                   ModuleDecl *mod,
-                                                   ValueDecl *decl,
-                                                   FuncDecl *predicateFunc)
+CustomAvailabilityDomain::CustomAvailabilityDomain(
+    Identifier name, Kind kind, ModuleDecl *mod, ValueDecl *decl,
+    FuncDecl *predicateFunc, bool versioned, Identifier predicateSymbol)
     : name(name), mod(mod), decl(decl), predicateFunc(predicateFunc),
-      kind(kind) {
+      predicateSymbol(predicateSymbol), kind(kind), versioned(versioned) {
   ASSERT(!name.empty());
   ASSERT(mod);
-  if (predicateFunc)
+  // Only dynamic domains have predicates or versions, for now.
+  if (predicateFunc || !predicateSymbol.empty() || versioned)
     ASSERT(kind == Kind::Dynamic);
+  ASSERT(!(predicateFunc && !predicateSymbol.empty()));
 }
 
 void CustomAvailabilityDomain::Profile(llvm::FoldingSetNodeID &ID,

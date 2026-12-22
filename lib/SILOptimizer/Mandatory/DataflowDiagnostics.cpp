@@ -60,7 +60,7 @@ static void diagnoseMissingReturn(const UnreachableInst *UI,
   assert(L && ResTy);
   if (!BS->empty()) {
     auto element = BS->getLastElement();
-    if (auto expr = element.dyn_cast<Expr *>()) {
+    if (auto expr = dyn_cast<Expr *>(element)) {
       if (expr->getType()->getRValueType()->isEqual(ResTy)) {
         if (FLoc.isASTNode<ClosureExpr>()) {
           Context.Diags.diagnose(expr->getStartLoc(),

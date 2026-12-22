@@ -221,6 +221,6 @@ void CaptureInfo::print(raw_ostream &OS) const {
 //===----------------------------------------------------------------------===//
 
 bool CapturedValue::isLocalCapture() const {
-  auto *decl = Value.dyn_cast<ValueDecl *>();
+  auto *decl = dyn_cast_if_present<ValueDecl *>(Value);
   return decl && decl->isLocalCapture();
 }

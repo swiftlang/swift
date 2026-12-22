@@ -191,6 +191,11 @@ struct BridgedPassContext {
   BRIDGED_INLINE bool canHoistArraySemanticsCall(BridgedInstruction inst, BridgedInstruction toInst) const;
   BRIDGED_INLINE void hoistArraySemanticsCall(BridgedInstruction inst, BridgedInstruction beforeInst) const;
 
+  // Closures
+
+  static SWIFT_IMPORT_UNSAFE OptionalBridgedInstruction
+  getNonEscapingClosureConversion(BridgedInstruction partialApply);
+
   // AST
 
   SWIFT_IMPORT_UNSAFE BRIDGED_INLINE

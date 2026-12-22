@@ -150,7 +150,7 @@ internal struct Lock {
 
   func deinitialize() {
     Lock.deinitialize(platformLock)
-    platformLock.deallocate()
+    UnsafeMutableBufferPointer(start: platformLock, count: 1).deallocate()
   }
 
   func lock() {

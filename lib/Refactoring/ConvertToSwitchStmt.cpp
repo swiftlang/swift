@@ -82,7 +82,7 @@ bool RefactoringActionConvertToSwitchStmt::isApplicable(
     bool findIfStmt() {
       if (Info.ContainedNodes.size() != 1)
         return false;
-      if (auto S = Info.ContainedNodes.front().dyn_cast<Stmt *>())
+      if (auto S = dyn_cast<Stmt *>(Info.ContainedNodes.front()))
         If = dyn_cast<IfStmt>(S);
       return If != nullptr;
     }
@@ -229,7 +229,7 @@ bool RefactoringActionConvertToSwitchStmt::performChange() {
     std::string DefaultStatements;
 
     IfStmt *findIf() {
-      auto S = Info.ContainedNodes[0].dyn_cast<Stmt *>();
+      auto S = dyn_cast<Stmt *>(Info.ContainedNodes[0]);
       return dyn_cast<IfStmt>(S);
     }
 

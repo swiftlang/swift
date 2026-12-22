@@ -12,6 +12,9 @@
 
 #include "TestContext.h"
 #include "swift/AST/AvailabilityContext.h"
+#include "swift/AST/AvailabilityDomain.h"
+#include "swift/AST/Module.h"
+#include "swift/Strings.h"
 #include "llvm/TargetParser/Triple.h"
 #include "gtest/gtest.h"
 
@@ -119,4 +122,44 @@ TEST_F(AvailabilityContextTest, UnavailableDomains) {
   EXPECT_TRUE(unavailableUniversally.isContainedIn(macOS10_9));
   EXPECT_FALSE(unavailableOnMacOS.isContainedIn(unavailableUniversally));
   EXPECT_FALSE(macOS10_9.isContainedIn(unavailableUniversally));
+}
+
+TEST_F(AvailabilityContextTest, VersionedCustomDomain) {
+  auto &ctx = defaultTestContext.Ctx;
+  auto *mod = ctx.getLoadedModule(ctx.getIdentifier(STDLIB_NAME));
+  auto domain = AvailabilityDomain::forCustom(CustomAvailabilityDomain::get(
+      "Versioned", CustomAvailabilityDomain::Kind::Dynamic, mod, nullptr,
+      nullptr, ctx, /*versioned=*/true, "versioned_is_available"));
+
+  auto macOS10_9 = AvailabilityContext::forDeploymentTarget(ctx);
+
+  auto versioned2_0 = macOS10_9;
+  versioned2_0.constrainWithAvailabilityRange(getAvailabilityRange(2, 0),
+                                              domain, ctx);
+  EXPECT_NE(versioned2_0, macOS10_9);
+  EXPECT_TRUE(versioned2_0.isContainedIn(macOS10_9));
+  EXPECT_FALSE(macOS10_9.isContainedIn(versioned2_0));
+
+  // A context with a larger minimum version is contained in a context with a
+  // smaller minimum version, but not the other way around.
+  auto versioned3_0 = versioned2_0;
+  versioned3_0.constrainWithAvailabilityRange(getAvailabilityRange(3, 0),
+                                              domain, ctx);
+  EXPECT_NE(versioned3_0, versioned2_0);
+  EXPECT_TRUE(versioned3_0.isContainedIn(versioned2_0));
+  EXPECT_FALSE(versioned2_0.isContainedIn(versioned3_0));
+  EXPECT_TRUE(versioned3_0.isContainedIn(versioned3_0));
+
+  // Constraining with a smaller minimum version should have no effect.
+  auto stillVersioned3_0 = versioned3_0;
+  stillVersioned3_0.constrainWithAvailabilityRange(getAvailabilityRange(1, 0),
+                                                   domain, ctx);
+  EXPECT_EQ(stillVersioned3_0, versioned3_0);
+
+  // A context that is unavailable in the domain is contained in contexts that
+  // are available in the domain, but not the other way around.
+  auto unavailable = macOS10_9;
+  unavailable.constrainWithUnavailableDomain(domain, ctx);
+  EXPECT_TRUE(unavailable.isContainedIn(versioned2_0));
+  EXPECT_FALSE(versioned2_0.isContainedIn(unavailable));
 }

@@ -31,6 +31,7 @@
 #include "llvm/Support/Debug.h"
 
 #include "MoveOnlyTypeUtils.h"
+#include "MoveOnlyUtils.h"
 using namespace swift;
 using namespace swift::siloptimizer;
 
@@ -218,6 +219,14 @@ static void getVariableNameForValue(MarkUnresolvedNonCopyableValueInst *mmci,
   VariableNameInferrer inferrer(mmci->getFunction(), resultingString);
   if (inferrer.tryInferNameFromUses(mmci))
     return;
+  // A field of a copyable struct may be projected from a temporary or another
+  // unnamed value, in which case the field is named on its own.
+  if (auto *sea = noncopyable::getFieldOfCopyableStruct(
+          stripAccessMarkers(mmci->getOperand()))) {
+    if (!inferrer.inferByWalkingUsesToDefsReturningRoot(mmci->getOperand()))
+      resultingString += sea->getField()->getName().str();
+    return;
+  }
   inferrer.inferByWalkingUsesToDefs(mmci->getOperand());
 }
 
@@ -889,7 +898,16 @@ bool DiagnosticEmitter::emitGlobalOrClassFieldLoadedAndConsumed(
     diagnose(markedValue->getModule().getASTContext(),
              markedValue,
              diag::sil_movechecking_notconsumable_but_assignable_was_consumed,
-             varName, /*isGlobal=*/false);
+             varName, /*class*/ 0);
+    registerDiagnosticEmitted(markedValue);
+    return true;
+  }
+
+  // is it a field of a copyable struct?
+  if (noncopyable::getFieldOfCopyableStruct(operand)) {
+    diagnose(markedValue->getModule().getASTContext(), markedValue,
+             diag::sil_movechecking_notconsumable_but_assignable_was_consumed,
+             varName, /*copyable struct*/ 2);
     registerDiagnosticEmitted(markedValue);
     return true;
   }
@@ -905,12 +923,18 @@ bool DiagnosticEmitter::emitGlobalOrClassFieldLoadedAndConsumed(
     diagnose(markedValue->getModule().getASTContext(),
              markedValue,
              diag::sil_movechecking_notconsumable_but_assignable_was_consumed,
-             varName, /*isGlobal=*/true);
+             varName, /*global*/ 1);
     registerDiagnosticEmitted(markedValue);
     return true;
   }
 
   return false;
+}
+
+void DiagnosticEmitter::emitNonConsumableStorageConsumed(
+    MarkUnresolvedNonCopyableValueInst *markedValue) {
+  if (!emitGlobalOrClassFieldLoadedAndConsumed(markedValue))
+    emitAddressEscapingClosureCaptureLoadedAndConsumed(markedValue);
 }
 
 void DiagnosticEmitter::emitAddressEscapingClosureCaptureLoadedAndConsumed(

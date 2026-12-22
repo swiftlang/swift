@@ -333,7 +333,7 @@ extension InlineArray where Element: ~Copyable {
       // a stack-protection guard.
       unsafe buffer._unprotectedInitializeElement(
         at: 0,
-        to: o.take()._consumingUncheckedUnwrapped()
+        to: o.take()._unsafelyUnwrappedUnchecked
       )
 
       for i in 1 ..< count {
@@ -708,7 +708,7 @@ extension InlineArray where Element: ~Copyable & Equatable {
   ///   - lhs: An array to compare.
   ///   - rhs: Another array to compare.
   @available(SwiftStdlib 6.2, *)
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public static func ==(lhs: borrowing Self, rhs: borrowing Self) -> Bool {
     lhs.span._elementsEqual(to: rhs.span)
   }
@@ -717,7 +717,7 @@ extension InlineArray where Element: ~Copyable & Equatable {
 @available(SwiftStdlib 6.2, *)
 extension InlineArray where Element: ~Copyable & Hashable {
   @available(SwiftStdlib 6.2, *)
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public func hash(into hasher: inout Hasher) {
     span._hashContents(into: &hasher)
   }

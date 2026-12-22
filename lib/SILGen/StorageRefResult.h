@@ -46,6 +46,15 @@ public:
     return StorageRefResult(storageRef, newRoot);
   }
 
+  static bool yieldsNoncopyableLValue(ApplyExpr *e) {
+    auto fnType = e->getFn()->getType()->getAs<AnyFunctionType>();
+    if (!fnType || !fnType->isCoroutine() ||
+        !e->getType()->getRValueType()->isNoncopyable()) {
+      return false;
+    }
+    return !fnType->getSingleYield().getFlags().isOwned();
+  }
+
   static inline StorageRefResult
   findStorageReferenceExprForBorrow(SILModule &M, Expr *e) {
     e = e->getSemanticsProvidingExpr();
@@ -101,6 +110,10 @@ public:
       if (auto result = findStorageReferenceExprForBorrow(M, le->getSubExpr()))
         return result.withTransitiveRoot(le);
     } else if (auto ae = dyn_cast<ApplyExpr>(e)) {
+      if (yieldsNoncopyableLValue(ae)) {
+        return e;
+      }
+
       // Some builtins can produce borrows as a special case.
       auto declRef = ae->getFn()->getReferencedDecl();
       if (!declRef) {

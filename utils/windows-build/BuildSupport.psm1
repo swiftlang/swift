@@ -408,6 +408,714 @@ function Get-Compiler([Hashtable] $BuildConfig, [string] $Name) {
   return $BuildConfig.Compilers[$Toolchain][$Driver]
 }
 
+# The paths that stand for the source and build trees in what the compilers
+# cache with -EnableCaching, so that it does not depend on where they are.
+$SyntheticSourceCache = '\\swift\SourceCache$'
+$SyntheticBinaryCache = '\\swift\BinaryCache$'
+
+function Get-CASPrefixMappings([Hashtable] $BuildConfig) {
+  return [ordered]@{
+    [IO.Path]::GetFullPath($BuildConfig.SourceCache) = $SyntheticSourceCache;
+    [IO.Path]::GetFullPath($BuildConfig.BinaryCache) = $SyntheticBinaryCache;
+  }
+}
+
+<#
+.SYNOPSIS
+Sets the environment to configure and to build a CMake project.
+
+.DESCRIPTION
+Sets the environment variables that CMake and the tools that it runs need for
+a project of the given platform. The caller isolates them with
+Invoke-IsolatingEnvVars.
+#>
+function Set-CMakeEnvironment([Hashtable] $BuildConfig, [Hashtable] $Platform) {
+  if ($Platform.OS -eq [OS]::Windows) {
+    Invoke-VsDevShell $BuildConfig $Platform
+  }
+
+  $env:CMAKE_ROOT = $BuildConfig.Dependencies.CMake.CMakeRoot
+
+  if ($BuildConfig.EnableCaching) {
+    $env:LLVM_CACHE_CAS_PATH = "$($BuildConfig.ObjectStore)"
+    $env:LLVM_CACHE_PREFIX_MAPS = ((Get-CASPrefixMappings $BuildConfig).GetEnumerator() | ForEach-Object {
+      "$($_.Key)=$($_.Value)"
+    }) -join ";"
+  }
+}
+
+# The file, in a build tree, that records what Invoke-CMakeConfigure configured
+# the tree with.
+$CMakeConfigureRecordName = "swift-cmake-config"
+
+# Returns what the build tree was configured with: the inputs of the last
+# configure, and the inputs of the incremental configure that followed it, if
+# any. Both are $null if nothing recorded them.
+function Read-CMakeConfigureRecord([string] $Bin) {
+  $Record = @{ Configure = $null; Incremental = $null }
+  $Path = Join-Path -Path $Bin -ChildPath $CMakeConfigureRecordName
+  if (-not (Test-Path $Path)) {
+    return $Record
+  }
+
+  $Section = $null
+  foreach ($Line in [IO.File]::ReadAllLines($Path)) {
+    if ($Line -eq "[configure]") {
+      $Section = "Configure"
+      $Record[$Section] = @()
+    } elseif ($Line -eq "[incremental]") {
+      $Section = "Incremental"
+      $Record[$Section] = @()
+    } elseif ($Section) {
+      $Record[$Section] += $Line
+    }
+  }
+  return $Record
+}
+
+function Write-CMakeConfigureRecord([string] $Bin, [string[]] $Configure, [string[]] $Incremental) {
+  $Lines = @("[configure]")
+  if ($null -ne $Configure) {
+    $Lines += $Configure
+  }
+  if ($null -ne $Incremental) {
+    $Lines += @("[incremental]") + $Incremental
+  }
+  [IO.File]::WriteAllLines((Join-Path -Path $Bin -ChildPath $CMakeConfigureRecordName), [string[]] $Lines)
+}
+
+function Test-SameCMakeConfigureInputs([string[]] $Recorded, [string[]] $Inputs) {
+  return ($null -ne $Recorded) -and [Linq.Enumerable]::SequenceEqual($Recorded, $Inputs)
+}
+
+<#
+.SYNOPSIS
+Returns the arguments to configure a CMake project.
+
+.DESCRIPTION
+Returns the arguments that Invoke-CMakeConfigure gives CMake to configure a
+project with the compilers, the flags and the defines of the given platform.
+It changes nothing: it tells what a build tree would be configured with.
+#>
+function Get-CMakeConfigureArguments {
+  [CmdletBinding(PositionalBinding = $false)]
+  param
+  (
+    [Parameter(Position = 0, Mandatory = $true)]
+    [Hashtable] $BuildConfig,
+    [string] $Src,
+    [string] $Bin,
+    [string] $InstallTo = "",
+    [hashtable] $Platform,
+    [string] $CacheScript = "",
+    # The compilers and the assembler of $BuildConfig, for example "Stage1.C".
+    [ValidateSet("", "MSVC", "Pinned", "Stage1", "Host")]
+    [string] $Assembler = "",
+    [ValidateSet("", "MSVC.C", "Pinned.C", "Stage1.C", "Stage1.GNUC", "Host.C")]
+    [string] $CCompiler = "",
+    [ValidateSet("", "MSVC.CXX", "Pinned.CXX", "Stage1.CXX", "Stage1.GNUCXX", "Host.CXX")]
+    [string] $CXXCompiler = "",
+    [ValidateSet("", "Pinned.Swift", "Stage1.Swift")]
+    [string] $SwiftCompiler = "",
+    [string] $SwiftSDK = $null,
+    [hashtable] $Defines = @{} # Values are either single strings or arrays of flags
+  )
+
+  $SourceCache = $BuildConfig.SourceCache
+  $ObjectStore = $BuildConfig.ObjectStore
+  $BuildPlatform = $BuildConfig.BuildPlatform
+  $AndroidAPILevel = $BuildConfig.AndroidAPILevel
+  $DebugInfo = $BuildConfig.DebugInfo
+  $EnableCaching = $BuildConfig.EnableCaching
+  $ModuleCache = $BuildConfig.ModuleCache
+  $ASM = if ($Assembler) { $BuildConfig.Assemblers[$Assembler] } else { $null }
+  $C = Get-Compiler $BuildConfig $CCompiler
+  $CXX = Get-Compiler $BuildConfig $CXXCompiler
+  $Swift = Get-Compiler $BuildConfig $SwiftCompiler
+
+  $UseASM = $ASM -ne $null
+  $UseC = $C -ne $null
+  $UseCXX = $CXX -ne $null
+  $UseSwift = $Swift -ne $null
+  $PlatformDebugFormat = $Platform.DebugFormat
+
+  function Add-LinkerFlagsDefine([hashtable]$Defines, [string[]]$Value) {
+    $Value = $Value | ForEach-Object { "LINKER:$_" }
+    Add-FlagsDefine $Defines CMAKE_EXE_LINKER_FLAGS $Value
+    Add-FlagsDefine $Defines CMAKE_SHARED_LINKER_FLAGS $Value
+  }
+
+  function Add-SharedLinkerFlagsDefine([hashtable]$Defines, [string[]]$Value) {
+    $Value = $Value | ForEach-Object { "LINKER:$_" }
+    Add-FlagsDefine $Defines CMAKE_SHARED_LINKER_FLAGS $Value
+    Add-FlagsDefine $Defines CMAKE_MODULE_LINKER_FLAGS $Value
+  }
+
+  # Add additional defines (unless already present)
+  $Defines = $Defines.Clone()
+
+  # CMake configuration.
+  # Enable CMP0181: Link command-line fragment variables are parsed and re-quoted.
+  Add-KeyValueIfNew $Defines CMAKE_POLICY_DEFAULT_CMP0181 NEW
+  # Enable CMP0214: Honor CMAKE_EXE_LINKER_FLAGS for Swift executable targets.
+  Add-KeyValueIfNew $Defines CMAKE_POLICY_DEFAULT_CMP0214 NEW
+
+  Add-KeyValueIfNew $Defines CMAKE_BUILD_TYPE Release
+
+  # Avoid specifying `CMAKE_SYSTEM_NAME` and `CMAKE_SYSTEM_PROCESSOR` on
+  # Windows and in the case that we are not cross-compiling.
+  #
+  # TODO(etcwilde) consider removing this once we have removed
+  # SwiftSupport.cmake across the project.
+  if (($Platform.OS -ne [OS]::Windows) -or ($Platform.Architecture.CMakeName -ne $BuildPlatform.Architecture.CMakeName)) {
+    Add-KeyValueIfNew $Defines CMAKE_SYSTEM_NAME $Platform.OS.ToString()
+    Add-KeyValueIfNew $Defines CMAKE_SYSTEM_PROCESSOR $Platform.Architecture.CMakeName
+  }
+
+  # Always prefer the CONFIG format for the packages so that we can build
+  # against the build tree.
+  Add-KeyValueIfNew $Defines CMAKE_FIND_PACKAGE_PREFER_CONFIG YES
+
+  switch ($Platform.OS) {
+    Windows {
+      if ($UseASM) {
+        $ASMDialect = $ASM.Dialect
+
+        Add-KeyValueIfNew $Defines "CMAKE_${ASMDialect}_COMPILER" (& $ASM.Executable $BuildConfig $Platform)
+        Add-KeyValueIfNew $Defines "CMAKE_${ASMDialect}_FLAGS" (& $ASM.Flags $Platform)
+
+        # CMake's assembler detection computes the MSVC-like frontend
+        # correctly but does not cache CMAKE_<ASMDialect>_SIMULATE_ID and
+        # CMAKE_<ASMDialect>_COMPILER_FRONTEND_VARIANT. On every re-configure,
+        # the assembler is reloaded from the saved compiler file with both
+        # fields empty, the Ninja generator then misidentifies it as GCC on
+        # Windows and rewrites the include path with forward slashes,
+        # resulting in a full rebuild.
+        Add-KeyValueIfNew $Defines "CMAKE_${ASMDialect}_SIMULATE_ID" MSVC
+        Add-KeyValueIfNew $Defines "CMAKE_${ASMDialect}_COMPILER_FRONTEND_VARIANT" MSVC
+
+        if ($ASMDialect -eq "ASM") {
+          Add-KeyValueIfNew $Defines CMAKE_ASM_COMPILE_OPTIONS_MSVC_RUNTIME_LIBRARY_MultiThreadedDLL "/MD"
+
+          if ($DebugInfo) {
+            # CMake's MSVC_DEBUG_INFORMATION_FORMAT support also applies to ASM
+            # targets, but clang-cl-as-ASM does not get a built-in mapping for
+            # the Embedded format. Provide the mapping before setting the global
+            # CMAKE_MSVC_DEBUG_INFORMATION_FORMAT below. MASM has no equivalent.
+            Add-FlagsDefine $Defines CMAKE_ASM_COMPILE_OPTIONS_MSVC_DEBUG_INFORMATION_FORMAT_Embedded `
+              $(& $ASM.DebugFlags $PlatformDebugFormat)
+          }
+        }
+      }
+
+      if ($UseC) {
+        Add-KeyValueIfNew $Defines CMAKE_C_COMPILER $C.Executable
+        Add-KeyValueIfNew $Defines CMAKE_C_COMPILER_TARGET $Platform.Triple
+        Add-FlagsDefine $Defines CMAKE_C_FLAGS $C.Flags
+
+        if ($DebugInfo) {
+          Add-FlagsDefine $Defines CMAKE_C_FLAGS $(& $C.DebugFlags $PlatformDebugFormat)
+        }
+      }
+
+      if ($UseCXX) {
+        Add-KeyValueIfNew $Defines CMAKE_CXX_COMPILER $CXX.Executable
+        Add-KeyValueIfNew $Defines CMAKE_CXX_COMPILER_TARGET $Platform.Triple
+        Add-FlagsDefine $Defines CMAKE_CXX_FLAGS $CXX.Flags
+
+        # With clang-cl, CMake generates MSVC-style archive rules (/nologo /out:...).
+        # If llvm-lib.exe is not found next to clang-cl.exe, CMake can fall back to
+        # whatever 'ar' is on PATH (e.g. the installed toolchain's POSIX ar.exe),
+        # causing a flags mismatch.  Explicitly pin CMAKE_AR to llvm-lib.exe from
+        # the compiler bin directory so the right tool is always selected.
+        if ($CXX.DriverStyle -eq [DriverStyle]::ClangCL) {
+          $librarian = [IO.Path]::Combine([IO.Path]::GetDirectoryName($CXX.Executable), "llvm-lib.exe")
+          if (Test-Path $librarian) {
+            Add-KeyValueIfNew $Defines CMAKE_AR $librarian
+          }
+        }
+
+        if ($DebugInfo) {
+          Add-FlagsDefine $Defines CMAKE_CXX_FLAGS $(& $CXX.DebugFlags $PlatformDebugFormat)
+        }
+      }
+
+      if ($UseSwift) {
+        if ($Swift.AssumeFunctional) {
+          Add-KeyValueIfNew $Defines CMAKE_Swift_COMPILER_WORKS "YES"
+        }
+
+        Add-KeyValueIfNew $Defines CMAKE_Swift_COMPILER $Swift.Executable
+        Add-KeyValueIfNew $Defines CMAKE_Swift_COMPILER_TARGET $Platform.Triple
+        # Skip compiler ID detection: avoids compiling+scanning a multi-MB test binary on every configure.
+        Add-KeyValueIfNew $Defines CMAKE_Swift_COMPILER_ID "Apple"
+
+        Add-FlagsDefine $Defines CMAKE_Swift_FLAGS $Swift.Flags
+        if ($SwiftSDK) {
+          Add-FlagsDefine $Defines CMAKE_Swift_FLAGS @("-sdk", $SwiftSDK)
+        }
+        if ($DebugInfo) {
+          Add-FlagsDefine $Defines CMAKE_Swift_FLAGS $(& $Swift.DebugFlags $PlatformDebugFormat)
+        } else {
+          Add-FlagsDefine $Defines CMAKE_Swift_FLAGS @("-gnone")
+        }
+
+        # CMake 3.30+ passes all linker flags to Swift as the linker driver,
+        # including those from the internal CMake modules files, without
+        # a `-Xlinker` prefix. This causes build failures as Swift cannot
+        # parse linker flags.
+        # Overwrite the release linker flags to be empty to avoid this.
+        Add-KeyValueIfNew $Defines CMAKE_EXE_LINKER_FLAGS_RELEASE ""
+        Add-KeyValueIfNew $Defines CMAKE_SHARED_LINKER_FLAGS_RELEASE ""
+      }
+
+      Add-LinkerFlagsDefine $Defines @("/INCREMENTAL:NO", "/OPT:REF", "/OPT:ICF")
+      Add-SharedLinkerFlagsDefine $Defines @("/MANIFEST:NO")
+      Add-KeyValueIfNew $Defines CMAKE_USER_MAKE_RULES_OVERRIDE `
+        "$SourceCache\swift\utils\windows-build\windows-clang-overrides.cmake"
+
+      if ($DebugInfo) {
+        if ($UseASM -or $UseC -or $UseCXX) {
+          # Prefer `/Z7` over `/ZI`
+          # By setting the debug information format, the appropriate C/C++
+          # flags will be set for codeview debug information format so there
+          # is no need to set them explicitly above.
+          Add-KeyValueIfNew $Defines CMAKE_MSVC_DEBUG_INFORMATION_FORMAT Embedded
+          Add-KeyValueIfNew $Defines CMAKE_POLICY_DEFAULT_CMP0141 NEW
+          Add-LinkerFlagsDefine $Defines @("/DEBUG")
+        }
+      }
+    }
+
+    Android {
+      $AndroidNDKPath = (Get-AndroidNDK $BuildConfig).Path
+      $AndroidPrebuiltRoot = "$AndroidNDKPath\toolchains\llvm\prebuilt\$($BuildPlatform.OS.ToString().ToLowerInvariant())-$($BuildPlatform.Architecture.LLVMName)"
+      $AndroidSysroot = "$AndroidPrebuiltRoot\sysroot"
+
+      Add-KeyValueIfNew $Defines CMAKE_ANDROID_API "$AndroidAPILevel"
+      Add-KeyValueIfNew $Defines CMAKE_ANDROID_ARCH_ABI $Platform.Architecture.ABI
+      Add-KeyValueIfNew $Defines CMAKE_ANDROID_NDK "$AndroidNDKPath"
+      # Use the shared C++ runtime so that libraries like libswiftCore and
+      # _FoundationICU don't carry their own copy.
+      Add-KeyValueIfNew $Defines CMAKE_ANDROID_STL_TYPE c++_shared
+      Add-KeyValueIfNew $Defines CMAKE_SYSROOT "$AndroidSysroot"
+
+      if ($UseASM) {
+      }
+
+      if ($UseC) {
+        Add-KeyValueIfNew $Defines CMAKE_C_COMPILER_TARGET $Platform.Triple
+        Add-FlagsDefine $Defines CMAKE_C_FLAGS $C.Flags
+        if ($DebugInfo) {
+          Add-FlagsDefine $Defines CMAKE_C_FLAGS $(& $C.DebugFlags $PlatformDebugFormat)
+        }
+      }
+
+      if ($UseCXX) {
+        Add-KeyValueIfNew $Defines CMAKE_CXX_COMPILER_TARGET $Platform.Triple
+        Add-FlagsDefine $Defines CMAKE_CXX_FLAGS $CXX.Flags
+        if ($DebugInfo) {
+          Add-FlagsDefine $Defines CMAKE_CXX_FLAGS $(& $CXX.DebugFlags $PlatformDebugFormat)
+        }
+      }
+
+      if ($UseSwift) {
+        if ($Swift.AssumeFunctional) {
+          Add-KeyValueIfNew $Defines CMAKE_Swift_COMPILER_WORKS "YES"
+        }
+
+        # FIXME(compnerd) remove this once the old runtimes build path is removed.
+        Add-KeyValueIfNew $Defines SWIFT_ANDROID_NDK_PATH "$AndroidNDKPath"
+
+        Add-KeyValueIfNew $Defines CMAKE_Swift_COMPILER $Swift.Executable
+        Add-KeyValueIfNew $Defines CMAKE_Swift_COMPILER_TARGET $Platform.Triple
+        # Skip compiler ID detection: avoids compiling+scanning a multi-MB test binary on every configure.
+        Add-KeyValueIfNew $Defines CMAKE_Swift_COMPILER_ID "Apple"
+
+        Add-FlagsDefine $Defines CMAKE_Swift_FLAGS $Swift.Flags
+        if ($SwiftSDK) {
+          # TODO: CMake does not yet have support for passing `CMAKE_SYSROOT`
+          # to the Swift compiler yet.  Once we have that, we can drop
+          # `-sysroot $AndroidSysroot` here.
+          Add-FlagsDefine $Defines CMAKE_Swift_FLAGS @("-sdk", $SwiftSDK, "-sysroot", $AndroidSysroot)
+        }
+        if ($DebugInfo) {
+          Add-FlagsDefine $Defines CMAKE_Swift_FLAGS $(& $Swift.DebugFlags $PlatformDebugFormat)
+        } else {
+          Add-FlagsDefine $Defines CMAKE_Swift_FLAGS @("-gnone")
+        }
+
+        Add-FlagsDefine $Defines CMAKE_Swift_FLAGS @(
+          "-Xclang-linker", "-target", "-Xclang-linker", $Platform.Triple,
+          "-Xclang-linker", "--sysroot", "-Xclang-linker", $AndroidSysroot,
+          "-Xclang-linker", "-resource-dir", "-Xclang-linker", "${AndroidPrebuiltRoot}\lib\clang\$((Get-AndroidNDK $BuildConfig).ClangVersion)"
+        )
+      }
+
+      if (($UseASM -and $ASM.AssumeFunctional) -or ($UseC -and $C.AssumeFunctional) -or ($UseCXX -and $CXX.AssumeFunctional)) {
+        # Use a built lld linker as the Android's NDK linker might be too old
+        # and not support all required relocations needed by the Swift
+        # runtime.
+        $Executable = if ($UseC) {
+          $C.Executable
+        } elseif ($UseCXX) {
+          $CXX.Executable
+        } elseif ($UseASM) {
+          (& $ASM.Executable $BuildConfig $Platform)
+        }
+        $ld = Join-Path -Path (Split-Path $Executable) -ChildPath "ld.lld"
+        if ($UseSwift) {
+          # The Android NDK injects `-Wl,<arg>` flags into
+          # `CMAKE_*_LINKER_FLAGS` via `CMAKE_*_LINKER_FLAGS_INIT` variables.
+          # CMake 3.30+ passes these to the Swift driver, which doesn't
+          # understand the `-Wl,` syntax. Pre-set the flags in a portable form
+          # (`-Xlinker <arg>`) from the command line as this takes precedence
+          # over the NDK's `*_INIT` mechanism.
+          #
+          # `--ld-path` and `-Qunused-arguments` are Clang driver flags,
+          # handled via `CMAKE_PROJECT_INCLUDE` with a `LINK_LANGUAGE` guard,
+          # so they do not affect Swift linking.
+          $AndroidLinkerFlags = @(
+            "-Xlinker", "--build-id=sha1",
+            "-Xlinker", "--no-rosegment",
+            "-Xlinker", "--no-undefined-version",
+            "-Xlinker", "--fatal-warnings",
+            "-Xlinker", "--gc-sections",
+            "-Xlinker", "--no-undefined"
+          )
+          Add-FlagsDefine $Defines CMAKE_SHARED_LINKER_FLAGS $AndroidLinkerFlags
+          Add-FlagsDefine $Defines CMAKE_EXE_LINKER_FLAGS ($AndroidLinkerFlags + @("-Xlinker", "--gc-sections"))
+          Add-FlagsDefine $Defines CMAKE_MODULE_LINKER_FLAGS $AndroidLinkerFlags
+          Add-KeyValueIfNew $Defines SWIFT_ANDROID_LD_PATH $ld
+          Add-KeyValueIfNew $Defines CMAKE_PROJECT_INCLUDE "$SourceCache\swift\utils\windows-build\android-overrides.cmake"
+        } else {
+          # Clang Runtime explicitly sets linker flags for every target,
+          # making the `add_link_options()` approach via
+          # `CMAKE_PROJECT_INCLUDE` not viable. Since the problem that the
+          # above block aims to solve only concerns projects that use Swift,
+          # we can get away with just overriding `CMAKE_*_LINKER_FLAGS` for
+          # non-Swift projects.
+          Add-FlagsDefine $Defines CMAKE_SHARED_LINKER_FLAGS "--ld-path=$ld"
+          Add-FlagsDefine $Defines CMAKE_EXE_LINKER_FLAGS "--ld-path=$ld"
+        }
+      }
+
+      # TODO(compnerd) we should understand why CMake does not understand
+      # that the object file format is ELF when targeting Android on Windows.
+      # This indication allows it to understand that it can use `chrpath` to
+      # change the RPATH on the dynamic libraries.
+      Add-FlagsDefine $Defines CMAKE_EXECUTABLE_FORMAT "ELF"
+    }
+  }
+
+  if ($UseSwift) {
+    Add-FlagsDefine $Defines CMAKE_Swift_FLAGS @(
+      "-module-cache-path", $ModuleCache
+    )
+  }
+
+  if ($EnableCaching) {
+    $CASPrefixMappings = Get-CASPrefixMappings $BuildConfig
+
+    # Skip the clang-cache launcher when targeting Android: cmake auto-detects
+    # the NDK's clang (e.g. 19.x) as the actual compiler, but the launcher
+    # we'd point at lives under Stage1Compilers (a newer LLVM, e.g. 21.x).
+    # The version skew makes the in-process dep scanner look for builtin
+    # headers (`stddef.h`, `float.h`, ...) under the wrong resource-dir
+    # layout and fail with "CAS-based dependency scan failed: failed to get
+    # include-tree".  Compiler-rt builds for Android are fast enough without
+    # the launcher.
+    $LauncherSafe = ($Platform.OS -ne [OS]::Android)
+
+    # The dependency scanner presents source inputs to Clang using the
+    # synthetic paths from LLVM_CACHE_PREFIX_MAPS. This covers source paths
+    # in debug info, coverage, and macros without putting a host-specific
+    # `-ffile-prefix-map=<physical>=<synthetic>` in the cached command. Set
+    # the remaining compilation directory explicitly, and omit the CodeView
+    # command line because it contains the physical scanner replay mappings.
+    $ClangCachingFlags = @("-ffile-compilation-dir=$SyntheticBinaryCache")
+    if ($DebugInfo) {
+      $ClangCachingFlags += "-gno-codeview-command-line"
+    }
+
+    if ($LauncherSafe -and $UseC -and $C.DriverStyle -ne [DriverStyle]::CL) {
+      Add-FlagsDefine $Defines CMAKE_C_FLAGS $ClangCachingFlags
+      Add-KeyValueIfNew $Defines CMAKE_C_COMPILER_LAUNCHER `
+          (Join-Path -Path (Split-Path $C.Executable) -ChildPath "clang-cache.exe")
+    }
+
+    if ($LauncherSafe -and $UseCXX -and $CXX.DriverStyle -ne [DriverStyle]::CL) {
+      Add-FlagsDefine $Defines CMAKE_CXX_FLAGS $ClangCachingFlags
+      Add-KeyValueIfNew $Defines CMAKE_CXX_COMPILER_LAUNCHER `
+          (Join-Path -Path (Split-Path $CXX.Executable) -ChildPath "clang-cache.exe")
+    }
+
+    if ($UseSwift) {
+      $SwiftCachingFlags = @(
+        "-explicit-module-build",
+        "-cache-compile-job",
+        "-cas-path", $ObjectStore,
+        "-incremental-dependency-scan",
+        "-file-compilation-dir", $SyntheticBinaryCache
+      )
+
+      if ($Swift.SourceInfoMapping) {
+        $SwiftCachingFlags += @("-Xfrontend", "-prefix-map-sourceinfo")
+      }
+
+      foreach ($Mapping in $CASPrefixMappings.GetEnumerator()) {
+        $SwiftCachingFlags += @(
+          "-scanner-prefix-map-paths", $Mapping.Key, $Mapping.Value
+        )
+      }
+
+      Add-FlagsDefine $Defines CMAKE_Swift_FLAGS $SwiftCachingFlags
+    }
+  }
+
+  if ($InstallTo) {
+    Add-KeyValueIfNew $Defines CMAKE_INSTALL_PREFIX $InstallTo
+  }
+
+  Add-KeyValueIfNew $Defines CMAKE_MAKE_PROGRAM "$($BuildConfig.Dependencies.Ninja.Path)"
+
+  # Generate the project
+  $cmakeGenerateArgs = @("-B", $Bin, "-S", $Src, "-G", "Ninja")
+  if ($CacheScript) {
+    $cmakeGenerateArgs += @("-C", $CacheScript)
+  }
+  foreach ($Define in ($Defines.GetEnumerator() | Sort-Object Name)) {
+    # The quoting gets tricky to support defines containing compiler flags args,
+    # some of which can contain spaces, for example `-D` `Flags=-flag "C:/Program Files"`
+    # Avoid backslashes since they are going into CMakeCache.txt,
+    # where they are interpreted as escapes.
+    if ($Define.Value -is [string]) {
+      # Single token value, no need to quote spaces, the splat operator does the right thing.
+      $Value = ConvertTo-CMakeArgument $Define.Value
+    } else {
+      # Flags array, multiple tokens, quoting needed for tokens containing spaces
+      $Value = ""
+      foreach ($Arg in $Define.Value) {
+        if ($Value.Length -gt 0) {
+          $Value += " "
+        }
+
+        $ArgWithForwardSlashes = ConvertTo-CMakeArgument $Arg
+        if ($ArgWithForwardSlashes.Contains(" ")) {
+          # Escape the quote so it makes it through. PowerShell 5 and Core
+          # handle quotes differently, so we need to check the version.
+          $quote = if ($PSEdition  -eq "Core") { '"' } else { '\"' }
+          $Value += "$quote$ArgWithForwardSlashes$quote"
+        } else {
+          $Value += $ArgWithForwardSlashes
+        }
+      }
+    }
+
+    $cmakeGenerateArgs += @("-D", "$($Define.Key)=$Value")
+  }
+
+  return $cmakeGenerateArgs
+}
+
+# Records the time of the configure or the build of a CMake project as a step of
+# the build, named after its build tree, with the Timing module that the script
+# imported, if any.
+function Measure-CMakeOperationTime([Hashtable] $Platform, [string] $BuildStep, [string] $Bin, [ScriptBlock] $ScriptBlock) {
+  $Timing = Get-Module Timing
+  if (-not $Timing) {
+    & $ScriptBlock
+    return
+  }
+  & $Timing {
+    param($Platform, $BuildStep, $Project, $ScriptBlock)
+    Measure-OperationTime $Platform $BuildStep -SummaryVariant $Project $ScriptBlock
+  } $Platform $BuildStep (Split-Path -Leaf $Bin) $ScriptBlock
+}
+
+<#
+.SYNOPSIS
+Configures a CMake project, unless it is configured with the same arguments.
+
+.DESCRIPTION
+Runs the CMake configure step of a project with the compilers, the flags and
+the defines of the given platform, and records the arguments in the build
+tree. If the tree is configured and the arguments did not change since, CMake
+does not run: building the project configures it again if a file that CMake
+read changed. Otherwise, the tree is configured from scratch (`cmake --fresh`),
+so that nothing remains of the previous arguments.
+
+.PARAMETER Incremental
+Configure a tree that is already configured without starting from scratch: the
+given defines are set over what the tree was configured with. The next
+configure without -Incremental starts from scratch.
+#>
+function Invoke-CMakeConfigure {
+  [CmdletBinding(PositionalBinding = $false)]
+  param
+  (
+    [Parameter(Position = 0, Mandatory = $true)]
+    [Hashtable] $BuildConfig,
+    [string] $Src,
+    [string] $Bin,
+    [string] $InstallTo = "",
+    [hashtable] $Platform,
+    [string] $CacheScript = "",
+    # The compilers and the assembler of $BuildConfig, for example "Stage1.C".
+    [ValidateSet("", "MSVC", "Pinned", "Stage1", "Host")]
+    [string] $Assembler = "",
+    [ValidateSet("", "MSVC.C", "Pinned.C", "Stage1.C", "Stage1.GNUC", "Host.C")]
+    [string] $CCompiler = "",
+    [ValidateSet("", "MSVC.CXX", "Pinned.CXX", "Stage1.CXX", "Stage1.GNUCXX", "Host.CXX")]
+    [string] $CXXCompiler = "",
+    [ValidateSet("", "Pinned.Swift", "Stage1.Swift")]
+    [string] $SwiftCompiler = "",
+    [string] $SwiftSDK = $null,
+    [hashtable] $Defines = @{}, # Values are either single strings or arrays of flags
+    [switch] $Incremental
+  )
+
+  $ArgumentParameters = @{}
+  foreach ($Parameter in $PSBoundParameters.GetEnumerator()) {
+    if ($Parameter.Key -ne "Incremental") {
+      $ArgumentParameters[$Parameter.Key] = $Parameter.Value
+    }
+  }
+  $ConfigureArguments = @(Get-CMakeConfigureArguments @ArgumentParameters)
+  $CMakeBin = $BuildConfig.Dependencies.CMake.Path
+
+  # What the configuration depends on, other than the files that CMake reads,
+  # which the build system tracks: CMake itself, the Visual Studio environment,
+  # the sources, the cache script, which CMake only reads when it is given,
+  # and the defines.
+  $ConfigureInputs = @("cmake=$CMakeBin")
+  if ($Platform.OS -eq [OS]::Windows) {
+    $ConfigureInputs += @(
+      "vs=$($BuildConfig.VSInstallRoot)",
+      "toolset=$($BuildConfig.VCToolsVersion)",
+      "winsdk=$($BuildConfig.Dependencies.WinSDK.Version)",
+      "winsdk-root=$($BuildConfig.Dependencies.WinSDK.Root)"
+    )
+  }
+  $ConfigureInputs += "source=$Src"
+  if ($CacheScript) {
+    $ConfigureInputs += @(
+      "cache-script=$CacheScript",
+      "cache-script-sha256=$((Get-FileHash -Algorithm SHA256 -Path $CacheScript).Hash)"
+    )
+  }
+  # Then the defines, each of which follows -D in the arguments.
+  $ConfigureInputs += ""
+  for ($Index = 0; $Index -lt $ConfigureArguments.Length - 1; $Index++) {
+    if ($ConfigureArguments[$Index] -eq "-D") {
+      $Index++
+      $ConfigureInputs += $ConfigureArguments[$Index]
+    }
+  }
+
+  $IsConfigured = (Test-Path "$Bin\CMakeCache.txt") -and (Test-Path "$Bin\build.ninja")
+  $Record = Read-CMakeConfigureRecord $Bin
+  if ($Incremental) {
+    if (-not $IsConfigured) {
+      throw "Cannot configure '$Bin' incrementally: it is not configured."
+    }
+    $UpToDate = Test-SameCMakeConfigureInputs $Record.Incremental $ConfigureInputs
+    $Fresh = @()
+  } else {
+    $UpToDate = $IsConfigured -and ($null -eq $Record.Incremental) -and
+        (Test-SameCMakeConfigureInputs $Record.Configure $ConfigureInputs)
+    $Fresh = @("--fresh")
+  }
+
+  if ($UpToDate) {
+    Write-Host -ForegroundColor Cyan "Configuration skipped for '$Bin'."
+    return
+  }
+
+  # The record only describes the tree once CMake succeeded.
+  if ($Incremental) {
+    Write-CMakeConfigureRecord $Bin $Record.Configure $null
+  } else {
+    Remove-Item -Force -ErrorAction Ignore (Join-Path -Path $Bin -ChildPath $CMakeConfigureRecordName)
+  }
+
+  Write-Host -ForegroundColor Cyan "[$([DateTime]::Now.ToString("yyyy-MM-dd HH:mm:ss"))] Configuring '$Src' to '$Bin' ..."
+  $Stopwatch = [Diagnostics.Stopwatch]::StartNew()
+
+  Measure-CMakeOperationTime $Platform "Configure" $Bin {
+    Invoke-IsolatingEnvVars {
+      Set-CMakeEnvironment $BuildConfig $Platform
+
+      Write-Host "$CMakeBin $Fresh $ConfigureArguments"
+      Invoke-Program $CMakeBin ($Fresh + $ConfigureArguments)
+    }
+  }
+
+  if ($Incremental) {
+    Write-CMakeConfigureRecord $Bin $Record.Configure $ConfigureInputs
+  } else {
+    Write-CMakeConfigureRecord $Bin $ConfigureInputs $null
+  }
+
+  Write-Host -ForegroundColor Cyan "[$([DateTime]::Now.ToString("yyyy-MM-dd HH:mm:ss"))] Finished configuring '$Src' to '$Bin' in $($Stopwatch.Elapsed)"
+  Write-Host ""
+}
+
+<#
+.SYNOPSIS
+Builds targets of a CMake project that Invoke-CMakeConfigure configured.
+
+.PARAMETER BuildTargets
+The targets to build. "default" is the default target of the project.
+#>
+function Invoke-CMakeBuild {
+  [CmdletBinding(PositionalBinding = $false)]
+  param
+  (
+    [Parameter(Position = 0, Mandatory = $true)]
+    [Hashtable] $BuildConfig,
+    [string] $Bin,
+    [hashtable] $Platform,
+    [string[]] $BuildTargets = @("default")
+  )
+
+  Write-Host -ForegroundColor Cyan "[$([DateTime]::Now.ToString("yyyy-MM-dd HH:mm:ss"))] Building '$Bin' ..."
+  $Stopwatch = [Diagnostics.Stopwatch]::StartNew()
+
+  Measure-CMakeOperationTime $Platform "Build" $Bin {
+    Invoke-IsolatingEnvVars {
+      Set-CMakeEnvironment $BuildConfig $Platform
+      $CMakeBin = $BuildConfig.Dependencies.CMake.Path
+
+      # Build all requested targets in one invocation. Test targets such as
+      # ExperimentalTest do not depend on the default target, so build it first.
+      if ($BuildTargets -contains "default") {
+        Invoke-Program $CMakeBin @("--build", $Bin)
+      }
+      $Targets = @($BuildTargets | Where-Object { $_ -ne "default" })
+      if ($Targets.Length -gt 0) {
+        Invoke-Program $CMakeBin (@("--build", $Bin, "--target") + $Targets)
+      }
+    }
+  }
+
+  Write-Host -ForegroundColor Cyan "[$([DateTime]::Now.ToString("yyyy-MM-dd HH:mm:ss"))] Finished building '$Bin' in $($Stopwatch.Elapsed)"
+  Write-Host ""
+}
+
+<#
+.SYNOPSIS
+Configures a CMake project with Invoke-CMakeConfigure, then builds it with
+Invoke-CMakeBuild.
+
+.PARAMETER BuildTargets
+The targets to build. Without targets, the project is installed if -InstallTo
+is given, and only configured otherwise.
+
+.PARAMETER IncrementalConfigure
+Configure a tree that another call configured, over its configuration. See
+-Incremental of Invoke-CMakeConfigure.
+#>
 function Invoke-CMakeProject {
   [CmdletBinding(PositionalBinding = $false)]
   param
@@ -428,454 +1136,27 @@ function Invoke-CMakeProject {
     [string] $CXXCompiler = "",
     [ValidateSet("", "Pinned.Swift", "Stage1.Swift")]
     [string] $SwiftCompiler = "",
-    [switch] $AddAndroidCMakeEnv = $false,
     [string] $SwiftSDK = $null,
     [hashtable] $Defines = @{}, # Values are either single strings or arrays of flags
-    [string[]] $BuildTargets = @()
+    [string[]] $BuildTargets = @(),
+    [switch] $IncrementalConfigure
   )
 
-  $SourceCache = $BuildConfig.SourceCache
-  $BinaryCache = $BuildConfig.BinaryCache
-  $ObjectStore = $BuildConfig.ObjectStore
-  $BuildPlatform = $BuildConfig.BuildPlatform
-  $AndroidAPILevel = $BuildConfig.AndroidAPILevel
-  $DebugInfo = $BuildConfig.DebugInfo
-  $EnableCaching = $BuildConfig.EnableCaching
-  $ModuleCache = $BuildConfig.ModuleCache
-  $ASM = if ($Assembler) { $BuildConfig.Assemblers[$Assembler] } else { $null }
-  $C = Get-Compiler $BuildConfig $CCompiler
-  $CXX = Get-Compiler $BuildConfig $CXXCompiler
-  $Swift = Get-Compiler $BuildConfig $SwiftCompiler
-
-  Write-Host -ForegroundColor Cyan "[$([DateTime]::Now.ToString("yyyy-MM-dd HH:mm:ss"))] Building '$Src' to '$Bin' ..."
-
-  $Stopwatch = [Diagnostics.Stopwatch]::StartNew()
-
-  Invoke-IsolatingEnvVars {
-    if ($Platform.OS -eq [OS]::Windows) {
-      Invoke-VsDevShell $BuildConfig $Platform
-    }
-
-    if ($AddAndroidCMakeEnv) {
-      # Set generic android options if we need to build an Android runtime component
-      # while building the compiler. Use an environment variable to pass it, to
-      # ensure that it can be accessed from the cmake cache file.
-      $env:NDKPATH = (Get-AndroidNDK $BuildConfig).Path
-    }
-
-    $UseASM = $ASM -ne $null
-    $UseC = $C -ne $null
-    $UseCXX = $CXX -ne $null
-    $UseSwift = $Swift -ne $null
-    $PlatformDebugFormat = $Platform.DebugFormat
-
-    function Add-LinkerFlagsDefine([hashtable]$Defines, [string[]]$Value) {
-      $Value = $Value | ForEach-Object { "LINKER:$_" }
-      Add-FlagsDefine $Defines CMAKE_EXE_LINKER_FLAGS $Value
-      Add-FlagsDefine $Defines CMAKE_SHARED_LINKER_FLAGS $Value
-    }
-
-    function Add-SharedLinkerFlagsDefine([hashtable]$Defines, [string[]]$Value) {
-      $Value = $Value | ForEach-Object { "LINKER:$_" }
-      Add-FlagsDefine $Defines CMAKE_SHARED_LINKER_FLAGS $Value
-      Add-FlagsDefine $Defines CMAKE_MODULE_LINKER_FLAGS $Value
-    }
-
-    # Add additional defines (unless already present)
-    $Defines = $Defines.Clone()
-
-    # CMake configuration.
-    $env:CMAKE_ROOT = $BuildConfig.Dependencies.CMake.CMakeRoot
-    $CMakeBin = $BuildConfig.Dependencies.CMake.Path
-    # Enable CMP0181: Link command-line fragment variables are parsed and re-quoted.
-    Add-KeyValueIfNew $Defines CMAKE_POLICY_DEFAULT_CMP0181 NEW
-    # Enable CMP0214: Honor CMAKE_EXE_LINKER_FLAGS for Swift executable targets.
-    Add-KeyValueIfNew $Defines CMAKE_POLICY_DEFAULT_CMP0214 NEW
-
-    Add-KeyValueIfNew $Defines CMAKE_BUILD_TYPE Release
-
-    # Avoid specifying `CMAKE_SYSTEM_NAME` and `CMAKE_SYSTEM_PROCESSOR` on
-    # Windows and in the case that we are not cross-compiling.
-    #
-    # TODO(etcwilde) consider removing this once we have removed
-    # SwiftSupport.cmake across the project.
-    if (($Platform.OS -ne [OS]::Windows) -or ($Platform.Architecture.CMakeName -ne $BuildPlatform.Architecture.CMakeName)) {
-      Add-KeyValueIfNew $Defines CMAKE_SYSTEM_NAME $Platform.OS.ToString()
-      Add-KeyValueIfNew $Defines CMAKE_SYSTEM_PROCESSOR $Platform.Architecture.CMakeName
-    }
-
-    # Always prefer the CONFIG format for the packages so that we can build
-    # against the build tree.
-    Add-KeyValueIfNew $Defines CMAKE_FIND_PACKAGE_PREFER_CONFIG YES
-
-    switch ($Platform.OS) {
-      Windows {
-        if ($UseASM) {
-          $ASMDialect = $ASM.Dialect
-
-          Add-KeyValueIfNew $Defines "CMAKE_${ASMDialect}_COMPILER" (& $ASM.Executable $BuildConfig $Platform)
-          Add-KeyValueIfNew $Defines "CMAKE_${ASMDialect}_FLAGS" (& $ASM.Flags $Platform)
-
-          # CMake's assembler detection computes the MSVC-like frontend
-          # correctly but does not cache CMAKE_<ASMDialect>_SIMULATE_ID and
-          # CMAKE_<ASMDialect>_COMPILER_FRONTEND_VARIANT. On every re-configure,
-          # the assembler is reloaded from the saved compiler file with both
-          # fields empty, the Ninja generator then misidentifies it as GCC on
-          # Windows and rewrites the include path with forward slashes,
-          # resulting in a full rebuild.
-          Add-KeyValueIfNew $Defines "CMAKE_${ASMDialect}_SIMULATE_ID" MSVC
-          Add-KeyValueIfNew $Defines "CMAKE_${ASMDialect}_COMPILER_FRONTEND_VARIANT" MSVC
-
-          if ($ASMDialect -eq "ASM") {
-            Add-KeyValueIfNew $Defines CMAKE_ASM_COMPILE_OPTIONS_MSVC_RUNTIME_LIBRARY_MultiThreadedDLL "/MD"
-
-            if ($DebugInfo) {
-              # CMake's MSVC_DEBUG_INFORMATION_FORMAT support also applies to ASM
-              # targets, but clang-cl-as-ASM does not get a built-in mapping for
-              # the Embedded format. Provide the mapping before setting the global
-              # CMAKE_MSVC_DEBUG_INFORMATION_FORMAT below. MASM has no equivalent.
-              Add-FlagsDefine $Defines CMAKE_ASM_COMPILE_OPTIONS_MSVC_DEBUG_INFORMATION_FORMAT_Embedded `
-                $(& $ASM.DebugFlags $PlatformDebugFormat)
-            }
-          }
-        }
-
-        if ($UseC) {
-          Add-KeyValueIfNew $Defines CMAKE_C_COMPILER $C.Executable
-          Add-KeyValueIfNew $Defines CMAKE_C_COMPILER_TARGET $Platform.Triple
-          Add-FlagsDefine $Defines CMAKE_C_FLAGS $C.Flags
-
-          if ($DebugInfo) {
-            Add-FlagsDefine $Defines CMAKE_C_FLAGS $(& $C.DebugFlags $PlatformDebugFormat)
-          }
-        }
-
-        if ($UseCXX) {
-          Add-KeyValueIfNew $Defines CMAKE_CXX_COMPILER $CXX.Executable
-          Add-KeyValueIfNew $Defines CMAKE_CXX_COMPILER_TARGET $Platform.Triple
-          Add-FlagsDefine $Defines CMAKE_CXX_FLAGS $CXX.Flags
-
-          # With clang-cl, CMake generates MSVC-style archive rules (/nologo /out:...).
-          # If llvm-lib.exe is not found next to clang-cl.exe, CMake can fall back to
-          # whatever 'ar' is on PATH (e.g. the installed toolchain's POSIX ar.exe),
-          # causing a flags mismatch.  Explicitly pin CMAKE_AR to llvm-lib.exe from
-          # the compiler bin directory so the right tool is always selected.
-          if ($CXX.DriverStyle -eq [DriverStyle]::ClangCL) {
-            $librarian = [IO.Path]::Combine([IO.Path]::GetDirectoryName($CXX.Executable), "llvm-lib.exe")
-            if (Test-Path $librarian) {
-              Add-KeyValueIfNew $Defines CMAKE_AR $librarian
-            }
-          }
-
-          if ($DebugInfo) {
-            Add-FlagsDefine $Defines CMAKE_CXX_FLAGS $(& $CXX.DebugFlags $PlatformDebugFormat)
-          }
-        }
-
-        if ($UseSwift) {
-          if ($Swift.AssumeFunctional) {
-            Add-KeyValueIfNew $Defines CMAKE_Swift_COMPILER_WORKS "YES"
-          }
-
-          Add-KeyValueIfNew $Defines CMAKE_Swift_COMPILER $Swift.Executable
-          Add-KeyValueIfNew $Defines CMAKE_Swift_COMPILER_TARGET $Platform.Triple
-          # Skip compiler ID detection: avoids compiling+scanning a multi-MB test binary on every configure.
-          Add-KeyValueIfNew $Defines CMAKE_Swift_COMPILER_ID "Apple"
-
-          Add-FlagsDefine $Defines CMAKE_Swift_FLAGS $Swift.Flags
-          if ($SwiftSDK) {
-            Add-FlagsDefine $Defines CMAKE_Swift_FLAGS @("-sdk", $SwiftSDK)
-          }
-          if ($DebugInfo) {
-            Add-FlagsDefine $Defines CMAKE_Swift_FLAGS $(& $Swift.DebugFlags $PlatformDebugFormat)
-          } else {
-            Add-FlagsDefine $Defines CMAKE_Swift_FLAGS @("-gnone")
-          }
-
-          # CMake 3.30+ passes all linker flags to Swift as the linker driver,
-          # including those from the internal CMake modules files, without
-          # a `-Xlinker` prefix. This causes build failures as Swift cannot
-          # parse linker flags.
-          # Overwrite the release linker flags to be empty to avoid this.
-          Add-KeyValueIfNew $Defines CMAKE_EXE_LINKER_FLAGS_RELEASE ""
-          Add-KeyValueIfNew $Defines CMAKE_SHARED_LINKER_FLAGS_RELEASE ""
-        }
-
-        Add-LinkerFlagsDefine $Defines @("/INCREMENTAL:NO", "/OPT:REF", "/OPT:ICF")
-        Add-SharedLinkerFlagsDefine $Defines @("/MANIFEST:NO")
-        Add-KeyValueIfNew $Defines CMAKE_USER_MAKE_RULES_OVERRIDE `
-          "$SourceCache\swift\utils\windows-build\windows-clang-overrides.cmake"
-
-        if ($DebugInfo) {
-          if ($UseASM -or $UseC -or $UseCXX) {
-            # Prefer `/Z7` over `/ZI`
-            # By setting the debug information format, the appropriate C/C++
-            # flags will be set for codeview debug information format so there
-            # is no need to set them explicitly above.
-            Add-KeyValueIfNew $Defines CMAKE_MSVC_DEBUG_INFORMATION_FORMAT Embedded
-            Add-KeyValueIfNew $Defines CMAKE_POLICY_DEFAULT_CMP0141 NEW
-            Add-LinkerFlagsDefine $Defines @("/DEBUG")
-          }
-        }
-      }
-
-      Android {
-        $AndroidNDKPath = (Get-AndroidNDK $BuildConfig).Path
-        $AndroidPrebuiltRoot = "$AndroidNDKPath\toolchains\llvm\prebuilt\$($BuildPlatform.OS.ToString().ToLowerInvariant())-$($BuildPlatform.Architecture.LLVMName)"
-        $AndroidSysroot = "$AndroidPrebuiltRoot\sysroot"
-
-        Add-KeyValueIfNew $Defines CMAKE_ANDROID_API "$AndroidAPILevel"
-        Add-KeyValueIfNew $Defines CMAKE_ANDROID_ARCH_ABI $Platform.Architecture.ABI
-        Add-KeyValueIfNew $Defines CMAKE_ANDROID_NDK "$AndroidNDKPath"
-        # Use the shared C++ runtime so that libraries like libswiftCore and
-        # _FoundationICU don't carry their own copy.
-        Add-KeyValueIfNew $Defines CMAKE_ANDROID_STL_TYPE c++_shared
-        Add-KeyValueIfNew $Defines CMAKE_SYSROOT "$AndroidSysroot"
-
-        if ($UseASM) {
-        }
-
-        if ($UseC) {
-          Add-KeyValueIfNew $Defines CMAKE_C_COMPILER_TARGET $Platform.Triple
-          Add-FlagsDefine $Defines CMAKE_C_FLAGS $C.Flags
-          if ($DebugInfo) {
-            Add-FlagsDefine $Defines CMAKE_C_FLAGS $(& $C.DebugFlags $PlatformDebugFormat)
-          }
-        }
-
-        if ($UseCXX) {
-          Add-KeyValueIfNew $Defines CMAKE_CXX_COMPILER_TARGET $Platform.Triple
-          Add-FlagsDefine $Defines CMAKE_CXX_FLAGS $CXX.Flags
-          if ($DebugInfo) {
-            Add-FlagsDefine $Defines CMAKE_CXX_FLAGS $(& $CXX.DebugFlags $PlatformDebugFormat)
-          }
-        }
-
-        if ($UseSwift) {
-          if ($Swift.AssumeFunctional) {
-            Add-KeyValueIfNew $Defines CMAKE_Swift_COMPILER_WORKS "YES"
-          }
-
-          # FIXME(compnerd) remove this once the old runtimes build path is removed.
-          Add-KeyValueIfNew $Defines SWIFT_ANDROID_NDK_PATH "$AndroidNDKPath"
-
-          Add-KeyValueIfNew $Defines CMAKE_Swift_COMPILER $Swift.Executable
-          Add-KeyValueIfNew $Defines CMAKE_Swift_COMPILER_TARGET $Platform.Triple
-          # Skip compiler ID detection: avoids compiling+scanning a multi-MB test binary on every configure.
-          Add-KeyValueIfNew $Defines CMAKE_Swift_COMPILER_ID "Apple"
-
-          Add-FlagsDefine $Defines CMAKE_Swift_FLAGS $Swift.Flags
-          if ($SwiftSDK) {
-            # TODO: CMake does not yet have support for passing `CMAKE_SYSROOT`
-            # to the Swift compiler yet.  Once we have that, we can drop
-            # `-sysroot $AndroidSysroot` here.
-            Add-FlagsDefine $Defines CMAKE_Swift_FLAGS @("-sdk", $SwiftSDK, "-sysroot", $AndroidSysroot)
-          }
-          if ($DebugInfo) {
-            Add-FlagsDefine $Defines CMAKE_Swift_FLAGS $(& $Swift.DebugFlags $PlatformDebugFormat)
-          } else {
-            Add-FlagsDefine $Defines CMAKE_Swift_FLAGS @("-gnone")
-          }
-
-          Add-FlagsDefine $Defines CMAKE_Swift_FLAGS @(
-            "-Xclang-linker", "-target", "-Xclang-linker", $Platform.Triple,
-            "-Xclang-linker", "--sysroot", "-Xclang-linker", $AndroidSysroot,
-            "-Xclang-linker", "-resource-dir", "-Xclang-linker", "${AndroidPrebuiltRoot}\lib\clang\$((Get-AndroidNDK $BuildConfig).ClangVersion)"
-          )
-        }
-
-        if (($UseASM -and $ASM.AssumeFunctional) -or ($UseC -and $C.AssumeFunctional) -or ($UseCXX -and $CXX.AssumeFunctional)) {
-          # Use a built lld linker as the Android's NDK linker might be too old
-          # and not support all required relocations needed by the Swift
-          # runtime.
-          $Executable = if ($UseC) {
-            $C.Executable
-          } elseif ($UseCXX) {
-            $CXX.Executable
-          } elseif ($UseASM) {
-            (& $ASM.Executable $BuildConfig $Platform)
-          }
-          $ld = Join-Path -Path (Split-Path $Executable) -ChildPath "ld.lld"
-          if ($UseSwift) {
-            # The Android NDK injects `-Wl,<arg>` flags into
-            # `CMAKE_*_LINKER_FLAGS` via `CMAKE_*_LINKER_FLAGS_INIT` variables.
-            # CMake 3.30+ passes these to the Swift driver, which doesn't
-            # understand the `-Wl,` syntax. Pre-set the flags in a portable form
-            # (`-Xlinker <arg>`) from the command line as this takes precedence
-            # over the NDK's `*_INIT` mechanism.
-            #
-            # `--ld-path` and `-Qunused-arguments` are Clang driver flags,
-            # handled via `CMAKE_PROJECT_INCLUDE` with a `LINK_LANGUAGE` guard,
-            # so they do not affect Swift linking.
-            $AndroidLinkerFlags = @(
-              "-Xlinker", "--build-id=sha1",
-              "-Xlinker", "--no-rosegment",
-              "-Xlinker", "--no-undefined-version",
-              "-Xlinker", "--fatal-warnings",
-              "-Xlinker", "--gc-sections",
-              "-Xlinker", "--no-undefined"
-            )
-            Add-FlagsDefine $Defines CMAKE_SHARED_LINKER_FLAGS $AndroidLinkerFlags
-            Add-FlagsDefine $Defines CMAKE_EXE_LINKER_FLAGS ($AndroidLinkerFlags + @("-Xlinker", "--gc-sections"))
-            Add-FlagsDefine $Defines CMAKE_MODULE_LINKER_FLAGS $AndroidLinkerFlags
-            Add-KeyValueIfNew $Defines SWIFT_ANDROID_LD_PATH $ld
-            Add-KeyValueIfNew $Defines CMAKE_PROJECT_INCLUDE "$SourceCache\swift\utils\windows-build\android-overrides.cmake"
-          } else {
-            # Clang Runtime explicitly sets linker flags for every target,
-            # making the `add_link_options()` approach via
-            # `CMAKE_PROJECT_INCLUDE` not viable. Since the problem that the
-            # above block aims to solve only concerns projects that use Swift,
-            # we can get away with just overriding `CMAKE_*_LINKER_FLAGS` for
-            # non-Swift projects.
-            Add-FlagsDefine $Defines CMAKE_SHARED_LINKER_FLAGS "--ld-path=$ld"
-            Add-FlagsDefine $Defines CMAKE_EXE_LINKER_FLAGS "--ld-path=$ld"
-          }
-        }
-
-        # TODO(compnerd) we should understand why CMake does not understand
-        # that the object file format is ELF when targeting Android on Windows.
-        # This indication allows it to understand that it can use `chrpath` to
-        # change the RPATH on the dynamic libraries.
-        Add-FlagsDefine $Defines CMAKE_EXECUTABLE_FORMAT "ELF"
-      }
-    }
-
-    if ($UseSwift) {
-      Add-FlagsDefine $Defines CMAKE_Swift_FLAGS @(
-        "-module-cache-path", $ModuleCache
-      )
-    }
-
-    if ($EnableCaching) {
-      $env:LLVM_CACHE_CAS_PATH = "$ObjectStore"
-      $SyntheticSourceCache = '\\swift\SourceCache$'
-      $SyntheticBinaryCache = '\\swift\BinaryCache$'
-      $CASPrefixMappings = [ordered]@{
-        [IO.Path]::GetFullPath($SourceCache) = $SyntheticSourceCache;
-        [IO.Path]::GetFullPath($BinaryCache) = $SyntheticBinaryCache;
-      }
-      $env:LLVM_CACHE_PREFIX_MAPS = ($CASPrefixMappings.GetEnumerator() | ForEach-Object {
-        "$($_.Key)=$($_.Value)"
-      }) -join ";"
-
-      # Skip the clang-cache launcher when targeting Android: cmake auto-detects
-      # the NDK's clang (e.g. 19.x) as the actual compiler, but the launcher
-      # we'd point at lives under Stage1Compilers (a newer LLVM, e.g. 21.x).
-      # The version skew makes the in-process dep scanner look for builtin
-      # headers (`stddef.h`, `float.h`, ...) under the wrong resource-dir
-      # layout and fail with "CAS-based dependency scan failed: failed to get
-      # include-tree".  Compiler-rt builds for Android are fast enough without
-      # the launcher.
-      $LauncherSafe = ($Platform.OS -ne [OS]::Android)
-
-      # The dependency scanner presents source inputs to Clang using the
-      # synthetic paths from LLVM_CACHE_PREFIX_MAPS. This covers source paths
-      # in debug info, coverage, and macros without putting a host-specific
-      # `-ffile-prefix-map=<physical>=<synthetic>` in the cached command. Set
-      # the remaining compilation directory explicitly, and omit the CodeView
-      # command line because it contains the physical scanner replay mappings.
-      $ClangCachingFlags = @("-ffile-compilation-dir=$SyntheticBinaryCache")
-      if ($DebugInfo) {
-        $ClangCachingFlags += "-gno-codeview-command-line"
-      }
-
-      if ($LauncherSafe -and $UseC -and $C.DriverStyle -ne [DriverStyle]::CL) {
-        Add-FlagsDefine $Defines CMAKE_C_FLAGS $ClangCachingFlags
-        Add-KeyValueIfNew $Defines CMAKE_C_COMPILER_LAUNCHER `
-            (Join-Path -Path (Split-Path $C.Executable) -ChildPath "clang-cache.exe")
-      }
-
-      if ($LauncherSafe -and $UseCXX -and $CXX.DriverStyle -ne [DriverStyle]::CL) {
-        Add-FlagsDefine $Defines CMAKE_CXX_FLAGS $ClangCachingFlags
-        Add-KeyValueIfNew $Defines CMAKE_CXX_COMPILER_LAUNCHER `
-            (Join-Path -Path (Split-Path $CXX.Executable) -ChildPath "clang-cache.exe")
-      }
-
-      if ($UseSwift) {
-        $SwiftCachingFlags = @(
-          "-explicit-module-build",
-          "-cache-compile-job",
-          "-cas-path", $ObjectStore,
-          "-incremental-dependency-scan",
-          "-file-compilation-dir", $SyntheticBinaryCache
-        )
-
-        if ($Swift.SourceInfoMapping) {
-          $SwiftCachingFlags += @("-Xfrontend", "-prefix-map-sourceinfo")
-        }
-
-        foreach ($Mapping in $CASPrefixMappings.GetEnumerator()) {
-          $SwiftCachingFlags += @(
-            "-scanner-prefix-map-paths", $Mapping.Key, $Mapping.Value
-          )
-        }
-
-        Add-FlagsDefine $Defines CMAKE_Swift_FLAGS $SwiftCachingFlags
-      }
-    }
-
-    if ($InstallTo) {
-      Add-KeyValueIfNew $Defines CMAKE_INSTALL_PREFIX $InstallTo
-    }
-
-    Add-KeyValueIfNew $Defines CMAKE_MAKE_PROGRAM "$($BuildConfig.Dependencies.Ninja.Path)"
-
-    # Generate the project
-    $cmakeGenerateArgs = @("-B", $Bin, "-S", $Src, "-G", "Ninja")
-    if ($CacheScript) {
-      $cmakeGenerateArgs += @("-C", $CacheScript)
-    }
-    foreach ($Define in ($Defines.GetEnumerator() | Sort-Object Name)) {
-      # The quoting gets tricky to support defines containing compiler flags args,
-      # some of which can contain spaces, for example `-D` `Flags=-flag "C:/Program Files"`
-      # Avoid backslashes since they are going into CMakeCache.txt,
-      # where they are interpreted as escapes.
-      if ($Define.Value -is [string]) {
-        # Single token value, no need to quote spaces, the splat operator does the right thing.
-        $Value = ConvertTo-CMakeArgument $Define.Value
-      } else {
-        # Flags array, multiple tokens, quoting needed for tokens containing spaces
-        $Value = ""
-        foreach ($Arg in $Define.Value) {
-          if ($Value.Length -gt 0) {
-            $Value += " "
-          }
-
-          $ArgWithForwardSlashes = ConvertTo-CMakeArgument $Arg
-          if ($ArgWithForwardSlashes.Contains(" ")) {
-            # Escape the quote so it makes it through. PowerShell 5 and Core
-            # handle quotes differently, so we need to check the version.
-            $quote = if ($PSEdition  -eq "Core") { '"' } else { '\"' }
-            $Value += "$quote$ArgWithForwardSlashes$quote"
-          } else {
-            $Value += $ArgWithForwardSlashes
-          }
-        }
-      }
-
-      $cmakeGenerateArgs += @("-D", "$($Define.Key)=$Value")
-    }
-
-    Write-Host "$CMakeBin $cmakeGenerateArgs"
-    Invoke-Program $CMakeBin $cmakeGenerateArgs
-
-    # Build all requested targets in one invocation. Test targets such as
-    # ExperimentalTest do not depend on the default target, so build it first.
-    if ($BuildTargets -contains "default") {
-      Invoke-Program $CMakeBin @("--build", $Bin)
-    }
-    $Targets = @($BuildTargets | Where-Object { $_ -ne "default" })
-    if ($Targets.Length -gt 0) {
-      Invoke-Program $CMakeBin (@("--build", $Bin, "--target") + $Targets)
-    }
-
-    if ($BuildTargets.Length -eq 0 -and $InstallTo) {
-      Invoke-Program $CMakeBin @("--build", $Bin, "--target", "install")
+  $ConfigureParameters = @{}
+  foreach ($Parameter in $PSBoundParameters.GetEnumerator()) {
+    if ($Parameter.Key -notin @("BuildTargets", "IncrementalConfigure")) {
+      $ConfigureParameters[$Parameter.Key] = $Parameter.Value
     }
   }
+  Invoke-CMakeConfigure @ConfigureParameters -Incremental:$IncrementalConfigure
 
-  Write-Host -ForegroundColor Cyan "[$([DateTime]::Now.ToString("yyyy-MM-dd HH:mm:ss"))] Finished building '$Src' to '$Bin' in $($Stopwatch.Elapsed)"
-  Write-Host ""
+  $Targets = $BuildTargets
+  if ($Targets.Length -eq 0 -and $InstallTo) {
+    $Targets = @("install")
+  }
+  if ($Targets.Length -gt 0) {
+    Invoke-CMakeBuild $BuildConfig -Bin $Bin -Platform $Platform -BuildTargets $Targets
+  }
 }
 
 <#
@@ -1312,4 +1593,4 @@ Export-ModuleMember -Function `
   Get-InstallDir, Get-WindowsRuntimeInstallRoot, Get-ProjectBinaryCache, Get-ProjectToolchainRoot,
   Get-ProjectToolchainBin, Get-ProjectCMakeModules, Get-ModuleTriple, Get-PlatformRoot, Get-SwiftSDK,
   Get-SDKRuntimeBin, Get-SDKLibexecDir, Get-CMarkBinaryCache, Get-LLVMVersionMajor, Get-LLVMDylibVersion,
-  Invoke-VsDevShell, Write-PList, Add-KeyValueIfNew, Invoke-CMakeProject
+  Invoke-VsDevShell, Write-PList, Add-KeyValueIfNew, Invoke-CMakeConfigure, Invoke-CMakeBuild, Invoke-CMakeProject

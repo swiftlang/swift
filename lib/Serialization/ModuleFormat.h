@@ -57,7 +57,7 @@ const uint16_t SWIFTMODULE_VERSION_MAJOR = 0;
 /// describe what change you made. The content of this comment isn't important;
 /// it just ensures a conflict if two people change the module format.
 /// Don't worry about adhering to the 80-column limit for this line.
-const uint16_t SWIFTMODULE_VERSION_MINOR = 1053; // yield list kind of a function
+const uint16_t SWIFTMODULE_VERSION_MINOR = 1058; // try_begin_apply
 
 /// A standard hash seed used for all string hashes in a serialized module.
 ///
@@ -545,6 +545,7 @@ enum LayoutRequirementKind : uint8_t {
   NativeClass = 7,
   BridgeObject = 8,
   TrivialStride = 9,
+  ObjectReference = 10
 };
 using LayoutRequirementKindField = BCFixed<4>;
 
@@ -1031,6 +1032,7 @@ namespace options_block {
     OSLOG_STRING_SECTION_NAME,
     AGGRESSIVE_CMO,
     LIBRARY_LEVEL,
+    ORIGINALLY_DEFINED_IN_MODULE_NAME,
     // Internal sentinel. MUST remain the last enumerator in this block.
     // Equal to one past the last real record kind. Used by
     // Serialization.cpp to statically assert that OPTIONS_BLOCK's
@@ -1164,6 +1166,12 @@ namespace options_block {
   using LibraryLevelLayout = BCRecordLayout<
     LIBRARY_LEVEL,
     BCFixed<2>
+  >;
+
+  // One record per name of a module that decls were originally defined in.
+  using OriginallyDefinedInModuleNameLayout = BCRecordLayout<
+    ORIGINALLY_DEFINED_IN_MODULE_NAME,
+    BCBlob // module name
   >;
 }
 
@@ -1503,6 +1511,7 @@ namespace decls_block {
   TYPE_LAYOUT(ProtocolCompositionTypeLayout,
     PROTOCOL_COMPOSITION_TYPE,
     BCFixed<1>,          // has AnyObject constraint
+    BCFixed<1>,          // has AnyReference constraint
     BCFixed<1>,          // has ~Copyable constraint
     BCFixed<1>,          // has ~Escapable constraint
     BCFixed<1>,          // has ~Deinitable constraint
@@ -2245,7 +2254,8 @@ namespace decls_block {
     BUILTIN_PROTOCOL_CONFORMANCE,
     TypeIDField, // the conforming type
     DeclIDField, // the protocol
-    BCFixed<2>  // the builtin conformance kind
+    BCFixed<2>,  // the builtin conformance kind
+    BCArray<TypeIDField>  // conditional requirements
   >;
 
   using AbstractConformanceLayout = BCRecordLayout<

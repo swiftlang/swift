@@ -1566,6 +1566,9 @@ public:
   /// - () throws(any Error) -> () becomes () -> (@error any Error),
   ///
   /// *not* () -> (@error_indirect Never) or () -> (@error_indirect any Error).
+  ///
+  /// A concrete existential error pattern erases the substituted error type:
+  /// () throws(E) -> () lowered against () throws -> () has `@error any Error`.
   std::optional<std::pair<AbstractionPattern, CanType>>
   getFunctionThrownErrorType(CanAnyFunctionType substFnInterfaceType) const;
 

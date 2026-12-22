@@ -454,3 +454,14 @@ struct Echo_EchoResponse {}
 func test(context: ServerInterceptorContext<Echo_EchoResponse>, response: Echo_EchoResponse) {
   context.send(.message(response, .init()))
 }
+
+// rdar://195366230
+func overloadReturnsFn(_: Int) -> () -> Void {
+  {}
+}
+
+func overloadReturnsFn(_: String) -> () -> Void {
+  {}
+}
+
+overloadReturnsFn(1)()

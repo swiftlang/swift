@@ -243,6 +243,13 @@ var a: A = 42
 let stringStr = "str"
 let strInterpolation = "This is a \(stringStr + "ing") interpolation"
 
+enum CaughtError: Error { case failed }
+func catchesCaughtError() {
+  do throws(CaughtError) {
+    throw .failed
+  } catch {}
+}
+
 // REQUIRES: objc_interop
 // RUN: %empty-directory(%t.tmp)
 // RUN: %swiftc_driver -emit-module -o %t.tmp/FooSwiftModule.swiftmodule %S/Inputs/FooSwiftModule.swift
@@ -902,3 +909,8 @@ let strInterpolation = "This is a \(stringStr + "ing") interpolation"
 // CHECK100-NEXT: Swift
 // CHECK100-NEXT: <Group>String</Group>
 // CHECK100-NEXT: SYSTEM
+
+// RUN: %sourcekitd-test -req=cursor -pos=248:13 %s -- -F %S/../Inputs/libIDE-mock-sdk -I %t.tmp %s | %FileCheck -check-prefix=CHECK101 %s
+// CHECK101: source.lang.swift.ref.enum (246:6-246:17)
+// CHECK101-NEXT: CaughtError
+// CHECK101-NEXT: s:{{.*}}11CaughtErrorO

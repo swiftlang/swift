@@ -82,7 +82,9 @@ namespace {
     /// Class metatypes have non-empty representation due to the
     /// possibility of subclassing.
     bool visitClassType(CanClassType type) {
-      if (type->isForeignReferenceType())
+      // The metatype of a C++ foreign reference type is a singleton, and so is
+      // the metatype of a Swift subclass of one, which must be final.
+      if (type->getDecl()->getForeignReferenceSuperclassOrSelf())
         return true;
       return false;
     }
@@ -4786,7 +4788,7 @@ CanAnyFunctionType TypeConverter::makeConstantInterfaceType(SILDeclRef c) {
   case SILDeclRef::Kind::Func:
   case SILDeclRef::Kind::DistributedThunk: {
     CanAnyFunctionType funcTy;
-    if (auto *ACE = c.loc.dyn_cast<AbstractClosureExpr *>()) {
+    if (auto *ACE = dyn_cast<AbstractClosureExpr *>(c.loc)) {
       funcTy = cast<AnyFunctionType>(ACE->getType()->getCanonicalType());
 
       // If we have a closure expr, see if we need to add Sendable to work
@@ -4866,7 +4868,7 @@ CanAnyFunctionType TypeConverter::makeConstantInterfaceType(SILDeclRef c) {
 
 GenericSignatureWithCapturedEnvironments
 TypeConverter::getGenericSignatureWithCapturedEnvironments(SILDeclRef c) {
-  auto *vd = c.loc.dyn_cast<ValueDecl *>();
+  auto *vd = dyn_cast<ValueDecl *>(c.loc);
 
   /// Get the function generic params, including outer params.
   switch (c.kind) {

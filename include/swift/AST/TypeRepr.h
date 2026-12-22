@@ -305,7 +305,7 @@ public:
 private:
   SourceLoc getStartLocImpl() const {
     auto attr = getAttrs().front();
-    if (auto customAttr = attr.dyn_cast<CustomAttr*>()) {
+    if (auto customAttr = dyn_cast<CustomAttr *>(attr)) {
       return customAttr->getStartLoc();
     } else {
       return cast<TypeAttribute *>(attr)->getStartLoc();

@@ -110,6 +110,46 @@ public struct SSAUpdater<Context: MutatingContext> {
     return computedValuesAtBeginOfBlocks[block]!
   }
 
+  /// Like `getValue(atBeginOf:)`, but returns nil instead of inserting a phi argument.
+  ///
+  /// Must be called after all available values are added.
+  public func getExistingValue(atBeginOf block: BasicBlock) -> Value? {
+    if let value = computedValuesAtBeginOfBlocks[block] {
+      return value
+    }
+    var uniqueValue: Value? = nil
+    func merge(_ value: Value) -> Bool {
+      // If branches disagree, there is no usable existing value.
+      if let uniqueValue, uniqueValue != value {
+        return false
+      }
+      uniqueValue = value
+      return true
+    }
+
+    var worklist = BasicBlockWorklist(context)
+    defer { worklist.deinitialize() }
+    worklist.pushIfNotVisited(block)
+    while let current = worklist.pop() {
+      // At the entry block, if there is no available value, use undef.
+      if current.predecessors.isEmpty, !merge(Undef.get(type: type, context)) {
+        return nil
+      }
+      // Merge the out-values of the predecessors.
+      for pred in current.predecessors {
+        guard let value = getComputedValue(atEndOf: pred) else {
+          // If the value is not found in this block, walk up its predecessors.
+          worklist.pushIfNotVisited(pred)
+          continue
+        }
+        if !merge(value) {
+          return nil
+        }
+      }
+    }
+    return uniqueValue
+  }
+
   /// Collects all blocks which need a computed value in order to determine the value at
   /// `startBlock`, by walking backwards from `startBlock` along predecessors, stopping at blocks
   /// which already have an available or computed value.
@@ -409,6 +449,17 @@ public struct InstructionBasedSSAUpdater<Context: MutatingContext> {
     return ssaUpdater.getValue(atBeginOf: block)
   }
 
+  /// Like `getValue(before:)`, but returns nil instead of inserting a phi argument.
+  ///
+  /// Must be called after all available values are added.
+  public mutating func getExistingValue(before instruction: Instruction) -> Value? {
+    // getAvailableValue will sort the values on first access, making this function mutating.
+    if let value = availableValues[instruction.parentBlock]?.getAvailableValue(before: instruction) {
+      return value
+    }
+    return ssaUpdater.getExistingValue(atBeginOf: instruction.parentBlock)
+  }
+
   /// The phi arguments which were inserted so far by `getValue`, in the order they were created.
   public var insertedPhis: [Phi] { ssaUpdater.insertedPhis }
 }
@@ -470,6 +521,9 @@ let instructionBasedSSAUpdaterTest = Test("instruction_based_ssa_updater") {
   // By default they are added after all other available values. With a `true` test argument they
   // are added before all other available values.
   let addBlockArgumentsFirst = arguments.hasUntaken ? arguments.takeBool() : false
+  // With a second `true` test argument, `getExistingValue` is used instead of `getValue`:
+  // operands are only replaced if no phi argument is needed.
+  let existingOnly = arguments.hasUntaken ? arguments.takeBool() : false
   let unusedBlockArguments = function.blocks.flatMap { block in
     block.arguments.filter { $0.uses.isEmpty && $0.type == firstValue.0.type }
   }
@@ -493,8 +547,13 @@ let instructionBasedSSAUpdaterTest = Test("instruction_based_ssa_updater") {
 
   for inst in function.instructions {
     for op in inst.operands where op.value is Undef && op.value.type == firstValue.0.type {
-      let v = ssaUpdater.getValue(before: inst)
-      op.set(to: v, context)
+      if existingOnly {
+        if let v = ssaUpdater.getExistingValue(before: inst) {
+          op.set(to: v, context)
+        }
+      } else {
+        op.set(to: ssaUpdater.getValue(before: inst), context)
+      }
     }
   }
 }

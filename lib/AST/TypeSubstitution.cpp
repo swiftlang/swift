@@ -529,8 +529,7 @@ static Type getConcreteTypeForSuperclassTraversing(Type t) {
   return t;
 }
 
-Type TypeBase::getSuperclassForDecl(const ClassDecl *baseClass,
-                                    bool useArchetypes) {
+Type TypeBase::getSuperclassForDecl(const ClassDecl *baseClass) {
   Type t = getConcreteTypeForSuperclassTraversing(this);
 
   while (t) {
@@ -543,7 +542,7 @@ Type TypeBase::getSuperclassForDecl(const ClassDecl *baseClass,
     if (nominalDecl == baseClass)
       return t;
 
-    t = t->getSuperclass(useArchetypes);
+    t = t->getSuperclass();
   }
 
   if (CONDITIONAL_ASSERT_enabled()) {
@@ -646,8 +645,7 @@ SubstitutionMap TypeBase::getContextSubstitutionMap() {
 }
 
 TypeSubstitutionMap
-TypeBase::getContextSubstitutions(const DeclContext *dc,
-                                  GenericEnvironment *genericEnv) {
+TypeBase::getContextSubstitutions(const DeclContext *dc) {
   assert(dc->isTypeContext());
   Type baseTy(this);
 
@@ -699,8 +697,7 @@ TypeBase::getContextSubstitutions(const DeclContext *dc,
   // existential with a superclass bound. Get the base type's superclass type
   // for the corresponding declaration context.
   if (auto *ownerClass = dyn_cast<ClassDecl>(ownerNominal)) {
-    baseTy = baseTy->getSuperclassForDecl(ownerClass,
-                                      /*usesArchetypes=*/genericEnv != nullptr);
+    baseTy = baseTy->getSuperclassForDecl(ownerClass);
   }
 
   // Gather all of the substitutions for all levels of generic arguments.
@@ -748,8 +745,6 @@ TypeBase::getContextSubstitutions(const DeclContext *dc,
     Type substTy = gp;
     if (baseTy && baseTy->is<ErrorType>())
       substTy = ErrorType::get(baseTy->getASTContext());
-    else if (genericEnv)
-      substTy = genericEnv->mapTypeIntoEnvironment(gp);
 
     if (gp->isParameterPack() && !substTy->hasError())
       substTy = PackType::getSingletonPackExpansion(substTy);
@@ -765,11 +760,9 @@ TypeBase::getContextSubstitutions(const DeclContext *dc,
 }
 
 SubstitutionMap TypeBase::getContextSubstitutionMap(
-    const DeclContext *dc,
-    GenericEnvironment *genericEnv) {
+    const DeclContext *dc) {
   auto *nominal = getAnyNominal();
-  if (dc == nominal && !isa<ProtocolDecl>(nominal) &&
-      genericEnv == nullptr)
+  if (dc == nominal && !isa<ProtocolDecl>(nominal))
     return getContextSubstitutionMap();
 
   auto genericSig = dc->getGenericSignatureOfContext();
@@ -777,7 +770,7 @@ SubstitutionMap TypeBase::getContextSubstitutionMap(
     return SubstitutionMap();
   return SubstitutionMap::get(
     genericSig,
-    QueryTypeSubstitutionMap{getContextSubstitutions(dc, genericEnv)},
+    QueryTypeSubstitutionMap{getContextSubstitutions(dc)},
     LookUpConformanceInModule());
 }
 
@@ -790,7 +783,7 @@ TypeSubstitutionMap TypeBase::getMemberSubstitutions(
 
   // Compute the set of member substitutions to apply.
   if (memberDC->isTypeContext())
-    substitutions = getContextSubstitutions(memberDC, genericEnv);
+    substitutions = getContextSubstitutions(memberDC);
 
   // If the member itself is generic, preserve its generic parameters.
   // We need this since code completion and diagnostics want to be able

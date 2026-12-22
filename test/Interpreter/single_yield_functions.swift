@@ -42,6 +42,24 @@ struct Resource: ~Copyable {
   var name: String
 }
 
+struct Owner: ~Copyable {
+  var resource: Resource
+
+  borrowing func borrowed() -> yield borrow Resource {
+    yield resource
+  }
+
+  mutating func mutable() -> yield inout Resource {
+    print("noncopyable mutable: begin")
+    yield &resource
+    print("noncopyable mutable: end")
+  }
+}
+
+func show(_ r: borrowing Resource) {
+  print("noncopyable borrowed:", r.name)
+}
+
 func rename(_ r: inout Resource) {
   print("rename")
   r.name += ", renamed"
@@ -62,6 +80,11 @@ func testOwnedNoncopyable() {
 
 // CHECK-NEXT: noncopyable owned: a freshly made resource name
 testOwnedNoncopyable()
+
+var o = Owner(resource: Resource(name: "a noncopyable resource name"))
+
+// CHECK-NEXT: noncopyable borrowed: a noncopyable resource name
+show(o.borrowed())
 
 struct Box<T> {
   var value: T
@@ -93,14 +116,41 @@ print("generic owned:", g.owned())
 // CHECK-NEXT: generic borrowed: a generic string too long to be small
 print("generic borrowed:", borrowedValue(g))
 
+struct NCBox<T: ~Copyable>: ~Copyable {
+  var value: T
+
+  borrowing func borrowed() -> yield borrow T {
+    yield value
+  }
+
+  mutating func mutable() -> yield inout T {
+    print("generic noncopyable mutable: begin")
+    yield &value
+    print("generic noncopyable mutable: end")
+  }
+}
+
 func pass<T: ~Copyable>(_ value: consuming T) -> yield T {
   yield value
+}
+
+func withBorrowed<T: ~Copyable>(_ box: borrowing NCBox<T>,
+                                _ body: (borrowing T) -> Void) {
+  body(box.borrowed())
 }
 
 func testOwnedGenericNoncopyable() {
   let passed: Resource = pass(Resource(name: "a passed resource name"))
   consumeResource(passed)
 }
+
+var ncb = NCBox(value: Resource(name: "a generic noncopyable resource name"))
+
+// CHECK-NEXT: noncopyable borrowed: a generic noncopyable resource name
+show(ncb.borrowed())
+
+// CHECK-NEXT: noncopyable borrowed: a generic noncopyable resource name
+withBorrowed(ncb) { show($0) }
 
 // CHECK-NEXT: noncopyable owned: a passed resource name
 testOwnedGenericNoncopyable()
@@ -329,6 +379,22 @@ struct Store {
   }
 }
 
+struct Table: ~Copyable {
+  var row = VResource("row")
+
+  borrowing func borrowedRow() -> yield borrow VResource {
+    print("row: begin")
+    yield row
+    print("row: end")
+  }
+
+  mutating func mutableRow() -> yield inout VResource {
+    print("mutableRow: begin")
+    yield &row
+    print("mutableRow: end")
+  }
+}
+
 struct VBox<T> {
   var value: T
 
@@ -348,6 +414,16 @@ struct VBox<T> {
     print("box mutable: begin")
     yield &value
     print("box mutable: end")
+  }
+}
+
+struct VNCBox<T: ~Copyable>: ~Copyable {
+  var value: T
+
+  borrowing func borrowed() -> yield borrow T {
+    print("ncbox borrowed: begin")
+    yield value
+    print("ncbox borrowed: end")
   }
 }
 
@@ -377,10 +453,22 @@ func passInout(_ x: inout Int) -> yield inout Int {
   print("pass: end")
 }
 
+func passBorrow(_ r: borrowing VResource) -> yield borrow VResource {
+  print("passBorrow: begin")
+  yield r
+  print("passBorrow: end")
+}
+
 func vMakeResource(_ name: String) -> yield VResource {
   print("make: begin")
   yield VResource(name)
   print("make: end")
+}
+
+func forwardRow(_ t: borrowing Table) -> yield borrow VResource {
+  print("forwardRow: begin")
+  yield t.borrowedRow()
+  print("forwardRow: end")
 }
 
 func yieldTemporary() -> yield borrow Tracked {
@@ -396,12 +484,14 @@ func other(_ label: String) -> Int {
 
 func show(_ t: Tracked, _ x: Int) { print("show \(t.name) \(x)") }
 func showBorrowing(_ t: borrowing Tracked, _ x: Int) { print("showBorrowing \(t.name) \(x)") }
+func showResource(_ r: borrowing VResource, _ x: Int) { print("showResource \(r.name) \(x)") }
 func consume(_ r: consuming VResource) { print("consume \(r.name)") }
 func addInout(_ x: inout Int, _ y: Int) {
   print("addInout")
   x += y
 }
 func showValue<T>(_ t: T) { print("showValue \(t)") }
+func showNC<T: ~Copyable>(_ t: borrowing T) { print("showNC") }
 
 @inline(never)
 func testOwned() {
@@ -455,6 +545,27 @@ func testBorrowed() {
 // CHECK-NEXT: deinit store
 
 @inline(never)
+func testNoncopyable() {
+  print("-- noncopyable")
+  let t = Table()
+  // A noncopyable borrowed yield stays borrowed for the call, like any
+  // borrowed noncopyable argument: after the other arguments.
+  showResource(t.borrowedRow(), other("other"))
+  print(t.borrowedRow().count)
+  print("-- noncopyable done")
+}
+// CHECK-LABEL: -- noncopyable
+// CHECK-NEXT: other
+// CHECK-NEXT: row: begin
+// CHECK-NEXT: showResource row 1
+// CHECK-NEXT: row: end
+// CHECK-NEXT: row: begin
+// CHECK-NEXT: row: end
+// CHECK-NEXT: 0
+// CHECK-NEXT: -- noncopyable done
+// CHECK-NEXT: deinit row
+
+@inline(never)
 func testGeneric() {
   print("-- generic")
   let b = VBox(value: Tracked("boxed"))
@@ -462,6 +573,8 @@ func testGeneric() {
   showValue(b.owned().name)
   showValue(b.borrowed().name)
   showValue(b.value.name)
+  let nc = VNCBox(value: VResource("ncboxed"))
+  showNC(nc.borrowed())
   print("-- generic done")
 }
 // CHECK-LABEL: -- generic
@@ -472,8 +585,46 @@ func testGeneric() {
 // CHECK-NEXT: box borrowed: end
 // CHECK-NEXT: showValue boxed
 // CHECK-NEXT: showValue boxed
+// CHECK-NEXT: ncbox borrowed: begin
+// CHECK-NEXT: showNC
+// CHECK-NEXT: ncbox borrowed: end
 // CHECK-NEXT: -- generic done
-// CHECK-NEXT: deinit boxed
+// The order in which locals are destroyed at the end of a function isn't specified.
+// CHECK-DAG: deinit ncboxed
+// CHECK-DAG: deinit boxed
+
+@inline(never)
+func testNested() {
+  print("-- nested")
+  // A noncopyable borrowed yield passed to another single-yield function.
+  let t = Table()
+  showResource(passBorrow(t.borrowedRow()), 7)
+  // The callee yields another single-yield function's yield.
+  showResource(forwardRow(t), 8)
+  // The inner call's argument is accessed only when the calls begin, after the
+  // other arguments are evaluated.
+  showResource(passBorrow(t.borrowedRow()), other("other"))
+  print("-- nested done")
+}
+// CHECK-LABEL: -- nested
+// CHECK-NEXT: row: begin
+// CHECK-NEXT: passBorrow: begin
+// CHECK-NEXT: showResource row 7
+// CHECK-NEXT: passBorrow: end
+// CHECK-NEXT: row: end
+// CHECK-NEXT: forwardRow: begin
+// CHECK-NEXT: row: begin
+// CHECK-NEXT: showResource row 8
+// CHECK-NEXT: row: end
+// CHECK-NEXT: forwardRow: end
+// CHECK-NEXT: other
+// CHECK-NEXT: row: begin
+// CHECK-NEXT: passBorrow: begin
+// CHECK-NEXT: showResource row 1
+// CHECK-NEXT: passBorrow: end
+// CHECK-NEXT: row: end
+// CHECK-NEXT: -- nested done
+// CHECK-NEXT: deinit row
 
 @inline(never)
 func testTemporaries() {
@@ -481,6 +632,8 @@ func testTemporaries() {
   // A temporary base lives until its coroutine resumes. The copied yield
   // outlives it.
   show(Store("temporary base").borrowed(), 1)
+  // A temporary argument lives until the coroutine that borrows it resumes.
+  showResource(passBorrow(VResource("temporary argument")), 2)
   // A temporary yielded by the callee lives until the callee resumes.
   show(yieldTemporary(), 3)
   print("-- temporaries done")
@@ -490,6 +643,10 @@ func testTemporaries() {
 // CHECK-NEXT: borrowed: end
 // CHECK-NEXT: show temporary base 1
 // CHECK-NEXT: deinit temporary base
+// CHECK-NEXT: passBorrow: begin
+// CHECK-NEXT: showResource temporary argument 2
+// CHECK-NEXT: passBorrow: end
+// CHECK-NEXT: deinit temporary argument
 // CHECK-NEXT: temporary: begin
 // CHECK-NEXT: temporary: end
 // CHECK-NEXT: show yielded 3
@@ -517,7 +674,9 @@ func testTrivialGeneric() {
 
 testOwned()
 testBorrowed()
+testNoncopyable()
 testGeneric()
+testNested()
 testTemporaries()
 testTrivialGeneric()
 print("done")

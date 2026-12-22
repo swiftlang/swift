@@ -33,8 +33,8 @@ findCollapseNestedIfTarget(ResolvedCursorInfoPtr CursorInfo) {
   if (!Body || Body->getNumElements() != 1)
     return {};
 
-  IfStmt *InnerIf =
-      dyn_cast_or_null<IfStmt>(Body->getFirstElement().dyn_cast<Stmt *>());
+  IfStmt *InnerIf = dyn_cast_or_null<IfStmt>(
+      dyn_cast<Stmt *>(Body->getFirstElement()));
   if (!InnerIf)
     return {};
 

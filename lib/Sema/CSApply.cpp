@@ -413,14 +413,15 @@ static bool willHaveConfusingConsumption(Type type,
   }
 }
 
-/// Check if this is an attempted downcast between two C++ foreign reference
-/// types, and diagnose if it is. This kind of downcasts is not supported yet.
+/// Check if this is an attempted downcast from a C++ foreign reference type to
+/// another foreign reference type or to a Swift subclass of one, and diagnose
+/// if it is. This kind of downcasts is not supported yet.
 static bool diagnoseUnsupportedFRTDowncast(ASTContext &ctx, SourceLoc loc,
                                            Type fromType, Type toType) {
   auto fromUnderlying = fromType->lookThroughAllOptionalTypes();
   auto toUnderlying = toType->lookThroughAllOptionalTypes();
   if (fromUnderlying->isForeignReferenceType() &&
-      toUnderlying->isForeignReferenceType() &&
+      toUnderlying->isForeignReferenceTypeOrSubclass() &&
       fromUnderlying->isBindableToSuperclassOf(toUnderlying)) {
     ctx.Diags.diagnose(loc, diag::downcast_to_foreign_reference_type, fromType,
                        toType);
@@ -8069,7 +8070,7 @@ Expr *ExprRewriter::coerceToType(Expr *expr, Type toType,
   }
 
   // Uninhabited types can be coerced to any other type via an UnreachableExpr.
-  if (fromType->isUninhabited())
+  if (fromType->isUninhabited(cs.DC))
     return cs.cacheType(UnreachableExpr::create(ctx, expr, toType));
 
   // "Catch all" coercions.

@@ -1,6 +1,9 @@
 // RUN: %empty-directory(%t/src)
 // RUN: split-file %s %t/src
 
+// RUN: %target-swift-frontend -emit-silgen-ossa -o /dev/null -enable-sil-opaque-values %t/src/main.swift -import-objc-header %t/src/Test.h -target %target-swift-5.1-abi-triple -module-name main -I %t/src
+// RUN: %target-swift-frontend -emit-sil -sil-verify-all -o /dev/null -enable-sil-opaque-values %t/src/main.swift -import-objc-header %t/src/Test.h -target %target-swift-5.1-abi-triple -module-name main -I %t/src
+
 // RUN: %target-swift-frontend -emit-silgen-ossa %t/src/main.swift -import-objc-header %t/src/Test.h -target %target-swift-5.1-abi-triple -module-name main -I %t/src | %FileCheck %t/src/main.swift
 
 // REQUIRES: concurrency

@@ -47,17 +47,17 @@ extension Parent.Inner {
 }
 
 /// Something about extension of DeepInner
-extension Parent.Inner.DeepNested<T> where T: Equatable {
+extension Parent.Inner.DeepNested<T> where T: Equatable {  // FIXME: Invalid syntax
     ///	Something about method extensionOfDeepNestedMethod
     func extensionOfDeepNestedMethod() {
         /// Something about local deepNestedLocal
         var deepNestedLocal = {
             /// Something about InClosure
-            struct InClosure {}
+            struct InClosure {}  // FIXME: This is actually semantically invalid
         }
         var deepNestedComputed: Int {
         	/// Something about InAccessor
-        	struct InAccessor {}
+        	struct InAccessor {}  // FIXME: This is actually semantically invalid
         }
     }
 }
@@ -168,7 +168,7 @@ extension Parent.Inner.DeepNested<T> where T: Equatable {
 // CLOSUREINLOCAL-NEXT:    "DeepNested"
 // CLOSUREINLOCAL-NEXT:    "extensionOfDeepNestedMethod()"
 // CLOSUREINLOCAL-NEXT:    "InClosure"
-// CLOSUREINLOCAL-NEXT: ],
+// CLOSUREINLOCAL-NEXT: ]
 // CLOSUREINLOCAL: SYMBOL GRAPH END
 // CLOSUREINLOCAL: PARENT CONTEXTS BEGIN
 // CLOSUREINLOCAL-NEXT: Parent swift.struct s:27cursor_symbol_graph_parents6ParentV
@@ -187,7 +187,7 @@ extension Parent.Inner.DeepNested<T> where T: Equatable {
 // ACCESSORINLOCAL-NEXT:    "DeepNested",
 // ACCESSORINLOCAL-NEXT:    "extensionOfDeepNestedMethod()",
 // ACCESSORINLOCAL-NEXT:    "InAccessor"
-// ACCESSORINLOCAL-NEXT: ],
+// ACCESSORINLOCAL-NEXT: ]
 // ACCESSORINLOCAL: PARENT CONTEXTS BEGIN
 // ACCESSORINLOCAL-NEXT: Parent swift.struct s:27cursor_symbol_graph_parents6ParentV
 // ACCESSORINLOCAL-NEXT: Inner swift.struct s:27cursor_symbol_graph_parents6ParentV5InnerV

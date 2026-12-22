@@ -1,5 +1,6 @@
 // REQUIRES: objc_interop
 
+import Foundation
 import ConstRefParameter
 
 func testFunction() {
@@ -17,6 +18,12 @@ func testFunction() {
 
     objc.consumeOptions(a)
     cxx.consumeOptions(consuming: a)
+}
+
+// Objective-C++ calls the witness's @objc thunk through the protocol, passing a
+// pointer.
+class OptionsConformer: NSObject, OptionsProtocolObjC {
+    func doProtocolThing(withOptions options: OptionsStruct) -> Float { 0 }
 }
 
 // RUN: %target-swift-ide-test -print-module -module-to-print=ConstRefParameter -I %S/Inputs -source-filename=x -enable-experimental-cxx-interop -enable-objc-interop | %FileCheck -check-prefix=CHECK-IDE-TEST %s
@@ -75,3 +82,5 @@ func testFunction() {
 // Objective-C or a C++ method.
 // CHECK: objc_method {{%[0-9]+}} : $OptionsConsumerObjC, #OptionsConsumerObjC.consumeOptions!foreign : {{.*}}, $@convention(objc_method) (@in_cxx OptionsStruct, OptionsConsumerObjC) -> ()
 // CHECK: function_ref @$sSo18OptionsConsumerCxxV07consumeA09consumingySo0A6StructVn_tFTo : $@convention(cxx_method) (@in_cxx OptionsStruct, @inout OptionsConsumerCxx) -> ()
+
+// CHECK-LABEL: sil private [thunk] [ossa] @$s4main16OptionsConformerC15doProtocolThing04withB0SfSo0B6StructV_tFTo : $@convention(objc_method) (@in_guaranteed OptionsStruct, OptionsConformer) -> Float

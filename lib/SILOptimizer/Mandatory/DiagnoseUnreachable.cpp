@@ -689,13 +689,16 @@ static SILInstruction *getAsCallToNoReturn(SILInstruction *I) {
   // These appear in accessors for stored properties with uninhabited
   // type. Since a type containing an uninhabited stored property is
   // itself uninhabited, we treat these identically to fatalError(), etc.
+  auto *F = I->getFunction();
   if (auto *SEI = dyn_cast<StructExtractInst>(I)) {
-    if (SEI->getType().getASTType()->isUninhabited())
+    if (SEI->getType().getASTType()->isUninhabited(
+            F->getModule().getSwiftModule(), F->getResilienceExpansion()))
       return SEI;
   }
 
   if (auto *SEAI = dyn_cast<StructElementAddrInst>(I)) {
-    if (SEAI->getType().getASTType()->isUninhabited())
+    if (SEAI->getType().getASTType()->isUninhabited(
+            F->getModule().getSwiftModule(), F->getResilienceExpansion()))
       return SEAI;
   }
 

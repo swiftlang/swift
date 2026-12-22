@@ -1,6 +1,7 @@
-// RUN: %target-typecheck-verify-swift -enable-experimental-feature Extern -enable-experimental-feature AddressableParameters -enable-experimental-feature NoImplicitCopy -enable-experimental-feature StrictMemorySafety -enable-experimental-feature Lifetimes -import-bridging-header %S/Inputs/attr_abi.h -parse-as-library -debugger-support
+// RUN: %target-typecheck-verify-swift -enable-experimental-feature Extern -enable-experimental-feature AddressableParameters -enable-experimental-feature NoImplicitCopy -enable-experimental-feature StrictMemorySafety -enable-experimental-feature Lifetimes -enable-experimental-feature CoroutineAccessors -import-bridging-header %S/Inputs/attr_abi.h -parse-as-library -debugger-support
 
 // REQUIRES: swift_feature_AddressableParameters
+// REQUIRES: swift_feature_CoroutineAccessors
 // REQUIRES: swift_feature_Extern
 // REQUIRES: swift_feature_Lifetimes
 // REQUIRES: swift_feature_NoImplicitCopy
@@ -1187,16 +1188,19 @@ func preconcurrency2() {}
 @abi(func preconcurrency3())
 @preconcurrency func preconcurrency3() {}
 
-// @_preInverseGenerics -- allowed to vary
+// @_preInverseGenerics -- allowed to vary, but only affects the ABI decl
 struct PreInverseGenerics<T: ~Copyable> {
   @abi(@_preInverseGenerics func fn1(_: consuming T))
-  @_preInverseGenerics func fn1(_: consuming T) {}
+  @_preInverseGenerics func fn1(_: consuming T) {} // expected-warning {{'@_preInverseGenerics' has no effect on a declaration with '@abi'; remove it}} {{3-24=}} {{documentation-file=unused-attribute-outside-abi}}
 
   @abi(@_preInverseGenerics func fn2(_: consuming T))
   func fn2(_: consuming T) {}
 
   @abi(func fn3(_: consuming T))
-  @_preInverseGenerics func fn3(_: consuming T) {}
+  @_preInverseGenerics func fn3(_: consuming T) {} // expected-warning {{'@_preInverseGenerics' has no effect on a declaration with '@abi'; move it into '@abi'}} {{3-24=}} {{-1:8-8=@_preInverseGenerics }} {{documentation-file=unused-attribute-outside-abi}}
+
+  @abi(var var1: Int)
+  @_preInverseGenerics var var1: Int { 0 } // expected-warning {{'@_preInverseGenerics' has no effect on a declaration with '@abi'; move it into '@abi'}} {{3-24=}} {{-1:8-8=@_preInverseGenerics }} {{documentation-file=unused-attribute-outside-abi}}
 }
 
 // 'nonisolated', 'isolated' arguments, global actors -- allowed to vary
@@ -2307,3 +2311,30 @@ func originallyAnySendable() -> sending Any { fatalError() }
 
 @abi(nonisolated func explicitIsolationChanged() -> @Sendable () -> Void)
 @MainActor func explicitIsolationChanged() -> sending () -> Void { fatalError() }
+
+struct NonGetSetAccessors {
+  var storage = 0
+
+  @abi(var yielding: Int)
+  var yielding2: Int {
+    yielding borrow { yield storage }
+    yielding mutate { yield &storage }
+  }
+
+  @abi(var borrowMutate: Int)
+  var borrowMutate2: Int {
+    borrow { return storage }
+    mutate { return &storage }
+  }
+
+  @abi(var didSet: Int)
+  var didSet2: Int = 0 {
+    didSet {}
+  }
+
+  @abi(subscript(modify _: Int) -> Int)
+  subscript(modify2 _: Int) -> Int {
+    get { storage }
+    _modify { yield &storage }
+  }
+}

@@ -1,4 +1,4 @@
-// RUN: %target-typecheck-verify-swift -target %target-swift-5.9-abi-triple
+// RUN: %target-typecheck-verify-swift -target %target-swift-5.9-abi-triple -verify-ignore-unrelated
 
 // Parsing an UnresolvedSpecializeExpr containing a PackExpansionType
 struct G<each T> {}
@@ -150,4 +150,15 @@ do {
   }
 
   for x: (Int, String) in S() { let _: (Int, String) = x }
+}
+
+// rdar://192107612 - failed to produce a diagnostic with an invalid member reference
+do {
+  struct S<each T> {
+    var x: (repeat each T)
+  }
+
+  func f<each T>(_ t: repeat (each T).Type) -> S<repeat each T>? { nil }
+
+  let _ = f(Int.self)?.x.bitWidth // expected-error {{value of type 'Int' has no member 'bitWidth'}}
 }

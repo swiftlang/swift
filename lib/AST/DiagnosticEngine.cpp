@@ -179,13 +179,35 @@ DiagnosticState::DiagnosticState() {
   compilerIgnoredDiagnostics.resize(NumDiagIDs);
 }
 
+template <typename ValueType, typename ApplyFn>
+void DiagnosticState::setWarningGroupRules(
+    ArrayRef<WarningGroupRule<ValueType>> rules,
+    ApplyFn apply) {
+  for (const auto &rule : rules) {
+    if (rule.hasGroup()) {
+      getDiagGroupInfoByID(rule.getGroup()).traverseDepthFirst(
+          [&](const DiagGroupInfo &group) { apply(group, rule); });
+    } else {
+      // A global rule applies to all groups.
+      for (const auto &groupInfo : diagnosticGroupsInfo)
+        apply(groupInfo, rule);
+    }
+  }
+}
+
+void DiagnosticState::setWarningGroupAuditRules(
+    ArrayRef<WarningGroupAuditRule> rules) {
+  setWarningGroupRules(rules, [&](auto group, auto rule) {
+    addWarningGroupAudit(group.id, rule.getValue());
+  });
+}
+
 bool DiagnosticState::isIgnoredDiagnosticGroupTree(DiagGroupID id) const {
   bool anyEnabled = false;
   getDiagGroupInfoByID(id).traverseDepthFirst([&](auto group) {
     anyEnabled |=
-        !warningGroupBehaviorMap.contains(group.id) ||
-        warningGroupBehaviorMap.find(group.id)->second.getBehavior() !=
-            WarningGroupBehavior::Ignored;
+        warningGroupBehaviorMap.getValue(group.id) !=
+        WarningGroupBehavior::Ignored;
   });
   return !anyEnabled;
 }
@@ -373,7 +395,7 @@ SourceLoc DiagnosticEngine::getBestAddImportFixItLoc(SourceFile *SF) const {
   for (auto item : SF->getTopLevelItems()) {
     // If we found an import declaration, we want to insert after it.
     if (auto importDecl =
-            dyn_cast_or_null<ImportDecl>(item.dyn_cast<Decl *>())) {
+            dyn_cast_or_null<ImportDecl>(dyn_cast<Decl *>(item))) {
       SourceLoc loc = importDecl->getEndLoc();
       if (loc.isValid()) {
         bestLoc = Lexer::getLocForEndOfLine(SM, loc);
@@ -390,7 +412,7 @@ SourceLoc DiagnosticEngine::getBestAddImportFixItLoc(SourceFile *SF) const {
     // For any other item, we want to insert before it, including the
     // attributes of a declaration.
     SourceLoc loc = item.getStartLoc();
-    if (auto *D = item.dyn_cast<Decl *>())
+    if (auto *D = dyn_cast<Decl *>(item))
       loc = D->getSourceRangeIncludingAttrs().Start;
     if (loc.isValid()) {
       bestLoc = Lexer::getLocForStartOfLine(SM, loc);
@@ -641,26 +663,18 @@ bool DiagnosticEngine::isDiagnosticGroupEnabled(SourceFile *sf, DiagGroupID grou
 }
 
 void DiagnosticState::setWarningGroupControlRules(
-    const llvm::SmallVector<WarningGroupBehaviorRule, 4> &rules) {
-  for (const auto &rule : rules) {
-    if (rule.hasGroup()) {
-      getDiagGroupInfoByID(rule.getGroup()).traverseDepthFirst([&](auto group) {
-        addWarningGroupControl(group.id, rule.getBehavior());
-      });
-    } else {
-      // A global override for all groups of `-warnings-as-errors` or
-      // `-no-warnings-as-errors`.
-      for (const auto &groupInfo : diagnosticGroupsInfo) {
-        // Does not apply to warnings which are default ignored
-        if (warningGroupBehaviorMap.contains(groupInfo.id) &&
-            warningGroupBehaviorMap.find(groupInfo.id)->second.getBehavior() ==
-                WarningGroupBehavior::Ignored)
-          continue;
+    ArrayRef<WarningGroupBehaviorRule> rules) {
+  setWarningGroupRules(rules, [&](auto group, auto rule) {
+    // A global override for all groups of `-warnings-as-errors` or
+    // `-no-warnings-as-errors` does not apply to warnings which are default
+    // ignored. Rules targeting a specific group always apply.
+    if (!rule.hasGroup() &&
+        warningGroupBehaviorMap.getValue(group.id) ==
+            WarningGroupBehavior::Ignored)
+      return;
 
-        addWarningGroupControl(groupInfo.id, rule.getBehavior());
-      }
-    }
-  }
+    addWarningGroupControl(group.id, rule.getValue());
+  });
 }
 
 /// Skip forward to one of the given delimiters.
@@ -741,9 +755,10 @@ static bool isInterestingTypealias(Type type) {
   if (type->isVoid())
     return false;
 
-  // The 'Swift.AnyObject' typealias is not 'interesting'.
-  if (aliasDecl->getName() ==
-        aliasDecl->getASTContext().getIdentifier("AnyObject") &&
+  // The 'Swift.AnyObject' and 'Swift.AnyReference' typealiases are not
+  // 'interesting'.
+  auto aliasDeclName = aliasDecl->getName();
+  if ((aliasDeclName.is("AnyObject") || aliasDeclName.is("_AnyReference")) &&
       (aliasDecl->getParentModule()->isStdlibModule() ||
        aliasDecl->getParentModule()->isBuiltinModule())) {
     return false;
@@ -1361,9 +1376,9 @@ DiagnosticState::determineUserControlledWarningBehavior(
   // Compute a behavior relying strictly on command-line provided
   // `warningGroupBehaviorMap`.
   std::optional<DiagnosticBehavior> userControlledBehavior;
-  if (warningGroupBehaviorMap.contains(diag.getGroupID())) {
-    switch (
-        warningGroupBehaviorMap.find(diag.getGroupID())->second.getBehavior()) {
+  if (auto groupBehavior =
+          warningGroupBehaviorMap.getValue(diag.getGroupID())) {
+    switch (*groupBehavior) {
     case WarningGroupBehavior::AsWarning:
       userControlledBehavior = DiagnosticBehavior::Warning;
       break;
@@ -1642,7 +1657,7 @@ getGeneratedSourceInfoMacroName(const GeneratedSourceInfo &info) {
       }
 
       if (auto expansionExpr = dyn_cast_or_null<MacroExpansionExpr>(
-              expansionNode.dyn_cast<Expr *>())) {
+              dyn_cast<Expr *>(expansionNode))) {
         return expansionExpr->getMacroName().getFullName();
       }
 
@@ -1694,7 +1709,7 @@ DiagnosticEngine::getGeneratedSourceBufferNotes(SourceLoc loc) {
       // is attached to.
       CustomAttr *attachedAttr = generatedInfo->attachedMacroCustomAttr;
       Decl *attachedDecl =
-          attachedAttr ? expansionNode.dyn_cast<Decl *>() : nullptr;
+          attachedAttr ? dyn_cast<Decl *>(expansionNode) : nullptr;
       SourceRange origRange = attachedDecl
                                   ? attachedDecl->getSourceRangeIncludingAttrs()
                                   : expansionNode.getSourceRange();

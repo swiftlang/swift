@@ -1,3 +1,23 @@
+module Addressable {
+  header "addressable.h"
+  requires cplusplus
+}
+
+module CImplementation {
+  header "c-implementation.h"
+  requires cplusplus
+}
+
+module CellSelf {
+  header "cell-self.h"
+  requires cplusplus
+}
+
+module Cells {
+  header "cells.h"
+  requires cplusplus
+}
+
 module ForeignReference {
   header "foreign-reference.h"
   requires cplusplus

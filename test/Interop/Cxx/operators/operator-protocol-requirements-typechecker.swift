@@ -30,3 +30,14 @@ extension ClassWithSuccessorAvailable : HasSucc {}
 extension ClassWithSuccessorUnavailable : HasPointee {} // expected-error {{does not conform to protocol}}
 extension ClassWithSuccessorUnavailable : HasSucc {} // expected-error {{does not conform to protocol}}
                                                      // expected-error@-1 {{unavailable instance method}}
+
+// A Swift operator with the same signature as the one synthesized from a C++
+// member operator shadows it, even though the C++ `const T &` parameter is
+// addressable, so neither the conformance nor the call is ambiguous.
+extension ClassWithOperatorEqualsParamUnnamed : @retroactive Equatable {
+  public static func ==(lhs: Self, rhs: Self) -> Bool { true }
+}
+func compare(_ a: ClassWithOperatorEqualsParamUnnamed,
+             _ b: ClassWithOperatorEqualsParamUnnamed) -> Bool {
+  a == b
+}

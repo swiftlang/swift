@@ -154,6 +154,7 @@ bool UsePrespecialized::replaceByPrespecialized(SILFunction &F) {
       break;
     case ApplySiteKind::TryApplyInst:
     case ApplySiteKind::BeginApplyInst:
+    case ApplySiteKind::TryBeginApplyInst:
       break;
     }
     recursivelyDeleteTriviallyDeadInstructions(AI.getInstruction(), true);

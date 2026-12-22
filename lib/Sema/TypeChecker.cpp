@@ -214,7 +214,7 @@ BindExtensionsRequest::evaluate(Evaluator &evaluator, ModuleDecl *M) const {
     };
 
     for (auto item : SF->getTopLevelItems()) {
-      if (auto D = item.dyn_cast<Decl *>())
+      if (auto D = dyn_cast<Decl *>(item))
         visitTopLevelDecl(D);
     }
 
@@ -341,6 +341,7 @@ TypeCheckPrimaryFileRequest::evaluate(Evaluator &eval, SourceFile *SF) const {
     diagnoseUnnecessaryPreconcurrencyImports(*SF);
   diagnoseUnnecessaryPublicImports(*SF);
   diagnoseMissingImports(*SF);
+  diagnoseUnusableForeignTypes(Ctx);
 
   // Check to see if there are any inconsistent imports.
   // Whole-module @_implementationOnly imports.

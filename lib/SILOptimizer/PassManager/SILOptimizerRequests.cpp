@@ -64,8 +64,10 @@ swift::extractNearestSourceLoc(const SILPipelineExecutionDescriptor &desc) {
 std::unique_ptr<SILModule>
 LoweredSILRequest::evaluate(Evaluator &evaluator,
                             ASTLoweringDescriptor desc) const {
+  // No optimization record is written for the SIL lowered by request: the
+  // record has to stay open until the end of code generation, which is not
+  // part of this request.
   auto silMod = evaluateOrFatal(evaluator, ASTLoweringRequest{desc});
-  silMod->installSILRemarkStreamer();
   silMod->setSerializeSILAction([]() {});
 
   runSILDiagnosticPasses(*silMod);

@@ -450,6 +450,11 @@ def fine_grained_timers: Flag<["-"], "fine-grained-timers">,
 def trace_stats_events: Flag<["-"], "trace-stats-events">,
   Flags<[FrontendOption, HelpHidden]>,
   HelpText<"Trace changes to stats in -stats-output-dir">;
+def incremental_build_stats: Flag<["-"], "incremental-build-stats">,
+  Flags<[FrontendOption, HelpHidden, DoesNotAffectIncrementalBuild,
+         CacheInvariant]>,
+  HelpText<"Collect only the statistics that measure incremental build "
+           "performance in -stats-output-dir">;
 def experimental_skip_non_inlinable_function_bodies:
   Flag<["-"], "experimental-skip-non-inlinable-function-bodies">,
   Flags<[FrontendOption, HelpHidden]>,
@@ -533,17 +538,20 @@ def emit_tbd_path_EQ : Joined<["-"], "emit-tbd-path=">,
 def embed_tbd_for_module : Separate<["-"], "embed-tbd-for-module">,
   Flags<[FrontendOption]>,
   HelpText<"Embed symbols from the module in the emitted tbd file">;
+def previous_module_installname_map_file
+  : Separate<["-"], "previous-module-installname-map-file">,
+    Flags<[FrontendOption, NoInteractiveOption, HelpHidden, ArgumentIsPath]>,
+    MetaVarName<"<path>">,
+    HelpText<"Path to a Json file indicating module name to installname map for @_originallyDefinedIn">;
 
 def serialize_diagnostics : Flag<["-"], "serialize-diagnostics">,
   Flags<[FrontendOption, NoInteractiveOption, SupplementaryOutput, CacheInvariant]>,
   HelpText<"Serialize diagnostics in a binary format">;
-def serialize_diagnostics_EQ
-    : Joined<["-"], "serialize-diagnostics=">,
+def serialize_diagnostics_sarif
+    : Flag<["-"], "serialize-diagnostics-sarif">,
       Flags<[FrontendOption, NoInteractiveOption, SupplementaryOutput,
-             CacheInvariant]>,
-      HelpText<"Serialize diagnostics in a specific format: 'dia', a binary "
-               "format (the default), or 'sarif'">,
-      MetaVarName<"<format>">;
+             CacheInvariant, NewDriverOnlyOption]>,
+      HelpText<"Serialize diagnostics in the SARIF format">;
 def serialize_diagnostics_path : Separate<["-"], "serialize-diagnostics-path">,
   Flags<[FrontendOption, SwiftAPIDigesterOption, NoBatchOption,
          ArgumentIsPath, SupplementaryOutput, CacheInvariant]>,
@@ -553,6 +561,17 @@ def serialize_diagnostics_path_EQ: Joined<["-"], "serialize-diagnostics-path=">,
   Flags<[FrontendOption, SwiftAPIDigesterOption, NoBatchOption,
          ArgumentIsPath, SupplementaryOutput, CacheInvariant]>,
   Alias<serialize_diagnostics_path>;
+def serialize_diagnostics_sarif_path
+    : Separate<["-"], "serialize-diagnostics-sarif-path">,
+      Flags<[FrontendOption, NoBatchOption, ArgumentIsPath, SupplementaryOutput,
+             CacheInvariant, NewDriverOnlyOption]>,
+      HelpText<"Emit a SARIF diagnostics file to <path>">,
+      MetaVarName<"<path>">;
+def serialize_diagnostics_sarif_path_EQ
+    : Joined<["-"], "serialize-diagnostics-sarif-path=">,
+      Flags<[FrontendOption, NoBatchOption, ArgumentIsPath, SupplementaryOutput,
+             CacheInvariant, NewDriverOnlyOption]>,
+      Alias<serialize_diagnostics_sarif_path>;
 def color_diagnostics : Flag<["-"], "color-diagnostics">,
   Flags<[FrontendOption, DoesNotAffectIncrementalBuild]>,
   HelpText<"Print diagnostics in color">;
@@ -646,10 +665,26 @@ def define_disabled_availability_domain : Separate<["-"], "define-disabled-avail
     HelpText<"Defines a custom availability domain that is unavailable at compile time">,
     MetaVarName<"<domain>">;
 
-def define_dynamic_availability_domain : Separate<["-"], "define-dynamic-availability-domain">,
-    Flags<[HelpHidden, FrontendOption, NoInteractiveOption, ModuleInterfaceOptionIgnorable]>,
-    HelpText<"Defines a custom availability domain that can be enabled or disabled at runtime">,
-    MetaVarName<"<domain>">;
+def define_dynamic_availability_domain
+    : Separate<["-"], "define-dynamic-availability-domain">,
+      Flags<[HelpHidden, FrontendOption, NoInteractiveOption,
+             ModuleInterfaceOptionIgnorable]>,
+      HelpText<
+          "Defines a custom availability domain that can be enabled or "
+          "disabled at runtime, "
+          "optionally determined by calling a C function with the signature "
+          "'int predicate(void)'">,
+      MetaVarName<"<domain>[=<predicate>]">;
+
+def define_dynamic_versioned_availability_domain
+    : Separate<["-"], "define-dynamic-versioned-availability-domain">,
+      Flags<[HelpHidden, FrontendOption, NoInteractiveOption,
+             ModuleInterfaceOptionIgnorable]>,
+      HelpText<"Defines a custom availability domain with versions, where the "
+               "version is determined at runtime by calling a C function with "
+               "the signature 'int predicate(unsigned major, unsigned minor, "
+               "unsigned patch)'">,
+      MetaVarName<"<domain>=<predicate>">;
 
 def experimental_package_bypass_resilience : Flag<["-"], "experimental-package-bypass-resilience">,
   Flags<[HelpHidden, FrontendOption]>,
@@ -1018,6 +1053,18 @@ def Wwarning : Separate<["-"], "Wwarning">,
   Flags<[FrontendOption, HelpHidden]>,
   MetaVarName<"<diagnostic_group>">,
   HelpText<"Treat this warning group as warning">;
+
+def Waudit : Separate<["-"], "Waudit">,
+  Group<warning_treating_Group>,
+  Flags<[FrontendOption, HelpHidden]>,
+  MetaVarName<"<diagnostic_group>">,
+  HelpText<"Enable auditing for this warning group">;
+
+def Wno_audit : Separate<["-"], "Wno-audit">,
+  Group<warning_treating_Group>,
+  Flags<[FrontendOption, HelpHidden]>,
+  MetaVarName<"<diagnostic_group>">,
+  HelpText<"Disable auditing for this warning group">;
 
 def suppress_notes : Flag<["-"], "suppress-notes">,
   Flags<[FrontendOption]>,
@@ -1406,12 +1453,14 @@ def disable_migrator_fixits: Flag<["-"], "disable-migrator-fixits">,
   HelpText<"Disable the Migrator phase which automatically applies fix-its">;
 
 def emit_remap_file_path: Separate<["-"], "emit-remap-file-path">,
-  Flags<[FrontendOption, NoDriverOption, NoInteractiveOption, DoesNotAffectIncrementalBuild]>,
+  Flags<[FrontendOption, NoDriverOption, NoInteractiveOption,
+         DoesNotAffectIncrementalBuild, ArgumentIsPath]>,
   HelpText<"Emit the replacement map describing Swift Migrator changes to <path>">,
   MetaVarName<"<path>">;
 
 def emit_migrated_file_path: Separate<["-"], "emit-migrated-file-path">,
-  Flags<[FrontendOption, NoDriverOption, NoInteractiveOption, DoesNotAffectIncrementalBuild]>,
+  Flags<[FrontendOption, NoDriverOption, NoInteractiveOption,
+         DoesNotAffectIncrementalBuild, ArgumentIsPath]>,
   HelpText<"Emit the migrated source file to <path>">,
   MetaVarName<"<path>">;
 
@@ -2324,12 +2373,27 @@ def emit_module_serialize_diagnostics_path:
            "<path>">,
   MetaVarName<"<path>">;
 
+def emit_module_serialize_diagnostics_sarif_path
+    : Separate<["-"], "emit-module-serialize-diagnostics-sarif-path">,
+      Flags<[ArgumentIsPath, SupplementaryOutput, NewDriverOnlyOption]>,
+      HelpText<
+          "Emit a SARIF diagnostics file for the emit-module task to <path>">,
+      MetaVarName<"<path>">;
+
 def dependency_scan_serialize_diagnostics_path:
   Separate<["-"], "dependency-scan-serialize-diagnostics-path">,
   Flags<[ArgumentIsPath, SupplementaryOutput, NewDriverOnlyOption]>,
   HelpText<"Emit a serialized diagnostics file for the dependency scanning task to "
            "<path>">,
   MetaVarName<"<path>">;
+
+def dependency_scan_serialize_diagnostics_sarif_path
+    : Separate<["-"], "dependency-scan-serialize-diagnostics-sarif-path">,
+      Flags<[ArgumentIsPath, SupplementaryOutput, NewDriverOnlyOption]>,
+      HelpText<
+          "Emit a SARIF diagnostics file for the dependency scanning task to "
+          "<path>">,
+      MetaVarName<"<path>">;
 
 def emit_module_dependencies_path:
   Separate<["-"], "emit-module-dependencies-path">,
@@ -2437,11 +2501,11 @@ def write_output_hash_xattr:  Flag<["-"], "write-output-hash-xattr">,
   HelpText<"When caching, write the output file's hash (as determined by the CAS hashing schema) as a file extended attribute.">;
 
 def cas_path: Separate<["-"], "cas-path">,
-  Flags<[FrontendOption, NewDriverOnlyOption, CacheInvariant]>,
+  Flags<[FrontendOption, NewDriverOnlyOption, CacheInvariant, ArgumentIsPath]>,
   HelpText<"Path to CAS">, MetaVarName<"<path>">;
 
 def cas_plugin_path: Separate<["-"], "cas-plugin-path">,
-  Flags<[FrontendOption, NewDriverOnlyOption, CacheInvariant]>,
+  Flags<[FrontendOption, NewDriverOnlyOption, CacheInvariant, ArgumentIsPath]>,
   HelpText<"Path to CAS Plugin">, MetaVarName<"<path>">;
 
 def cas_plugin_option: Separate<["-"], "cas-plugin-option">,
@@ -2453,7 +2517,7 @@ def scanner_cas_fs: Separate<["-"], "scanner-cas-fs">,
   HelpText<"Configure the filesystem to read from the provided CAS tree during dep-scanning">;
 
 def cas_fs_escape: Separate<["-"], "cas-fs-escape">,
-  Flags<[FrontendOption, NewDriverOnlyOption, CacheInvariant]>,
+  Flags<[FrontendOption, NewDriverOnlyOption, CacheInvariant, ArgumentIsPath]>,
   HelpText<"Path for using the underlying file system instead of CASFS">, MetaVarName<"<path>">;
 
 def clang_scanner_module_cache_path : Separate<["-"], "clang-scanner-module-cache-path">,
@@ -2474,11 +2538,11 @@ def scanner_prefix_map : Separate<["-"], "scanner-prefix-map">,
 
 def scanner_prefix_map_sdk : Separate<["-"], "scanner-prefix-map-sdk">,
   Flags<[NewDriverOnlyOption]>,
-  HelpText<"Remap paths within SDK reported by dependency scanner">, MetaVarName<"<path>">;
+  HelpText<"Remap paths within SDK reported by dependency scanner">, MetaVarName<"<replacement>">;
 
 def scanner_prefix_map_toolchain : Separate<["-"], "scanner-prefix-map-toolchain">,
   Flags<[NewDriverOnlyOption]>,
-  HelpText<"Remap paths within toolchain directory reported by dependency scanner">, MetaVarName<"<path>">;
+  HelpText<"Remap paths within toolchain directory reported by dependency scanner">, MetaVarName<"<replacement>">;
 
 def cache_replay_prefix_map: MultiArg<["-"], "cache-replay-prefix-map", 2>,
   Flags<[FrontendOption, NoDriverOption, CacheInvariant]>,

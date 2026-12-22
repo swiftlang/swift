@@ -1278,6 +1278,91 @@ bool TypeChecker::checkDistributedFunc(FuncDecl *func) {
   return swift::checkDistributedFunction(func);
 }
 
+bool TypeChecker::checkDistributedMemberIsolation(ValueDecl *decl) {
+  bool isDistributed = decl->getAttrs().hasAttribute<DistributedActorAttr>();
+  bool isDistributedActorStoredProperty = false;
+  if (!isDistributed) {
+    if (auto *var = dyn_cast<VarDecl>(decl)) {
+      auto *nominal = var->getDeclContext()->getSelfNominalTypeDecl();
+      isDistributedActorStoredProperty =
+          nominal && nominal->isDistributedActor() &&
+          !var->isStatic() && !var->isSpecialDistributedActorProperty() &&
+          (var->hasStorage() || var->hasAttachedPropertyWrapper() ||
+           var->getAttrs().hasAttribute<LazyAttr>());
+    }
+  }
+  if (!isDistributed && !isDistributedActorStoredProperty)
+    return false;
+
+  // Isolation inference attaches implicit isolation attributes to the
+  // declaration, so only consider the ones written in source.
+  auto hasExplicitNonisolated = [](const Decl *d) {
+    auto *attr =
+        d->getAttrs().getAttribute<NonisolatedAttr>(/*AllowInvalid=*/true);
+    return attr && !attr->isImplicit();
+  };
+
+  // An explicit 'nonisolated' on a 'distributed func' is diagnosed when
+  // checking the attribute.
+  if (isa<AbstractFunctionDecl>(decl) && hasExplicitNonisolated(decl))
+    return false;
+
+  // A '@concurrent distributed func' is not isolated to the actor, but calls
+  // to it on a potentially remote actor still go through its distributed
+  // thunk.
+  if (decl->getAttrs().hasAttribute<ConcurrentAttr>())
+    return false;
+
+  auto inferred = getInferredActorIsolation(decl);
+  auto isolation = inferred.isolation;
+  switch (isolation) {
+  case ActorIsolation::ActorInstance:
+  case ActorIsolation::Unspecified:
+  case ActorIsolation::Erased:
+    return false;
+
+  case ActorIsolation::GlobalActor: {
+    auto diagID = isDistributedActorStoredProperty
+                      ? diag::distributed_isolated_member_global_actor_isolated
+                      : diag::distributed_member_global_actor_isolated;
+    auto diag = decl->diagnose(diagID, decl, isolation.getGlobalActor());
+    if (auto globalActorAttr = decl->getGlobalActorAttr()) {
+      if (!globalActorAttr->first->isImplicit())
+        diag.fixItRemove(globalActorAttr->first->getRangeWithAt());
+    }
+    break;
+  }
+
+  case ActorIsolation::Nonisolated:
+  case ActorIsolation::NonisolatedUnsafe:
+  case ActorIsolation::NonisolatedConcurrent:
+  case ActorIsolation::NonisolatedNonsending:
+    if (!isDistributed)
+      return false;
+    decl->diagnose(diag::distributed_member_nonisolated, decl);
+    break;
+  }
+
+  // Isolation inherited from an attribute on the enclosing extension is not
+  // recorded as inferred, so point at the extension's attribute instead.
+  if (inferred.source.isInferred()) {
+    decl->diagnose(diag::actor_isolation_source, isolation, inferred.source);
+  } else if (auto *ext = dyn_cast<ExtensionDecl>(decl->getDeclContext())) {
+    SourceLoc extAttrLoc;
+    if (isolation.isGlobalActor()) {
+      auto ownAttr = decl->getGlobalActorAttr();
+      if (!ownAttr || ownAttr->first->isImplicit())
+        if (auto extAttr = ext->getGlobalActorAttr())
+          extAttrLoc = extAttr->first->getLocation();
+    }
+    if (extAttrLoc.isValid())
+      decl->getASTContext().Diags.diagnose(
+          extAttrLoc, diag::distributed_member_isolation_from_extension);
+  }
+
+  return true;
+}
+
 ConstructorDecl*
 GetDistributedRemoteCallTargetInitFunctionRequest::evaluate(
     Evaluator &evaluator,

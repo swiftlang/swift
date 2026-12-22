@@ -74,6 +74,7 @@ extension S {
 // CHECK-NEXT:   [[BORROWED_FN:%.*]] = begin_borrow [[FN]]
 // CHECK-NEXT:   [[FN_ISOLATION:%.*]] = function_extract_isolation [[BORROWED_FN]]
 // CHECK-NEXT:   hop_to_executor [[FN_ISOLATION]]
+// CHECK-NEXT:   end_borrow [[BORROWED_FN]]
 // CHECK-NEXT:   [[BORROWED_FN:%.*]] = begin_borrow [[FN]]
 // CHECK-NEXT:   apply [[BORROWED_FN]]()
 // CHECK: hop_to_executor [[GENERIC_EXEC]]
@@ -90,6 +91,7 @@ func testWithDynamicIsolation(fn: @isolated(any) () -> Void) async {
 // CHECK-NEXT:   [[BORROWED_FN:%.*]] = begin_borrow [[FN]]
 // CHECK-NEXT:   [[FN_ISOLATION:%.*]] = function_extract_isolation [[BORROWED_FN]]
 // CHECK-NEXT:   hop_to_executor [[FN_ISOLATION]]
+// CHECK-NEXT:   end_borrow [[BORROWED_FN]]
 // CHECK-NEXT:   [[BORROWED_FN:%.*]] = begin_borrow [[FN]]
 // CHECK-NEXT:   apply [[BORROWED_FN]]()
 // CHECK: hop_to_executor [[ISOLATION]]

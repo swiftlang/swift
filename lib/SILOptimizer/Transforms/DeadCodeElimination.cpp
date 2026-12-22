@@ -440,6 +440,9 @@ void DCE::markTerminatorArgsLive(SILBasicBlock *Pred,
     assert(ArgIndex == 0 && "Expect a single argument!");
     break;
   }
+
+  case TermKind::TryBeginApplyInst:
+    break;
   }
 }
 
@@ -519,6 +522,17 @@ void DCE::propagateLiveness(SILInstruction *I) {
   case TermKind::YieldInst:
     for (auto &O : I->getAllOperands())
       markValueLive(O.get());
+    return;
+
+  case TermKind::TryBeginApplyInst:
+    for (auto &O : I->getAllOperands())
+      markValueLive(O.get());
+    for (auto *arg : cast<TryBeginApplyInst>(I)->getNormalBB()->getArguments()) {
+      for (auto *depInst : ReverseDependencies.lookup(arg)) {
+        markInstructionLive(depInst);
+      }
+      markReborrowBlocksLive(arg);
+    }
     return;
   }
   llvm_unreachable("corrupt instruction!");

@@ -603,11 +603,16 @@ void MemoryLifetimeVerifier::initDataflowInBlock(SILBasicBlock *block,
       case SILInstructionKind::AbortApplyInst: {
         auto *BAI = [&]() {
           if (auto *EAI = dyn_cast<EndApplyInst>(&I)) {
-            return EAI->getBeginApply();
+            // MemoryLocations does not track the yields of try_begin_apply.
+            return dyn_cast<BeginApplyInst>(
+                EAI->getBeginApply().getInstruction());
           }
           auto *AAI = dyn_cast<AbortApplyInst>(&I);
           return AAI->getBeginApply();
         }();
+        if (!BAI) {
+          break;
+        }
         auto yieldedValues = BAI->getYieldedValues();
         for (auto index : indices(yieldedValues)) {
           auto fnType = BAI->getSubstCalleeType();
@@ -983,11 +988,16 @@ void MemoryLifetimeVerifier::checkBlock(SILBasicBlock *block, Bits &bits) {
       case SILInstructionKind::AbortApplyInst: {
         auto *BAI = [&]() {
           if (auto *EAI = dyn_cast<EndApplyInst>(&I)) {
-            return EAI->getBeginApply();
+            // MemoryLocations does not track the yields of try_begin_apply.
+            return dyn_cast<BeginApplyInst>(
+                EAI->getBeginApply().getInstruction());
           }
           auto *AAI = dyn_cast<AbortApplyInst>(&I);
           return AAI->getBeginApply();
         }();
+        if (!BAI) {
+          break;
+        }
         auto yieldedValues = BAI->getYieldedValues();
         for (auto index : indices(yieldedValues)) {
           auto fnType = BAI->getSubstCalleeType();

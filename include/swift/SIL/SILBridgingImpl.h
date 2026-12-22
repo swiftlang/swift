@@ -277,6 +277,11 @@ SwiftInt SILFunctionType_getNumPackResults(BridgedCanType funcTy) {
     ->getNumPackResults();
 }
 
+SwiftInt SILFunctionType_getNumDirectFormalResults(BridgedCanType funcTy) {
+  return funcTy.unbridged()->castTo<swift::SILFunctionType>()
+    ->getNumDirectFormalResults();
+}
+
 OptionalBridgedResultInfo SILFunctionType_getErrorResult(BridgedCanType funcTy) {
   auto fnTy = funcTy.unbridged()->castTo<swift::SILFunctionType>();
   auto resultInfo = fnTy->getOptionalErrorResult();
@@ -883,7 +888,7 @@ BridgedLocation BridgedLocation::getArtificialUnreachableLocation() {
 //===----------------------------------------------------------------------===//
 
 OptionalBridgedDebugScope BridgedDebugScope::getParentScope() const {
-  return {scope->Parent.dyn_cast<const swift::SILDebugScope *>()};
+  return {llvm::dyn_cast<const swift::SILDebugScope *>(scope->Parent)};
 }
 OptionalBridgedDebugScope BridgedDebugScope::getInlinedCallSite() const {
   return {scope->InlinedCallSite};
@@ -1250,8 +1255,8 @@ bool BridgedFunction::isResilientNominalDecl(BridgedDeclObj decl) const {
                                                            getFunction()->getResilienceExpansion());
 }
 
-bool BridgedFunction::isEffectivelyExhaustiveEnumDecl(BridgedDeclObj decl) const {
-  return decl.getAs<swift::EnumDecl>()->isEffectivelyExhaustive(
+bool BridgedFunction::isStructurallyUninhabitedType(BridgedASTType type) const {
+  return type.unbridged()->isStructurallyUninhabited(
       getFunction()->getModule().getSwiftModule(),
       getFunction()->getResilienceExpansion());
 }
@@ -1446,6 +1451,10 @@ bool BridgedInstruction::maySuspend() const {
 
 bool BridgedInstruction::isAllocatingStack() const {
   return unbridged()->isAllocatingStack();
+}
+
+bool BridgedInstruction::isDeallocatingStack() const {
+  return unbridged()->isDeallocatingStack();
 }
 
 bool BridgedInstruction::shouldBeForwarding() const {
@@ -1882,15 +1891,6 @@ bool BridgedInstruction::PartialApplyInst_hasUnknownResultIsolation() const {
          swift::SILFunctionTypeIsolation::forUnknown();
 }
 
-OptionalBridgedInstruction
-BridgedInstruction::PartialApplyInst_getNonEscapingClosureConversion() const {
-  auto *cvt =
-      swift::getNonEscapingClosureConversion(getAs<swift::PartialApplyInst>());
-  if (!cvt)
-    return {nullptr};
-  return {cvt->asSILNode()};
-}
-
 bool BridgedInstruction::PartialApplyInst_isStackAllocationNested() const {
   return getAs<swift::PartialApplyInst>()->isStackAllocationNested();
 }
@@ -1967,6 +1967,10 @@ bool BridgedInstruction::BeginApplyInst_isCalleeAllocated() const {
 
 SwiftInt BridgedInstruction::TryApplyInst_numArguments() const {
   return getAs<swift::TryApplyInst>()->getNumArguments();
+}
+
+SwiftInt BridgedInstruction::TryBeginApplyInst_numArguments() const {
+  return getAs<swift::TryBeginApplyInst>()->getNumArguments();
 }
 
 BridgedArgumentConvention BridgedInstruction::YieldInst_getConvention(BridgedOperand forOperand) const {
@@ -2120,6 +2124,24 @@ bool BridgedInstruction::TupleAddrConstructorInst_isInitializationOfDest() const
 
 void BridgedInstruction::TupleAddrConstructorInst_setIsInitializationOfDest(bool isInitializationOfDest) const {
   getAs<swift::TupleAddrConstructorInst>()->setIsInitializationOfDest(
+      isInitializationOfDest ? swift::IsInitialization : swift::IsNotInitialization);
+}
+
+bool BridgedInstruction::StoreWeakInst_isInitializationOfDest() const {
+  return getAs<swift::StoreWeakInst>()->isInitializationOfDest();
+}
+
+void BridgedInstruction::StoreWeakInst_setIsInitializationOfDest(bool isInitializationOfDest) const {
+  getAs<swift::StoreWeakInst>()->setIsInitializationOfDest(
+      isInitializationOfDest ? swift::IsInitialization : swift::IsNotInitialization);
+}
+
+bool BridgedInstruction::StoreUnownedInst_isInitializationOfDest() const {
+  return getAs<swift::StoreUnownedInst>()->isInitializationOfDest();
+}
+
+void BridgedInstruction::StoreUnownedInst_setIsInitializationOfDest(bool isInitializationOfDest) const {
+  getAs<swift::StoreUnownedInst>()->setIsInitializationOfDest(
       isInitializationOfDest ? swift::IsInitialization : swift::IsNotInitialization);
 }
 
@@ -2461,6 +2483,21 @@ void BridgedSILDebugVariable::clearType() {
 
 void BridgedSILDebugVariable::clearDIExpr() {
   reinterpret_cast<swift::SILDebugVariable *>(&storage)->DIExpr = {};
+}
+
+/// Strip values from the debug variable which are not used for equality: its type and deref.
+inline swift::SILDebugVariable getVariableIdentity(swift::SILDebugVariable var) {
+  var.Type = {};
+  var.DIExpr = var.DIExpr.getFragmentPart();
+  return var;
+}
+
+bool BridgedSILDebugVariable::isSameVariable(const BridgedSILDebugVariable &other) const {
+  return getVariableIdentity(unbridge()) == getVariableIdentity(other.unbridge());
+}
+
+SwiftInt BridgedSILDebugVariable::getVariableHash() const {
+  return (SwiftInt)hash_value(getVariableIdentity(unbridge()));
 }
 
 OptionalBridgedDeclObj BridgedInstruction::DebugValue_getDecl() const {
@@ -2996,7 +3033,7 @@ BridgedInstruction BridgedBuilder::createAllocStack(BridgedType type,
       regularLoc(), type.unbridged(), debugVar.unbridge(),
       swift::HasDynamicLifetime_t(hasDynamicLifetime),
       swift::IsLexical_t(isLexical), swift::IsFromVarDecl_t(isFromVarDecl),
-      swift::UsesMoveableValueDebugInfo_t(wasMoved), /*skipVarDeclAssert=*/ true)};
+      swift::UsesMoveableValueDebugInfo_t(wasMoved))};
 }
 
 BridgedInstruction BridgedBuilder::createAllocStack(BridgedType type,
@@ -3008,7 +3045,7 @@ BridgedInstruction BridgedBuilder::createAllocStack(BridgedType type,
       regularLoc(), type.unbridged(), std::nullopt,
       swift::HasDynamicLifetime_t(hasDynamicLifetime),
       swift::IsLexical_t(isLexical), swift::IsFromVarDecl_t(isFromVarDecl),
-      swift::UsesMoveableValueDebugInfo_t(wasMoved), /*skipVarDeclAssert=*/ true)};
+      swift::UsesMoveableValueDebugInfo_t(wasMoved))};
 }
 
 BridgedInstruction BridgedBuilder::createAllocPack(BridgedType type) const {
@@ -3323,6 +3360,24 @@ BridgedInstruction BridgedBuilder::createBeginApply(
       regularLoc(), function.getSILValue(), subMap.unbridged(), args, applyOpts,
       specInfo.data,
       /*isolationCrossing=*/std::nullopt,
+      getBridgedArgLocsFrom(argLocsFrom, (unsigned)args.size()))};
+}
+
+BridgedInstruction BridgedBuilder::createTryBeginApply(
+    BridgedValue function, BridgedSubstitutionMap subMap,
+    BridgedValueArray arguments, BridgedBasicBlock normalBB,
+    BridgedBasicBlock errorBB,
+    BridgedGenericSpecializationInformation specInfo,
+    OptionalBridgedInstruction argLocsFrom) const {
+  llvm::SmallVector<swift::SILValue, 16> argValues;
+  llvm::ArrayRef<swift::SILValue> args = arguments.getValues(argValues);
+  return {unbridged().createTryBeginApply(
+      regularLoc(), function.getSILValue(), subMap.unbridged(), args,
+      normalBB.unbridged(), errorBB.unbridged(), swift::ApplyOptions(),
+      specInfo.data,
+      /*isolationCrossing=*/std::nullopt,
+      /*normalCount=*/swift::ProfileCounter(),
+      /*errorCount=*/swift::ProfileCounter(),
       getBridgedArgLocsFrom(argLocsFrom, (unsigned)args.size()))};
 }
 

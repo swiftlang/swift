@@ -2,7 +2,7 @@
 // RUN: %empty-directory(%t)
 // RUN: %build-clang-importer-objc-overlays
 
-// RUN: %target-swift-emit-silgen-ossa(mock-sdk: %clang-importer-sdk-nosource -I %t) -o /dev/null -enable-sil-opaque-values -Xllvm -sil-print-types -module-name objc_error %s
+// RUN: %target-swift-emit-silgen-ossa(mock-sdk: %clang-importer-sdk-nosource -I %t) -enable-sil-opaque-values -Xllvm -sil-print-types -module-name objc_error %s | %FileCheck %s --check-prefix=CHECK-OV
 // RUN: %target-swift-emit-silgen(mock-sdk: %clang-importer-sdk-nosource -I %t) -Xllvm -sil-print-types -module-name objc_error -verify %s | %FileCheck %s
 
 // REQUIRES: objc_interop
@@ -172,6 +172,20 @@ extension Error {
     // CHECK: [[CONTINUATION]]([[ERROR_ARG:%[0-9]+]] : @owned $any Error):
 		return self as NSError
 	}
+}
+
+protocol RefinedError: Error {}
+
+// CHECK-OV-LABEL: sil {{.*}} @$s10objc_error17eraseRefinedError{{[_0-9a-zA-Z]*}}F :
+// CHECK-OV:         [[OPENED:%[0-9]+]] = open_existential_value {{.*}} to $@opened({{.*}}, any RefinedError) Self
+// CHECK-OV:         [[COPY:%[0-9]+]] = copy_value [[OPENED]] : $@opened({{.*}}, any RefinedError) Self
+// CHECK-OV:         [[ARG:%[0-9]+]] = copy_value [[COPY]] : $@opened({{.*}}, any RefinedError) Self
+// CHECK-OV-NOT:     alloc_stack $@opened
+// CHECK-OV:         [[GET_EMBEDDED_FN:%[0-9]+]] = function_ref @$ss24_getErrorEmbeddedNSErroryyXlSgxs0B0RzlF
+// CHECK-OV:         apply [[GET_EMBEDDED_FN]]<@opened({{.*}}, any RefinedError) Self>([[ARG]])
+// CHECK-OV-LABEL: } // end sil function '$s10objc_error17eraseRefinedError{{[_0-9a-zA-Z]*}}F'
+func eraseRefinedError(_ error: any RefinedError) -> any Error {
+  return error
 }
 
 class Gizmoid : NSObject {

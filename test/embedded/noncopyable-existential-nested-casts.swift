@@ -1,10 +1,9 @@
-// RUN: %target-run-simple-swift(-enable-experimental-feature Embedded -enable-experimental-feature NoncopyableCasting -parse-as-library -wmo %target-embedded-posix-shim) | %FileCheck %s
-// RUN: %target-run-simple-swift(-enable-experimental-feature Embedded -enable-experimental-feature NoncopyableCasting -parse-as-library -wmo %target-embedded-posix-shim -O) | %FileCheck %s
+// RUN: %target-run-simple-swift(-enable-experimental-feature Embedded -parse-as-library -wmo %target-embedded-posix-shim) | %FileCheck %s
+// RUN: %target-run-simple-swift(-enable-experimental-feature Embedded -parse-as-library -wmo %target-embedded-posix-shim -O) | %FileCheck %s
 
 // REQUIRES: executable_test
 // REQUIRES: optimized_stdlib
 // REQUIRES: swift_feature_Embedded
-// REQUIRES: swift_feature_NoncopyableCasting
 
 // A take out of an existential whose payload is itself an existential, or an
 // Optional of one, possibly boxed at each level. The runtime moves the

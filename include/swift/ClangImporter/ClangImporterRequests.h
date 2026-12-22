@@ -460,7 +460,7 @@ public:
 
   bool isCached() const { return true; }
 
-  SourceLoc getNearestLoc() const { return SourceLoc(); };
+  SourceLoc getNearestLoc() const { return SourceLoc(); }
 
 private:
   friend SimpleRequest;
@@ -518,7 +518,7 @@ public:
   using SimpleRequest::SimpleRequest;
 
   // Source location
-  SourceLoc getNearestLoc() const { return SourceLoc(); };
+  SourceLoc getNearestLoc() const { return SourceLoc(); }
 
 private:
   friend SimpleRequest;
@@ -537,7 +537,7 @@ public:
   using SimpleRequest::SimpleRequest;
 
   // Source location
-  SourceLoc getNearestLoc() const { return SourceLoc(); };
+  SourceLoc getNearestLoc() const { return SourceLoc(); }
 
 private:
   friend SimpleRequest;
@@ -585,6 +585,49 @@ private:
 void simple_display(llvm::raw_ostream &out, EscapabilityLookupDescriptor desc);
 SourceLoc extractNearestSourceLoc(EscapabilityLookupDescriptor desc);
 
+/// Whether a value of a C/C++ type is safe to access concurrently.
+enum class CxxSendability { Sendable, NonSendable, Unknown };
+
+struct CxxSendabilityDescriptor final {
+  const clang::RecordDecl *decl;
+
+  friend llvm::hash_code hash_value(const CxxSendabilityDescriptor &desc) {
+    return llvm::hash_combine(desc.decl);
+  }
+
+  friend bool operator==(const CxxSendabilityDescriptor &lhs,
+                         const CxxSendabilityDescriptor &rhs) {
+    return lhs.decl == rhs.decl;
+  }
+
+  friend bool operator!=(const CxxSendabilityDescriptor &lhs,
+                         const CxxSendabilityDescriptor &rhs) {
+    return !(lhs == rhs);
+  }
+};
+
+/// Computes whether a Clang record is sendable. Like Swift's implicit
+/// Sendable inference for structs, a record is \c Sendable if all of its bases
+/// and stored fields are, and \c NonSendable if any of them is not.
+class ClangTypeSendability
+    : public SimpleRequest<ClangTypeSendability,
+                           CxxSendability(CxxSendabilityDescriptor),
+                           RequestFlags::Cached> {
+public:
+  using SimpleRequest::SimpleRequest;
+
+  bool isCached() const { return true; }
+
+private:
+  friend SimpleRequest;
+
+  CxxSendability evaluate(Evaluator &evaluator,
+                          CxxSendabilityDescriptor desc) const;
+};
+
+void simple_display(llvm::raw_ostream &out, CxxSendabilityDescriptor desc);
+SourceLoc extractNearestSourceLoc(CxxSendabilityDescriptor desc);
+
 // Swift value semantics of C++ types
 // These are usually equivalent, with the exception of references.
 // When a reference type is copied, the pointer’s value is copied rather than
@@ -594,7 +637,6 @@ enum class CxxValueSemanticsKind { Unknown, Copyable, MoveOnly };
 
 struct CxxValueSemanticsDescriptor final {
   const clang::Type *type;
-  ClangImporter::Implementation *importerImpl;
 
   friend llvm::hash_code hash_value(const CxxValueSemanticsDescriptor &desc) {
     return llvm::hash_combine(desc.type);
@@ -667,7 +709,7 @@ public:
   using SimpleRequest::SimpleRequest;
 
   // Source location
-  SourceLoc getNearestLoc() const { return SourceLoc(); };
+  SourceLoc getNearestLoc() const { return SourceLoc(); }
   bool isCached() const;
 
 private:

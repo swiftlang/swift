@@ -260,24 +260,12 @@ public:
     return llvm::hash_value(ident.getAsOpaquePointer());
   }
 
+#endif // #ifdef NOT_COMPILED_WITH_SWIFT_PURE_BRIDGING_MODE
+
   bool operator==(Identifier RHS) const { return Pointer == RHS.Pointer; }
   bool operator!=(Identifier RHS) const { return !(*this==RHS); }
 
   bool operator<(Identifier RHS) const { return Pointer < RHS.Pointer; }
-  
-  static Identifier getEmptyKey() {
-    uintptr_t Val = static_cast<uintptr_t>(-1);
-    Val <<= NumLowBitsAvailable;
-    return Identifier((const char*)Val);
-  }
-
-  static Identifier getTombstoneKey() {
-    uintptr_t Val = static_cast<uintptr_t>(-2);
-    Val <<= NumLowBitsAvailable;
-    return Identifier((const char*)Val);
-  }
-
-#endif // #ifdef NOT_COMPILED_WITH_SWIFT_PURE_BRIDGING_MODE
 
 private:
   bool isOperatorSlow() const;
@@ -579,7 +567,8 @@ public:
   /// such as the 'foo' in 'func foo(x:Int, y:Int)' or the 'bar' in
   /// 'var bar: Int'.
   DeclBaseName getBaseName() const {
-    if (auto compound = BaseNameOrCompound.dyn_cast<CompoundDeclName*>())
+    if (auto compound =
+            dyn_cast_if_present<CompoundDeclName *>(BaseNameOrCompound))
       return compound->BaseName;
 
     return cast<DeclBaseName>(BaseNameOrCompound);
@@ -592,7 +581,8 @@ public:
 
   /// Retrieve the names of the arguments, if there are any.
   ArrayRef<Identifier> getArgumentNames() const {
-    if (auto compound = BaseNameOrCompound.dyn_cast<CompoundDeclName*>())
+    if (auto compound =
+            dyn_cast_if_present<CompoundDeclName *>(BaseNameOrCompound))
       return compound->getArgumentNames();
 
     return { };
@@ -601,7 +591,7 @@ public:
   bool isSpecial() const { return getBaseName().isSpecial(); }
 
   explicit operator bool() const {
-    if (BaseNameOrCompound.dyn_cast<CompoundDeclName*>())
+    if (dyn_cast_if_present<CompoundDeclName *>(BaseNameOrCompound))
       return true;
     return !cast<DeclBaseName>(BaseNameOrCompound).empty();
   }

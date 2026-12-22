@@ -231,6 +231,14 @@ FRONTEND_STATISTIC(ClangImporter, ClangImportDeclRecursionDepth)
 /// Clang types imported.
 FRONTEND_STATISTIC(ClangImporter, ClangImportType)
 
+/// Types checked for whether they expose an unusable foreign type, when some
+/// foreign type is unusable.
+FRONTEND_STATISTIC(ClangImporter, UnusableForeignTypeQueries)
+
+/// Types whose storage was visited to find unusable foreign types, i.e.,
+/// misses in the cache of results.
+FRONTEND_STATISTIC(ClangImporter, UnusableForeignTypeStorageVisits)
+
 /// Reuses of an already-imported Clang macro (macro cache hit).
 FRONTEND_STATISTIC(ClangImporter, ClangImportMacroCacheHit)
 

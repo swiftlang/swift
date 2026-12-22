@@ -272,6 +272,8 @@ public:
 
   std::string mangleNominalType(const NominalTypeDecl *decl);
 
+  std::string mangleForeignReferenceSubclassDestroyFieldsThunk(const ClassDecl *decl);
+
   std::string mangleVTableThunk(const FuncDecl *Base,
                                 const FuncDecl *Derived);
 
@@ -568,8 +570,8 @@ protected:
     BaseEntitySignature(const Decl *decl);
   };
 
-  static InvertibleProtocolSet inversesAllowed(const Decl *decl);
-  static InvertibleProtocolSet inversesAllowedIn(const DeclContext *ctx);
+  InvertibleProtocolSet inversesAllowed(const Decl *decl) const;
+  InvertibleProtocolSet inversesAllowedIn(const DeclContext *ctx) const;
 
   void appendContextOf(const ValueDecl *decl, BaseEntitySignature &base);
   void appendContextualInverses(const GenericTypeDecl *contextDecl,

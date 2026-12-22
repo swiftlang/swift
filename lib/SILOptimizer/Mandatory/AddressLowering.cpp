@@ -145,6 +145,7 @@
 #include "swift/SIL/DebugUtils.h"
 #include "swift/SIL/DynamicCasts.h"
 #include "swift/SIL/MemAccessUtils.h"
+#include "swift/SIL/OwnershipLiveness.h"
 #include "swift/SIL/OwnershipUtils.h"
 #include "swift/SIL/PrettyStackTrace.h"
 #include "swift/SIL/PrunedLiveness.h"
@@ -434,7 +435,11 @@ static bool isStoreCopy(SILValue value) {
     // The store may not be in the coroutine's range. The result would be
     // attempting to access invalid storage.
     SmallVector<SILValue, 4> roots;
-    findGuaranteedReferenceRoots(source, /*lookThroughNestedBorrows=*/true,
+    // Don't look through nested borrows. In particular, don't look through a
+    // borrow accessor's result to its self operand. That operand is a
+    // load_borrow when storage is allocated but an address once the apply is
+    // rewritten, so the roots, and with them the answer, would change.
+    findGuaranteedReferenceRoots(source, /*lookThroughNestedBorrows=*/false,
                                  roots);
     // TODO: Rather than checking whether the store is out of range of any
     // guaranteed root's SSAPrunedLiveness, instead check whether it is out of
@@ -450,7 +455,10 @@ static bool isStoreCopy(SILValue value) {
           if (SILArgument::asPhi(root) && !BorrowedValue(root))
             return true;
 
-          if (isa<BeginApplyInst>(root->getDefiningInstruction())) {
+          // The guaranteed result of an apply is a borrow accessor's result.
+          // Like a begin_apply, its borrow ends before the store.
+          SILInstruction *def = root->getDefiningInstruction();
+          if (isa<BeginApplyInst>(def) || isa<ApplyInst>(def)) {
             return true;
           }
           return isStoreOutOfRange(root);
@@ -2523,6 +2531,8 @@ class CallArgRewriter {
   SILLocation callLoc;
   SILBuilder argBuilder;
 
+  void insertTeardown(function_ref<void(SILBuilder &)> teardown);
+
 public:
   CallArgRewriter(ApplySite apply, AddressLoweringState &pass)
       : pass(pass), apply(apply), callLoc(apply.getLoc()),
@@ -2715,16 +2725,12 @@ void CallArgRewriter::rewriteIndirectArgument(Operand *operand) {
     }
   }
   // Allocate temporary storage for a loadable operand.
-  // The call location may be a VarDecl (e.g. a default-argument generator),
-  // but this buffer is a compiler temporary, not that variable's storage.
-  AllocStackInst *allocInst = argBuilder.createAllocStack(
-      callLoc, argValue->getType(), {}, DoesNotHaveDynamicLifetime,
-      IsNotLexical, IsNotFromVarDecl, DoesNotUseMoveableValueDebugInfo,
-      /* skipVarDeclAssert = */ true);
+  AllocStackInst *allocInst =
+      argBuilder.createAllocStack(callLoc, argValue->getType());
   if (apply.getCaptureConvention(*operand).isOwnedConventionInCaller()) {
     argBuilder.createTrivialStoreOr(apply.getLoc(), argValue, allocInst,
                                     StoreOwnershipQualifier::Init);
-    apply.insertAfterApplication([&](SILBuilder &callBuilder) {
+    insertTeardown([&](SILBuilder &callBuilder) {
       callBuilder.createDeallocStack(callLoc, allocInst);
     });
     operand->set(allocInst);
@@ -2733,7 +2739,7 @@ void CallArgRewriter::rewriteIndirectArgument(Operand *operand) {
     auto *store =
         argBuilder.emitStoreBorrowOperation(callLoc, borrow, allocInst);
     auto *storeBorrow = dyn_cast<StoreBorrowInst>(store);
-    apply.insertAfterApplication([&](SILBuilder &callBuilder) {
+    insertTeardown([&](SILBuilder &callBuilder) {
       if (storeBorrow) {
         callBuilder.emitEndBorrowOperation(callLoc, storeBorrow);
       }
@@ -2748,6 +2754,34 @@ void CallArgRewriter::rewriteIndirectArgument(Operand *operand) {
       operand->set(allocInst);
     }
   }
+}
+
+/// Insert the teardown of a temporary that was made for an argument.
+///
+/// That is normally right after the call. A loadable @guaranteed_address result
+/// is different: it is borrowed in place from the address the call returns, and
+/// that address may point into the temporary. The temporary has to outlive that
+/// borrow, so tear it down after each end of the result's borrow scope instead.
+/// SILGen already ended that scope, and reloadGuaranteedAddressResult keeps
+/// those ends for the borrow it creates.
+void CallArgRewriter::insertTeardown(
+    function_ref<void(SILBuilder &)> teardown) {
+  if (hasLoadableGuaranteedAddressResult(apply, pass.function)) {
+    auto *call = cast<ApplyInst>(apply.getInstruction());
+    SmallVector<EndBorrowInst *, 2> scopeEnds;
+    for (auto *use : call->getUses()) {
+      if (auto *endBorrow = dyn_cast<EndBorrowInst>(use->getUser()))
+        scopeEnds.push_back(endBorrow);
+    }
+    if (!scopeEnds.empty()) {
+      for (auto *endBorrow : scopeEnds) {
+        auto builder = pass.getBuilder(std::next(endBorrow->getIterator()));
+        teardown(builder);
+      }
+      return;
+    }
+  }
+  apply.insertAfterApplication(teardown);
 }
 
 //===----------------------------------------------------------------------===//
@@ -2808,6 +2842,9 @@ protected:
 
       case FullApplySiteKind::TryApplyInst:
         return cast<TryApplyInst>(apply)->getErrorBB()->begin();
+
+      case FullApplySiteKind::TryBeginApplyInst:
+        llvm_unreachable("try_begin_apply is not supported with opaque values");
     }
     llvm_unreachable("covered switch");
   }
@@ -2925,6 +2962,8 @@ void ApplyRewriter::convertApplyWithIndirectResults() {
     // BeginApply does not need to be rewritten. It's argument list is not
     // polluted with indirect results.
     break;
+  case FullApplySiteKind::TryBeginApplyInst:
+    llvm_unreachable("try_begin_apply is not supported with opaque values");
   };
 
   // Replace all results of the original call that remain direct. ApplyRewriter
@@ -3046,7 +3085,8 @@ SILBasicBlock::iterator ApplyRewriter::getResultInsertionPoint() {
     auto *tryApply = cast<TryApplyInst>(apply.getInstruction());
     return tryApply->getNormalBB()->begin();
   }
-  case FullApplySiteKind::BeginApplyInst: {
+  case FullApplySiteKind::BeginApplyInst:
+  case FullApplySiteKind::TryBeginApplyInst: {
     llvm_unreachable("coroutines don't have indirect results");
   }
   }
@@ -3074,12 +3114,7 @@ SILValue ApplyRewriter::materializeIndirectOutputAddress(ApplyOutput kind,
     return storage.storageAddress;
   }
   // Allocate temporary call-site storage for an unused or loadable result.
-  // The call location may be a VarDecl (e.g. a default-argument generator),
-  // but this buffer is a compiler temporary, not that variable's storage.
-  auto *allocInst = argBuilder.createAllocStack(
-      callLoc, argTy, {}, DoesNotHaveDynamicLifetime, IsNotLexical,
-      IsNotFromVarDecl, DoesNotUseMoveableValueDebugInfo,
-      /* skipVarDeclAssert = */ true);
+  auto *allocInst = argBuilder.createAllocStack(callLoc, argTy);
 
   // Instead of using resultBuilder, insert dealloc immediately after the call
   // for stack discipline across loadable indirect results.
@@ -3156,13 +3191,6 @@ void ApplyRewriter::rewriteApply(ArrayRef<SILValue> newCallArgs) {
 /// ending uses.
 static void emitEndBorrows(SILValue value, AddressLoweringState &pass);
 
-/// Emit end_borrows at the lifetime ends of the guaranteed value which
-/// encloses \p enclosingValue.
-static void
-emitEndBorrowsAtEnclosingGuaranteedBoundary(SILValue lifetimeToEnd,
-                                            SILValue enclosingValue,
-                                            AddressLoweringState &pass);
-
 /// Top-level entry: Replace an apply of a loadable @guaranteed_address result
 /// with an apply that returns the address, and reload the result from it. The
 /// original apply remains in place, with no uses.
@@ -3174,7 +3202,7 @@ emitEndBorrowsAtEnclosingGuaranteedBoundary(SILValue lifetimeToEnd,
 /// Output:
 ///
 ///   %addr    = apply() : $() -> @guaranteed_address L  // %addr is an address
-///   %result  = <load, copy or borrow of %addr>
+///   %result  = <load or load_borrow of %addr>
 ///   %oldCall = apply() : $() -> @guaranteed_address L  // original, no uses
 ///
 /// The call has no other results, so there is no indirect result to allocate
@@ -3195,71 +3223,22 @@ void ApplyRewriter::convertLoadableGuaranteedAddressApply() {
 /// Reload the loadable value that \p resultAddr, the address returned by the
 /// lowered call, points at and redirect the uses of \p oldResult to it.
 ///
-/// The reload goes immediately after the call, ahead of the teardown of any
-/// temporary that was materialized for an argument: the returned address may
-/// point into one. Subscripting an InlineArray held in a register does exactly
-/// that -- self is materialized into a store_borrow temporary whose
-/// dealloc_stack follows the call, and the element address points into it.
+/// A trivial value is loaded. Any other value is borrowed in place with a
+/// load_borrow, and the end_borrows that SILGen emitted to end the result's
+/// scope now end that borrow.
 ///
-/// So a non-trivial value cannot be borrowed in place; it has to be copied out
-/// of the address while that address is still valid. Uses that expect the
-/// guaranteed ownership of the original result get a borrow of the copy.
+/// The returned address may point into a temporary that was materialized for an
+/// argument. CallArgRewriter::insertTeardown therefore tears those temporaries
+/// down after the end_borrows instead of right after the call, so that they
+/// outlive the borrow.
 void ApplyRewriter::reloadGuaranteedAddressResult(SILValue oldResult,
                                                   SILValue resultAddr) {
-  // SILGen ends the borrow scope of a non-trivial result with an end_borrow
-  // right after its uses. The reloaded value gets its own scope ends below, at
-  // the boundary of the uses it is rewritten for, so drop the old ones. Left in
-  // place they would move onto the new borrow, which would then be ended
-  // twice, and they would also hide a lone copy behind a second use.
-  SmallVector<EndBorrowInst *, 2> oldScopeEnds;
-  for (auto *use : oldResult->getUses()) {
-    if (auto *endBorrow = dyn_cast<EndBorrowInst>(use->getUser()))
-      oldScopeEnds.push_back(endBorrow);
-  }
-  for (auto *endBorrow : oldScopeEnds)
-    pass.deleter.forceDelete(endBorrow);
-
   if (oldResult->use_empty())
     return;
 
   auto reloadBuilder = pass.getBuilder(getResultInsertionPoint());
-
-  if (oldResult->getType().isTrivial(*pass.function)) {
-    auto *load = reloadBuilder.createLoad(callLoc, resultAddr,
-                                          LoadOwnershipQualifier::Trivial);
-    oldResult->replaceAllUsesWith(load);
-    return;
-  }
-
-  // A lone copy of the result is served by loading that copy directly.
-  if (auto *use = oldResult->getSingleUse()) {
-    if (auto *copy = dyn_cast<CopyValueInst>(use->getUser())) {
-      auto *load = reloadBuilder.createLoad(copy->getLoc(), resultAddr,
-                                            LoadOwnershipQualifier::Copy);
-      copy->replaceAllUsesWith(load);
-      pass.deleter.forceDelete(copy);
-      return;
-    }
-  }
-
-  // Otherwise the uses expect a guaranteed value. Borrow the copy for as long
-  // as they need it, then destroy it.
-  auto *load = reloadBuilder.createLoad(callLoc, resultAddr,
-                                        LoadOwnershipQualifier::Copy);
-  auto *borrow = reloadBuilder.createBeginBorrow(callLoc, load);
-  oldResult->replaceAllUsesWith(borrow);
-
-  emitEndBorrows(borrow, pass);
-
-  SmallVector<EndBorrowInst *, 4> scopeEnds;
-  for (auto *use : borrow->getUses()) {
-    if (auto *endBorrow = dyn_cast<EndBorrowInst>(use->getUser()))
-      scopeEnds.push_back(endBorrow);
-  }
-  for (auto *endBorrow : scopeEnds) {
-    pass.getBuilder(std::next(endBorrow->getIterator()))
-        .createDestroyValue(pass.genLoc(), load);
-  }
+  oldResult->replaceAllUsesWith(
+      reloadBuilder.emitLoadBorrowOperation(callLoc, resultAddr));
 }
 
 void ApplyRewriter::convertBeginApplyWithOpaqueYield() {
@@ -3587,7 +3566,9 @@ void ApplyRewriter::replaceDirectResults(DestructureTupleInst *oldDestructure) {
   // address-only results, then all of the old destructure's uses will already
   // be replaced. It must be force deleted now to avoid deleting it later as
   // regular dead code and emitting a bad lifetime fixup for its owned operand.
-  if (isInstructionTriviallyDead(oldDestructure)) {
+  // (Not isInstructionTriviallyDead: it keeps a destructure of a move-only
+  // value even though all of its results are repalced here.)
+  if (!oldDestructure->hasUsesOfAnyResult()) {
     pass.deleter.forceDelete(oldDestructure);
   }
 }
@@ -4378,6 +4359,10 @@ protected:
     CallArgRewriter(bai, pass).rewriteIndirectArgument(use);
   }
 
+  void visitTryBeginApplyInst(TryBeginApplyInst *tbai) {
+    unimplementedOpaqueUse(tbai);
+  }
+
   void visitYieldInst(YieldInst *yield) {
     SILValue addr = addrMat.materializeAddress(use->get());
     yield->setOperand(use->getOperandNumber(), addr);
@@ -5037,8 +5022,7 @@ void UseRewriter::rewriteDestructure(SILInstruction *destructure) {
       }
       result->replaceAllUsesWith(loadElement);
       if (guaranteed) {
-        emitEndBorrowsAtEnclosingGuaranteedBoundary(
-            loadElement, destructure->getOperand(0), pass);
+        emitEndBorrows(loadElement, pass);
       }
     }
   }
@@ -5165,70 +5149,18 @@ static void emitEndBorrows(SILValue value, AddressLoweringState &pass) {
   // borrow scope exists for the outer value, which is now in memory, then
   // its alloc_stack will be marked lexical, and the in-memory values will be
   // kept alive until the end of the outer scope.
-  SmallVector<Operand *, 4> usePoints;
-  findInnerTransitiveGuaranteedUses(value, &usePoints);
-
-  SmallVector<SILBasicBlock *, 4> discoveredBlocks;
-  SSAPrunedLiveness liveness(value->getFunction(), &discoveredBlocks);
-  liveness.initializeDef(value);
-  for (auto *use : usePoints) {
-    assert(!use->isLifetimeEnding() || isa<EndBorrowInst>(use->getUser()));
-    liveness.updateForUse(use->getUser(), /*lifetimeEnding*/ false);
-  }
+  //
+  // The borrow must outlive the uses of any address projected out of it, such
+  // as a project_box or ref_element_addr of a loaded box or class reference.
+  // InteriorLiveness follows those address uses.
+  InteriorLiveness liveness(value);
+  liveness.compute();
   PrunedLivenessBoundary guaranteedBoundary;
   liveness.computeBoundary(guaranteedBoundary);
   guaranteedBoundary.visitInsertionPoints(
       [&](SILBasicBlock::iterator insertPt) {
         pass.getBuilder(insertPt).createEndBorrow(pass.genLoc(), value);
       });
-}
-
-/// Emit end_borrows at the lifetime ends of the guaranteed value which
-/// encloses \p enclosingValue.
-///
-/// precondition: \p enclosingValue must be of opaque type
-static void
-emitEndBorrowsAtEnclosingGuaranteedBoundary(SILValue lifetimeToEnd,
-                                            SILValue enclosingValue,
-                                            AddressLoweringState &pass) {
-  /// It's necessary that enclosingValue be of opaque type.  In practice, this
-  /// is the only situation in which AddressLowering needs to create a borrow
-  /// scope corresponding to some guaranteed value: the enclosingValue is the
-  /// opaque value that AddressLowering is rewriting.
-  ///
-  /// It's required in order to ensure that no introducer of enclosingValue has
-  /// a phi scope-ending use.  That enables just visiting the local scope ending
-  /// uses.
-  ///
-  /// Given: enclosingValue is opaque.
-  ///
-  /// Then every introducer is opaque.  In fact every introducer's type is some
-  /// aggregate in which enclosingValue's type appears.  The reason is that
-  /// representation-changing forwarding guaranteed operations are not allowed
-  /// on opaque values.  (See SIL.rst, Forwarding Address-Only Values).
-  ///
-  /// Thus no introducer is reborrowed.  For suppose that some introducer were
-  /// reborrowed.  Then it would appear as an operand of some phi with
-  /// guaranteed ownership. And that phi would be of opaque type. But that's
-  /// invalid! (See SILVerifier::visitSILPhiArgument.)
-  assert(enclosingValue->getType().isAddressOnly(*pass.function));
-  TinyPtrVector<SILValue> introducers;
-  visitBorrowIntroducers(enclosingValue, [&](SILValue introducer) {
-    introducers.push_back(introducer);
-    return true;
-  });
-  /// Since aggregating instructions (struct, tuple, enum) change
-  /// representation, there can only be a single introducer.
-  assert(introducers.size() == 1);
-  auto introducer = introducers[0];
-  assert(introducer->getType().isAddressOnly(*pass.function));
-  auto borrow = BorrowedValue(introducer);
-  borrow.visitLocalScopeEndingUses([&](Operand *use) {
-    assert(!PhiOperand(use));
-    pass.getBuilder(use->getUser()->getIterator())
-        .createEndBorrow(pass.genLoc(), lifetimeToEnd);
-    return true;
-  });
 }
 
 // Extract from an opaque struct or tuple.
@@ -5403,8 +5335,8 @@ void UseRewriter::visitSwitchEnumInst(SwitchEnumInst * switchEnum) {
       // deleteRewrittenInstructions.
       pass.valueStorageMap.replaceValue(caseArg, caseLoad);
       markRewritten(caseLoad, caseAddr);
-      // emitEndBorrowsAtEnclosingGuaranteedBoundary ends borrows of
-      // destructured payload elements where the dummy load's borrow ends.
+      // endCaseBorrow ends the dummy load's borrow. Borrows of destructured
+      // payload elements end at their own liveness boundaries.
       endCaseBorrow(caseLoad);
     } else if (isa<LoadBorrowInst>(caseLoad)) {
       endCaseBorrow(caseLoad);
@@ -6045,6 +5977,8 @@ static void rewriteIndirectApply(ApplySite anyApply,
     ApplyRewriter(apply, pass).convertBeginApplyWithOpaqueYield();
     break;
   }
+  case FullApplySiteKind::TryBeginApplyInst:
+    llvm_unreachable("try_begin_apply is not supported with opaque values");
   }
 
   if (!apply.getInstruction()->isDeleted()) {

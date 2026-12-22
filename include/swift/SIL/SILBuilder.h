@@ -264,21 +264,6 @@ public:
     return SILDebugLocation(overriddenLoc, Scope);
   }
 
-  /// When the frontend generates synthesized conformances it generates a
-  /// fully-typechecked AST without source locations. This means that the
-  /// ASTScope-based mechanism to generate SILDebugScopes doesn't work, which
-  /// means we can't disambiguate local variables in different lexical
-  /// scopes. To avoid a verification error later in the pipeline, drop all
-  /// variables without a proper source location.
-  bool shouldDropVariable(SILDebugVariable Var, SILLocation Loc) {
-    if (Var.ArgNo)
-      return false;
-    if (Var.Loc)
-      return Var.Loc->isSynthesizedAST();
-    return Loc.isSynthesizedAST();
-  }
-
-
   /// If we have a SILFunction, return SILFunction::hasOwnership(). If we have a
   /// SILGlobalVariable, just return false.
   bool hasOwnership() const {
@@ -421,35 +406,20 @@ public:
   // SILInstruction Creation Methods
   //===--------------------------------------------------------------------===//
 
-  /// Substitute anonymous function arguments with "_$ArgNo".
-  std::optional<SILDebugVariable>
-  substituteAnonymousArgs(llvm::SmallString<4> Name,
-                          std::optional<SILDebugVariable> Var, SILLocation Loc);
-
   AllocStackInst *createAllocStack(
       SILLocation Loc, SILType elementType,
       std::optional<SILDebugVariable> Var = std::nullopt,
       HasDynamicLifetime_t dynamic = DoesNotHaveDynamicLifetime,
       IsLexical_t isLexical = IsNotLexical,
       IsFromVarDecl_t isFromVarDecl = IsNotFromVarDecl,
-      UsesMoveableValueDebugInfo_t wasMoved = DoesNotUseMoveableValueDebugInfo,
-      bool skipVarDeclAssert = false) {
-    llvm::SmallString<4> Name;
+      UsesMoveableValueDebugInfo_t wasMoved = DoesNotUseMoveableValueDebugInfo) {
     Loc.markAsPrologue();
-#ifndef NDEBUG
-    if (dyn_cast_or_null<VarDecl>(Loc.getAsASTNode<Decl>()))
-      ASSERT((skipVarDeclAssert || Loc.isSynthesizedAST() || Var) &&
-             "location is a VarDecl, but SILDebugVariable is empty");
-#else
-    (void)skipVarDeclAssert;
-#endif
     // Don't apply location overrides on variables.
     if (Var && !Var->Loc)
       Var->Loc = Loc.strippedForDebugVariable();
     return insert(AllocStackInst::create(
-        getSILDebugLocation(Loc, true), elementType, getFunction(),
-        substituteAnonymousArgs(Name, Var, Loc), dynamic, isLexical,
-        isFromVarDecl, wasMoved));
+        getSILDebugLocation(Loc, true), elementType, getFunction(), Var,
+        dynamic, isLexical, isFromVarDecl, wasMoved));
   }
 
   AllocPackInst *createAllocPack(SILLocation loc, SILType packType) {
@@ -497,23 +467,6 @@ public:
         isNested, ElementTypes, ElementCountOperands));
   }
 
-  /// Helper function that calls \p createAllocBox after constructing a
-  /// SILBoxType for \p fieldType.
-  AllocBoxInst *createAllocBox(
-      SILLocation loc, SILType fieldType,
-      std::optional<SILDebugVariable> Var = std::nullopt,
-      HasDynamicLifetime_t hasDynamicLifetime = DoesNotHaveDynamicLifetime,
-      bool reflection = false,
-      UsesMoveableValueDebugInfo_t usesMoveableValueDebugInfo =
-          DoesNotUseMoveableValueDebugInfo,
-      HasPointerEscape_t hasPointerEscape = DoesNotHavePointerEscape,
-      bool inferredImmutable = false) {
-    return createAllocBox(
-        loc, SILBoxType::get(fieldType.getASTType()), Var, hasDynamicLifetime,
-        reflection, usesMoveableValueDebugInfo,
-        /*skipVarDeclAssert*/ false, hasPointerEscape, inferredImmutable);
-  }
-
   AllocBoxInst *createAllocBox(
       SILLocation Loc, CanSILBoxType BoxType,
       std::optional<SILDebugVariable> Var = std::nullopt,
@@ -521,27 +474,16 @@ public:
       bool reflection = false,
       UsesMoveableValueDebugInfo_t usesMoveableValueDebugInfo =
           DoesNotUseMoveableValueDebugInfo,
-      bool skipVarDeclAssert = false,
       HasPointerEscape_t hasPointerEscape = DoesNotHavePointerEscape,
       bool inferredImmutable = false) {
-#if NDEBUG
-    (void)skipVarDeclAssert;
-#endif
-    llvm::SmallString<4> Name;
     Loc.markAsPrologue();
-#if defined(NDEBUG)
-    (void) skipVarDeclAssert;
-#endif
-    ASSERT((skipVarDeclAssert ||
-            !dyn_cast_or_null<VarDecl>(Loc.getAsASTNode<Decl>()) || Var) &&
-           "location is a VarDecl, but SILDebugVariable is empty");
     // Don't apply location overrides on variables.
     if (Var && !Var->Loc)
       Var->Loc = Loc.strippedForDebugVariable();
-    return insert(AllocBoxInst::create(
-        getSILDebugLocation(Loc, true), BoxType, *F,
-        substituteAnonymousArgs(Name, Var, Loc), hasDynamicLifetime, reflection,
-        usesMoveableValueDebugInfo, hasPointerEscape, inferredImmutable));
+    return insert(AllocBoxInst::create(getSILDebugLocation(Loc, true), BoxType,
+                                       *F, Var, hasDynamicLifetime, reflection,
+                                       usesMoveableValueDebugInfo,
+                                       hasPointerEscape, inferredImmutable));
   }
 
   AllocExistentialBoxInst *
@@ -585,6 +527,24 @@ public:
     ASSERT((!argLocs || argLocs->empty() || argLocs->size() == args.size()) &&
            "createTryApply argLocs, when supplied, must be parallel to args");
     return insertTerminator(TryApplyInst::create(
+        getSILDebugLocation(loc), callee, subs, args, normalBB, errorBB,
+        options, *F, specializationInfo, isolationCrossing, normalCount,
+        errorCount, argLocs));
+  }
+
+  TryBeginApplyInst *createTryBeginApply(
+      SILLocation loc, SILValue callee, SubstitutionMap subs,
+      ArrayRef<SILValue> args, SILBasicBlock *normalBB, SILBasicBlock *errorBB,
+      ApplyOptions options = ApplyOptions(),
+      const GenericSpecializationInformation *specializationInfo = nullptr,
+      std::optional<ApplyIsolationCrossing> isolationCrossing = std::nullopt,
+      ProfileCounter normalCount = ProfileCounter(),
+      ProfileCounter errorCount = ProfileCounter(),
+      std::optional<ArrayRef<SILLocation>> argLocs = std::nullopt) {
+    ASSERT((!argLocs || argLocs->empty() || argLocs->size() == args.size()) &&
+           "createTryBeginApply argLocs, when supplied, must be parallel to "
+           "args");
+    return insertTerminator(TryBeginApplyInst::create(
         getSILDebugLocation(loc), callee, subs, args, normalBB, errorBB,
         options, *F, specializationInfo, isolationCrossing, normalCount,
         errorCount, argLocs));
@@ -1125,16 +1085,6 @@ public:
     return insert(new (getModule()) DebugStepInst(getSILDebugLocation(Loc)));
   }
 
-  /// Create a debug_value according to the type of \p src
-  DebugValueInst *emitDebugDescription(SILLocation Loc, SILValue src,
-                                       SILDebugVariable Var) {
-    if (src->getType().isAddress()) {
-      Var.DIExpr.prependElements(
-        {SILDIExprElement::createOperator(SILDIExprOperator::Dereference)});
-    }
-    return createDebugValue(Loc, src, Var);
-  }
-
   SpecifyTestInst *createSpecifyTestInst(SILLocation Loc,
                                          StringRef ArgumentsSpecification) {
     return insert(SpecifyTestInst::create(getSILDebugLocation(Loc),
@@ -1632,25 +1582,20 @@ public:
         getSILDebugLocation(Loc), Operand, forwardingOwnershipKind));
   }
 
-  UnconditionalCheckedCastInst *
-  createUnconditionalCheckedCast(SILLocation Loc,
-                                 CheckedCastInstOptions options,
-                                 SILValue op,
-                                 SILType destLoweredTy,
-                                 CanType destFormalTy) {
-    return createUnconditionalCheckedCast(Loc, options, op,
+  UnconditionalCheckedCastInst *createUnconditionalCheckedCast(
+      SILLocation Loc, CheckedCastInstOptions options, SILValue op,
+      CanType srcFormalTy, SILType destLoweredTy, CanType destFormalTy) {
+    return createUnconditionalCheckedCast(Loc, options, op, srcFormalTy,
                                           destLoweredTy, destFormalTy,
                                           op->getOwnershipKind());
   }
 
-  UnconditionalCheckedCastInst *
-  createUnconditionalCheckedCast(SILLocation Loc,
-                                 CheckedCastInstOptions options,
-                                 SILValue op,
-                                 SILType destLoweredTy, CanType destFormalTy,
-                                 ValueOwnershipKind forwardingOwnershipKind) {
+  UnconditionalCheckedCastInst *createUnconditionalCheckedCast(
+      SILLocation Loc, CheckedCastInstOptions options, SILValue op,
+      CanType srcFormalTy, SILType destLoweredTy, CanType destFormalTy,
+      ValueOwnershipKind forwardingOwnershipKind) {
     return insert(UnconditionalCheckedCastInst::create(
-        getSILDebugLocation(Loc), options, op, destLoweredTy,
+        getSILDebugLocation(Loc), options, op, srcFormalTy, destLoweredTy,
         destFormalTy, getFunction(), forwardingOwnershipKind));
   }
 
@@ -3034,7 +2979,7 @@ public:
     auto U = emitStrongRelease(Loc, Operand);
     if (U.isNull())
       return nullptr;
-    if (auto *SRI = U.dyn_cast<StrongReleaseInst *>())
+    if (auto *SRI = dyn_cast<StrongReleaseInst *>(U))
       return SRI;
     cast<StrongRetainInst *>(U)->eraseFromParent();
     return nullptr;
@@ -3051,7 +2996,7 @@ public:
     auto U = emitReleaseValue(Loc, Operand);
     if (U.isNull())
       return nullptr;
-    if (auto *RVI = U.dyn_cast<ReleaseValueInst *>())
+    if (auto *RVI = dyn_cast<ReleaseValueInst *>(U))
       return RVI;
     cast<RetainValueInst *>(U)->eraseFromParent();
     return nullptr;
@@ -3068,7 +3013,7 @@ public:
     auto U = emitDestroyValue(Loc, Operand);
     if (U.isNull())
       return nullptr;
-    if (auto *DVI = U.dyn_cast<DestroyValueInst *>())
+    if (auto *DVI = dyn_cast<DestroyValueInst *>(U))
       return DVI;
     auto *CVI = cast<CopyValueInst *>(U);
     CVI->replaceAllUsesWith(CVI->getOperand());

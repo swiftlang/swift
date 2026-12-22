@@ -1,5 +1,7 @@
 // RUN: %empty-directory(%t)
 // RUN: %target-swift-frontend -enable-experimental-com-interop -module-name COM -emit-module-path %t/COM.swiftmodule %S/../Inputs/COM.swift
+// RUN: %target-swift-frontend -o /dev/null -enable-sil-opaque-values -enable-experimental-com-interop -I %t -sil-verify-all -emit-silgen-ossa %s
+// RUN: %target-swift-frontend -o /dev/null -enable-sil-opaque-values -enable-experimental-com-interop -I %t -sil-verify-all -emit-sil %s
 // RUN: %target-swift-frontend -enable-experimental-com-interop -I %t -sil-verify-all -emit-silgen %s | %FileCheck %s
 // RUN: %target-swift-frontend -enable-experimental-com-interop -I %t -sil-verify-all -emit-sil %s -o /dev/null
 

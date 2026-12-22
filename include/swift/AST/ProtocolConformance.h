@@ -206,9 +206,12 @@ protected:
     );
 
     SWIFT_INLINE_BITFIELD(BuiltinProtocolConformance, RootProtocolConformance,
-                          bitmax(NumBuiltinConformanceKindBits, 8),
+                          bitmax(NumBuiltinConformanceKindBits, 8) + 16,
       /// The kind of the builtin conformance
-      Kind: bitmax(NumBuiltinConformanceKindBits, 8)
+      Kind : bitmax(NumBuiltinConformanceKindBits, 8),
+
+      /// The number of tail-allocated conditional requirements
+      NumConditionalRequirements : 16
     );
   } Bits;
   // clang-format on
@@ -1309,13 +1312,22 @@ public:
 
 /// A builtin conformance appears when a non-nominal type has a
 /// conformance that is synthesized by the implementation.
-class BuiltinProtocolConformance final : public RootProtocolConformance {
+class BuiltinProtocolConformance final
+  : public RootProtocolConformance,
+    private llvm::TrailingObjects<BuiltinProtocolConformance, Requirement> {
   friend ASTContext;
+  friend TrailingObjects;
 
   ProtocolDecl *protocol;
 
+  static BuiltinProtocolConformance *get(
+      Type conformingType, ProtocolDecl *protocol,
+      BuiltinConformanceKind kind,
+      ArrayRef<Requirement> condReqs);
+
   BuiltinProtocolConformance(Type conformingType, ProtocolDecl *protocol,
-                             BuiltinConformanceKind kind);
+                             BuiltinConformanceKind kind,
+                             ArrayRef<Requirement> condReqs);
 
 public:
   /// Get the protocol being conformed to.
@@ -1355,12 +1367,13 @@ public:
   /// Get any requirements that must be satisfied for this conformance to apply.
   std::optional<ArrayRef<Requirement>>
   getConditionalRequirementsIfAvailable() const {
-    return ArrayRef<Requirement>();
+    return getConditionalRequirements();
   }
 
   /// Get any requirements that must be satisfied for this conformance to apply.
   ArrayRef<Requirement> getConditionalRequirements() const {
-    return {};
+    return getTrailingObjects(
+        static_cast<size_t>(Bits.BuiltinProtocolConformance.NumConditionalRequirements));
   }
 
   /// Get the declaration context that contains the nominal type declaration.

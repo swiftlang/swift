@@ -1,3 +1,5 @@
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values -enable-lifetime-resolution -module-name main %s
+// RUN: %target-swift-emit-sil -sil-verify-all -o /dev/null -enable-sil-opaque-values -enable-lifetime-resolution -module-name main %s
 // RUN: %target-swift-emit-silgen -enable-lifetime-resolution -module-name main %s | %FileCheck %s --check-prefixes=CHECK,LR
 // RUN: %target-swift-emit-silgen -module-name main %s | %FileCheck %s --check-prefixes=CHECK,WRAPPER
 

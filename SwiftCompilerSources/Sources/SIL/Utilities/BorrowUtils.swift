@@ -158,6 +158,7 @@ public enum BorrowingInstruction : CustomStringConvertible, Hashable {
   case borrowedFrom(BorrowedFromInst)
   case storeBorrow(StoreBorrowInst)
   case beginApply(BeginApplyInst)
+  case tryBeginApply(TryBeginApplyInst)
   case partialApply(PartialApplyInst)
   case markDependence(MarkDependenceInst)
   case startAsyncLet(BuiltinInst)
@@ -173,6 +174,8 @@ public enum BorrowingInstruction : CustomStringConvertible, Hashable {
       self = .storeBorrow(sbi)
     case let bai as BeginApplyInst:
       self = .beginApply(bai)
+    case let tbai as TryBeginApplyInst:
+      self = .tryBeginApply(tbai)
     case let pai as PartialApplyInst where !pai.mayEscape:
       self = .partialApply(pai)
     case let mdi as MarkDependenceInst:
@@ -200,6 +203,8 @@ public enum BorrowingInstruction : CustomStringConvertible, Hashable {
       return sbi
     case .beginApply(let bai):
       return bai
+    case .tryBeginApply(let tbai):
+      return tbai
     case .partialApply(let pai):
       return pai
     case .markDependence(let mdi):
@@ -234,7 +239,7 @@ public enum BorrowingInstruction : CustomStringConvertible, Hashable {
         return nil
       }
       return mdi
-    case .beginBorrow, .storeBorrow, .beginApply, .partialApply, .startAsyncLet, .borrowAccessor:
+    case .beginBorrow, .storeBorrow, .beginApply, .tryBeginApply, .partialApply, .startAsyncLet, .borrowAccessor:
       return nil
     }
   }
@@ -252,6 +257,8 @@ public enum BorrowingInstruction : CustomStringConvertible, Hashable {
       return phi.value
     case .beginApply(let bai):
       return bai.token
+    case .tryBeginApply(let tbai):
+      return tbai.token
     case .partialApply(let pai):
       // We currently assume that closure lifetimes are always complete (destroyed on all paths).
       return pai
@@ -287,7 +294,7 @@ public enum BorrowingInstruction : CustomStringConvertible, Hashable {
       return visitEndBorrows(value: val, context, visitor)
     case .borrowedFrom:
       return visitEndBorrows(value: val, context, visitor)
-    case .beginApply:
+    case .beginApply, .tryBeginApply:
       return val.uses.walk { return visitor($0) }
     case .partialApply:
       // We currently assume that closure lifetimes are always complete (destroyed on all paths).
@@ -386,7 +393,7 @@ public enum BeginBorrowValue {
     case let arg as Argument where arg.isReborrow:
       self = .reborrow(Phi(arg)!)
     default:
-      if value.definingInstruction is BeginApplyInst {
+      if value.coroutineApplySite != nil {
         self = .beginApply(value)
         break
       }
@@ -439,6 +446,8 @@ public enum BeginBorrowValue {
       self.init(beginApply.token)
     case let .borrowAccessor(apply):
       self.init(apply)
+    case let .tryBeginApply(tryBeginApply):
+      self.init(tryBeginApply.token)
     case .storeBorrow, .partialApply, .markDependence, .startAsyncLet:
       return nil
     }
@@ -478,8 +487,7 @@ public enum BeginBorrowValue {
   public var scopeEndingOperands: LazyFilterSequence<UseList> {
     switch self {
     case let .beginApply(value):
-      return (value.definingInstruction
-                as! BeginApplyInst).token.uses.endingLifetime
+      return value.coroutineApplySite!.token.uses.endingLifetime
     case let .reborrow(phi):
       return phi.value.lookThroughBorrowedFromUser.uses.endingLifetime
     default:

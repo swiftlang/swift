@@ -620,7 +620,7 @@ bb0(%0 : @guaranteed $C):
 sil [ossa] @downcast_upcast_roundtrip : $@convention(thin) <T_0_0, T_0_1> (@owned HeapBufferStorage<T_0_0, T_0_1>) -> @owned HeapBufferStorage<T_0_0, T_0_1> {
 bb0(%0 : @owned $HeapBufferStorage<T_0_0, T_0_1>):
   %2 = upcast %0 : $HeapBufferStorage<T_0_0, T_0_1> to $RawBuffer // user: %3
-  %3 = unconditional_checked_cast %2 : $RawBuffer to HeapBufferStorage<T_0_0, T_0_1>
+  %3 = unconditional_checked_cast RawBuffer in %2 : $RawBuffer to HeapBufferStorage<T_0_0, T_0_1>
   return %3 : $HeapBufferStorage<T_0_0, T_0_1>
 }
 
@@ -632,7 +632,7 @@ class Derived : C {}
 // CHECK: } // end sil function 'dead_unconditional_checked_cast'
 sil [ossa] @dead_unconditional_checked_cast : $@convention(thin) (@owned C) -> () {
 bb0(%0 : @owned $C):
-  %1 = unconditional_checked_cast %0 : $C to Derived
+  %1 = unconditional_checked_cast C in %0 : $C to Derived
   destroy_value %1 : $Derived
   %r = tuple ()
   return %r : $()
@@ -3889,8 +3889,7 @@ sil [reabstraction_thunk] @_TTRXFo_iSS_iSb_XFo_oSS_dSb_ : $@convention(thin) (@o
 // CHECK:  [[STK:%.*]] = alloc_stack $@callee_owned (@owned String) -> Bool
 // CHECK-NOT: partial_apply
 // CHECK:  store %0 to [init] [[STK]]
-// CHECK:  [[LD:%.*]] = load [take] [[STK]]
-// CHECK:  destroy_value [[LD]]
+// CHECK:  destroy_addr [[STK]]
 // CHECK:  dealloc_stack [[STK]]
 // CHECK: } // end sil function 'remove_identity_reabstraction_thunks'
 sil [ossa] @remove_identity_reabstraction_thunks : $@convention(thin) (@owned @callee_owned (@owned String) -> Bool) -> () {
@@ -4481,8 +4480,8 @@ bb0(%0 : @guaranteed $Builtin.NativeObject):
 // to false.
 // CHECK-LABEL: sil [ossa] @test_classify_fold :
 // CHECK-NOT: classify_bridge_object
-// CHECK: destroy_value
-// CHECK: [[LITERAL:%.*]] = integer_literal $Builtin.Int1, 0
+// CHECK-DAG: destroy_value
+// CHECK-DAG: [[LITERAL:%.*]] = integer_literal $Builtin.Int1, 0
 // CHECK: return [[LITERAL]]
 // CHECK: } // end sil function 'test_classify_fold'
 sil [ossa] @test_classify_fold : $@convention(thin) (@owned _ContiguousArrayStorage<B>) -> Builtin.Int1 {
