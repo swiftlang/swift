@@ -2,12 +2,12 @@
 
 ## Topics
 
-### Declaring AsyncIterator Topography
+### Declaring Asynchronous Iterator Topography
 
 - ``Element``
 - ``Failure``
 
-### Producing AsyncIterator Values
+### Producing Values
 
 - ``next(isolation:)``
 - ``next()``

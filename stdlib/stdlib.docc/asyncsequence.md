@@ -2,11 +2,11 @@
 
 ## Topics
 
-### Creating an AsyncIterator 
+### Creating an Asynchronous Iterator 
 
 - ``makeAsyncIterator()``
 
-### Implementing the AsyncIterator
+### Implementing the Asynchronous Iterator
 
 - ``Element``
 - ``Failure``
