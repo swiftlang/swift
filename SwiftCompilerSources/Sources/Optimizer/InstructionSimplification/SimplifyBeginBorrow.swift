@@ -24,6 +24,9 @@ extension BeginBorrowInst : OnoneSimplifiable, SILCombineSimplifiable {
       if tryReplaceBorrowWithOwnedOperand(beginBorrow: self, context) {
         return
       }
+      if tryRemoveBorrowedForwardingCast(beginBorrow: self, context) {
+        return
+      }
     case .guaranteed:
       if tryReplaceInnerBorrowScope(beginBorrow: self, context) {
         return
@@ -34,9 +37,10 @@ extension BeginBorrowInst : OnoneSimplifiable, SILCombineSimplifiable {
       //   %1 = enum $NonTrivialEnum, #NonTrivialEnum.trivialCase!enumelt        // ownership = none
       //   %2 = begin_borrow %1
       // ```
+      // Such borrow scopes are removed by `removeBorrowOfNoneValue`.
       break
     }
-    removeBorrowOfThinFunction(beginBorrow: self, context)
+    removeBorrowOfNoneValue(beginBorrow: self, context)
   }
 }
 
@@ -131,6 +135,114 @@ private func tryReplaceBorrowWithOwnedOperand(beginBorrow: BeginBorrowInst, _ co
   return false
 }
 
+/// Removes an owned `convert_function` which is only borrowed, if all uses of the borrow scope are
+/// `convert_function`s. This enables combining the `convert_function`s.
+/// The type of the borrow changes, therefore all its uses must be `convert_function`s, which can
+/// absorb the type difference.
+/// ```
+///   %1 = convert_function %0 to $T1
+///   %2 = begin_borrow %1
+///   %3 = convert_function %2 to $T2
+///   // ... uses of %3
+///   end_borrow %2
+///   destroy_value %1
+/// ```
+/// ->
+/// ```
+///   %2 = begin_borrow %0
+///   %3 = convert_function %2 to $T2
+///   // ... uses of %3
+///   end_borrow %2
+///   destroy_value %0
+/// ```
+///
+/// The same is done for an owned `unchecked_ref_cast` or `upcast` if all uses of the borrow scope are
+/// `unchecked_ref_cast`s:
+/// ```
+///   %1 = unchecked_ref_cast %0 : $C to $Builtin.BridgeObject
+///   %2 = begin_borrow %1
+///   %3 = unchecked_ref_cast %2 to $D
+///   // ... uses of %3
+///   end_borrow %2
+///   destroy_value %1
+/// ```
+/// ->
+/// ```
+///   %2 = begin_borrow %0
+///   %3 = unchecked_ref_cast %2 to $D
+///   // ... uses of %3
+///   end_borrow %2
+///   destroy_value %0
+/// ```
+/// Besides enabling combining the casts, this lets IRGen emit a native release of the original
+/// reference instead of e.g. a `swift_bridgeObjectRelease`.
+private func tryRemoveBorrowedForwardingCast(beginBorrow: BeginBorrowInst, _ context: SimplifyContext) -> Bool {
+  guard let cast = beginBorrow.borrowedValue as? SingleValueInstruction & UnaryInstruction,
+        cast.operand.value.ownership == .owned
+  else {
+    return false
+  }
+  switch cast {
+  case let cfi as ConvertFunctionInst where !cfi.withoutActuallyEscaping:
+    break
+  case is UncheckedRefCastInst, is UpcastInst:
+    break
+  default:
+    return false
+  }
+
+  for use in cast.uses {
+    switch use.instruction {
+    case beginBorrow:
+      for borrowUse in beginBorrow.uses {
+        switch borrowUse.instruction {
+        case is EndBorrowInst:
+          break
+        case let secondCfi as ConvertFunctionInst where !secondCfi.withoutActuallyEscaping:
+          guard cast is ConvertFunctionInst else {
+            return false
+          }
+        case is UncheckedRefCastInst:
+          // An `unchecked_ref_cast` can cast from any reference type. Therefore it's fine to replace
+          // its operand with the original operand of `cast`.
+          guard cast is UncheckedRefCastInst || cast is UpcastInst else {
+            return false
+          }
+        default:
+          return false
+        }
+      }
+    case is DestroyValueInst:
+      break
+    case is DebugValueInst where !context.preserveDebugInfo:
+      break
+    default:
+      return false
+    }
+  }
+
+  let fromValue = cast.operand.value
+  for use in cast.uses {
+    switch use.instruction {
+    case beginBorrow:
+      let builder = Builder(before: beginBorrow, context)
+      let newBorrow = builder.createBeginBorrow(of: fromValue,
+                                                isLexical: beginBorrow.isLexical,
+                                                hasPointerEscape: beginBorrow.hasPointerEscape,
+                                                isFromVarDecl: beginBorrow.isFromVarDecl)
+      beginBorrow.replace(with: newBorrow, context)
+    case is DestroyValueInst:
+      use.set(to: fromValue, context)
+    case let debugValue as DebugValueInst:
+      context.erase(instruction: debugValue)
+    default:
+      fatalError("unexpected user")
+    }
+  }
+  context.erase(instruction: cast)
+  return true
+}
+
 /// Removes a borrow scope if the borrowed operand is already a guaranteed value.
 /// ```
 ///   bb0(%0 : @guaranteed $T):
@@ -152,17 +264,54 @@ private func tryReplaceInnerBorrowScope(beginBorrow: BeginBorrowInst, _ context:
   return true
 }
 
-private func removeBorrowOfThinFunction(beginBorrow: BeginBorrowInst, _ context: SimplifyContext) {
-  guard let thin2thickFn = beginBorrow.borrowedValue as? ThinToThickFunctionInst,
+/// Removes the borrow scope of a value which has "none" ownership, e.g. a `thin_to_thick_function`
+/// (or a `convert_function` of it) or an aggregate of such values:
+/// ```
+///   %1 = thin_to_thick_function %0
+///   %2 = convert_function %1         // ownership: none
+///   %3 = struct $S (%2)              // ownership: none
+///   %4 = begin_borrow [lexical] %3
+///   // ... uses of %4
+///   end_borrow %4
+/// ```
+/// ->
+/// ```
+///   %1 = thin_to_thick_function %0
+///   %2 = convert_function %1
+///   %3 = struct $S (%2)
+///   // ... uses of %3
+/// ```
+/// Such values don't need a lifetime and are compatible with guaranteed values. Therefore the
+/// `begin_borrow` is not needed. This enables e.g. folding a `struct_extract` of the `struct`.
+private func removeBorrowOfNoneValue(beginBorrow: BeginBorrowInst, _ context: SimplifyContext) {
+  let borrowedValue = beginBorrow.borrowedValue
+  guard borrowedValue.ownership == .none,
         // For simplicity don't go into the trouble of removing reborrow phi arguments.
-        beginBorrow.uses.filter(usersOfType: BranchInst.self).isEmpty else
-  {
+        beginBorrow.uses.filter(usersOfType: BranchInst.self).isEmpty,
+        // An instruction which produces a guaranteed value regardless of its operand ownership, e.g.
+        // `implicitactor_to_opaqueisolation_cast`, needs a borrow scope for its result.
+        !beginBorrow.uses.contains(where: { $0.instruction.hasGuaranteedResultOwnership }),
+        // Don't remove the borrow if the "none" ownership is faked by an `unchecked_ownership`.
+        // Checked last, because it's the most expensive check.
+        borrowedValue.hasGenuineNoneOwnership(context)
+  else {
     return
   }
-  // `thin_to_thick_function` has "none" ownership and is compatible with guaranteed values.
-  // Therefore the `begin_borrow` is not needed.
-  beginBorrow.uses.ignore(usersOfType: EndBorrowInst.self).replaceAll(with: thin2thickFn, context)
+  beginBorrow.uses.ignore(usersOfType: EndBorrowInst.self).replaceAll(with: borrowedValue, context)
   context.erase(instructionIncludingAllUsers: beginBorrow)
+}
+
+private extension Instruction {
+  /// True if this is not a borrow introducer, but its result has "guaranteed" ownership even if
+  /// the operand has "none" ownership.
+  var hasGuaranteedResultOwnership: Bool {
+    switch self {
+    case is BorrowedFromInst, is FunctionExtractIsolationInst, is ImplicitActorToOpaqueIsolationCastInst:
+      return true
+    default:
+      return false
+    }
+  }
 }
 
 /// Replace
