@@ -496,6 +496,10 @@ if(SWIFT_BUILD_STDLIB AND NOT SWIFT_STDLIB_BUILD_ONLY_CORE_MODULES)
   if(SWIFT_ENABLE_VOLATILE)
     add_subdirectory(Volatile)
   endif()
+
+  if(SWIFT_ENABLE_PLATFORM_EXECUTORS)
+    add_subdirectory(PlatformExecutors)
+  endif()
 endif()
 
 if(SWIFT_BUILD_REMOTE_MIRROR)

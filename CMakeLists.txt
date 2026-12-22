@@ -831,6 +831,36 @@ option(SWIFT_ENABLE_VOLATILE
   "Enable build of the Swift Volatile module"
   FALSE)
 
+option(SWIFT_ENABLE_PLATFORM_EXECUTORS
+  "Enable build of the PlatformExecutors module"
+  FALSE)
+
+# The `_SwiftPlatformExecutors` module is built from the sources of the
+# swift-platform-executors checkout for platforms other than the Apple
+# platforms (on Apple platforms, the executors come from the Dispatch overlay).
+# Only versions of swift-platform-executors that support building without
+# external dependencies (with `Internal/UniqueArray.swift`) are built.
+set(SWIFT_PLATFORM_EXECUTORS_SOURCE_DIR
+  "${CMAKE_CURRENT_SOURCE_DIR}/../swift-platform-executors"
+  CACHE PATH "Path to the swift-platform-executors checkout")
+if(SWIFT_ENABLE_PLATFORM_EXECUTORS AND
+   NOT EXISTS "${SWIFT_PLATFORM_EXECUTORS_SOURCE_DIR}/Sources/PlatformExecutors/Internal/UniqueArray.swift")
+  message(STATUS "Not building _SwiftPlatformExecutors: "
+    "${SWIFT_PLATFORM_EXECUTORS_SOURCE_DIR}/Sources/PlatformExecutors/Internal/UniqueArray.swift "
+    "does not exist")
+  set(SWIFT_ENABLE_PLATFORM_EXECUTORS FALSE)
+endif()
+if(SWIFT_ENABLE_PLATFORM_EXECUTORS AND NOT SWIFT_ENABLE_EXPERIMENTAL_CONCURRENCY)
+  message(STATUS "Not building PlatformExecutors: it requires "
+    "Concurrency (SWIFT_ENABLE_EXPERIMENTAL_CONCURRENCY)")
+  set(SWIFT_ENABLE_PLATFORM_EXECUTORS FALSE)
+endif()
+if(SWIFT_ENABLE_PLATFORM_EXECUTORS AND NOT SWIFT_ENABLE_SYNCHRONIZATION)
+  message(STATUS "Not building PlatformExecutors: it requires "
+    "Synchronization (SWIFT_ENABLE_SYNCHRONIZATION)")
+  set(SWIFT_ENABLE_PLATFORM_EXECUTORS FALSE)
+endif()
+
 option(SWIFT_ENABLE_DISPATCH
   "Enable use of libdispatch"
   TRUE)
@@ -1520,6 +1550,17 @@ foreach(sdk ${SWIFT_SDKS})
   unset(UNIVERSAL_LIBRARY_NAMES_${SWIFT_SDK_${sdk}_LIB_SUBDIR} CACHE)
 endforeach()
 
+# PlatformExecutors is only for platforms other than the Apple platforms.
+# When none of them is built, don't add it at all, so that its C shim's module
+# map isn't put into `lib/swift` either.
+if(SWIFT_ENABLE_PLATFORM_EXECUTORS)
+  list_intersect("${SWIFT_SDKS}" "ANDROID;LINUX;LINUX_STATIC;FREEBSD;WINDOWS"
+    _platform_executors_sdks)
+  if(NOT _platform_executors_sdks)
+    set(SWIFT_ENABLE_PLATFORM_EXECUTORS FALSE)
+  endif()
+endif()
+
 if(SWIFT_PARALLEL_LINK_JOBS)
   if(NOT CMAKE_MAKE_PROGRAM MATCHES "ninja")
     message(WARNING "Job pooling is only available with Ninja generators.")
@@ -1616,6 +1657,7 @@ if(SWIFT_BUILD_STDLIB OR SWIFT_BUILD_SDK_OVERLAY)
   message(STATUS "Observation Support:                ${SWIFT_ENABLE_EXPERIMENTAL_OBSERVATION}")
   message(STATUS "Synchronization Support:            ${SWIFT_ENABLE_SYNCHRONIZATION}")
   message(STATUS "Volatile Support:                   ${SWIFT_ENABLE_VOLATILE}")
+  message(STATUS "Platform Executors:                 ${SWIFT_ENABLE_PLATFORM_EXECUTORS}")
   message(STATUS "Pointer Bounds Support:             ${SWIFT_ENABLE_EXPERIMENTAL_POINTER_BOUNDS}")
   message(STATUS "Runtime Support:                    ${SWIFT_ENABLE_RUNTIME_MODULE}")
   message(STATUS "C++ Interop Support:                ${SWIFT_ENABLE_EXPERIMENTAL_CXX_INTEROP}")
@@ -1928,6 +1970,12 @@ if(SWIFT_ENABLE_NEW_RUNTIME_BUILD)
           -DCMAKE_OSX_SYSROOT:PATH=${SWIFT_SDK_${sdk}_ARCH_${arch}_PATH})
 
       set(runtimes_to_enable StringProcessing|Synchronization|Distributed|Observation)
+      if(SWIFT_ENABLE_PLATFORM_EXECUTORS)
+        set(_platform_executors_sdks ANDROID LINUX LINUX_STATIC FREEBSD WINDOWS)
+        if(sdk IN_LIST _platform_executors_sdks)
+          string(APPEND runtimes_to_enable |PlatformExecutors)
+        endif()
+      endif()
       if(sdk STREQUAL "OSX")
         string(APPEND runtimes_to_enable |Runtime)
       endif()

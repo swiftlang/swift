@@ -136,3 +136,24 @@ if(SwiftRuntime_ENABLE_runtime)
     CMAKE_ARGS
       ${COMMON_OPTIONS})
 endif()
+
+# PlatformExecutors
+if(SwiftRuntime_ENABLE_platformexecutors)
+  # It uses `Synchronization`, from the tree of its build.
+  if(NOT SwiftRuntime_ENABLE_synchronization)
+    message(FATAL_ERROR "PlatformExecutors requires Synchronization")
+  endif()
+  ExternalProject_Get_Property(Synchronization BINARY_DIR)
+  set(_synchronization_binary_dir "${BINARY_DIR}")
+  ExternalProject_Add(PlatformExecutors
+    PREFIX "PlatformExecutors"
+    SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/PlatformExecutors"
+    DEPENDS Synchronization
+    INSTALL_DIR "${CMAKE_INSTALL_PREFIX}"
+    INSTALL_COMMAND ""
+    # To ensure incremental builds work as expected
+    BUILD_ALWAYS 1
+    CMAKE_ARGS
+      ${COMMON_OPTIONS}
+      -DSwiftSynchronization_DIR=${_synchronization_binary_dir}/cmake/SwiftSynchronization)
+endif()
