@@ -1,7 +1,36 @@
 // RUN: %target-sil-opt -sil-print-debuginfo %s | %FileCheck %s
 
+import Builtin
+import Swift
+
 sil @foo : $@convention(thin) () -> () {
 bb0:
           return undef : $(), loc "foo.sil":12:34
 // CHECK: return undef : $(), loc "foo.sil":12:34
+}
+
+// CHECK-LABEL: sil @pack_instructions :
+// CHECK: pack_length $Pack{repeat each T}, loc "foo.sil":1:1
+// CHECK: [[INDEX:%[0-9]+]] = dynamic_pack_index %1 of $Pack{repeat each T}, loc "foo.sil":2:1
+// CHECK: scalar_pack_index 0 of $Pack{Int, repeat each T}, loc "foo.sil":3:1
+// CHECK: pack_pack_index 1, [[INDEX]] of $Pack{Int, repeat each T}, loc "foo.sil":4:1
+// CHECK: open_pack_element [[INDEX]] of <each U> at <Pack{repeat each T}>, shape $each U, id 1, loc "foo.sil":5:1
+// CHECK: [[ELT:%[0-9]+]] = tuple_pack_element_addr [[INDEX]] of %0 as $*@pack_element(1) each U, loc "foo.sil":6:1
+// CHECK: [[PACK:%[0-9]+]] = alloc_pack $Pack{repeat each T}, loc "foo.sil":7:1
+// CHECK: pack_element_set [[ELT]] into [[INDEX]] of [[PACK]], loc "foo.sil":8:1
+// CHECK: pack_element_get [[INDEX]] of [[PACK]] as $*@pack_element(1) each U, loc "foo.sil":9:1
+sil @pack_instructions : $<each T> (@inout (repeat each T), Builtin.Word) -> () {
+bb0(%0 : $*(repeat each T), %1 : $Builtin.Word):
+  %2 = pack_length $Pack{repeat each T}, loc "foo.sil":1:1
+  %3 = dynamic_pack_index %1 of $Pack{repeat each T}, loc "foo.sil":2:1
+  %4 = scalar_pack_index 0 of $Pack{Int, repeat each T}, loc "foo.sil":3:1
+  %5 = pack_pack_index 1, %3 of $Pack{Int, repeat each T}, loc "foo.sil":4:1
+  %6 = open_pack_element %3 of <each U> at <Pack{repeat each T}>, shape $each U, id 1, loc "foo.sil":5:1
+  %7 = tuple_pack_element_addr %3 of %0 : $*(repeat each T) as $*@pack_element(1) each U, loc "foo.sil":6:1
+  %8 = alloc_pack $Pack{repeat each T}, loc "foo.sil":7:1
+  pack_element_set %7 : $*@pack_element(1) each U into %3 of %8 : $*Pack{repeat each T}, loc "foo.sil":8:1
+  %10 = pack_element_get %3 of %8 : $*Pack{repeat each T} as $*@pack_element(1) each U, loc "foo.sil":9:1
+  dealloc_pack %8 : $*Pack{repeat each T}
+  %12 = tuple ()
+  return %12 : $()
 }
