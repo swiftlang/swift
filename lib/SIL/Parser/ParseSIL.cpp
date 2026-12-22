@@ -3013,8 +3013,8 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
 
     ResultVal = B.createAllocBox(
         InstLoc, Ty.castTo<SILBoxType>(), VarInfo, hasDynamicLifetime,
-        hasReflection, usesMoveableValueDebugInfo,
-        /*skipVarDeclAssert*/ false, hasPointerEscape, inferredImmutable);
+        hasReflection, usesMoveableValueDebugInfo, hasPointerEscape,
+        inferredImmutable);
     break;
   }
   case SILInstructionKind::ApplyInst:
