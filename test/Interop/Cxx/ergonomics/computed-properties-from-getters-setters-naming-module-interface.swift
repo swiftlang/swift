@@ -1,10 +1,11 @@
-// RUN: %target-swift-ide-test -print-module -module-to-print=ImplicitComputedProperties -I %S/Inputs -source-filename=x -enable-experimental-cxx-interop -cxx-interop-getters-setters-as-properties | %FileCheck %s
+// RUN: %target-swift-ide-test -print-module -module-to-print=ComputedPropertiesFromGettersSettersNaming -I %S/Inputs -source-filename=x -cxx-interoperability-mode=default | %FileCheck %s
 
 // CHECK:      struct VoidGetter {
-// CHECK-NOT:     var
 // CHECK-NEXT:    init()
 // CHECK-NEXT:    mutating func getX()
 // CHECK-NEXT:    mutating func setX(_: CInt)
+// CHECK-NEXT:    @available(*, unavailable, message: "C++ setter has no corresponding getter")
+// CHECK-NEXT:    var x: CInt
 // CHECK-NEXT: }
 
 // CHECK:      struct VoidSetterNoName {
@@ -120,6 +121,8 @@
 // CHECK-NEXT:    init()
 // CHECK-NEXT:    func getX(_ v: CInt) -> CInt
 // CHECK-NEXT:    mutating func setX(_ v: CInt)
+// CHECK-NEXT:    @available(*, unavailable, message: "C++ setter has no corresponding getter")
+// CHECK-NEXT:    var x: CInt
 // CHECK-NEXT: }
 
 // CHECK:      struct GetterSetterIsUpper {
@@ -231,6 +234,7 @@
 // CHECK-NEXT:    var value: NonTrivial
 // CHECK-NEXT:    mutating func getX() -> NonTrivial
 // CHECK-NEXT:    mutating func setX(_ v: CInt)
+// CHECK-NEXT:    var x: NonTrivial { mutating get set }
 // CHECK-NEXT: }
 
 // CHECK:      struct UTF8Str {

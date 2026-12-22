@@ -2140,8 +2140,7 @@ appendDeclaredCxxAccessors(ClangImporter::Implementation &Impl,
   auto &ctx = Impl.SwiftContext;
   auto numAccessors = accessors.size();
   for (const auto *md : record->methods()) {
-    if (!ctx.LangOpts.CxxInteropGettersSettersAsProperties &&
-        !hasComputedPropertyAttr(md))
+    if (!hasComputedPropertyAttr(md))
       continue;
 
     CXXMethodBridging bridging(md);
@@ -2288,17 +2287,12 @@ VarDecl *ClangImporter::Implementation::lookupAndImportComputedProperty(
   if (cxxGetters.empty() && cxxSetters.empty())
     return nullptr;
 
+  // A property without a getter is marked unavailable when it is synthesized.
   StringRef unavailableReason;
-  if (cxxGetters.empty()) {
-    // Only an annotated setter warrants a property without a getter.
-    // This is only needed for -cxx-interop-getters-setters-as-properties.
-    if (!hasComputedPropertyAttr(cxxSetters.front().method->getCanonicalDecl()))
-      return nullptr;
-  } else if (cxxGetters.size() > 1) {
+  if (cxxGetters.size() > 1)
     unavailableReason = "C++ type has multiple getters for this property";
-  } else if (cxxSetters.size() > 1) {
+  else if (cxxGetters.size() == 1 && cxxSetters.size() > 1)
     unavailableReason = "C++ type has multiple setters for this property";
-  }
 
   auto importAccessor = [&](CXXOverload overload) -> FuncDecl * {
     auto *func = importUnderlyingFunction(*this, overload, Struct);

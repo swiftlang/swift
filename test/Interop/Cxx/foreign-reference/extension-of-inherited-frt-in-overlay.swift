@@ -2,11 +2,11 @@
 // RUN: split-file %s %t
 // RUN: %target-swift-frontend -emit-module %t/Overlay.swift \
 // RUN:   -module-name Overlay -o %t/Overlay.swiftmodule \
-// RUN:   -cxx-interoperability-mode=default -cxx-interop-getters-setters-as-properties \
+// RUN:   -cxx-interoperability-mode=default \
 // RUN:   -target %target-swift-5.8-abi-triple \
 // RUN:   -I %t/Inputs
 // RUN: %target-swift-frontend -typecheck %t/Client.swift \
-// RUN:   -cxx-interoperability-mode=default -cxx-interop-getters-setters-as-properties \
+// RUN:   -cxx-interoperability-mode=default \
 // RUN:   -target %target-swift-5.8-abi-triple \
 // RUN:   -I %t/Inputs -I %t
 

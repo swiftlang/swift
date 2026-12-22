@@ -1,5 +1,6 @@
-module ImplicitComputedProperties {
-  header "implicit-computed-properties.h"
+module ComputedPropertiesFromGettersSettersNaming {
+  header "computed-properties-from-getters-setters-naming.h"
+  requires cplusplus
 }
 
 module ComputedPropertiesFromGettersSetters {
