@@ -1279,7 +1279,19 @@ bool TypeChecker::checkDistributedFunc(FuncDecl *func) {
 }
 
 bool TypeChecker::checkDistributedMemberIsolation(ValueDecl *decl) {
-  if (!decl->getAttrs().hasAttribute<DistributedActorAttr>())
+  bool isDistributed = decl->getAttrs().hasAttribute<DistributedActorAttr>();
+  bool isDistributedActorStoredProperty = false;
+  if (!isDistributed) {
+    if (auto *var = dyn_cast<VarDecl>(decl)) {
+      auto *nominal = var->getDeclContext()->getSelfNominalTypeDecl();
+      isDistributedActorStoredProperty =
+          nominal && nominal->isDistributedActor() &&
+          !var->isStatic() && !var->isSpecialDistributedActorProperty() &&
+          (var->hasStorage() || var->hasAttachedPropertyWrapper() ||
+           var->getAttrs().hasAttribute<LazyAttr>());
+    }
+  }
+  if (!isDistributed && !isDistributedActorStoredProperty)
     return false;
 
   // Isolation inference attaches implicit isolation attributes to the
@@ -1310,8 +1322,10 @@ bool TypeChecker::checkDistributedMemberIsolation(ValueDecl *decl) {
     return false;
 
   case ActorIsolation::GlobalActor: {
-    auto diag = decl->diagnose(diag::distributed_member_global_actor_isolated,
-                               decl, isolation.getGlobalActor());
+    auto diagID = isDistributedActorStoredProperty
+                      ? diag::distributed_isolated_member_global_actor_isolated
+                      : diag::distributed_member_global_actor_isolated;
+    auto diag = decl->diagnose(diagID, decl, isolation.getGlobalActor());
     if (auto globalActorAttr = decl->getGlobalActorAttr()) {
       if (!globalActorAttr->first->isImplicit())
         diag.fixItRemove(globalActorAttr->first->getRangeWithAt());
@@ -1323,6 +1337,8 @@ bool TypeChecker::checkDistributedMemberIsolation(ValueDecl *decl) {
   case ActorIsolation::NonisolatedUnsafe:
   case ActorIsolation::NonisolatedConcurrent:
   case ActorIsolation::NonisolatedNonsending:
+    if (!isDistributed)
+      return false;
     decl->diagnose(diag::distributed_member_nonisolated, decl);
     break;
   }

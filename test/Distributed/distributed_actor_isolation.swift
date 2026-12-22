@@ -331,3 +331,41 @@ distributed actor NonisolatedMembers {
 nonisolated extension NonisolatedMembers {
   distributed var inferredNonisolatedVar: Int { 0 }
 }
+
+// ==== -----------------------------------------------------------------------
+// MARK: stored properties on distributed actors isolated to a global actor
+
+// Remote distributed actor proxies do not allocate storage for user-defined
+// stored properties, so instance stored properties must stay isolated to the
+// distributed actor itself.
+
+@propertyWrapper struct SimpleWrapper {
+  var wrappedValue: Int = 0
+}
+
+distributed actor GlobalActorStoredProperties {
+  @MainActor var mainActorVar: Int = 0
+  // expected-error@-1{{distributed actor isolated property 'mainActorVar' cannot be isolated to global actor 'MainActor'}}{{3-14=}}
+
+  @MainActor let mainActorLet: Int = 0
+  // expected-error@-1{{distributed actor isolated property 'mainActorLet' cannot be isolated to global actor 'MainActor'}}{{3-14=}}
+
+  @CustomGlobalActor var customGlobalActorVar: Int = 0
+  // expected-error@-1{{distributed actor isolated property 'customGlobalActorVar' cannot be isolated to global actor 'CustomGlobalActor'}}{{3-22=}}
+
+  @MainActor lazy var mainActorLazyVar: Int = 0
+  // expected-error@-1{{distributed actor isolated property 'mainActorLazyVar' cannot be isolated to global actor 'MainActor'}}{{3-14=}}
+
+  @MainActor @SimpleWrapper var wrappedVar: Int
+  // expected-error@-1{{distributed actor isolated property 'wrappedVar' cannot be isolated to global actor 'MainActor'}}{{3-14=}}
+
+  // Static stored properties live in process-local global storage.
+  @MainActor static var mainActorStaticVar: Int = 0 // ok
+
+  // Computed properties have no per-instance storage.
+  @MainActor var mainActorComputed: Int { 0 } // ok
+}
+
+@MainActor func accessGlobalActorStoredProperty(_ actor: GlobalActorStoredProperties) -> Int {
+  return actor.mainActorVar
+}
