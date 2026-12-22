@@ -77,12 +77,15 @@ func testUnavailable(_ g: TwoGetters,
 }
 
 func testSetter(_ m: inout TypeMismatch,
-                _ p: inout PrivateSetter) {
+                _ p: inout PrivateSetter,
+                _ n: inout NonVoidSetter) {
   m.val = 1 // expected-error {{setter for 'val' is unavailable: C++ setter does not take the getter's return type}}
             // expected-note@#type-mismatch-setVal {{explicitly marked unavailable here}}
   _ = m.val
   p.val = 1 // expected-error {{cannot assign to property: 'val' setter is inaccessible}}
   _ = p.val
+  n.num = 1 // expected-error {{cannot assign to property: 'num' is a get-only property}}
+  _ = n.num
 }
 
 func testFRT(_ f: FRT,

@@ -99,6 +99,13 @@ public:
   int getVal() const SWIFT_COMPUTED_PROPERTY { return val; }
 };
 
+// setNum() returns a value, so it is not a setter, and 'num' is read-only.
+struct NonVoidSetter {
+  int value = 0;
+  int getNum() const SWIFT_COMPUTED_PROPERTY { return value; }
+  int setNum(int v) SWIFT_COMPUTED_PROPERTY { return value = v; }
+};
+
 class __attribute__((swift_attr("import_reference")))
       __attribute__((swift_attr("retain:immortal")))
       __attribute__((swift_attr("release:immortal"))) FRT {

@@ -40,6 +40,10 @@ struct CXXMethodBridging {
       if (method->getNumParams() != 1)
         return Kind::unknown;
 
+      // Setters do not return anything.
+      if (!method->getReturnType()->isVoidType())
+        return Kind::unknown;
+
       // rdar://89453106 (We need to handle imported properties that return a
       // reference)
       if (method->getParamDecl(0)->getType()->isReferenceType())
