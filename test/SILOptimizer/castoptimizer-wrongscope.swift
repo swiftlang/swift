@@ -12,3 +12,4 @@
 protocol R {}
 extension Float: R {}
 print(1.0 as Float? as! R)
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Xllvm -sil-print-types -emit-sil -o /dev/null %s -Xllvm -sil-print-types -Xllvm -sil-print-debuginfo -Onone -sil-verify-all -Xllvm -sil-print-types -Xllvm -sil-print-after=diagnostic-constant-propagation > /dev/null

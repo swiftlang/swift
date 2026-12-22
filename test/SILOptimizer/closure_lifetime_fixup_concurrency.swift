@@ -15,3 +15,4 @@ public func testAsyncLet(_ n: String) async -> String {
   let result = await first
   return result
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -sil-verify-all  -target %target-swift-5.1-abi-triple -Xllvm -sil-print-types -emit-sil -enable-copy-propagation=false -I %t -o - > /dev/null

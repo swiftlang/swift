@@ -7,3 +7,4 @@
 func g(a: Any.Type) {
   f(a: a)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil %s

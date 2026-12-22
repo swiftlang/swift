@@ -13,3 +13,4 @@ import TestModule
 testit(MyStruct())
 
 // CHECK-NOT: sil_witness_table MyStruct: Proto module TestModule
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O %s -I %t -emit-sil > /dev/null

@@ -217,3 +217,5 @@ public func storeBytesToPointer(_ p: UnsafeMutableRawPointer, _ i: Int) {
   p.storeBytes(of: i, as: Int.self)
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name=test -emit-sil %s -O > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name=test -enable-move-inout-stack-protector -emit-sil %s -O -enable-stack-protector > /dev/null

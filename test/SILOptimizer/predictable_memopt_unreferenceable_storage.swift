@@ -18,3 +18,4 @@ struct T {
 // CHECK:       bb0(%0 : $StructWithBitfields, %1 : $S, %2 : $@thin T.Type):
 // CHECK:         [[RESULT:%.*]] = struct $T (%0 : $StructWithBitfields, %1 : $S)
 // CHECK:         return [[RESULT]]
+// RUN: %target-swift-frontend(mock-sdk: %clang-importer-sdk -Xcc -isystem -Xcc %clang-importer-sdk-path/usr/include) -enable-sil-opaque-values -Xllvm -sil-print-types -emit-sil %s > /dev/null

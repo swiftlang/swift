@@ -23,3 +23,4 @@ final class Bar {
 
     var foo: Foo
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -enforce-exclusivity=unchecked -emit-sil %s > /dev/null

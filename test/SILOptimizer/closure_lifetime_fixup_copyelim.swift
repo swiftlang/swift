@@ -32,3 +32,4 @@ public struct Nicate {
 }
 
 private let foos = [1, 2, 3]
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil %s -O > /dev/null

@@ -67,3 +67,4 @@ bb0(%0 : $*Wrapper):
   %r = tuple ()
   return %r : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -I %t -enable-sil-verify-all -lower-aggregate-instrs %t/main.sil > /dev/null

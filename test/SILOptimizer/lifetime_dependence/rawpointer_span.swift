@@ -98,3 +98,5 @@ func storeGeneric<T: ~Escapable>(value: T) {
   unsafe p.storeBytes(of: value, as: T.self)
 }
 */
+// RUN: %target-swift-frontend -enable-sil-opaque-values -primary-file %s -parse-as-library -emit-sil -o /dev/null -verify -sil-verify-all -module-name test -define-availability "Span 0.1:macOS 9999, iOS 9999, watchOS 9999, tvOS 9999, visionOS 9999" -strict-memory-safety -enable-experimental-feature Lifetimes
+// RUN: %target-swift-frontend -enable-sil-opaque-values -enable-lifetime-resolution -primary-file %s -parse-as-library -emit-sil -o /dev/null -verify -sil-verify-all -module-name test -define-availability "Span 0.1:macOS 9999, iOS 9999, watchOS 9999, tvOS 9999, visionOS 9999" -strict-memory-safety -enable-experimental-feature Lifetimes

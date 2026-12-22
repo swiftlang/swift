@@ -49,3 +49,4 @@ func accessMutableCapture() -> (() -> ()) {
   let _ = consume x2 // expected-error {{'consume' cannot be applied to escaping captures}}
   return f
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -verify %s -emit-sil -o /dev/null

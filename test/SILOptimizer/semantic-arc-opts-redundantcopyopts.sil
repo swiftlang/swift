@@ -293,3 +293,4 @@ bb0(%0 : @guaranteed $ContainsKlass):
 }
 
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -module-name Swift -enable-sil-verify-all -semantic-arc-opts -sil-semantic-arc-peepholes-redundant-copyvalue-elim %s > /dev/null

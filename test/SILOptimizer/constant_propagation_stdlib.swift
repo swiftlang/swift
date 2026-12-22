@@ -94,3 +94,5 @@ public func isConcrete_concrete_caller(_ x: MyInt) -> Builtin.Int1 {
 public func main(x: MyInt) -> (Builtin.Int1, Builtin.Int1, Builtin.Int1) {
   return (isConcrete_true(x), isConcrete_false(x), isConcrete_concrete_caller(x))
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name constant_propagation_stdlib %s -Xllvm -sil-print-types -emit-sil -enable-builtin-module -o - > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name constant_propagation_stdlib %s -Xllvm -sil-print-types -emit-sil -enable-builtin-module -o - -O > /dev/null

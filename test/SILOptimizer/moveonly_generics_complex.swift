@@ -63,3 +63,4 @@ func _withUnprotectedUnsafeTemporaryAllocation<T: ~Copyable, R: ~Copyable>(
   case .failure(let error): return try _rethrowsViaClosure { throw error }
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -verify %s -enable-experimental-feature BuiltinModule -sil-verify-all

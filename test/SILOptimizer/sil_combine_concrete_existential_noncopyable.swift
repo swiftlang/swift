@@ -23,3 +23,4 @@ public func g() {
   let e: any P = S()
   f(e)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O %s > /dev/null

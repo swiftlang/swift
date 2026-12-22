@@ -18,3 +18,4 @@ func setStorageTo(_ newValue: String) {
   setStorage(to: newValue)
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil -primary-file %s > /dev/null

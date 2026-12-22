@@ -29,3 +29,4 @@ public struct AFDResilient {
     @_lifetime(borrow self)
     borrowing func getSpan() -> RawSpan { fatalError() }
 }
+// RUN: not %target-swift-frontend -enable-sil-opaque-values -enable-experimental-feature AddressableTypes -enable-experimental-feature Lifetimes -enable-library-evolution -emit-sil -verify %s

@@ -32,3 +32,4 @@ public final class MyBuffer<Element> {
     }
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -O -emit-sil  %s > /dev/null

@@ -25,3 +25,4 @@ public class C {
 public func freestanding() -> C {
     return C()
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -enable-assembly-vision-all -emit-sil %s -Osize -o - -module-name main > /dev/null

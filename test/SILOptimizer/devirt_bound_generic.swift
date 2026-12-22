@@ -35,3 +35,4 @@ public func testDevirt(a: A<Int>) -> Int32 {
   return a.doSomething()
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -emit-object %s

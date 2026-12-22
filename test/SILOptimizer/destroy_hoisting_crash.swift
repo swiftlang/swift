@@ -19,3 +19,4 @@ public struct S {
   }
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O %s -emit-sil -o /dev/null

@@ -72,3 +72,4 @@ func returnWrapperStruct() -> WrapperStruct {
 // CHECK: store [[S3]] to %0 : $*WrapperStruct
 // CHECK: [[RESULT:%.*]] = tuple ()
 // CHECK: return [[RESULT]] : $()
+// RUN: %target-swift-frontend -enable-sil-opaque-values  -O -module-name=test -enable-library-evolution -Xllvm -sil-print-types -emit-sil -primary-file %s > /dev/null

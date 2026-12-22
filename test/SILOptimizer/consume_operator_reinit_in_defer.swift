@@ -50,3 +50,4 @@ func testSometimesReinitInConditional<T>(x: inout T, y: T) { // not-really expec
     }
     consume(consume x) // not-really expected-note{{consumed here}}
 }
+// RUN: not --crash %target-swift-frontend -enable-sil-opaque-values -emit-sil -verify %s

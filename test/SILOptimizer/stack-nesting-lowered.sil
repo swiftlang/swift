@@ -38,3 +38,4 @@ bb0:
   %ret = tuple ()
   return %ret : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-disable-input-verify -test-runner %s -o /dev/null > /dev/null

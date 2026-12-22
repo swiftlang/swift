@@ -33,3 +33,4 @@ private struct ListProcessor: ~Copyable {
         }
     }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -verify %s

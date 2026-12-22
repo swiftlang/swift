@@ -268,3 +268,4 @@ bb0(%0 : @guaranteed $Kl):
   %t = tuple ()
   return %t
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -lifetime-resolution -sil-verify-all > /dev/null

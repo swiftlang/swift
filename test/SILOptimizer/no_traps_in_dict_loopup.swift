@@ -11,3 +11,4 @@ public func testit(_ s: [Int : Int]) -> Int? {
   return s[27]
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-ir -parse-as-library -primary-file %s > /dev/null

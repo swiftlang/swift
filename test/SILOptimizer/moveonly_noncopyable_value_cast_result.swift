@@ -47,3 +47,5 @@ func globalOptionalExistential() -> Bool {
   // expected-error@-1 {{cannot consume non-'Copyable' stored property 'global' that is global}}
   return false
 }
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values %s -target %target-future-triple -sil-verify-all -verify
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values -O %s -target %target-future-triple -sil-verify-all -verify

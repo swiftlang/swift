@@ -387,3 +387,4 @@ public func testSwiftErrorClassToNSError(_ e: SwiftErrorClass) -> NSError? {
 public func testForcedSwiftErrorClassToNSError(_ e: SwiftErrorClass) -> NSError {
   return e as! NSError
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -Xllvm -sil-disable-pass=FunctionSignatureOpts -Xllvm -sil-print-types -emit-sil %s > /dev/null

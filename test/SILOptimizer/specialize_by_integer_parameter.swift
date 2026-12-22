@@ -11,3 +11,4 @@ public struct Foo<let count: Int> {
 		return count
     }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -target %target-swift-6.2-abi-triple -emit-sil -O %s > /dev/null

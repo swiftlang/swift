@@ -138,3 +138,4 @@ bb3(%7 : @reborrow $Klass):
   %11 = tuple ()
   return %11
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -semantic-arc-opts %s > /dev/null

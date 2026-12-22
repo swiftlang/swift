@@ -410,3 +410,4 @@ sil_witness_table hidden <T where T : AnyObject> S3<T>: HasFoo module tot {
 sil_witness_table hidden <T where T : C> S4<T>: HasFoo module tot {
   method #HasFoo.foo: <Self where Self : HasFoo> (Self) -> () -> () : @witnessS4
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all -wmo -performance-constant-propagation -simplify-cfg -sil-combine -jumpthread-simplify-cfg -sil-combine -devirtualizer -generic-specializer %s > /dev/null

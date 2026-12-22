@@ -658,3 +658,4 @@ bb3(%2 : @owned $Klass):
   destroy_value %0
   return %2
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -destroy-hoisting %s > /dev/null

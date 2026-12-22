@@ -19,3 +19,4 @@ public func testDiscarded(_ p: UnsafeMutableRawPointer, _ count: Int, _ iteratio
     _ = Array(UnsafeBufferPointer(start: p.assumingMemoryBound(to: UInt8.self), count: count))
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -O -module-name=test %s -emit-sil > /dev/null

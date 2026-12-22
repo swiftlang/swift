@@ -190,3 +190,6 @@ bb0(%0 : @owned $String, %1 : $Int):
   %r = tuple ()
   return %r : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -onone-simplification -simplify-instruction=tuple > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -simplification -simplify-instruction=tuple > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -sil-combine > /dev/null

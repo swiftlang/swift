@@ -192,3 +192,4 @@ public func driver() {
   WhatShouldIDo(b4)
   WhatShouldIDo2(b4)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -sil-verify-all -Xllvm -sil-inline-generics -O %s -emit-sil > /dev/null

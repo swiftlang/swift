@@ -39,3 +39,5 @@ public struct MyStruct {
   public static let c: (Any?, (any Sendable)?) = (nil, nil)
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -module-name=test -emit-sil > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -O -module-name=test -emit-sil > /dev/null

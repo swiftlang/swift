@@ -407,3 +407,4 @@ bb7:
 bb8:
   return %6 : $MyBool
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -parse-serialized-sil -enable-sil-verify-all %s -array-property-opt > /dev/null

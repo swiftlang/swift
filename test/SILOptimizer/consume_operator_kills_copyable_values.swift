@@ -470,3 +470,4 @@ func test_83277() {
     _ = values.first    // expected-note {{used here}}
     _ = values.last     // expected-note {{used here}}
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -verify %s -parse-stdlib -emit-sil -o /dev/null

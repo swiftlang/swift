@@ -35,3 +35,4 @@ class RequiresInitsDerived : Gizmo {
 
   func f() { }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -sdk %S/../SILGen/Inputs %s -I %S/../SILGen/Inputs -enable-source-import -parse-stdlib -o /dev/null -verify

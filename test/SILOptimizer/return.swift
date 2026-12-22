@@ -266,3 +266,4 @@ class C_56857 {
     }
   } // expected-error {{missing return in class method expected to return 'Int'}}
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-sil -verify

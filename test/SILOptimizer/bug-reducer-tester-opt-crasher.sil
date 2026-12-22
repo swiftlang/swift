@@ -42,3 +42,5 @@ bb0:
   %9999 = tuple()
   return %9999 : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -bug-reducer-tester %s -bug-reducer-tester-failure-kind=opt-crasher -bug-reducer-tester-target-func='target_func_2' > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -bug-reducer-tester -bug-reducer-tester-failure-kind=opt-crasher %s > /dev/null

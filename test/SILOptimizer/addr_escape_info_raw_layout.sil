@@ -107,3 +107,4 @@ bb0:
   %8 = tuple ()
   return %8 : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -test-runner -o /dev/null -enable-experimental-feature RawLayout > /dev/null

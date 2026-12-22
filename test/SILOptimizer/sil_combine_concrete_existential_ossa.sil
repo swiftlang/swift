@@ -80,3 +80,4 @@ bb0(%0 : @owned $T):
   %11 = apply %10<T>(%0) : $@convention(thin) <T where T : P> (@owned T) -> ()
   return %6
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -sil-combine > /dev/null

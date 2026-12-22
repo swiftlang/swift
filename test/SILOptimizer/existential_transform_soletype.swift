@@ -50,3 +50,4 @@ internal class SCC: SPP {
   let x = opt1(b:b)
   return x
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -wmo -Xllvm -enable-existential-specializer -Xllvm -sil-disable-pass=GenericSpecializer -Xllvm -sil-disable-pass=FunctionSignatureOpts -Xllvm -sil-disable-pass=SILCombine -emit-sil -sil-verify-all %s > /dev/null

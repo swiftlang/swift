@@ -1101,3 +1101,4 @@ public func testNonAddressMemBehavior(_ N: Int) {
   let listOfStrings: [String] = (0..<10).map { "This is the number: \($0)!\n" }
   let stream = StreamClass()
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name access_marker_verify -enable-verify-exclusivity -enforce-exclusivity=checked -Xllvm -sil-print-types -emit-silgen -swift-version 4 -parse-as-library %s > /dev/null

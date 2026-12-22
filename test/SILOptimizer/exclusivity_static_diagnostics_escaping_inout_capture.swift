@@ -17,3 +17,5 @@ func test(_ x: inout Int) { // expected-note {{parameter 'x' is declared 'inout'
     x += 1 // expected-note {{captured here}}
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -verify -Onone %s -o /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -verify -O %s -o /dev/null

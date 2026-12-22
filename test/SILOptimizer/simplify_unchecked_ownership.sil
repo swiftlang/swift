@@ -38,3 +38,5 @@ bb0(%0 : @owned $B):
   %r = tuple ()
   return %r
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -onone-simplification -simplify-instruction=unchecked_ownership > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -simplification -simplify-instruction=unchecked_ownership > /dev/null

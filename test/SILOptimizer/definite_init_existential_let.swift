@@ -25,3 +25,4 @@ func immutableP(field: P) {
   x = field
   x.bar = 4 // expected-error{{cannot mutate property 'bar' of immutable value 'x'}}
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -verify %s

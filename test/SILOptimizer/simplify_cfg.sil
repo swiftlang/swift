@@ -3143,3 +3143,4 @@ bb6:
   return %17 : $()
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-objc-interop -enforce-exclusivity=none -enable-sil-verify-all %s -jumpthread-simplify-cfg > /dev/null

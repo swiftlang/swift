@@ -37,3 +37,4 @@ public func copyOut(_ n: Int) -> UnsafeMutablePointer<Element> {
   return dst
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -module-name main -emit-sil %s > /dev/null

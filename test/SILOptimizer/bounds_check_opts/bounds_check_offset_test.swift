@@ -310,3 +310,4 @@ public func testOffset(_ v: borrowing Span<Int>, _ base: Int, _ n: Int) -> Int {
   }
   return sum
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O %s > /dev/null

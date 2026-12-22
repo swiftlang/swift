@@ -31,3 +31,4 @@ public class MOHaver {
     self.mo = MO()
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name moveonly_class_inits_end_to_end %s -emit-sil -o - > /dev/null

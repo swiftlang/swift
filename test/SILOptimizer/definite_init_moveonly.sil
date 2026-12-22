@@ -38,3 +38,4 @@ next:
 	dealloc_stack %s
 	return undef : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -module-name definite_init_moveonly -enable-sil-verify-all -definite-init %s > /dev/null

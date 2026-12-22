@@ -1832,3 +1832,4 @@ bb6(%64 : $Int):
   dealloc_stack %8 : $*Array<Array<Int>>
   return %64 : $Int
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -parse-serialized-sil -enable-sil-verify-all  -bcopts  %s > /dev/null

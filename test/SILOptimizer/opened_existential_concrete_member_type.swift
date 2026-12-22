@@ -21,3 +21,4 @@ public func test(_ a: G<S>, _ b: G<S>) {
   return caller(b)
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-ir %s

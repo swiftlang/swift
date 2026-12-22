@@ -287,3 +287,5 @@ bb3:
   destroy_value %3
   return %9
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -simplification -simplify-instruction=begin_borrow > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -onone-simplification -simplify-instruction=begin_borrow > /dev/null

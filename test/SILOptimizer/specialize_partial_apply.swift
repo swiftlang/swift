@@ -245,3 +245,4 @@ print(testit3_throwing(false))
 // CHECK-OUTPUT: 125
 print(testit3_throwing(true))
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -Xllvm -sil-disable-pass=FunctionSignatureOpts -module-name=test -Xllvm -sil-print-types -emit-sil -primary-file %s > /dev/null

@@ -151,3 +151,4 @@ bb9:
   %20 = tuple ()
   return %20 : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -jumpthread-simplify-cfg > /dev/null

@@ -45,3 +45,4 @@ public func spinMainActor(_ n: Int) {
 // NOESCAPE-NOT: destroy_not_escaped_closure
 
 // NOESCAPE-IR-NOT: swift_isEscapingClosureAtFileLocation
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-ir -target %target-swift-5.9-abi-triple -module-name main %s > /dev/null

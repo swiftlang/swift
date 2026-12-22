@@ -59,3 +59,4 @@ func swapUr(_ u0: inout Ur, _ u1: inout Ur) {
   u0 = u1
   u1 = tmp
 }
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values %s -sil-verify-all -verify

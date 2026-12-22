@@ -297,3 +297,4 @@ bb5:
   %999 = tuple ()
   return %999 : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -access-storage-dump -enable-access-storage-dump-uses -enable-sil-verify-all -o /dev/null > /dev/null

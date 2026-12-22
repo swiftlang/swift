@@ -423,3 +423,4 @@ public func deferTest<T>(_ x: __owned T) { // expected-error {{'x' used after co
     }
     print("do Something")
 }
+// RUN: not %target-swift-frontend -enable-sil-opaque-values -sil-verify-all -verify %s -parse-stdlib -emit-sil -o /dev/null

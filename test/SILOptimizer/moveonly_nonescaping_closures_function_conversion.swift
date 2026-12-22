@@ -23,3 +23,4 @@ struct B {
     func takeClosure<T>(_ f: () throws -> T) throws -> T { try f() }
     func takeP(_: some P) throws {}
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -verify %s

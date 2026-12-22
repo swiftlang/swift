@@ -157,3 +157,4 @@ func asOptionalOnBorrowed(_ box: borrowing any P & ~Copyable) -> Int {
   // expected-note @-1 {{consumed here}}
   return -1
 }
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values %s -target %target-future-triple -sil-verify-all -verify

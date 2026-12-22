@@ -721,3 +721,4 @@ func consumeInoutAliasable<T>(_ x: inout T, other: T) {
     x = other
   }()
 }
+// RUN: not --crash %target-swift-frontend -enable-sil-opaque-values -verify %s -parse-stdlib -emit-sil -o /dev/null

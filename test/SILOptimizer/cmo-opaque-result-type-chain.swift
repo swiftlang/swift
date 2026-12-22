@@ -66,3 +66,4 @@ public func testMA() { _ = S().ma() }
 // CHECK-NOT:     function_ref
 // CHECK:       } // end sil function '$s6Client6testPA3Lib1P_pyF'
 public func testPA() -> any P { pa() }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -sil-verify-all %t/Client.swift -I%t > /dev/null

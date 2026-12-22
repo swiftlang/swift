@@ -54,3 +54,4 @@ public
 func checkIt(_ t: Task<Int, Never>) async -> Int {
   await t.value
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -enable-experimental-async-demotion -target %target-swift-5.1-abi-triple -module-name main -O -emit-sil -primary-file %s > /dev/null

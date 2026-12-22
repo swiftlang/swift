@@ -54,3 +54,4 @@ public func testSwapViaWitness(_ a: inout [String], _ i: Int, _ j: Int) {
   swapit(&a, i, j)
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -module-name=test -emit-sil -primary-file %s > /dev/null

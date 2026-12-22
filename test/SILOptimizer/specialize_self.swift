@@ -20,3 +20,4 @@ class Base {
     return cast(x)
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name specialize_self -Xllvm -sil-full-demangle  -O -sil-inline-threshold 0 -emit-sil -primary-file %s > /dev/null

@@ -51,3 +51,4 @@ public func singleNonSmolChar() -> Character {
   return "👩‍👩‍👦‍👦"
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -disable-readonly-static-objects -O -emit-ir  %s > /dev/null

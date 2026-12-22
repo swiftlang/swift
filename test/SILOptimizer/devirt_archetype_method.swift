@@ -51,3 +51,4 @@ func main() {
   aMethod(x)
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil -primary-file %s > /dev/null

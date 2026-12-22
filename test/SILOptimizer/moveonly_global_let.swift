@@ -58,3 +58,11 @@ func manipulateGlobalVar() {
     // FIXME: gives different diagnostics for parse-as-library vs script global
     consume(globalVar) // expected-error{{consume}}
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -DADDRESS_ONLY -emit-sil -verify %s
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -DLOADABLE -emit-sil -verify %s
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -DTRIVIAL -emit-sil -verify %s
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -DEMPTY -emit-sil -verify %s
+// RUN: %target-swift-frontend -enable-sil-opaque-values -DADDRESS_ONLY -emit-sil -verify %s
+// RUN: %target-swift-frontend -enable-sil-opaque-values -DLOADABLE -emit-sil -verify %s
+// RUN: %target-swift-frontend -enable-sil-opaque-values -DTRIVIAL -emit-sil -verify %s
+// RUN: %target-swift-frontend -enable-sil-opaque-values -DEMPTY -emit-sil -verify %s

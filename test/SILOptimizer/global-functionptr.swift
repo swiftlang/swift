@@ -47,3 +47,4 @@ public func testit(_ i: Int) {
   funcPtrs[i].cl()
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -parse-as-library -num-threads 2 -emit-module -emit-module-path=%t/Test.swiftmodule -module-name=Test %s %t/empty.swift -c -o %t/test.o -o %t/empty.o

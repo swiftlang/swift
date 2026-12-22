@@ -100,3 +100,4 @@ bb0(%0 : $*String, %1: $*String):
   %r = tuple ()
   return %r
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -lower-address-instructions > /dev/null

@@ -1031,3 +1031,4 @@ func isolationOfConsumingFunction(
   consumeIsolatedAny(f)
   return isolation
 }
+// RUN: not %target-swift-frontend -enable-sil-opaque-values -emit-sil %s -verify -sil-verify-all -target %target-swift-5.1-abi-triple

@@ -35,3 +35,4 @@ public func testConformance() {
   let ptc: P.Type = getPFromC()
   callFoo(ptype: ptc)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values  -I %t -O -Xllvm -sil-print-types -emit-sil -sil-verify-all -parse-as-library %s > /dev/null

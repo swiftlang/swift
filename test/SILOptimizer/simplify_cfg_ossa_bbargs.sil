@@ -196,3 +196,4 @@ bb3(%4 : $Builtin.Int32):
   return %5 : $()
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -test-runner %s > /dev/null

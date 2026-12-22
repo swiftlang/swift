@@ -730,3 +730,4 @@ func arrayInitLiteralFlowSensitive() -> ContainsArray {
 func invokeArrayInitLiteralFlowSensitive() {
   #assert(arrayInitLiteralFlowSensitive().x == 1)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -enable-experimental-static-assert -emit-sil %s -verify

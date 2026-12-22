@@ -50,3 +50,6 @@ bb0:
   %0 = tuple ()
   return %0 : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -access-enforcement-selection -diagnose-static-exclusivity -sil-print-closure-groups -sil-print-pass-name %s -o /dev/null > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -access-enforcement-selection -diagnose-static-exclusivity -sil-print-closure-groups -sil-print-pass-name -sil-verify-around-pass=access-enforcement-selection,diagnose-static-exclusivity %s -o /dev/null > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -access-enforcement-selection -diagnose-static-exclusivity -sil-print-before=access-enforcement-selection %s -o /dev/null > /dev/null

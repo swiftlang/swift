@@ -388,3 +388,4 @@ func testMetatypeInterpolation<T>(of type: T.Type) {
     // CHECK: [[EXIT]]:
     // CHECK-NEXT: ret void
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-ir -O -enable-copy-propagation -enable-lexical-lifetimes=false -primary-file %s > /dev/null

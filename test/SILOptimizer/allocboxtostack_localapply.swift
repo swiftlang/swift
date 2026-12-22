@@ -198,3 +198,4 @@ public func call2localfuncs() -> Int {
 // CHECK-LABEL: sil {{.*}} @$s26allocboxtostack_localapply15call2localfuncsSiyF13innerFunctionL_yyFTf0s_n :
 // CHECK-NOT:     begin_access
 // CHECK:       } // end sil function '$s26allocboxtostack_localapply15call2localfuncsSiyF13innerFunctionL_yyFTf0s_n'
+// RUN: %target-swift-frontend -enable-sil-opaque-values -enable-copy-propagation=requested-passes-only -enable-lexical-lifetimes=false -emit-sil %s -O > /dev/null

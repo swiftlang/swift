@@ -214,3 +214,4 @@ private func devirtualizeClassMethodWithTypedThrow<E: Error>(_ x: Cl, e: E.Type)
   try! x.foo(e)
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -sil-verify-all -primary-file %s -Xllvm -sil-print-types -emit-sil -o - -verify > /dev/null

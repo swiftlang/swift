@@ -87,3 +87,4 @@ public func testSubscript(_ ubp: UnsafeRawBufferPointer) -> Int64 {
   }
   return sum
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -Osize -emit-ir  %s > /dev/null

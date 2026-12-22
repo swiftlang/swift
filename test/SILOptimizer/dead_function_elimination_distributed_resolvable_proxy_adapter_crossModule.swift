@@ -128,3 +128,5 @@ public distributed actor GreeterImpl: Greeter {
 
 // CHECK-IMPL-LABEL: GreeterImpl.$distributedProxyAdapter$currentSelf
 // CHECK-IMPL: [distributed_proxy_adapter_thunk]
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -module-name GreeterAPILib -target %target-swift-6.0-abi-triple -plugin-path %swift-plugin-dir -enable-library-evolution -I %t %t/src/GreeterAPILib.swift > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -module-name GreeterImplLib -target %target-swift-6.0-abi-triple -plugin-path %swift-plugin-dir -enable-library-evolution -I %t %t/src/GreeterImplLib.swift > /dev/null

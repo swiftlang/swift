@@ -77,3 +77,4 @@ bb0(%0 : @guaranteed $Container):
   %4 = apply %3(%2, %0) : $@convention(method) (Int, @guaranteed Container) -> @owned Klass
   return %4
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all -function-signature-opts %s > /dev/null

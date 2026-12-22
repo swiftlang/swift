@@ -39,3 +39,4 @@ struct TestStruct : Proto {
 }
 
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -primary-file %s -parse-as-library -emit-ir -O > /dev/null

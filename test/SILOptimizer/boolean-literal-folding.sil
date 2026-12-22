@@ -140,3 +140,4 @@ bb3:
   return %r : $()
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -boolean-literal-folding > /dev/null

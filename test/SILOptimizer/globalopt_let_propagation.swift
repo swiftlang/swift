@@ -388,3 +388,4 @@ public func test_static_struct_let_tuple_wrapped_ints() -> Int {
 public func test_static_class_let_tuple_wrapped_ints() -> Int {
   return C.IT1.0.0 + C.IT2.1
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -O -emit-sil -primary-file %s > /dev/null

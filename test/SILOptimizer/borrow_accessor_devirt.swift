@@ -34,3 +34,4 @@ func testDevirt() -> Int {
 
 print(testDevirt())
 
+// RUN: not --crash %target-swift-frontend -enable-sil-opaque-values -O -emit-sil %s > /dev/null

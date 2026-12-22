@@ -225,3 +225,4 @@ bb0(%0 : @closureCapture $*any P):
   %4 = apply %3<@opened(3, any P) Self>(%2) : $@convention(witness_method: P) <τ_0_0 where τ_0_0 : P> (@in_guaranteed τ_0_0) -> @owned C
   return %4 : $C
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all -closure-specialization %s > /dev/null

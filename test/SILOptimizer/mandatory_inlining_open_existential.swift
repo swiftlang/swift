@@ -29,3 +29,4 @@ func callee(p: any P) -> any P {
 func caller(p: any P) -> any P {
   return callee(p: p)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Xllvm -sil-print-types -emit-sil -O -primary-file %s > /dev/null

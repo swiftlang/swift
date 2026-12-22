@@ -462,3 +462,5 @@ bb3:
   %r = tuple ()
   return %r
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -onone-simplification -simplify-instruction=load_borrow > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -simplification -simplify-instruction=load_borrow > /dev/null

@@ -83,3 +83,4 @@ public struct IndirectEnum {
         print(containsFalse)
     }
 }
+// RUN: %{python} %S/../Inputs/timeout.py 20 %target-swift-frontend -enable-sil-opaque-values -O -parse-as-library %s -emit-sil > /dev/null

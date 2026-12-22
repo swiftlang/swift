@@ -60,3 +60,4 @@ func callee(_ handler: () -> Void)
 
 @_silgen_name("callClosure")
 func callClosure(_ closure: () -> ())
+// RUN: %target-swift-frontend -enable-sil-opaque-values -I %t %t/test.swift -O -emit-sil > /dev/null

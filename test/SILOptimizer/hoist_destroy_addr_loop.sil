@@ -107,3 +107,5 @@ bb4:
  %23 = tuple ()   
  return %23 : $()   
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -opt-mode=none  -enable-sil-verify-all %s -destroy-addr-hoisting > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -opt-mode=speed -enable-sil-verify-all %s -destroy-addr-hoisting > /dev/null

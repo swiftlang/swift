@@ -97,3 +97,4 @@ class ConcreteGrandchild : ConcreteChild {
     super.method()
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil  %s > /dev/null

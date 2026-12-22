@@ -49,3 +49,5 @@ func castToC<T: Q>(_ value: T) -> C? {
 public func castExistentialToClass(_ value: any Q) -> C? {
   return castToC(value)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -o /dev/null %s -O -cross-module-optimization -sil-verify-all
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -o /dev/null %s -O -enable-cmo-everything -sil-verify-all

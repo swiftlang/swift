@@ -279,3 +279,4 @@ sil_vtable Vista {
 
 // Mappings from '#fileID' to '#filePath':
 //   'bug/explore.swift' => 'explore.swift'
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -Xllvm -sil-print-types -emit-sil > /dev/null

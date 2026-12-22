@@ -63,3 +63,5 @@ func inoutParam(_ x: inout Foo, y: consuming Foo, z: consuming Foo) {
     // CHECK: debug_value [[X]] : $*Foo, var, name "x"
     x = z
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Xllvm -sil-print-types -emit-sil -g %s > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -DADDRESS_ONLY -Xllvm -sil-print-types -emit-sil -g %s > /dev/null

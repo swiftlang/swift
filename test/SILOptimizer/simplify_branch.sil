@@ -1352,3 +1352,5 @@ bb3(%4 : @guaranteed $Mixed):
   end_borrow %6 : $Mixed
   return %8 : $Builtin.Int64
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -simplification -simplify-instruction=br > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -onone-simplification -simplify-instruction=br -sil-print-debuginfo > /dev/null

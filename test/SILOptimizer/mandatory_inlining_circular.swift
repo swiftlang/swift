@@ -8,3 +8,4 @@
   return waldo(x); // expected-error {{inlining 'transparent' functions forms circular loop}} expected-note 1 {{while inlining here}}
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -sil-verify-all -emit-sil %s -o /dev/null -verify

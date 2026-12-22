@@ -92,3 +92,4 @@ bb2(%10 : $@thick any P.Type):
 bb3(%13 : $Builtin.Int1):
   return %13
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -simplify-cfg > /dev/null

@@ -34,3 +34,4 @@ func deferredInitClosureCapture() {
     }
     take { nc.f() }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -verify %s

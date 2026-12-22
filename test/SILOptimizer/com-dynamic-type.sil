@@ -20,3 +20,5 @@
 // EFFECTS: [global: read,write,copy,destroy,allocate,deinit_barrier]
 // EFFECTS-LABEL: sil {{.*}}@com_unused_dynamic_type
 // EFFECTS: [global: read,write,copy,destroy,allocate,deinit_barrier]
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-experimental-com-interop -I %t -enable-sil-verify-all -common-subexpression-elimination -dce %S/../Inputs/COMDynamicType.sil > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-experimental-com-interop -I %t -compute-side-effects %S/../Inputs/COMDynamicType.sil > /dev/null

@@ -106,3 +106,5 @@ public enum Optional<Wrapped> {
 public func xx(x: inout Z, y: Z) {
     x[{ let _ = y }] = y
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -parse-stdlib -module-name Swift %s
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -parse-stdlib -module-name Swift %s

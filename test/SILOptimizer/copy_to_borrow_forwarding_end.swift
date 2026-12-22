@@ -36,3 +36,4 @@ func g(_ input: inout PSpan, _ i: Int) throws -> UInt8 {
   var s = try input.seeking(toOffset: i).seeking(toRelativeOffset: i)
   return s.consumeByte()
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -sil-verify-all -parse-as-library -enable-experimental-feature Lifetimes -primary-file %s -o /dev/null

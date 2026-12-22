@@ -86,3 +86,5 @@ bb0(%source : @guaranteed $NativeBase):
   %unit = tuple ()
   return %unit : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-experimental-com-interop -I %t -enable-sil-verify-all -copy-propagation -simplification -simplify-instruction=destroy_value %s > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-experimental-com-interop -I %t -compute-side-effects %s > /dev/null

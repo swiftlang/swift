@@ -35,3 +35,6 @@ bb0:
   %1 = apply %0() : $@convention(thin) () -> Builtin.Int32
   return %1 : $Builtin.Int32
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -early-inline -sil-inline-threshold=50 > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -inline -sil-inline-threshold=50 > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -inline -sil-inline-threshold=50 -module-name Swift > /dev/null

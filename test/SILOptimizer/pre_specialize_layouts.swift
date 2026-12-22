@@ -307,3 +307,5 @@ public func usePrespecializedEntryPointsAvailability() {
 // NONE: sil @$s30pre_specialized_module_layouts16publicInlineableyyxlFSd_Ts5 : $@convention(thin) (Double) -> () {
 @_specialize(exported: true, target: publicInlineable(_:), where T == Double)
 public func specializeTarget<T>(_ t: T) {}
+// RUN: %target-swift-frontend -enable-sil-opaque-values -I %t -O -Xllvm -sil-disable-pass=function-signature-opts -Xllvm -sil-print-types -emit-sil %s > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -I %t -Onone -Xllvm -sil-print-types -emit-sil %s > /dev/null

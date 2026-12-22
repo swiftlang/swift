@@ -70,3 +70,4 @@ bb0(%0 : $*Builtin.Borrow<MoveOnlyStruct>, %1 : $*MoveOnlyStruct):
   %r = tuple ()
   return %r : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -onone-simplification -simplify-instruction=init_borrow_addr > /dev/null

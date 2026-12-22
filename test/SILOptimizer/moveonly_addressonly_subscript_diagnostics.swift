@@ -357,3 +357,4 @@ public func testSubscriptGetModifyThroughParentClass_BaseLoadable_ResultAddressO
     m.computedTester2[0].nonMutatingFunc()
     m.computedTester2[0].mutatingFunc()
 }
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values -sil-verify-all -verify %s

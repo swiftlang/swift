@@ -236,3 +236,4 @@ func testArithmeticOverflow_UInt_32bit() {
 func testIntToFloatConversion() {
   _blackHole(Double(9_007_199_254_740_993)) // Ok
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -primary-file %s -o /dev/null -verify

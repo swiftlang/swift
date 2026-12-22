@@ -1237,3 +1237,4 @@ bb2:
   %r = tuple()
   return %r : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -enforce-exclusivity=none -enable-sil-verify-all -cowarray-opt %s > /dev/null

@@ -16,3 +16,4 @@ struct MyVector<let N: Int, T: ~Copyable>: ~Copyable {
     }
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -disable-experimental-parser-round-trip -target %target-swift-6.2-abi-triple -enable-experimental-feature BuiltinModule %s

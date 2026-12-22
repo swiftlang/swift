@@ -49,3 +49,7 @@ func test_ospeed(_ a: A) -> Int {
 
 // CHECK-IR-DAG: attributes [[SIZE_ATTR]] = { minsize optsize "
 // CHECK-IR-DAG: attributes [[NOSIZE_ATTR]] = { "
+// RUN: %target-swift-frontend -enable-sil-opaque-values  -primary-file %s -O -emit-sil > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values  -primary-file %s -Osize -emit-sil > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values  -primary-file %s -O -emit-ir > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values  -primary-file %s -Osize -emit-ir > /dev/null

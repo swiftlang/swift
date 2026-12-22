@@ -59,3 +59,4 @@ bb1(%2 : $Pair):
   br bb1(%2 : $Pair)
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -simplify-bb-args -sroa-bb-args > /dev/null

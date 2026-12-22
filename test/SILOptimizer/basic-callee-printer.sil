@@ -718,3 +718,5 @@ entry(%0 : $InitVal):
   %t = tuple ()
   return %t : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-debuginfo -enable-sil-verify-all %s -basic-callee-printer -o /dev/null > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-debuginfo -enable-sil-verify-all %s -wmo -basic-callee-printer -o /dev/null > /dev/null

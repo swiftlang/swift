@@ -585,3 +585,4 @@ struct Money: ~Copyable {
     assert(balance > 0)
   }
 }
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values -sil-verify-all -verify %s -target %target-swift-5.1-abi-triple

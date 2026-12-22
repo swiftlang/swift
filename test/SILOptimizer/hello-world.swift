@@ -4,3 +4,4 @@
 // RUN: %{python} %utils/process-stats-dir.py --evaluate 'NumSILOptFunctions < 20' %t/stats
 
 print("Hello world")
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -stats-output-dir %t/stats %s -o /dev/null

@@ -69,3 +69,4 @@ public final class M {
 public let global: Int = { 5 }()
 public struct S { public var p: Int = { 7 }() }
 public func defaultArg(_ f: () -> Int = { 1 }) -> Int { f() }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil %s -parse-as-library -module-name K -o /dev/null -Xllvm -sil-print-closure-groups > /dev/null

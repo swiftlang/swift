@@ -34,3 +34,4 @@ bb5:
  return %res : $()
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -arc-sequence-opts %s

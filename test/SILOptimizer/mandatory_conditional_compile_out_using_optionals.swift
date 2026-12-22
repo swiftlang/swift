@@ -132,3 +132,4 @@ func testRefinementProtocolImplKlass() -> MyEnum {
   let x = RefinementProtocolImplKlass()
   return transparentObjectCallee(x)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -Onone %s > /dev/null

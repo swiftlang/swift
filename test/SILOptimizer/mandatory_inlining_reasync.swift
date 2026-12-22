@@ -17,3 +17,4 @@ func reasyncFunction(_ value: Optional<Int>, _ fn: () async throws -> Int) reasy
 func callsReasyncFunction() -> Int {
   return reasyncFunction(nil, { return 321 } )
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Xllvm -sil-print-types -emit-sil -enable-experimental-concurrency -target %target-swift-5.1-abi-triple %s > /dev/null

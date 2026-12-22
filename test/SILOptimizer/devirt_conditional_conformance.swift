@@ -82,3 +82,4 @@ func callFish<T : Fish>(_ x: T) {
 public func testFish() {
   callFish(Outer(x: 0))
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -Xllvm -sil-inline-generics=false -Xllvm -sil-disable-pass=GlobalOpt %s -emit-sil -sil-verify-all > /dev/null

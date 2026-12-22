@@ -552,3 +552,4 @@ bb5:
   %r = tuple ()
   return %r : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all -loop-rotate -looprotate-single-block-loop=true -looprotate-infinite-budget %s > /dev/null

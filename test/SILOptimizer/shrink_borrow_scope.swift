@@ -36,3 +36,4 @@ public func eliminate_copy_of_returned_then_consumed_owned_value(arg: __owned An
 // =============================================================================
 // = TESTS                                                                    }}
 // =============================================================================
+// RUN: %target-swift-frontend -enable-sil-opaque-values -c -O -enable-copy-propagation=optimizing -enable-lexical-lifetimes=true -sil-verify-all -Xllvm -sil-print-final-ossa-module %s > /dev/null

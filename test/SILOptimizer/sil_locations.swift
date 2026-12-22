@@ -27,3 +27,4 @@ func testMandatoryInlining(_ x: Float, b: Bool) -> Float {
 // CHECK: br                                                     {{.*}} line:22:10:minlined
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -primary-file %s -emit-sil -emit-verbose-sil > /dev/null

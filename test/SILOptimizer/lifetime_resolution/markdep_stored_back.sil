@@ -86,3 +86,4 @@ bb0(%0 : @owned $S, %1 : @owned $Kl):
   %t = tuple ()
   return %t
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -lifetime-resolution > /dev/null

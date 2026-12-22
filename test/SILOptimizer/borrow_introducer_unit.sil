@@ -434,3 +434,4 @@ bb0(%0 : $Unmanaged<C>):
   return %8
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -test-runner -sil-disable-input-verify %s -o /dev/null > /dev/null

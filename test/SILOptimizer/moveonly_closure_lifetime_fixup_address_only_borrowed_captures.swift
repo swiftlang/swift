@@ -109,3 +109,4 @@ func testReadDuringClosureLifetime<T>(_ t: T) {
     let x = NoncopyableWithString(t: t, s: "a")
     takeAutoclosure(x.check(), x.s)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil %s > /dev/null

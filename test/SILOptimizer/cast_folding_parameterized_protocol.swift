@@ -81,3 +81,4 @@ public func existential_to_existential<T>(_ p: any P<T>, _ q: any Q) {
   // CHECK: unconditional_checked_cast_addr any Q in {{%.*}} : $*any Q to any P<String> in {{%.*}} : $*any P<String>
   _ = q as! any P<String>
 }
+// RUN: not --crash %target-swift-frontend -enable-sil-opaque-values %s -Xllvm -sil-print-types -emit-sil -target %target-swift-5.7-abi-triple -O -o - > /dev/null

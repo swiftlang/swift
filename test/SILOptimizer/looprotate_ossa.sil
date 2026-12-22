@@ -740,3 +740,4 @@ bb6:
   return %12
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-objc-interop -enforce-exclusivity=none -enable-sil-verify-all -loop-rotate %s > /dev/null

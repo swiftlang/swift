@@ -508,3 +508,5 @@ public func testInnerStructLetEntry() -> Int32 {
   var outer = Outer()
   return testInnerStructLet1(&outer) + testInnerStructLet2(&outer)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name let_properties_opts %s -O -enforce-exclusivity=checked -emit-sil > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name let_properties_opts -primary-file %s -O -emit-sil > /dev/null

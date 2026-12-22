@@ -60,3 +60,4 @@ public final class E : C {
 public func testE(_ x: E) -> Int {
   return (type(of: x) as C.Type).foo()
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name devirt_value_metatypes -emit-sil -O %s > /dev/null

@@ -18,3 +18,5 @@ public func caller(_ x: Int) -> Int {
 	return to_be_inlined(x)
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -g %s -emit-sil > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -g %s -emit-ir > /dev/null

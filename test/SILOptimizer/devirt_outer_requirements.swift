@@ -40,3 +40,4 @@ public func takesDerived<T, V>(_ d: Derived<T>, _ v: V) where T : Q {
 
   // CHECK: return
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O %s > /dev/null

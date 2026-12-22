@@ -135,3 +135,7 @@ public extension PubProto {
   }
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-module %t/Lib.swift -I %t -module-name Lib -package-name pkg -enable-library-evolution -O -wmo -experimental-allow-non-resilient-access -experimental-package-cmo -emit-module -emit-module-path %t/Lib.swiftmodule
+// RUN: %target-sil-opt -enable-sil-opaque-values %t/Lib.swiftmodule -o %t/Lib.sil
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O %t/Client.swift -I %t -package-name pkg -Xllvm -sil-disable-pass=DeadFunctionAndGlobalElimination -o %t/InPkgClient.sil
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O %t/Client.swift -I %t -Xllvm -sil-disable-pass=DeadFunctionAndGlobalElimination -o %t/ExtClient.sil

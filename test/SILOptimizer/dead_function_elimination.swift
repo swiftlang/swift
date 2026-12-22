@@ -242,3 +242,5 @@ public func keepPtrAlive() {
 
 // CHECK-TESTING-LABEL: sil_witness_table Adopt: Prot
 // CHECK-TESTING: DeadWitness{{.*}}: @{{.*}}DeadWitness
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -O -emit-sil > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -O -emit-sil -enable-testing > /dev/null

@@ -16,3 +16,4 @@ class Myclass : NSObject {
   }
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -module-name=test -emit-sil %s | grep -v debug_value > /dev/null

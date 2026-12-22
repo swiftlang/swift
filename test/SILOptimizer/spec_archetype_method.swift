@@ -43,3 +43,4 @@ func interesting_code_here() {
   generic_call(x: x)
   useFoo(x: x)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name spec_archetype_method -O -Xllvm -sil-disable-pass=FunctionSignatureOpts -disable-arc-opts -emit-sil -primary-file %s > /dev/null

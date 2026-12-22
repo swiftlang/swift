@@ -150,3 +150,4 @@ bb3:
   %99 = tuple()
   return %99 : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -test-runner %s -o /dev/null > /dev/null

@@ -19,3 +19,4 @@ public func loop(over a: borrowing Span<UInt8>, using b: borrowing Span<Int>) ->
   return result
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-ir -O -disable-availability-checking -enable-experimental-feature Lifetimes > /dev/null

@@ -15,3 +15,4 @@ public struct Wrapper<Symbol: Hashable & Comparable>: Hashable {
 public struct PartitionSet<Symbol: Hashable & Comparable>: Equatable, Hashable {
   public var partitions: Set<Set<Symbol>>
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O %s

@@ -62,3 +62,5 @@ private struct EntityIterator<T: Hashable>: IteratorProtocol {
 }
 
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-module -wmo -enable-default-cmo -parse-as-library %t/Lib.swift -emit-module-path=%t/Lib.swiftmodule -module-name=Lib -enable-testing -I%t
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -sil-verify-all %t/Client.swift -I%t

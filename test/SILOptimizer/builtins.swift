@@ -22,3 +22,4 @@ public func storeBytes<T : BitwiseCopyable>(
 ) {
   Builtin.storeRaw(value, (self + offset)._rawValue)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -enable-builtin-module -O -Xllvm -sil-print-types -emit-sil %s | %IRGenFileCheck %s

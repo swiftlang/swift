@@ -32,3 +32,4 @@ struct Doit {
       rewriteTwo(&m3.s1, &m4.s2)
   }
 }
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values -sil-verify-all -parse-as-library -verify %s

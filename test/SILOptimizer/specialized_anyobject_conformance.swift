@@ -22,3 +22,4 @@ public func caller1(p: P) {
   callee(C<Int32>(), p)
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name specialized_anyobject_conformance -O -sil-inline-threshold 0 -emit-sil -primary-file %s > /dev/null

@@ -596,3 +596,4 @@ bb0(%0 : @guaranteed $Builtin.ImplicitActor, %1 : @guaranteed $MyActor):
   %r = tuple ()
   return %r : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-function-isolation-info -enable-sil-verify-all %s -optimize-hop-to-executor > /dev/null

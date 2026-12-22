@@ -217,3 +217,4 @@ sil_vtable C {
 }
 
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -wmo -test-function-uses %s -o /dev/null > /dev/null

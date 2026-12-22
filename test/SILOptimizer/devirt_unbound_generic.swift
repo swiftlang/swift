@@ -206,3 +206,4 @@ public func doTest7() {
 }
 
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Xllvm -sil-inline-generics -emit-sorted-sil -Xllvm -sil-print-types -emit-sil -O %s > /dev/null

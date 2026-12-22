@@ -576,3 +576,4 @@ func storeOnceClosureCapturingSpanInLocal(array: [Int]) { // expected-once-note{
   body()
 }
 #endif
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-sil -o /dev/null -verify -sil-verify-all -target %target-swift-6.2-abi-triple -module-name test -enable-experimental-feature Lifetimes

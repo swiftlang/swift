@@ -80,3 +80,4 @@ func testPrivateOverridden() {
   let obj = getPrivateClass()
   obj.bar()
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -primary-file %s %S/Inputs/devirt_access_helper.swift -I %t -emit-sil -sil-inline-threshold 1000 -sil-verify-all > /dev/null

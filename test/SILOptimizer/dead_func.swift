@@ -9,3 +9,4 @@ for i in 0...a.count {
   let x = 0
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -O -emit-sil

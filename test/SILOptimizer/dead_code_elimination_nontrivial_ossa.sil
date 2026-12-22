@@ -1689,3 +1689,4 @@ bb3:
   %r = tuple ()
   return %r
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all -enable-experimental-feature MoveOnlyEnumDeinits -dce %s > /dev/null

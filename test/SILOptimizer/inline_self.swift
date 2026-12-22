@@ -94,3 +94,4 @@ _ = Z().capturesSelf()
 // CHECK-LABEL: sil hidden {{.*}}@$s11inline_self1ZC20callBaseCapturesSelfACXDyF
 // CHECK-NOT: function_ref @$s11inline_self5BaseZC16baseCapturesSelfACXDyF :
 // CHECK: }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Xllvm -sil-full-demangle -O -emit-sil  -primary-file %s > /dev/null

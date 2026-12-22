@@ -711,3 +711,4 @@ bb0(%0 : @owned $String):
   return %r
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -mandatory-destroy-hoisting %s > /dev/null

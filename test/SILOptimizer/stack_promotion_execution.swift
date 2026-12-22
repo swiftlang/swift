@@ -473,3 +473,5 @@ run("arrayMutate") { arrayMutate(2) }
 run("arrayLoop") { arrayLoop(5) }
 // OUTPUT: done
 print("done")
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -module-name main -emit-sil %s > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -module-name main -emit-ir %s > /dev/null

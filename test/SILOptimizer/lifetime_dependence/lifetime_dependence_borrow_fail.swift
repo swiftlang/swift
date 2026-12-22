@@ -94,3 +94,5 @@ func testEmpty(nc: consuming NC) {
   }
   use(e: e) // expected-note {{this use of the lifetime-dependent value is out of scope}}
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-sil -o /dev/null -verify -sil-verify-all -module-name test -enable-experimental-feature Lifetimes
+// RUN: %target-swift-frontend -enable-sil-opaque-values -enable-lifetime-resolution %s -emit-sil -o /dev/null -verify -sil-verify-all -module-name test -enable-experimental-feature Lifetimes

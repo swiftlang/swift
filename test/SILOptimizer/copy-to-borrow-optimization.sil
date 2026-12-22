@@ -6409,3 +6409,5 @@ bb2:
   dealloc_stack %6
   unreachable
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-experimental-feature Lifetimes -copy-to-borrow-optimization %s > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-experimental-feature Lifetimes -compute-side-effects -copy-to-borrow-optimization %s > /dev/null

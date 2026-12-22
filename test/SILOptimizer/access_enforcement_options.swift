@@ -35,3 +35,7 @@ public func accessIntTwice() {
 // OPT: [[ACCESS:%.*]] = begin_access [modify] [dynamic] [no_nested_conflict] [[PROJ]] : $*Int
 // UNCHECKED-NOT: = begin_access
 // CHECK-LABEL: } // end sil function '$s26access_enforcement_options0A8IntTwiceyyFyycfU_'
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Onone -Xllvm -sil-print-types -emit-sil -parse-as-library %s > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Osize -Xllvm -sil-print-types -emit-sil -parse-as-library %s > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -Xllvm -sil-print-types -emit-sil -parse-as-library %s > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Ounchecked -Xllvm -sil-print-types -emit-sil -parse-as-library %s > /dev/null

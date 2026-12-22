@@ -120,3 +120,4 @@ struct NCNEAddressed<T>: ~Copyable, ~Escapable, NCNEProjecting {
     unsafeAddress { fatalError() }
   }
 }
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values -enable-experimental-feature Lifetimes -primary-file %s > /dev/null

@@ -28,3 +28,4 @@ extension Sequence where Element: BinaryInteger {
 // CHECK: bb3:
 // CHECK:   %25 = unchecked_addr_cast %0 to $*Array<Int>
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values  %s -O -emit-sil > /dev/null

@@ -211,3 +211,4 @@ bb0:
  strong_release %14 : $Builtin.BridgeObject
  return %10 : $MyInt
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all -array-count-propagation %s > /dev/null

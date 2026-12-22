@@ -76,3 +76,4 @@ func methodThroughTemporaryEscapes() -> Dependent {
   makeOwner().dependentMethod() // expected-error {{lifetime-dependent value escapes its scope}}
   // expected-note @-1{{it depends on the lifetime of this parent value}}
 } // expected-note {{this use causes the lifetime-dependent value to escape}}
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-sil -o /dev/null -verify -sil-verify-all -enable-experimental-feature Lifetimes

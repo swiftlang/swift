@@ -20,3 +20,4 @@ public func s_dynamic(_ a: inout [10 of [10 of UInt64]], i: Int) -> UInt64 {
   a.span[i][i]
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -parse-as-library -target %target-swift-6.2-abi-triple -emit-ir -O > /dev/null

@@ -229,3 +229,5 @@ print("select: \(select(3)) \(select(4))")
 print("nestedLoop: \(nestedLoop(5))")
 // OUTPUT: done
 print("done")
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -module-name main -emit-sil %s > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -module-name main -emit-ir %s > /dev/null

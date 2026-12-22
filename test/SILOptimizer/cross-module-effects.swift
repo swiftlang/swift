@@ -223,3 +223,5 @@ public func callit6() -> X? {
 
 #endif
 
+// RUN: %target-sil-opt -enable-sil-opaque-values %t/Module.swiftmodule > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -I%t -module-name=Main -DMAIN %s -O -emit-sil > /dev/null

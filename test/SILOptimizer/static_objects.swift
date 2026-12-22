@@ -58,3 +58,5 @@ public let managedBuf = ManagedBuffer<Void, UInt8>.create(minimumCapacity: 0, ma
   }
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -target %target-future-triple -parse-as-library %s -O -sil-verify-all -Xllvm -sil-disable-pass=FunctionSignatureOpts -module-name=test -Xllvm -sil-print-types -emit-sil > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -target %target-future-triple -parse-as-library %s -O -sil-verify-all -Xllvm -sil-disable-pass=FunctionSignatureOpts -module-name=test -emit-ir > /dev/null

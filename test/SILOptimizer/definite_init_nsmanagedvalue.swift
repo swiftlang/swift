@@ -34,3 +34,4 @@ extension Person {
 // CHECK-NEXT: debug_value
 // CHECK-NEXT: debug_value
 // CHECK-NEXT: store {{.*}}, scope [[SCOPE]]
+// RUN: %target-swift-frontend(mock-sdk: %clang-importer-sdk) -enable-sil-opaque-values -I %S/../ClangImporter/Inputs/custom-modules %s -emit-sil -g > /dev/null

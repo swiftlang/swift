@@ -366,3 +366,4 @@ bb4:
   %4 = tuple()
   return %4 : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all -enable-loop-arc=1 -arc-sequence-opts %s > /dev/null

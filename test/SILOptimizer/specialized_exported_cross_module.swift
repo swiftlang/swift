@@ -48,3 +48,5 @@ public func use(_ x: Int) -> Int { sum(x, x) }
 // CLIENT-O-LABEL: define {{.*}}@"$s6Client6useBoxyS2iF"
 // CLIENT-O: call swiftcc {{i(32|64)}} @"$s7Library3BoxV3getxyFSi_Ts5"
 public func useBox(_ x: Int) -> Int { Box(x).get() }
+// RUN: %target-swift-frontend -enable-sil-opaque-values %t/Library.swift -parse-as-library -module-name Library -enable-experimental-feature ExtendedSpecializedAttribute -emit-silgen -o - | not --crash %target-sil-opt -enable-sil-opaque-values -enable-experimental-feature ExtendedSpecializedAttribute -eager-specializer -eager-specializer > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values %t/Client.swift -parse-as-library -module-name Client -I %t -O -emit-ir -o - > /dev/null

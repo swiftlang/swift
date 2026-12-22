@@ -42,3 +42,5 @@ public func uncheckedLocalMutation(v: Int, index: Int) -> InlineArray<2, Int> {
   ints[unchecked: index] = v
   return ints
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name=test -emit-sil %s -O -disable-availability-checking -parse-as-library > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name=test -emit-sil %s -Ounchecked -disable-availability-checking -parse-as-library > /dev/null

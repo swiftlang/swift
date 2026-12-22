@@ -64,3 +64,4 @@ public func access_borrowed_read(_ l: FileHandle) -> FileHandle {
   // CHECK:     return
   return l.file.alias
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -sil-verify-all %s -module-name test -Xllvm -sil-print-types -emit-sil -o - -verify > /dev/null

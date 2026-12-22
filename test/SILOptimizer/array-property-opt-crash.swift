@@ -56,3 +56,4 @@ class NodeArray: Hashable {
     }
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -O %s -sil-verify-all -emit-sil -o /dev/null

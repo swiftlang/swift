@@ -20,3 +20,4 @@ public func crash<each V: Equatable & Sendable>(
     action(repeat (each o, false || (each o != each o)))
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -verify %s

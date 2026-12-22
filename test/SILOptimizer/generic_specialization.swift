@@ -17,3 +17,4 @@ public func testit(_ s: String) -> S {
   return S(s)
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -Xllvm -sil-disable-pass=function-signature-opts -emit-sil -primary-file %s > /dev/null

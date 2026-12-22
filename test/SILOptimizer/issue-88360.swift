@@ -24,3 +24,4 @@ struct PImpl {
     unsafeDowncast(base, to: Intermediate.self).foo()
   }
 }
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values -primary-file %s -O -module-name=test > /dev/null

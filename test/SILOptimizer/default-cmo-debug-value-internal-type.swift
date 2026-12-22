@@ -35,3 +35,4 @@ public func publicEntry(_ x: Int) -> Int {
 // CHECK-LABEL: sil [serialized] [canonical] [stage=canonical] [ossa] @$s3Lib11publicEntryyS2iF :
 // CHECK-NOT:     debug_value
 // CHECK:       } // end sil function '$s3Lib11publicEntryyS2iF'
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types %t/Lib.swiftmodule -o - > /dev/null

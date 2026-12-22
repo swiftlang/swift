@@ -52,3 +52,4 @@ doStuff(f: ConcreteFirstParent<ConcreteChild>(),
 // CHECK: [[SECOND:%.*]] = function_ref @$s31specialize_same_type_constraint16takesSecondChild1tyx_tAA0fG0RzlF
 // CHECK: apply [[SECOND]]<ConcreteChild>({{.*}}) : $@convention(thin) <τ_0_0 where τ_0_0 : SecondChild> (@in_guaranteed τ_0_0) -> ()
 // CHECK: return
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name specialize_same_type_constraint -O -emit-sil -primary-file %s > /dev/null

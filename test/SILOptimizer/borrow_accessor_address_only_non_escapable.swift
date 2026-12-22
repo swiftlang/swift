@@ -27,3 +27,4 @@ struct Tubb<T>: ~Escapable {
 		}
 	}
 }
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values -enable-experimental-feature Lifetimes -verify %s

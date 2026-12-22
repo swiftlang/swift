@@ -9,3 +9,4 @@ public func test() {
   someFunc(5)
 }
 // CHECK: end sil function '$s1B4testyyF'
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil -module-name B  -I %t %s > /dev/null

@@ -136,3 +136,4 @@ public struct A: Comparable {
     ComponentwiseComparator(\.a, \.b, \.c).compare(left, right) == .orderedAscending
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name test -O -emit-sil -disable-availability-checking %s > /dev/null

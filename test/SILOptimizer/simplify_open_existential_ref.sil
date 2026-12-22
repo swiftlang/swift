@@ -451,3 +451,5 @@ bb0(%0 : @guaranteed $any P & Q):
   %r = tuple ()
   return %r : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -onone-simplification -simplify-instruction=open_existential_ref > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -simplification -simplify-instruction=open_existential_ref > /dev/null

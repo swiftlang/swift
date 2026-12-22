@@ -1440,3 +1440,4 @@ public func closureAndClosureCaptureClassArgUseAfterConsume(_ x2: inout NonTrivi
     }
     f()
 }
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values -enable-experimental-feature MoveOnlyPartialReinitialization -sil-verify-all -verify %s

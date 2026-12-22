@@ -39,3 +39,4 @@ func quz<T>(a: Bool, t: T) {
     return
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -verify %s

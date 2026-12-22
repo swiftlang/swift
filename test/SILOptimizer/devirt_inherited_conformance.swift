@@ -226,3 +226,4 @@ public func BooCall<T:Simple>(_ x:T, _ y:T) -> Bool {
 public func testBooCall() -> Bool {
   return BooCall(D(), D())
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O %s -emit-sil -Xllvm -sil-print-transform-blocks=false > /dev/null

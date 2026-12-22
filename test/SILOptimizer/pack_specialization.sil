@@ -1055,3 +1055,4 @@ bb0(%0 : $*Pack{(Int, Int)}, %1 : $*Pack{(Int, Int)}):
   %11 = apply %10(%0, %1) : $@convention(thin) (@pack_guaranteed Pack{(Int, Int)}) -> @pack_out Pack{(Int, Int)}
   return %11
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -module-name A -pack-specialization > /dev/null

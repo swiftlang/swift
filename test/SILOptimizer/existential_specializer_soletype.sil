@@ -447,3 +447,4 @@ bb0(%0 : $ClassA<T> & ProtocolA):
   dealloc_stack %3 : $*@opened(3, ClassA<T> & ProtocolA) Self
   return %6 : $Int
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types  -wmo -enable-sil-verify-all -emit-sorted-sil %s -enable-existential-specializer -existential-specializer  -inline -sil-combine -generic-specializer -devirtualizer > /dev/null

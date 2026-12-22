@@ -11,3 +11,4 @@ public func warningForDeadDelegate() {
   listener.delegate = delegate
   listener.resume()
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil %s -enable-copy-propagation -o /dev/null -verify

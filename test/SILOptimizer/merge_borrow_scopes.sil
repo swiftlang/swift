@@ -146,3 +146,4 @@ bb1:
   %r = tuple ()
   return %r : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -merge-borrow-scopes > /dev/null

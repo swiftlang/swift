@@ -10,3 +10,4 @@ func foo(y : Y) {
   x.ping()
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -O -emit-sil

@@ -73,3 +73,4 @@ func withFatlifetimes() {
   useSpan(firstSpan)
   // end borrow vec
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -primary-file %s -emit-sil -o /dev/null -verify -sil-verify-all -module-name test

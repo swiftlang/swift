@@ -18,3 +18,4 @@ public func main() {
   // CHECK-SAME:  loc {{.*}}:11:10, scope [[S]]
 	use(a.a)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Xllvm -sil-print-types -emit-sil -Xllvm -sil-print-debuginfo %s > /dev/null

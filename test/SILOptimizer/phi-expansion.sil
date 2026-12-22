@@ -120,3 +120,4 @@ bb3:
   br bb1(%2 : $Mystruct)
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types %s -phi-expansion > /dev/null

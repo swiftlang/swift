@@ -667,3 +667,4 @@ bb0(%0 : $UInt64, %1 : $UInt64):
   dealloc_stack %2 : $*(UInt64, UInt64)
   return %10 : $Builtin.Int64
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all -deadobject-elim %s > /dev/null

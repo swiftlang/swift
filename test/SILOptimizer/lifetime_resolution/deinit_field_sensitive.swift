@@ -106,3 +106,4 @@ func partial_consume_with_dynamic_reinit(x: consuming HasDeinit, condition: Bool
 }
 
 /* TODO: tests with nontrivial `discard self` */
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -enable-lifetime-resolution -enable-experimental-feature MutateAndConsumeInDeinit -verify %s -o /dev/null

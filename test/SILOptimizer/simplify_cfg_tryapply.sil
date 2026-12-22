@@ -726,3 +726,4 @@ bb2(%8 : @owned $any Error):
   destroy_value %0
   throw %8
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -simplify-cfg > /dev/null

@@ -264,3 +264,4 @@ sil_vtable B {
 sil_witness_table Wrapper: HasBase module main {
   method #HasBase.base!borrow: <Self where Self : HasBase> (Self) -> () -> Base : @Wrapper_base_borrow
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all -devirtualizer %s > /dev/null

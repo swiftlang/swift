@@ -35,3 +35,4 @@ public func castToRP(_ x: C) -> Bool {
 public func castToChild(_ x: C) -> Bool {
   return x is Child
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -Xllvm -sil-print-types -Xllvm -sil-disable-pass=function-signature-opts -emit-sil -enable-experimental-feature Reparenting %s > /dev/null

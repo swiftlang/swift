@@ -24,3 +24,4 @@ public func testit(_ p: P) {
   p.genericFunc(&x)
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values  %s -O -module-name=test -emit-sil > /dev/null

@@ -32,3 +32,4 @@ public func test() -> (A, A) {
   let f = make
   return (first, use(f))
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -sil-verify-all -module-name CS %s > /dev/null

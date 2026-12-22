@@ -350,3 +350,4 @@ bb0(%0: @owned $MyObject):
   return %51 : $Optional<NSData>
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -outliner %s -enable-sil-verify-all > /dev/null

@@ -21,3 +21,4 @@ func testNeverToVoid() {
     }
   }
 }
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values -verify %s -o /dev/null

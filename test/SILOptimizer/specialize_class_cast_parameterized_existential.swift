@@ -49,3 +49,4 @@ public func castToComposition<T>(_ c: C<T>) -> any C<T> & Q {
 public func testComposition(_ c: C<any P<Int>>) -> any C<any P<Int>> & Q {
   return castToComposition(c)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-sil -target %target-swift-5.7-abi-triple -O -sil-verify-all -module-name test -parse-as-library > /dev/null

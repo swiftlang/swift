@@ -170,3 +170,4 @@ func testSNCMutBorrow(snc: borrowing SNC) {
 func testSNCMod(mut_snc snc: inout SNC) {
   mod(&snc.mutableData)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name Swift -emit-sil %s > /dev/null

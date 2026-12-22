@@ -17,3 +17,4 @@
 public func takesConcreteHasAssocType(c: ConcreteHasAssocType) {
   takesHasAssocType(t: c)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name specialize_inherited_multifile -primary-file %s %S/Inputs/specialize_inherited_multifile_other.swift -O -emit-sil -sil-verify-all > /dev/null

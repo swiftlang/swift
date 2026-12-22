@@ -46,3 +46,4 @@ bb0:
   %16 = tuple ()
   return %16 : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all -release-hoisting %s > /dev/null

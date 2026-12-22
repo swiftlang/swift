@@ -205,3 +205,4 @@ bb0(%0 : $AnyObject):
 }
 
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-experimental-feature MoveOnlyEnumDeinits -enable-sil-verify-all %s -simplification -simplify-instruction=release_value > /dev/null

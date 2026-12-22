@@ -44,3 +44,4 @@ func initThenEscaped() throws {
   keep { x }
   x = getNonThrowingStr(2)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -enable-lifetime-resolution -sil-verify-all -module-name test -sil-stop-optzns-before-lowering-ownership %s > /dev/null

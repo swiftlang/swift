@@ -33,3 +33,4 @@ func testit(x: Int64, box: inout Foo) {
   box.value.i ^= x
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -primary-file %s -parse-as-library -module-name=test -emit-sil -O > /dev/null

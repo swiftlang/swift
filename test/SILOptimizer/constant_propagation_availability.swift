@@ -86,3 +86,8 @@ public func testInlinable() {
 // SERIALIZED:         cond_br
 // SERIALIZED:         function_ref @$s4Test11newFunctionyyF
 // SERIALIZED:       } // end sil function '$s4Test13testInlinableyyF'
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil -target %target-swift-6.0-abi-triple %s > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil -target %target-swift-5.10-abi-triple %s > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -target %target-swift-6.0-abi-triple %s > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -target %target-swift-5.10-abi-triple %s > /dev/null
+// RUN: %sil-opt -enable-sil-opaque-values -target %target-swift-6.0-abi-triple %t/Test.swiftmodule > /dev/null

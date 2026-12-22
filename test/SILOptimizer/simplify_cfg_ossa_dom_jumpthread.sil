@@ -938,3 +938,4 @@ bb7:
 bb8(%19 : $Optional<Int>):
   return %19 : $Optional<Int>
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-objc-interop -enforce-exclusivity=none -enable-sil-verify-all %s -jumpthread-simplify-cfg > /dev/null

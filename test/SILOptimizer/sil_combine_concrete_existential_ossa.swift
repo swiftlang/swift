@@ -176,3 +176,5 @@ public struct SomeStruct: ProtoB {
 public func createSomeStruct() -> SomeStruct? {
   return takesA(SomeStruct.self)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -Xllvm -sil-print-types -emit-sil -sil-verify-all -Xllvm -sil-disable-pass=function-signature-opts %s > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -Xllvm -sil-print-types -emit-sil -Xllvm -sil-verify-force-analysis-around-pass=devirtualizer -Xllvm -sil-disable-pass=function-signature-opts %s > /dev/null

@@ -148,3 +148,4 @@ func bounceBetweenKinds(_ l: ListOfFiles) -> ListOfFiles {
 // CHECK-NEXT:     #ListOfFiles.freshFile!read:
 // CHECK-NOT:      getter
 // CHECK:       }
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values -Xllvm -sil-print-types -module-name test -sil-verify-all -verify %s > /dev/null

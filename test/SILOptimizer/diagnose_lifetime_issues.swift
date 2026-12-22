@@ -97,3 +97,4 @@ final class Testcl {
   }
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -enable-copy-propagation %s -o /dev/null -verify

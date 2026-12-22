@@ -63,3 +63,7 @@ public func run() -> Int {
 // CHECK-PKG-INTERFACE:   @inline(never) package func bar() -> Swift::Int
 // CHECK-PKG-INTERFACE:   @inline(never) package func foo(_ arg: Lib::PkgKlass) -> Swift::Int?
 // CHECK-INTERFACE: public func run() -> Swift::Int
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library %s -O -wmo -enable-library-evolution -experimental-allow-non-resilient-access -experimental-package-cmo -module-name=Lib -package-name pkg -emit-module -o %t/Lib-package-cmo.swiftmodule
+// RUN: %target-sil-opt -enable-sil-opaque-values -module-name Lib -enable-sil-verify-all %t/Lib-package-cmo.swiftmodule -o %t/Lib-package-cmo.sil
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-module %s -I %t -module-name Lib -package-name pkg -enable-library-evolution -swift-version 6 -emit-module-path %t/Lib.swiftmodule -emit-module-interface-path %t/Lib.swiftinterface -emit-private-module-interface-path %t/Lib.private.swiftinterface -emit-package-module-interface-path %t/Lib.package.swiftinterface
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-module %s -I %t -module-name Lib -package-name pkg -enable-library-evolution -swift-version 6 -O -wmo -experimental-allow-non-resilient-access -experimental-package-cmo -emit-module-path %t/Lib.swiftmodule -emit-module-interface-path %t/Lib.swiftinterface -emit-private-module-interface-path %t/Lib.private.swiftinterface -emit-package-module-interface-path %t/Lib.package.swiftinterface

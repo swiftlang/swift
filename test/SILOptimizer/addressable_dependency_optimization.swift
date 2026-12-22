@@ -19,3 +19,4 @@
 public func testOneIntSpan(c: CollectionOfOne<Int>) -> Span<Int> {
   c.span
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -parse-as-library -O -module-name=test -enable-experimental-feature LifetimeDependence -enable-experimental-feature AddressableTypes %s > /dev/null

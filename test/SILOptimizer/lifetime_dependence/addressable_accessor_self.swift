@@ -45,3 +45,5 @@ func testMethod_reassign(_ o: inout Optionable<[Int]>, _ value: Optionable<[Int]
   o = value
   return span.count // expected-note{{this use of the lifetime-dependent value is out of scope}}
 }
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values -enable-experimental-feature Lifetimes -enable-experimental-feature AddressableParameters -verify %s
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values -enable-lifetime-resolution -enable-experimental-feature Lifetimes -enable-experimental-feature AddressableParameters -verify %s

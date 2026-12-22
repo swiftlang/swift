@@ -393,3 +393,4 @@ public func callGenericDownCast(_ c: C?) -> D {
   return genericDownCast(c, D.self)
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name specialize_unconditional_checked_cast -Xllvm -sil-disable-pass=FunctionSignatureOpts -Xllvm -sil-print-types -emit-sil -o - -O %s > /dev/null

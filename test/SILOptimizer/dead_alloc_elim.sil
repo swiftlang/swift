@@ -732,3 +732,4 @@ bb0:
   %1 = tuple ()
   return %1 : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all -deadobject-elim %s > /dev/null

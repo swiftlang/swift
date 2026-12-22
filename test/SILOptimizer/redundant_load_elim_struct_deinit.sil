@@ -60,3 +60,5 @@ bb0(%0 : @owned $C1, %1 : $S1):
 sil @s1_deinit : $@convention(method) (@owned StructWithDeinit) -> ()
 sil_moveonlydeinit StructWithDeinit { @s1_deinit }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -module-name Swift -sil-print-types -enforce-exclusivity=none -enable-sil-verify-all %s -redundant-load-elimination > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -module-name Swift -sil-print-types -enforce-exclusivity=none -enable-sil-verify-all %s -redundant-load-elimination -disable-aggressive-reg2mem > /dev/null

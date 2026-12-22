@@ -203,3 +203,4 @@ bb2:
   return %ret : $()
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all -enable-loop-arc=0 -arc-sequence-opts %s > /dev/null

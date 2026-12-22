@@ -153,3 +153,4 @@ func copyClosureNE2(body: () -> NE2) -> NE2 {
 func borrowClosureNE2(body: () -> NE2) -> NE2 {
   body()
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-sil -o /dev/null -verify -sil-verify-all -module-name test -enable-experimental-feature Lifetimes

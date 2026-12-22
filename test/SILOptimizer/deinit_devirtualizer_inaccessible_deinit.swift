@@ -49,3 +49,5 @@ public func destroyManager(_ m: consuming Manager) {
 }
 
 _ = Holder()
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -wmo -module-name main -I %t -sil-verify-all %t/Main.swift > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-ir -O -wmo -module-name main -I %t %t/Main.swift > /dev/null

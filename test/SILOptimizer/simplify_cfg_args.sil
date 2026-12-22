@@ -736,3 +736,5 @@ bb10(%18 : $Builtin.Int1):
   %19 = struct $Bool (%18 : $Builtin.Int1)
   return %19 : $Bool
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -jumpthread-simplify-cfg > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -late-codemotion -jumpthread-simplify-cfg > /dev/null

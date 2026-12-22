@@ -137,3 +137,5 @@ func reassignFromConsumingMemberVar() {
   x = x.conSelf() // expected-error {{overlapping accesses to 'x', but modification requires exclusive access}}
   // expected-note@-1 {{conflicting access is here}}
 }
+// RUN: not %target-swift-frontend -enable-sil-opaque-values -emit-sil -verify %s
+// RUN: not %target-swift-frontend -enable-sil-opaque-values -emit-sil -verify -swift-version 6 %s

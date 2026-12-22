@@ -45,3 +45,4 @@ public func testDouble(_ x: Double) -> Double {
 public func testFloat(_ x: Float) -> Float {
   return convert(x, to: Float.self)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -module-name=test -Xllvm -sil-print-types -emit-sil %s > /dev/null

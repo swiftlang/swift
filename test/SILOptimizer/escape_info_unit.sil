@@ -1715,3 +1715,4 @@ bb0:
   %r = tuple ()
   return %r
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -test-runner -module-name=test -o /dev/null > /dev/null

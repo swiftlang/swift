@@ -284,3 +284,4 @@ bb5(%r : $Builtin.Int32):
   return %r : $Builtin.Int32
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -simplify-cfg -sil-combine -simplify-cfg -sil-combine > /dev/null

@@ -29,3 +29,4 @@ extension C {
 // Call the function so the specialization is not dead.
 var x = C()
 var x2 = C.factory(1)
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Xllvm -sil-full-demangle -O -sil-inline-threshold 0 -emit-sil -primary-file %s > /dev/null

@@ -174,3 +174,4 @@ bb3:
   return %r : $()
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -test-runner -o /dev/null > /dev/null

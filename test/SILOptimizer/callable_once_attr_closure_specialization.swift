@@ -166,3 +166,4 @@ private func checkValue<T>(
 public func asObjectIdentifier(_ value: Any) -> ObjectIdentifier? {
   return checkValue(value, ifClass: { ObjectIdentifier($0) }, otherwise: { nil })
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -enable-experimental-feature OnceFunctions -O -Xllvm -sil-print-after=ClosureSpecialization %s -o /dev/null > /dev/null

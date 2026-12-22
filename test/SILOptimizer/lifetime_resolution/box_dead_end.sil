@@ -75,3 +75,4 @@ bb2:
   destroy_value [dead_end] %box
   unreachable
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -lifetime-resolution -sil-verify-all > /dev/null

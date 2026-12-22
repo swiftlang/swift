@@ -25,3 +25,4 @@ extension X {
   }
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name test -Xllvm -sil-print-types -emit-sil -O %s > /dev/null

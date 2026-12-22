@@ -10,3 +10,4 @@ class Z { init() throws {} }
 class X {
   required init(_: Z) throws {}
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -verify %s

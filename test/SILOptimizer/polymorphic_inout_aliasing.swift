@@ -13,3 +13,4 @@ class Story {
     swap(&self.overridableStored[0], &self.overridableStored[1])
   }
 }
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values -verify %s

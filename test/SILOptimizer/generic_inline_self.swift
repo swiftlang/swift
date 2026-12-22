@@ -61,3 +61,4 @@ class C : P {
 }
 
 class D : C {}
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Xllvm -sil-print-types -emit-sil -primary-file %s > /dev/null

@@ -19,3 +19,4 @@ public func check<E: Error>(_ t: E.Type, _ body: () throws -> Void) -> Bool {
 public func checkArray<E: Error>(_ t: E.Type, _ body: () throws -> Void) -> Bool {
   run(body, { $0 is [E] })
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -parse-as-library -module-name Lib -target %target-future-triple %s > /dev/null

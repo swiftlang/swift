@@ -209,3 +209,5 @@ bb3(%8 : $Int):
 
 sil_vtable X {
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -onone-simplification -simplify-instruction=checked_cast_br > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -simplification -simplify-instruction=checked_cast_br > /dev/null

@@ -182,3 +182,5 @@ bb0(%0 : @guaranteed $ClassC):
 // CHECK-SELF-LABEL: } // end sil function '$s22borrow_self_with_indexTf4en_n'
 
 sil_witness_table ClassC: ClassP module main {}
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all -enable-existential-specializer -existential-specializer %s > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -wmo -enable-sil-verify-all -enable-existential-specializer -existential-specializer %s > /dev/null

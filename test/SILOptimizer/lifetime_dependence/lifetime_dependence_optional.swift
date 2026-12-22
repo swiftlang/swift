@@ -216,3 +216,4 @@ public func ?? <T: ~Copyable>(
     return try defaultValue()
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-sil -verify -sil-verify-all -module-name test -enable-experimental-feature Lifetimes

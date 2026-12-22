@@ -363,3 +363,4 @@ struct RangeHolder:~Copyable
     var r:Range<Int> { fatalError() }
     var y:Int { self.r.upperBound }
 }
+// RUN: not %target-swift-frontend -enable-sil-opaque-values -emit-sil -verify %s

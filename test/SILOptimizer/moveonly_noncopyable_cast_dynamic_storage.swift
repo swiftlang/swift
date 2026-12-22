@@ -65,3 +65,4 @@ func structField(_ b: consuming Box) -> Int {
   if let p = b.f as? Pay { return p.tag }
   return 0
 }
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values -verify -target %target-future-triple -parse-as-library %s -o /dev/null

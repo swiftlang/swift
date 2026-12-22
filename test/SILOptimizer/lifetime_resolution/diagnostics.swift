@@ -444,3 +444,4 @@ func multiLeafUseBeforeInit() {
   m.p.a = 1
   useNested(m)  // expected-error {{variable 'm.p.b' used before being initialized}}
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -enable-lifetime-resolution -verify %s

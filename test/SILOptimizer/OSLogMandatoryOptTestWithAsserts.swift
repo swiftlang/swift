@@ -14,3 +14,4 @@ public class ActivityHeartbeat {
   }
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -primary-file %s -sil-verify-all

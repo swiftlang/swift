@@ -115,3 +115,4 @@ bb0(%0 : @owned $TestEarlyBail):
   end_borrow %borrow : $TestEarlyBail
   return %0 : $TestEarlyBail
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -access-enforcement-opts -debug-only=access-enforcement-opts -verify %s -o /dev/null > /dev/null

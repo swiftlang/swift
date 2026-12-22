@@ -20,3 +20,4 @@ public func bar<T: P>(_ t: T, _ n: Int) {
 }
 
 bar(foo(), 1000)
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O %s -target %target-swift-5.1-abi-triple

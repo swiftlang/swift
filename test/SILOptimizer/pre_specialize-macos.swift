@@ -28,3 +28,5 @@ public func usePrespecializedEntryPoints() {
 
 // OPT: sil [available 50] [noinline] {{.*}}@$s22pre_specialized_module21publicPrespecialized2yyxlFAA8SomeDataV_Ts5 : $@convention(thin) (SomeData) -> ()
 // OPT: sil [available 50] [noinline] {{.*}}@$s22pre_specialized_module21publicPrespecialized2yyxlF0a1_B8_module213SomeOtherDataV_Ts5 : $@convention(thin) (SomeOtherData) -> ()
+// RUN: %target-swift-frontend -enable-sil-opaque-values -I %t -O -emit-sil -target %target-cpu-apple-macos51 %s > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -I %t -O -emit-sil -target %target-cpu-apple-macosx49 %s > /dev/null

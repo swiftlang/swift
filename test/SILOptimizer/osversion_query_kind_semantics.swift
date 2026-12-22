@@ -15,3 +15,4 @@ public func caller() -> Bool { fakeQuery(1, 0, 0) }
 public func explicitQuery(_ a: Int, _ b: Int, _ c: Int) -> Bool { true }
 
 public func caller2() -> Bool { explicitQuery(1, 0, 0) }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-silgen -module-name h %s > /dev/null

@@ -181,3 +181,4 @@ bb0(%0 : $*Int, %1 : @guaranteed $S1, %2 : @guaranteed $S2, %3 : @guaranteed $S3
   return %r
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -test-runner %s -enable-experimental-feature MoveOnlyEnumDeinits -o /dev/null > /dev/null

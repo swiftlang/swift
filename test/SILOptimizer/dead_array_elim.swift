@@ -114,3 +114,4 @@ func testNestedArray() -> Int {
    return num
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -Xllvm -sil-print-types -Xllvm -sil-print-transform-blocks=false -emit-sil -primary-file %s | grep -v debug_value > /dev/null

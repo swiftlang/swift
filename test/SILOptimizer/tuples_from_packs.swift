@@ -42,3 +42,4 @@ public func makeOne<T>(_ t:   T) -> T {
 public func makePair<T, U>(_ t: T, _ u: U) -> (T, U) {
   return makeTuple(t, u)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -O -Xllvm -sil-print-types -emit-sil %s > /dev/null

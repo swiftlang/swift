@@ -69,3 +69,4 @@ bb0:
   return %3
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -simplification -simplify-instruction=raw_pointer_to_ref > /dev/null

@@ -453,3 +453,4 @@ bb0:
   %t = tuple ()
   return %t
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -test-runner -enable-experimental-feature Lifetimes > /dev/null

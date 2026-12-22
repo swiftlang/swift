@@ -32,3 +32,4 @@ public struct Context: ~Copyable {
 public func make(_ owner: Instance, _ body: (borrowing Context) -> Int) -> Int {
   body(Context(owner: owner))
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -parse-as-library -module-name test -sil-verify-all %s > /dev/null

@@ -151,3 +151,4 @@ bb0(%0 : $@sil_unowned C):
   return %0 : $@sil_unowned C
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-experimental-feature MoveOnlyEnumDeinits -enable-sil-verify-all %s -simplification -simplify-instruction=retain_value > /dev/null

@@ -600,3 +600,4 @@ func isolationOfBorrowedFunction(
 ) -> (any Actor)? {
   f.isolation
 }
+// RUN: not --crash %target-swift-frontend -enable-sil-opaque-values -emit-sil %s -verify -sil-verify-all

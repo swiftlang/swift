@@ -1513,3 +1513,4 @@ struct DynamicTypeStruct {
     self.init()
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Xllvm -sil-print-types -emit-sil -enable-copy-propagation=false %s > /dev/null

@@ -1657,3 +1657,4 @@ bb0(%0 : @guaranteed $B):
   %3 = tuple (%1 : $@thick B.Type, %2 : $@thick B.Type)
   return %3 : $(@thick B.Type, @thick B.Type)
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -common-subexpression-elimination > /dev/null

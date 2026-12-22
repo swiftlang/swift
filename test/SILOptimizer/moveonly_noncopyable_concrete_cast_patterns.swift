@@ -135,3 +135,4 @@ func concreteRereadAfterChainedCoercionFallback(_ box: consuming Small) -> Int {
   // expected-warning @-2 {{'if' condition is always true}}
   return -2
 }
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values %s -target %target-future-triple -sil-verify-all -verify

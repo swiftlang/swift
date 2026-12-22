@@ -335,3 +335,5 @@ public func inlinearray_inc_by_one_spl(_ v: inout InlineArray<64, Int>, _ n: Int
     v[i] += 1
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-sil -O -disable-availability-checking > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-ir -O -disable-availability-checking > /dev/null

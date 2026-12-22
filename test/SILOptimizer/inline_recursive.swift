@@ -39,3 +39,4 @@ private func recFuncManyCalls(_ x: Int32) -> Int32 {
 func callother() -> Int32 {
   return recFuncManyCalls(10)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -primary-file %s  -parse-as-library -Xllvm -sil-print-types -emit-sil -O > /dev/null

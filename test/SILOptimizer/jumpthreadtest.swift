@@ -15,3 +15,4 @@ public func foo(_ p:UInt8) -> UInt64 {
   let q = UInt64(truncatingIfNeeded: p)
   return q
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -parse-as-library -emit-sil %s > /dev/null

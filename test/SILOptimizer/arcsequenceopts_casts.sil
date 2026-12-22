@@ -44,3 +44,5 @@ bb0(%0 : $Optional<C>, %1 : $Optional<C>):
   %9999 = tuple()
   return %9999 : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -module-name Swift -enable-sil-verify-all -arc-sequence-opts -enable-loop-arc=0 %s > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -module-name Swift -enable-sil-verify-all -arc-sequence-opts -enable-loop-arc=1 %s > /dev/null

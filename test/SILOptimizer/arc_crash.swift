@@ -51,3 +51,4 @@ public func testMayRelease() -> Base {
 // print("Object:")
 // print(testMayRelease())
 // -----------------------------------------------------------------------------
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O %s -parse-as-library -Xllvm -sil-print-types -emit-sil -enforce-exclusivity=none -Xllvm -sil-disable-pass=function-signature-opts > /dev/null

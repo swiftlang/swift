@@ -72,3 +72,4 @@ private class F3 : F2 {
 private var f = F2(v:1)
 f.test()
 print("unary constraint is: \(f)")
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil %s > /dev/null

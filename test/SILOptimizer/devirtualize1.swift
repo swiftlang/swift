@@ -15,3 +15,4 @@ func function_with_interesting_stuff() {
 }
 
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -O -emit-sil > /dev/null

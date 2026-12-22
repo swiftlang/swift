@@ -74,3 +74,4 @@ public func testInnerInside() {
     let inner = Inner()
     obj.inner = inner
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -target %target-future-triple -O -module-name=test %s -Xllvm -sil-print-types -emit-sil > /dev/null

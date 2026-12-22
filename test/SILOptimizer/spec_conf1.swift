@@ -25,3 +25,4 @@ func outer_function<T : P>(In In : T) { inner_function(In: In) }
 //CHECK: return
 
 outer_function(In: Foo())
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -Xllvm -sil-disable-pass=FunctionSignatureOpts -disable-arc-opts -emit-sil %s > /dev/null

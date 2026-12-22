@@ -34,3 +34,4 @@ public func driver(_ n: Int) -> Bool {
   if n > 0 { return check(S()) }
   return check(S())
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -sil-verify-all -parse-as-library -module-name main -target %target-future-triple %s > /dev/null

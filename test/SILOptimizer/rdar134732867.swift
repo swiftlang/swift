@@ -11,3 +11,4 @@ public class Base<T> {
 public func caller(b: Base<Array<Int>>) -> Bool {
   return b.f(123, [1, 2, 3], 5)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O %s

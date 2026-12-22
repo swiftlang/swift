@@ -14,3 +14,4 @@ public func unavailableFunc() -> S {
   // inserted call to _diagnoseUnavailableCodeReached() makes it unreachable.
   return S()
 }
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values -module-name Test -parse-as-library %s -verify -unavailable-decl-optimization=stub > /dev/null

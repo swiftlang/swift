@@ -52,3 +52,4 @@ public func refCountedTwo<T, U>(_ t: T, _ u: U) { use(t); use(u) }
 // CHECK:       } // end sil function '$s4test13classBoundTwoyyx_q_tRlzCr0_lF'
 @_specialize(exported: false, kind: partial, where U == Int)
 public func classBoundTwo<T: AnyObject, U>(_ t: T, _ u: U) { use(t); use(u) }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -parse-as-library -module-name test -emit-sil %s > /dev/null

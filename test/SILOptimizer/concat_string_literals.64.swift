@@ -65,3 +65,5 @@ public func test_strng_concat_smol() -> String {
 public func test_strng_concat_large() -> String {
   return "a" + "bc" + "dèf" + "ghī" + "jklmn" + "o" + "𝛒qr"
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-ir  %s > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Osize -emit-ir  %s > /dev/null

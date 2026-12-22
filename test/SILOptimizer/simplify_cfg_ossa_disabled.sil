@@ -278,3 +278,4 @@ bb3(%11 : @reborrow $Optional<Klass>):
   return %14
 }
 // CHECK:   br bb3([[B2]] : $Optional<Klass>)
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-objc-interop -enforce-exclusivity=none -enable-sil-verify-all %s -jumpthread-simplify-cfg > /dev/null

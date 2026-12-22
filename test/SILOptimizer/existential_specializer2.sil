@@ -94,3 +94,5 @@ sil_witness_table S: P module test {}
 sil_witness_table ConcreteClass: ClassProto module test {
   method #ClassProto.doSomething: <Self: ClassProto> (Self) -> () -> () : @ConcreteClass_doSomething_witness
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -existential-specializer -mandatory-performance-optimizations -sil-combine > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -existential-specializer > /dev/null

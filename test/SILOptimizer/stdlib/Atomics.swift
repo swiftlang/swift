@@ -111,3 +111,4 @@ func testNonescapingClosure() {
   testInt(foo.load(ordering: .relaxed)) // OK
   testInt(bar.load(ordering: .relaxed)) // OK
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -Xllvm -sil-print-types -emit-sil -target %target-swift-6.0-abi-triple %s | %IRGenFileCheck %s

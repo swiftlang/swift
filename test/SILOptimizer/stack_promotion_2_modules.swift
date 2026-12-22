@@ -75,3 +75,4 @@ public func testit() -> Foo {
 #endif
 
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name=main -DMAIN %s -I%t -O -emit-sil > /dev/null

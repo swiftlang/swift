@@ -541,3 +541,4 @@ bb2:
 bb3(%22 : $Builtin.Int32):
   return %22 : $Builtin.Int32
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -function-order-printer -o /dev/null > /dev/null

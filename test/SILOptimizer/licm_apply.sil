@@ -348,3 +348,4 @@ bb2:
   return %15 : $()
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -compute-side-effects -loop-invariant-code-motion > /dev/null

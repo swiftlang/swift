@@ -261,3 +261,4 @@ bb6:
   %z = tuple ()
   return %z : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -jumpthread-simplify-cfg > /dev/null

@@ -22,3 +22,4 @@ func checkProtocolType<P : SomeP>(existentialType: P.Type) -> Bool {
 public func testProtocolType() -> Bool {
   return checkProtocolType(existentialType: SpecialEnum.self)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -O -Xllvm -sil-print-types -emit-sil -parse-as-library > /dev/null

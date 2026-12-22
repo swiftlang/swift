@@ -37,3 +37,4 @@ public func castLocalInSwitchCase() {
     takeBase(b)
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil %s -o /dev/null

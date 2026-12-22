@@ -109,3 +109,6 @@ public func testMacCatalystBelow() -> Int {
 public func testMacCatalystAbove() -> Int {
   return queryMacCatalystAbove()
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil -module-name Client -I %t/macos %s -target %target-cpu-apple-macosx10.53 -target-variant %target-cpu-apple-ios51.0-macabi > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil -module-name Client -I %t/macos %s -target %target-cpu-apple-macosx10.53 > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil -module-name Client -I %t/maccatalyst %s -target %target-cpu-apple-ios51.0-macabi > /dev/null

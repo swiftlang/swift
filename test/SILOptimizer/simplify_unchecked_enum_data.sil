@@ -120,3 +120,5 @@ bb3:
   return %r : $()
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -onone-simplification -simplify-instruction=unchecked_enum_data > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -simplification -simplify-instruction=unchecked_enum_data > /dev/null

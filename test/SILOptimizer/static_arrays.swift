@@ -278,3 +278,5 @@ public func passArrayOfClasses(a: SwiftClass, b: SwiftClass, c: SwiftClass) {
   takeUnsafePointer(ptr: arr, len: arr.count)
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values  -primary-file %s -O -sil-verify-all -Xllvm -sil-disable-pass=FunctionSignatureOpts -module-name=test -emit-sil > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values  -primary-file %s -O -sil-verify-all -Xllvm -sil-disable-pass=FunctionSignatureOpts -module-name=test -emit-ir > /dev/null

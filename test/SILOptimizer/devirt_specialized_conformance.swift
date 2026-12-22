@@ -74,3 +74,4 @@ func testWithUnsafeBytes<T>(_ t: T) {
 }
 
 testWithUnsafeBytes([])
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -Xllvm -sil-inline-generics=false -Xllvm -sil-disable-pass=ObjectOutliner %s -emit-sil -sil-verify-all > /dev/null

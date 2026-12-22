@@ -13,3 +13,4 @@ public struct Resilient: ~Copyable {
     public var pubPropNC: ResilientMemberNC = ResilientMemberNC()
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -enable-library-evolution -Xllvm -sil-print-types -emit-sil %s > /dev/null

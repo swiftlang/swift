@@ -220,3 +220,4 @@ bb0(%0 : $UInt32):
 }
 
 sil [noinline] @fatalError : $@convention(thin) () -> Never
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-sil -O -o - -sil-verify-all > /dev/null

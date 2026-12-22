@@ -11,3 +11,4 @@ extension NonCopyableWithVar where Self: ~Copyable {
     }
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -sil-verify-all -verify -emit-sil -enable-library-evolution %s

@@ -170,3 +170,4 @@ bb0(%0 : @unowned $@convention(block) @noescape () -> ()):
   %7 = tuple ()
   return %7
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -simplification -simplify-instruction=copy_block > /dev/null

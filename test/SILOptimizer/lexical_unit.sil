@@ -289,3 +289,4 @@ exit(%cm : @owned $C):
   %retval = tuple ()
   return %retval : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -test-runner %s -o /dev/null > /dev/null

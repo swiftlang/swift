@@ -88,3 +88,4 @@ extension Array : ApplyRegStruct, RegStructable where Element == PublicStruct {
     mutating func applyTransform() {
     }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-ir  -primary-file %s > /dev/null

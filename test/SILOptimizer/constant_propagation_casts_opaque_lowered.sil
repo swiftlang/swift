@@ -20,3 +20,4 @@ sil [ossa] @checked_cast_same_type : $@convention(thin) <T> () -> () {
   %retval = tuple ()
   return %retval : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -address-lowering -diagnostic-constant-propagation -type-lowering-force-opaque-value-lowering > /dev/null

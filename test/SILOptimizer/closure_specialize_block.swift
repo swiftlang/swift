@@ -18,3 +18,4 @@ public func testit(_ block: (_ index: Int) -> Int) -> Bool {
 
 	return callClosure(c)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -O %s -emit-sil > /dev/null

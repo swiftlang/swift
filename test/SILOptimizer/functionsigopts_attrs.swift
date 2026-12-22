@@ -55,3 +55,4 @@ func callee_owned_eagerMove(@_eagerMove _ p: __owned P) {
 public func caller_owned_eagerMove(s: S) {
   callee_owned_eagerMove(s)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name main -O -emit-sil -primary-file %s > /dev/null

@@ -71,3 +71,4 @@ exit:
   return %retval : $()
 
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -allocbox-to-stack -enable-lexical-lifetimes > /dev/null

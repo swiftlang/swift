@@ -15,3 +15,4 @@ func testUnreachableAfterNoReturnMethod() -> Int {
   return 0; // expected-warning {{will never be executed}}
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-sil -verify

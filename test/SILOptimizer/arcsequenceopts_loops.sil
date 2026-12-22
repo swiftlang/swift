@@ -551,3 +551,4 @@ bb6:
   strong_release %0 : $Builtin.NativeObject
   return undef : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all -enable-loop-arc=1 -arc-sequence-opts  %s > /dev/null

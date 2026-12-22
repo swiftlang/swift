@@ -340,3 +340,4 @@ _ = ExistentialToArchetypeCast(o: o, t: b)
 // CHECK-NOT: checked_cast_br %
 // CHECK: } // end sil function '$s30specialize_checked_cast_branch26ExistentialToArchetypeCast1o1txyXl_xtlFyXl_Tg5'
 _ = ExistentialToArchetypeCast(o: o, t: o)
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name specialize_checked_cast_branch -Xllvm -sil-print-types -emit-sil -O -sil-inline-threshold 0 -Xllvm -sil-disable-pass=function-signature-opts %s -o - > /dev/null

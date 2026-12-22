@@ -1178,3 +1178,5 @@ bb3(%result : $Optional<ObjCClass>):
   dealloc_stack %b : $*ObjCClass
   return %result : $Optional<ObjCClass>
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -diagnostic-constant-propagation > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -performance-constant-propagation > /dev/null

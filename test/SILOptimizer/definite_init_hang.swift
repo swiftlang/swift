@@ -59,3 +59,4 @@ func testit() {
     if gg { f1() } else { f2() }
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil %s -parse-as-library -o /dev/null -verify

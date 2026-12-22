@@ -71,3 +71,5 @@ bb0(%0 : $*Builtin.FixedArray<10, ()->()>):
   return %2
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -onone-simplification -simplify-instruction=unchecked_addr_cast > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -simplification -simplify-instruction=unchecked_addr_cast > /dev/null

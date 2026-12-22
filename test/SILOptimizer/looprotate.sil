@@ -466,3 +466,4 @@ bb3:
   strong_retain %42 : $KeyPath<Wrapper, @pack_element(1) each Value>
   br bb2(%44 : $Builtin.Word)
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-objc-interop -enforce-exclusivity=none -enable-sil-verify-all -loop-rotate %s > /dev/null

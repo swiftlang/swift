@@ -59,3 +59,4 @@ print(TestStruct("A non-trivial value", 1))
 print(createAnyLeft(27))
 print(createAnyLeft("A non-trivial value"))
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name=test -O -Xllvm -sil-print-types -emit-sil  %s > /dev/null

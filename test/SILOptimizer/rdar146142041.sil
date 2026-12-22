@@ -163,3 +163,4 @@ bb8:
   %24 = tuple ()
   return %24
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -semantic-arc-opts -destroy-hoisting > /dev/null

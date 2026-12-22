@@ -744,3 +744,5 @@ bb6:
 // test borrowOverValue->borrowCopyOverScope path
 
 //!!!TODO: test prepareUnowned paths
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -jumpthread-simplify-cfg
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -jumpthread-simplify-cfg -debug-only=sil-simplify-cfg

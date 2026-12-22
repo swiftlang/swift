@@ -67,3 +67,4 @@ public func _instantiate88985() -> Product<Int, String>? {
         { (s: String) -> String in s.uppercased() }
     )
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-sil -O -swift-version 6 -target %target-swift-5.9-abi-triple -o /dev/null

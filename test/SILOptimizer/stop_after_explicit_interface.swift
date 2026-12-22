@@ -20,3 +20,4 @@ public func caller() {
 }
 
 // SKIPPING-NOT: *** SIL function after {{.*}}, stage MidLevel,Function, pass {{.*}}: PerfInliner (inline)
+// RUN: %target-swift-frontend -enable-sil-opaque-values -compile-module-from-interface -module-name Foo -o %t/Foo/FooFromInterface.swiftmodule -O -Xllvm -sil-print-after=inline %t/Foo/Foo.swiftinterface > /dev/null

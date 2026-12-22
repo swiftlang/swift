@@ -20,3 +20,5 @@ public func getK() -> AnyObject { C.k }
 
 // CHECK-NOT: sil_global private @$s4test1CO1k_WZTv_
 // CHECK-IR-NOT: @"$s4test1CO1k_WZTv_" =
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -O -module-name=test -emit-sil %s > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -O -module-name=test -emit-ir %s > /dev/null

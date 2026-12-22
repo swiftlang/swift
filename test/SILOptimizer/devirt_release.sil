@@ -271,3 +271,4 @@ sil_vtable B {
   #B.deinit!deallocator: @$s4test1BCfD
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -release-devirtualizer -module-name=test > /dev/null

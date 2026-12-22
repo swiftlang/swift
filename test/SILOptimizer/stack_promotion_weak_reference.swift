@@ -86,3 +86,4 @@ check("weakLocal", weakLocal)
 check("weakInCallee", weakInCallee)
 // OUTPUT: weakCapture: sum=49999950 leaked=false
 check("weakCapture", weakCapture)
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -module-name main -emit-sil %s > /dev/null

@@ -340,3 +340,4 @@ public func testVarTuple(s: S3) -> Int32 {
 }
 
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -primary-file %s  -Xllvm -sil-print-types -emit-sil -O > /dev/null

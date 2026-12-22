@@ -98,3 +98,5 @@ bb0(%0 : @owned ${ var Builtin.Int64 }):
   %9 = tuple ()
   return %9 : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enforce-exclusivity=unchecked -emit-sorted-sil -access-marker-elim %s > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enforce-exclusivity=checked -emit-sorted-sil -access-marker-elim %s > /dev/null

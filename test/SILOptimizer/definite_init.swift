@@ -88,3 +88,4 @@ class Sub : Super {
 }
 
 func get() throws -> Int { 0 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -verify %s -o /dev/null

@@ -31,3 +31,4 @@ struct S157801454 : P157801454 {
     fatalError()
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-sil -enable-builtin-module -sil-verify-all -module-name test -enable-experimental-feature Lifetimes > /dev/null

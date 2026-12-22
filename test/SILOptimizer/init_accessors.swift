@@ -556,3 +556,4 @@ func testObjC() {
     }
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -primary-file %s -Onone -Xllvm -sil-print-types -emit-sil -Xllvm -sil-print-types -Xllvm -sil-print-after=raw-sil-inst-lowering -o /dev/null -module-name init_accessors > /dev/null

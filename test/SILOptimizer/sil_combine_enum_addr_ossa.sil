@@ -296,3 +296,4 @@ bb3:
   %r = tuple ()
   return %r : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -sil-combine -jumpthread-simplify-cfg > /dev/null

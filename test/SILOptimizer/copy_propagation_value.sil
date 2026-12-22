@@ -66,3 +66,5 @@ bb2:
   %22 = builtin "willThrow"(%19 : $any Error) : $()
   throw %19 : $any Error
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -copy-propagation -enable-sil-verify-all -module-name Swift %s > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -mandatory-copy-propagation -enable-sil-verify-all -module-name Swift %s > /dev/null

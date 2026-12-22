@@ -105,3 +105,4 @@ enum Ticket: ~Copyable {
   deinit {}
 
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -sil-verify-all -verify -emit-sil -enable-experimental-feature MoveOnlyEnumDeinits -enable-experimental-feature ConsumeSelfInDeinit %s

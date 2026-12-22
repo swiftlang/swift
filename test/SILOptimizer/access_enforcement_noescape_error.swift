@@ -78,3 +78,4 @@ func noEscapeBlock() {
     doBlockInout({ _ = x }, &x)
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name access_enforcement_noescape -enforce-exclusivity=checked -Onone -emit-sil -swift-version 4 -verify -parse-as-library %s

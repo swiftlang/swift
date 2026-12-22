@@ -104,3 +104,4 @@ public class DependencyResolver<P: PackageContainerProvider> {
         return AnySequence([])
     }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-ir %s -Onone -sil-verify-all -Xllvm -sil-print-debuginfo -o - > /dev/null

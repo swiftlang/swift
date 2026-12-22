@@ -64,3 +64,4 @@ bb0(%0 : $S):
   return %9 : $()
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -early-codemotion -retain-sinking -enable-experimental-feature MoveOnlyEnumDeinits > /dev/null

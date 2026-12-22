@@ -475,3 +475,4 @@ func trySimpleNonescapingClosure() {
     bar.hello() // OK
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -sil-verify-all -Xllvm -sil-print-types -emit-sil -enable-copy-propagation=false -I %t -o - > /dev/null

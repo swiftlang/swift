@@ -326,3 +326,6 @@ bb0:
 
 // REMARKS_PASSED-NOT: remark:
 // REMARKS_MISSED-NOT: remark:
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -compute-side-effects -inline -sil-remarks=sil-inliner -o %t.sil > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -inline -sil-remarks-missed=sil-inliner -o /dev/null > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -inline -save-optimization-record-path %t.yaml -o /dev/null > /dev/null

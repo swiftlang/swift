@@ -15,3 +15,5 @@
 // 2025) .swiftinterface files. Source-level diagnostics are stricter.
 
 import lifetime_depend_diagnose
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-sil -o /dev/null -I %S/Inputs -verify -enable-experimental-feature LifetimeDependence
+// RUN: %target-swift-frontend -enable-sil-opaque-values -enable-lifetime-resolution %s -emit-sil -o /dev/null -I %S/Inputs -verify -enable-experimental-feature LifetimeDependence

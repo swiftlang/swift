@@ -26,3 +26,5 @@ public struct Wrapper {
 // CHECK-NEXT: }
 
 // CHECK-TESTING-LABEL: sil_global [let] @$s28globalopt_resilience_testing7WrapperV14usefulConstantACvpZ : $Wrapper{{$}}
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Xllvm -sil-print-types -emit-sil -O -enable-library-evolution -primary-file %s > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Xllvm -sil-print-types -emit-sil -O -enable-library-evolution -enable-testing -primary-file %s > /dev/null

@@ -1015,3 +1015,4 @@ bb0:
   return %7
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -module-name Swift -enable-sil-verify-all -semantic-arc-opts -sil-semantic-arc-peepholes-lifetime-joining %s > /dev/null

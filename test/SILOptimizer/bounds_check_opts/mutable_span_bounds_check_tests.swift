@@ -182,3 +182,5 @@ public func outputspan_get_element(_ v: borrowing OutputSpan<Int>, _ i: Int) -> 
   return v[i]
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -I %t -O -emit-sil %s -enable-experimental-feature Lifetimes -disable-availability-checking > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -I %t -O -emit-ir %s -enable-experimental-feature Lifetimes -disable-availability-checking > /dev/null

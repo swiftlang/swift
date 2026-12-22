@@ -21,3 +21,5 @@ public class C {}
 public func makeArrayClass(x: C) -> [C] {
   return [x, x, x]
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -target x86_64-apple-macosx99.99 -parse-as-library -O -module-name=test %s -Xllvm -sil-print-types -emit-sil > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -target x86_64-apple-macosx12.3 -parse-as-library -O -module-name=test %s -Xllvm -sil-print-types -emit-sil > /dev/null

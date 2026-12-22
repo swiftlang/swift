@@ -20,3 +20,4 @@ final class Wrapper {
 
   init() { fatalError() }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -verify %s > /dev/null

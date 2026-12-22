@@ -317,3 +317,5 @@ bb5:
 bb6:
   br bb5
 } // end sil function 'test_infinite_loop_in_unreachable_block'
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -sil-inline-generics -enable-sil-verify-all %s -O > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -jumpthread-simplify-cfg -enable-sil-verify-all %s -O > /dev/null

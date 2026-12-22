@@ -36,3 +36,4 @@ import Lib
 public func call() throws(NoCases) -> Int {
   try mightThrow { 42 }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -swift-version 6 -I %t -module-name Client %t/Client.swift > /dev/null

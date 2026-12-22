@@ -37,3 +37,4 @@ public func callInt(_ s: S<Int, Int>) -> any P<Int, Int> {
 public func callVoid(_ s: S<Int, ()>) -> any P<Int, ()> {
   return generic(s)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -module-name test -parse-as-library -emit-sil -sil-verify-all %s > /dev/null

@@ -1500,3 +1500,4 @@ bb3(%r : $Builtin.Int1):
   dealloc_stack %1 : $*SinkTestEnum
   return %r : $Builtin.Int1
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -late-codemotion -release-hoisting -retain-sinking > /dev/null

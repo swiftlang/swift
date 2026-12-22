@@ -339,3 +339,5 @@ public func useClassKeypath<T>(_ t: T) -> Int {
 // CHECK-NEXT:   #PubKlassWithInternalMember.pubVar!getter: (PubKlassWithInternalMember) -> () -> Int : @$s3Lib26PubKlassWithInternalMemberC6pubVarSivg  // PubKlassWithInternalMember.pubVar.getter
 // CHECK-NEXT:   #PubKlassWithInternalMember.pkgVar!getter: (PubKlassWithInternalMember) -> () -> Int : @$s3Lib26PubKlassWithInternalMemberC6pkgVarSivg  // PubKlassWithInternalMember.pkgVar.getter
 // CHECK-NEXT:   #PubKlassWithInternalMember.deinit!deallocator: @$s3Lib26PubKlassWithInternalMemberCfD  // PubKlassWithInternalMember.__deallocating_deinit
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types %t/Lib.swiftmodule -sil-verify-all -o %t/Lib.sil
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types %t/Lib.swiftmodule -sil-verify-all -o %t/Lib2.sil

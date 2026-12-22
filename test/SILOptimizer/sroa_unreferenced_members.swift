@@ -10,3 +10,4 @@ func ModifyStruct(inDrill : Drill) -> Int32 {
   D.x += 3
   return D.x
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -enable-copy-propagation=requested-passes-only -enable-lexical-lifetimes=false -sdk %S/Inputs -O -emit-sil -I %S/Inputs/include -enable-source-import -primary-file %s > /dev/null

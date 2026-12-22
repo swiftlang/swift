@@ -443,3 +443,4 @@ sil [serialized] @_TZFsoi3eeeFTGSqPs9AnyObject__GSqPS____Sb : $@convention(thin)
 
 
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-objc-interop -enable-sil-verify-all %s -jumpthread-simplify-cfg -common-subexpression-elimination > /dev/null

@@ -1819,3 +1819,4 @@ bb0(%0 : $CastBase):
   %11 = tuple (%4, %9)
   return %11
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -access-enforcement-opts -I %S/Inputs/abi %s > /dev/null

@@ -79,3 +79,4 @@ public func test2() -> (Int, String)? {
   let result: Result<(Int, String), Error> = args2(27, Arg(convert: { _ in "hello" }))
   return try? result.get()
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O %s > /dev/null

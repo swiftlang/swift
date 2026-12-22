@@ -13,3 +13,4 @@ struct Foo: ~Copyable {
 struct Bar: ~Copyable {
     func foo(_: consuming Foo) {}
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -verify %s

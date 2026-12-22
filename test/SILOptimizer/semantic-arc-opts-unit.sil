@@ -40,3 +40,4 @@ failure(%error : @owned $any Error):
   destroy_value [dead_end] %i_copy
   unreachable
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -test-runner %s -o /dev/null > /dev/null

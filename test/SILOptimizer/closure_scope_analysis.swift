@@ -65,3 +65,4 @@ public func testDeadClosureCycle(a: Apply, x: inout Int) {
 // CHECK: RPO function order:
 // CHECK: localFunc #1 (b:) in testDeadClosureCycle(a:x:) '$s4main20testDeadClosureCycle1a1xyAA5Apply_p_SiztF9localFuncL_1byAaE_p_tF'
 // CHECK: closure #1 in localFunc #1 (b:) in testDeadClosureCycle(a:x:) '$s4main20testDeadClosureCycle1a1xyAA5Apply_p_SiztF9localFuncL_1byAaE_p_tFyAaE_pcfU_'
+// RUN: %target-swift-frontend -enable-sil-opaque-values -primary-file %s -emit-sil -O -Xllvm -debug-only=closure-scope -module-name main -o /dev/null > /dev/null

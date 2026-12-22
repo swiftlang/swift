@@ -99,3 +99,4 @@ func callsExTakesErrorWithError(_ p: P, _ error: Error) {
 func test4(_ p: P, _ error: Error) {
   callsExTakesErrorWithError(p, error)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name specialize_self_conforming -emit-sil -O -primary-file %s > /dev/null

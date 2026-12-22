@@ -868,3 +868,4 @@ bb2(%6 : @reborrow $B):
   end_borrow %7
   return %8
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -diagnose-unreachable -sil-print-debuginfo > /dev/null

@@ -879,3 +879,5 @@ bb3(%7 : @owned $Optional<C>):
   %9 = tuple ()
   return %9 : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -simplification -simplify-instruction=br,struct_extract,tuple_extract,unchecked_enum_data,destructure_struct,destructure_tuple > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -onone-simplification -simplify-instruction=br,struct_extract,tuple_extract,unchecked_enum_data,destructure_struct,destructure_tuple > /dev/null

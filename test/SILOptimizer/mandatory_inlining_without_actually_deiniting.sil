@@ -24,3 +24,4 @@ bb0(%0 : @owned $@once @callee_owned () -> ()):
   %2 = apply %1(%0) : $@convention(thin) (@owned @once @callee_owned () -> ()) -> @owned @callable(once) @callee_owned () -> ()
   return %2 : $@callable(once) @callee_owned () -> ()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-experimental-feature OnceFunctions -enable-sil-verify-all -mandatory-inlining %s > /dev/null

@@ -107,3 +107,4 @@ func testDoubleNestedRead(nc: consuming NCContainer) {
   let view = wrapper.view
   use(view)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-sil -enable-experimental-feature Lifetimes > /dev/null

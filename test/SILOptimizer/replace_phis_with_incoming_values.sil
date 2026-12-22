@@ -218,3 +218,4 @@ bb3(%7 : @reborrow $C, %8 : @reborrow $C):
   %r = tuple ()
   return %r
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -test-runner %s > /dev/null

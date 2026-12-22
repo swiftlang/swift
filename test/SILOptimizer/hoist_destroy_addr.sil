@@ -1627,3 +1627,5 @@ bb0(%0 : $*Vector, %1 : @owned $AnyObject):
   %8 = tuple ()
   return %8
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-experimental-feature Lifetimes -opt-mode=none  -enable-sil-verify-all %s -compute-side-effects -destroy-addr-hoisting > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-experimental-feature Lifetimes -opt-mode=speed -enable-sil-verify-all %s -compute-side-effects -destroy-addr-hoisting > /dev/null

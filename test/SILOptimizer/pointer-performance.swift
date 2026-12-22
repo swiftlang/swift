@@ -15,3 +15,4 @@ public struct S {
 public func testit(_ p: UnsafePointer<S>) -> UnsafePointer<Int>? {
   return p.pointer(to: \.b)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -module-name=test -parse-as-library -emit-sil > /dev/null

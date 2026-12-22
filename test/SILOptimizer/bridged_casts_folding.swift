@@ -952,3 +952,4 @@ public func testMyThing() {
   let x = MyThing(name: "B")
   doSomethingWithAnyHashable(x)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -Xllvm -sil-print-types -emit-sil %s > /dev/null

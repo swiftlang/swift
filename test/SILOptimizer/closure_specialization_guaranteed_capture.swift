@@ -80,3 +80,4 @@ func entry(_ state: @escaping (String) -> Output?) {
   let receiver = ConcreteReceiver(id: "id")
   Store().add(state, receiver)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil %s

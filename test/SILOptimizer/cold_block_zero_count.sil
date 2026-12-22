@@ -267,3 +267,5 @@ bb3:
   %r = integer_literal $Builtin.Int32, 0
   return %r : $Builtin.Int32
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -inline -debug-only=cold-block-info 2> %t/conservative.txt > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -inline -sil-zero-count-strategy=optimistic -debug-only=cold-block-info 2> %t/optimistic.txt > /dev/null

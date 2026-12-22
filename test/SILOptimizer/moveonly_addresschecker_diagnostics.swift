@@ -4647,3 +4647,4 @@ public func closureCaptureUntypedBorrowedClosureParam() {
         f()
     }
 }
+// RUN: not %target-swift-emit-sil -enable-sil-opaque-values %s -O -sil-verify-all -verify -enable-experimental-feature MoveOnlyPartialReinitialization -enable-experimental-feature NoImplicitCopy -enable-experimental-feature MoveOnlyClasses

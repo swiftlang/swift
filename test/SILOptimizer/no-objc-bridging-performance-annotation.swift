@@ -8,3 +8,4 @@ import Foundation
 func useOfExistentialNoObjc() -> NSArray.Type {
   NSArray.self // expected-error{{calls of Objective-C methods can have unpredictable performance}}
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -emit-sil %s -o /dev/null -verify

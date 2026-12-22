@@ -10,3 +10,4 @@ class TestUndefined {
     let stringList = strings.filter({ $0 == "a" })
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -sil-verify-all -c

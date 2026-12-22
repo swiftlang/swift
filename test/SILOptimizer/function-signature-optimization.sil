@@ -2076,3 +2076,4 @@ bb0(%0 : @guaranteed $Builtin.ImplicitActor, %1 : @guaranteed $AnyObject):
   %3 = apply %2(%0, %1) : $@convention(thin) @caller_isolated @async (@sil_isolated @sil_implicit_leading_param @guaranteed Builtin.ImplicitActor, @guaranteed AnyObject) -> ()
   return %3
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -module-name=test -function-signature-optimization -enable-experimental-feature Lifetimes %s > /dev/null

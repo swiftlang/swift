@@ -70,3 +70,4 @@ func testHexFloatImprecision() {
   _blackHole(Double(0x1.0000000000001p-1023))
   _blackHole(Double(0x1.00000000000001p-1000))
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -primary-file %s -o /dev/null -verify

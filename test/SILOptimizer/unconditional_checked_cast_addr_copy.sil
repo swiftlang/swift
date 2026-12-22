@@ -118,3 +118,6 @@ bb0(%0 : $*U, %1 : $*S):
   %4 = tuple ()
   return %4 : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -sil-combine -enable-sil-verify-all %s > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -generic-specializer -enable-sil-verify-all %s > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -simplification -simplify-instruction=alloc_stack -enable-sil-verify-all %s > /dev/null

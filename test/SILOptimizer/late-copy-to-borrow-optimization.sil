@@ -444,3 +444,4 @@ bb0(%0 : $*CAndIntEnum):
   destroy_value %3
   return %4
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-verify-all -late-copy-to-borrow-optimization %s > /dev/null

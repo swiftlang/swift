@@ -135,3 +135,4 @@ bb3:
   %37 = tuple ()
   return %37 : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -module-name definite_init_moveonly_controlflowdep_init -enable-sil-verify-all -definite-init %s > /dev/null

@@ -48,3 +48,4 @@ package struct PkgStruct {
 // CHECK:   load [trivial] [[FIELD1]] : $*Int
 // CHECK:   [[FIELD2:%.*]] = struct_element_addr [[PKG_ALLOC]] : $*PkgStruct, #PkgStruct.field2
 // CHECK:   load [trivial] [[FIELD2]] : $*Int
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -Xllvm -sil-print-types -emit-sil -module-name=Lib -package-name Pkg -package-cmo -allow-non-resilient-access -O -wmo -enable-library-evolution -Xllvm -sil-print-types -Xllvm -sil-print-function=s3Lib3fooyS2iF > /dev/null

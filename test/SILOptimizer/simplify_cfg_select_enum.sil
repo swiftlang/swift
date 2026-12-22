@@ -58,3 +58,4 @@ bb5(%a3 : $Builtin.Int64):
   return %a3 : $Builtin.Int64
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -jumpthread-simplify-cfg > /dev/null

@@ -235,3 +235,4 @@ bb6:
   store %27 to %17 : $*FakeOptional<S>
   br bb5
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -jumpthread-simplify-cfg > /dev/null

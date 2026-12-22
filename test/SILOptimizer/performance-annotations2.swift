@@ -18,3 +18,4 @@ public func createStack() {
     _ = s.size
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -experimental-performance-annotations %s -sil-verify-all -module-name=test -emit-sil > /dev/null

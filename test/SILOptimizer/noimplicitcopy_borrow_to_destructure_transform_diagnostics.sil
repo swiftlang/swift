@@ -56,3 +56,4 @@ bb3:
   %64 = tuple ()
   return %64 : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -verify -enable-experimental-move-only -enable-experimental-feature MoveOnlyClasses -enable-sil-verify-all -sil-move-only-borrow-to-destructure %s

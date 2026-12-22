@@ -301,3 +301,4 @@ public func testInlineHolderSpan() -> Int {
   let span = getInlineHolderSpan(holder)
   return span[0]
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-sil -Xllvm -sil-print-after=lifetime-dependence-insertion -enable-builtin-module -sil-verify-all -module-name test -define-availability "Span 0.1:macOS 9999, iOS 9999, watchOS 9999, tvOS 9999, visionOS 9999" -enable-experimental-feature Lifetimes -enable-experimental-feature AddressableParameters -enable-experimental-feature AddressableTypes -o /dev/null > /dev/null

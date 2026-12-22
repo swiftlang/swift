@@ -38,3 +38,4 @@ public func borrowFromLet(_ n: Int) {
   let v = nc.view
   use(v)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -enable-experimental-feature Lifetimes -module-name main %s > /dev/null

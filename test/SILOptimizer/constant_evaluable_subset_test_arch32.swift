@@ -100,3 +100,5 @@ internal func testSingedUnsignedConversions(a: Int64, b: UInt8) -> UInt64 {
 internal func interpretSingedUnsignedConversions() -> UInt64 {
   return testSingedUnsignedConversions(a: 100, b: 120)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-silgen -primary-file %s -o %t/constant_evaluable_subset_test_arch32_silgen.sil
+// RUN: not %target-sil-opt -enable-sil-opaque-values -silgen-cleanup -raw-sil-inst-lowering -allocbox-to-stack -mandatory-inlining -constexpr-limit 3000 -test-constant-evaluable-subset %t/constant_evaluable_subset_test_arch32_silgen.sil > /dev/null 2> %t/error-output

@@ -67,3 +67,4 @@ class HasBlockImpl: HasBlock {
 class GlobalProperty {
   public class var globalCFString: CFString { return constCGlobal }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -enforce-exclusivity=checked -import-objc-header %S/Inputs/access_marker_verify_objc.h -Onone -Xllvm -sil-print-types -emit-silgen -swift-version 4 -parse-as-library %s > /dev/null

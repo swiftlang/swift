@@ -55,3 +55,4 @@ func testThenSink<S, T>(_ x: consuming S, _: T.Type) -> Bool {
 func sink<S>(_ x: consuming S) {}
 
 // CHECK-NOT: checked_cast_addr_br test_only @moveOnly
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -module-name main %s > /dev/null

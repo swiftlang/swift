@@ -18,3 +18,4 @@ func make<each T>(_ v: repeat each T) -> (repeat each T) {
 public func single(_ x: Float) -> (Float, Float) {
   return make((x, x))
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name test -O -emit-sil -sil-verify-all %s > /dev/null

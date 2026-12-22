@@ -367,3 +367,4 @@ bb6:
   %15 = tuple ()
   return %15 : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -simplify-cfg > /dev/null

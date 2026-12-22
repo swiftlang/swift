@@ -22,3 +22,5 @@ func increment(_ p: UnsafeMutablePointer<S>) {
   var ref = MutableRef(&p.pointee)
   ref.value.a += 1
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-sil -o /dev/null -verify -disable-availability-checking -enable-experimental-feature Lifetimes -enable-experimental-feature AddressableTypes
+// RUN: %target-swift-frontend -enable-sil-opaque-values -enable-lifetime-resolution %s -emit-sil -o /dev/null -verify -disable-availability-checking -enable-experimental-feature Lifetimes -enable-experimental-feature AddressableTypes

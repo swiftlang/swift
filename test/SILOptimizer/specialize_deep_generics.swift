@@ -64,3 +64,4 @@ public func computeFunctionType<T>(t: [T]) {
 public func testComputeFunctionType() {
   computeFunctionType(t: [0])
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil %s > /dev/null

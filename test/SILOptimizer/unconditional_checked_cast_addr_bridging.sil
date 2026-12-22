@@ -29,3 +29,4 @@ bb0(%0 : $*NSString, %1 : $*String):
   %2 = tuple ()
   return %2 : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -sil-combine -enable-sil-verify-all %s > /dev/null

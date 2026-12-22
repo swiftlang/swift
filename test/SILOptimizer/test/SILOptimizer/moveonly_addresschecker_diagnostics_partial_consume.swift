@@ -152,3 +152,7 @@ func piecewise_Agg_Package(_ a: consuming Agg_Package) {
 func call_call_piecewise_Agg_Internal_UFI_Frozen() {
   call_piecewise_Agg_Internal_UFI_Frozen()
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values %t/Library.swift -emit-module -package-name Package -module-name Library -emit-module-path %t/Library.swiftmodule
+// RUN: %target-swift-frontend -enable-sil-opaque-values %t/Downstream.swift -emit-sil -verify  -verify-additional-prefix fragile- -sil-verify-all -package-name Package -debug-diagnostic-names -I %t
+// RUN: %target-swift-frontend -enable-sil-opaque-values %t/Library.swift -emit-module -package-name Package -enable-library-evolution -module-name Library -emit-module-path %t/Library.swiftmodule
+// RUN: %target-swift-frontend -enable-sil-opaque-values %t/Downstream.swift -emit-sil -verify  -verify-additional-prefix resilient- -sil-verify-all -package-name Package -debug-diagnostic-names -I %t

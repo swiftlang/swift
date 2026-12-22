@@ -19,3 +19,4 @@ func foo<T>(_ x: C<T> & P) {
 func bar(_ x: C<Int> & P) {
   foo(x)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Xllvm -sil-print-types -emit-sil -primary-file %s > /dev/null

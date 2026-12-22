@@ -123,3 +123,4 @@ bb0(%0 : $Float, %1 : @closureCapture $Float):
   %7 = struct $Float (%6)
   return %7
 } // end sil function '$s7closure8wrapper0yS2fcSfF8closure0L_yS2fF'
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all -closure-specialization %s > /dev/null

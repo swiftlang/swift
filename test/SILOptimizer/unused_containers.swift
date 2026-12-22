@@ -82,3 +82,4 @@ func string_interpolation2() {
 func string_plus() {
   "a" + "b"
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -primary-file %s -O -emit-sil | grep -v 'builtin "onFastPath"' > /dev/null

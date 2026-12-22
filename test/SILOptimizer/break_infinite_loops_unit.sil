@@ -167,3 +167,4 @@ bb1:
   br bb1
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -test-runner -sil-disable-input-verify > /dev/null
