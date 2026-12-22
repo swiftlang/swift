@@ -152,8 +152,8 @@ internal final class _AsyncStreamStorage<
   @safe
   struct StateMachine: ~Copyable {
     typealias Buffer = _Deque<Element>
-    typealias Consumer = UnsafeContinuation<Result<Element?, Failure>, Never> // TODO: Switch to ~Copyable Continuation
-    typealias Consumers = _Deque<Consumer> // TODO: Switch to UniqueDeque
+    typealias Consumer = UnsafeContinuation<Result<Element?, Failure>, Never> // TODO: replace with ~Copyable Continuation
+    typealias Consumers = _Deque<Consumer> // TODO: Replace with UniqueDeque
     typealias TerminationReason = Continuation.Termination
     typealias TerminationHandler = OnTerminationBox<Element, Failure, OnTermination>
 
@@ -175,19 +175,19 @@ internal final class _AsyncStreamStorage<
       struct Draining: ~Copyable {
         var buffer: Buffer
         var terminationReason: TerminationReason
-        var terminationHandler: TerminationHandler? // TODO: Remove this in a follow-up PR
+        var terminationHandler: TerminationHandler? // TODO: Remove in a follow-up PR
       }
 
       @unsafe
       struct Terminating: ~Copyable {
         var consumers: Consumers
         var terminationReason: TerminationReason
-        var terminationHandler: TerminationHandler? // TODO: Remove this in a follow-up PR
+        var terminationHandler: TerminationHandler? // TODO: Remove in a follow-up PR
       }
 
       struct Terminated: ~Copyable {
         var failure: Failure?
-        var terminationHandler: TerminationHandler? // TODO: Remove this in a follow-up PR
+        var terminationHandler: TerminationHandler? // TODO: Remove in a follow-up PR
       }
 
       case idle(Idle)
@@ -295,7 +295,7 @@ extension _AsyncStreamStorage.StateMachine {
   }
 
   func getOnTermination() -> TerminationHandler? {
-    switch unsafe self.state { // TODO: Return a TerminationHandler only in certain states
+    switch unsafe self.state {
     case .idle(let idle):
       return idle.terminationHandler
 
@@ -316,7 +316,7 @@ extension _AsyncStreamStorage.StateMachine {
   mutating func setOnTermination(_ newValue: consuming TerminationHandler?) -> TerminationHandler? {
     let previous: TerminationHandler?
 
-    switch unsafe consume self.state { // TODO: Set a TerminationHandler only in certain states
+    switch unsafe consume self.state {
     case .idle(var idle):
       previous = idle.terminationHandler
       idle.terminationHandler = newValue
@@ -668,7 +668,7 @@ extension _AsyncStreamStorage {
     }
   }
 
-  nonisolated(nonsending) func next() async throws(Failure) -> Element? {
+  nonisolated(nonsending) func next() async throws(Failure) -> sending Element? {
     return try await withTaskCancellationHandler {
       return unsafe await withUnsafeContinuation { consumer in
         unsafe self.next(consumer)
