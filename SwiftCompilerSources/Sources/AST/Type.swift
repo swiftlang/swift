@@ -190,7 +190,6 @@ extension TypeProperties {
   public var isFunction: Bool { rawType.bridged.isFunction() }
   public var isArchetype: Bool { rawType.bridged.isArchetype() }
   public var isExistentialArchetype: Bool { rawType.bridged.isExistentialArchetype() }
-  public var isExistentialArchetypeWithError: Bool { rawType.bridged.isExistentialArchetypeWithError() }
   public var isRootArchetype: Bool { rawType.interfaceTypeOfArchetype.isGenericTypeParameter }
   public var isRootExistentialArchetype: Bool { isExistentialArchetype && isRootArchetype }
   public var isExistential: Bool { rawType.bridged.isExistential() }

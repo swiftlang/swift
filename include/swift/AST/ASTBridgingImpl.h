@@ -638,10 +638,6 @@ bool BridgedASTType::isExistentialArchetype() const {
   return unbridged()->is<swift::ExistentialArchetypeType>();
 }
 
-bool BridgedASTType::isExistentialArchetypeWithError() const {
-  return unbridged()->isOpenedExistentialWithError();
-}
-
 bool BridgedASTType::isExistential() const {
   return unbridged()->is<swift::ExistentialType>();
 }
