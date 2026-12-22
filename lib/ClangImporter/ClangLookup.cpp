@@ -2274,9 +2274,20 @@ VarDecl *ClangImporter::Implementation::lookupAndImportComputedProperty(
     }
   }
 
-  // Do not guess between multiple getters or setters.
-  if (cxxGetters.size() != 1 || cxxSetters.size() > 1)
+  if (cxxGetters.empty() && cxxSetters.empty())
     return nullptr;
+
+  StringRef unavailableReason;
+  if (cxxGetters.empty()) {
+    // Only an annotated setter warrants a property without a getter.
+    // This is only needed for -cxx-interop-getters-setters-as-properties.
+    if (!hasComputedPropertyAttr(cxxSetters.front().method->getCanonicalDecl()))
+      return nullptr;
+  } else if (cxxGetters.size() > 1) {
+    unavailableReason = "C++ type has multiple getters for this property";
+  } else if (cxxSetters.size() > 1) {
+    unavailableReason = "C++ type has multiple setters for this property";
+  }
 
   auto importAccessor = [&](CXXOverload overload) -> FuncDecl * {
     auto *func = importUnderlyingFunction(*this, overload, Struct);
@@ -2285,20 +2296,27 @@ VarDecl *ClangImporter::Implementation::lookupAndImportComputedProperty(
     return func;
   };
 
-  auto *getter = importAccessor(cxxGetters.front());
-  if (!getter)
-    return nullptr;
+  FuncDecl *getter = nullptr;
+  if (!cxxGetters.empty()) {
+    // If there are multiple getters, prefer the const one.
+    CXXOverload cxxGetter;
+    for (auto overload : cxxGetters)
+      cxxGetter.pickPreferringConst(overload);
+    getter = importAccessor(cxxGetter);
+    if (!getter)
+      return nullptr;
+  }
 
   auto *setter =
       cxxSetters.empty() ? nullptr : importAccessor(cxxSetters.front());
-  // Use the setter only if it takes what the getter returns.
-  if (setter && !getter->getResultInterfaceType()->isEqual(
-                    setter->getParameters()->get(0)->getTypeInContext()))
-    setter = nullptr;
+  if (!getter && !setter)
+    return nullptr;
 
   auto *property =
       SwiftDeclSynthesizer(*this).makeComputedPropertyFromCXXMethods(
           name, getter, setter);
+  if (!unavailableReason.empty())
+    markUnavailable(property, unavailableReason);
   markMemberSynthesizedPerType(property);
   Struct->addMember(property);
   CxxComputedProperties[{Struct, name}] = property;

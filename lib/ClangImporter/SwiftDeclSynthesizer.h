@@ -376,6 +376,9 @@ public:
   FuncDecl *makeInstanceToStaticOperatorCallMethod(
       const clang::CXXMethodDecl *clangMethodDecl, CArrayProjection projection);
 
+  /// Create a computed property \p name that forwards to the imported C++
+  /// \p getter and \p setter, either of which may be null (but not both).
+  /// An accessor that cannot forward to them is marked unavailable.
   VarDecl *makeComputedPropertyFromCXXMethods(Identifier name, FuncDecl *getter,
                                               FuncDecl *setter);
 

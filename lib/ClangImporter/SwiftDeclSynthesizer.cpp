@@ -3104,36 +3104,46 @@ synthesizeComputedSetterFromCXXMethod(AbstractFunctionDecl *afd,
 
 VarDecl *SwiftDeclSynthesizer::makeComputedPropertyFromCXXMethods(
     Identifier name, FuncDecl *getter, FuncDecl *setter) {
+  ASSERT((getter || setter) && "computed property needs an accessor");
   auto &ctx = ImporterImpl.SwiftContext;
-  auto dc = getter->getDeclContext();
+  auto *primary = getter ? getter : setter;
+  auto dc = primary->getDeclContext();
+  auto type = getter ? getter->getResultInterfaceType()
+                     : setter->getParameters()->get(0)->getInterfaceType();
+  auto *emptyBody = BraceStmt::create(ctx, SourceLoc(), {}, SourceLoc());
 
-  auto result = new (ctx)
-      VarDecl(false, VarDecl::Introducer::Var, getter->getStartLoc(), name, dc);
-  result->setInterfaceType(getter->getResultInterfaceType());
-  result->copyFormalAccessFrom(getter);
+  auto result = new (ctx) VarDecl(false, VarDecl::Introducer::Var,
+                                  primary->getStartLoc(), name, dc);
+  result->setInterfaceType(type);
+  result->copyFormalAccessFrom(primary);
   result->setImplInfo(StorageImplInfo::getMutableComputed());
 
   AccessorDecl *getterDecl = AccessorDecl::create(
-      ctx, getter->getLoc(), getter->getLoc(), AccessorKind::Get, result,
+      ctx, primary->getLoc(), primary->getLoc(), AccessorKind::Get, result,
       /*async*/ false, SourceLoc(),
       /*throws*/ false, SourceLoc(), /*ThrownType=*/TypeLoc(),
-      ParameterList::createEmpty(ctx),
-      getter->getResultInterfaceType(), dc);
-  getterDecl->copyFormalAccessFrom(getter);
+      ParameterList::createEmpty(ctx), type, dc);
+  getterDecl->copyFormalAccessFrom(primary);
   getterDecl->setImplicit();
   getterDecl->setIsDynamic(false);
   getterDecl->setIsTransparent(true);
-  getterDecl->setBodySynthesizer(synthesizeComputedGetterFromCXXMethod, getter);
-  ImporterImpl.recordForwardingSource(getterDecl, getter);
-  if (getter->isMutating()) {
-    getterDecl->setSelfAccessKind(SelfAccessKind::Mutating);
-    result->setIsGetterMutating(true);
+  if (getter) {
+    getterDecl->setBodySynthesizer(synthesizeComputedGetterFromCXXMethod,
+                                   getter);
+    ImporterImpl.recordForwardingSource(getterDecl, getter);
+    if (getter->isMutating()) {
+      getterDecl->setSelfAccessKind(SelfAccessKind::Mutating);
+      result->setIsGetterMutating(true);
+    }
+  } else {
+    getterDecl->setBody(emptyBody, AbstractFunctionDecl::BodyKind::TypeChecked);
+    ImporterImpl.markUnavailable(result,
+                                 "C++ setter has no corresponding getter");
   }
 
   AccessorDecl *setterDecl = nullptr;
   if (setter) {
-    auto paramVarDecl =
-        createNewValueParam(ctx, getter->getResultInterfaceType(), dc);
+    auto paramVarDecl = createNewValueParam(ctx, type, dc);
 
     auto setterParamList = ParameterList::create(ctx, {paramVarDecl});
 
@@ -3144,14 +3154,21 @@ VarDecl *SwiftDeclSynthesizer::makeComputedPropertyFromCXXMethods(
         setterParamList, setter->getResultInterfaceType(), dc);
     // The setter cannot be more accessible than the getter.
     auto setterAccess =
-        std::min(getter->getFormalAccess(), setter->getFormalAccess());
+        std::min(primary->getFormalAccess(), setter->getFormalAccess());
     setterDecl->setAccess(setterAccess);
     result->overwriteSetterAccess(setterAccess);
     setterDecl->setImplicit();
     setterDecl->setIsDynamic(false);
     setterDecl->setIsTransparent(true);
-    setterDecl->setBodySynthesizer(synthesizeComputedSetterFromCXXMethod,
-                                   setter);
+    if (setter->getParameters()->get(0)->getInterfaceType()->isEqual(type)) {
+      setterDecl->setBodySynthesizer(synthesizeComputedSetterFromCXXMethod,
+                                     setter);
+    } else {
+      setterDecl->setBody(emptyBody,
+                          AbstractFunctionDecl::BodyKind::TypeChecked);
+      ImporterImpl.markUnavailable(
+          setterDecl, "C++ setter does not take the getter's return type");
+    }
 
     if (setter->isMutating()) {
       setterDecl->setSelfAccessKind(SelfAccessKind::Mutating);

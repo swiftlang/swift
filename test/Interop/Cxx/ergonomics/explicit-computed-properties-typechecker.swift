@@ -86,20 +86,25 @@ struct IntBoxDerived : Box<int> {};
 struct TwoGetters {
   int val = 0;
   int getNum() SWIFT_COMPUTED_PROPERTY { return val; }
-  int getNum() const SWIFT_COMPUTED_PROPERTY { return val; }
+  int getNum() const SWIFT_COMPUTED_PROPERTY { return val; } // #two-getters-getNum
   void setNum(int v) SWIFT_COMPUTED_PROPERTY { val = v; }
 };
 
 struct TwoSetters {
   int val = 0;
-  int getNum() const SWIFT_COMPUTED_PROPERTY { return val; }
+  int getNum() const SWIFT_COMPUTED_PROPERTY { return val; } // #two-setters-getNum
   void setNum(long v) SWIFT_COMPUTED_PROPERTY { val = static_cast<int>(v); }
   void setNum(int v) SWIFT_COMPUTED_PROPERTY { val = v; }
 };
 
+struct SetterOnly {
+  int val = 0;
+  void setNum(int v) SWIFT_COMPUTED_PROPERTY { val = v; } // #setter-only-setNum
+};
+
 struct TypeMismatch {
   int getVal() const SWIFT_COMPUTED_PROPERTY { return 0; }
-  void setVal(double) SWIFT_COMPUTED_PROPERTY {}
+  void setVal(double) SWIFT_COMPUTED_PROPERTY {} // #type-mismatch-setVal
 };
 
 class PrivateSetter {
@@ -187,15 +192,21 @@ func testTemplate(_ b: inout IntBox,
   _ = d.item
 }
 
-func testMultipleAccessors(_ g: TwoGetters,
-                           _ s: TwoSetters) {
-  _ = g.num // expected-error {{value of type 'TwoGetters' has no member 'num'}}
-  _ = s.num // expected-error {{value of type 'TwoSetters' has no member 'num'}}
+func testUnavailable(_ g: TwoGetters,
+                     _ s: TwoSetters,
+                     _ o: SetterOnly) {
+  _ = g.num // expected-error {{'num' is unavailable: C++ type has multiple getters for this property}}
+            // expected-note@#two-getters-getNum {{'num' has been explicitly marked unavailable here}}
+  _ = s.num // expected-error {{'num' is unavailable: C++ type has multiple setters for this property}}
+            // expected-note@#two-setters-getNum {{'num' has been explicitly marked unavailable here}}
+  _ = o.num // expected-error {{'num' is unavailable: C++ setter has no corresponding getter}}
+            // expected-note@#setter-only-setNum {{'num' has been explicitly marked unavailable here}}
 }
 
 func testSetter(_ m: inout TypeMismatch,
                 _ p: inout PrivateSetter) {
-  m.val = 1 // expected-error {{cannot assign to property: 'val' is a get-only property}}
+  m.val = 1 // expected-error {{setter for 'val' is unavailable: C++ setter does not take the getter's return type}}
+            // expected-note@#type-mismatch-setVal {{explicitly marked unavailable here}}
   _ = m.val
   p.val = 1 // expected-error {{cannot assign to property: 'val' setter is inaccessible}}
   _ = p.val
