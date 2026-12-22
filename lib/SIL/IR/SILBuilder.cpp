@@ -755,6 +755,12 @@ SILPhiArgument *SILBuilder::createSwitchOptional(
 /// could cast from one dynamically trivial enum to another. Figuring out
 /// whether the dynamically trivial operand value maps onto a dynamically
 /// trivial terminator result would be very complex with no practical benefit.
+///
+/// The result of an unconditional_checked_cast is not unreachable. A trivial
+/// operand can be cast to a nontrivial opaque type, so the cast can produce a
+/// new owned value, and the forwarding ownership must not be None:
+///
+///     %r = unconditional_checked_cast Int in %i : $Int to T, forwarding: @owned
 static ValueOwnershipKind deriveForwardingOwnership(SILValue operand,
                                                     SILType targetType,
                                                     SILFunction &func) {
@@ -776,6 +782,16 @@ SwitchEnumInst *SILBuilder::createSwitchEnum(
       deriveForwardingOwnership(Operand, Operand->getType(), getFunction());
   return createSwitchEnum(Loc, Operand, DefaultBB, CaseBBs, CaseCounts,
                           DefaultCount, forwardingOwnership);
+}
+
+UnconditionalCheckedCastInst *SILBuilder::createUnconditionalCheckedCast(
+    SILLocation Loc, CheckedCastInstOptions options, SILValue op,
+    CanType srcFormalTy, SILType destLoweredTy, CanType destFormalTy) {
+  auto forwardingOwnership =
+      deriveForwardingOwnership(op, destLoweredTy, getFunction());
+  return createUnconditionalCheckedCast(Loc, options, op, srcFormalTy,
+                                        destLoweredTy, destFormalTy,
+                                        forwardingOwnership);
 }
 
 CheckedCastBranchInst *SILBuilder::createCheckedCastBranch(
