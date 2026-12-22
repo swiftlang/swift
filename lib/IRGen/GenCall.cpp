@@ -5402,7 +5402,8 @@ void irgen::emitYieldOnce2CoroutineEntry(IRGenFunction &IGF,
                                          CanSILFunctionType fnType,
                                          llvm::Value *buffer,
                                          llvm::Value *allocator,
-                                         llvm::GlobalVariable *cfp) {
+                                         llvm::GlobalVariable *cfp,
+                                         llvm::Constant *prototype) {
   IGF.setCoroutineAllocator(allocator);
   auto allocFn = IGF.IGM.getOpaquePtr(getCoroAllocFn(IGF.IGM));
   auto deallocFn = IGF.IGM.getOpaquePtr(getCoroDeallocFn(IGF.IGM));
@@ -5413,7 +5414,7 @@ void irgen::emitYieldOnce2CoroutineEntry(IRGenFunction &IGF,
       IGF, fnType, buffer, llvm::Intrinsic::coro_id_retcon_once_dynamic,
       Size(uint32_t(-1)) /*dynamic-to-IRGen size*/,
       IGF.IGM.getCoroStaticFrameAlignment(), {cfp, allocator}, allocFn,
-      deallocFn, {allocFrameFn, deallocFrameFn, typeID});
+      deallocFn, {allocFrameFn, deallocFrameFn, typeID}, prototype);
 }
 void irgen::emitYieldOnce2CoroutineEntry(
     IRGenFunction &IGF, LinkEntity coroFunction, CanSILFunctionType fnType,
@@ -6704,15 +6705,10 @@ StringRef FunctionPointer::getName(IRGenModule &IGM) const {
         .getSILFunctionForAsyncFunctionPointer(asyncFnPtr)->getName();
   }
   case BasicKind::CoroFunctionPointer: {
-    auto *asyncFnPtr = getDirectPointer();
-    // Handle windows style async function pointers.
-    if (auto *ce = dyn_cast<llvm::ConstantExpr>(asyncFnPtr)) {
-      if (ce->getOpcode() == llvm::Instruction::IntToPtr) {
-        asyncFnPtr = cast<llvm::Constant>(asyncFnPtr->getOperand(0));
-      }
+    if (auto *rawFunction = getRawCoroFunction()) {
+      return rawFunction->getName();
     }
-    asyncFnPtr = cast<llvm::Constant>(asyncFnPtr->stripPointerCasts());
-    return IGM.getSILFunctionForAsyncFunctionPointer(asyncFnPtr)->getName();
+    return getRawPointer()->getName();
   }
   }
   llvm_unreachable("unhandled case");

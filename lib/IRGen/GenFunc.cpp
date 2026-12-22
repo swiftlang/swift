@@ -1621,6 +1621,8 @@ public:
 class CoroPartialApplicationForwarderEmission
     : public PartialApplicationForwarderEmission {
   using super = PartialApplicationForwarderEmission;
+  bool isCalleeAllocatedCoroutine = false;
+  llvm::Value *allocator = nullptr;
 
 public:
   CoroPartialApplicationForwarderEmission(
@@ -1632,7 +1634,9 @@ public:
       ArrayRef<ParameterConvention> conventions)
       : PartialApplicationForwarderEmission(
             IGM, subIGF, fwd, staticFnPtr, calleeHasContext, origSig, origType,
-            substType, outType, subs, layout, conventions) {}
+            substType, outType, subs, layout, conventions) {
+    isCalleeAllocatedCoroutine = origType->isCalleeAllocatedCoroutine();
+  }
 
   void begin() override {
     auto unsubstType = substType->getUnsubstitutedType(IGM.getSILModule());
@@ -1643,8 +1647,16 @@ public:
         origType->getInvocationGenericSignature()));
 
     llvm::Value *buffer = origParams.claimNext();
-
-    emitYieldOnceCoroutineEntry(subIGF, origType, buffer, prototype);
+    if (!isCalleeAllocatedCoroutine) {
+      emitYieldOnceCoroutineEntry(subIGF, origType, buffer, prototype);
+    } else {
+      allocator = origParams.claimNext();
+      LinkEntity entity = LinkEntity::forPartialApplyForwarder(fwd);
+      auto *cfp = cast<llvm::GlobalVariable>(
+          emitCoroFunctionPointer(subIGF.IGM, subIGF.CurFn, entity));
+      emitYieldOnce2CoroutineEntry(subIGF, origType, buffer, allocator, cfp,
+                                   prototype);
+    }
   }
 
   void gatherArgumentsFromApply() override {
@@ -1676,64 +1688,78 @@ public:
         Address(errorResultPtr, errorStorageType, errorAlignment));
   }
 
-  Explosion callCoroutine(FunctionPointer &fnPtr) {
-    bool isWitnessMethodCallee = origType->getRepresentation() ==
-      SILFunctionTypeRepresentation::WitnessMethod;
-
-    WitnessMetadata witnessMetadata;
-    if (isWitnessMethodCallee) {
-      witnessMetadata.SelfWitnessTable = args.takeLast();
-      witnessMetadata.SelfMetadata = args.takeLast();
-    }
-
-    llvm::Value *selfValue = nullptr;
-    if (calleeHasContext || hasSelfContextParameter(origType))
-      selfValue = args.takeLast();
-
-    Callee callee({origType, substType, subs}, fnPtr, selfValue);
-
-    std::unique_ptr<CallEmission> emitSuspend =
-        getCallEmission(subIGF, callee.getSwiftContext(), std::move(callee));
-
-    emitSuspend->begin();
-    emitSuspend->setArgs(args, /*isOutlined=*/false, &witnessMetadata);
-    Explosion yieldedValues;
-    emitSuspend->emitToExplosion(yieldedValues, /*isOutlined=*/false);
-    emitSuspend->end();
-    emitSuspend->claimTemporaries().destroyAll(subIGF);
-
-    if (origConv.getSILResultType(subIGF.IGM.getMaximalTypeExpansionContext())
-            .hasTypeParameter()) {
-
-      ArrayRef<llvm::Value *> yieldValues = yieldedValues.claimAll();
-      ArrayRef<llvm::Type *> retTypes =
-          cast<llvm::StructType>(fwd->getReturnType())->elements();
-      Explosion yieldCoerced;
-      assert(yieldValues.size() == retTypes.size() &&
-             "mismatch between return types of the wrapper and the callee");
-      for (unsigned i = 0; i < yieldValues.size(); ++i) {
-        llvm::Value *v = yieldValues[i];
-        if (v->getType() != retTypes[i]) {
-          v = subIGF.coerceValue(v, retTypes[i], subIGF.IGM.DataLayout);
-        }
-        yieldCoerced.add(v);
-      }
-      return yieldCoerced;
-    }
-
-    return yieldedValues;
-  }
-
   llvm::CallInst *createCall(FunctionPointer &fnPtr) override {
     /// Call the wrapped coroutine
     ///
-    Address calleeBuf = emitAllocYieldOnceCoroutineBuffer(subIGF);
-    llvm::Value *calleeHandle = calleeBuf.getAddress();
-    args.insert(0, calleeHandle);
-    Explosion yieldedValues = callCoroutine(fnPtr);
+    Address calleeBuf;
+    StackAddress calleeStackBuf;
+    llvm::Value *calleeHandle = nullptr;
+    if (!isCalleeAllocatedCoroutine) {
+      calleeBuf = emitAllocYieldOnceCoroutineBuffer(subIGF);
+      calleeHandle = calleeBuf.getAddress();
+      args.insert(0, calleeHandle);
+    }
+
+    Explosion yieldedValues;
+    {
+      bool isWitnessMethodCallee = origType->getRepresentation() ==
+                                   SILFunctionTypeRepresentation::WitnessMethod;
+
+      WitnessMetadata witnessMetadata;
+      if (isWitnessMethodCallee) {
+        witnessMetadata.SelfWitnessTable = args.takeLast();
+        witnessMetadata.SelfMetadata = args.takeLast();
+      }
+
+      llvm::Value *selfValue = nullptr;
+      if (calleeHasContext || hasSelfContextParameter(origType))
+        selfValue = args.takeLast();
+
+      Callee callee({origType, substType, subs}, fnPtr, selfValue);
+
+      std::unique_ptr<CallEmission> emitSuspend =
+          getCallEmission(subIGF, callee.getSwiftContext(), std::move(callee));
+
+      emitSuspend->begin();
+
+      if (isCalleeAllocatedCoroutine) {
+        args.insert(0, emitSuspend->getCoroAllocator());
+        args.insert(0, emitSuspend->getCoroStaticFrame().getAddressPointer());
+
+        calleeStackBuf = emitSuspend->getCoroStaticFrame();
+        calleeBuf = calleeStackBuf.getAddress();
+        calleeHandle = calleeBuf.getAddress();
+      }
+
+      emitSuspend->setArgs(args, /*isOutlined=*/false, &witnessMetadata);
+      emitSuspend->emitToExplosion(yieldedValues, /*isOutlined=*/false);
+      emitSuspend->end();
+      emitSuspend->claimTemporaries().destroyAll(subIGF);
+
+      if (origConv.getSILResultType(subIGF.IGM.getMaximalTypeExpansionContext())
+              .hasTypeParameter()) {
+
+        ArrayRef<llvm::Value *> yieldValues = yieldedValues.claimAll();
+        ArrayRef<llvm::Type *> retTypes =
+            cast<llvm::StructType>(fwd->getReturnType())->elements();
+        Explosion yieldCoerced;
+        assert(yieldValues.size() == retTypes.size() &&
+               "mismatch between return types of the wrapper and the callee");
+        for (unsigned i = 0; i < yieldValues.size(); ++i) {
+          llvm::Value *v = yieldValues[i];
+          if (v->getType() != retTypes[i]) {
+            v = subIGF.coerceValue(v, retTypes[i], subIGF.IGM.DataLayout);
+          }
+          yieldCoerced.add(v);
+        }
+
+        yieldedValues = std::move(yieldCoerced);
+      }
+    }
 
     /// Get the continuation function pointer
     ///
+    auto sig = Signature::forCoroutineContinuation(subIGF.IGM, origType);
     auto schemaAndEntity =
       getCoroutineResumeFunctionPointerAuth(subIGF.IGM, origType);
     auto pointerAuth = PointerAuthInfo::emit(subIGF, schemaAndEntity.first,
@@ -1741,7 +1767,7 @@ public:
                                              schemaAndEntity.second);
     FunctionPointer contFn = FunctionPointer::createSigned(
         FunctionPointer::Kind::Function, yieldedValues.claimNext(), pointerAuth,
-        Signature::forCoroutineContinuation(subIGF.IGM, origType));
+        sig);
 
     /// Forward the remaining yields of the wrapped coroutine
     ///
@@ -1760,7 +1786,9 @@ public:
     subIGF.Builder.SetInsertPoint(resumeBB);
 
     auto isResume = llvm::ConstantInt::get(IGM.Int1Ty, /*isAbort*/ false);
-    auto *call = subIGF.Builder.CreateCall(contFn, {calleeHandle, isResume});
+    auto *call = subIGF.Builder.CreateCall(
+        contFn,
+        {calleeHandle, isCalleeAllocatedCoroutine ? allocator : isResume});
 
     /// Emit coro_end for results and forward them
     ///
@@ -1780,6 +1808,8 @@ public:
           llvm::Intrinsic::coro_end_results, call);
     }
 
+    if (isCalleeAllocatedCoroutine)
+      emitDeallocYieldOnce2CoroutineFrame(subIGF, calleeStackBuf);
     llvm::Value *fwdHandle = subIGF.getCoroutineHandle();
     subIGF.Builder.CreateIntrinsicCall(llvm::Intrinsic::coro_end,
                                        {fwdHandle, isResume, resultToken});
@@ -1788,14 +1818,17 @@ public:
     /// Emit coro_end for unwind
     ///
     subIGF.Builder.SetInsertPoint(unwindBB);
-    auto isUnwind = llvm::ConstantInt::get(IGM.Int1Ty, /*isAbort*/ true);
-    subIGF.Builder.CreateCall(contFn, {calleeHandle, isUnwind});
-    subIGF.Builder.CreateIntrinsicCall(llvm::Intrinsic::coro_end,
-                                       {fwdHandle, isUnwind, noneToken});
+    if (!isCalleeAllocatedCoroutine) {
+      auto isUnwind = llvm::ConstantInt::get(IGM.Int1Ty, /*isAbort*/ true);
+      subIGF.Builder.CreateCall(contFn, {calleeHandle, isUnwind});
+      subIGF.Builder.CreateIntrinsicCall(llvm::Intrinsic::coro_end,
+                                         {fwdHandle, isUnwind, noneToken});
+    }
     subIGF.Builder.CreateBr(cleanupBB);
 
     subIGF.Builder.SetInsertPoint(cleanupBB);
-    emitDeallocYieldOnceCoroutineBuffer(subIGF, calleeBuf);
+    if (!isCalleeAllocatedCoroutine)
+      emitDeallocYieldOnceCoroutineBuffer(subIGF, calleeBuf);
     llvm::Instruction *cleanupPt = subIGF.Builder.CreateUnreachable();
     subIGF.Builder.SetInsertPoint(cleanupPt);
 
@@ -2176,7 +2209,9 @@ static llvm::Value *emitPartialApplicationForwarder(
     if (haveContextArgument)
       argIndex += polyArgs.size();
     if (origType->isAsync() || origType->isCoroutine())
-      argIndex += 1;
+      argIndex += 1; // coro context
+    if (origType->isCalleeAllocatedCoroutine())
+      argIndex += 1; // coro allocator
 
     llvm::Type *expectedArgTy = origSig.getType()->getParamType(argIndex);
 
