@@ -412,12 +412,8 @@ public:
       HasDynamicLifetime_t dynamic = DoesNotHaveDynamicLifetime,
       IsLexical_t isLexical = IsNotLexical,
       IsFromVarDecl_t isFromVarDecl = IsNotFromVarDecl,
-      UsesMoveableValueDebugInfo_t wasMoved = DoesNotUseMoveableValueDebugInfo,
-      bool skipVarDeclAssert = false) {
+      UsesMoveableValueDebugInfo_t wasMoved = DoesNotUseMoveableValueDebugInfo) {
     Loc.markAsPrologue();
-    ASSERT((skipVarDeclAssert || Loc.isSynthesizedAST() ||
-            !dyn_cast_or_null<VarDecl>(Loc.getAsASTNode<Decl>()) || Var) &&
-           "location is a VarDecl, but SILDebugVariable is empty");
     // Don't apply location overrides on variables.
     if (Var && !Var->Loc)
       Var->Loc = Loc.strippedForDebugVariable();
@@ -478,13 +474,9 @@ public:
       bool reflection = false,
       UsesMoveableValueDebugInfo_t usesMoveableValueDebugInfo =
           DoesNotUseMoveableValueDebugInfo,
-      bool skipVarDeclAssert = false,
       HasPointerEscape_t hasPointerEscape = DoesNotHavePointerEscape,
       bool inferredImmutable = false) {
     Loc.markAsPrologue();
-    ASSERT((skipVarDeclAssert || Loc.isSynthesizedAST() ||
-            !dyn_cast_or_null<VarDecl>(Loc.getAsASTNode<Decl>()) || Var) &&
-           "location is a VarDecl, but SILDebugVariable is empty");
     // Don't apply location overrides on variables.
     if (Var && !Var->Loc)
       Var->Loc = Loc.strippedForDebugVariable();

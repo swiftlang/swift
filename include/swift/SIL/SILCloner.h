@@ -1189,8 +1189,7 @@ SILCloner<ImplClass>::visitAllocStackInst(AllocStackInst *Inst) {
   }
   auto *NewInst = getBuilder().createAllocStack(
       Loc, clonedType, VarInfo, dynamicLifetime, Inst->isLexical(),
-      Inst->isFromVarDecl(), Inst->usesMoveableValueDebugInfo(),
-      /*skipVarDeclAssert=*/true);
+      Inst->isFromVarDecl(), Inst->usesMoveableValueDebugInfo());
   NewInst->setStackAllocationIsNested(Inst->isStackAllocationNested());
   recordClonedInstruction(Inst, NewInst);
 }
@@ -1272,8 +1271,7 @@ SILCloner<ImplClass>::visitAllocBoxInst(AllocBoxInst *Inst) {
       getBuilder().createAllocBox(
           Loc, this->getOpType(Inst->getType()).template castTo<SILBoxType>(),
           VarInfo, Inst->hasDynamicLifetime(), Inst->emitReflectionMetadata(),
-          Inst->usesMoveableValueDebugInfo(),
-          /*skipVarDeclAssert*/ true, Inst->hasPointerEscape(),
+          Inst->usesMoveableValueDebugInfo(), Inst->hasPointerEscape(),
           Inst->isInferredImmutable()));
 }
 

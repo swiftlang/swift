@@ -3013,8 +3013,8 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
 
     ResultVal = B.createAllocBox(
         InstLoc, Ty.castTo<SILBoxType>(), VarInfo, hasDynamicLifetime,
-        hasReflection, usesMoveableValueDebugInfo,
-        /*skipVarDeclAssert*/ false, hasPointerEscape, inferredImmutable);
+        hasReflection, usesMoveableValueDebugInfo, hasPointerEscape,
+        inferredImmutable);
     break;
   }
   case SILInstructionKind::ApplyInst:
@@ -3510,7 +3510,7 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
   case SILInstructionKind::PackLengthInst: {
     CanPackType packType;
     if (P.parseToken(tok::sil_dollar, diag::expected_tok_in_sil_instr, "$") ||
-        parseASTPackType(packType))
+        parseASTPackType(packType) || parseSILDebugLocation(InstLoc, B))
       return true;
     ResultVal = B.createPackLength(InstLoc, packType);
     break;
@@ -3520,7 +3520,7 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
     if (parseValueRef(Val, SILType::getBuiltinWordType(P.Context), InstLoc, B) ||
         parseVerbatim("of") ||
         P.parseToken(tok::sil_dollar, diag::expected_tok_in_sil_instr, "$") ||
-        parseASTPackType(packType))
+        parseASTPackType(packType) || parseSILDebugLocation(InstLoc, B))
       return true;
     ResultVal =
         B.createDynamicPackIndex(InstLoc, Val, packType);
@@ -3534,7 +3534,7 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
         parseValueRef(Val, SILType::getPackIndexType(P.Context), InstLoc, B) ||
         parseVerbatim("of") ||
         P.parseToken(tok::sil_dollar, diag::expected_tok_in_sil_instr, "$") ||
-        parseASTPackType(packType))
+        parseASTPackType(packType) || parseSILDebugLocation(InstLoc, B))
       return true;
     ResultVal =
         B.createPackPackIndex(InstLoc, componentIndex, Val, packType);
@@ -3546,7 +3546,7 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
     if (parseInteger(componentIndex, diag::expected_sil_constant) ||
         parseVerbatim("of") ||
         P.parseToken(tok::sil_dollar, diag::expected_tok_in_sil_instr, "$") ||
-        parseASTPackType(packType))
+        parseASTPackType(packType) || parseSILDebugLocation(InstLoc, B))
       return true;
     ResultVal =
         B.createScalarPackIndex(InstLoc, componentIndex, packType);
@@ -3618,7 +3618,8 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
     SourceLoc idLoc;
     if (!P.consumeIf(tok::comma) ||
         parseVerbatim("id") ||
-        P.parseUnsignedInteger(id, idLoc, diag::sil_expected_uuid))
+        P.parseUnsignedInteger(id, idLoc, diag::sil_expected_uuid) ||
+        parseSILDebugLocation(InstLoc, B))
       return true;
 
     // Build the opened-element signature, which adds the parameters for
@@ -3651,7 +3652,7 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
         parseVerbatim("of") ||
         parseTypedValueRef(pack, B) ||
         parseVerbatim("as") ||
-        parseSILType(elementType))
+        parseSILType(elementType) || parseSILDebugLocation(InstLoc, B))
       return true;
     ResultVal = B.createPackElementGet(InstLoc, index, pack, elementType);
     break;
@@ -3662,7 +3663,7 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
         parseVerbatim("into") ||
         parseValueRef(index, SILType::getPackIndexType(P.Context), InstLoc, B) ||
         parseVerbatim("of") ||
-        parseTypedValueRef(pack, B))
+        parseTypedValueRef(pack, B) || parseSILDebugLocation(InstLoc, B))
       return true;
     ResultVal = B.createPackElementSet(InstLoc, value, index, pack);
     break;
@@ -3674,7 +3675,7 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
         parseVerbatim("of") ||
         parseTypedValueRef(tuple, B) ||
         parseVerbatim("as") ||
-        parseSILType(elementType))
+        parseSILType(elementType) || parseSILDebugLocation(InstLoc, B))
       return true;
     ResultVal = B.createTuplePackElementAddr(InstLoc, index, tuple, elementType);
     break;
@@ -3685,7 +3686,8 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
     if (parseValueRef(index, SILType::getPackIndexType(P.Context), InstLoc,
                       B) ||
         parseVerbatim("of") || parseTypedValueRef(tuple, B) ||
-        parseVerbatim("as") || parseSILType(elementType))
+        parseVerbatim("as") || parseSILType(elementType) ||
+        parseSILDebugLocation(InstLoc, B))
       return true;
     ResultVal = B.createTuplePackExtract(InstLoc, index, tuple, elementType);
     break;
@@ -5414,7 +5416,7 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
   }
   case SILInstructionKind::AllocPackInst: {
     SILType Ty;
-    if (parseSILType(Ty))
+    if (parseSILType(Ty) || parseSILDebugLocation(InstLoc, B))
       return true;
 
     ResultVal = B.createAllocPack(InstLoc, Ty);
@@ -5435,7 +5437,7 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
     }
 
     SILType Ty;
-    if (parseSILType(Ty))
+    if (parseSILType(Ty) || parseSILDebugLocation(InstLoc, B))
       return true;
 
     ResultVal = B.createAllocPackMetadata(InstLoc, Ty, isNested);

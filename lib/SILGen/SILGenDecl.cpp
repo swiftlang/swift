@@ -628,10 +628,7 @@ public:
     std::optional<SILDebugVariable> DbgVar;
     if (generateDebugInfo)
       DbgVar = SILDebugVariable(decl->isImmutable(), ArgNo);
-    Box = SGF.B.createAllocBox(
-        decl, boxType, DbgVar, DoesNotHaveDynamicLifetime,
-        /*reflection*/ false, DoesNotUseMoveableValueDebugInfo,
-        !generateDebugInfo);
+    Box = SGF.B.createAllocBox(decl, boxType, DbgVar);
 
     // Mark the memory as uninitialized, so DI will track it for us.
     if (kind)
@@ -2907,14 +2904,7 @@ SILGenFunction::getVariableAddressableBuffer(VarDecl *decl,
     if (value->getType().isMoveOnlyWrapped()) {
       allocStackTy = allocStackTy.addingMoveOnlyWrapper();
     }
-    allocStack = B.createAllocStack(decl,
-                                allocStackTy,
-                                std::nullopt,
-                                DoesNotHaveDynamicLifetime,
-                                IsNotLexical,
-                                IsNotFromVarDecl,
-                                DoesNotUseMoveableValueDebugInfo,
-                                /*skipVarDeclAssert*/ true);
+    allocStack = B.createAllocStack(decl, allocStackTy);
   }
   {
     SavedInsertionPointRAII save(B);

@@ -92,8 +92,7 @@ public:
       HasDynamicLifetime_t dynamic = DoesNotHaveDynamicLifetime,
       IsLexical_t isLexical = IsNotLexical,
       IsFromVarDecl_t isFromVarDecl = IsNotFromVarDecl,
-      UsesMoveableValueDebugInfo_t wasMoved = DoesNotUseMoveableValueDebugInfo,
-      bool skipVarDeclAssert = false);
+      UsesMoveableValueDebugInfo_t wasMoved = DoesNotUseMoveableValueDebugInfo);
 
   AllocBoxInst *createAllocBox(
       SILLocation Loc, CanSILBoxType BoxType,
@@ -102,7 +101,6 @@ public:
       bool reflection = false,
       UsesMoveableValueDebugInfo_t usesMoveableValueDebugInfo =
           DoesNotUseMoveableValueDebugInfo,
-      bool skipVarDeclAssert = false,
       HasPointerEscape_t hasPointerEscape = DoesNotHavePointerEscape,
       bool inferredImmutable = false);
 
@@ -119,8 +117,8 @@ public:
       bool inferredImmutable = false) {
     return createAllocBox(
         loc, SILBoxType::get(fieldType.getASTType()), Var, hasDynamicLifetime,
-        reflection, usesMoveableValueDebugInfo,
-        /*skipVarDeclAssert*/ false, hasPointerEscape, inferredImmutable);
+        reflection, usesMoveableValueDebugInfo, hasPointerEscape,
+        inferredImmutable);
   }
   /// \}
 

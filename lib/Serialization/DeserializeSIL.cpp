@@ -2117,8 +2117,7 @@ llvm::Error SILDeserializer::readSILInstruction(
         Builder.getCurrentDebugLocOverride().value_or(Loc),
         cast<SILBoxType>(MF->getType(TyID)->getCanonicalType()),
         DebugVar, hasDynamicLifetime, reflection,
-        usesMoveableValueDebugInfo,
-        /*skipVarDeclAssert*/ false, pointerEscape, inferredImmutable);
+        usesMoveableValueDebugInfo, pointerEscape, inferredImmutable);
     break;
   }
   case SILInstructionKind::AllocStackInst: {

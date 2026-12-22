@@ -117,8 +117,7 @@ DebugValueInst *SILGenBuilder::emitDebugDescription(SILLocation Loc,
 AllocStackInst *SILGenBuilder::createAllocStack(
     SILLocation Loc, SILType elementType, std::optional<SILDebugVariable> Var,
     HasDynamicLifetime_t dynamic, IsLexical_t isLexical,
-    IsFromVarDecl_t isFromVarDecl, UsesMoveableValueDebugInfo_t wasMoved,
-    bool skipVarDeclAssert) {
+    IsFromVarDecl_t isFromVarDecl, UsesMoveableValueDebugInfo_t wasMoved) {
   // Don't apply location overrides on variables.
   if (Var && !Var->Loc)
     Var->Loc = Loc.strippedForDebugVariable();
@@ -126,16 +125,14 @@ AllocStackInst *SILGenBuilder::createAllocStack(
   std::optional<SILDebugVariable> SubstitutedVar =
       substituteAnonymousArgs(Name, Var);
   return SILBuilder::createAllocStack(Loc, elementType, SubstitutedVar, dynamic,
-                                      isLexical, isFromVarDecl, wasMoved,
-                                      skipVarDeclAssert);
+                                      isLexical, isFromVarDecl, wasMoved);
 }
 
 AllocBoxInst *SILGenBuilder::createAllocBox(
     SILLocation Loc, CanSILBoxType BoxType, std::optional<SILDebugVariable> Var,
     HasDynamicLifetime_t hasDynamicLifetime, bool reflection,
     UsesMoveableValueDebugInfo_t usesMoveableValueDebugInfo,
-    bool skipVarDeclAssert, HasPointerEscape_t hasPointerEscape,
-    bool inferredImmutable) {
+    HasPointerEscape_t hasPointerEscape, bool inferredImmutable) {
   // Don't apply location overrides on variables.
   if (Var && !Var->Loc)
     Var->Loc = Loc.strippedForDebugVariable();
@@ -144,8 +141,7 @@ AllocBoxInst *SILGenBuilder::createAllocBox(
       substituteAnonymousArgs(Name, Var);
   return SILBuilder::createAllocBox(
       Loc, BoxType, SubstitutedVar, hasDynamicLifetime, reflection,
-      usesMoveableValueDebugInfo, skipVarDeclAssert, hasPointerEscape,
-      inferredImmutable);
+      usesMoveableValueDebugInfo, hasPointerEscape, inferredImmutable);
 }
 
 PartialApplyInst *SILGenBuilder::createPartialApply(
