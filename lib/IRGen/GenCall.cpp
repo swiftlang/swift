@@ -2122,17 +2122,16 @@ void SignatureExpansion::expandParameters(
   }
 
   // First, if this is a coroutine, add the coroutine-context parameter.
-  switch (FnType->getCoroutineKind()) {
+  auto coroKind = FnType->getCoroutineKind();
+  switch (coroKind) {
   case SILCoroutineKind::None:
     break;
   case SILCoroutineKind::YieldOnce2:
-    addCoroutineContextParameter();
-    addCoroutineAllocatorParameter();
-
-    break;
   case SILCoroutineKind::YieldOnce:
   case SILCoroutineKind::YieldMany:
     addCoroutineContextParameter();
+    if (coroKind == SILCoroutineKind::YieldOnce2)
+      addCoroutineAllocatorParameter();
 
     // Add indirect results as parameters. Similar to
     // expandIndirectResults, but it doesn't add sret attribute,
