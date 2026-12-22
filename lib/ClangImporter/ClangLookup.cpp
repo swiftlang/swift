@@ -2302,6 +2302,41 @@ VarDecl *ClangImporter::Implementation::lookupAndImportComputedProperty(
   markMemberSynthesizedPerType(property);
   Struct->addMember(property);
   CxxComputedProperties[{Struct, name}] = property;
+
+  // Like an FRT's methods, its property overrides one of the same name from
+  // its Swift superclass chain, so that lookup does not find both.
+  if (auto *classDecl = dyn_cast<ClassDecl>(Struct)) {
+    for (auto *cls = classDecl->getSuperclassDecl(); cls;
+         cls = cls->getSuperclassDecl()) {
+      // Synthesize the superclass's property, if any.
+      (void)importer::lookupDirectWithoutExtensions(cls, name);
+      auto *overridden = CxxComputedProperties.lookup({cls, name});
+      if (!overridden)
+        continue;
+
+      // FIXME: name is ambiguous when the base property cannot be overridden
+      // by this derived property; there could be a better diagnostic for this.
+
+      // A property cannot override one of a different type.
+      if (!property->getInterfaceType()->isEqual(
+              overridden->getInterfaceType()))
+        break;
+
+      // A property cannot override one with a setter if it has none.
+      auto *overriddenSetter = overridden->getAccessor(AccessorKind::Set);
+      if (overriddenSetter && !setter)
+        break;
+
+      property->setOverriddenDecl(overridden);
+      property->getAccessor(AccessorKind::Get)
+          ->setOverriddenDecl(overridden->getAccessor(AccessorKind::Get));
+      if (overriddenSetter) {
+        property->getAccessor(AccessorKind::Set)
+            ->setOverriddenDecl(overriddenSetter);
+      }
+      break;
+    }
+  }
   return property;
 }
 

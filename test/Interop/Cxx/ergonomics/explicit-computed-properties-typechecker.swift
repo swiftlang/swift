@@ -120,6 +120,12 @@ public:
 
 class FRTSub : public FRT {};
 
+// FRTOverride gets its own 'virt' property, which is preferred over FRT's.
+class FRTOverride : public FRT {
+public:
+  int getVirt() const override SWIFT_COMPUTED_PROPERTY { return 3; }
+};
+
 //--- test.swift
 import Test
 
@@ -196,9 +202,12 @@ func testSetter(_ m: inout TypeMismatch,
 }
 
 func testFRT(_ f: FRT,
-             _ sub: FRTSub) {
+             _ sub: FRTSub,
+             _ o: FRTOverride) {
   _ = f.virt
   _ = f.concrete
   _ = sub.virt
   _ = sub.concrete
+  _ = o.virt
+  _ = o.concrete
 }
