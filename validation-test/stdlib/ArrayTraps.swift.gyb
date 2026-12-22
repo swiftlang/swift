@@ -168,7 +168,6 @@ ${ArrayTy}Traps.test("${'remove(at:)/%s' % index}")
   a.remove(at: ${index})
 }
 %   end
-% end
 
 %   if ArrayTy in ['Array', 'ContiguousArray']:
 ${ArrayTy}Traps.test("init(repeating:count:)/overflow").code {
