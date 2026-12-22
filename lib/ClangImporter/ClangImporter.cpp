@@ -8911,7 +8911,7 @@ ClangImporter::instantiateCXXClassTemplate(
 const clang::CXXRecordDecl *
 ClangImporter::instantiateForeignReferenceSubclassShim(
     const clang::CXXRecordDecl *base, uint64_t swiftFieldsSize,
-    uint64_t swiftFieldsAlign) {
+    uint64_t swiftFieldsAlign, const clang::FunctionDecl *destroySwiftFields) {
   auto &ctx = Impl.SwiftContext;
 
   // Look up `__SwiftSubclassShim` in CxxShim module.
@@ -8926,6 +8926,9 @@ ClangImporter::instantiateForeignReferenceSubclassShim(
       const_cast<clang::ClassTemplateDecl *>(dyn_cast<clang::ClassTemplateDecl>(
           templateResults.front()->getClangDecl()));
 
+  ASSERT(destroySwiftFields && "subclass shim without a DestroyFields thunk");
+  auto destroyFn = const_cast<clang::FunctionDecl *>(destroySwiftFields);
+
   auto &clangCtx = getClangASTContext();
   clang::QualType baseType = clangCtx.getCanonicalTagType(base);
   clang::QualType unsignedLongTy = clangCtx.UnsignedLongTy;
@@ -8939,10 +8942,14 @@ ClangImporter::instantiateForeignReferenceSubclassShim(
         unsignedLongTy);
   };
 
-  // __SwiftSubclassShim<Base, Size, Align>
-  SmallVector<clang::TemplateArgument, 3> shimTemplateArgs = {
+  clang::QualType destroyFnPtrType =
+      clangCtx.getPointerType(destroyFn->getType());
+  clang::TemplateArgument destroyArg(destroyFn, destroyFnPtrType);
+
+  // __SwiftSubclassShim<Base, Size, Align, DestroyFields>
+  SmallVector<clang::TemplateArgument, 4> shimTemplateArgs = {
       clang::TemplateArgument(baseType), integralArg(swiftFieldsSize),
-      integralArg(swiftFieldsAlign)};
+      integralArg(swiftFieldsAlign), destroyArg};
 
   // Find or create the clang specialization. Don't import the type into Swift.
   llvm::FoldingSetInsertToken insertPosition;
@@ -8970,6 +8977,48 @@ ClangImporter::instantiateForeignReferenceSubclassShim(
   }
 
   return spec;
+}
+
+clang::FunctionDecl *
+ClangImporter::getForeignReferenceSubclassDestroyFieldsThunk(StringRef name) {
+  auto &clangCtx = getClangASTContext();
+  auto clangTU = clangCtx.getTranslationUnitDecl();
+  auto &ident = clangCtx.Idents.get(name);
+  clang::DeclarationName declName(&ident);
+
+  // If thunk already exists, return it.
+  for (auto found : clangTU->lookup(declName))
+    if (auto fn = dyn_cast<clang::FunctionDecl>(found))
+      return fn;
+
+  // Declare `extern "C" void <name>(void *) noexcept`.
+  // External linkage is required for it to be usable as a template argument.
+  clang::FunctionProtoType::ExtProtoInfo epi;
+  epi.ExceptionSpec.Type = clang::ExceptionSpecificationType::EST_BasicNoexcept;
+  clang::QualType fnTy =
+      clangCtx.getFunctionType(clangCtx.VoidTy, {clangCtx.VoidPtrTy}, epi);
+
+  auto linkageSpec = clang::LinkageSpecDecl::Create(
+      clangCtx, clangTU, clang::SourceLocation(), clang::SourceLocation(),
+      clang::LinkageSpecLanguageIDs::C, /*HasBraces=*/false);
+  linkageSpec->setImplicit();
+  clangTU->addDecl(linkageSpec);
+
+  auto fn = clang::FunctionDecl::Create(
+      clangCtx, linkageSpec, clang::SourceLocation(), clang::SourceLocation(),
+      declName, fnTy, clangCtx.getTrivialTypeSourceInfo(fnTy),
+      clang::SC_Extern);
+  auto param = clang::ParmVarDecl::Create(
+      clangCtx, fn, clang::SourceLocation(), clang::SourceLocation(),
+      /*Id=*/nullptr, clangCtx.VoidPtrTy,
+      clangCtx.getTrivialTypeSourceInfo(clangCtx.VoidPtrTy), clang::SC_None,
+      /*DefArg=*/nullptr);
+  param->setImplicit();
+  fn->setParams({param});
+  fn->setImplicit();
+  linkageSpec->addDecl(fn);
+
+  return fn;
 }
 
 // On Windows and 32-bit platforms we need to force "Int" to actually be

@@ -41,6 +41,21 @@ final class TwoArgSub: SharedConstructed {
   }
 }
 
+var livePayloads = 0
+final class Payload {
+  init() { livePayloads += 1 }
+  deinit { livePayloads -= 1 }
+}
+final class PayloadSub: SharedConstructed {
+  let payload: Payload
+  let tag: Int64
+  init(payload: Payload, tag: Int64) {
+    self.payload = payload
+    self.tag = tag
+    super.init()
+  }
+}
+
 // This one has no initializer of its own: it gets an implicit default
 // initializer that chains to the base's no-argument constructor.
 final class DefaultInitSub: SharedConstructed {
@@ -86,6 +101,27 @@ Suite.test("super.init forwards arguments to the C++ base constructor") {
   expectEqual(99, two.f)
   expectEqual(11, two.getA())
   expectEqual(22, two.getB())
+}
+
+Suite.test("non-trivial stored properties are destroyed on release") {
+  expectEqual(0, livePayloads)
+  do {
+    let s = PayloadSub(payload: Payload(), tag: 42)
+    expectEqual(42, s.tag)
+    expectEqual(1, livePayloads)
+  }
+  // `s` released -> refcount 0 -> C++ delete -> shim destructor ->
+  // DestroyFields releases `payload` -> Payload.deinit runs.
+  expectEqual(0, livePayloads)
+
+  // When another reference keeps the payload alive, it is not destroyed early.
+  let kept = Payload()
+  do {
+    let s = PayloadSub(payload: kept, tag: 1)
+    _ = s
+  }
+  expectEqual(1, livePayloads)
+  withExtendedLifetime(kept) {}
 }
 
 final class ConstRefSub: ReferenceConstructed {
