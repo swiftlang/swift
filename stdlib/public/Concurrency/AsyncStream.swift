@@ -2,7 +2,7 @@
 //
 // This source file is part of the Swift.org open source project
 //
-// Copyright (c) 2020-2021 Apple Inc. and the Swift project authors
+// Copyright (c) 2020-2026 Apple Inc. and the Swift project authors
 // Licensed under Apache License v2.0 with Runtime Library Exception
 //
 // See https://swift.org/LICENSE.txt for license information
@@ -31,11 +31,17 @@ import Swift
 /// calling it from concurrent contexts external to the iteration of the
 /// `AsyncStream`.
 ///
+/// ### Backpressure
+///
 /// An arbitrary source of elements can produce elements faster than they are
 /// consumed by a caller iterating over them. Because of this, `AsyncStream`
 /// defines a buffering behavior, allowing the stream to buffer a specific
-/// number of oldest or newest elements. By default, the buffer limit is
-/// `Int.max`, which means the value is unbounded.
+/// number of oldest or newest elements. By default, the buffer is unbounded.
+///
+/// ### Concurrent Iteration
+///
+/// When you iterate the stream concurrently, each element you yield
+/// to the stream is delivered to only a single iterator once.
 ///
 /// ### Adapting Existing Code to Use Streams
 ///
