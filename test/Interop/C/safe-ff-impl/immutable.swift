@@ -87,42 +87,42 @@ public func cb_int_const_nullable(_ x: UnsafeBufferPointer<CInt>) {}
 // }}
 
 // -----------------------------------------------------------------------
-// Span variants (__noescape on the C declaration)
+// Span of cells variants (__noescape on the C declaration)
 // -----------------------------------------------------------------------
 @c @implementation
-public func cb_int_const_ne(_ x: Span<CInt>) {}
-// expected-expansion@-1:48{{
+public func cb_int_const_ne(_ x: Span<Cell<CInt>>) {}
+// expected-expansion@-1:54{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cb_int_const_ne(_ x: UnsafePointer<CInt>?, _ len: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int(len)|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
 //   expected-remark@5{{macro content: |    precondition(unsafe x != nil || _count0 == 0, "null buffer with non-zero count")|}}
-//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { Span<CInt>() }|}}
+//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<CInt>.self), count: _count0) } else { Span<Swift::Cell<CInt>>() }|}}
 //   expected-remark@7{{macro content: |    cb_int_const_ne(_safeArg0)|}}
 //   expected-remark@8{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cb_int_const_ne_nonnull(_ x: Span<CInt>) {}
-// expected-expansion@-1:56{{
+public func cb_int_const_ne_nonnull(_ x: Span<Cell<CInt>>) {}
+// expected-expansion@-1:62{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cb_int_const_ne_nonnull(_ x: UnsafePointer<CInt>, _ len: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int(len)|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: x, count: _count0)|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: UnsafeRawPointer(x).assumingMemoryBound(to: Swift::Cell<CInt>.self), count: _count0)|}}
 //   expected-remark@6{{macro content: |    cb_int_const_ne_nonnull(_safeArg0)|}}
 //   expected-remark@7{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cb_int_const_ne_nullable(_ x: Span<CInt>) {}
-// expected-expansion@-1:57{{
+public func cb_int_const_ne_nullable(_ x: Span<Cell<CInt>>) {}
+// expected-expansion@-1:63{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cb_int_const_ne_nullable(_ x: UnsafePointer<CInt>?, _ len: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int(len)|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
 //   expected-remark@5{{macro content: |    precondition(unsafe x != nil || _count0 == 0, "null buffer with non-zero count")|}}
-//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { Span<CInt>() }|}}
+//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<CInt>.self), count: _count0) } else { Span<Swift::Cell<CInt>>() }|}}
 //   expected-remark@7{{macro content: |    cb_int_const_ne_nullable(_safeArg0)|}}
 //   expected-remark@8{{macro content: |}|}}
 // }}
@@ -167,40 +167,40 @@ public func cbon_int_const_nonnull(_ x: UnsafeBufferPointer<CInt>) {}
 // }}
 
 // -----------------------------------------------------------------------
-// Span + __counted_by_or_null + __noescape
+// Span of cells + __counted_by_or_null + __noescape
 // -----------------------------------------------------------------------
 @c @implementation
-public func cbon_int_const_ne(_ x: Span<CInt>) {}
-// expected-expansion@-1:50{{
+public func cbon_int_const_ne(_ x: Span<Cell<CInt>>) {}
+// expected-expansion@-1:56{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cbon_int_const_ne(_ x: UnsafePointer<CInt>?, _ len: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = (unsafe x != nil) ? Int(len) : 0|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "non-null buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { Span<CInt>() }|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<CInt>.self), count: _count0) } else { Span<Swift::Cell<CInt>>() }|}}
 //   expected-remark@6{{macro content: |    cbon_int_const_ne(_safeArg0)|}}
 //   expected-remark@7{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cbon_int_const_ne_nullable(_ x: Span<CInt>?) {}
-// expected-expansion@-1:60{{
+public func cbon_int_const_ne_nullable(_ x: Span<Cell<CInt>>?) {}
+// expected-expansion@-1:66{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cbon_int_const_ne_nullable(_ x: UnsafePointer<CInt>?, _ len: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = (unsafe x != nil) ? Int(len) : 0|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "non-null buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0: Span<CInt>? = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { nil }|}}
+//   expected-remark@5{{macro content: |    let _safeArg0: Span<Swift::Cell<CInt>>? = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<CInt>.self), count: _count0) } else { nil }|}}
 //   expected-remark@6{{macro content: |    cbon_int_const_ne_nullable(_safeArg0)|}}
 //   expected-remark@7{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cbon_int_const_ne_nonnull(_ x: Span<CInt>) {}
-// expected-expansion@-1:58{{
+public func cbon_int_const_ne_nonnull(_ x: Span<Cell<CInt>>) {}
+// expected-expansion@-1:64{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cbon_int_const_ne_nonnull(_ x: UnsafePointer<CInt>, _ len: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int(len)|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: x, count: _count0)|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: UnsafeRawPointer(x).assumingMemoryBound(to: Swift::Cell<CInt>.self), count: _count0)|}}
 //   expected-remark@6{{macro content: |    cbon_int_const_ne_nonnull(_safeArg0)|}}
 //   expected-remark@7{{macro content: |}|}}
 // }}
@@ -210,7 +210,7 @@ public func cbon_int_const_ne_nonnull(_ x: Span<CInt>) {}
 // `unsafe`, because their result type is unsafe or they're marked `@unsafe`.
 // -----------------------------------------------------------------------
 @c @implementation
-public func cb_int_const_ne_nonnull_result_nonnull(_ x: Span<CInt>) -> UnsafePointer<CChar> {
+public func cb_int_const_ne_nonnull_result_nonnull(_ x: Span<Cell<CInt>>) -> UnsafePointer<CChar> {
   fatalError()
 }
 // expected-expansion@-1:2{{
@@ -218,13 +218,13 @@ public func cb_int_const_ne_nonnull_result_nonnull(_ x: Span<CInt>) -> UnsafePoi
 //   expected-remark@2{{macro content: |public func cb_int_const_ne_nonnull_result_nonnull(_ x: UnsafePointer<CInt>, _ len: CInt) -> UnsafePointer<CChar> {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int(len)|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: x, count: _count0)|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: UnsafeRawPointer(x).assumingMemoryBound(to: Swift::Cell<CInt>.self), count: _count0)|}}
 //   expected-remark@6{{macro content: |    return unsafe cb_int_const_ne_nonnull_result_nonnull(_safeArg0)|}}
 //   expected-remark@7{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cb_int_const_ne_nonnull_result_nullable(_ x: Span<CInt>) -> UnsafePointer<CChar>? {
+public func cb_int_const_ne_nonnull_result_nullable(_ x: Span<Cell<CInt>>) -> UnsafePointer<CChar>? {
   fatalError()
 }
 // expected-expansion@-1:2{{
@@ -232,25 +232,25 @@ public func cb_int_const_ne_nonnull_result_nullable(_ x: Span<CInt>) -> UnsafePo
 //   expected-remark@2{{macro content: |public func cb_int_const_ne_nonnull_result_nullable(_ x: UnsafePointer<CInt>, _ len: CInt) -> UnsafePointer<CChar>? {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int(len)|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: x, count: _count0)|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: UnsafeRawPointer(x).assumingMemoryBound(to: Swift::Cell<CInt>.self), count: _count0)|}}
 //   expected-remark@6{{macro content: |    return unsafe cb_int_const_ne_nonnull_result_nullable(_safeArg0)|}}
 //   expected-remark@7{{macro content: |}|}}
 // }}
 
 @unsafe @c @implementation
-public func cb_int_const_ne_nonnull_impl_explicit_unsafe(_ x: Span<CInt>) {}
-// expected-expansion@-1:77{{
+public func cb_int_const_ne_nonnull_impl_explicit_unsafe(_ x: Span<Cell<CInt>>) {}
+// expected-expansion@-1:83{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cb_int_const_ne_nonnull_impl_explicit_unsafe(_ x: UnsafePointer<CInt>, _ len: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int(len)|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: x, count: _count0)|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: UnsafeRawPointer(x).assumingMemoryBound(to: Swift::Cell<CInt>.self), count: _count0)|}}
 //   expected-remark@6{{macro content: |    unsafe cb_int_const_ne_nonnull_impl_explicit_unsafe(_safeArg0)|}}
 //   expected-remark@7{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cbon_int_const_ne_nonnull_result_nonnull(_ x: Span<CInt>) -> UnsafePointer<CChar> {
+public func cbon_int_const_ne_nonnull_result_nonnull(_ x: Span<Cell<CInt>>) -> UnsafePointer<CChar> {
   fatalError()
 }
 // expected-expansion@-1:2{{
@@ -258,13 +258,13 @@ public func cbon_int_const_ne_nonnull_result_nonnull(_ x: Span<CInt>) -> UnsafeP
 //   expected-remark@2{{macro content: |public func cbon_int_const_ne_nonnull_result_nonnull(_ x: UnsafePointer<CInt>, _ len: CInt) -> UnsafePointer<CChar> {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int(len)|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: x, count: _count0)|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: UnsafeRawPointer(x).assumingMemoryBound(to: Swift::Cell<CInt>.self), count: _count0)|}}
 //   expected-remark@6{{macro content: |    return unsafe cbon_int_const_ne_nonnull_result_nonnull(_safeArg0)|}}
 //   expected-remark@7{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cbon_int_const_ne_nonnull_result_nullable(_ x: Span<CInt>) -> UnsafePointer<CChar>? {
+public func cbon_int_const_ne_nonnull_result_nullable(_ x: Span<Cell<CInt>>) -> UnsafePointer<CChar>? {
   fatalError()
 }
 // expected-expansion@-1:2{{
@@ -272,19 +272,19 @@ public func cbon_int_const_ne_nonnull_result_nullable(_ x: Span<CInt>) -> Unsafe
 //   expected-remark@2{{macro content: |public func cbon_int_const_ne_nonnull_result_nullable(_ x: UnsafePointer<CInt>, _ len: CInt) -> UnsafePointer<CChar>? {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int(len)|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: x, count: _count0)|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: UnsafeRawPointer(x).assumingMemoryBound(to: Swift::Cell<CInt>.self), count: _count0)|}}
 //   expected-remark@6{{macro content: |    return unsafe cbon_int_const_ne_nonnull_result_nullable(_safeArg0)|}}
 //   expected-remark@7{{macro content: |}|}}
 // }}
 
 @unsafe @c @implementation
-public func cbon_int_const_ne_nonnull_impl_explicit_unsafe(_ x: Span<CInt>) {}
-// expected-expansion@-1:79{{
+public func cbon_int_const_ne_nonnull_impl_explicit_unsafe(_ x: Span<Cell<CInt>>) {}
+// expected-expansion@-1:85{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cbon_int_const_ne_nonnull_impl_explicit_unsafe(_ x: UnsafePointer<CInt>, _ len: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int(len)|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: x, count: _count0)|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: UnsafeRawPointer(x).assumingMemoryBound(to: Swift::Cell<CInt>.self), count: _count0)|}}
 //   expected-remark@6{{macro content: |    unsafe cbon_int_const_ne_nonnull_impl_explicit_unsafe(_safeArg0)|}}
 //   expected-remark@7{{macro content: |}|}}
 // }}
@@ -420,27 +420,27 @@ public func cb_int_const_nullable_neg(_ x: UnsafeBufferPointer<CInt>, _ size: CI
 // }}
 
 @c @implementation
-public func cb_int_const_ne_compound(_ x: Span<CInt>, _ size: CInt, _ len: CInt) {}
-// expected-expansion@-1:84{{
+public func cb_int_const_ne_compound(_ x: Span<Cell<CInt>>, _ size: CInt, _ len: CInt) {}
+// expected-expansion@-1:90{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cb_int_const_ne_compound(_ x: UnsafePointer<CInt>?, _ size: CInt, _ len: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int((size * len))|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
 //   expected-remark@5{{macro content: |    precondition(unsafe x != nil || _count0 == 0, "null buffer with non-zero count")|}}
-//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { Span<CInt>() }|}}
+//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<CInt>.self), count: _count0) } else { Span<Swift::Cell<CInt>>() }|}}
 //   expected-remark@7{{macro content: |    cb_int_const_ne_compound(_safeArg0, size, len)|}}
 //   expected-remark@8{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cb_int_const_ne_compound_half_shared(_ x: Span<CInt>, _ size: CInt, _ y: UnsafeMutableRawBufferPointer) {}
-// expected-expansion@-1:119{{
+public func cb_int_const_ne_compound_half_shared(_ x: Span<Cell<CInt>>, _ size: CInt, _ y: UnsafeMutableRawBufferPointer) {}
+// expected-expansion@-1:125{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cb_int_const_ne_compound_half_shared(_ x: UnsafePointer<CInt>?, _ size: CInt, _ len: CInt, _ y: UnsafeMutableRawPointer?) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int((size * len))|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
 //   expected-remark@5{{macro content: |    precondition(unsafe x != nil || _count0 == 0, "null buffer with non-zero count")|}}
-//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { Span<CInt>() }|}}
+//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<CInt>.self), count: _count0) } else { Span<Swift::Cell<CInt>>() }|}}
 //   expected-remark@7{{macro content: |    let _count1 = Int(len)|}}
 //   expected-remark@8{{macro content: |    precondition(_count1 >= 0, "buffer with negative count")|}}
 //   expected-remark@9{{macro content: |    precondition(unsafe y != nil || _count1 == 0, "null buffer with non-zero count")|}}
@@ -450,38 +450,38 @@ public func cb_int_const_ne_compound_half_shared(_ x: Span<CInt>, _ size: CInt, 
 // }}
 
 @c @implementation
-public func cb_int_const_ne_neg(_ x: Span<CInt>, _ size: CInt) {}
-// expected-expansion@-1:66{{
+public func cb_int_const_ne_neg(_ x: Span<Cell<CInt>>, _ size: CInt) {}
+// expected-expansion@-1:72{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cb_int_const_ne_neg(_ x: UnsafePointer<CInt>?, _ size: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int(-size)|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
 //   expected-remark@5{{macro content: |    precondition(unsafe x != nil || _count0 == 0, "null buffer with non-zero count")|}}
-//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { Span<CInt>() }|}}
+//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<CInt>.self), count: _count0) } else { Span<Swift::Cell<CInt>>() }|}}
 //   expected-remark@7{{macro content: |    cb_int_const_ne_neg(_safeArg0, size)|}}
 //   expected-remark@8{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cb_int_const_ne_nonnull_compound(_ x: Span<CInt>, _ size: CInt, _ len: CInt) {}
-// expected-expansion@-1:92{{
+public func cb_int_const_ne_nonnull_compound(_ x: Span<Cell<CInt>>, _ size: CInt, _ len: CInt) {}
+// expected-expansion@-1:98{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cb_int_const_ne_nonnull_compound(_ x: UnsafePointer<CInt>, _ size: CInt, _ len: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int((size * len))|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: x, count: _count0)|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: UnsafeRawPointer(x).assumingMemoryBound(to: Swift::Cell<CInt>.self), count: _count0)|}}
 //   expected-remark@6{{macro content: |    cb_int_const_ne_nonnull_compound(_safeArg0, size, len)|}}
 //   expected-remark@7{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cb_int_const_ne_nonnull_compound_half_shared(_ x: Span<CInt>, _ size: CInt, _ y: UnsafeMutableRawBufferPointer) {}
-// expected-expansion@-1:127{{
+public func cb_int_const_ne_nonnull_compound_half_shared(_ x: Span<Cell<CInt>>, _ size: CInt, _ y: UnsafeMutableRawBufferPointer) {}
+// expected-expansion@-1:133{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cb_int_const_ne_nonnull_compound_half_shared(_ x: UnsafePointer<CInt>, _ size: CInt, _ len: CInt, _ y: UnsafeMutableRawPointer?) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int((size * len))|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: x, count: _count0)|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: UnsafeRawPointer(x).assumingMemoryBound(to: Swift::Cell<CInt>.self), count: _count0)|}}
 //   expected-remark@6{{macro content: |    let _count1 = Int(len)|}}
 //   expected-remark@7{{macro content: |    precondition(_count1 >= 0, "buffer with negative count")|}}
 //   expected-remark@8{{macro content: |    precondition(unsafe y != nil || _count1 == 0, "null buffer with non-zero count")|}}
@@ -491,39 +491,39 @@ public func cb_int_const_ne_nonnull_compound_half_shared(_ x: Span<CInt>, _ size
 // }}
 
 @c @implementation
-public func cb_int_const_ne_nonnull_neg(_ x: Span<CInt>, _ size: CInt) {}
-// expected-expansion@-1:74{{
+public func cb_int_const_ne_nonnull_neg(_ x: Span<Cell<CInt>>, _ size: CInt) {}
+// expected-expansion@-1:80{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cb_int_const_ne_nonnull_neg(_ x: UnsafePointer<CInt>, _ size: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int(-size)|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: x, count: _count0)|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: UnsafeRawPointer(x).assumingMemoryBound(to: Swift::Cell<CInt>.self), count: _count0)|}}
 //   expected-remark@6{{macro content: |    cb_int_const_ne_nonnull_neg(_safeArg0, size)|}}
 //   expected-remark@7{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cb_int_const_ne_nullable_compound(_ x: Span<CInt>, _ size: CInt, _ len: CInt) {}
-// expected-expansion@-1:93{{
+public func cb_int_const_ne_nullable_compound(_ x: Span<Cell<CInt>>, _ size: CInt, _ len: CInt) {}
+// expected-expansion@-1:99{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cb_int_const_ne_nullable_compound(_ x: UnsafePointer<CInt>?, _ size: CInt, _ len: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int((size * len))|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
 //   expected-remark@5{{macro content: |    precondition(unsafe x != nil || _count0 == 0, "null buffer with non-zero count")|}}
-//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { Span<CInt>() }|}}
+//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<CInt>.self), count: _count0) } else { Span<Swift::Cell<CInt>>() }|}}
 //   expected-remark@7{{macro content: |    cb_int_const_ne_nullable_compound(_safeArg0, size, len)|}}
 //   expected-remark@8{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cb_int_const_ne_nullable_compound_half_shared(_ x: Span<CInt>, _ size: CInt, _ y: UnsafeMutableRawBufferPointer) {}
-// expected-expansion@-1:128{{
+public func cb_int_const_ne_nullable_compound_half_shared(_ x: Span<Cell<CInt>>, _ size: CInt, _ y: UnsafeMutableRawBufferPointer) {}
+// expected-expansion@-1:134{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cb_int_const_ne_nullable_compound_half_shared(_ x: UnsafePointer<CInt>?, _ size: CInt, _ len: CInt, _ y: UnsafeMutableRawPointer?) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int((size * len))|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
 //   expected-remark@5{{macro content: |    precondition(unsafe x != nil || _count0 == 0, "null buffer with non-zero count")|}}
-//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { Span<CInt>() }|}}
+//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<CInt>.self), count: _count0) } else { Span<Swift::Cell<CInt>>() }|}}
 //   expected-remark@7{{macro content: |    let _count1 = Int(len)|}}
 //   expected-remark@8{{macro content: |    precondition(_count1 >= 0, "buffer with negative count")|}}
 //   expected-remark@9{{macro content: |    precondition(unsafe y != nil || _count1 == 0, "null buffer with non-zero count")|}}
@@ -533,14 +533,14 @@ public func cb_int_const_ne_nullable_compound_half_shared(_ x: Span<CInt>, _ siz
 // }}
 
 @c @implementation
-public func cb_int_const_ne_nullable_neg(_ x: Span<CInt>, _ size: CInt) {}
-// expected-expansion@-1:75{{
+public func cb_int_const_ne_nullable_neg(_ x: Span<Cell<CInt>>, _ size: CInt) {}
+// expected-expansion@-1:81{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cb_int_const_ne_nullable_neg(_ x: UnsafePointer<CInt>?, _ size: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int(-size)|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
 //   expected-remark@5{{macro content: |    precondition(unsafe x != nil || _count0 == 0, "null buffer with non-zero count")|}}
-//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { Span<CInt>() }|}}
+//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<CInt>.self), count: _count0) } else { Span<Swift::Cell<CInt>>() }|}}
 //   expected-remark@7{{macro content: |    cb_int_const_ne_nullable_neg(_safeArg0, size)|}}
 //   expected-remark@8{{macro content: |}|}}
 // }}
@@ -711,40 +711,40 @@ public func cb_byte_const_nullable_neg(_ x: UnsafeBufferPointer<CUnsignedChar>, 
 // }}
 
 @c @implementation
-public func cb_byte_const_ne(_ x: Span<CUnsignedChar>) {}
-// expected-expansion@-1:58{{
+public func cb_byte_const_ne(_ x: Span<Cell<CUnsignedChar>>) {}
+// expected-expansion@-1:64{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cb_byte_const_ne(_ x: UnsafePointer<CUnsignedChar>?, _ len: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int(len)|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
 //   expected-remark@5{{macro content: |    precondition(unsafe x != nil || _count0 == 0, "null buffer with non-zero count")|}}
-//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { Span<CUnsignedChar>() }|}}
+//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<CUnsignedChar>.self), count: _count0) } else { Span<Swift::Cell<CUnsignedChar>>() }|}}
 //   expected-remark@7{{macro content: |    cb_byte_const_ne(_safeArg0)|}}
 //   expected-remark@8{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cb_byte_const_ne_compound(_ x: Span<CUnsignedChar>, _ size: CInt, _ len: CInt) {}
-// expected-expansion@-1:94{{
+public func cb_byte_const_ne_compound(_ x: Span<Cell<CUnsignedChar>>, _ size: CInt, _ len: CInt) {}
+// expected-expansion@-1:100{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cb_byte_const_ne_compound(_ x: UnsafePointer<CUnsignedChar>?, _ size: CInt, _ len: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int((size * len))|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
 //   expected-remark@5{{macro content: |    precondition(unsafe x != nil || _count0 == 0, "null buffer with non-zero count")|}}
-//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { Span<CUnsignedChar>() }|}}
+//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<CUnsignedChar>.self), count: _count0) } else { Span<Swift::Cell<CUnsignedChar>>() }|}}
 //   expected-remark@7{{macro content: |    cb_byte_const_ne_compound(_safeArg0, size, len)|}}
 //   expected-remark@8{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cb_byte_const_ne_compound_half_shared(_ x: Span<CUnsignedChar>, _ size: CInt, _ y: UnsafeMutableRawBufferPointer) {}
-// expected-expansion@-1:129{{
+public func cb_byte_const_ne_compound_half_shared(_ x: Span<Cell<CUnsignedChar>>, _ size: CInt, _ y: UnsafeMutableRawBufferPointer) {}
+// expected-expansion@-1:135{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cb_byte_const_ne_compound_half_shared(_ x: UnsafePointer<CUnsignedChar>?, _ size: CInt, _ len: CInt, _ y: UnsafeMutableRawPointer?) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int((size * len))|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
 //   expected-remark@5{{macro content: |    precondition(unsafe x != nil || _count0 == 0, "null buffer with non-zero count")|}}
-//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { Span<CUnsignedChar>() }|}}
+//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<CUnsignedChar>.self), count: _count0) } else { Span<Swift::Cell<CUnsignedChar>>() }|}}
 //   expected-remark@7{{macro content: |    let _count1 = Int(len)|}}
 //   expected-remark@8{{macro content: |    precondition(_count1 >= 0, "buffer with negative count")|}}
 //   expected-remark@9{{macro content: |    precondition(unsafe y != nil || _count1 == 0, "null buffer with non-zero count")|}}
@@ -754,50 +754,50 @@ public func cb_byte_const_ne_compound_half_shared(_ x: Span<CUnsignedChar>, _ si
 // }}
 
 @c @implementation
-public func cb_byte_const_ne_neg(_ x: Span<CUnsignedChar>, _ size: CInt) {}
-// expected-expansion@-1:76{{
+public func cb_byte_const_ne_neg(_ x: Span<Cell<CUnsignedChar>>, _ size: CInt) {}
+// expected-expansion@-1:82{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cb_byte_const_ne_neg(_ x: UnsafePointer<CUnsignedChar>?, _ size: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int(-size)|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
 //   expected-remark@5{{macro content: |    precondition(unsafe x != nil || _count0 == 0, "null buffer with non-zero count")|}}
-//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { Span<CUnsignedChar>() }|}}
+//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<CUnsignedChar>.self), count: _count0) } else { Span<Swift::Cell<CUnsignedChar>>() }|}}
 //   expected-remark@7{{macro content: |    cb_byte_const_ne_neg(_safeArg0, size)|}}
 //   expected-remark@8{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cb_byte_const_ne_nonnull(_ x: Span<CUnsignedChar>) {}
-// expected-expansion@-1:66{{
+public func cb_byte_const_ne_nonnull(_ x: Span<Cell<CUnsignedChar>>) {}
+// expected-expansion@-1:72{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cb_byte_const_ne_nonnull(_ x: UnsafePointer<CUnsignedChar>, _ len: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int(len)|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: x, count: _count0)|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: UnsafeRawPointer(x).assumingMemoryBound(to: Swift::Cell<CUnsignedChar>.self), count: _count0)|}}
 //   expected-remark@6{{macro content: |    cb_byte_const_ne_nonnull(_safeArg0)|}}
 //   expected-remark@7{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cb_byte_const_ne_nonnull_compound(_ x: Span<CUnsignedChar>, _ size: CInt, _ len: CInt) {}
-// expected-expansion@-1:102{{
+public func cb_byte_const_ne_nonnull_compound(_ x: Span<Cell<CUnsignedChar>>, _ size: CInt, _ len: CInt) {}
+// expected-expansion@-1:108{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cb_byte_const_ne_nonnull_compound(_ x: UnsafePointer<CUnsignedChar>, _ size: CInt, _ len: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int((size * len))|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: x, count: _count0)|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: UnsafeRawPointer(x).assumingMemoryBound(to: Swift::Cell<CUnsignedChar>.self), count: _count0)|}}
 //   expected-remark@6{{macro content: |    cb_byte_const_ne_nonnull_compound(_safeArg0, size, len)|}}
 //   expected-remark@7{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cb_byte_const_ne_nonnull_compound_half_shared(_ x: Span<CUnsignedChar>, _ size: CInt, _ y: UnsafeMutableRawBufferPointer) {}
-// expected-expansion@-1:137{{
+public func cb_byte_const_ne_nonnull_compound_half_shared(_ x: Span<Cell<CUnsignedChar>>, _ size: CInt, _ y: UnsafeMutableRawBufferPointer) {}
+// expected-expansion@-1:143{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cb_byte_const_ne_nonnull_compound_half_shared(_ x: UnsafePointer<CUnsignedChar>, _ size: CInt, _ len: CInt, _ y: UnsafeMutableRawPointer?) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int((size * len))|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: x, count: _count0)|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: UnsafeRawPointer(x).assumingMemoryBound(to: Swift::Cell<CUnsignedChar>.self), count: _count0)|}}
 //   expected-remark@6{{macro content: |    let _count1 = Int(len)|}}
 //   expected-remark@7{{macro content: |    precondition(_count1 >= 0, "buffer with negative count")|}}
 //   expected-remark@8{{macro content: |    precondition(unsafe y != nil || _count1 == 0, "null buffer with non-zero count")|}}
@@ -807,52 +807,52 @@ public func cb_byte_const_ne_nonnull_compound_half_shared(_ x: Span<CUnsignedCha
 // }}
 
 @c @implementation
-public func cb_byte_const_ne_nonnull_neg(_ x: Span<CUnsignedChar>, _ size: CInt) {}
-// expected-expansion@-1:84{{
+public func cb_byte_const_ne_nonnull_neg(_ x: Span<Cell<CUnsignedChar>>, _ size: CInt) {}
+// expected-expansion@-1:90{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cb_byte_const_ne_nonnull_neg(_ x: UnsafePointer<CUnsignedChar>, _ size: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int(-size)|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: x, count: _count0)|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: UnsafeRawPointer(x).assumingMemoryBound(to: Swift::Cell<CUnsignedChar>.self), count: _count0)|}}
 //   expected-remark@6{{macro content: |    cb_byte_const_ne_nonnull_neg(_safeArg0, size)|}}
 //   expected-remark@7{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cb_byte_const_ne_nullable(_ x: Span<CUnsignedChar>) {}
-// expected-expansion@-1:67{{
+public func cb_byte_const_ne_nullable(_ x: Span<Cell<CUnsignedChar>>) {}
+// expected-expansion@-1:73{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cb_byte_const_ne_nullable(_ x: UnsafePointer<CUnsignedChar>?, _ len: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int(len)|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
 //   expected-remark@5{{macro content: |    precondition(unsafe x != nil || _count0 == 0, "null buffer with non-zero count")|}}
-//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { Span<CUnsignedChar>() }|}}
+//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<CUnsignedChar>.self), count: _count0) } else { Span<Swift::Cell<CUnsignedChar>>() }|}}
 //   expected-remark@7{{macro content: |    cb_byte_const_ne_nullable(_safeArg0)|}}
 //   expected-remark@8{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cb_byte_const_ne_nullable_compound(_ x: Span<CUnsignedChar>, _ size: CInt, _ len: CInt) {}
-// expected-expansion@-1:103{{
+public func cb_byte_const_ne_nullable_compound(_ x: Span<Cell<CUnsignedChar>>, _ size: CInt, _ len: CInt) {}
+// expected-expansion@-1:109{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cb_byte_const_ne_nullable_compound(_ x: UnsafePointer<CUnsignedChar>?, _ size: CInt, _ len: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int((size * len))|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
 //   expected-remark@5{{macro content: |    precondition(unsafe x != nil || _count0 == 0, "null buffer with non-zero count")|}}
-//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { Span<CUnsignedChar>() }|}}
+//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<CUnsignedChar>.self), count: _count0) } else { Span<Swift::Cell<CUnsignedChar>>() }|}}
 //   expected-remark@7{{macro content: |    cb_byte_const_ne_nullable_compound(_safeArg0, size, len)|}}
 //   expected-remark@8{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cb_byte_const_ne_nullable_compound_half_shared(_ x: Span<CUnsignedChar>, _ size: CInt, _ y: UnsafeMutableRawBufferPointer) {}
-// expected-expansion@-1:138{{
+public func cb_byte_const_ne_nullable_compound_half_shared(_ x: Span<Cell<CUnsignedChar>>, _ size: CInt, _ y: UnsafeMutableRawBufferPointer) {}
+// expected-expansion@-1:144{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cb_byte_const_ne_nullable_compound_half_shared(_ x: UnsafePointer<CUnsignedChar>?, _ size: CInt, _ len: CInt, _ y: UnsafeMutableRawPointer?) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int((size * len))|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
 //   expected-remark@5{{macro content: |    precondition(unsafe x != nil || _count0 == 0, "null buffer with non-zero count")|}}
-//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { Span<CUnsignedChar>() }|}}
+//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<CUnsignedChar>.self), count: _count0) } else { Span<Swift::Cell<CUnsignedChar>>() }|}}
 //   expected-remark@7{{macro content: |    let _count1 = Int(len)|}}
 //   expected-remark@8{{macro content: |    precondition(_count1 >= 0, "buffer with negative count")|}}
 //   expected-remark@9{{macro content: |    precondition(unsafe y != nil || _count1 == 0, "null buffer with non-zero count")|}}
@@ -862,14 +862,14 @@ public func cb_byte_const_ne_nullable_compound_half_shared(_ x: Span<CUnsignedCh
 // }}
 
 @c @implementation
-public func cb_byte_const_ne_nullable_neg(_ x: Span<CUnsignedChar>, _ size: CInt) {}
-// expected-expansion@-1:85{{
+public func cb_byte_const_ne_nullable_neg(_ x: Span<Cell<CUnsignedChar>>, _ size: CInt) {}
+// expected-expansion@-1:91{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cb_byte_const_ne_nullable_neg(_ x: UnsafePointer<CUnsignedChar>?, _ size: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int(-size)|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
 //   expected-remark@5{{macro content: |    precondition(unsafe x != nil || _count0 == 0, "null buffer with non-zero count")|}}
-//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { Span<CUnsignedChar>() }|}}
+//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<CUnsignedChar>.self), count: _count0) } else { Span<Swift::Cell<CUnsignedChar>>() }|}}
 //   expected-remark@7{{macro content: |    cb_byte_const_ne_nullable_neg(_safeArg0, size)|}}
 //   expected-remark@8{{macro content: |}|}}
 // }}
@@ -1039,40 +1039,40 @@ public func cb_struct_const_nullable_neg(_ x: UnsafeBufferPointer<point>, _ size
 // }}
 
 @c @implementation
-public func cb_struct_const_ne(_ x: Span<point>) {}
-// expected-expansion@-1:52{{
+public func cb_struct_const_ne(_ x: Span<Cell<point>>) {}
+// expected-expansion@-1:58{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cb_struct_const_ne(_ x: UnsafePointer<point>?, _ len: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int(len)|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
 //   expected-remark@5{{macro content: |    precondition(unsafe x != nil || _count0 == 0, "null buffer with non-zero count")|}}
-//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { Span<point>() }|}}
+//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<point>.self), count: _count0) } else { Span<Swift::Cell<point>>() }|}}
 //   expected-remark@7{{macro content: |    cb_struct_const_ne(_safeArg0)|}}
 //   expected-remark@8{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cb_struct_const_ne_compound(_ x: Span<point>, _ size: CInt, _ len: CInt) {}
-// expected-expansion@-1:88{{
+public func cb_struct_const_ne_compound(_ x: Span<Cell<point>>, _ size: CInt, _ len: CInt) {}
+// expected-expansion@-1:94{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cb_struct_const_ne_compound(_ x: UnsafePointer<point>?, _ size: CInt, _ len: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int((size * len))|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
 //   expected-remark@5{{macro content: |    precondition(unsafe x != nil || _count0 == 0, "null buffer with non-zero count")|}}
-//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { Span<point>() }|}}
+//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<point>.self), count: _count0) } else { Span<Swift::Cell<point>>() }|}}
 //   expected-remark@7{{macro content: |    cb_struct_const_ne_compound(_safeArg0, size, len)|}}
 //   expected-remark@8{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cb_struct_const_ne_compound_half_shared(_ x: Span<point>, _ size: CInt, _ y: UnsafeMutableRawBufferPointer) {}
-// expected-expansion@-1:123{{
+public func cb_struct_const_ne_compound_half_shared(_ x: Span<Cell<point>>, _ size: CInt, _ y: UnsafeMutableRawBufferPointer) {}
+// expected-expansion@-1:129{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cb_struct_const_ne_compound_half_shared(_ x: UnsafePointer<point>?, _ size: CInt, _ len: CInt, _ y: UnsafeMutableRawPointer?) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int((size * len))|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
 //   expected-remark@5{{macro content: |    precondition(unsafe x != nil || _count0 == 0, "null buffer with non-zero count")|}}
-//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { Span<point>() }|}}
+//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<point>.self), count: _count0) } else { Span<Swift::Cell<point>>() }|}}
 //   expected-remark@7{{macro content: |    let _count1 = Int(len)|}}
 //   expected-remark@8{{macro content: |    precondition(_count1 >= 0, "buffer with negative count")|}}
 //   expected-remark@9{{macro content: |    precondition(unsafe y != nil || _count1 == 0, "null buffer with non-zero count")|}}
@@ -1082,50 +1082,50 @@ public func cb_struct_const_ne_compound_half_shared(_ x: Span<point>, _ size: CI
 // }}
 
 @c @implementation
-public func cb_struct_const_ne_neg(_ x: Span<point>, _ size: CInt) {}
-// expected-expansion@-1:70{{
+public func cb_struct_const_ne_neg(_ x: Span<Cell<point>>, _ size: CInt) {}
+// expected-expansion@-1:76{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cb_struct_const_ne_neg(_ x: UnsafePointer<point>?, _ size: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int(-size)|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
 //   expected-remark@5{{macro content: |    precondition(unsafe x != nil || _count0 == 0, "null buffer with non-zero count")|}}
-//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { Span<point>() }|}}
+//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<point>.self), count: _count0) } else { Span<Swift::Cell<point>>() }|}}
 //   expected-remark@7{{macro content: |    cb_struct_const_ne_neg(_safeArg0, size)|}}
 //   expected-remark@8{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cb_struct_const_ne_nonnull(_ x: Span<point>) {}
-// expected-expansion@-1:60{{
+public func cb_struct_const_ne_nonnull(_ x: Span<Cell<point>>) {}
+// expected-expansion@-1:66{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cb_struct_const_ne_nonnull(_ x: UnsafePointer<point>, _ len: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int(len)|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: x, count: _count0)|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: UnsafeRawPointer(x).assumingMemoryBound(to: Swift::Cell<point>.self), count: _count0)|}}
 //   expected-remark@6{{macro content: |    cb_struct_const_ne_nonnull(_safeArg0)|}}
 //   expected-remark@7{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cb_struct_const_ne_nonnull_compound(_ x: Span<point>, _ size: CInt, _ len: CInt) {}
-// expected-expansion@-1:96{{
+public func cb_struct_const_ne_nonnull_compound(_ x: Span<Cell<point>>, _ size: CInt, _ len: CInt) {}
+// expected-expansion@-1:102{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cb_struct_const_ne_nonnull_compound(_ x: UnsafePointer<point>, _ size: CInt, _ len: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int((size * len))|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: x, count: _count0)|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: UnsafeRawPointer(x).assumingMemoryBound(to: Swift::Cell<point>.self), count: _count0)|}}
 //   expected-remark@6{{macro content: |    cb_struct_const_ne_nonnull_compound(_safeArg0, size, len)|}}
 //   expected-remark@7{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cb_struct_const_ne_nonnull_compound_half_shared(_ x: Span<point>, _ size: CInt, _ y: UnsafeMutableRawBufferPointer) {}
-// expected-expansion@-1:131{{
+public func cb_struct_const_ne_nonnull_compound_half_shared(_ x: Span<Cell<point>>, _ size: CInt, _ y: UnsafeMutableRawBufferPointer) {}
+// expected-expansion@-1:137{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cb_struct_const_ne_nonnull_compound_half_shared(_ x: UnsafePointer<point>, _ size: CInt, _ len: CInt, _ y: UnsafeMutableRawPointer?) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int((size * len))|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: x, count: _count0)|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: UnsafeRawPointer(x).assumingMemoryBound(to: Swift::Cell<point>.self), count: _count0)|}}
 //   expected-remark@6{{macro content: |    let _count1 = Int(len)|}}
 //   expected-remark@7{{macro content: |    precondition(_count1 >= 0, "buffer with negative count")|}}
 //   expected-remark@8{{macro content: |    precondition(unsafe y != nil || _count1 == 0, "null buffer with non-zero count")|}}
@@ -1135,52 +1135,52 @@ public func cb_struct_const_ne_nonnull_compound_half_shared(_ x: Span<point>, _ 
 // }}
 
 @c @implementation
-public func cb_struct_const_ne_nonnull_neg(_ x: Span<point>, _ size: CInt) {}
-// expected-expansion@-1:78{{
+public func cb_struct_const_ne_nonnull_neg(_ x: Span<Cell<point>>, _ size: CInt) {}
+// expected-expansion@-1:84{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cb_struct_const_ne_nonnull_neg(_ x: UnsafePointer<point>, _ size: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int(-size)|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: x, count: _count0)|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: UnsafeRawPointer(x).assumingMemoryBound(to: Swift::Cell<point>.self), count: _count0)|}}
 //   expected-remark@6{{macro content: |    cb_struct_const_ne_nonnull_neg(_safeArg0, size)|}}
 //   expected-remark@7{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cb_struct_const_ne_nullable(_ x: Span<point>) {}
-// expected-expansion@-1:61{{
+public func cb_struct_const_ne_nullable(_ x: Span<Cell<point>>) {}
+// expected-expansion@-1:67{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cb_struct_const_ne_nullable(_ x: UnsafePointer<point>?, _ len: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int(len)|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
 //   expected-remark@5{{macro content: |    precondition(unsafe x != nil || _count0 == 0, "null buffer with non-zero count")|}}
-//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { Span<point>() }|}}
+//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<point>.self), count: _count0) } else { Span<Swift::Cell<point>>() }|}}
 //   expected-remark@7{{macro content: |    cb_struct_const_ne_nullable(_safeArg0)|}}
 //   expected-remark@8{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cb_struct_const_ne_nullable_compound(_ x: Span<point>, _ size: CInt, _ len: CInt) {}
-// expected-expansion@-1:97{{
+public func cb_struct_const_ne_nullable_compound(_ x: Span<Cell<point>>, _ size: CInt, _ len: CInt) {}
+// expected-expansion@-1:103{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cb_struct_const_ne_nullable_compound(_ x: UnsafePointer<point>?, _ size: CInt, _ len: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int((size * len))|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
 //   expected-remark@5{{macro content: |    precondition(unsafe x != nil || _count0 == 0, "null buffer with non-zero count")|}}
-//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { Span<point>() }|}}
+//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<point>.self), count: _count0) } else { Span<Swift::Cell<point>>() }|}}
 //   expected-remark@7{{macro content: |    cb_struct_const_ne_nullable_compound(_safeArg0, size, len)|}}
 //   expected-remark@8{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cb_struct_const_ne_nullable_compound_half_shared(_ x: Span<point>, _ size: CInt, _ y: UnsafeMutableRawBufferPointer) {}
-// expected-expansion@-1:132{{
+public func cb_struct_const_ne_nullable_compound_half_shared(_ x: Span<Cell<point>>, _ size: CInt, _ y: UnsafeMutableRawBufferPointer) {}
+// expected-expansion@-1:138{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cb_struct_const_ne_nullable_compound_half_shared(_ x: UnsafePointer<point>?, _ size: CInt, _ len: CInt, _ y: UnsafeMutableRawPointer?) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int((size * len))|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
 //   expected-remark@5{{macro content: |    precondition(unsafe x != nil || _count0 == 0, "null buffer with non-zero count")|}}
-//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { Span<point>() }|}}
+//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<point>.self), count: _count0) } else { Span<Swift::Cell<point>>() }|}}
 //   expected-remark@7{{macro content: |    let _count1 = Int(len)|}}
 //   expected-remark@8{{macro content: |    precondition(_count1 >= 0, "buffer with negative count")|}}
 //   expected-remark@9{{macro content: |    precondition(unsafe y != nil || _count1 == 0, "null buffer with non-zero count")|}}
@@ -1190,14 +1190,14 @@ public func cb_struct_const_ne_nullable_compound_half_shared(_ x: Span<point>, _
 // }}
 
 @c @implementation
-public func cb_struct_const_ne_nullable_neg(_ x: Span<point>, _ size: CInt) {}
-// expected-expansion@-1:79{{
+public func cb_struct_const_ne_nullable_neg(_ x: Span<Cell<point>>, _ size: CInt) {}
+// expected-expansion@-1:85{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cb_struct_const_ne_nullable_neg(_ x: UnsafePointer<point>?, _ size: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int(-size)|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
 //   expected-remark@5{{macro content: |    precondition(unsafe x != nil || _count0 == 0, "null buffer with non-zero count")|}}
-//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { Span<point>() }|}}
+//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<point>.self), count: _count0) } else { Span<Swift::Cell<point>>() }|}}
 //   expected-remark@7{{macro content: |    cb_struct_const_ne_nullable_neg(_safeArg0, size)|}}
 //   expected-remark@8{{macro content: |}|}}
 // }}
@@ -1323,25 +1323,25 @@ public func cbon_int_const_nullable_neg(_ x: UnsafeBufferPointer<CInt>?, _ size:
 // }}
 
 @c @implementation
-public func cbon_int_const_ne_compound(_ x: Span<CInt>, _ size: CInt, _ len: CInt) {}
-// expected-expansion@-1:86{{
+public func cbon_int_const_ne_compound(_ x: Span<Cell<CInt>>, _ size: CInt, _ len: CInt) {}
+// expected-expansion@-1:92{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cbon_int_const_ne_compound(_ x: UnsafePointer<CInt>?, _ size: CInt, _ len: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = (unsafe x != nil) ? Int((size * len)) : 0|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "non-null buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { Span<CInt>() }|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<CInt>.self), count: _count0) } else { Span<Swift::Cell<CInt>>() }|}}
 //   expected-remark@6{{macro content: |    cbon_int_const_ne_compound(_safeArg0, size, len)|}}
 //   expected-remark@7{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cbon_int_const_ne_compound_half_shared(_ x: Span<CInt>, _ size: CInt, _ y: UnsafeMutableRawBufferPointer) {}
-// expected-expansion@-1:121{{
+public func cbon_int_const_ne_compound_half_shared(_ x: Span<Cell<CInt>>, _ size: CInt, _ y: UnsafeMutableRawBufferPointer) {}
+// expected-expansion@-1:127{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cbon_int_const_ne_compound_half_shared(_ x: UnsafePointer<CInt>?, _ size: CInt, _ len: CInt, _ y: UnsafeMutableRawPointer?) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = (unsafe x != nil) ? Int((size * len)) : 0|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "non-null buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { Span<CInt>() }|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<CInt>.self), count: _count0) } else { Span<Swift::Cell<CInt>>() }|}}
 //   expected-remark@6{{macro content: |    let _count1 = Int(len)|}}
 //   expected-remark@7{{macro content: |    precondition(_count1 >= 0, "buffer with negative count")|}}
 //   expected-remark@8{{macro content: |    precondition(unsafe y != nil || _count1 == 0, "null buffer with non-zero count")|}}
@@ -1351,37 +1351,37 @@ public func cbon_int_const_ne_compound_half_shared(_ x: Span<CInt>, _ size: CInt
 // }}
 
 @c @implementation
-public func cbon_int_const_ne_neg(_ x: Span<CInt>, _ size: CInt) {}
-// expected-expansion@-1:68{{
+public func cbon_int_const_ne_neg(_ x: Span<Cell<CInt>>, _ size: CInt) {}
+// expected-expansion@-1:74{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cbon_int_const_ne_neg(_ x: UnsafePointer<CInt>?, _ size: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = (unsafe x != nil) ? Int(-size) : 0|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "non-null buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { Span<CInt>() }|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<CInt>.self), count: _count0) } else { Span<Swift::Cell<CInt>>() }|}}
 //   expected-remark@6{{macro content: |    cbon_int_const_ne_neg(_safeArg0, size)|}}
 //   expected-remark@7{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cbon_int_const_ne_nonnull_compound(_ x: Span<CInt>, _ size: CInt, _ len: CInt) {}
-// expected-expansion@-1:94{{
+public func cbon_int_const_ne_nonnull_compound(_ x: Span<Cell<CInt>>, _ size: CInt, _ len: CInt) {}
+// expected-expansion@-1:100{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cbon_int_const_ne_nonnull_compound(_ x: UnsafePointer<CInt>, _ size: CInt, _ len: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int((size * len))|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: x, count: _count0)|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: UnsafeRawPointer(x).assumingMemoryBound(to: Swift::Cell<CInt>.self), count: _count0)|}}
 //   expected-remark@6{{macro content: |    cbon_int_const_ne_nonnull_compound(_safeArg0, size, len)|}}
 //   expected-remark@7{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cbon_int_const_ne_nonnull_compound_half_shared(_ x: Span<CInt>, _ size: CInt, _ y: UnsafeMutableRawBufferPointer) {}
-// expected-expansion@-1:129{{
+public func cbon_int_const_ne_nonnull_compound_half_shared(_ x: Span<Cell<CInt>>, _ size: CInt, _ y: UnsafeMutableRawBufferPointer) {}
+// expected-expansion@-1:135{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cbon_int_const_ne_nonnull_compound_half_shared(_ x: UnsafePointer<CInt>, _ size: CInt, _ len: CInt, _ y: UnsafeMutableRawPointer?) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int((size * len))|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: x, count: _count0)|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: UnsafeRawPointer(x).assumingMemoryBound(to: Swift::Cell<CInt>.self), count: _count0)|}}
 //   expected-remark@6{{macro content: |    let _count1 = Int(len)|}}
 //   expected-remark@7{{macro content: |    precondition(_count1 >= 0, "buffer with negative count")|}}
 //   expected-remark@8{{macro content: |    precondition(unsafe y != nil || _count1 == 0, "null buffer with non-zero count")|}}
@@ -1391,37 +1391,37 @@ public func cbon_int_const_ne_nonnull_compound_half_shared(_ x: Span<CInt>, _ si
 // }}
 
 @c @implementation
-public func cbon_int_const_ne_nonnull_neg(_ x: Span<CInt>, _ size: CInt) {}
-// expected-expansion@-1:76{{
+public func cbon_int_const_ne_nonnull_neg(_ x: Span<Cell<CInt>>, _ size: CInt) {}
+// expected-expansion@-1:82{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cbon_int_const_ne_nonnull_neg(_ x: UnsafePointer<CInt>, _ size: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int(-size)|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: x, count: _count0)|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: UnsafeRawPointer(x).assumingMemoryBound(to: Swift::Cell<CInt>.self), count: _count0)|}}
 //   expected-remark@6{{macro content: |    cbon_int_const_ne_nonnull_neg(_safeArg0, size)|}}
 //   expected-remark@7{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cbon_int_const_ne_nullable_compound(_ x: Span<CInt>?, _ size: CInt, _ len: CInt) {}
-// expected-expansion@-1:96{{
+public func cbon_int_const_ne_nullable_compound(_ x: Span<Cell<CInt>>?, _ size: CInt, _ len: CInt) {}
+// expected-expansion@-1:102{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cbon_int_const_ne_nullable_compound(_ x: UnsafePointer<CInt>?, _ size: CInt, _ len: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = (unsafe x != nil) ? Int((size * len)) : 0|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "non-null buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0: Span<CInt>? = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { nil }|}}
+//   expected-remark@5{{macro content: |    let _safeArg0: Span<Swift::Cell<CInt>>? = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<CInt>.self), count: _count0) } else { nil }|}}
 //   expected-remark@6{{macro content: |    cbon_int_const_ne_nullable_compound(_safeArg0, size, len)|}}
 //   expected-remark@7{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cbon_int_const_ne_nullable_compound_half_shared(_ x: Span<CInt>?, _ size: CInt, _ y: UnsafeMutableRawBufferPointer) {}
-// expected-expansion@-1:131{{
+public func cbon_int_const_ne_nullable_compound_half_shared(_ x: Span<Cell<CInt>>?, _ size: CInt, _ y: UnsafeMutableRawBufferPointer) {}
+// expected-expansion@-1:137{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cbon_int_const_ne_nullable_compound_half_shared(_ x: UnsafePointer<CInt>?, _ size: CInt, _ len: CInt, _ y: UnsafeMutableRawPointer?) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = (unsafe x != nil) ? Int((size * len)) : 0|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "non-null buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0: Span<CInt>? = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { nil }|}}
+//   expected-remark@5{{macro content: |    let _safeArg0: Span<Swift::Cell<CInt>>? = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<CInt>.self), count: _count0) } else { nil }|}}
 //   expected-remark@6{{macro content: |    let _count1 = Int(len)|}}
 //   expected-remark@7{{macro content: |    precondition(_count1 >= 0, "buffer with negative count")|}}
 //   expected-remark@8{{macro content: |    precondition(unsafe y != nil || _count1 == 0, "null buffer with non-zero count")|}}
@@ -1431,13 +1431,13 @@ public func cbon_int_const_ne_nullable_compound_half_shared(_ x: Span<CInt>?, _ 
 // }}
 
 @c @implementation
-public func cbon_int_const_ne_nullable_neg(_ x: Span<CInt>?, _ size: CInt) {}
-// expected-expansion@-1:78{{
+public func cbon_int_const_ne_nullable_neg(_ x: Span<Cell<CInt>>?, _ size: CInt) {}
+// expected-expansion@-1:84{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cbon_int_const_ne_nullable_neg(_ x: UnsafePointer<CInt>?, _ size: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = (unsafe x != nil) ? Int(-size) : 0|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "non-null buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0: Span<CInt>? = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { nil }|}}
+//   expected-remark@5{{macro content: |    let _safeArg0: Span<Swift::Cell<CInt>>? = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<CInt>.self), count: _count0) } else { nil }|}}
 //   expected-remark@6{{macro content: |    cbon_int_const_ne_nullable_neg(_safeArg0, size)|}}
 //   expected-remark@7{{macro content: |}|}}
 // }}
@@ -1599,37 +1599,37 @@ public func cbon_byte_const_nullable_neg(_ x: UnsafeBufferPointer<CUnsignedChar>
 // }}
 
 @c @implementation
-public func cbon_byte_const_ne(_ x: Span<CUnsignedChar>) {}
-// expected-expansion@-1:60{{
+public func cbon_byte_const_ne(_ x: Span<Cell<CUnsignedChar>>) {}
+// expected-expansion@-1:66{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cbon_byte_const_ne(_ x: UnsafePointer<CUnsignedChar>?, _ len: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = (unsafe x != nil) ? Int(len) : 0|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "non-null buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { Span<CUnsignedChar>() }|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<CUnsignedChar>.self), count: _count0) } else { Span<Swift::Cell<CUnsignedChar>>() }|}}
 //   expected-remark@6{{macro content: |    cbon_byte_const_ne(_safeArg0)|}}
 //   expected-remark@7{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cbon_byte_const_ne_compound(_ x: Span<CUnsignedChar>, _ size: CInt, _ len: CInt) {}
-// expected-expansion@-1:96{{
+public func cbon_byte_const_ne_compound(_ x: Span<Cell<CUnsignedChar>>, _ size: CInt, _ len: CInt) {}
+// expected-expansion@-1:102{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cbon_byte_const_ne_compound(_ x: UnsafePointer<CUnsignedChar>?, _ size: CInt, _ len: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = (unsafe x != nil) ? Int((size * len)) : 0|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "non-null buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { Span<CUnsignedChar>() }|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<CUnsignedChar>.self), count: _count0) } else { Span<Swift::Cell<CUnsignedChar>>() }|}}
 //   expected-remark@6{{macro content: |    cbon_byte_const_ne_compound(_safeArg0, size, len)|}}
 //   expected-remark@7{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cbon_byte_const_ne_compound_half_shared(_ x: Span<CUnsignedChar>, _ size: CInt, _ y: UnsafeMutableRawBufferPointer) {}
-// expected-expansion@-1:131{{
+public func cbon_byte_const_ne_compound_half_shared(_ x: Span<Cell<CUnsignedChar>>, _ size: CInt, _ y: UnsafeMutableRawBufferPointer) {}
+// expected-expansion@-1:137{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cbon_byte_const_ne_compound_half_shared(_ x: UnsafePointer<CUnsignedChar>?, _ size: CInt, _ len: CInt, _ y: UnsafeMutableRawPointer?) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = (unsafe x != nil) ? Int((size * len)) : 0|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "non-null buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { Span<CUnsignedChar>() }|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<CUnsignedChar>.self), count: _count0) } else { Span<Swift::Cell<CUnsignedChar>>() }|}}
 //   expected-remark@6{{macro content: |    let _count1 = Int(len)|}}
 //   expected-remark@7{{macro content: |    precondition(_count1 >= 0, "buffer with negative count")|}}
 //   expected-remark@8{{macro content: |    precondition(unsafe y != nil || _count1 == 0, "null buffer with non-zero count")|}}
@@ -1639,49 +1639,49 @@ public func cbon_byte_const_ne_compound_half_shared(_ x: Span<CUnsignedChar>, _ 
 // }}
 
 @c @implementation
-public func cbon_byte_const_ne_neg(_ x: Span<CUnsignedChar>, _ size: CInt) {}
-// expected-expansion@-1:78{{
+public func cbon_byte_const_ne_neg(_ x: Span<Cell<CUnsignedChar>>, _ size: CInt) {}
+// expected-expansion@-1:84{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cbon_byte_const_ne_neg(_ x: UnsafePointer<CUnsignedChar>?, _ size: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = (unsafe x != nil) ? Int(-size) : 0|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "non-null buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { Span<CUnsignedChar>() }|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<CUnsignedChar>.self), count: _count0) } else { Span<Swift::Cell<CUnsignedChar>>() }|}}
 //   expected-remark@6{{macro content: |    cbon_byte_const_ne_neg(_safeArg0, size)|}}
 //   expected-remark@7{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cbon_byte_const_ne_nonnull(_ x: Span<CUnsignedChar>) {}
-// expected-expansion@-1:68{{
+public func cbon_byte_const_ne_nonnull(_ x: Span<Cell<CUnsignedChar>>) {}
+// expected-expansion@-1:74{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cbon_byte_const_ne_nonnull(_ x: UnsafePointer<CUnsignedChar>, _ len: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int(len)|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: x, count: _count0)|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: UnsafeRawPointer(x).assumingMemoryBound(to: Swift::Cell<CUnsignedChar>.self), count: _count0)|}}
 //   expected-remark@6{{macro content: |    cbon_byte_const_ne_nonnull(_safeArg0)|}}
 //   expected-remark@7{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cbon_byte_const_ne_nonnull_compound(_ x: Span<CUnsignedChar>, _ size: CInt, _ len: CInt) {}
-// expected-expansion@-1:104{{
+public func cbon_byte_const_ne_nonnull_compound(_ x: Span<Cell<CUnsignedChar>>, _ size: CInt, _ len: CInt) {}
+// expected-expansion@-1:110{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cbon_byte_const_ne_nonnull_compound(_ x: UnsafePointer<CUnsignedChar>, _ size: CInt, _ len: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int((size * len))|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: x, count: _count0)|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: UnsafeRawPointer(x).assumingMemoryBound(to: Swift::Cell<CUnsignedChar>.self), count: _count0)|}}
 //   expected-remark@6{{macro content: |    cbon_byte_const_ne_nonnull_compound(_safeArg0, size, len)|}}
 //   expected-remark@7{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cbon_byte_const_ne_nonnull_compound_half_shared(_ x: Span<CUnsignedChar>, _ size: CInt, _ y: UnsafeMutableRawBufferPointer) {}
-// expected-expansion@-1:139{{
+public func cbon_byte_const_ne_nonnull_compound_half_shared(_ x: Span<Cell<CUnsignedChar>>, _ size: CInt, _ y: UnsafeMutableRawBufferPointer) {}
+// expected-expansion@-1:145{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cbon_byte_const_ne_nonnull_compound_half_shared(_ x: UnsafePointer<CUnsignedChar>, _ size: CInt, _ len: CInt, _ y: UnsafeMutableRawPointer?) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int((size * len))|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: x, count: _count0)|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: UnsafeRawPointer(x).assumingMemoryBound(to: Swift::Cell<CUnsignedChar>.self), count: _count0)|}}
 //   expected-remark@6{{macro content: |    let _count1 = Int(len)|}}
 //   expected-remark@7{{macro content: |    precondition(_count1 >= 0, "buffer with negative count")|}}
 //   expected-remark@8{{macro content: |    precondition(unsafe y != nil || _count1 == 0, "null buffer with non-zero count")|}}
@@ -1691,49 +1691,49 @@ public func cbon_byte_const_ne_nonnull_compound_half_shared(_ x: Span<CUnsignedC
 // }}
 
 @c @implementation
-public func cbon_byte_const_ne_nonnull_neg(_ x: Span<CUnsignedChar>, _ size: CInt) {}
-// expected-expansion@-1:86{{
+public func cbon_byte_const_ne_nonnull_neg(_ x: Span<Cell<CUnsignedChar>>, _ size: CInt) {}
+// expected-expansion@-1:92{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cbon_byte_const_ne_nonnull_neg(_ x: UnsafePointer<CUnsignedChar>, _ size: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int(-size)|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: x, count: _count0)|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: UnsafeRawPointer(x).assumingMemoryBound(to: Swift::Cell<CUnsignedChar>.self), count: _count0)|}}
 //   expected-remark@6{{macro content: |    cbon_byte_const_ne_nonnull_neg(_safeArg0, size)|}}
 //   expected-remark@7{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cbon_byte_const_ne_nullable(_ x: Span<CUnsignedChar>?) {}
-// expected-expansion@-1:70{{
+public func cbon_byte_const_ne_nullable(_ x: Span<Cell<CUnsignedChar>>?) {}
+// expected-expansion@-1:76{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cbon_byte_const_ne_nullable(_ x: UnsafePointer<CUnsignedChar>?, _ len: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = (unsafe x != nil) ? Int(len) : 0|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "non-null buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0: Span<CUnsignedChar>? = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { nil }|}}
+//   expected-remark@5{{macro content: |    let _safeArg0: Span<Swift::Cell<CUnsignedChar>>? = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<CUnsignedChar>.self), count: _count0) } else { nil }|}}
 //   expected-remark@6{{macro content: |    cbon_byte_const_ne_nullable(_safeArg0)|}}
 //   expected-remark@7{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cbon_byte_const_ne_nullable_compound(_ x: Span<CUnsignedChar>?, _ size: CInt, _ len: CInt) {}
-// expected-expansion@-1:106{{
+public func cbon_byte_const_ne_nullable_compound(_ x: Span<Cell<CUnsignedChar>>?, _ size: CInt, _ len: CInt) {}
+// expected-expansion@-1:112{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cbon_byte_const_ne_nullable_compound(_ x: UnsafePointer<CUnsignedChar>?, _ size: CInt, _ len: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = (unsafe x != nil) ? Int((size * len)) : 0|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "non-null buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0: Span<CUnsignedChar>? = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { nil }|}}
+//   expected-remark@5{{macro content: |    let _safeArg0: Span<Swift::Cell<CUnsignedChar>>? = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<CUnsignedChar>.self), count: _count0) } else { nil }|}}
 //   expected-remark@6{{macro content: |    cbon_byte_const_ne_nullable_compound(_safeArg0, size, len)|}}
 //   expected-remark@7{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cbon_byte_const_ne_nullable_compound_half_shared(_ x: Span<CUnsignedChar>?, _ size: CInt, _ y: UnsafeMutableRawBufferPointer) {}
-// expected-expansion@-1:141{{
+public func cbon_byte_const_ne_nullable_compound_half_shared(_ x: Span<Cell<CUnsignedChar>>?, _ size: CInt, _ y: UnsafeMutableRawBufferPointer) {}
+// expected-expansion@-1:147{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cbon_byte_const_ne_nullable_compound_half_shared(_ x: UnsafePointer<CUnsignedChar>?, _ size: CInt, _ len: CInt, _ y: UnsafeMutableRawPointer?) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = (unsafe x != nil) ? Int((size * len)) : 0|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "non-null buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0: Span<CUnsignedChar>? = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { nil }|}}
+//   expected-remark@5{{macro content: |    let _safeArg0: Span<Swift::Cell<CUnsignedChar>>? = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<CUnsignedChar>.self), count: _count0) } else { nil }|}}
 //   expected-remark@6{{macro content: |    let _count1 = Int(len)|}}
 //   expected-remark@7{{macro content: |    precondition(_count1 >= 0, "buffer with negative count")|}}
 //   expected-remark@8{{macro content: |    precondition(unsafe y != nil || _count1 == 0, "null buffer with non-zero count")|}}
@@ -1743,13 +1743,13 @@ public func cbon_byte_const_ne_nullable_compound_half_shared(_ x: Span<CUnsigned
 // }}
 
 @c @implementation
-public func cbon_byte_const_ne_nullable_neg(_ x: Span<CUnsignedChar>?, _ size: CInt) {}
-// expected-expansion@-1:88{{
+public func cbon_byte_const_ne_nullable_neg(_ x: Span<Cell<CUnsignedChar>>?, _ size: CInt) {}
+// expected-expansion@-1:94{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cbon_byte_const_ne_nullable_neg(_ x: UnsafePointer<CUnsignedChar>?, _ size: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = (unsafe x != nil) ? Int(-size) : 0|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "non-null buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0: Span<CUnsignedChar>? = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { nil }|}}
+//   expected-remark@5{{macro content: |    let _safeArg0: Span<Swift::Cell<CUnsignedChar>>? = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<CUnsignedChar>.self), count: _count0) } else { nil }|}}
 //   expected-remark@6{{macro content: |    cbon_byte_const_ne_nullable_neg(_safeArg0, size)|}}
 //   expected-remark@7{{macro content: |}|}}
 // }}
@@ -1911,37 +1911,37 @@ public func cbon_struct_const_nullable_neg(_ x: UnsafeBufferPointer<point>?, _ s
 // }}
 
 @c @implementation
-public func cbon_struct_const_ne(_ x: Span<point>) {}
-// expected-expansion@-1:54{{
+public func cbon_struct_const_ne(_ x: Span<Cell<point>>) {}
+// expected-expansion@-1:60{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cbon_struct_const_ne(_ x: UnsafePointer<point>?, _ len: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = (unsafe x != nil) ? Int(len) : 0|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "non-null buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { Span<point>() }|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<point>.self), count: _count0) } else { Span<Swift::Cell<point>>() }|}}
 //   expected-remark@6{{macro content: |    cbon_struct_const_ne(_safeArg0)|}}
 //   expected-remark@7{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cbon_struct_const_ne_compound(_ x: Span<point>, _ size: CInt, _ len: CInt) {}
-// expected-expansion@-1:90{{
+public func cbon_struct_const_ne_compound(_ x: Span<Cell<point>>, _ size: CInt, _ len: CInt) {}
+// expected-expansion@-1:96{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cbon_struct_const_ne_compound(_ x: UnsafePointer<point>?, _ size: CInt, _ len: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = (unsafe x != nil) ? Int((size * len)) : 0|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "non-null buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { Span<point>() }|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<point>.self), count: _count0) } else { Span<Swift::Cell<point>>() }|}}
 //   expected-remark@6{{macro content: |    cbon_struct_const_ne_compound(_safeArg0, size, len)|}}
 //   expected-remark@7{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cbon_struct_const_ne_compound_half_shared(_ x: Span<point>, _ size: CInt, _ y: UnsafeMutableRawBufferPointer) {}
-// expected-expansion@-1:125{{
+public func cbon_struct_const_ne_compound_half_shared(_ x: Span<Cell<point>>, _ size: CInt, _ y: UnsafeMutableRawBufferPointer) {}
+// expected-expansion@-1:131{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cbon_struct_const_ne_compound_half_shared(_ x: UnsafePointer<point>?, _ size: CInt, _ len: CInt, _ y: UnsafeMutableRawPointer?) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = (unsafe x != nil) ? Int((size * len)) : 0|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "non-null buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { Span<point>() }|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<point>.self), count: _count0) } else { Span<Swift::Cell<point>>() }|}}
 //   expected-remark@6{{macro content: |    let _count1 = Int(len)|}}
 //   expected-remark@7{{macro content: |    precondition(_count1 >= 0, "buffer with negative count")|}}
 //   expected-remark@8{{macro content: |    precondition(unsafe y != nil || _count1 == 0, "null buffer with non-zero count")|}}
@@ -1951,49 +1951,49 @@ public func cbon_struct_const_ne_compound_half_shared(_ x: Span<point>, _ size: 
 // }}
 
 @c @implementation
-public func cbon_struct_const_ne_neg(_ x: Span<point>, _ size: CInt) {}
-// expected-expansion@-1:72{{
+public func cbon_struct_const_ne_neg(_ x: Span<Cell<point>>, _ size: CInt) {}
+// expected-expansion@-1:78{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cbon_struct_const_ne_neg(_ x: UnsafePointer<point>?, _ size: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = (unsafe x != nil) ? Int(-size) : 0|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "non-null buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { Span<point>() }|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<point>.self), count: _count0) } else { Span<Swift::Cell<point>>() }|}}
 //   expected-remark@6{{macro content: |    cbon_struct_const_ne_neg(_safeArg0, size)|}}
 //   expected-remark@7{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cbon_struct_const_ne_nonnull(_ x: Span<point>) {}
-// expected-expansion@-1:62{{
+public func cbon_struct_const_ne_nonnull(_ x: Span<Cell<point>>) {}
+// expected-expansion@-1:68{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cbon_struct_const_ne_nonnull(_ x: UnsafePointer<point>, _ len: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int(len)|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: x, count: _count0)|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: UnsafeRawPointer(x).assumingMemoryBound(to: Swift::Cell<point>.self), count: _count0)|}}
 //   expected-remark@6{{macro content: |    cbon_struct_const_ne_nonnull(_safeArg0)|}}
 //   expected-remark@7{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cbon_struct_const_ne_nonnull_compound(_ x: Span<point>, _ size: CInt, _ len: CInt) {}
-// expected-expansion@-1:98{{
+public func cbon_struct_const_ne_nonnull_compound(_ x: Span<Cell<point>>, _ size: CInt, _ len: CInt) {}
+// expected-expansion@-1:104{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cbon_struct_const_ne_nonnull_compound(_ x: UnsafePointer<point>, _ size: CInt, _ len: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int((size * len))|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: x, count: _count0)|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: UnsafeRawPointer(x).assumingMemoryBound(to: Swift::Cell<point>.self), count: _count0)|}}
 //   expected-remark@6{{macro content: |    cbon_struct_const_ne_nonnull_compound(_safeArg0, size, len)|}}
 //   expected-remark@7{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cbon_struct_const_ne_nonnull_compound_half_shared(_ x: Span<point>, _ size: CInt, _ y: UnsafeMutableRawBufferPointer) {}
-// expected-expansion@-1:133{{
+public func cbon_struct_const_ne_nonnull_compound_half_shared(_ x: Span<Cell<point>>, _ size: CInt, _ y: UnsafeMutableRawBufferPointer) {}
+// expected-expansion@-1:139{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cbon_struct_const_ne_nonnull_compound_half_shared(_ x: UnsafePointer<point>, _ size: CInt, _ len: CInt, _ y: UnsafeMutableRawPointer?) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int((size * len))|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: x, count: _count0)|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: UnsafeRawPointer(x).assumingMemoryBound(to: Swift::Cell<point>.self), count: _count0)|}}
 //   expected-remark@6{{macro content: |    let _count1 = Int(len)|}}
 //   expected-remark@7{{macro content: |    precondition(_count1 >= 0, "buffer with negative count")|}}
 //   expected-remark@8{{macro content: |    precondition(unsafe y != nil || _count1 == 0, "null buffer with non-zero count")|}}
@@ -2003,49 +2003,49 @@ public func cbon_struct_const_ne_nonnull_compound_half_shared(_ x: Span<point>, 
 // }}
 
 @c @implementation
-public func cbon_struct_const_ne_nonnull_neg(_ x: Span<point>, _ size: CInt) {}
-// expected-expansion@-1:80{{
+public func cbon_struct_const_ne_nonnull_neg(_ x: Span<Cell<point>>, _ size: CInt) {}
+// expected-expansion@-1:86{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cbon_struct_const_ne_nonnull_neg(_ x: UnsafePointer<point>, _ size: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int(-size)|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: x, count: _count0)|}}
+//   expected-remark@5{{macro content: |    let _safeArg0 = unsafe Span(_unsafeStart: UnsafeRawPointer(x).assumingMemoryBound(to: Swift::Cell<point>.self), count: _count0)|}}
 //   expected-remark@6{{macro content: |    cbon_struct_const_ne_nonnull_neg(_safeArg0, size)|}}
 //   expected-remark@7{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cbon_struct_const_ne_nullable(_ x: Span<point>?) {}
-// expected-expansion@-1:64{{
+public func cbon_struct_const_ne_nullable(_ x: Span<Cell<point>>?) {}
+// expected-expansion@-1:70{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cbon_struct_const_ne_nullable(_ x: UnsafePointer<point>?, _ len: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = (unsafe x != nil) ? Int(len) : 0|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "non-null buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0: Span<point>? = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { nil }|}}
+//   expected-remark@5{{macro content: |    let _safeArg0: Span<Swift::Cell<point>>? = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<point>.self), count: _count0) } else { nil }|}}
 //   expected-remark@6{{macro content: |    cbon_struct_const_ne_nullable(_safeArg0)|}}
 //   expected-remark@7{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cbon_struct_const_ne_nullable_compound(_ x: Span<point>?, _ size: CInt, _ len: CInt) {}
-// expected-expansion@-1:100{{
+public func cbon_struct_const_ne_nullable_compound(_ x: Span<Cell<point>>?, _ size: CInt, _ len: CInt) {}
+// expected-expansion@-1:106{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cbon_struct_const_ne_nullable_compound(_ x: UnsafePointer<point>?, _ size: CInt, _ len: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = (unsafe x != nil) ? Int((size * len)) : 0|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "non-null buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0: Span<point>? = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { nil }|}}
+//   expected-remark@5{{macro content: |    let _safeArg0: Span<Swift::Cell<point>>? = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<point>.self), count: _count0) } else { nil }|}}
 //   expected-remark@6{{macro content: |    cbon_struct_const_ne_nullable_compound(_safeArg0, size, len)|}}
 //   expected-remark@7{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cbon_struct_const_ne_nullable_compound_half_shared(_ x: Span<point>?, _ size: CInt, _ y: UnsafeMutableRawBufferPointer) {}
-// expected-expansion@-1:135{{
+public func cbon_struct_const_ne_nullable_compound_half_shared(_ x: Span<Cell<point>>?, _ size: CInt, _ y: UnsafeMutableRawBufferPointer) {}
+// expected-expansion@-1:141{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cbon_struct_const_ne_nullable_compound_half_shared(_ x: UnsafePointer<point>?, _ size: CInt, _ len: CInt, _ y: UnsafeMutableRawPointer?) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = (unsafe x != nil) ? Int((size * len)) : 0|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "non-null buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0: Span<point>? = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { nil }|}}
+//   expected-remark@5{{macro content: |    let _safeArg0: Span<Swift::Cell<point>>? = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<point>.self), count: _count0) } else { nil }|}}
 //   expected-remark@6{{macro content: |    let _count1 = Int(len)|}}
 //   expected-remark@7{{macro content: |    precondition(_count1 >= 0, "buffer with negative count")|}}
 //   expected-remark@8{{macro content: |    precondition(unsafe y != nil || _count1 == 0, "null buffer with non-zero count")|}}
@@ -2055,13 +2055,13 @@ public func cbon_struct_const_ne_nullable_compound_half_shared(_ x: Span<point>?
 // }}
 
 @c @implementation
-public func cbon_struct_const_ne_nullable_neg(_ x: Span<point>?, _ size: CInt) {}
-// expected-expansion@-1:82{{
+public func cbon_struct_const_ne_nullable_neg(_ x: Span<Cell<point>>?, _ size: CInt) {}
+// expected-expansion@-1:88{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cbon_struct_const_ne_nullable_neg(_ x: UnsafePointer<point>?, _ size: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = (unsafe x != nil) ? Int(-size) : 0|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "non-null buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    let _safeArg0: Span<point>? = if unsafe x != nil { unsafe Span(_unsafeStart: x!, count: _count0) } else { nil }|}}
+//   expected-remark@5{{macro content: |    let _safeArg0: Span<Swift::Cell<point>>? = if unsafe x != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(x!).assumingMemoryBound(to: Swift::Cell<point>.self), count: _count0) } else { nil }|}}
 //   expected-remark@6{{macro content: |    cbon_struct_const_ne_nullable_neg(_safeArg0, size)|}}
 //   expected-remark@7{{macro content: |}|}}
 // }}
@@ -2078,7 +2078,7 @@ void cb_int_const(const int *__counted_by(len) x, int len);
 void cb_int_const_nonnull(const int * _Nonnull __counted_by(len) x, int len);
 void cb_int_const_nullable(const int * _Nullable __counted_by(len) x, int len);
 
-// Span variants (__counted_by with __noescape):
+// Span of cells variants (__counted_by with __noescape):
 void cb_int_const_ne(const int *__counted_by(len) __noescape x, int len);
 void cb_int_const_ne_nonnull(const int * _Nonnull __counted_by(len) __noescape x, int len);
 void cb_int_const_ne_nullable(const int * _Nullable __counted_by(len) __noescape x, int len);
@@ -2089,7 +2089,7 @@ void cbon_int_const_nullable(const int * _Nullable __counted_by_or_null(len) x, 
 // expected-warning@+1{{combining '__counted_by_or_null' and '_Nonnull'; did you mean '__counted_by' instead?}}
 void cbon_int_const_nonnull(const int * _Nonnull __counted_by_or_null(len) x, int len);
 
-// Span variants (__counted_by_or_null with __noescape):
+// Span of cells variants (__counted_by_or_null with __noescape):
 void cbon_int_const_ne(const int *__counted_by_or_null(len) __noescape x, int len);
 void cbon_int_const_ne_nullable(const int * _Nullable __counted_by_or_null(len) __noescape x, int len);
 // expected-warning@+1{{combining '__counted_by_or_null' and '_Nonnull'; did you mean '__counted_by' instead?}}

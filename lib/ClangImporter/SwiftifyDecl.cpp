@@ -68,29 +68,6 @@ using namespace importer;
 #define DLOG_SCOPE(x) do {} while(false);
 #endif
 
-namespace SafeFFImpl {
-/// Whether \p ty has a bounds-safety annotation that SafeFFImpl doesn't
-/// transform yet but might in the future.
-static bool
-isCurrentlyUnsupportedBoundsSafetyAnnotatedType(clang::QualType ty) {
-  // `__ended_by`, `__null_terminated`, and `__terminated_by` may be supported
-  // in the future.
-  if (ty->isDynamicRangePointerType() || ty->isValueTerminatedType())
-    return true;
-  // `__single` and `__counted_by` or `__sized_by` on the same pointer convey
-  // conflicting information, so ideally we wouldn't see both
-  // (swiftlang/llvm-project#15548). For now, let `__counted_by` win, which is
-  // the right answer when the `__single` comes from a typedef:
-  //
-  // ```
-  // typedef int *__single IntTy;
-  // int test(IntTy __counted_by(count) ptr, size_t count);
-  // ```
-  return ty->hasAttr(clang::attr::PtrSingle) &&
-         !ty->getAs<clang::CountAttributedType>();
-}
-} // namespace SafeFFImpl
-
 namespace {
 #ifndef NDEBUG
 struct LogIndentTracker {
@@ -1623,6 +1600,8 @@ struct SafeFFImplParamInfo : ClangBoundsInfo {
   /// Referenced purely as another parameter's bound, so dropped from the
   /// forwarding call.
   bool isElidedBoundsParam = false;
+  /// The span has cells for elements.
+  bool hasCellElements = false;
 };
 
 /// The classification of a (possibly optional) pointer type.
@@ -1668,6 +1647,9 @@ struct SafeBufferSpelling {
   /// The pointer is an `OpaquePointer`, which the raw buffer initializers do
   /// not accept directly; it has to be converted to an `UnsafeRawPointer`.
   bool castToRawPointer = false;
+  /// "MutableCell" or "Cell" if the elements are cells of `pointee`, to which
+  /// the pointer has to be rebound.
+  StringRef cellName = {};
 
   /// Select the type for a parameter based on its bounds flags and mutability.
   static SafeBufferSpelling forParam(const SafeFFImplParamInfo &info,
@@ -1678,12 +1660,13 @@ struct SafeBufferSpelling {
     bool raw = info.CAT->isCountInBytes();
 
     // Each (span, raw) combination maps to a distinct type family; within a
-    // family, mutability picks the concrete spelling.
+    // family, mutability picks the concrete spelling. A span of cells is a
+    // `Span` either way, and mutability picks the cell.
     StringRef name;
     if (span && raw)
       name = isMutable ? "MutableRawSpan" : "RawSpan";
     else if (span)
-      name = isMutable ? "MutableSpan" : "Span";
+      name = isMutable && !info.hasCellElements ? "MutableSpan" : "Span";
     else if (raw)
       name = isMutable ? "UnsafeMutableRawBufferPointer"
                        : "UnsafeRawBufferPointer";
@@ -1699,7 +1682,11 @@ struct SafeBufferSpelling {
       unwrapped = object;
     bool isOpaque = raw && unwrapped->getAnyNominal() ==
                                pty->getASTContext().getOpaquePointerDecl();
-    return {name, initLabel, countLabel, raw ? Type() : pointee, isOpaque};
+    StringRef cellName;
+    if (info.hasCellElements)
+      cellName = isMutable ? "MutableCell" : "Cell";
+    return {name,     initLabel, countLabel, raw ? Type() : pointee,
+            isOpaque, cellName};
   }
 
   /// Emit the initializer expression producing the safe value from a pointer
@@ -1709,17 +1696,34 @@ struct SafeBufferSpelling {
                         const llvm::Twine &countExpr) const {
     os << "unsafe " << name << "(" << initLabel << ": ";
     // `UnsafeRawPointer.init?(_: OpaquePointer?)` preserves optionality.
-    if (castToRawPointer)
+    if (castToRawPointer) {
       os << "UnsafeRawPointer(" << ptrExpr << ")";
-    else
+    } else if (!cellName.empty()) {
+      // A cell has the layout of its value.
+      os << "UnsafeRawPointer(" << ptrExpr << ").assumingMemoryBound(to: ";
+      printElementTypeName(os);
+      os << ".self)";
+    } else {
       os << ptrExpr;
+    }
     os << ", " << countLabel << ": " << countExpr << ")";
+  }
+
+  void printElementTypeName(llvm::raw_ostream &os) const {
+    // The module selector keeps a C or C++ type named `Cell` out of the way.
+    if (!cellName.empty())
+      os << "Swift::" << cellName << "<" << pointee << ">";
+    else
+      os << pointee;
   }
 
   void printTypeName(llvm::raw_ostream &os) const {
     os << name;
-    if (pointee)
-      os << "<" << pointee << ">";
+    if (pointee) {
+      os << "<";
+      printElementTypeName(os);
+      os << ">";
+    }
   }
 
   /// The type printTypeName spells, or a null type if the standard library
@@ -1731,7 +1735,15 @@ struct SafeBufferSpelling {
       return Type();
     if (!pointee)
       return nominal->getDeclaredInterfaceType();
-    return NominalType::get(nominal, Type(), {pointee}, ctx);
+    Type element = pointee;
+    if (!cellName.empty()) {
+      auto *cell =
+          dyn_cast_or_null<NominalTypeDecl>(getKnownSingleDecl(ctx, cellName));
+      if (!cell)
+        return Type();
+      element = NominalType::get(cell, Type(), {pointee}, ctx);
+    }
+    return NominalType::get(nominal, Type(), {element}, ctx);
   }
 
   /// Whether the type is `MutableSpan` or `MutableRawSpan`, which a parameter
@@ -1872,12 +1884,9 @@ bool deriveParamInfo(ClangImporter::Implementation &Impl,
   ASSERT(importedAFD->getParameters()->size() == clangFD->getNumParams() &&
          "imported and clang parameter lists should agree");
   // A safe result isn't supported yet (#95186). Reject a `__counted_by` or
-  // `__sized_by` result, or one with an annotation that isn't supported yet,
-  // even if _SwiftifyImport keeps it unsafe: if it's made safe later, the
-  // signature changes, which would be a source break.
+  // `__sized_by` result.
   clang::QualType resultType = clangFD->getReturnType();
-  if (resultType->getAs<clang::CountAttributedType>() ||
-      SafeFFImpl::isCurrentlyUnsupportedBoundsSafetyAnnotatedType(resultType)) {
+  if (resultType->getAs<clang::CountAttributedType>()) {
     DLOG("Annotated result\n");
     return false;
   }
@@ -1895,22 +1904,7 @@ bool deriveParamInfo(ClangImporter::Implementation &Impl,
   }
   SwiftCountExprEmitter SCEE(Impl, importedAFD);
   for (const clang::ParmVarDecl *clangParam : clangFD->parameters()) {
-    // SafeFFCall doesn't generate an overload when a parameter is annotated
-    // with `__lifetimebound` (outside its legacy `SafeInteropWrappers` mode),
-    // because `__lifetimebound` doesn't guarantee that the parameter doesn't
-    // also escape some other way. Replicate that rule for now, so that
-    // decoupling SafeFFImpl from SafeFFCall doesn't change the behavior.
-    //
-    // TODO: Consider lifting this restriction for SafeFFImpl (#95776).
-    if (clangParam->hasAttr<clang::LifetimeBoundAttr>()) {
-      DLOG("Lifetimebound parameter\n");
-      return false;
-    }
-    if (SafeFFImpl::isCurrentlyUnsupportedBoundsSafetyAnnotatedType(
-            clangParam->getType())) {
-      DLOG("Currently unsupported bounds-safety annotation\n");
-      return false;
-    }
+    clang::QualType paramType = clangParam->getType();
     SafeFFImplParamInfo info{ClangBoundsInfo::forParam(clangParam)};
     if (!info.CAT) {
       infos.push_back(info);
@@ -1932,6 +1926,17 @@ bool deriveParamInfo(ClangImporter::Implementation &Impl,
     if (!SCEE.computeSwiftCountExpr(info.CAT->getCountExpr())) {
       DLOG("Count expression cannot be represented in Swift\n");
       return false;
+    }
+
+    // A C or C++ caller may alias a pointer that is not `restrict`, which
+    // `[Mutable]Span` rules out, so its span has cells for elements.
+    if (info.nonescaping && !paramType.isRestrictQualified()) {
+      // FIXME: Support a byte count, for which there is no span of cells.
+      if (info.CAT->isCountInBytes()) {
+        DLOG("Byte count that may be aliased\n");
+        return false;
+      }
+      info.hasCellElements = true;
     }
 
     infos.push_back(info);

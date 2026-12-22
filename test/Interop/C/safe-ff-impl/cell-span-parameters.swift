@@ -6,8 +6,9 @@
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t
 
-// The safe wrapper may take Span<[Mutable]Cell<T>> parameters with SafeInteropCellSpanParameters,
-// which `@_AddSafeFFImplPeer` does not support yet.
+// `@_AddSafeFFImplPeer` is not supported together with
+// SafeInteropCellSpanParameters yet, with which the safe wrapper may take
+// Span<[Mutable]Cell<T>> parameters too.
 // RUN: %target-swift-frontend -strict-memory-safety -verify -emit-module -o %t -plugin-path %swift-plugin-dir \
 // RUN:   -Xcc -Wno-nullability-completeness %t/test.swift -import-bridging-header %t/test.h \
 // RUN:   -enable-experimental-feature SafeForeignFunctionImpl \

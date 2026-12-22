@@ -74,8 +74,10 @@ public func compound(_ p: UnsafeRawPointer, _ size: CInt, _ len: CInt) {}
 #define __sized_by(x) __attribute__((__sized_by__(x)))
 #define __noescape __attribute__((noescape))
 
-void unsafe_impl_first(const void * _Nonnull __sized_by(size) __noescape p, int size);
+// `restrict`, without which a `__sized_by` pointer that doesn't escape has no
+// safe type.
+void unsafe_impl_first(const void *__restrict__ _Nonnull __sized_by(size) __noescape p, int size);
 
-void safe_impl_first(const void * _Nonnull __sized_by(size) __noescape p, int size);
+void safe_impl_first(const void *__restrict__ _Nonnull __sized_by(size) __noescape p, int size);
 
-void compound(const void * _Nonnull __sized_by(size * len) __noescape p, int size, int len);
+void compound(const void *__restrict__ _Nonnull __sized_by(size * len) __noescape p, int size, int len);

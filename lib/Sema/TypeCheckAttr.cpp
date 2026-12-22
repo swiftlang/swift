@@ -1836,9 +1836,10 @@ void swift::attachSafeFFImplPeerMacroIfNeeded(Decl *decl) {
           ->getLanguageLinkage() == clang::CXXLanguageLinkage)
     return;
 
-  // The safe wrapper may take Span<[Mutable]Cell<T>> parameters, which the
-  // SafeFFImpl does not support yet.
-  // FIXME: support Cell span parameters.
+  // SafeFFImpl is not supported together with SafeInteropCellSpanParameters
+  // yet, with which the safe wrapper may take Span<[Mutable]Cell<T>>
+  // parameters too.
+  // FIXME: support it.
   if (ctx.LangOpts.hasFeature(Feature::SafeInteropCellSpanParameters)) {
     ctx.Diags.diagnose(AFD->getLoc(),
                        diag::implementation_safe_cell_span_parameters, AFD);
