@@ -1239,6 +1239,7 @@ enum Project {
   DynamicRuntimeModule
   DynamicStringProcessing
   DynamicSynchronization
+  DynamicPlatformExecutors
   DynamicDistributed
   DynamicObservation
   DynamicDispatch
@@ -1251,6 +1252,7 @@ enum Project {
   StaticRuntimeModule
   StaticStringProcessing
   StaticSynchronization
+  StaticPlatformExecutors
   StaticDistributed
   StaticObservation
   StaticDifferentiation
@@ -4663,6 +4665,7 @@ function Repair-WindowsSDKAssemblyManifests([Hashtable] $Platform, [string] $Run
 $SDKSupplementalRuntimes = @(
   "StringProcessing",
   "Synchronization",
+  "PlatformExecutors",
   "Distributed",
   "Observation",
   "Differentiation",
@@ -4830,6 +4833,37 @@ function Build-SDK([Hashtable] $Platform, [Hashtable] $Context) {
             # FIXME(compnerd) this currently causes a build failure on Windows, but
             # this should be enabled when building the dynamic runtime.
             SwiftSynchronization_ENABLE_LIBRARY_EVOLUTION = "NO";
+          })
+      }
+    }
+
+    # `_SwiftPlatformExecutors` is built from the swift-platform-executors checkout
+    # when it supports building without external dependencies, matching
+    # `CMakeLists.txt` and `Runtimes/Resync.cmake`.
+    if ($SupplementalRuntimes -contains "PlatformExecutors" -and
+        (Test-Path "$SourceCache\swift-platform-executors\Sources\PlatformExecutors\Internal\UniqueArray.swift")) {
+      Record-OperationTime $Platform "Build-${Variant}PlatformExecutors" {
+        Build-CMakeProject `
+          -Src $SourceCache\swift\Runtimes\Supplemental\PlatformExecutors `
+          -Bin (Get-ProjectBinaryCache $Platform ([Project]"${Variant}PlatformExecutors")) `
+          -InstallTo "$SDKRoot\usr" `
+          -Platform $Platform `
+          -CCompiler $Compilers.GNUC `
+          -SwiftCompiler $Compilers.Swift `
+          -SwiftSDK $null `
+          -Defines ($SDKInstallDefines + @{
+            BUILD_SHARED_LIBS = $BUILD_SHARED_LIBS;
+            CMAKE_STATIC_LIBRARY_PREFIX_Swift = "lib";
+            SWIFT_ASSEMBLY_VERSION = "$ProductVersion";
+            SWIFT_PUBLIC_KEY_TOKEN = "$WindowsSxSAssemblyPublicKeyToken";
+
+            SwiftCore_DIR            = "$RuntimeBinaryCache\cmake\SwiftCore";
+            SwiftOverlay_DIR         = "$OverlayBinaryCache\cmake\SwiftOverlay";
+            SwiftSynchronization_DIR = "$(Get-ProjectBinaryCache $Platform ([Project]"${Variant}Synchronization"))\cmake\SwiftSynchronization";
+
+            # FIXME(compnerd) this currently causes a build failure on Windows, but
+            # this should be enabled when building the dynamic runtime.
+            SwiftPlatformExecutors_ENABLE_LIBRARY_EVOLUTION = "NO";
           })
       }
     }
