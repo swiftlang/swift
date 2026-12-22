@@ -106,6 +106,7 @@
 // CHECK-NEXT:    var val: CInt
 // CHECK-NEXT:    func Get_X() -> CInt
 // CHECK-NEXT:    mutating func Set_X(_ v: CInt)
+// CHECK-NEXT:    var x: CInt
 // CHECK-NEXT: }
 
 // CHECK:      struct IntGetterSetterSnakeCase {
@@ -297,4 +298,13 @@
 // CHECK-NEXT:    func get_x_() -> CInt
 // CHECK-NEXT:    mutating func set_x_(_ v: CInt)
 // CHECK-NEXT:    var x: CInt
+// CHECK-NEXT: }
+
+// CHECK:      struct SnakeCaseMixed {
+// CHECK-NEXT:    init(value: CInt)
+// CHECK-NEXT:    init()
+// CHECK-NEXT:    var value: CInt
+// CHECK-NEXT:    func Get_URL_Value() -> CInt
+// CHECK-NEXT:    mutating func Set_URL_Value(_ v: CInt)
+// CHECK-NEXT:    var urlValue: CInt
 // CHECK-NEXT: }

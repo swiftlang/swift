@@ -71,7 +71,6 @@ struct IntGetterSetter {
   void setX(int v) SWIFT_COMPUTED_PROPERTY { val = v; }
 };
 
-// this should be handled as snake case. See: rdar://89453010
 struct IntGetterSetterSnakeCaseUpper {
   int val;
   int Get_X() const SWIFT_COMPUTED_PROPERTY { return val; }
@@ -216,6 +215,12 @@ struct SnakeCaseTrailing {
   int value = 42;
   int get_x_() const SWIFT_COMPUTED_PROPERTY { return value; };
   void set_x_(int v) SWIFT_COMPUTED_PROPERTY { value = v; } ;
+};
+
+struct SnakeCaseMixed {
+  int value = 42;
+  int Get_URL_Value() const SWIFT_COMPUTED_PROPERTY { return value; }
+  void Set_URL_Value(int v) SWIFT_COMPUTED_PROPERTY { value = v; }
 };
 
 #endif // SWIFT_COMPUTED_PROPERTIES_FROM_GETTERS_SETTERS_NAMING_H

@@ -2124,22 +2124,6 @@ FuncDecl *ClangImporter::Implementation::lookupAndImportOperatorBool(
 namespace {
 using CxxAccessor = ClangImporter::Implementation::ClangRecordInfo::CxxAccessor;
 
-/// The case convention of a C++ method name.
-enum class CxxNameKind { Unknown, Snake, Lower, Camel, Title };
-
-static CxxNameKind classifyCxxNameKind(StringRef name) {
-  if (name.empty())
-    return CxxNameKind::Unknown;
-
-  bool hasUpper =
-      llvm::any_of(name, [](unsigned char ch) { return std::isupper(ch); });
-  if (name.contains('_'))
-    return hasUpper ? CxxNameKind::Unknown : CxxNameKind::Snake;
-  if (!hasUpper)
-    return CxxNameKind::Lower;
-  return std::islower(name.front()) ? CxxNameKind::Camel : CxxNameKind::Title;
-}
-
 enum class CxxAccessorKind { None, Getter, Setter };
 
 /// Whether \p method is a getter or setter, judging by its name and signature.
@@ -2156,11 +2140,6 @@ static CxxAccessorKind classifyCxxAccessor(const clang::CXXMethodDecl *method) {
   if (llvm::StringSwitch<bool>(name)
           .CasesLower({"getter", "setter", "get", "set"}, true)
           .Default(false))
-    return CxxAccessorKind::None;
-
-  // FIXME: Names that mix snake case and upper case, e.g., Get_X(),
-  //        should be handled as snake case
-  if (classifyCxxNameKind(name) == CxxNameKind::Unknown)
     return CxxAccessorKind::None;
 
   if (name.starts_with_insensitive("set")) {
@@ -2190,59 +2169,51 @@ static CxxAccessorKind classifyCxxAccessor(const clang::CXXMethodDecl *method) {
   return CxxAccessorKind::None;
 }
 
-/// The name of the computed property for the getter or setter \p methodName,
-/// e.g., "fooBar" for getFooBar() or get_foo_bar(). Empty if no name is left
-/// after the "get" or "set" prefix.
-static std::string getCxxComputedPropertyName(StringRef methodName) {
-  auto nameKind = classifyCxxNameKind(methodName);
-  std::string output = methodName.drop_front(3).str();
-  if (output.empty() || nameKind == CxxNameKind::Lower)
-    return output;
+/// Lowercase the leading word of \p name, including a leading acronym, e.g.,
+/// "fooBar" for "FooBar", "url" for "URL", and "utf8Str" for "UTF8Str".
+static void lowercaseLeadingWord(std::string &name) {
+  name.front() = std::tolower(name.front());
 
-  // The first character is always lowercase.
-  output.front() = std::tolower(output.front());
-
-  if (nameKind == CxxNameKind::Snake) {
-    for (std::size_t i = 0; i < output.size(); i++) {
-      size_t next = i + 1;
-      if (output[i] == '_') {
-        // If the first or last element is an underscore, remove it.
-        if (i == 0 || next == output.size()) {
-          output.erase(i, 1);
-        } else if (next < output.size()) {
-          // If the current element is an underscore, capitalize the element
-          // next to it, and remove the extra element.
-          output[i] = std::toupper(output[next]);
-          output.erase(next, 1);
-        }
-      }
-    }
-    return output;
-  }
-
-  // We already lowercased the first element, so start at one. Look at the
-  // current element and the next one. To handle cases like UTF8String, start
-  // making all the uppercase characters lower, until we see an upper case
-  // character followed by a lower case character (i.e., "St").
-  for (size_t i = 1; i < output.size(); i++) {
+  // Look at the current element and the next one. To handle cases like
+  // UTF8String, start making all the uppercase characters lower, until we see
+  // an upper case character followed by a lower case character (i.e., "St").
+  for (size_t i = 1; i < name.size(); i++) {
     size_t next = i + 1;
 
     // If we see two upper case characters (or an upper case character and a
     // number) make the current character lower case.
-    if (std::isupper(output[i]) &&
-        (std::isupper(output[next]) || std::isdigit(output[next]))) {
-      output[i] = std::tolower(output[i]);
+    if (std::isupper(name[i]) &&
+        (std::isupper(name[next]) || std::isdigit(name[next]))) {
+      name[i] = std::tolower(name[i]);
       // If we found an upper case character followed by a lower case
       // character, we went far enough. We're done.
-    } else if (std::isupper(output[i]) && std::islower(output[next])) {
+    } else if (std::isupper(name[i]) && std::islower(name[next])) {
       break;
       // If we got to the end of the string, we're done.
-    } else if (std::isupper(output[i]) && next + 1 > output.size()) {
-      output[i] = std::tolower(output[i]);
+    } else if (std::isupper(name[i]) && next + 1 > name.size()) {
+      name[i] = std::tolower(name[i]);
       break;
     }
   }
+}
 
+/// The name of the computed property for the getter or setter \p methodName,
+/// e.g., "fooBar" for getFooBar(), get_foo_bar(), or Get_Foo_Bar(). Empty if no
+/// name is left after the "get" or "set" prefix.
+static std::string getCxxComputedPropertyName(StringRef methodName) {
+  // Words separated by underscores are joined in camel case.
+  SmallVector<StringRef, 4> words;
+  methodName.drop_front(3).split(words, '_', /*MaxSplit=*/-1,
+                                 /*KeepEmpty=*/false);
+  if (words.empty())
+    return "";
+
+  std::string output = words.front().str();
+  lowercaseLeadingWord(output);
+  for (auto word : llvm::drop_begin(words)) {
+    output += static_cast<char>(std::toupper(word.front()));
+    output += word.drop_front();
+  }
   return output;
 }
 

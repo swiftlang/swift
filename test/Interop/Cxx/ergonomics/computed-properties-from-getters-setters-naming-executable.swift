@@ -93,4 +93,11 @@ NamingTestSuite.test("SnakeCaseUTF8Str") {
     expectEqual(object.utf8String, 32)
 }
 
+NamingTestSuite.test("SnakeCaseMixed") {
+    var object = SnakeCaseMixed()
+    expectEqual(object.urlValue, 42)
+    object.urlValue = 32
+    expectEqual(object.urlValue, 32)
+}
+
 runAllTests()
