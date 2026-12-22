@@ -719,6 +719,56 @@ bb3:
   return %999
 }
 
+sil [ossa] @closureWithIndirectArgs : $@convention(thin) (@in_guaranteed Builtin.Int64, @guaranteed Klass) -> @out Builtin.Int64
+
+// The convert_function only changes the representation of the function type (substituted vs.
+// unsubstituted). Therefore the partial_apply can be combined with the apply.
+// CHECK-LABEL: sil [ossa] @applied_converted_partial_apply :
+// CHECK:         [[F:%.*]] = function_ref @closureWithIndirectArgs
+// CHECK:         apply [[F]](%{{[0-9]+}}, %{{[0-9]+}}, %{{[0-9]+}}) : $@convention(thin) (@in_guaranteed Builtin.Int64, @guaranteed Klass) -> @out Builtin.Int64
+// CHECK:       } // end sil function 'applied_converted_partial_apply'
+sil [ossa] @applied_converted_partial_apply : $@convention(thin) (@owned Klass, @in_guaranteed Builtin.Int64) -> Builtin.Int64 {
+bb0(%0 : @owned $Klass, %1 : $*Builtin.Int64):
+  %fn = function_ref @closureWithIndirectArgs : $@convention(thin) (@in_guaranteed Builtin.Int64, @guaranteed Klass) -> @out Builtin.Int64
+  %pa = partial_apply [callee_guaranteed] %fn(%0) : $@convention(thin) (@in_guaranteed Builtin.Int64, @guaranteed Klass) -> @out Builtin.Int64
+  %cf = convert_function %pa : $@callee_guaranteed (@in_guaranteed Builtin.Int64) -> @out Builtin.Int64 to $@callee_guaranteed @substituted <τ_0_0, τ_0_1> (@in_guaranteed τ_0_0) -> @out τ_0_1 for <Builtin.Int64, Builtin.Int64>
+  %b = begin_borrow [lexical] %cf : $@callee_guaranteed @substituted <τ_0_0, τ_0_1> (@in_guaranteed τ_0_0) -> @out τ_0_1 for <Builtin.Int64, Builtin.Int64>
+  %cvt = convert_escape_to_noescape %b : $@callee_guaranteed @substituted <τ_0_0, τ_0_1> (@in_guaranteed τ_0_0) -> @out τ_0_1 for <Builtin.Int64, Builtin.Int64> to $@noescape @callee_guaranteed @substituted <τ_0_0, τ_0_1> (@in_guaranteed τ_0_0) -> @out τ_0_1 for <Builtin.Int64, Builtin.Int64>
+  %out = alloc_stack $Builtin.Int64
+  %call = apply %cvt(%out, %1) : $@noescape @callee_guaranteed @substituted <τ_0_0, τ_0_1> (@in_guaranteed τ_0_0) -> @out τ_0_1 for <Builtin.Int64, Builtin.Int64>
+  destroy_value %cvt : $@noescape @callee_guaranteed @substituted <τ_0_0, τ_0_1> (@in_guaranteed τ_0_0) -> @out τ_0_1 for <Builtin.Int64, Builtin.Int64>
+  %r = load [trivial] %out : $*Builtin.Int64
+  dealloc_stack %out : $*Builtin.Int64
+  end_borrow %b : $@callee_guaranteed @substituted <τ_0_0, τ_0_1> (@in_guaranteed τ_0_0) -> @out τ_0_1 for <Builtin.Int64, Builtin.Int64>
+  destroy_value %cf : $@callee_guaranteed @substituted <τ_0_0, τ_0_1> (@in_guaranteed τ_0_0) -> @out τ_0_1 for <Builtin.Int64, Builtin.Int64>
+  return %r : $Builtin.Int64
+}
+
+class PABase {}
+class PADerived : PABase {}
+
+sil [ossa] @closureReturningDerived : $@convention(thin) (@guaranteed Klass) -> @owned PADerived
+
+// The convert_function changes the result type. The partial_apply cannot be combined with the
+// apply directly, but only after the result is casted.
+// CHECK-LABEL: sil [ossa] @combine_converted_partial_apply_with_result_cast :
+// CHECK:         [[F:%.*]] = function_ref @closureReturningDerived
+// CHECK:         [[A:%.*]] = apply [[F]](%0)
+// CHECK:         [[U:%.*]] = upcast [[A]] : $PADerived to $PABase
+// CHECK:         return [[U]]
+// CHECK:       } // end sil function 'combine_converted_partial_apply_with_result_cast'
+sil [ossa] @combine_converted_partial_apply_with_result_cast : $@convention(thin) (@owned Klass) -> @owned PABase {
+bb0(%0 : @owned $Klass):
+  %fn = function_ref @closureReturningDerived : $@convention(thin) (@guaranteed Klass) -> @owned PADerived
+  %pa = partial_apply [callee_guaranteed] %fn(%0) : $@convention(thin) (@guaranteed Klass) -> @owned PADerived
+  %cf = convert_function %pa : $@callee_guaranteed () -> @owned PADerived to $@callee_guaranteed () -> @owned PABase
+  %b = begin_borrow [lexical] %cf : $@callee_guaranteed () -> @owned PABase
+  %call = apply %b() : $@callee_guaranteed () -> @owned PABase
+  end_borrow %b : $@callee_guaranteed () -> @owned PABase
+  destroy_value %cf : $@callee_guaranteed () -> @owned PABase
+  return %call : $PABase
+}
+
 // CHECK-LABEL: sil shared [ossa] @appliedEscapeToNoEscapeNonTrivial : $@convention(thin) (@owned Klass) -> () {
 // CHECK: [[F:%.*]] = function_ref @indirectClosure_non_trivial : $@convention(thin) (@in Klass) -> @out Klass
 // CHECK: apply [[F]](%{{.*}}, %{{.*}}) : $@convention(thin) (@in Klass) -> @out Klass
@@ -1276,15 +1326,18 @@ struct NoncopyableCapture : ~Copyable {
 
 sil @noncopyableAddressThunk : $@convention(thin) (Int, @in NoncopyableCapture) -> @out Int
 
-// The new apply would consume the closure while the convert_function still
-// consumes it for the destroy_value.
+// The convert_function only changes the representation of the function type,
+// so the apply is combined with the consumed closure. The closure is deleted
+// and its destroy on the dead-end path is replaced by a destroy of the capture.
 //
 // CHECK-LABEL: sil [ossa] @test_convert_function_with_other_uses :
-// CHECK:         [[PA:%.*]] = partial_apply [called_once]
-// CHECK:         [[CONVERTED:%.*]] = convert_function [[PA]]
-// CHECK:         [[NOESCAPE:%.*]] = convert_escape_to_noescape [[CONVERTED]]
-// CHECK:         destroy_value [dead_end] [[NOESCAPE]]
-// CHECK:         apply [[NOESCAPE]]
+// CHECK:         [[F:%.*]] = function_ref @exactlyOnceThunk
+// CHECK-NOT:     partial_apply
+// CHECK:       bb1:
+// CHECK-NEXT:    destroy_value [dead_end] %1
+// CHECK-NEXT:    unreachable
+// CHECK:       bb2:
+// CHECK-NEXT:    apply [[F]](%0, %2, %1)
 // CHECK:       } // end sil function 'test_convert_function_with_other_uses'
 sil [ossa] @test_convert_function_with_other_uses : $@convention(thin) (@owned @noescape @once @callee_owned (Int) -> Int, Int, Builtin.Int1) -> @out Int {
 bb0(%0 : $*Int, %1 : @owned $@noescape @once @callee_owned (Int) -> Int, %2 : $Int, %3 : $Builtin.Int1):
@@ -1305,11 +1358,13 @@ bb2:
 }
 
 // CHECK-LABEL: sil [ossa] @test_at_most_once_convert_function_with_other_uses :
-// CHECK:         [[PA:%.*]] = partial_apply [called_at_most_once]
-// CHECK:         [[CONVERTED:%.*]] = convert_function [[PA]]
-// CHECK:         [[NOESCAPE:%.*]] = convert_escape_to_noescape [[CONVERTED]]
-// CHECK:         destroy_value [dead_end] [[NOESCAPE]]
-// CHECK:         apply [[NOESCAPE]]
+// CHECK:         [[F:%.*]] = function_ref @atMostOnceThunk
+// CHECK-NOT:     partial_apply
+// CHECK:       bb1:
+// CHECK-NEXT:    destroy_value [dead_end] %1
+// CHECK-NEXT:    unreachable
+// CHECK:       bb2:
+// CHECK-NEXT:    apply [[F]](%0, %2, %1)
 // CHECK:       } // end sil function 'test_at_most_once_convert_function_with_other_uses'
 sil [ossa] @test_at_most_once_convert_function_with_other_uses : $@convention(thin) (@owned @noescape @callable(once) @callee_owned (Int) -> Int, Int, Builtin.Int1) -> @out Int {
 bb0(%0 : $*Int, %1 : @owned $@noescape @callable(once) @callee_owned (Int) -> Int, %2 : $Int, %3 : $Builtin.Int1):
@@ -1407,15 +1462,19 @@ bb0(%0 : $*Int, %1 : $*NoncopyableCapture, %2 : $Int, %3 : @guaranteed $Builtin.
   return %10 : $()
 }
 
-// The closure is noncopyable, so the conversions after it still consume the
-// closure, which the new apply would also consume.
+// The closure is noncopyable, but it's consumed by the call and only converted
+// by a convert_function which doesn't change the lowered function type. So the
+// apply is combined and the closure is deleted, which moves the capture into
+// the new apply instead of copying it.
 //
 // CHECK-LABEL: sil [ossa] @test_converted_noncopyable_owned_callee :
-// CHECK:         [[PA:%.*]] = partial_apply [called_at_most_once] %{{[0-9]+}}(%1)
-// CHECK:         [[CONVERTED:%.*]] = convert_function [[PA]]
-// CHECK:         [[NOESCAPE:%.*]] = convert_escape_to_noescape [[CONVERTED]]
-// CHECK:         destroy_value [dead_end] [[NOESCAPE]]
-// CHECK:         apply [[NOESCAPE]]
+// CHECK:         [[F:%.*]] = function_ref @plainThunk
+// CHECK-NOT:     partial_apply
+// CHECK:       bb1:
+// CHECK-NEXT:    destroy_value [dead_end] %1
+// CHECK-NEXT:    unreachable
+// CHECK:       bb2:
+// CHECK-NEXT:    apply [[F]](%0, %2, %1)
 // CHECK:       } // end sil function 'test_converted_noncopyable_owned_callee'
 sil [ossa] @test_converted_noncopyable_owned_callee : $@convention(thin) (@owned Builtin.NativeObject, Int, Builtin.Int1) -> @out Int {
 bb0(%0 : $*Int, %1 : @owned $Builtin.NativeObject, %2 : $Int, %3 : $Builtin.Int1):

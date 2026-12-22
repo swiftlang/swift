@@ -896,9 +896,11 @@ static bool useHasTransitiveOwnership(const SILInstruction *inst) {
   if (isa<MarkDependenceInst>(inst))
     return true;
 
-  // convert_function forwards the function value with another function type.
-  if (isa<ConvertFunctionInst>(inst))
-    return true;
+  // A convert_function only changes the function type. Bypassing a
+  // withoutActuallyEscaping conversion would lose the guarantee that the
+  // closure does not escape.
+  if (auto *cfi = dyn_cast<ConvertFunctionInst>(inst))
+    return !cfi->withoutActuallyEscaping();
 
   // Look through copy_value, begin_borrow, move_value. They are inert for our
   // purposes, but we need to look through it.
