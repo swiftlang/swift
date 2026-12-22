@@ -21,3 +21,4 @@ public func testit(_ x: Base?) -> Derived? {
     return i as? Derived
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil %s > /dev/null

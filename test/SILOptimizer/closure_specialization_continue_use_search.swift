@@ -65,3 +65,4 @@ func applyAndVisit(_ value: Float, _ transform: (Float) -> Float, _ visitor: any
 public func updateVisited(_ value: Float, _ factor: Float, _ visitor: any Visitor) -> Float {
   applyAndVisit(value, { $0 * factor }, visitor)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -sil-verify-all -module-name CS %s > /dev/null

@@ -335,3 +335,4 @@ bb0:
   %r = tuple ()
   return %r
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -lower-hop-to-actor > /dev/null

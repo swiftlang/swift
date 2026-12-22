@@ -43,3 +43,4 @@ bb0(%0 : $*C):
   %17 = tuple ()
   return %17
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -onone-simplification -simplify-instruction=end_cow_mutation_addr -enable-experimental-feature Lifetimes > /dev/null

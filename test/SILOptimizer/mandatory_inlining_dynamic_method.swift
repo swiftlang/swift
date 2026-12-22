@@ -11,3 +11,4 @@ func callsA() {
   let x = (2 as NSNumber) as AnyObject
   a(x.isEqual(2))
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -sil-verify-all -emit-sil %s -o /dev/null -verify

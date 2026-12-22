@@ -13,3 +13,4 @@ public func caller() -> Class<any P> {
   // CHECK: return
   return Class<any P>()
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil %s -O > /dev/null

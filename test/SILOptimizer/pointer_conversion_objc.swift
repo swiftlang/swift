@@ -54,3 +54,4 @@ public func testOptionalArray() {
   // CHECK-NEXT: br [[CALL_BRANCH]]([[NO_POINTER]] : $Optional<UnsafeRawPointer>, [[NO_OWNER]] : $Optional<AnyObject>)
 
 } // CHECK-LABEL: end sil function '$s18pointer_conversion17testOptionalArrayyyF'
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name pointer_conversion -Xllvm -sil-print-types -emit-sil -O %s > /dev/null

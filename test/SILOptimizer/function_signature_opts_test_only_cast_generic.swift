@@ -29,3 +29,4 @@ public func check<E>(_ x: borrowing any P & ~Copyable, _ t: E.Type) -> Bool {
 public func checkArray<E>(_ x: borrowing any P & ~Copyable, _ t: E.Type) -> Bool {
   run(x, { $0 is [E] })
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -parse-as-library -module-name Lib -target %target-future-triple %s > /dev/null

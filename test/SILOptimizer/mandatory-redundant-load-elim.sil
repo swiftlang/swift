@@ -2021,3 +2021,4 @@ bb0(%0 : $*Builtin.Int32, %1 : $Builtin.Int32):
   %3 = load [trivial] %0
   return %3
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all -mandatory-redundant-load-elimination %s > /dev/null

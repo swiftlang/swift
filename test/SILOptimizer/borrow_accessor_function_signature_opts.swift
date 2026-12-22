@@ -39,3 +39,4 @@ func use(_ k: Klass) {}
 public func callSubscript(_ c: Container) {
   use(c[27])
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil -sil-verify-all -module-name test %s > /dev/null

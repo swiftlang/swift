@@ -24,3 +24,4 @@ bb0:
   return %l2 : $Int32
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -stack-promotion -sil-opt-profile-repeat=10 %s -o /dev/null > /dev/null

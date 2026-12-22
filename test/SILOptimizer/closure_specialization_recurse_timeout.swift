@@ -24,3 +24,4 @@ let result4 = genericChain(
   toT: { Int($0) ?? 0 }
 )
 print("genericChain result: \(result4)")
+// RUN: %{python} %S/../Inputs/timeout.py 20 %target-swift-frontend -enable-sil-opaque-values -O %s -emit-sil

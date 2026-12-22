@@ -118,3 +118,4 @@ func varThenUse_fixed(_ c: consuming C) {
   useC(y)
   useC(c)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -enable-lifetime-resolution -verify %s

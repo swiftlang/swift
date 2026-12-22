@@ -47,3 +47,4 @@ bb2:
 bb3:
   return %a : $Mantissa
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -loop-invariant-code-motion > /dev/null

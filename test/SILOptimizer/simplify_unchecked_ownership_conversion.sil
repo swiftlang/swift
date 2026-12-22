@@ -157,3 +157,4 @@ bb0(%0 : @owned $C):
   return %r
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -simplification -simplify-instruction=unchecked_ownership_conversion > /dev/null

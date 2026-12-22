@@ -67,3 +67,4 @@ bb2(%12 : @owned $any Error):
   destroy_value %4
   throw %12
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all -closure-specialization %s > /dev/null

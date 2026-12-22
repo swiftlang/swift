@@ -103,3 +103,4 @@ struct StructWithMutatingMethod {
 // CHECK: }
 
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-sil > /dev/null

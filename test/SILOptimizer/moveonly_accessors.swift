@@ -22,3 +22,4 @@ struct Example {
     p.count
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -sil-verify-all -verify -emit-sil %s

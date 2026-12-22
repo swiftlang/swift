@@ -38,3 +38,4 @@ func executeVoid(closure: () -> Void) {
 public func compareVoid(reference: Object, count: Int) {
   executeVoid { reference.count = count }
 }
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values -primary-file %s -O -module-name=test > /dev/null

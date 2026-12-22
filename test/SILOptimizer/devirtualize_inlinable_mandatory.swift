@@ -11,3 +11,4 @@ public class C {
 @inlinable public func g(_ x: C) {
   x.f()
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -whole-module-optimization -Xllvm -sil-print-types -emit-sil > /dev/null

@@ -29,3 +29,4 @@ public func specializedCaller(_ array: inout Array<Int>) {
   mutable_span_double(&mut)
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil %s -target %target-swift-6.2-abi-triple > /dev/null

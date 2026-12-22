@@ -49,3 +49,4 @@ public func test_address_escaping_function_single_block() -> UnsafePointer<Int> 
   return p
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -sil-verify-all -emit-sil -parse-as-library %s

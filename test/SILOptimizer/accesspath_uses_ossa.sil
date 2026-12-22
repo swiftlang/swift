@@ -1115,3 +1115,4 @@ bb0(%0 : $*AccessorResultOuter, %1 : $Int64):
   store %1 to [trivial] %7
   return %5
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -disable-swift-verification -access-storage-dump -enable-access-storage-dump-uses -enable-sil-verify-all -o /dev/null > /dev/null

@@ -150,3 +150,5 @@ public func testExhaustiveInlinable(_ e: Exhaustive) {
   // Ok, @unknown suppresses "default will never be executed"
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -enable-library-evolution -primary-file %s -o /dev/null -verify
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil -enable-library-evolution -primary-file %s -o /dev/null -verify

@@ -10,3 +10,4 @@
   return mutally(x); // expected-error {{inlining '@inline(always)' functions forms circular loop}} expected-note 1 {{while inlining here}}
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -enable-experimental-feature InlineAlways -sil-verify-all -emit-sil %s -o /dev/null -verify

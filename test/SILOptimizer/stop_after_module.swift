@@ -21,3 +21,6 @@ public func caller() {
 
 // NOTSKIPPING: *** SIL function after {{.*}}, stage MidLevel,Function, pass {{.*}}: PerfInliner (inline)
 // SKIPPING-NOT: *** SIL function after {{.*}}, stage MidLevel,Function, pass {{.*}}: PerfInliner (inline)
+// RUN: %target-swift-frontend -enable-sil-opaque-values -c -o /dev/null -O -Xllvm -sil-print-after=inline %s > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -o /dev/null -O -Xllvm -sil-print-after=inline %s > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-module -o /dev/null -O -Xllvm -sil-print-after=inline %s > /dev/null

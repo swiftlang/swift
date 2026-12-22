@@ -209,3 +209,4 @@ public func dictionaryToPointer(dd: Dictionary<Int, Int>) {
   var d = dd
   takeDictionaryPointer(&d)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-stdlib -parse-as-library -Xllvm -sil-print-types -emit-sil -O %s > /dev/null

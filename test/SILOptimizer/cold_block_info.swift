@@ -221,3 +221,4 @@ public func nestedTreesOfThrowing(_ i: Int, _ j: Int, _ k: Int, _ l: Int) throws
     throw MyError.err
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name main -emit-sil -o %t/output.sil %s -O -enable-noreturn-prediction -enable-throws-prediction -Xllvm --debug-only=cold-block-info 2> %t/debug.txt

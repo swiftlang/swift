@@ -1210,3 +1210,4 @@ bb2(%9 : $any Error):
   dealloc_stack %1 : $*X
   throw %9 : $any Error
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -test-runner -o /dev/null -enable-experimental-feature LifetimeDependence -enable-experimental-feature AddressableTypes > /dev/null

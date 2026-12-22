@@ -69,3 +69,4 @@ func captureUninitialized() {
   let fn: () -> Void // expected-note {{constant defined here}}
   fn = { fn() } // expected-error {{constant 'fn' captured by a closure before being initialized}}
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil %s -o /dev/null -verify

@@ -58,3 +58,4 @@ bb0:
 }
 
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -copy-propagation -enable-lexical-lifetimes=false %s > /dev/null

@@ -6078,3 +6078,6 @@ bb5:
 bb6:
   unreachable
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -sil-print-transform-blocks=false -enable-copy-propagation=requested-passes-only -enable-objc-interop -enforce-exclusivity=none -enable-sil-verify-all %s -sil-combine -wmo > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -sil-print-transform-blocks=false -enable-copy-propagation=requested-passes-only -enable-objc-interop -enforce-exclusivity=none -enable-sil-verify-all %s -sil-combine -generic-specializer > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -sil-print-transform-blocks=false -enable-objc-interop -enforce-exclusivity=none -enable-sil-verify-all %s -sil-combine -enable-copy-propagation -enable-lexical-lifetimes=false > /dev/null

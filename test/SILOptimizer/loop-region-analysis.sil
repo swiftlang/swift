@@ -4687,3 +4687,4 @@ bb10:
 bb11:
   br bb6
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -module-name Swift -loop-region-view-text -o /dev/null > /dev/null

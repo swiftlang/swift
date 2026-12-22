@@ -38,3 +38,4 @@ public class RecursibleDirectoryContentsGenerator {
         current = (path, try fileSystem.getDirectoryContents(path).makeIterator())
     }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Xllvm -sil-print-types -emit-sil %s -Onone -Xllvm -sil-print-after=raw-sil-inst-lowering -Xllvm -sil-print-functions='$s2fs36RecursibleDirectoryContentsGeneratorC4path10fileSystemAcA12AbsolutePathV_AA04FileH0_ptKc33_F988CDD4B32A48D8BEE265DC43B61560Llfc' -Xllvm -sil-print-types -Xllvm -sil-print-debuginfo -o /dev/null -module-name fs > /dev/null

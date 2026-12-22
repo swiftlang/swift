@@ -29,3 +29,4 @@ func testRMW(_ b: Bool) -> (Bool, Bool) {
   return x.logicalOr(true, ordering: .relaxed)
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -disable-availability-checking -emit-sil %s -o /dev/null

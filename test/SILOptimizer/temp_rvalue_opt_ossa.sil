@@ -2322,3 +2322,5 @@ bb2(%error : @owned $any Error):
   dealloc_stack %2 : $*Builtin.Int64
   throw %error : $any Error
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all -enable-experimental-feature Lifetimes %s -temp-rvalue-elimination > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all -enable-experimental-feature Lifetimes %s -mandatory-temp-rvalue-elimination > /dev/null

@@ -918,3 +918,4 @@ bb0(%result : $*T):
   %directResult = end_apply %tag as $(Klass, Klass)
   return %directResult : $(Klass, Klass)
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -sil-thunk-lowering %s > /dev/null

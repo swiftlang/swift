@@ -51,3 +51,4 @@ struct CopyableFoo {
         else { copyableBar(prefix) }
     }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -verify -enable-library-evolution %s

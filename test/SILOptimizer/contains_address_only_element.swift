@@ -31,3 +31,4 @@ public func anyNamed(_ items: [Item]) -> Bool {
 public func allNamed(_ items: [Item]) -> Bool {
   items.allSatisfy { $0.hasName }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil -parse-as-library -module-name test %s > /dev/null

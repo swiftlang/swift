@@ -24,3 +24,4 @@ public func use(_ p: UnsafeMutableRawPointer) {
   var span = unsafe MutableSpan(_unsafeStart: p.assumingMemoryBound(to: UInt8.self), count: 1)
   callClosure { span[0] = $0 }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -O -emit-sil %s > /dev/null

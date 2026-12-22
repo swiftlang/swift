@@ -26,3 +26,4 @@ public struct Box<T> {
 // MODIFY-LABEL: sil {{.*}}@$s1M3BoxV1vxvM :
 // MODIFY-NOT: metatype $@thick Int.Type
 // MODIFY: } // end sil function '$s1M3BoxV1vxvM'
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -parse-as-library -module-name M -enable-experimental-feature ExtendedSpecializedAttribute -O -emit-sil -o %t.sil

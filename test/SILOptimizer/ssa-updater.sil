@@ -913,3 +913,4 @@ bb3:
   %r = tuple ()
   return %r
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -test-runner %s -sil-disable-input-verify > /dev/null

@@ -202,3 +202,6 @@ func closureOverwritten() {
 // - capture list binding can't be consumed
 // - andy's bookmarked test cases
 // - nested closure captures
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -verify %s
+// RUN: %target-swift-frontend -enable-sil-opaque-values -DNONTRIVIAL -emit-sil -verify %s
+// RUN: %target-swift-frontend -enable-sil-opaque-values -DNONTRIVIAL -DREABSTRACT -emit-sil -verify %s

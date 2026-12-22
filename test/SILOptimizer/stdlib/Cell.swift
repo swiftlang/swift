@@ -36,3 +36,4 @@ public struct Cell<T: ~Copyable>: ~Copyable {
     address.deinitialize(count: 1)
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -Xllvm -sil-print-types -emit-sil %s -enable-builtin-module -enable-experimental-feature RawLayout > /dev/null

@@ -87,3 +87,4 @@ public func modifyReplacingIf(_ wrapper: inout ReplacingWrapper<Int>, _ conditio
   wrapper[replacingIf: condition, with: { x }] += 1
 }
 #endif
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -O -Xllvm -sil-print-types -emit-sil -solver-enable-promote-supertypes > /dev/null

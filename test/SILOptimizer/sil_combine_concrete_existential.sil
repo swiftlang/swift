@@ -828,3 +828,4 @@ sil_vtable C {}
 sil_vtable C_PQ {}
 sil_vtable CDefaultStatic {}
 sil_vtable MyObject {}
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-objc-interop -enable-sil-verify-all %s -sil-combine -sil-print-generic-specialization-info > /dev/null

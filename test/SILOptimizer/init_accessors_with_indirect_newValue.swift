@@ -45,3 +45,4 @@ public class Test {
     state = .start
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -primary-file %s -Onone -Xllvm -sil-print-types -emit-sil -enable-library-evolution -Xllvm -sil-print-types -Xllvm -sil-print-after=definite-init -o /dev/null -module-name init_accessors > /dev/null

@@ -199,3 +199,4 @@ public func getInlineArray(from array: UnsafeBufferPointer<Any>) -> InlineArray<
   getValue5(from: array, as: InlineArray<4, AnyObject>.self)
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -O -module-name=test -target %target-swift-6.2-abi-triple -emit-sil > /dev/null

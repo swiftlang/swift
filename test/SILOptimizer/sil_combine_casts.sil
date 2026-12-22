@@ -352,3 +352,4 @@ bb0(%0 : $@thick MyAction.Type):
   dealloc_stack %1 : $*@thick AnyAction.Type
   return %7 : $@thick AnyAction.Type
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-objc-interop -enforce-exclusivity=none -enable-sil-verify-all %s -sil-combine -sil-combine-disable-alloc-stack-opts > /dev/null

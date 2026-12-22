@@ -28,3 +28,4 @@ func test(node: borrowing Node) -> NodeRef {
     return NodeRef(node: node)
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -enable-experimental-feature BuiltinModule -enable-experimental-feature Lifetimes -enable-experimental-feature AddressableTypes -enable-experimental-feature AddressableParameters -verify %s

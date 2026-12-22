@@ -20,3 +20,4 @@ func callit(s: S<CB>) {
   // CHECK: function_ref @$ss3eeeoiySbyXlSg_ABtF : $@convention(thin) (@guaranteed Optional<AnyObject>, @guaranteed Optional<AnyObject>) -> Bool
   s.crash()
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name specialize_anyobject -O -sil-inline-threshold 0 -emit-sil -primary-file %s > /dev/null

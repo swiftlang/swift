@@ -137,3 +137,4 @@ func test6() {
 }
 
 print(test6())
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O %s > /dev/null

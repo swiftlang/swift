@@ -51,3 +51,4 @@ sil_vtable Base {
 sil_vtable Derived {
   #Base.x!yielding_borrow: @Derived_x_yielding_borrow [override]
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -devirtualizer -enable-callee-allocated-coro-abi %s -enable-sil-verify-all -enable-experimental-feature CoroutineAccessors -enable-experimental-feature CoroutineFunctions > /dev/null

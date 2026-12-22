@@ -53,3 +53,5 @@ bb0:
   %len = pack_length $Pack{repeat each T}
   return %len
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -onone-simplification -simplify-instruction=pack_length > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -sil-combine > /dev/null

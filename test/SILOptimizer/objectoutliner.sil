@@ -557,3 +557,4 @@ bb0(%0 : $Builtin.RawPointer):
 }
 
 
+// RUN: %sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -object-outliner > /dev/null

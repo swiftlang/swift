@@ -37,3 +37,4 @@ public func dotprod_caller(_ x: Int) -> Int {
 public func sve2_caller(_ x: Int) -> Int {
     return sve2_callee(x)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil -parse-as-library -enable-experimental-feature TargetAttribute -target arm64-apple-macosx13.0 %s > /dev/null

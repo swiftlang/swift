@@ -50,3 +50,5 @@ sil_vtable C {
   #C.deinit!deallocator: @_TFC28nonatomic_reference_counting1CD  // C.__deallocating_deinit
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil %s -assume-single-threaded > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil %s -O -assume-single-threaded > /dev/null

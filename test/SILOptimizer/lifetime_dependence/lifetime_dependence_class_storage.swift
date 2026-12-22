@@ -349,3 +349,4 @@ func spanThroughNonStrongLink(_ h: NonStrongLink) -> Int {
   let span = h.inner.inline.span
   return span.count
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-sil -o /dev/null -verify -module-name test -target %target-swift-6.2-abi-triple -enable-experimental-feature Lifetimes -Xllvm -sil-print-after=lifetime-dependence-insertion > /dev/null

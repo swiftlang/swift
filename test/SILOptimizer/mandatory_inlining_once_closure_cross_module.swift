@@ -90,3 +90,4 @@ public func escapingConsumedValue(_ x: Int) -> Bool {
   let resource = Resource(x)
   return callEscaping(consume(resource))
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -enable-experimental-feature OnceFunctions -Onone -parse-as-library -I %t -emit-sil -sil-verify-all %t/Client.swift -module-name Client > /dev/null

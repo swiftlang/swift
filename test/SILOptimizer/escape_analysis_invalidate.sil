@@ -111,3 +111,4 @@ bb0(%0 : $*SomeInstance):
 sil_witness_table hidden SomeInstance: SomeProtocol module t {
   method #SomeProtocol.foo: <Self where Self : SomeProtocol> (Self) -> () -> () : @$s26escape_analysis_invalidate12SomeInstanceVAA0A8ProtocolA2aDP3fooyyFTW     // protocol witness for SomeProtocol.foo() in conformance SomeInstance
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types %s -compute-escape-effects -compute-side-effects -temp-rvalue-elimination -enable-sil-verify-all -wmo > /dev/null

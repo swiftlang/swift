@@ -45,3 +45,5 @@ public func addOne(_ dst: ByteVec, _ src: ByteVec) {
     i &+= 1
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -module-name test -emit-sil -primary-file %s > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -module-name test -emit-ir -primary-file %s > /dev/null

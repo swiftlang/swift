@@ -22,3 +22,4 @@ bb3:
   br bb1
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all  -sil-verify-without-invalidation %s -compute-dominance-info

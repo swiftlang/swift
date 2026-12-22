@@ -994,3 +994,4 @@ bb0(%0 : $*Int):
   dealloc_stack %1 : $*Optional<Int>
   return %4 : $Int
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -predictable-memaccess-opts > /dev/null

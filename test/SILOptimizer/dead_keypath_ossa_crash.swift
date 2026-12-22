@@ -103,3 +103,6 @@ extension Root: M {
     }
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-module %t/ResLib.swift -parse-as-library -O -swift-version 6 -enable-library-evolution -module-name ResLib -emit-module-path %t/ResLib.swiftmodule
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-module %t/BoxLib.swift -parse-as-library -O -swift-version 6 -enable-default-cmo -module-name BoxLib -I %t -emit-module-path %t/BoxLib.swiftmodule
+// RUN: %target-swift-frontend -enable-sil-opaque-values -c %t/Main.swift -parse-as-library -O -swift-version 6 -enable-default-cmo -sil-verify-all -I %t -module-name Main -o /dev/null

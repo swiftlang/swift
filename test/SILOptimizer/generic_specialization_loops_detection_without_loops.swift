@@ -147,3 +147,4 @@ public func run_TypeFlood(_ N: Int) {
     flood2(Some0<Some0<Some0<Int>>>())
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil -Xllvm -sil-print-generic-specialization-loops %s > /dev/null

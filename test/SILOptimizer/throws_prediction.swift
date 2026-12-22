@@ -125,3 +125,6 @@ func sequenceOfNormalTrys(_ b1: Bool,
 }
 
 // CHECK-IR: [[PREFER_FALSE]] = !{!"branch_weights", i32 1, i32 2000}
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -target %target-swift-5.1-abi-triple -enable-throws-prediction -sil-verify-all -module-name=test -emit-sil > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -target %target-swift-5.1-abi-triple -enable-throws-prediction -sil-verify-all -module-name=test -emit-irgen > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -target %target-swift-5.1-abi-triple -disable-throws-prediction -sil-verify-all -module-name=test -emit-sil > /dev/null

@@ -271,3 +271,5 @@ public func load_after_extracting_same_operands_loop(_ s: RawSpan, _ offsets: [I
     }
     return r
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-sil -O -disable-availability-checking > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-ir -O -disable-availability-checking > /dev/null

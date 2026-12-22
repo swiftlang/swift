@@ -27,3 +27,4 @@ public func forward<T>(_ x: T, _ body: (T, (Double) -> Double) -> T) -> T {
 public func test(_ x: Double) -> Double {
   forward(x, invoke)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -Xllvm -sil-print-transform-blocks=false -module-name src %s > /dev/null

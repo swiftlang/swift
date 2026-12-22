@@ -19,3 +19,4 @@ extension X {
 }
 public class Base: X {}
 public class Sub: Base {}
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name devirt_witness_method_conformance -O -emit-ir  -primary-file %s > /dev/null

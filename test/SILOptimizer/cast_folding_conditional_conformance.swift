@@ -20,3 +20,4 @@ public func foo<T>(_: T.Type) {
     var x = Y<T>() as! P
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -Xllvm -sil-print-types -emit-sil -O -o - > /dev/null

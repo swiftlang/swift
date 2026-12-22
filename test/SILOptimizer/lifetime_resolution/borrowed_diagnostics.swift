@@ -253,3 +253,4 @@ func readNC(_ n: borrowing NC, _ h: Holder) -> Int { // expected-note {{make 'n'
 func modifyC(_ c: borrowing C, _ h: inout Holder) {
   h[mod: { useC(c) }] = 3 // expected-error {{borrowed 'c' cannot be captured by an escaping closure}}
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -enable-lifetime-resolution -verify %s -o /dev/null

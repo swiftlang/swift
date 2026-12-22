@@ -182,3 +182,4 @@ entry(%0 : $Builtin.Int1):
   %retval = tuple ()
   return %retval : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -test-runner %s > /dev/null

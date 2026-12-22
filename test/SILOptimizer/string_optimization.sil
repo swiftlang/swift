@@ -288,3 +288,4 @@ bb0(%0 : @owned $DefaultStringInterpolation, %1 : $@thin String.Type):
   return %2 : $String
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -parse-serialized-sil -string-optimization -sil-combine > /dev/null

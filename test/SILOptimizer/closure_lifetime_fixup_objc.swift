@@ -167,3 +167,4 @@ func getBlockWithLoop(noEscapeBlock: () -> Void ) -> MyBlock {
   return (Optional<MyBlock>.none)!
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -sil-verify-all -Xllvm -sil-print-types -emit-sil -enable-copy-propagation=false -o - -I %S/Inputs/usr/include > /dev/null

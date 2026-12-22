@@ -521,3 +521,4 @@ bb0(%0 : $*Int64):
   %z = tuple ()
   return %z : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -access-enforcement-dom %s -enable-sil-verify-all > /dev/null

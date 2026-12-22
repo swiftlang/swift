@@ -716,3 +716,4 @@ exit:
   %retval = tuple ()
   return %retval : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -sdk %clang-importer-sdk-path -Xcc -isystem -Xcc %clang-importer-sdk-path/usr/include -enable-sil-verify-all %s -sil-combine -jumpthread-simplify-cfg -I %t > /dev/null

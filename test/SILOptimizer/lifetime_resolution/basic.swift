@@ -47,3 +47,4 @@ struct NC: ~Copyable {
 }
 func use(_ s: Span<Int>) {}
 func test() { let a = NC(1) { $0 += 1 }; use(a.span) }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -enable-lifetime-resolution -sil-verify-all -verify -enable-experimental-feature Lifetimes %s -o /dev/null

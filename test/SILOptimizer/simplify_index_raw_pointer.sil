@@ -115,3 +115,4 @@ bb0(%base : $Builtin.RawPointer):
   %inner = index_raw_pointer %outer, %idx2
   return %inner
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -simplification -simplify-instruction=index_raw_pointer > /dev/null

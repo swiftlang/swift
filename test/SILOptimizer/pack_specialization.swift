@@ -209,3 +209,4 @@ public func scaledParameterPackInlined(_ lhs: consuming AnimatableValues<Double,
     lhs.scale(by: rhs)
     return lhs
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-ir -O -solver-disable-diagnose-valid-salvage > /dev/null

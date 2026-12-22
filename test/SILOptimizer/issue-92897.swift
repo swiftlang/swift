@@ -10,3 +10,4 @@ public func dynamicCast<U>(_ type: Any.Type, to _: U.Type) -> U? { type as? U }
 @inline(never) public func sink(_ t: (any P.Type)?) {}
 
 sink(dynamicCast(S.self, to: (any P.Type).self))
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O %s

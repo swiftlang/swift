@@ -413,3 +413,5 @@ public func span_hoist_dont_eliminate(span: Span<Int>) -> Int {
   return sum
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-sil -O -disable-availability-checking -enable-experimental-feature Lifetimes > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-ir -O -disable-availability-checking -enable-experimental-feature Lifetimes > /dev/null

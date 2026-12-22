@@ -24,3 +24,4 @@ func doit<Success, Failure: Error>(
 
 @_optimize(none)
 func use<T>(_: T) {}
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil %s

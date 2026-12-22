@@ -21,3 +21,5 @@ doSomething2()
 // OPT: sil [noinline] @$ss12doSomething3yyxlF : $@convention(thin) <τ_0_0> (@in_guaranteed τ_0_0) -> (){{$}}
 
 callDoSomething3()
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -I %t -emit-sil > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -I %t -O -emit-sil > /dev/null

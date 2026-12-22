@@ -1440,3 +1440,4 @@ bb0(%0 : @guaranteed $C):
   %r = tuple ()
   return %r
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -compute-escape-effects -stack-promotion -enable-sil-verify-all %s > /dev/null

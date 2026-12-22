@@ -79,3 +79,4 @@ struct Spam: ~Escapable {
     @_lifetime(borrow base)
     init(base: UnsafePointer<Int>, count: Int) {}
 }
+// RUN: not %target-swift-frontend -enable-sil-opaque-values -emit-sil -enable-experimental-feature BuiltinModule -enable-experimental-feature Lifetimes -enable-experimental-feature AddressableTypes %s > /dev/null

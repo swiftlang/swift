@@ -37,3 +37,4 @@ bb0(%0 : @owned $Klass):
   %23 = tuple ()
   return %23 : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all -o - -sil-consume-operator-copyable-addresses-checker -verify %s

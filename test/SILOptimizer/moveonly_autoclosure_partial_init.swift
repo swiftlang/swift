@@ -23,3 +23,4 @@ struct S: ~Copyable {
 
 // print(S(okay: 1).x)
 print(S(bad: 1).x)
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -verify -sil-verify-all -O %s

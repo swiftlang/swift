@@ -21,3 +21,4 @@ public func testit() -> Bool {
   return call_closure(0, 1, closure)
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -O -module-name=test %s -emit-sil > /dev/null

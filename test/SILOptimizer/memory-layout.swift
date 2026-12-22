@@ -34,3 +34,4 @@ public func getStride() -> Int {
   return MemoryLayout<Int32>.stride
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -experimental-performance-annotations %s -O -sil-verify-all -module-name=test -emit-sil > /dev/null

@@ -53,3 +53,4 @@ extension List {
         }
     }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -verify %s -target %target-swift-6.0-abi-triple

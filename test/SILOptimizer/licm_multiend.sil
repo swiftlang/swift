@@ -222,3 +222,4 @@ bbtramp2:
 bbtramp3:
   br bb5
 } // end sil function 'multi_end_licm_loop_exit'
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -loop-invariant-code-motion > /dev/null

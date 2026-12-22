@@ -92,3 +92,4 @@ public func mix4a() -> (Klass, Klass) {
     return (x, Klass()) // expected-remark {{"main.Klass.__allocating_init()" inlined into "main.mix4a()"}}
                         // expected-remark @-1 {{heap allocated ref of type 'Klass'}}
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -enable-copy-propagation=requested-passes-only -emit-sil %s -verify -Osize -o /dev/null -module-name main

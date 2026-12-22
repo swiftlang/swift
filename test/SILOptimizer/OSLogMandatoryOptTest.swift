@@ -622,3 +622,4 @@ func testAnimationSignpost(cond: Bool, x: Int, y: Float) {
   // CHECK: string_literal oslog "animation begins here %ld isAnimation=YES"
   // CHECK: string_literal oslog "animation begins here %ld %f isAnimation=YES"
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -enable-copy-propagation=requested-passes-only -enable-lexical-lifetimes=false -Xllvm -sil-print-types -emit-sil -primary-file %s -Xllvm -sil-print-after=OSLogOptimization -o /dev/null > /dev/null

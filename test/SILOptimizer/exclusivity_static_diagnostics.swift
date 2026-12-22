@@ -672,3 +672,4 @@ struct TestStruct {
     }
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -enforce-exclusivity=checked -swift-version 4 -emit-sil -primary-file %s -o /dev/null -verify

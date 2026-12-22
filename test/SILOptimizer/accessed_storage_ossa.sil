@@ -551,3 +551,4 @@ bb0:
   %3 = tuple ()
   return %3
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -access-storage-dump -enable-sil-verify-all -o /dev/null > /dev/null

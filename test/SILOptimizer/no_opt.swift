@@ -25,3 +25,4 @@ public func foo2() {
   bar(3)
   bar(4)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil -Xllvm -sil-print-transform-blocks=false %s > /dev/null

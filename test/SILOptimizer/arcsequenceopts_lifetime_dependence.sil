@@ -168,3 +168,5 @@ bb0(%0 : $Owner):
   %r = tuple ()
   return %r
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all -enable-loop-arc=0 -arc-sequence-opts -enable-experimental-feature Lifetimes %s > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all -enable-loop-arc=1 -arc-sequence-opts -enable-experimental-feature Lifetimes %s > /dev/null

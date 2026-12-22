@@ -392,3 +392,4 @@ public func entryPoint() {
   let c = ConformerClass()
   repo(c)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -O -wmo -Xllvm -sil-print-types -emit-sil > /dev/null

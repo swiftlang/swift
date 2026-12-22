@@ -31,3 +31,4 @@ bb0:
   return %18 : $MyStruct
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all -inline -I %t %s > /dev/null

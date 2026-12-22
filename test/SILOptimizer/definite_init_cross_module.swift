@@ -280,3 +280,5 @@ class AcceptsInModuleVisibleNoArgsDesignatedInit: InModuleVisibleNoArgsDesignate
     // no error
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-module -emit-module-path=%t/OtherModule.swiftmodule %S/Inputs/definite_init_cross_module/OtherModule.swift
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -verify -I %t %s > /dev/null -enable-objc-interop -disable-objc-attr-requires-foundation-module -import-objc-header %S/Inputs/definite_init_cross_module/BridgingHeader.h

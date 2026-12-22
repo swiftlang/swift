@@ -27,3 +27,4 @@ func variadicFunc<A, B, each C>(_ a: A, _ b: B, _ c: repeat each C) -> (A, B, re
 public func test() -> (Int, String) {
   return variadicFunc(42, "hello")
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil -sil-verify-all %s > /dev/null

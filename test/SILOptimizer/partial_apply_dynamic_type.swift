@@ -27,3 +27,4 @@ public func test_PartialApplyDynamicType() -> Int {
   return result
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-ir  %s

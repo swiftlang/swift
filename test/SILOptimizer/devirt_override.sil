@@ -136,3 +136,4 @@ sil_vtable D {
 sil_vtable E {
   #C.doIt: @_TFC1b1E4doItfS0_FT_T_ [override]
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -inline -devirtualizer > /dev/null

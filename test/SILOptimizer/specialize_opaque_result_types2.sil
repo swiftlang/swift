@@ -46,3 +46,4 @@ bb0(%0 : $*SomeButt):
   %15 = tuple()
   return %15 : $()
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -primary-file %s -enable-library-evolution -O -module-name A %t/A.sib -o - > /dev/null

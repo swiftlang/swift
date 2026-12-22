@@ -132,3 +132,4 @@ bb6(%12 : $Builtin.Int32):
 // CHECK: } // end sil function 'dont_jumpthread_enum_addr'
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -jumpthread-simplify-cfg -common-subexpression-elimination > /dev/null

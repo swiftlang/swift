@@ -1879,3 +1879,4 @@ bb5(%error3 : @owned $any Error):
   dealloc_stack %a : $*Builtin.Int32
   throw %error3 : $any Error
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -parse-serialized-sil -enable-sil-verify-all -sil-partial-specialization -generic-specializer %s > /dev/null

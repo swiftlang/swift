@@ -35,3 +35,4 @@ func test(borrowing foo: borrowing Foo) {
         nibble(x)
     }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -verify %s

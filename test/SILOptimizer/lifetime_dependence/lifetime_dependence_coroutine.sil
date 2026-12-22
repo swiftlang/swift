@@ -97,3 +97,4 @@ bb0:
   return %26
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -early-inline -sil-print-types -enable-experimental-feature Lifetimes > /dev/null

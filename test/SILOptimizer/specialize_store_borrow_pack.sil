@@ -65,3 +65,5 @@ bb0(%0 : @guaranteed $String):
   %7 = tuple ()
   return %7
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all -generic-specializer %s > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all -generic-specializer %s | %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all -simplification -simplify-instruction=alloc_pack > /dev/null

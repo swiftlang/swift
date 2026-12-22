@@ -32,3 +32,4 @@ public func run() {
   }
   test(&p, size: size)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values  %s -Onone -Xllvm -sil-inline-generics=false -emit-sil > /dev/null

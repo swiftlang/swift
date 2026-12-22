@@ -7,3 +7,4 @@ func foo() -> Int {
   return 42
 }
 print(foo())
+// RUN: %target-swift-frontend -enable-sil-opaque-values -experimental-performance-annotations -experimental-skip-non-inlinable-function-bodies-without-types -emit-module %s -o /dev/null

@@ -33,3 +33,4 @@ public func testit(s: S) -> Int {
   return x.s.i
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -module-name=test -emit-sil %s > /dev/null

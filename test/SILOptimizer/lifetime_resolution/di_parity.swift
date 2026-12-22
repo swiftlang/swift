@@ -258,3 +258,4 @@ func escapingInitializedByThrowingCall() throws {
   keep { x }
   x = 1
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -enable-lifetime-resolution -sil-verify-all -verify %s

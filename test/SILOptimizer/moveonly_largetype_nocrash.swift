@@ -161,3 +161,4 @@ func test() {
 
     borrowVal(a)
 }
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values -sil-verify-all -verify %s

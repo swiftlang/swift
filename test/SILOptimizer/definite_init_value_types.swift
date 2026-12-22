@@ -138,3 +138,4 @@ func cond() -> Bool {
   return true
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -enable-copy-propagation=requested-passes-only -enable-lexical-lifetimes=false -Xllvm -sil-print-types -emit-sil %s > /dev/null

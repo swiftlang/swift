@@ -26,3 +26,4 @@ var x2 = Test<Int>()
 x2.recursive(x: 3)
 
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil %s > /dev/null

@@ -81,3 +81,4 @@ public func useLock() {
     // CHECK: destroy_addr [[L]]
     // CHECK: dealloc_stack [[L]]
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -enable-experimental-feature BuiltinModule -enable-experimental-feature RawLayout -Xllvm -sil-print-types -emit-sil %s > /dev/null

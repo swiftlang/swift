@@ -30,3 +30,5 @@ func test(_ flag: Bool) {
   }
   apply(&x) // no error expected
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -verify -Onone %s -o /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -verify -O %s -o /dev/null

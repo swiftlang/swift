@@ -37,3 +37,4 @@ struct Test {
     self.name = name
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -Xllvm -sil-print-types -emit-silgen > /dev/null

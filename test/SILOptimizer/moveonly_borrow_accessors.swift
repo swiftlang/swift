@@ -152,3 +152,4 @@ public struct NCKindWrapper: ~Copyable {
 func inoutSwitchOnBorrowAccessor(_ w: inout NCKindWrapper) {
   if case .b = w.kind { return } // expected-error{{'w.kind' is borrowed and cannot be consumed}} expected-note{{consumed here}}
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -sil-verify-all -verify -emit-sil  %s

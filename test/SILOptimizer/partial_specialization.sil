@@ -152,3 +152,4 @@ bb3:
   %13 = tuple ()
   return %13 : $()
 } // end sil function 'simple_generic_caller4'
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all -generic-specializer -sil-partial-specialization -sil-partial-specialization-with-generic-substitutions  %s > /dev/null

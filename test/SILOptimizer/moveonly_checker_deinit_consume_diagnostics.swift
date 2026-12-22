@@ -98,3 +98,4 @@ struct ConsumesThenMutatesParts: ~Copyable {
     mutate(&i2)  // expected-note{{used here}}
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -enable-experimental-feature MutateAndConsumeInDeinit -verify %s

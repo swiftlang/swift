@@ -90,3 +90,4 @@ extension C {
     p.pointee = self
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -c -target %target-swift-5.1-abi-triple -Xllvm --sil-print-final-ossa-module -O -module-name=main -o /dev/null %s > /dev/null

@@ -19,3 +19,4 @@ public struct Tubb: ~Copyable, ~Escapable {
   var x: AnyObject
   @_lifetime(immortal) init() { fatalError() }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -enable-experimental-feature Lifetimes -enable-experimental-feature AddressableTypes -emit-sil %s > /dev/null

@@ -96,3 +96,4 @@ sil_vtable OpenClass {
 // CHECK-NEXT:  }
 sil_vtable C3 {
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -wmo %s -conformance-check-optimization > /dev/null

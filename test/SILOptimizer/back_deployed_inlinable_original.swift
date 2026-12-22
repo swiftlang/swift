@@ -55,3 +55,5 @@ public func test(_ x: Int) -> Int {
 public func testProperty() -> Int {
   Box().value
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil -parse-as-library -module-name Client -I %t -target %target-cpu-apple-macosx99 %t/Client.swift > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil -parse-as-library -module-name Client -I %t -target %target-cpu-apple-macosx10.15 %t/Client.swift > /dev/null

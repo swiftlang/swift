@@ -215,3 +215,5 @@ public func makeHBox() -> any HasD {
 public func makeBoxNotOptimized() -> any P {
   return Box(t: UInt8(1))
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Onone -wmo -module-name test -I %t -emit-sil %s > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Osize -wmo -module-name test -I %t -emit-sil %s > /dev/null

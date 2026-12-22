@@ -140,3 +140,5 @@ func testit() {
 }
 
 testit()
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-ir  %s > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Osize -emit-ir  %s > /dev/null

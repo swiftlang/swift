@@ -38,3 +38,5 @@ public func alone() -> Int { 1 }
 // NAMES: Start closure group block at stage: Mandatory Diagnostic Passes + Enabling Optimization Passes ({{[0-9]+}} groups)
 // NAMES: Run closure group pass {{.*}}: DiagnoseStaticExclusivity (diagnose-static-exclusivity), Function: $s1D11overlappingyyF
 // NAMES: ms: diagnose-static-exclusivity #{{[0-9]+}} @$s1D11overlappingyyF
+// RUN: not %target-swift-frontend -enable-sil-opaque-values -emit-sil %s -o /dev/null -module-name D -Xllvm -sil-print-closure-groups > /dev/null
+// RUN: not %target-swift-frontend -enable-sil-opaque-values -emit-sil %s -o /dev/null -module-name D -Xllvm -sil-print-pass-name -Xllvm -sil-print-pass-time > /dev/null

@@ -116,3 +116,5 @@ func renamed_return(_ cond: Bool, _ a: C) -> C {
   return c
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -primary-file %s -O -sil-verify-all -module-name=test -emit-sil > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -primary-file %s -Onone -enable-copy-propagation -sil-verify-all -module-name=test -emit-sil > /dev/null

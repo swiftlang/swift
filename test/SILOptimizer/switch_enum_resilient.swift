@@ -509,3 +509,11 @@ public func testFunctionalTails(_ coin: Coin) -> Int {
     action4(0, 0, 0, 0)
   }
 } // CHECK-ALL: end sil function '$s21switch_enum_resilient29inlineImperativeDefaultMiddleyyAA5AlphaOF'
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Xllvm -sil-print-types -emit-sil -O -primary-file %s -emit-module-path %t/O-fragile.swiftmodule > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types %t/O-fragile.swiftmodule -module-name switch_enum_resilient -emit-sorted-sil > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Xllvm -sil-print-types -emit-sil -Osize -primary-file %s -emit-module-path %t/Osize-fragile.swiftmodule > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types %t/Osize-fragile.swiftmodule -module-name switch_enum_resilient -emit-sorted-sil > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Xllvm -sil-print-types -emit-sil -enable-library-evolution -O -primary-file %s -emit-module-path %t/O-resilient.swiftmodule > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types %t/O-resilient.swiftmodule -module-name switch_enum_resilient -emit-sorted-sil > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Xllvm -sil-print-types -emit-sil -enable-library-evolution -Osize -primary-file %s -emit-module-path %t/Osize-resilient.swiftmodule > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types %t/Osize-resilient.swiftmodule -module-name switch_enum_resilient -emit-sorted-sil > /dev/null

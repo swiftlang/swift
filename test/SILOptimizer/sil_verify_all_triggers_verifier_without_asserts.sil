@@ -18,3 +18,5 @@ bb0:
   %9999 = tuple()
   return %9999 : $()
 }
+// RUN: not --crash %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all=true -sil-verify-all=true %s
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all=false -sil-verify-all=false %s

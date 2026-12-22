@@ -196,3 +196,4 @@ class ErrantClass : ErrantBaseClass {
     }
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -disable-objc-attr-requires-foundation-module -verify %s

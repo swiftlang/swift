@@ -54,3 +54,4 @@ func test_diamond(_ condition: Bool) {
     takeC(c)
   }
 }
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values -sil-verify-all -module-name moveonly_lifetime -o /dev/null -Xllvm -sil-print-canonical-module -Onone -verify -enable-experimental-feature MoveOnlyClasses %s > /dev/null

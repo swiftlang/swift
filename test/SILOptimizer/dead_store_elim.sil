@@ -1767,3 +1767,5 @@ bb0(%0 : $Builtin.RawPointer, %1 : $Int):
   return %r
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types %s -dead-store-elimination -enable-sil-verify-all > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types %s -compute-side-effects -dead-store-elimination -enable-sil-verify-all > /dev/null

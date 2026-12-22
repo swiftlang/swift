@@ -57,3 +57,5 @@ public func foo(_ x: Int32) {
 // SIL-OPT-LABEL: } // end sil function '$s13pgo_si_reduce3fooyys5Int32VF'
 
 foo(100)
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -profile-use=%t/default.profdata -emit-sorted-sil -Xllvm -sil-print-types -emit-sil -module-name pgo_si_reduce -o - > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -profile-use=%t/default.profdata -O -emit-sorted-sil -Xllvm -sil-print-types -emit-sil -module-name pgo_si_reduce -o - > /dev/null

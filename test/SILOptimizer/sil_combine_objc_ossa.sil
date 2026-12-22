@@ -182,3 +182,4 @@ bb0(%0 : @owned $XX):
   return %8 : $()                                 // id: %9
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-objc-interop -enable-sil-verify-all %s -sil-combine > /dev/null

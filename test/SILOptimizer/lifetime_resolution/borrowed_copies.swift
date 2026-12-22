@@ -46,3 +46,4 @@ func consumeBorrowedCopyableField(_ n: borrowing NC) { consumeKlass(n.k) }
 // CHECK-NOT:   copy_value
 // CHECK-LABEL: } // end sil function '$s4main15borrowedGenericyyx_yxXEtRi_zlF'
 func borrowedGeneric<T: ~Copyable>(_ t: borrowing T, _ f: (borrowing T) -> ()) { f(t) }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -enable-lifetime-resolution -sil-verify-all -verify -module-name main %s -Xllvm -sil-print-after=diagnose-resolved-lifetimes -o /dev/null > /dev/null

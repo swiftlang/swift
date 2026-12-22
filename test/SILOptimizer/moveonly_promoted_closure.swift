@@ -18,3 +18,5 @@ func closureDiagnosticsSimple() {
   }
   f()
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -verify %s
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -verify %s

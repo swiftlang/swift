@@ -27,3 +27,4 @@ actor Plugin {
   }
 #endif
 }
+// RUN: not %target-swift-frontend -enable-sil-opaque-values -emit-sil %s -module-name test -DUSE_BEFORE_INIT > /dev/null

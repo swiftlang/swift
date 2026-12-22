@@ -26,3 +26,4 @@ sil @patatino : $@convention(thin) () -> () {
   %45 = tuple ()
   return %45 : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -object-outliner > /dev/null

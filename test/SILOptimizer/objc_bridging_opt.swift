@@ -187,3 +187,4 @@ print("testOptionalMutableString:")
 testOptionalMutableString(NSMutableString())
 // CHECK-NEXT: end
 print("end")
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name=test -O -primary-file %s -import-objc-header %S/Inputs/objc_bridging_opt/objc.h -emit-sil > /dev/null

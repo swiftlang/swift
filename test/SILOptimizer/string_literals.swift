@@ -44,3 +44,5 @@ public func test_create_largestring() -> String {
 public func test_create_unicode() -> String {
   return "❄️gastroperiodyni"
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -O -emit-ir  %s > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -Osize -emit-ir  %s > /dev/null

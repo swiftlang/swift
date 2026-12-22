@@ -354,3 +354,4 @@ func badNoEscapeCaptureAfterPackExpansion<each T>(_ fn: repeat () -> each T) {
     let _ = tup
   }
 }
+// RUN: not %target-swift-frontend -enable-sil-opaque-values -emit-sil %s -verify

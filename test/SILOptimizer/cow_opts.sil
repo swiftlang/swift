@@ -499,3 +499,4 @@ bb0(%0 : @owned $Buffer, %1 : $*Str):
   %t = tuple (%u : $Builtin.Int1, %b : $Buffer)
   return %t : $(Builtin.Int1, Buffer)
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types %s -cow-opts > /dev/null

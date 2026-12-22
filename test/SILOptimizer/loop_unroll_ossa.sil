@@ -2422,3 +2422,4 @@ bb4:
 bb5(%error : @owned $any Error):
   throw %error : $any Error
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all -loop-unroll %s > /dev/null

@@ -49,3 +49,4 @@ end:
 }
 
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types --onone-simplification %s > /dev/null

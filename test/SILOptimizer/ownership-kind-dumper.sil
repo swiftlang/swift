@@ -25,3 +25,4 @@ bb0(%0 : @owned $Builtin.NativeObject):
 }
 
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -ownership-dumper %s -o /dev/null > /dev/null

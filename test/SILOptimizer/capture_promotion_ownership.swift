@@ -30,3 +30,4 @@ func test_capture_promotion() -> () -> Int {
 
 // CHECK: sil private [closure] @$s27capture_promotion_ownership05test_a1_B0SiycyFSiycfU_Tf2iii_n : $@convention(thin) (Int, @guaranteed Foo, @guaranteed Baz) -> Int
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-sil -o - > /dev/null

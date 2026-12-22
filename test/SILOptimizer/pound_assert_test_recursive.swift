@@ -19,3 +19,4 @@ func test_recursive() {
   #assert(recursive(a: 20000) > 42)
 }
 
+// RUN: not %target-swift-frontend -enable-sil-opaque-values -enable-experimental-static-assert -emit-sil %s > /dev/null

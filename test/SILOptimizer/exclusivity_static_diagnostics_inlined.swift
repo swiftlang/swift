@@ -32,3 +32,6 @@ public func testNestedAccess() {
   var s: SomeP = Some()
   assignNonConflict(&s)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -enforce-exclusivity=none -Xllvm -sil-print-types -emit-sil -Onone %s -o %t/Onone.sil
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -parse-serialized-sil %t/Onone.sil -inline -enable-experimental-feature CoroutineFunctions -o %t/inlined.sil
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -parse-serialized-sil -enable-sil-verify-all %t/inlined.sil -enforce-exclusivity=unchecked -diagnose-static-exclusivity -enable-experimental-feature CoroutineFunctions -o /dev/null

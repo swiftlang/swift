@@ -88,3 +88,4 @@ sil_witness_table hidden <T, U> C<T, U>: P module clsx {
 
 sil_default_witness_table hidden P {
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %/s -devirtualizer -sil-combine -enable-library-evolution -save-optimization-record-path=%t.opt.yaml > /dev/null

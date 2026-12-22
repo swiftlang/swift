@@ -1185,3 +1185,5 @@ bb0(%0 : @guaranteed $String, %1 : $*String):
   %5 = tuple ()
   return %5
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -copy-propagation -canonical-ossa-rewrite-borrows -enable-sil-verify-all %s > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -mandatory-copy-propagation -canonical-ossa-rewrite-borrows -enable-sil-verify-all %s > /dev/null

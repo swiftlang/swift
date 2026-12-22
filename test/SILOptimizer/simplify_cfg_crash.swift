@@ -14,3 +14,4 @@ public func testit(_ s: [X]) -> X? {
   return r
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O %s -emit-sil -o /dev/null

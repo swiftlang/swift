@@ -33,3 +33,4 @@ bb0:
   %5 = tuple ()
   return %5 : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all -lower-aggregate-instrs %s > /dev/null

@@ -16,3 +16,4 @@ public func f(_ s: inout Substring, _ b: Bool) -> Substring? {
     }
     return nil
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -c -parse-as-library -module-name repro %s -o %t.o

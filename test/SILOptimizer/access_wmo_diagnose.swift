@@ -12,3 +12,4 @@ public class C {
 public func testGlobalProp() {
   let a: AnyKeyPath = \C.globalProp // expected-error{{static member 'globalProp' cannot be used on instance of type 'C'}}
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -emit-sil -enforce-exclusivity=checked -primary-file %s -o /dev/null -verify

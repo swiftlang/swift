@@ -102,3 +102,4 @@ bb2(%17 : @owned $any Error):
   destroy_value [dead_end] %4
   unreachable
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all -closure-lifetime-fixup %s > /dev/null

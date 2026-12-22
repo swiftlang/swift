@@ -89,3 +89,4 @@ public func foo<T>(_ t: consuming T) -> T {
 public func test(_ t: ()) -> () {
   return foo(())
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil -parse-as-library -sil-verify-all -Xllvm -sil-print-transform-blocks=false %s > /dev/null

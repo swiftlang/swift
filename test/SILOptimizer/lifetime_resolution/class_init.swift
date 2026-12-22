@@ -211,3 +211,4 @@ class ConsumedThenThrows {
     x = Link()
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -enable-lifetime-resolution -sil-verify-all -module-name test -verify %s -Xllvm -sil-print-after=raw-sil-inst-lowering -o /dev/null > /dev/null

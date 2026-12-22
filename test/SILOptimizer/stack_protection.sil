@@ -1010,3 +1010,6 @@ bb0(%0 : $Builtin.RawPointer, %1: $Int64):
   return %10 : $()
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -wmo -stack-protection -enable-sil-verify-all %s > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -function-stack-protection -enable-sil-verify-all %s > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -wmo -stack-protection -enable-move-inout-stack-protector -enable-sil-verify-all %s > /dev/null

@@ -615,3 +615,5 @@ struct NoWarningGenericNoncopyableDeinit<T: ~Copyable>: ~Copyable {
     fatalError() // no-warning
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -primary-file %s -o /dev/null -verify
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil -primary-file %s -o /dev/null -verify

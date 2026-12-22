@@ -119,3 +119,4 @@ bb1(%5 : @reborrow $Klass):
   return %9 : $()
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-objc-interop -enforce-exclusivity=none -enable-sil-verify-all %s -sil-combine -sil-combine-disable-alloc-stack-opts > /dev/null

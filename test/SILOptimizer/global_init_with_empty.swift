@@ -38,3 +38,4 @@ print(Mystruct.tupleglobal.c)
 // CHECK-OUTPUT-NEXT: {{0x0+$}}
 print(Mystruct.ptrToEmpty)
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values  -primary-file %s -O -module-name=test -emit-ir > /dev/null

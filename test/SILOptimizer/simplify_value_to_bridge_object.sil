@@ -34,3 +34,4 @@ bb0(%0 : $Builtin.Int64):
   %6 = copy_value %5
   return %6
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -onone-simplification -simplify-instruction=value_to_bridge_object > /dev/null

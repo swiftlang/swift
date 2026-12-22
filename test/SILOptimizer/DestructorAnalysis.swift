@@ -20,3 +20,4 @@ d.append([Foo()])
 // CHECK-DAG: mayStoreToMemoryOnDestruction is true: Array<Foo>
 // CHECK-DAG: mayStoreToMemoryOnDestruction is true: Array<Array<Foo>>
 // CHECK-DAG: mayStoreToMemoryOnDestruction is true: Array<Element>
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil %s -Xllvm -debug-only=destructor-analysis > /dev/null

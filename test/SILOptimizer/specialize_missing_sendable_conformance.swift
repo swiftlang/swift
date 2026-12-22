@@ -29,3 +29,4 @@ func useGeneric<T>(_ x: [T]) -> [T] {
 
 // CHECK-LABEL: sil @$s{{.*}}6caller
 public func caller() -> [Int] { useInt([3]) + useGeneric([1, 2]) }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -swift-version 5 -emit-sil %s > /dev/null

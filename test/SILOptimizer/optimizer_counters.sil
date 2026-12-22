@@ -99,3 +99,9 @@ sil @another_simple_func : $@convention(thin) () -> Builtin.Int64 {
 // CHECK-SIL-STATS-ONLY-FUNCTIONS-NOT: function_history, inst,{{.*}}, another_simple_func
 
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -O -sil-stats-modules > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -O -sil-stats-functions > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -O -sil-stats-dump-all > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -O -sil-stats-modules -sil-stats-only-instructions=integer_literal,builtin > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -O -sil-stats-functions -sil-stats-only-function=test_simple > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -O -sil-stats-functions -sil-stats-only-functions=test > /dev/null

@@ -374,3 +374,4 @@ public func run_MergeTest9(_ N: Int) {
     _ = toStream(stream, asWriteProt(listOfThings, transform: { $0.value }))
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -enforce-exclusivity=checked -Xllvm -sil-print-types -emit-sil  -primary-file %s > /dev/null

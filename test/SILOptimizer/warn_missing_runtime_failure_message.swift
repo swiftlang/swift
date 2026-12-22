@@ -38,3 +38,4 @@ public func messageFromBranch(_ cond: Builtin.Int1, _ which: Bool) {
   let message: StaticString = which ? "one" : "other"
   Builtin.condfail_message(cond, message.unsafeRawPointer) // expected-warning {{runtime failure message is not a string literal; the failure will be reported as 'unknown program error'}} expected-note {{message is produced here}}
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-ir -O -enable-builtin-module -disable-access-control %s -o /dev/null > /dev/null

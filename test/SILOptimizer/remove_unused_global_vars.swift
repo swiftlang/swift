@@ -72,3 +72,4 @@ public struct Baz {
   public static let darwin = Baz()
   public static var currentPlatform: Baz { return .darwin }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -primary-file %s -O -module-name=test -Xllvm -sil-print-types -emit-sil > /dev/null

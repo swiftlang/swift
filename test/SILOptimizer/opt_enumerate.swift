@@ -33,3 +33,4 @@ public func eliminate_two_bounds_checks(_ array: [Int]) {
   }
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -O -module-name=test -emit-sil > /dev/null

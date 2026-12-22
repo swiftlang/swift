@@ -2233,3 +2233,4 @@ func moveOperatorTest(_ k: __owned Klass) {
     let _ = consume k2 // expected-note {{consumed again here}}
     let _ = k3
 }
+// RUN: not --crash %target-swift-frontend -enable-sil-opaque-values -sil-verify-all -enable-experimental-move-only -verify %s -parse-stdlib -emit-sil

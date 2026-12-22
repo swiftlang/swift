@@ -232,3 +232,4 @@ extension Throwing {
     self = try Self.makeOrThrow(x: x + 1)
   }
 }
+// RUN: not %target-swift-frontend -enable-sil-opaque-values -emit-sil %s -o /dev/null -verify

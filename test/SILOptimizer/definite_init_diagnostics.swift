@@ -1758,3 +1758,4 @@ class SelfInitArgument {
     self.init(withNC: ncValue) // expected-error {{'self' used before 'self.init' call or assignment to 'self'}}
   }
 }
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values -enable-copy-propagation=requested-passes-only -primary-file %s -o /dev/null -verify

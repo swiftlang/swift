@@ -10,3 +10,4 @@ struct S {
     return self
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values  %s -emit-sil -o /dev/null

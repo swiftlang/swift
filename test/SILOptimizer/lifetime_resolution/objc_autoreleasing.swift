@@ -48,3 +48,4 @@ func reinitAfterWriteback(_ y: NSObject) -> NSObject? {
   x = y
   return x
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -enable-lifetime-resolution -sil-verify-all -verify -module-name test %s > /dev/null

@@ -39,3 +39,4 @@ public func testMetadatComparison() -> Bool {
   // CHECK:         return [[I]]
 }
 // CHECK:       } // end sil function '$s4test0A17MetadatComparisonSbyF'
+// RUN: %target-swift-frontend -enable-sil-opaque-values  -primary-file %s -module-name=test -Xllvm -sil-print-types -Xllvm -sil-print-debuginfo -emit-sil > /dev/null

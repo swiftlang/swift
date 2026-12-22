@@ -486,3 +486,4 @@ sil_vtable Derived2 {
   #Base.boo: @$s14optimize_never8Derived2C3boos5Int32VyF [override]
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -sil-full-demangle -enable-sil-verify-all %t.sil > /dev/null

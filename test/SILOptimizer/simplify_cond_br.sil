@@ -61,3 +61,4 @@ bb2:
 bb3(%8 : $Int):
   return %8 : $Int
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -onone-simplification -simplify-instruction=cond_br > /dev/null

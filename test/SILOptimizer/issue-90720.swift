@@ -13,3 +13,4 @@ struct Hooks {
     static func crash() -> Never { fatalError() }
     static func reset() { handler = crash }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -sil-verify-all -emit-sil %s -o /dev/null

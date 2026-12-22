@@ -59,3 +59,4 @@ public func nextValue(_ a: [Int], _ i: Int) -> Int {
 public func previousValue(_ a: [Int], _ i: Int) -> Int {
   return a[i - 1]
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil %s > /dev/null

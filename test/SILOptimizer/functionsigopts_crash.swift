@@ -68,3 +68,4 @@ func getNE<T : ~Escapable>(_ t: borrowing T) -> NE<T> {
   return NE(t)
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name main -O -emit-sil -primary-file %s -enable-experimental-feature Lifetimes > /dev/null

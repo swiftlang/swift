@@ -21,3 +21,5 @@ public func testLexical() -> AnyObject {
   // Without lexical lifetimes, the lifetime of 'a' ends in between the two calls:
   return takeGuaranteed(takeGuaranteed(a))
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -parse-as-library -enable-copy-propagation=false -module-name=main %s > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -parse-as-library -enable-lexical-lifetimes=false -module-name=main %s > /dev/null

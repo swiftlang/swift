@@ -11,3 +11,4 @@ func foo<T>(_ x: T) {
 public func test() {
   foo(27)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values  -primary-file %s -O -emit-sil > /dev/null

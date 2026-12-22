@@ -30,3 +30,4 @@ class StaticWibble : StaticBar, StaticFoo {
 // CHECK: StaticWibble.foo
 print(StaticWibble.mightHaveFoo())
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil -primary-file %s > /dev/null

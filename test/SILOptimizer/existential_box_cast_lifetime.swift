@@ -26,3 +26,4 @@ public func start(clock: ContinuousClock) {
     }
   }
 }
+// RUN: not --crash %target-swift-frontend -enable-sil-opaque-values -target %target-swift-5.7-abi-triple -swift-version 6 -O -parse-as-library -emit-sil %s -sil-verify-all -o /dev/null

@@ -39,3 +39,4 @@ public func foo() -> Bool {
 // CHECK: sil @$s7Library1SV6memberSivg : $@convention(method) (@in_guaranteed S) -> Int
 // CHECK: sil @$s7Library1SV6memberSivs : $@convention(method) (Int, @inout S) -> ()
 // CHECK: sil @$s7Library1SV6memberSivM : $@yield_once @convention(method) (@inout S) -> @yields @inout Int
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil %t/Client.swift -I %t -module-name test > /dev/null

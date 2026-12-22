@@ -17,3 +17,4 @@ func funcB() {
 
 @_semantics("array.mutate_unknown")
 func funcC(i: Int) {}
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -primary-file %s -o /dev/null -verify

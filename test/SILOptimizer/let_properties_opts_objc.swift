@@ -27,3 +27,4 @@ public func testObjcInterface(_ x: ObjcInterface) -> Int {
     return constant
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name test -primary-file %s -import-objc-header %S/Inputs/let_properties_opts.h -O -wmo -Xllvm -sil-print-types -emit-sil -target %target-stable-abi-triple > /dev/null

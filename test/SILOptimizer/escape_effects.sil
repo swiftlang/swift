@@ -502,3 +502,4 @@ bb0(%0 : @guaranteed $WeakHolder, %1 : @guaranteed $X):
   %r = tuple ()
   return %r
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -compute-escape-effects > /dev/null

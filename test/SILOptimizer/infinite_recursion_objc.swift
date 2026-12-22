@@ -25,3 +25,4 @@ func insideAvailability() {
   }
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -primary-file %s -o /dev/null -verify

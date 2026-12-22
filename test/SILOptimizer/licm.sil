@@ -3571,3 +3571,4 @@ bb3:
 bb2:
   return %a
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enforce-exclusivity=none -enable-sil-verify-all %s -loop-invariant-code-motion > /dev/null

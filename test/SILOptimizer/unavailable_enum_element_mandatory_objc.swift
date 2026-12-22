@@ -42,3 +42,5 @@ public func testFullyCoveredSwitchPlatformClosedEnum(_ e: PlatformUnfairCoin) {
   case .tails: ()
   }
 }
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values -Xllvm -sil-print-types -module-name Test -parse-as-library %s -verify -unavailable-decl-optimization=none -Onone -enable-objc-interop -disable-objc-attr-requires-foundation-module -import-objc-header %S/Inputs/switch_enum_objc.h > /dev/null
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values -Xllvm -sil-print-types -module-name Test -parse-as-library %s -verify -unavailable-decl-optimization=complete -Onone -enable-objc-interop -disable-objc-attr-requires-foundation-module -import-objc-header %S/Inputs/switch_enum_objc.h > /dev/null

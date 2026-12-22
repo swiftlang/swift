@@ -13,3 +13,4 @@ public struct Locked<T> {
 }
 
 _ = Locked { }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O %s

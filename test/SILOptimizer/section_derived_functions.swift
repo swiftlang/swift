@@ -50,3 +50,4 @@ public func driver(_ b: Box) -> Int {
 
 // The capture-promoted version of 'inner'.
 // CHECK-DAG: sil {{.*}}[section "__TEXT,boot"] @$s25section_derived_functions15promotesCaptureySiAA3BoxCF5innerL_SiyFTf0sn_n
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -parse-as-library %s > /dev/null

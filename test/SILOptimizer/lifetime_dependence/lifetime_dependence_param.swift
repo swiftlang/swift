@@ -105,3 +105,5 @@ func bv_assign_field(_ bv: BV) -> UnsafeRawPointer {
   let ne = NE(bv)
   return ne.bv.p
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-sil -o /dev/null -verify -sil-verify-all -module-name test -enable-experimental-feature Lifetimes
+// RUN: %target-swift-frontend -enable-sil-opaque-values -enable-lifetime-resolution %s -emit-sil -o /dev/null -verify -sil-verify-all -module-name test -enable-experimental-feature Lifetimes

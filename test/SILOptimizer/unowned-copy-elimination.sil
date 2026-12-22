@@ -668,3 +668,4 @@ bb0(%0 : $*Builtin.NativeObject):
   %7 = tuple ()
   return %7
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -unowned-copy-elimination %s > /dev/null

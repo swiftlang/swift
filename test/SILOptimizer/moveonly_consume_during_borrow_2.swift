@@ -20,3 +20,4 @@ extension Tree.Node {
     } // expected-note 2 {{used here}}
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -verify %s

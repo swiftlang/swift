@@ -57,3 +57,4 @@ bb2:
   assign %val to %root
   br bb1
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -lifetime-resolution > /dev/null

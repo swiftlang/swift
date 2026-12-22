@@ -92,3 +92,5 @@ func ne_wrap_and_extract_member(cn: borrowing CN) -> BV {
   let ne = NEBV(bv)
   return ne.bv
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-sil -o /dev/null -verify -sil-verify-all -module-name test -enable-experimental-feature Lifetimes
+// RUN: %target-swift-frontend -enable-sil-opaque-values -enable-lifetime-resolution %s -emit-sil -o /dev/null -verify -sil-verify-all -module-name test -enable-experimental-feature Lifetimes

@@ -117,3 +117,4 @@ bb3:
   return undef : $()
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -test-runner %s -o /dev/null > /dev/null

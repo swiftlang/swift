@@ -124,3 +124,4 @@ sil_vtable Foo {
 
 
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -devirtualizer -dce > /dev/null

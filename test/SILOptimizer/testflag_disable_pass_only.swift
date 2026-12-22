@@ -23,3 +23,4 @@ func foo2() -> Int {
   }
   return 10
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil %s -Xllvm -sil-disable-pass=DiagnosticConstantPropagation,OnoneSimplification -Xllvm -sil-disable-pass-only-function='$s26testflag_disable_pass_only4foo1SiyF' > /dev/null

@@ -15,3 +15,4 @@ public func run<T>(_ x: T) -> UInt8 {
     return 0
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name test -emit-sil -O %s > /dev/null

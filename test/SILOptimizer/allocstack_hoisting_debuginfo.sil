@@ -256,3 +256,4 @@ bb4:
   %9999 = tuple ()
   return %9999 : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -alloc-stack-hoisting -opt-mode=none > /dev/null

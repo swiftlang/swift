@@ -813,3 +813,5 @@ bb3:
   %12 = tuple ()
   return %12 : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -onone-simplification -simplify-instruction=switch_enum > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -simplification -simplify-instruction=switch_enum > /dev/null

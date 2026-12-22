@@ -44,3 +44,4 @@ import Lib
 public func read(_ b: Box) -> UnsafeMutableRawPointer? {
   return b[keyPath: makeKeyPath()]
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -sil-verify-all %t/client.swift -module-name client -I %t > /dev/null

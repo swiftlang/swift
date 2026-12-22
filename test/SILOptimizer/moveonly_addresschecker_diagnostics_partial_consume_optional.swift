@@ -33,3 +33,5 @@ func take<T: ~Copyable>(_ x: consuming T) {}
 func partialConsumeThroughOptional(_ x: consuming NonFrozenWrapper?) {
     take(x?.source) // expected-error {{cannot partially consume 'x!' of non-frozen type 'NonFrozenWrapper' imported from 'Library'}}
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values %t/Library.swift -emit-module -module-name Library -emit-module-path %t/Library.swiftmodule
+// RUN: %target-swift-frontend -enable-sil-opaque-values %t/Downstream.swift -emit-sil -verify -sil-verify-all -I %t

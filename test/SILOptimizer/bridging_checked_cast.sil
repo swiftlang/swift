@@ -69,3 +69,4 @@ entry:
   %z = apply %g() : $@convention(thin) () -> ()
   return %z : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all -inline %s > /dev/null

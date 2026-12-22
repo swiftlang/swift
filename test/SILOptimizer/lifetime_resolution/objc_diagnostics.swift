@@ -128,3 +128,4 @@ func blockCaptureCopyableConsumed(_ c: consuming C) {
 func blockCaptureCopyableExplicitCopy(_ c: consuming C) {
   callNonEscapingBlock { take(copy c) }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -enable-lifetime-resolution -verify %s -o /dev/null

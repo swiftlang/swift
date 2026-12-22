@@ -15,3 +15,4 @@ public func test_no_optionals_used<T>(_ items: [T]) {
   }
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -primary-file %s -O -sil-verify-all -module-name=test -emit-sil > /dev/null

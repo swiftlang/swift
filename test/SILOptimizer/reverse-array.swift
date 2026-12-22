@@ -66,3 +66,5 @@ public func reverseArray(_ a: [Int]) -> [Int] {
 // CHECK-OUTPUT: [3, 2, 1]
 print(reverseArray([1, 2, 3]))
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values  -primary-file %s -O -module-name=test -emit-sil > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values  -primary-file %s -O -module-name=test -emit-ir > /dev/null

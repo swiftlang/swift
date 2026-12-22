@@ -173,3 +173,4 @@ bb1(%3 : $X, %4 : $X):
   return %r : $(X, X)
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -redundant-phi-elimination > /dev/null

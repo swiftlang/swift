@@ -56,3 +56,4 @@ func callSkipperOnArray() {
   let a = Array(0..<12)
   _ = skipAlongIterable(limit: 8, copying: a.span)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -sil-verify-all %s > /dev/null

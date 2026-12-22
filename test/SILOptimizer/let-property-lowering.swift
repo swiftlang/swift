@@ -190,3 +190,4 @@ func pred() -> Bool {
 
 struct E : Error {}
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Xllvm -sil-print-types -emit-sil -module-name=test %s > /dev/null

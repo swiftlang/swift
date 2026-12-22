@@ -107,3 +107,8 @@ bb0(%0 : $Builtin.Int64):
   return %15 : $()
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -capture-promotion -access-enforcement-selection > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -capture-promotion -access-enforcement-selection -sil-verify-around-pass=capture-promotion,access-enforcement-selection > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -capture-promotion -access-enforcement-selection -sil-print-closure-groups -o /dev/null > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -capture-promotion -access-enforcement-selection -sil-print-after=capture-promotion -sil-print-function='$s7closureTf2i_n' -o /dev/null > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -capture-promotion -access-enforcement-selection -sil-disable-pass=capture-promotion -sil-print-closure-groups -o /dev/null > /dev/null

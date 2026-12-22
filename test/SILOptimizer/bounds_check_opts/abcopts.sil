@@ -1797,3 +1797,6 @@ bb3:
 }
 
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -parse-serialized-sil -enable-sil-verify-all -loop-rotate -dce -jumpthread-simplify-cfg -bcopts %s > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -parse-serialized-sil -enable-sil-verify-all -loop-rotate -dce -jumpthread-simplify-cfg -bcopts -dce %s > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -parse-serialized-sil -enable-sil-verify-all  -bcopts  %s > /dev/null

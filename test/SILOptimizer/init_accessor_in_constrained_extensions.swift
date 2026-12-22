@@ -71,3 +71,4 @@ extension S2 where T == Int {
     }
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Xllvm -sil-print-types -Xllvm -sil-print-after=definite-init -emit-sil -module-name assign_or_init_lowering %s -o /dev/null > /dev/null

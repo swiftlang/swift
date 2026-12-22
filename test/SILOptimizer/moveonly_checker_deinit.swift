@@ -115,3 +115,4 @@ struct ConsumeBothFields: ~Copyable {
     consume(i2)
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -enable-experimental-feature MutateAndConsumeInDeinit %s > /dev/null

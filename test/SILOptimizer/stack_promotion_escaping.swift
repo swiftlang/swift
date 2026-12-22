@@ -25,3 +25,4 @@ final public class Escaper {
   }
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -O -module-name=test %s -Xllvm -sil-print-types -emit-sil > /dev/null

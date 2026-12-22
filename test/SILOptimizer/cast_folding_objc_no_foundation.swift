@@ -60,3 +60,4 @@ print(testAnyObjectToArrayString(SomeObject()))
 print(testAnyObjectToArrayNotBridged(SomeObject()))
 print(testAnyObjectToDictionary(SomeObject()))
 print(testAnyObjectToString(SomeObject()))
+// RUN: %target-swift-frontend(mock-sdk: %clang-importer-sdk) -enable-sil-opaque-values -module-name cast_folding_objc_no_foundation -O -Xllvm -sil-print-types -emit-sil %s > /dev/null

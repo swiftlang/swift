@@ -51,3 +51,4 @@ sil_witness_table [serialized] Item: Decodable module main {
   method #Decodable.init!allocator: <Self where Self : Decodable> (Self.Type) -> ([String : Any]) -> Self : @witness_method_impl
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -devirtualizer > /dev/null

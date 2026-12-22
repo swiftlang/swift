@@ -56,3 +56,4 @@ extension FixedPoint {
   }
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -module-name test %s -O -emit-sil > /dev/null

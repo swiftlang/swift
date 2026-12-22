@@ -386,3 +386,4 @@ func testBuiltinGlobalStringTablePointerError(s: String) -> UnsafePointer<CChar>
 func testBuiltinGlobalStringTablePointerNoError(s: String) -> UnsafePointer<CChar> {
   return _getGlobalStringTablePointer(s)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -primary-file %s -o /dev/null -verify

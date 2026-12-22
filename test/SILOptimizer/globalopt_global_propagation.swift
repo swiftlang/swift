@@ -251,3 +251,4 @@ public func test_optimize_init_static() -> Int {
   return Foo.x
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -O -emit-sil %s > /dev/null

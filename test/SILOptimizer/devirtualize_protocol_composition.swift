@@ -138,3 +138,5 @@ public func entryPoint5<T>(c: ClassG<T>) -> Int {
 public func entryPoint6(c: ClassE) -> Int {
   return shouldOptimize5(c)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -O -wmo -emit-sil  %s > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -Osize -wmo -emit-sil  %s > /dev/null

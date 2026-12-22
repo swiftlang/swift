@@ -388,3 +388,4 @@ bb6:
   return %r : $()
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -sil-print-debuginfo -enable-sil-verify-all %s -condition-forwarding > /dev/null

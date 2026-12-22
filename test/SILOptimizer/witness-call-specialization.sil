@@ -96,3 +96,5 @@ bb0(%0 : @guaranteed $C):
 }
 
 sil [ossa] @no_body : $@convention(witness_method: P) (@guaranteed C) -> ()
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-experimental-feature Embedded %s -embedded-witness-call-specialization > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -embedded-witness-call-specialization > /dev/null

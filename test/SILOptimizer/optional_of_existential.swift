@@ -28,3 +28,4 @@ struct X : Q {
 // CHECK-NEXT: } // end sil function '$s4test1XV0A2MeSiSgvg'
   var testMe: Int? { z }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -module-name=test -Xllvm -sil-print-types -Xllvm -sil-print-transform-blocks=false -emit-sil -primary-file %s > /dev/null

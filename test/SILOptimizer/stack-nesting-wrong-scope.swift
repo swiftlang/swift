@@ -26,3 +26,4 @@ struct ThrowAddrOnlyStruct<T : Patatino> {
     try! self.init(throwsOptionalToThrows: throwsOptionalToOptional)
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Xllvm -sil-print-types -emit-sil %s -Onone -Xllvm -sil-print-after=allocbox-to-stack -Xllvm -sil-print-functions=$s3red19ThrowAddrOnlyStructV016throwsOptionalToG0ACyxGSgSi_tcfC -Xllvm -sil-print-types -Xllvm -sil-print-debuginfo -o %t -module-name red > /dev/null

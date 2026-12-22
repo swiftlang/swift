@@ -625,3 +625,4 @@ bb3(%9 : @owned $E2):
   return %9
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -jumpthread-simplify-cfg > /dev/null

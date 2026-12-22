@@ -501,3 +501,4 @@ func ordinaryValues() {
   let _ = NC()
   let _ = [1, 2, 3]
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -verify %s -o /dev/null -enable-experimental-feature NondeinitableTypes -enable-experimental-feature OnceFunctions

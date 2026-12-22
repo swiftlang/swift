@@ -45,3 +45,4 @@ public struct Other: ~Copyable, P { public init() {} }
 @inline(never) public func notProvable(_ box: borrowing any P & ~Copyable) -> Bool {
   return box is NC
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -Xllvm -sil-print-types -emit-sil %s -target %target-future-triple > /dev/null

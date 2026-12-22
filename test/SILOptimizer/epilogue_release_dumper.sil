@@ -433,3 +433,4 @@ bb2:
 bb3(%3 : $foo):
   return %0 : $foo
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all -sil-epilogue-retain-release-dumper %s > /dev/null

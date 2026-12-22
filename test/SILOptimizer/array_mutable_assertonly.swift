@@ -196,3 +196,4 @@ func hoist2DArray(a: inout [[Int]]) {
     }
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil -Xllvm -debug-only=cowarray-opts -primary-file %s > /dev/null

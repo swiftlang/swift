@@ -206,3 +206,4 @@ bb4:                                              // Preds: bb1
   destroy_value %57                               // id: %67
   return %66                                      // id: %68
 } // end sil function '$s2s26callerSSyF'
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all -closure-specialization %s > /dev/null

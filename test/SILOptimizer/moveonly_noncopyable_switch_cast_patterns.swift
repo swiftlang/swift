@@ -71,3 +71,4 @@ func useAfterSwitch(_ box: consuming any P & ~Copyable) -> Int {
   _ = box // expected-note {{consumed again here}}
   return r
 }
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values %s -target %target-future-triple -sil-verify-all -verify

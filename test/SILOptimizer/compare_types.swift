@@ -88,3 +88,4 @@ public func areNotEqualTypes5<T1>(_ t1o: T1.Type?) -> Bool {
 public func areNotEqualTypes6<T1>(_ t1o: T1.Type?) -> Bool {
     return nil != t1o
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil %s > /dev/null

@@ -23,3 +23,4 @@ final class NoObjCSpecializationImpl<Value>: NSObject, NoObjCSpecialization {
         }
     }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -import-objc-header %S/Inputs/NoObjCSpecialization.h -O -emit-sil %s > /dev/null

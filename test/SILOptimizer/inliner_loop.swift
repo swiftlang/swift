@@ -28,3 +28,4 @@ class KKKK: JJJJJ {
     var LLLL: [JJJJJ]
     init (LLLL: [JJJJJ]) { self.LLLL = LLLL }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -primary-file %s -O -emit-sil

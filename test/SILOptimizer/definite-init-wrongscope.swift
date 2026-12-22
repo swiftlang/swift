@@ -46,3 +46,4 @@ public class M {
 // CHECK-NEXT:   dealloc_stack %2 : $*Builtin.Int2, loc {{.*}}:20:12, scope [[SCOPE2]]
 // CHECK-NEXT:   throw %{{.*}} : $any Error, loc {{.*}}:26:5, scope [[SCOPE2]]
 // CHECK: end sil function '$s3del1MC4fromAcA12WithDelegate_p_tKcfc'
+// RUN: %target-swift-frontend -enable-sil-opaque-values -primary-file %s -Onone -Xllvm -sil-print-types -emit-sil -Xllvm -sil-print-after=raw-sil-inst-lowering -Xllvm -sil-print-functions=$s3del1MC4fromAcA12WithDelegate_p_tKcfc -Xllvm -sil-print-types -Xllvm -sil-print-debuginfo -o /dev/null -module-name del > /dev/null

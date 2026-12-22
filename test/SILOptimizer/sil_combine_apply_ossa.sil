@@ -2184,3 +2184,4 @@ bb2(%error : @owned $any Error):
   destroy_value %pa : $@yield_once_2 @callee_guaranteed () -> (@yields Float, @error any Error)
   throw %error : $any Error
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-copy-propagation -enable-lexical-lifetimes=false -enable-sil-verify-all %s -sil-combine -sil-combine-disable-alloc-stack-opts > /dev/null

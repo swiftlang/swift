@@ -29,3 +29,4 @@ func testit(_ x: Int) {
 func nonTrivialInit(_ b: Bool) -> Int {
 	return b ? 0 : 27
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -primary-file %s -parse-as-library -emit-sil -O > /dev/null

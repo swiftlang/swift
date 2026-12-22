@@ -123,3 +123,4 @@ func ncnebv_consume_borrow(ncnebv: NCNEBV) {
   ncnebv_consume(ncnebv) // expected-error {{overlapping accesses to 'nebv', but deinitialization requires exclusive access}}
   bv_consume(bv)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-sil -o /dev/null -verify -sil-verify-all

@@ -70,3 +70,4 @@ func testWrap<T: ~Copyable>(_ x: borrowing Wrap<T>,
 
   return result // expected-note {{consumed}}
 }
+// RUN: not %target-swift-frontend -enable-sil-opaque-values %s -sil-verify-all -verify -emit-sil -enable-experimental-feature MoveOnlyPartialReinitialization

@@ -21,3 +21,4 @@ func getValue<Value>(from dict: Dictionary<ObjectIdentifier, Any>, forKey key: O
   }
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -O -module-name=test -disable-availability-checking -emit-sil > /dev/null

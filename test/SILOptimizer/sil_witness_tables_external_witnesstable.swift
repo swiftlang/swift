@@ -25,3 +25,5 @@ func done() -> Y {
 
 // Make sure dead function elimination does not get rid of done and doSomething.
 done()
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -I %t %s -Xllvm -sil-disable-pass=late-deadfuncelim -emit-sil > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -I %t %s -emit-sil > /dev/null

@@ -359,3 +359,4 @@ func testNoInfiniteRecursionWithOverloadingOnOptional() {
     test(handler: handler ?? { _ in }) // Ok
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil %s -o /dev/null -verify

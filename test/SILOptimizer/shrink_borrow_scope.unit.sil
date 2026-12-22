@@ -102,3 +102,4 @@ bb0:
   %10 = tuple ()
   return %10
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -test-runner %s > /dev/null

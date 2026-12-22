@@ -29,3 +29,4 @@ entry:
   %retval = tuple ()
   return %retval : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -test-runner -sil-disable-input-verify %s -o /dev/null > /dev/null

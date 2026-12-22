@@ -369,3 +369,4 @@ bb3(%phi1 : @owned $Optional<@callee_guaranteed () -> ()>, %phi2 : $Optional<@ca
   return %r : $()
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -redundant-phi-elimination > /dev/null

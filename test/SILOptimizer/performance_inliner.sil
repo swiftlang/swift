@@ -1024,3 +1024,4 @@ bb3(%13 : @owned $any Error):
   throw %13
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -parse-serialized-sil -enable-sil-verify-all %s -inline -sil-combine > /dev/null

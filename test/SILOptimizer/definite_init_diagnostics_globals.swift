@@ -83,3 +83,4 @@ protocol P {
 var p: P    // expected-note {{variable defined here}}
 
 defer { print(p.f) } // expected-error {{variable 'p' used in defer before being initialized}}
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -primary-file %s -o /dev/null -verify

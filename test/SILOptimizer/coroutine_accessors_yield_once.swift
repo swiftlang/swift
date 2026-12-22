@@ -111,3 +111,4 @@ struct TestValidYields {
     }
   }
 }
+// RUN: not %target-swift-frontend -enable-sil-opaque-values -sil-verify-all -emit-sil -primary-file %s -o /dev/null -verify -enable-experimental-feature CoroutineAccessors

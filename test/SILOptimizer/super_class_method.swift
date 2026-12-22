@@ -28,3 +28,4 @@ class Grandchild : Child {
     super.foo()
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil  %s > /dev/null

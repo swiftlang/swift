@@ -23,3 +23,4 @@ public func test() {
   print(bar(5))
   print(bar2(5))
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -target %target-swift-5.1-abi-triple -primary-file %s %S/Inputs/specialize_opaque_type_archetypes_multifile_A.swift -emit-sil > /dev/null

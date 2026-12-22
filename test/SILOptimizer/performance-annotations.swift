@@ -653,3 +653,4 @@ func testDroppedAtMostOnceClosureInCallee(_ x: Int) -> Bool {
   dropAtMostOnce { x > 0 } // expected-once-note {{called from here}}
 }
 #endif
+// RUN: not %target-swift-frontend -enable-sil-opaque-values -parse-as-library -target %target-swift-5.1-abi-triple -enable-experimental-feature RawLayout -import-objc-header %S/Inputs/perf-annotations.h -emit-sil %s -o /dev/null -verify

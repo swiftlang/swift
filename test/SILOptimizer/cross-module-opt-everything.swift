@@ -66,3 +66,5 @@ public func client_func_2() {
   open_existential(S1())
   open_existential(S2())
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-module -o %t/Module.swiftmodule %t/Module.swift -experimental-performance-annotations -enable-cmo-everything -wmo
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-ir %t/Main.swift -I%t -experimental-performance-annotations -enable-cmo-everything -wmo

@@ -675,3 +675,4 @@ bb0(%0 : @guaranteed $NE):
   dealloc_stack %13
   return %22
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -mandatory-dead-object-elimination -enable-experimental-feature LifetimeDependence > /dev/null

@@ -87,3 +87,5 @@ bb0(%0 : $Builtin.Int64):
 sil_vtable X {
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -onone-simplification -simplify-instruction=unchecked_ref_cast > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -simplification -simplify-instruction=unchecked_ref_cast > /dev/null

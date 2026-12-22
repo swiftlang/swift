@@ -16,3 +16,4 @@ public func foo() {
   p(Bar<Int>())
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O %s > /dev/null

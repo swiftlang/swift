@@ -24,3 +24,4 @@ public func throwingConversion(_ n: Int) throws -> Int {
   let f = { n }
   return try useThrowing(f)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -sil-verify-all -module-name CS %s > /dev/null

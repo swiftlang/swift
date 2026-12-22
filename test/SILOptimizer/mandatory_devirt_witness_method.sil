@@ -57,3 +57,4 @@ sil_witness_table private S: P module test {
 }
 
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -module-name=test -enable-sil-verify-all %s -mandatory-performance-optimizations -performance-diagnostics > /dev/null

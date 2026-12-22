@@ -23,3 +23,4 @@ public func top() -> Int32 {
   return S().l9(709)
   // CHECK: return [[STRUCT]]
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -Xllvm -sil-print-types -emit-sil %s > /dev/null

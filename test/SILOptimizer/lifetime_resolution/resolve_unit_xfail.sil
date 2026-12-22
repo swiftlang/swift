@@ -39,3 +39,4 @@ bb0(%0 : @closureCapture @guaranteed ${ var Kl }):
   %8 = apply %7() : $@convention(thin) () -> ()
   unreachable
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -test-runner > /dev/null

@@ -40,3 +40,4 @@ public func zzz() {
   source = source.virtualMethod()
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O %s > /dev/null

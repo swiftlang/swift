@@ -36,3 +36,4 @@ func array_func_lhs_non_nil(x: [Int]?) -> Bool {
   return nil != x
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -sil-verify-all -primary-file %s -module-name=test -emit-sil -o - -verify > /dev/null

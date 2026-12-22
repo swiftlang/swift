@@ -18,3 +18,4 @@ public class Factory<T> {
 public func foo(m: Factory<Int>.Type) {
   m.foo()
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -whole-module-optimization %s -emit-sil -sil-verify-all > /dev/null

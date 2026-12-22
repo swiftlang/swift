@@ -4319,3 +4319,4 @@ func callee(_ h: borrowing (borrowing Int) -> Bool) -> Bool {
 func caller(_ handler: borrowing (Int) -> Bool) -> Bool {
     callee(handler)
 }
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values -sil-verify-all -verify -enable-experimental-feature MoveOnlyClasses %s

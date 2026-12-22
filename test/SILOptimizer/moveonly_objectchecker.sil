@@ -88,3 +88,4 @@ bb0(%0 : @guaranteed $NCNEHolder):
   %16 = tuple ()
   return %16
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-move-only-object-checker -enable-experimental-feature MoveOnlyClasses -enable-experimental-feature Lifetimes -enable-sil-verify-all -move-only-diagnostics-silently-emit-diagnostics %s > /dev/null

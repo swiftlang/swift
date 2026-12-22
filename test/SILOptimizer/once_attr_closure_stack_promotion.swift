@@ -269,3 +269,4 @@ func testExplicitlyConsumedCopyableCapture() {
     sink(consume k)
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -enable-experimental-feature OnceFunctions %s > /dev/null

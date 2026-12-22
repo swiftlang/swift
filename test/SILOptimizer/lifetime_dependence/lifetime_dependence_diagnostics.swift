@@ -116,3 +116,5 @@ func neint_throws(ncInt: borrowing NCInt) throws -> NEInt {
 func neint_try(ncInt: borrowing NCInt) throws -> NEInt {
   try neint_throws(ncInt: ncInt)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -Xllvm -sil-print-types -emit-sil -sil-verify-all -module-name test -enable-experimental-feature Lifetimes > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -enable-lifetime-resolution %s -Xllvm -sil-print-types -emit-sil -sil-verify-all -module-name test -enable-experimental-feature Lifetimes > /dev/null

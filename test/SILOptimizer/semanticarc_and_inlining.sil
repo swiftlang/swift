@@ -34,3 +34,4 @@ bb0(%0: @guaranteed $AnyObject):
   return %r
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -semantic-arc-opts -inline %s > /dev/null

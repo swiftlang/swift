@@ -46,3 +46,4 @@ extension Derived: P {}
 // CHECK:       } // end sil function
 @inline(never)
 public func fromExistentialKeep(_ x: P) -> Bool { x is Derived }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -Xllvm -sil-print-types -Xllvm -sil-print-transform-blocks=false -parse-as-library -module-name test_only_cast_to_scalar -emit-sil %s > /dev/null

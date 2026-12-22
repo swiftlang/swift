@@ -456,3 +456,4 @@ bb5(%17 : @owned $String):
 bb6(%23 : @owned $Optional<NSString>):
   return %23 : $Optional<NSString>
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -objc-bridging-opt %s > /dev/null

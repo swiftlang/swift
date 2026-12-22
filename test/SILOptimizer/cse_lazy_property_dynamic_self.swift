@@ -67,3 +67,4 @@ open class CSEPositive {
         return m &+ a &+ b
     }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil %s > /dev/null

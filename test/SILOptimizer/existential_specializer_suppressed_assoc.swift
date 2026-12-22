@@ -56,3 +56,4 @@ public func testCopyable() -> Any {
 public func testMoveOnly() -> Any {
   return hold(MoveOnlyTunnel())
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -module-name test -emit-sil -sil-verify-all %s > /dev/null

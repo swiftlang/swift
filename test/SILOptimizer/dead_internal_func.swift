@@ -11,3 +11,5 @@ public func caller_func() {
 	testfunc()
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil %s %S/Inputs/internal_func.swift > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -enable-testing -emit-sil %s %S/Inputs/internal_func.swift > /dev/null

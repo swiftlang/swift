@@ -283,3 +283,4 @@ bb3:
   br bb1
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -sil-print-debuginfo -enable-sil-verify-all -deadobject-elim %s > /dev/null

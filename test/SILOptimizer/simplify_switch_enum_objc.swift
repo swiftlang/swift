@@ -84,3 +84,4 @@ class Qux {
     guard strings?.isEmpty ?? false else { return }
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Osize -emit-sil -module-name objc_bridged_results %s -import-objc-header %S/Inputs/objc_optional.h > /dev/null

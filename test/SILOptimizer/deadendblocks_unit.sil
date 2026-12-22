@@ -84,3 +84,4 @@ bb10:
   br bb8
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -test-runner -o /dev/null > /dev/null

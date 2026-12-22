@@ -34,3 +34,4 @@ extension FakeOptional : OptionalType {}
 
 // CHECK-LABEL: sil shared [transparent] @$s25lifetime_dependence_enums12FakeOptionalO3escyACyxGAA1EVcAEmlF : $@convention(method) <Wrapped where Wrapped : ~Copyable, Wrapped : ~Escapable> (E, @thin FakeOptional<Wrapped>.Type) -> @out FakeOptional<Wrapped> {
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-sil -sil-verify-all > /dev/null

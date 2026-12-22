@@ -21,3 +21,10 @@ bb0(%0 : @owned $Buffer):
   %e = end_cow_mutation %b : $Buffer
   return %e : $Buffer
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-combine %s > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-combine %s -sil-disable-pass=SILCombine > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-combine %s -sil-disable-pass=SILCombine -sil-disable-pass-only-function=test > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-combine %s -sil-disable-pass=SILCombine -sil-disable-pass-only-function=other > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-combine %s -sil-disable-pass=simplify-begin_cow_mutation > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-combine %s -sil-disable-pass=simplify-begin_cow_mutation -sil-disable-pass-only-function=test > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-combine %s -sil-disable-pass=simplify-begin_cow_mutation -sil-disable-pass-only-function=other > /dev/null

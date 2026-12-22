@@ -37,3 +37,4 @@ struct Pair {
     // so their simultaneous access does not overlap.
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -enable-experimental-feature Lifetimes -primary-file %s -o /dev/null -verify

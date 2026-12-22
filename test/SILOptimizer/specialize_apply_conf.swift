@@ -26,3 +26,4 @@ func main_func<T>(In In : T) {
 func interesting() {
   main_func(In: 3)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -sil-inline-threshold 0 -Xllvm -sil-print-debuginfo -emit-sil -primary-file %s > /dev/null

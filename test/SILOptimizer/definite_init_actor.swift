@@ -439,3 +439,4 @@ actor Customer {
     // CHECK-NEXT: apply [[DEFER]]()
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name test -target %target-swift-5.1-abi-triple -sil-verify-all -Xllvm -sil-print-types -emit-sil %s > /dev/null

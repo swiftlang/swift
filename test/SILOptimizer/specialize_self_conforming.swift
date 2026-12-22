@@ -35,3 +35,4 @@ func callsTakesP<T : P>(_ t: T) {
 func callsTakesPWithP(_ p: P) {
   callsTakesP(p)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name specialize_self_conforming -emit-sil -O -primary-file %s > /dev/null

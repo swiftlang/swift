@@ -221,3 +221,4 @@ bb0(%0 : @owned $NonTrivialStruct):
   %r = tuple ()
   return %r : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -allocbox-to-stack -enable-copy-propagation=requested-passes-only > /dev/null

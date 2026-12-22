@@ -99,3 +99,4 @@ bb0(%0 : $Int):
   %5 = tuple ()
   return %5 : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -simplification -enable-sil-verify-all > /dev/null

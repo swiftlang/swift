@@ -43,3 +43,4 @@ public func testEntry() -> UnsafePointer<Ref>? {
 // CHECK-LABEL: sil {{.*}}4next{{.*}}
 // CHECK-NOT: copy_addr
 // CHECK-LABEL: } // end sil function
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values -O -wmo -sanitize=thread -cxx-interoperability-mode=default -swift-version 6 -I %S/Inputs %s > /dev/null

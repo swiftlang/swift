@@ -315,3 +315,4 @@ print("inLoop:", r18, saved18!.x, saved18!.tag)
 // The objects that did not escape, or were released by `global = nil`.
 // OUTPUT: events: ["deinit 100", "deinit 101", "deinit 103", "deinit 15", "deinit 3"]
 print("events:", events.sorted())
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -module-name main -emit-sil %s > /dev/null

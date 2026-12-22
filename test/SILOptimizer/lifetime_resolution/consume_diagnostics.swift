@@ -505,3 +505,4 @@ func existentialInoutReinitializedOnOneBranch(_ x: inout any P & ~Copyable, _ y:
     x = y
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -enable-lifetime-resolution -verify %s

@@ -77,3 +77,4 @@ public func copy_indirect<NE: ~Escapable>(ne: borrowing NE) -> NE {
 public func copy_inout<NE: ~Escapable>(ne: inout NE) -> NE {
   return copy ne
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-sil -o /dev/null -verify -sil-verify-all -enable-experimental-feature Lifetimes -enable-experimental-feature SuppressedAssociatedTypesWithDefaults -parse-stdlib -module-name Swift

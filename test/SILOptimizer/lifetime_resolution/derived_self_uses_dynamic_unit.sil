@@ -43,3 +43,4 @@ bb0(%0 : @owned $D):
   dealloc_stack %1
   return %11
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -test-runner -o /dev/null > /dev/null

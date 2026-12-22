@@ -30,3 +30,4 @@ public func propagate_roundingmode() -> Int {
 public func round_floating_point(_ x: Float) -> Float {
   return x.rounded()
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -O -Xllvm -sil-print-types -emit-sil  %s > /dev/null

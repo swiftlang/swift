@@ -102,3 +102,7 @@ struct T5: ~Copyable {
     }
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -DEMPTY -emit-sil -verify %s
+// RUN: %target-swift-frontend -enable-sil-opaque-values -DTRIVIAL -emit-sil -verify %s
+// RUN: %target-swift-frontend -enable-sil-opaque-values -DLOADABLE -emit-sil -verify %s
+// RUN: %target-swift-frontend -enable-sil-opaque-values -DADDRESS_ONLY -emit-sil -verify %s

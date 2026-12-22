@@ -29,3 +29,5 @@ public func createNonEmptySet() -> Set<Int> {
     return [1, 2, 3]
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values  -parse-as-library -primary-file %s -O -sil-verify-all -module-name=test -Xllvm -sil-disable-pass=function-signature-opts -emit-sil > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values  -parse-as-library -primary-file %s -Osize -sil-verify-all -module-name=test -Xllvm -sil-disable-pass=function-signature-opts -emit-sil > /dev/null

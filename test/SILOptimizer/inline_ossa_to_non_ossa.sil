@@ -34,3 +34,4 @@ sil @test_inline_stack_violating_ossa_func : $@convention(thin) () -> () {
     return %retval : $()
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -early-inline > /dev/null

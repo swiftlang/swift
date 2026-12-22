@@ -16,3 +16,4 @@ public func testit(_ x: AnyHashable) -> Bool {
   return (x as? FooProtocol) != nil
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil %s > /dev/null

@@ -42,3 +42,4 @@ struct NC: ~Copyable {
 func mutableInoutNCCapture(_ n: inout NC) {
   nonescaping { n.mutate() }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-sil -enable-lifetime-resolution -sil-verify-all

@@ -88,3 +88,4 @@ func testit() {
 
 testit()
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values  -primary-file %s -O -sil-verify-all -module-name=test -emit-sil > /dev/null

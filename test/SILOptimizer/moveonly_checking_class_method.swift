@@ -20,3 +20,4 @@ func test2(bar: Bar.Type) -> Bool {
     }
     return true
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -verify %s

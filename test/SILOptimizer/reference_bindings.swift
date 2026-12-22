@@ -28,3 +28,4 @@ func varBindingTest3() {
     }
     x = "2"
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -verify -sil-verify-all -enable-experimental-feature ReferenceBindings -emit-sil %s

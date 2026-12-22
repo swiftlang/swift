@@ -39,3 +39,4 @@ public func testit<T: P>(_ t: T) {
   b.foo()
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O %s -emit-ir -o /dev/null

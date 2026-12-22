@@ -286,3 +286,5 @@ func mutableSpanReturnVar(_ ref: ArrayRef) -> MutableSpan<Int> {
   ref.array.mutableSpan // expected-error {{lifetime-dependent value escapes its scope}}
   // expected-note @-1 {{it depends on this scoped access to variable 'array'}}
 } // expected-note {{this use causes the lifetime-dependent value to escape}}
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-sil -o /dev/null -verify -sil-verify-all -module-name test -enable-experimental-feature Lifetimes
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-sil -O -o /dev/null -verify -sil-verify-all -module-name test -enable-experimental-feature Lifetimes

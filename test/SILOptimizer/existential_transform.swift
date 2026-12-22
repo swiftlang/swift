@@ -455,3 +455,4 @@ let zz:Int32 = getName_wrapper()
 let _ = find_wrapper()
 return x + y + z + Int(zz)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -Xllvm -enable-existential-specializer -Xllvm -sil-disable-pass=GenericSpecializer -Xllvm -sil-disable-pass=FunctionSignatureOpts -Xllvm -sil-disable-pass=SILCombine -emit-sil -sil-verify-all %s > /dev/null

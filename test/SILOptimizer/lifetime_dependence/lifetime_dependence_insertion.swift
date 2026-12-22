@@ -62,3 +62,4 @@ func bv_borrow_var(p: UnsafeRawPointer, i: Int) {
 func bv_pointer_convert(p: UnsafePointer<Int>) -> BV {
   BV(p, 0)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -Xllvm -sil-print-types -emit-sil -Xllvm -sil-print-types -Xllvm -sil-print-after=lifetime-dependence-insertion -sil-verify-all -module-name test -enable-experimental-feature Lifetimes -o /dev/null > /dev/null

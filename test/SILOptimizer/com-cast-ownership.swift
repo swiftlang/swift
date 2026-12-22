@@ -36,3 +36,4 @@ public protocol NativeTarget: AnyObject {}
 public func native(_ source: any NativeSource) -> (any NativeTarget)? {
   source as? any NativeTarget
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -enable-experimental-com-interop -I %t -O -emit-sil -sil-verify-all %s > /dev/null

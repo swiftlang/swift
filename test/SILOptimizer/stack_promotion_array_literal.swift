@@ -43,3 +43,4 @@ public func test2(_ p: Proto) -> Int {
   }
   return b
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -O -module-name=test %s -emit-sil > /dev/null

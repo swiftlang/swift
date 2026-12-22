@@ -8,3 +8,4 @@ public struct Unavailable {
 
   static let j = S()
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -unavailable-decl-optimization=stub %s

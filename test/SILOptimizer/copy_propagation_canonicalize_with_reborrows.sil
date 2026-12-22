@@ -386,3 +386,4 @@ bb2(%7 : @reborrow $X):
   %13 = tuple ()
   return %13
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -copy-propagation -enable-sil-verify-all %s > /dev/null

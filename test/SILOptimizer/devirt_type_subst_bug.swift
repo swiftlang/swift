@@ -18,3 +18,4 @@
 func asHex(a: [UInt8]) -> String {
   return a.map { "0x" + String($0, radix: 16) }.joined(separator: "")
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -emit-object %s

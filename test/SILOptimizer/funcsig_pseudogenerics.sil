@@ -29,3 +29,4 @@ sil @objcMethod : $@convention(objc_method) @pseudogeneric <T: AnyObject> (Int64
 entry(%0 : $Int64, %1 : $GenericClass<T>):
   return undef : $()
 }
+// RUN: %target-sil-opt(mock-sdk: %clang-importer-sdk-nosource -I %t) -enable-sil-opaque-values -function-signature-opts -sil-fso-optimize-if-not-called %s > /dev/null

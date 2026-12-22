@@ -7,3 +7,4 @@ func foo(_ xs: consuming AsyncStream<Int>) async {
     for await _ in xs {}
   }
 }
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values -sil-verify-all -verify %s

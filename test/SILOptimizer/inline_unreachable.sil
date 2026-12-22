@@ -39,3 +39,4 @@ bb2(%13 : @owned $any Error):
   throw %13                                       
 } 
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -inline -dead-object-elimination %s > /dev/null

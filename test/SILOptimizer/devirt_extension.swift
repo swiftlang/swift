@@ -29,3 +29,4 @@ struct D : DrawingElement {
 public func test1111() -> Int32 {
   return (D() as DrawingElement).boundingBox
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil %s > /dev/null

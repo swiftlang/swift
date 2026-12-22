@@ -557,3 +557,4 @@ sil @_provide_struct : $@convention(thin) () -> @owned DepStruct
 
 sil @provide_tuple : $@convention(thin) () -> @owned (Array<X>, Builtin.Int64)
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all -global-property-opt %s > /dev/null

@@ -90,3 +90,4 @@ bb0:
 // CHECK-LABEL: sil shared @$s13two_args_deadTf4nnd_n
 // CHECK: builtin
 // CHECK: return
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all -dead-arg-signature-opt %s > /dev/null

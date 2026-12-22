@@ -502,3 +502,4 @@ bb3:
   %9999 = tuple ()
   return %9999 : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -test-runner -enable-experimental-feature CoroutineFunctions %s -o /dev/null > /dev/null

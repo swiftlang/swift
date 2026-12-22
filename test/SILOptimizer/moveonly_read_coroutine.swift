@@ -138,3 +138,7 @@ func test(p: P) {
   // assume(p[0].consumingFunc() == 0) // FIXME: the move-checker's diagnostics produced for this code are non-deterministic?
 }
 
+// RUN: not %target-swift-frontend -enable-sil-opaque-values -DADDRESS_ONLY -emit-sil -verify %s
+// RUN: not %target-swift-frontend -enable-sil-opaque-values -DLOADABLE -emit-sil -verify %s
+// RUN: not %target-swift-frontend -enable-sil-opaque-values -DTRIVIAL -emit-sil -verify %s
+// RUN: not %target-swift-frontend -enable-sil-opaque-values -DEMPTY -emit-sil -verify %s

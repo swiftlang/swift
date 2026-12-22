@@ -72,3 +72,4 @@ struct S: ~Copyable {
 }
 
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name test -O -emit-sil -primary-file %s > /dev/null

@@ -24,3 +24,5 @@ var nested: InlineArray<2, InlineArray<2, Int>> = [[1, 2], [3, 4]]
 public func use() -> UInt64 {
   return arr[1] + zeroes[2] + UInt64(nested[1][0])
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -Onone -disable-availability-checking -module-name=test -emit-sil %s > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -Onone -disable-availability-checking -module-name=test -emit-ir %s > /dev/null

@@ -37,3 +37,4 @@ extension Sequence where Element: StringProtocol {
     return result
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-stdlib -O -Xllvm -sil-disable-pass=function-signature-opts -emit-sil %s > /dev/null

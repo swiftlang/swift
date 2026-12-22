@@ -1249,3 +1249,4 @@ exit:
 // =============================================================================
 // access scope tests                                                         }}
 // =============================================================================
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -compute-side-effects -copy-propagation -enable-sil-verify-all %s > /dev/null

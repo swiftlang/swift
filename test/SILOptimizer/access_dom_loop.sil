@@ -118,3 +118,4 @@ bb4:
 bb5:
   br bb2
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -access-enforcement-dom %s -enable-sil-verify-all > /dev/null

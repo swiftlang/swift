@@ -26,3 +26,4 @@ struct X : R {
 func test(x: X) {
   g(x)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values  -O -sil-inline-threshold 0 -emit-sil -primary-file %s > /dev/null

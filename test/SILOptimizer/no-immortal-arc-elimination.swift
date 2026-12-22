@@ -28,3 +28,4 @@ func constantArray() -> [Int] {
   return [1, 2, 3]
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -primary-file %s -O -sil-verify-all -Xllvm -sil-disable-pass=function-signature-opts -module-name=test -O -target arm64-apple-ios12.5.8 -emit-sil > /dev/null

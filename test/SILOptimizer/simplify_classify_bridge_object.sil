@@ -32,3 +32,4 @@ bb0(%0 : $MyArray):
   return %2 : $(Builtin.Int1, Builtin.Int1)
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -onone-simplification -simplify-instruction=classify_bridge_object > /dev/null

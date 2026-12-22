@@ -75,3 +75,4 @@ func borrowedSubject(_ box: borrowing any P & ~Copyable) -> Int {
   if let s = box as? Small { return s.tag } // expected-note {{consumed here}}
   return -1
 }
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values %s -target %target-future-triple -sil-verify-all -verify

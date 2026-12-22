@@ -159,3 +159,4 @@ class Cat : FakeNSObject {
     self.init(n: 0, after: after)
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Xllvm -sil-print-types -emit-sil -enable-copy-propagation=false -disable-objc-attr-requires-foundation-module %s > /dev/null

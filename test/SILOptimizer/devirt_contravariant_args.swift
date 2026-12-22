@@ -87,3 +87,4 @@ func driver() -> () {
 }
 
 driver()
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -primary-file %s -emit-sil -sil-inline-threshold 1000 -sil-verify-all > /dev/null

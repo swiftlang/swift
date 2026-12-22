@@ -166,3 +166,4 @@ func calltests() {
 
 calltests()
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values  -primary-file %s -O -sil-verify-all -module-name=test -Xllvm -sil-print-types -emit-sil > /dev/null

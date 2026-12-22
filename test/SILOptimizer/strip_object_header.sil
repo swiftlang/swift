@@ -108,3 +108,4 @@ bb3(%4 : $C):
   return %6 : $()
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values  %s -strip-object-headers > /dev/null

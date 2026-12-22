@@ -93,3 +93,5 @@ struct PBox: ~Copyable {
 func existentialFieldConsumed(_ b: consuming PBox) {
   b.e.con()
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -enable-lifetime-resolution -sil-verify-all -verify %s -o /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -enable-lifetime-resolution -disable-sil-opaque-values -sil-verify-all -verify %s -o /dev/null

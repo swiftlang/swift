@@ -23,3 +23,4 @@ func test1<T>(_ x: T) {
     consumeValue(x2) // expected-error {{'x2' is borrowed and cannot be consumed}}
     // expected-note @-1 {{consumed here}}
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -enable-experimental-move-only -verify %s -emit-sil

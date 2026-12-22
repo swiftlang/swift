@@ -184,3 +184,4 @@ bb0(%0 : $C):
   %3 = end_init_let_ref %2 : $E
   return undef : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -rc-id-dumper %s -o /dev/null > /dev/null

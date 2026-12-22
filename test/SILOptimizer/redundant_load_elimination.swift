@@ -66,3 +66,4 @@ public func test3(_ arr: Array<Int>, index: Int) -> Int {
   return arr[index] + arr[index]
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -module-name test %s -O -Xllvm -sil-print-types -emit-sil > /dev/null

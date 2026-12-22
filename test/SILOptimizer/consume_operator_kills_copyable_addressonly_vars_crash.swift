@@ -21,3 +21,4 @@ public func copyableVarArgTestCCFlowReinitOutOfBlockTest(_ k: inout Klass) {
     k.doSomething()
 }
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -parse-stdlib -emit-sil -o /dev/null

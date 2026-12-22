@@ -131,3 +131,5 @@ public func foo(_ x: Int64) {
 // SIL-OPT-LABEL: } // end sil function '$s18pgo_si_inlinelarge3fooyys5Int64VF'
 
 foo(100)
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -profile-use=%t/default.profdata -emit-sorted-sil -Xllvm -sil-print-types -emit-sil -module-name pgo_si_inlinelarge -o - > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -profile-use=%t/default.profdata -O -emit-sorted-sil -Xllvm -sil-print-types -emit-sil -module-name pgo_si_inlinelarge -o - > /dev/null

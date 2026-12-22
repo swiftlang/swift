@@ -30,3 +30,4 @@ public func testObjCGenericParamChangeSubclass(_ a: GenericClass<NSMutableString
 public func testObjCGenericParamChangeSuperclass(_ a: GenericSubclass<NSMutableString>) -> GenericClass<NSString> {
   return a as! GenericClass<NSString>
 }
+// RUN: %target-swift-frontend(mock-sdk: %clang-importer-sdk) -enable-sil-opaque-values -module-name cast_folding_objc_generics -O -Xllvm -sil-disable-pass=FunctionSignatureOpts -Xllvm -sil-disable-pass=PerfInliner -emit-sil %s > /dev/null

@@ -25,3 +25,4 @@ func funky() {
   borrow(c)
   barrier()
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -enable-lexical-lifetimes=false -O -module-name=main %s > /dev/null

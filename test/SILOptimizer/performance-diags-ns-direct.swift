@@ -30,3 +30,4 @@ import ObjCModule
 func test(i: Interface) {
   i.test()
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-ir -verify -I %t/Inputs %t/test.swift

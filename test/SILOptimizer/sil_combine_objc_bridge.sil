@@ -56,3 +56,4 @@ bb0(%0 : $*AddressOnlyError):
   dealloc_stack %1 : $*Error
   return %9 : $Error
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -sil-combine > /dev/null

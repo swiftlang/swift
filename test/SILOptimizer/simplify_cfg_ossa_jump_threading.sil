@@ -318,3 +318,4 @@ bb5:
 bb6(%28 : $Bool):
   return %28 : $Bool
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -test-runner -sil-infinite-jump-threading-budget %s > /dev/null

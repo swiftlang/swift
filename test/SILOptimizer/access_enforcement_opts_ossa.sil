@@ -2074,3 +2074,4 @@ bb5:
 bb4:
   br bb1
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -sil-verify-all -access-enforcement-opts -I %S/Inputs/abi %s > /dev/null

@@ -570,3 +570,5 @@ bb6:
   return %r
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-experimental-feature MoveOnlyEnumDeinits %s -onone-simplification -simplify-instruction=destroy_value > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-experimental-feature MoveOnlyEnumDeinits %s -simplification -simplify-instruction=destroy_value > /dev/null

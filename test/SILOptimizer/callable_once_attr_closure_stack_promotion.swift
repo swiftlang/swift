@@ -203,3 +203,4 @@ func fail(_ message: @autoclosure @callable(once) () -> String) -> Never {
 public func unexpected(_ error: __owned any Error) {
   fail("unexpected error: \(String(reflecting: error))")
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -enable-experimental-feature OnceFunctions -sil-verify-all %s > /dev/null

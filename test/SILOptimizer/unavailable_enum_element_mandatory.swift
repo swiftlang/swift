@@ -206,3 +206,4 @@ public func testFullyCoveredSwitchWithPayloadResilient(_ e: ResilientEnumWithUna
   case .double(_): ()
   }
 }
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values -Xllvm -sil-print-types -module-name Test -parse-as-library %s -verify -unavailable-decl-optimization=complete -Onone -I %t > /dev/null

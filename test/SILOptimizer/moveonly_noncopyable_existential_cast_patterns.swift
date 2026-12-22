@@ -95,3 +95,4 @@ func letStoredProperty(_ h: consuming LetHolder) -> Int {
   if case let b as Big = h.inner { return b.tag } // expected-note {{consumed again here}}
   return -2
 }
+// RUN: not %target-swift-emit-sil -enable-sil-opaque-values %s -target %target-future-triple -sil-verify-all -verify

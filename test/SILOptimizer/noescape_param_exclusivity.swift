@@ -46,3 +46,4 @@ func test5(outer: (() throws -> Int) throws -> Int) throws -> Int {
 
   return try descend(outer)
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil %s -verify

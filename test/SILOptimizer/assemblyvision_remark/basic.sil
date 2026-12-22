@@ -106,3 +106,4 @@ bb0:
                                         // expected-note @-9 {{of 'swiftEmptyArrayStorage'}}
   return %2 : $EmptyArrayStorage
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-opt-remark-ignore-always-infer -assemblyvisionremarkgen-declless-debugvalue-use-sildebugvar-info -assembly-vision-remark-generator -sil-remarks-missed=sil-assembly-vision-remark-gen -verify %s -o /dev/null

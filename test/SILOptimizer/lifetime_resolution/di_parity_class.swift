@@ -189,3 +189,5 @@ class UseAfterInit {
     l = Link()
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -enable-lifetime-resolution -verify -verify-additional-prefix lr- %s
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -disable-lifetime-resolution -verify -verify-additional-prefix di- %s

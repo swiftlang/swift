@@ -27,3 +27,4 @@ class C<T, U : BinaryInteger> {
 
   init() {}
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil %s

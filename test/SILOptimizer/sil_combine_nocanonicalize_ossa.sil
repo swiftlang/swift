@@ -103,3 +103,4 @@ bb1:
   return %c : $Optional<Builtin.NativeObject>
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -sil-combine -sil-combine-canonicalize=false > /dev/null

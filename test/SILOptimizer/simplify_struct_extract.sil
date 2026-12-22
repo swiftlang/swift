@@ -41,3 +41,4 @@ bb0(%0 : @guaranteed $String, %1 : @guaranteed $String):
   return %4 : $String
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -onone-simplification -simplify-instruction=struct_extract > /dev/null

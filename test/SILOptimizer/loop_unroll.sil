@@ -758,3 +758,4 @@ bb3:
   %9 = tuple()
   return %9 : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all -loop-unroll %s > /dev/null

@@ -49,3 +49,6 @@ public func nested() -> Int {
 // PRINT: begin_access [modify] [dynamic]
 
 // closure_group_scheduling_back_deployed.swift covers @backDeployed, on macOS.
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil %s -module-name E -sil-verify-all -o - > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil %s -module-name E -Xllvm -sil-print-closure-groups -o /dev/null > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil %s -module-name E -Xllvm -sil-print-after=access-enforcement-selection -Xllvm '-sil-print-function=$s1E7escapesSiyFyyXEfU0_' -o /dev/null > /dev/null

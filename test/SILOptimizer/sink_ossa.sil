@@ -848,3 +848,4 @@ bb2:
 bb3(%r : $Builtin.Int64):
   return %r
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -code-sinking > /dev/null

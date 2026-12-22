@@ -168,3 +168,4 @@ struct Outer5<Param>: P {
 testFoo6(Outer<Start>.self)
 // Check a more complex, but similar idea.
 testFoo7(Outer1<Start>.self)
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil -enforce-exclusivity=unchecked -Xllvm -sil-print-generic-specialization-loops -Xllvm -sil-print-generic-specialization-info %s > /dev/null

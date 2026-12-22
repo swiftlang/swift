@@ -6,3 +6,4 @@
 func createEmptyArray() {
   _ = [Int]() // expected-error {{ending the lifetime of a value of type}}
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -disable-availability-checking -import-objc-header %S/Inputs/perf-annotations.h -emit-sil %s -o /dev/null -verify

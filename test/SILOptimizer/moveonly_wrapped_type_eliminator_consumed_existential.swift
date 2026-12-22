@@ -19,3 +19,5 @@ func foo() {
     let p: any P & ~Copyable = S()
     process(p: p)
 }
+// RUN: not %target-swift-frontend -enable-sil-opaque-values -emit-sil -sil-verify-all %s
+// RUN: not %target-swift-frontend -enable-sil-opaque-values -O -emit-sil -sil-verify-all %s

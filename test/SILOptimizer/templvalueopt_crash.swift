@@ -22,3 +22,4 @@ public func test() -> S<Klass> {
 }
 
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -O -sil-verify-all -emit-sil -o /dev/null

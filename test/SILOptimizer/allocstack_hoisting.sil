@@ -320,3 +320,5 @@ bb0(%0 : $*T):
   return %r : $()
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -alloc-stack-hoisting > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -alloc-stack-hoisting -sil-merge-stack-slots=false > /dev/null

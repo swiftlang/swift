@@ -22,3 +22,4 @@ func callsG(_ c: C) {
 }
 
 callsG(C())
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil %s

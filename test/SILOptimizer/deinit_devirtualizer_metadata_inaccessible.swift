@@ -140,3 +140,6 @@ final class Holder {
   var m2 = Manager2()
   var m3 = Manager3()
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -target %target-swift-6.2-abi-triple -emit-sil -O -wmo -module-name main -I %t -sil-verify-all %t/Main.swift > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -target %target-swift-6.2-abi-triple -emit-ir -O -wmo -module-name main -I %t %t/Main.swift > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -target %target-swift-6.2-abi-triple -emit-ir -Onone -wmo -module-name main -I %t %t/Main.swift > /dev/null

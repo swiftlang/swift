@@ -56,3 +56,4 @@ struct EmptyCopyable {
 }
 
 func makeEmptyCopyable() -> EmptyCopyable { EmptyCopyable() }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -enable-lifetime-resolution -sil-verify-all -module-name init_empty_noncopyable -sil-stop-optzns-before-lowering-ownership -enable-experimental-feature RawLayout %s > /dev/null

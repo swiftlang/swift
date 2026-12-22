@@ -165,3 +165,4 @@ bb2:
   %9999 = tuple()
   return %9999 : $()
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -enforce-exclusivity=none -enable-sil-verify-all -sroa-bb-args %s > /dev/null

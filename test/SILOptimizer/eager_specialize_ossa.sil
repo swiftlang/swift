@@ -1090,3 +1090,6 @@ sil_witness_table hidden Int64: ThrowingP module eager_specialize_throwing_funct
 sil_default_witness_table hidden ThrowingP {
   no_default
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all -eager-specializer  %s > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all -eager-specializer  %s -o %t.sil && %target-swift-frontend -enable-sil-opaque-values -module-name=eager_specialize -emit-ir %t.sil > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all -eager-specializer -sil-inline-generics=true -inline %s > /dev/null

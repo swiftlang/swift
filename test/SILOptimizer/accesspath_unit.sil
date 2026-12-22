@@ -204,3 +204,4 @@ bb1(%yield : $*Int64, %token : @guaranteed $Builtin.SILToken, %alloc : $*Builtin
 bb2(%e : @owned $any Error):
   throw %e : $any Error
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -test-runner %s -o /dev/null > /dev/null

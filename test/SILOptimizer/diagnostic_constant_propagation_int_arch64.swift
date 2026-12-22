@@ -240,3 +240,4 @@ func testIntToFloatConversion() {
   // No warnings are emitted for conversion through explicit constructor calls.
   _blackHole(Double(9_007_199_254_740_993))
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -primary-file %s -o /dev/null -verify

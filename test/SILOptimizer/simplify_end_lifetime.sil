@@ -298,3 +298,4 @@ bb0:
   return %r
 }
 
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -simplification -simplify-instruction=end_lifetime > /dev/null

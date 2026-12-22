@@ -269,3 +269,5 @@ func check_call_on_downcasted_instance(_ a: A7) -> Bool {
   }
   return a.foo()
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -module-name devirt_default_case -Xllvm -sil-print-types -emit-sil %s > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -module-name devirt_default_case -Xllvm -sil-print-types -emit-sil -enable-testing %s > /dev/null

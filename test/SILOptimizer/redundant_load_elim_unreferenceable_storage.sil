@@ -115,3 +115,4 @@ bb0(%0 : $*NonTrivialWithBitfield, %1 : @owned $RefCounted):
   %4 = tuple ()
   return %4
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %t/test.sil -I %t -enable-experimental-cxx-interop -redundant-load-elimination > /dev/null

@@ -80,3 +80,5 @@ public func boxSubject(_ x: consuming any P & ~Escapable) -> Bool { x is Any }
 // CHECK-NOT: integer_literal $Builtin.Int1
 // CHECK: checked_cast_addr_br
 public func archetypeSubject<S: ~Escapable>(_ x: consuming S) -> Bool { x is Any }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Onone -Xllvm -sil-print-types -emit-sil %s -enable-experimental-feature Lifetimes > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -Xllvm -sil-print-types -emit-sil %s -enable-experimental-feature Lifetimes > /dev/null

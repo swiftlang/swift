@@ -94,3 +94,4 @@ bb0(%value: $(Builtin.Int32, Builtin.Int64)):
   dealloc_stack %storage : $*(Builtin.Int32, Builtin.Int64)
   return %result : $Builtin.Int32
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all -sroa %s > /dev/null

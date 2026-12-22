@@ -47,3 +47,4 @@ struct Holder {
     try mayFail()
   } // expected-error {{cannot throw after the function yields}}
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -enable-experimental-feature SingleYieldFunctions -verify %s -o /dev/null

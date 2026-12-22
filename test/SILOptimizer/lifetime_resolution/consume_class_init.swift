@@ -215,3 +215,4 @@ class DerivedThrowAfterConsume: Base {
     t = Tree()
   }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -enable-lifetime-resolution -sil-verify-all -verify %s -o /dev/null

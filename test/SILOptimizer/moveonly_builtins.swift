@@ -34,3 +34,4 @@ public func checkIllegal() {
   let _: NC = Builtin.zeroInitializer()
 #endif
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -sil-verify-all -verify -verify-ignore-unrelated %s -enable-builtin-module

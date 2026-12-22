@@ -166,3 +166,5 @@ func test() {
 }
 
 test()
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-module -parse-as-library -O -enable-library-evolution -target %target-swift-6.2-abi-triple -enable-experimental-feature Lifetimes -module-name IterableLib %t/library.swift -emit-module-path %t/IterableLib.swiftmodule
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -I %t -target %target-swift-6.2-abi-triple -enable-experimental-feature Lifetimes -module-name main %t/client.swift -Xllvm '-sil-print-function=$ss11InlineArrayVyxq_G11IterableLib04TestC0ADRi__rlAdEP21makeBorrowingIterator0egH0QzyFTW$3__SiTg5' -o /dev/null 2> %t/thunk.sil

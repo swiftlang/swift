@@ -47,3 +47,4 @@ bb3:
 }
 
 
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -cond-fail-optimization > /dev/null

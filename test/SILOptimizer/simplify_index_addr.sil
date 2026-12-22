@@ -202,3 +202,4 @@ bb0(%ptr : $Builtin.RawPointer):
   %val   = load %inner
   return %val
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -simplification -simplify-instruction=index_addr > /dev/null

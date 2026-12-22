@@ -293,3 +293,4 @@ public func g_optclass(_ i: Int) -> Box? {
 // CHECK-LABEL: sil shared @$s4test16a_consumingParamys5UInt8VSayAA1EVGn_S2itFTf4gnn_n
 // CHECK-NOT:     alloc_stack
 // CHECK-LABEL: } // end sil function '$s4test16a_consumingParamys5UInt8VSayAA1EVGn_S2itFTf4gnn_n'
+// RUN: %target-swift-frontend -enable-sil-opaque-values  -primary-file %s -O -disable-availability-checking -module-name=test -emit-sil -parse-as-library > /dev/null
