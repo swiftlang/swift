@@ -9,11 +9,13 @@
 // Performance hints about the generated declarations are silenced; those
 // about the user's own declarations stay.
 
-// CHECK: PerformanceHints.swift:[[@LINE+9]]:{{[0-9]+}}: warning: Performance: 'delegate' uses an existential
-// CHECK: PerformanceHints.swift:[[@LINE+12]]:{{[0-9]+}}: warning: Performance: 'delegate' uses an existential
+// CHECK: PerformanceHints.swift:[[@LINE+11]]:{{[0-9]+}}: warning: Performance: 'delegate' uses an existential
+// CHECK: PerformanceHints.swift:[[@LINE+14]]:{{[0-9]+}}: warning: Performance: 'delegate' uses an existential
 
 protocol Delegate {}
 
+// Hints about the owner aren't under test and may change with the group.
+@diagnose(PerformanceHints, as: ignored, reason: "not under test")
 final class Owner { var pImpl: UnsafeMutableRawPointer? }
 
 @Pimpl(copyable: true)
