@@ -1098,12 +1098,13 @@ public:
 
   /// Given a referenced value and the substituted formal type of a
   /// resulting l-value expression, produce the substituted formal
-  /// type of the storage of the value.
+  /// type of the storage of the value. \p subs are the substitutions of the
+  /// value's context that produced \p lvalueType.
   ///
   /// \return - always an address type
   SILType getSubstitutedStorageType(TypeExpansionContext context,
                                     AbstractStorageDecl *value,
-                                    Type lvalueType);
+                                    SubstitutionMap subs, Type lvalueType);
 
   /// Known types for bridging.
 #define BRIDGING_KNOWN_TYPE(BridgedModule,BridgedType) \
