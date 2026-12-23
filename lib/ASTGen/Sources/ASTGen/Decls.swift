@@ -698,10 +698,12 @@ extension ASTGenVisitor {
     }
 
     // The first accessor of each kind is the one that counts.
-    var first: [swift.AccessorKind: ParsedAccessor] = [:]
-    for accessor in accessors where first[accessor.kind] == nil {
-      first[accessor.kind] = accessor
-    }
+    // This is a 'let' so that the nested functions below capture it by value:
+    // boxing it crashes the debug info type round-trip in older compilers.
+    let first = Dictionary(
+      accessors.lazy.map { ($0.kind, $0) },
+      uniquingKeysWith: { earlier, _ in earlier }
+    )
     func accessor(_ kind: swift.AccessorKind) -> ParsedAccessor? { first[kind] }
 
     let coroutineAccessors = self.ctx.langOpts.hasFeature(.CoroutineAccessors)

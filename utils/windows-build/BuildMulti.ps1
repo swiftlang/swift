@@ -81,7 +81,7 @@ param
   [object] $UseHostToolchain = $true,
 
   # Debug Information
-  [switch] $DebugInfo,
+  [switch] $DebugInfo = $true,
 
   # Android SDK Options
   [switch] $Android = $false,
