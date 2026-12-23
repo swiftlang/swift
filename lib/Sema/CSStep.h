@@ -603,6 +603,18 @@ class DisjunctionStep final : public BindingStep<DisjunctionChoiceProducer> {
   std::optional<Score> BestNonGenericScore;
   std::optional<std::pair<Constraint *, Score>> LastSolvedChoice;
 
+  /// The number of fixes and solutions recorded before the active choice
+  /// was attempted. Fixes are counted the way \c Solution::Fixes includes
+  /// them, i.e. since the innermost partial solution scope was entered.
+  unsigned NumFixesBeforeChoice = 0;
+  unsigned NumSolutionsBeforeChoice = 0;
+
+  /// Whether every fix the last solved choice needed is located outside of
+  /// the expression this disjunction belongs to. Only computed while
+  /// disjunctions are short-circuited in the relaxed way, see
+  /// \c ConstraintSystem::RelaxedDiagnosticShortCircuit.
+  bool LastSolvedChoiceHasOnlyUnrelatedFixes = false;
+
 public:
   DisjunctionStep(
       ConstraintSystem &cs,
@@ -651,6 +663,11 @@ private:
   bool shouldStopAt(const DisjunctionChoice &choice) const override;
   bool shortCircuitDisjunctionAt(Constraint *currentChoice,
                                  Constraint *lastSuccessfulChoice) const;
+
+  /// Whether every fix introduced by the active choice is located outside
+  /// of the expression this disjunction belongs to, i.e. it is neither
+  /// anchored at that expression nor at one of its parents.
+  bool activeChoiceHasOnlyUnrelatedFixes() const;
 
   bool shouldSkipGenericOperators() const {
     if (!BestNonGenericScore)

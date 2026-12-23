@@ -64,6 +64,13 @@ void ConstraintSystem::startExpression(ASTNode node) {
   startExpressionTimer();
 }
 
+/// How much smaller the budget of the search for a possible cause of a too
+/// complex expression is. When that search finds a cause, it usually needs
+/// only a small part of the budget (at most about 3% of the default scope
+/// limit in the cases we measured), while a well-formed expression that is
+/// too complex uses all of it and gets no note.
+static constexpr unsigned PossibleCauseOfTooComplexBudgetDivisor = 8;
+
 bool ConstraintSystem::isTooComplex(size_t solutionMemory) {
   if (isAlreadyTooComplex.first)
     return true;
@@ -101,15 +108,44 @@ bool ConstraintSystem::isTooComplex(size_t solutionMemory) {
 
   auto &opts = getASTContext().TypeCheckerOpts;
 
+  // The search for a possible cause only adds notes to an error that has
+  // already been emitted, so it gets a fraction of the budget.
+  unsigned budgetDivisor = RelaxedDiagnosticShortCircuit
+                               ? PossibleCauseOfTooComplexBudgetDivisor
+                               : 1;
+
   // Bail out once we've looked at a really large number of choices.
-  if (opts.SolverScopeThreshold && NumSolverScopes > opts.SolverScopeThreshold)
+  if (opts.SolverScopeThreshold &&
+      NumSolverScopes > opts.SolverScopeThreshold / budgetDivisor)
     return markTooComplex(getCurrentSourceRange(), "exceeded scope limit");
 
   // Bail out once we've taken a really large number of steps.
-  if (opts.SolverTrailThreshold && NumTrailSteps > opts.SolverTrailThreshold)
+  if (opts.SolverTrailThreshold &&
+      NumTrailSteps > opts.SolverTrailThreshold / budgetDivisor)
     return markTooComplex(getCurrentSourceRange(), "exceeded trail limit");
 
   return false;
+}
+
+bool ConstraintSystem::restartAfterTooComplex() {
+  ASSERT(isAlreadyTooComplex.first);
+
+  auto CancellationFlag = getASTContext().CancellationFlag;
+  if (CancellationFlag && CancellationFlag->load(std::memory_order_relaxed))
+    return false;
+
+  // The time and memory limits apply to the expression as a whole, so
+  // another attempt would run into them right away.
+  if (Timer && Timer->isExpired())
+    return false;
+
+  if (MaxMemory > getASTContext().TypeCheckerOpts.SolverMemoryThreshold)
+    return false;
+
+  isAlreadyTooComplex = {false, SourceRange()};
+  NumSolverScopes = 0;
+  NumTrailSteps = 0;
+  return true;
 }
 
 ComplexityTracker::ComplexityTracker(ConstraintSystem &CS,
@@ -2167,6 +2203,142 @@ SolutionResult ConstraintSystem::salvage() {
 
   // Could not produce a specific diagnostic; punt to the client.
   return SolutionResult::forUndiagnosedError();
+}
+
+void ConstraintSystem::diagnosePossibleCauseOfTooComplex() {
+  if (shouldSuppressDiagnostics() || !restartAfterTooComplex())
+    return;
+
+  if (isDebugMode()) {
+    llvm::errs() << "---Looking for a possible cause of too complex---\n";
+  }
+
+  llvm::SaveAndRestore<bool> relaxedShortCircuit(RelaxedDiagnosticShortCircuit,
+                                                 true);
+
+  SmallVector<Solution, 2> viable;
+
+  SolverState state(*this, FreeTypeVariableBinding::Disallow);
+  state.recordFixes = true;
+
+  solveImpl(viable);
+
+  state.Trail.close();
+
+  if (isTooComplex(viable) || viable.empty())
+    return;
+
+  // A solution with fixes is only a guess here: the attempt that ran out of
+  // budget may not have established that the expression is ill-formed, and
+  // relaxed short-circuiting skips choices. A fix whose expression contains
+  // the expression of another fix is likely to be a consequence of the
+  // other one, so only the innermost fixes of a solution are considered,
+  // and only if every solution agrees on them.
+  using FixSite = std::pair<Expr *, FixKind>;
+
+  auto getInnermostFixes =
+      [&](const Solution &solution,
+          SmallVectorImpl<ConstraintFix *> &result) -> bool {
+    SmallVector<std::pair<Expr *, ConstraintFix *>, 4> fixes;
+    for (auto *fix : solution.Fixes) {
+      // Warnings are not a reason for the expression to be invalid.
+      if (!fix->isFatal())
+        continue;
+
+      auto *anchor = getAsExpr(fix->getAnchor());
+      if (!anchor)
+        return false;
+
+      fixes.push_back({anchor, fix});
+    }
+
+    auto contains = [&](Expr *outer, Expr *inner) {
+      for (auto *parent = getParentExpr(inner); parent;
+           parent = getParentExpr(parent)) {
+        if (parent == outer)
+          return true;
+      }
+      return false;
+    };
+
+    for (const auto &fix : fixes) {
+      bool containsOtherFix = llvm::any_of(fixes, [&](const auto &other) {
+        return other.first != fix.first && contains(fix.first, other.first);
+      });
+      if (!containsOtherFix)
+        result.push_back(fix.second);
+    }
+
+    return !result.empty();
+  };
+
+  auto getSites = [](ArrayRef<ConstraintFix *> fixes) {
+    llvm::SmallSetVector<FixSite, 4> sites;
+    for (auto *fix : fixes)
+      sites.insert({getAsExpr(fix->getAnchor()), fix->getKind()});
+    return sites;
+  };
+
+  SmallVector<ConstraintFix *, 4> firstFixes;
+  if (!getInnermostFixes(viable.front(), firstFixes))
+    return;
+
+  auto sites = getSites(firstFixes);
+  for (const auto &solution : llvm::drop_begin(viable)) {
+    SmallVector<ConstraintFix *, 4> fixes;
+    if (!getInnermostFixes(solution, fixes))
+      return;
+
+    auto otherSites = getSites(fixes);
+    if (sites.size() != otherSites.size() ||
+        !llvm::all_of(sites, [&](const FixSite &site) {
+          return otherSites.contains(site);
+        }))
+      return;
+  }
+
+  auto best = findBestSolution(viable, /*minimize=*/true);
+  if (!best)
+    return;
+
+  const auto &solution = viable[*best];
+
+  SmallVector<ConstraintFix *, 4> fixes;
+  getInnermostFixes(solution, fixes);
+
+  // These are only hints, so point out one place: the first one in source
+  // order.
+  auto &SM = getASTContext().SourceMgr;
+  Expr *firstAnchor = nullptr;
+  for (auto *fix : fixes) {
+    auto *anchor = getAsExpr(fix->getAnchor());
+    auto loc = anchor->getStartLoc();
+    if (!firstAnchor ||
+        (loc.isValid() && firstAnchor->getStartLoc().isValid() &&
+         SM.isBeforeInBuffer(loc, firstAnchor->getStartLoc())))
+      firstAnchor = anchor;
+  }
+  llvm::erase_if(fixes, [&](ConstraintFix *fix) {
+    return getAsExpr(fix->getAnchor()) != firstAnchor;
+  });
+
+  llvm::SaveAndRestore<bool> asPossibleCause(
+      DiagnosingPossibleCauseOfTooComplex, true);
+
+  // Some failures are diagnosed without going through
+  // FailureDiagnostic::emitDiagnosticAt(), so they are not turned into notes.
+  // Emit nothing rather than a second error: diagnose the fixes once without
+  // emitting anything, and only for real if no error comes out.
+  {
+    DiagnosticTransaction transaction(getASTContext().Diags);
+    diagnoseFixes(solution, fixes);
+    bool hasErrors = transaction.hasErrors();
+    transaction.abort();
+    if (hasErrors)
+      return;
+  }
+
+  diagnoseFixes(solution, fixes);
 }
 
 static void diagnoseOperatorAmbiguity(ConstraintSystem &cs,

@@ -9256,9 +9256,14 @@ namespace {
 /// Emit the fixes computed as part of the solution, returning true if we were
 /// able to emit an error message, or false if none of the fixits worked out.
 bool ConstraintSystem::applySolutionFixes(const Solution &solution) {
+  return diagnoseFixes(solution, solution.Fixes);
+}
+
+bool ConstraintSystem::diagnoseFixes(
+    const Solution &solution, ArrayRef<ConstraintFix *> fixesToDiagnose) {
   /// Collect the fixes on a per-expression basis.
   llvm::SmallDenseMap<ASTNode, SmallVector<ConstraintFix *, 4>> fixesPerAnchor;
-  for (auto *fix : solution.Fixes) {
+  for (auto *fix : fixesToDiagnose) {
     fixesPerAnchor[fix->getAnchor()].push_back(fix);
   }
 
