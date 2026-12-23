@@ -440,6 +440,82 @@ class CrossRepoPRTestCase(scheme_mock.SchemeMockTestCase):
         )
         self.verify_head_for_up_to_date_pr_merge_ref(repo_name=repo_name, pr_id=pr_id)
 
+    def verify_printed_merge_base(
+        self, *, output: str, repo_name: str, rev_scheme_name: str, pr_id: int
+    ):
+        """Verify that the hash printed for `repo_name` after a successful
+        update is annotated with the base branch commit the PR was merged
+        into, since the merge commit does not exist upstream."""
+        repo_path = os.path.join(self.source_root, repo_name)
+        remote_path = self.remote_path(repo_name=repo_name)
+        pr_base_branch = self.get_branch(
+            rev_scheme_name=rev_scheme_name, repo_name=repo_name
+        )
+        head = self.call(["git", "rev-parse", "HEAD"], cwd=repo_path).strip()
+        parents = self.call(
+            ["git", "log", "--pretty=%P", "-1", "HEAD"], cwd=repo_path
+        ).split()
+        base = self.call(
+            ["git", "rev-parse", f"refs/heads/{pr_base_branch}"], cwd=remote_path
+        ).strip()
+        self.assertIn(base, parents)
+        (other,) = [p for p in parents if p != base]
+
+        lines = [
+            line for line in output.splitlines() if line.startswith(f"{repo_name} ")
+        ]
+        self.assertEqual(len(lines), 1, output)
+        self.assertTrue(
+            lines[0].endswith(f": {head} (local merge of {other} into base {base})"),
+            lines[0],
+        )
+
+    def test_print_merge_base_for_up_to_date_pr_merge_ref(self):
+        self.call(self.update_checkout_base_args + ["--clone"])
+        repo_name = "repo1"
+        rev_scheme = "main"
+        pr_id = 1
+        self.set_up_pr_merge_ref(
+            repo_name=repo_name, rev_scheme_name=rev_scheme, pr_id=pr_id, stale=False
+        )
+        output = self.call(
+            self.update_checkout_base_args
+            + [
+                "--scheme",
+                rev_scheme,
+                "--github-comment",
+                f"https://github.com/apple/{repo_name}/pull/{pr_id}",
+            ]
+        )
+        self.verify_printed_merge_base(
+            output=output, repo_name=repo_name, rev_scheme_name=rev_scheme, pr_id=pr_id
+        )
+        # Repositories checked out at an upstream commit are not annotated.
+        for line in output.splitlines():
+            if line.startswith("repo2 "):
+                self.assertNotIn("local merge", line)
+
+    def test_print_merge_base_for_stale_pr_merge_ref(self):
+        self.call(self.update_checkout_base_args + ["--clone"])
+        repo_name = "repo1"
+        rev_scheme = "main"
+        pr_id = 1
+        self.set_up_pr_merge_ref(
+            repo_name=repo_name, rev_scheme_name=rev_scheme, pr_id=pr_id, stale=True
+        )
+        output = self.call(
+            self.update_checkout_base_args
+            + [
+                "--scheme",
+                rev_scheme,
+                "--github-comment",
+                f"https://github.com/apple/{repo_name}/pull/{pr_id}",
+            ]
+        )
+        self.verify_printed_merge_base(
+            output=output, repo_name=repo_name, rev_scheme_name=rev_scheme, pr_id=pr_id
+        )
+
     def test_checkout_stale_pr_merge_ref_idempotency(self):
         self.call(self.update_checkout_base_args + ["--clone"])
         repo_name = "repo1"
