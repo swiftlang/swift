@@ -505,6 +505,9 @@ RuntimeEffect swift::getRuntimeEffect(SILInstruction *inst, SILType &impactType)
         return RuntimeEffect::NoEffect;
       }
     }
+    // Trivial ~Escapable values have ownership only for lifetime diagnostics.
+    if (type.isNonTrivialOnlyBecauseNonEscapable(*inst->getFunction()))
+      return RuntimeEffect::NoEffect;
     return effect;
   };
 
@@ -852,6 +855,10 @@ RuntimeEffect swift::getRuntimeEffect(SILInstruction *inst, SILType &impactType)
     if (ca->getSrc()->getType().isTrivial(ca->getFunction()))
       return RuntimeEffect::NoEffect;
     impactType = ca->getSrc()->getType();
+    // Copying an address-only type can still require metadata.
+    if (impactType.isLoadable(*ca->getFunction()) &&
+        impactType.isNonTrivialOnlyBecauseNonEscapable(*ca->getFunction()))
+      return RuntimeEffect::NoEffect;
     if (!ca->isInitializationOfDest())
       return RuntimeEffect::MetaData | RuntimeEffect::Releasing;
     if (!ca->isTakeOfSrc())
@@ -888,7 +895,8 @@ RuntimeEffect swift::getRuntimeEffect(SILInstruction *inst, SILType &impactType)
       case StoreOwnershipQualifier::Init:
         return RuntimeEffect::NoEffect;
       case StoreOwnershipQualifier::Assign:
-        return RuntimeEffect::Releasing;
+        return ifNonTrivial(cast<StoreInst>(inst)->getSrc()->getType(),
+                            RuntimeEffect::Releasing);
     }
 
   case SILInstructionKind::DestroyAddrInst:
@@ -897,7 +905,7 @@ RuntimeEffect swift::getRuntimeEffect(SILInstruction *inst, SILType &impactType)
       return RuntimeEffect::NoEffect;
     if (!impactType.isLoadable(*inst->getFunction()))
       return RuntimeEffect::Releasing | RuntimeEffect::MetaData;
-    return RuntimeEffect::Releasing;
+    return ifNonTrivial(impactType, RuntimeEffect::Releasing);
 
   case SILInstructionKind::ValueMetatypeInst:
   case SILInstructionKind::MetatypeInst: {
