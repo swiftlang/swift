@@ -352,6 +352,14 @@ template <typename T = Stmt> T *castToStmt(ASTNode node) {
 SourceLoc getLoc(ASTNode node);
 SourceRange getSourceRange(ASTNode node);
 
+/// The side of a conversion that a conflicted type at \p locator is on,
+/// judged from the locator alone.
+ConflictRole getConflictRoleForLocator(ConstraintLocator *locator);
+
+/// The location of the subexpression \p use stands for: the argument or the
+/// branch's result.
+SourceLoc getConflictingUseLoc(const ConflictingUse &use);
+
 /// The result of comparing two constraint systems that are a solutions
 /// to the given set of constraints.
 enum class SolutionCompareResult {
@@ -364,7 +372,10 @@ enum class SolutionCompareResult {
   /// The first solution is better than the second.
   Better,
   /// The second solution is better than the first.
-  Worse
+  Worse,
+  /// The two solutions are potentially mergeable into one with type refinement
+  /// If not an error, this is semantically resolved as Incomparable
+  Mergeable
 };
 
 /// Key to the constraint solver's mapping from AST nodes to their corresponding
@@ -567,14 +578,37 @@ public:
     SmallVector<OverloadChoice, 2> choices;
   };
 
+  /// A difference between selected fixes
+  struct FixDiff {
+    /// The fix
+    FixKind fix;
+
+    /// The solutions deriving that fix
+    SmallVector<size_t> solutions;
+  };
+
+  struct TypeDiff {
+    Type resolved;
+    SmallVector<size_t> solutions;
+  };
+
   /// The differences between the overload choices between the
   /// solutions.
   SmallVector<OverloadDiff, 4> overloads;
+
+  /// The differences between the fixes of the solutions
+  SmallVector<FixDiff, 4> fixes;
+
+  /// The differences between type bindings between the solutions
+  llvm::DenseMap<TypeVariableType *, SmallVector<TypeDiff, 4>> types;
 
   /// Compute the differences between the given set of solutions.
   ///
   /// \param solutions The set of solutions.
   explicit SolutionDiff(ArrayRef<Solution> solutions);
+
+  llvm::DenseMap<TypeVariableType *, std::pair<Type, Type>>
+  typesDiffPerSolution(size_t idx1, size_t idx2) const;
 };
 
 /// An intrusive, doubly-linked list of constraints.
@@ -2092,7 +2126,62 @@ public:
                  PreparedOverloadBuilder *preparedOverload = nullptr);
 
   void recordConflictedType(TypeVariableType *root, Type conflict,
-                            ConstraintLocator *loc, ConflictReason reason);
+                            ConstraintLocator *loc, ConflictReason reason,
+                            inference::AllowedBindingKind kind,
+                            ConflictRole role, LiteralExpr *literal = nullptr);
+
+  /// Returns a fix at the use site of the conflicting binding, or nullptr if
+  /// that use site isn't handled yet.
+  ConstraintFix *fixForConflictHole(TypeVariableType *typeVar, Type otherType,
+                                    bool useIsFrom,
+                                    ConstraintLocator *locator);
+
+  /// A fix for uses that give \p typeVar conflicting types: arguments at one
+  /// call or several, and branches of ternary, 'if' and 'switch' expressions.
+  /// It is anchored at the use that occurs first in source. Returns nullptr
+  /// if fewer than two uses do.
+  ConstraintFix *fixForConflictingUses(TypeVariableType *typeVar);
+
+  struct ConflictMismatch {
+    Type fromType;
+    Type toType;
+    ConstraintLocator *otherLoc;
+    /// The other type has the use's role too: fromType is the use's type
+    /// and toType the disagreeing one.
+    bool sameRole = false;
+    /// Another use of the same role has a different type.
+    bool sameRoleDisagrees = false;
+  };
+
+  /// Pairs \p useType with the one conflicted type of the opposite role,
+  /// or with the one disagreeing type of its own role if there is none.
+  /// A non-null \p anchor limits candidates to that anchor.
+  std::optional<ConflictMismatch>
+  selectConflictMismatch(TypeVariableType *typeVar, ConstraintLocator *useLoc,
+                         Type useType, bool useIsFrom,
+                         ASTNode anchor = ASTNode());
+
+  /// std::nullopt means repairFailures should continue as usual.
+  std::optional<bool>
+  repairConflictHole(TypeVariableType *typeVar, Type otherType, Type lhs,
+                     Type rhs, ConstraintKind matchKind,
+                     SmallVectorImpl<RestrictionOrFix> &conversionsOrFixes,
+                     ConstraintLocatorBuilder locator);
+
+  /// The mismatch's source is a conflicted binding at the same anchor.
+  /// Returns whether a fix was recorded.
+  bool repairContextualConflictHole(
+      TypeVariableType *typeVar, ConstraintKind matchKind,
+      SmallVectorImpl<RestrictionOrFix> &conversionsOrFixes,
+      ConstraintLocator *locator);
+
+  /// A fix that diagnoses the conflict for this typeVar based on the
+  /// conflicted types and information captured while resolving the conflict
+  ConstraintFix *fixForConflictHole(TypeVariableType *typeVar);
+
+  /// Whether the binding set of \p typeVar is conflicting, so that a hole
+  /// bound to it comes from the conflict rather than from a lack of bindings.
+  bool hasConflictingBindings(TypeVariableType *typeVar) const;
 
   void recordPotentialHole(TypeVariableType *typeVar);
   void recordAnyTypeVarAsPotentialHole(Type type);
@@ -2124,6 +2213,16 @@ public:
 
   /// Undo the above change.
   void removeKeyPath(const KeyPathExpr *keypath);
+
+  /// Record the binding type variable and the current type that should be added
+  /// to the mergeset, indicating a conflicted type binding. Add a change to the
+  /// trail
+  void recordMergeable(TypeVariableType *root, Type conflict);
+
+  /// Undo the addition of a type to the mergeset for a type variable, record in
+  /// trail If this is the last type binding for a type variable, remove the
+  /// type variable.
+  void removeMergeable(TypeVariableType *root, CanType unmerged);
 
   /// Walk a closure AST to determine its effects.
   ///
@@ -3177,7 +3276,7 @@ public:
   SolutionKind matchFunctionTypes(FunctionType *func1, FunctionType *func2,
                                   ConstraintKind kind, TypeMatchOptions flags,
                                   ConstraintLocatorBuilder locator);
-  
+
   /// Subroutine of \c matchTypes()
   bool matchFunctionIsolations(FunctionType *func1, FunctionType *func2,
                                ConstraintKind kind, TypeMatchOptions flags,
@@ -4134,6 +4233,91 @@ public:
   void print(raw_ostream &out, Expr *) const;
 };
 
+/// When types have been in conflict creating ambiguities, there may be more
+/// similarities to identify across other types in the solution which will
+/// permit better diagnostics or other identification of type identity. For
+/// example if there has been a conflict in S<Int> -> Int, S<Double> -> Double,
+/// S<Float> -> Float, where this is represented with three different type
+/// variables, merging will identify that there is a conflict Int, Double, Float
+/// and that there is an attempt to use S<T> -> T
+class ConflictMerger {
+private:
+  ASTContext *context;
+  SmallVector<std::pair<CanType, CanType>> typeMap;
+  typedef llvm::DenseMap<TypeVariableType *, ConflictedType> StorageEnv;
+  typedef MergeableTypes Env;
+
+  typedef llvm::DenseMap<TypeVariableType *, std::pair<Type, Type>> ConflictEnv;
+  typedef std::function<Type(std::pair<Type, Type>)> Accessor;
+
+  Accessor first = [](std::pair<Type, Type> p) { return p.first; };
+  Accessor second = [](std::pair<Type, Type> p) { return p.second; };
+
+  unsigned int nextFreeType = 0;
+
+  TypeVariableType *freshVar(TypeVariableType *currentTV);
+  std::optional<CanType> inTypeMap(CanType key);
+
+  typedef std::function<std::optional<CanType>(TypeVariableType *, CanType)>
+      LookupF;
+  LookupF inTypeMapWrapper() {
+    return
+        [&](TypeVariableType *_, CanType key) { return this->inTypeMap(key); };
+  }
+
+  typedef std::function<void(TypeVariableType *, Type)> AddToEnvF;
+  void addToNominal(CanType key, CanType rep) {
+    typeMap.emplace_back(std::pair(key, rep));
+  }
+
+  void mergeTypes(ConflictEnv baseMap, const Solution *s1, const Solution *s2);
+
+  class TypeUnifier {
+  private:
+    CanType focusType;
+    TypeVariableType *currentTV;
+    ASTContext *context;
+    ConflictMerger *cm;
+    bool storeNew;
+
+  public:
+    TypeUnifier(CanType focusType, TypeVariableType *cTV, ASTContext *ctx,
+                ConflictMerger *cm, LookupF lookUpEnv, bool storeNew)
+        : focusType(focusType), currentTV(cTV), context(ctx), cm(cm),
+          storeNew(storeNew), lookUpEnv(lookUpEnv) {}
+
+    LookupF lookUpEnv;
+
+    std::optional<CanType> unifyNominal(CanType t);
+    std::optional<CanType> unifyAll(CanType t);
+    static void buildMergedMap(ASTContext *context, ConflictMerger *cm,
+                               ConflictEnv baseMap, bool storeNew,
+                               LookupF lookup, AddToEnvF addToMergeEnv,
+                               Accessor typeAccess);
+    static LookupF inStorageEnv(StorageEnv &env);
+    static LookupF inMergeable(MergeableTypes &env);
+    static AddToEnvF addToStorageEnv(StorageEnv &env);
+    static AddToEnvF addToMergeable(MergeableTypes &env);
+    static std::pair<bool, bool>
+    matchingTypes(ConflictEnv baseMap, Env unified1, StorageEnv comparison1,
+                  Env unified2, StorageEnv comparison2);
+    static std::pair<bool, bool> matchingTypes(ConflictEnv baseMap,
+                                               Env unified1, Env comparison1,
+                                               Env unified2,
+                                               StorageEnv comparison2);
+    static std::pair<bool, bool> matchingTypes(ConflictEnv baseMap,
+                                               Env unified1,
+                                               StorageEnv comparison1,
+                                               Env unified2, Env comparison2);
+    static void loadIntoMergeable(Env env, StorageEnv storage);
+  };
+
+public:
+  ConflictMerger(ASTContext *context) : context(context) {}
+  bool canMergeTypes(const Solution *s1, const Solution *s2,
+                     ConflictEnv baseMap, bool saveUnifiedTypes);
+};
+
 /// A function object suitable for use as an \c OpenRequirementFn that "opens"
 /// the requirements for a given type's generic signature given a set of
 /// argument substitutions.
@@ -4585,6 +4769,12 @@ bool exprNeedsParensOutsideFollowingOperator(
     llvm::function_ref<Expr *(const Expr *)> getParent);
 
 std::string describeGenericType(ValueDecl *GP, bool includeName = false);
+
+/// Prints \p type quoted as the diagnostic engine would, with 'aka' for
+/// typealiases and qualification when another type in \p allTypes prints
+/// alike, adding what an opaque type or archetype stands for.
+void printTypeForConflict(Type type, ArrayRef<Type> allTypes,
+                          llvm::raw_ostream &OS);
 
 } // end namespace swift
 

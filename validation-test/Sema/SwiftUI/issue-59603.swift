@@ -81,12 +81,13 @@ struct RoundedButtonStyle<Background: View & ShapeStyle>: ButtonStyle {
 }
 
 struct ReceiptView: View {
-  var body: some View { // expected-error {{failed to produce diagnostic for expression; please submit a bug report}}
+  var body: some View {
     Button(action: {}, label: { Text("Receipt") })
       .buttonStyle(
         RoundedButtonStyleBuilder()
+          // expected-error@+1{{conflicting types for generic parameter 'Background' ('LinearGradient' at argument #1 here, 'Color' at argument #1 at another call site)}}
           .color(LinearGradient(colors: [.red, .blue], startPoint: .top, endPoint: .bottom), for: .normal)
-          .color(Color.green, for: .highlighted)
+          .color(Color.green, for: .highlighted) // expected-note {{'Color' at argument #1 at another call site}}
           .build()
       )
   }

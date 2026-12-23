@@ -24,5 +24,5 @@ func test(bar: Bar?) throws {
   _ = try require(bar?.baz())
 
   _ = try require("", bar?.baz())
-  // expected-error@-1 {{failed to produce diagnostic for expression; please submit a bug report}}
+  // expected-error@-1 {{cannot convert value of type 'Baz?' to expected argument type 'Comment?'}}
 }
