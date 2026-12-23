@@ -31,6 +31,13 @@ int (*getBuf(const Prop *prop))[4]
 void setBuf(Prop *prop, int (*buf)[4])
     __attribute__((swift_name("setter:Prop.buf(self:_:)")));
 
+typedef struct SetterFirstProp { int x; } SetterFirstProp;
+
+void setSetterFirstBuf(SetterFirstProp *prop, int (*buf)[4])
+    __attribute__((swift_name("setter:SetterFirstProp.buf(self:_:)")));
+int (*getSetterFirstBuf(const SetterFirstProp *prop))[4]
+    __attribute__((swift_name("getter:SetterFirstProp.buf(self:)")));
+
 //--- typecheck.swift
 import CArrays
 
@@ -74,6 +81,24 @@ func test(
   // expected-legacy-c-array-note@-2 {{arguments to generic parameter 'Pointee' ('InlineArray<4, Int32>' and '(CInt, CInt, CInt, CInt)' (aka '(Int32, Int32, Int32, Int32)')) are expected to be equal}}
 }
 
+@available(anyAppleOS 26, *)
+func testSetterFirst(
+    tuple: UnsafeMutablePointer<(Int32, Int32, Int32, Int32)>,
+    array: UnsafeMutablePointer<InlineArray<4, Int32>>,
+    prop: inout SetterFirstProp
+) {
+  let _: UnsafeMutablePointer<InlineArray<4, Int32>> = prop.buf
+  // expected-legacy-c-array-error@-1 {{cannot assign value of type 'UnsafeMutablePointer<(CInt, CInt, CInt, CInt)>' (aka 'UnsafeMutablePointer<(Int32, Int32, Int32, Int32)>') to type 'UnsafeMutablePointer<InlineArray<4, Int32>>'}}
+  // expected-legacy-c-array-note@-2 {{arguments to generic parameter 'Pointee' ('(CInt, CInt, CInt, CInt)' (aka '(Int32, Int32, Int32, Int32)') and 'InlineArray<4, Int32>') are expected to be equal}}
+
+  prop.buf = tuple
+  // expected-modern-c-array-error@-1 {{cannot assign value of type 'UnsafeMutablePointer<(Int32, Int32, Int32, Int32)>' to type 'UnsafeMutablePointer<[4 of CInt]>?' (aka 'Optional<UnsafeMutablePointer<InlineArray<4, Int32>>>')}}
+  // expected-modern-c-array-note@-2 {{arguments to generic parameter 'Pointee' ('(Int32, Int32, Int32, Int32)' and '[4 of CInt]' (aka 'InlineArray<4, Int32>')) are expected to be equal}}
+  prop.buf = array
+  // expected-legacy-c-array-error@-1 {{cannot assign value of type 'UnsafeMutablePointer<InlineArray<4, Int32>>' to type 'UnsafeMutablePointer<(CInt, CInt, CInt, CInt)>?' (aka 'Optional<UnsafeMutablePointer<(Int32, Int32, Int32, Int32)>>')}}
+  // expected-legacy-c-array-note@-2 {{arguments to generic parameter 'Pointee' ('InlineArray<4, Int32>' and '(CInt, CInt, CInt, CInt)' (aka '(Int32, Int32, Int32, Int32)')) are expected to be equal}}
+}
+
 //--- codegen.swift
 import CArrays
 
@@ -87,6 +112,13 @@ typealias CArray = (Int32, Int32, Int32, Int32)
 func test(_ pointer: UnsafeMutablePointer<CArray>, _ prop: inout Prop) {
   prop = Prop(buf: pointer)
   prop.method(pointer)
+  prop.buf = pointer
+  let _: UnsafeMutablePointer<CArray> = prop.buf
+}
+
+@available(anyAppleOS 26, *)
+func testSetterFirst(_ pointer: UnsafeMutablePointer<CArray>,
+                     _ prop: inout SetterFirstProp) {
   prop.buf = pointer
   let _: UnsafeMutablePointer<CArray> = prop.buf
 }

@@ -1594,6 +1594,9 @@ void SwiftDeclSynthesizer::registerCArrayProjections(
            "modern C array projection should not be stored");
   }
 
+  // Now let's register other decls that may have been created at the same time
+  // as these.
+
   // If we're using (computed) storage decls, register the accessors too.
   if (auto modernASD = dyn_cast<AbstractStorageDecl>(modernVD)) {
     auto counterpartASD = cast_or_null<AbstractStorageDecl>(counterpartVD);
@@ -1607,86 +1610,29 @@ void SwiftDeclSynthesizer::registerCArrayProjections(
     }
   }
 
-  // Contrariwise, when a storage declaration is synthesized from an accessor,
-  // we must recursively register it. There are a couple ways that can happen.
-  
-  auto registerImplicitStorage = [&](AbstractStorageDecl *modernStorage,
-                                     AbstractStorageDecl *counterpartStorage) {
-    if (!modernStorage || modernStorage == counterpartStorage)
-      return;
+  // Register alternate decls. This covers most implicitly-created decls.
+  auto modernAlts = ImporterImpl.getAlternateDecls(modernVD);
+  auto counterpartAlts = ImporterImpl.getAlternateDecls(counterpartVD);
+  for (auto [modernAlt, counterpartAlt] : llvm::zip_equal(modernAlts,
+                                                          counterpartAlts)) {
+    if (!modernAlt) {
+      ASSERT(!counterpartAlt && "counterpart alternate with no modern alt");
+      continue;
+    }
 
-    registerCArrayProjections(modernStorage, counterpartStorage);
-  };
+    registerCArrayProjections(modernAlt, counterpartAlt, counterpartProjection);
+  }
 
-  // Global functions turned into accessors using import-as-member.
+  // Special case: ImplicitStorage alternates aren't always recorded on the
+  // setter; manually visit the storage in this case.
   if (auto *modernAccessor = dyn_cast<AccessorDecl>(modernVD)) {
-    auto *modernStorage = dyn_cast<VarDecl>(modernAccessor->getStorage());
     auto *counterpartAccessor = cast_or_null<AccessorDecl>(counterpartVD);
 
-    // Distinguish import-as-member properties (whose accessors are registered
-    // first) from ordinary properties and variables (whose storage is
-    // registered first).
-    //
-    // We need an extra recursion guard here to protect against stored
-    // variables. A stored variable looks like this:
-    //
-    //   MODERN PROJECTIONS                     COUNTERPART PROJECTIONS
-    //
-    //    ┌──────────────┐                         ┌──────────────┐
-    //    │    VarDecl   │◀──────counterpart──────▶│   VarDecl    │
-    //    │  (computed)  │                         │   (stored)   │
-    //    └┬┬────────────┘                         └──────────────┘
-    //     ││ ┌──────────┐
-    //     │└▶│  getter  │───────counterpart──────▶ nullptr
-    //     │  └──────────┘
-    //     │  ┌──────────┐
-    //     └─▶│  setter  │───────counterpart──────▶ nullptr
-    //        └──────────┘
-    //
-    // We're currently processing one of the modern accessors, which has no
-    // counterpart (stored properties don't have accessors). Since
-    // there's no counterpart accessor, we would end up assuming there isn't any
-    // counterpart storage either, and so we would try to re-register the modern
-    // VarDecl as a modern-only decl. This would trip the `ASSERT()` in the main
-    // recursion guard above.
-    //
-    // Fortunately, in this scenario we have already registered the modern and
-    // counterpart VarDecls, so all we need to do is detect that the modern
-    // storage has already been registered and refuse to recurse.
-    if (modernStorage &&
-        !modernStorage->getAttrs().hasAttribute<CArrayProjectionAttr>())
-      registerImplicitStorage(
-          modernStorage,
-          counterpartAccessor
-              ? dyn_cast<VarDecl>(counterpartAccessor->getStorage())
-              : nullptr);
-  }
-
-  // Subscripts synthesized from ObjC object subscript methods.
-  if (isa<FuncDecl>(modernVD)) {
-    auto findSubscript = [&](ValueDecl *func) -> SubscriptDecl * {
-      if (func)
-        for (auto *alternate : ImporterImpl.getAlternateDecls(func))
-          if (auto *subscript = dyn_cast<SubscriptDecl>(alternate))
-            return subscript;
-      return nullptr;
-    };
-    registerImplicitStorage(findSubscript(modernVD),
-                            findSubscript(counterpartVD));
-  }
-
-  // If an operator was synthesized from a function (rather than the function
-  // being directly imported as an operator), there is one for each projection
-  // and they are projections of each other too.
-  if (auto *modernFunc = dyn_cast<FuncDecl>(modernVD)) {
-    if (!modernFunc->isOperator()) {
-      if (auto *modernOp =
-              ImporterImpl.getCXXSynthesizedOperatorFunc(modernFunc)) {
-        auto *counterpartOp = counterpartVD
-                   ? ImporterImpl.getCXXSynthesizedOperatorFunc(counterpartVD)
-                   : nullptr;
-        registerCArrayProjections(modernOp, counterpartOp);
-      }
+    if (modernAccessor->isSetter() &&
+        isImplicitStorageFromAccessor(modernAccessor->getStorage())) {
+      registerCArrayProjections(
+          modernAccessor->getStorage(),
+          counterpartAccessor ? counterpartAccessor->getStorage() : nullptr);
     }
   }
 }

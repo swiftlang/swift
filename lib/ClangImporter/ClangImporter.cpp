@@ -4663,7 +4663,7 @@ void ClangModuleUnit::lookupObjCMethods(
 
       // If there is an alternate declaration, also look at it.
       for (auto alternate : owner.getAlternateDecls(imported)) {
-        if (auto func = dyn_cast<AbstractFunctionDecl>(alternate))
+        if (auto func = dyn_cast_or_null<AbstractFunctionDecl>(alternate))
           results.push_back(func);
       }
     }
@@ -6058,7 +6058,7 @@ bool ClangImporter::Implementation::lookupValue(SwiftLookupTable &table,
       // If there is an alternate declaration and the name matches,
       // report this result.
       for (auto alternate : getAlternateDecls(projection)) {
-        if (alternate->getName().matchesRef(name) &&
+        if (alternate && alternate->getName().matchesRef(name) &&
             alternate->getDeclContext()->isModuleScopeContext()) {
           consumer.foundDecl(alternate, DeclVisibilityKind::VisibleAtTopLevel);
           anyMatching = true;
@@ -6174,7 +6174,7 @@ void ClangImporter::Implementation::lookupObjCMembers(
         // Check for an alternate declaration; if its name matches,
         // report it.
         for (auto alternate : getAlternateDecls(projection)) {
-          if (alternate->getName().matchesRef(name)) {
+          if (alternate && alternate->getName().matchesRef(name)) {
             consumer.foundDecl(alternate, DeclVisibilityKind::DynamicLookup,
                                DynamicLookupInfo::AnyObject);
           }
@@ -8413,7 +8413,7 @@ ClangImporter::Implementation::loadNamedMembers(
         if (auto *ASD = dyn_cast<AbstractStorageDecl>(TD)) {
           for (auto *AD : ASD->getAllAccessors()) {
             for (auto *D : getAlternateDecls(AD)) {
-              if (D->getBaseName() == N)
+              if (D && D->getBaseName() == N)
                 Members.push_back(D);
             }
           }
@@ -9414,7 +9414,7 @@ ConcreteDeclRef ClangImporter::getCXXFunctionTemplateSpecialization(
   if (newDecl->getBaseName() != decl->getBaseName()) {
     auto alternates = Impl.getAlternateDecls(newDecl);
     auto match = llvm::find_if(alternates, [&](ValueDecl *alternate) {
-      return alternate->getBaseName() == decl->getBaseName();
+      return alternate && alternate->getBaseName() == decl->getBaseName();
     });
     if (match != alternates.end())
       newDecl = *match;
@@ -9484,17 +9484,10 @@ FuncDecl *ClangImporter::Implementation::getCXXSynthesizedOperatorFunc(
   // corresponding synthesized Swift operator, so let's retrieve it.
 
   // The synthesized Swift operator was added as an alternative decl
-  // for `decl`. There may be other alternatives, but there should only be one
-  // operator.
-  FuncDecl *synthesizedOperator = nullptr;
-  for (auto *alternate : getAlternateDecls(const_cast<ValueDecl *>(decl))) {
-    if (!alternate->isOperator())
-      continue;
-    assert(!synthesizedOperator &&
-           "expected only one synthesized operator as an alternative");
-    synthesizedOperator = cast<FuncDecl>(alternate);
-  }
-  return synthesizedOperator;
+  // for `decl`.
+  auto declMut = const_cast<ValueDecl *>(decl);
+  return cast_or_null<FuncDecl>(
+      getAlternateDecls(declMut)[AlternateDeclKind::OperatorWrapper]);
 }
 
 bool ClangImporter::isSynthesizedAndVisibleFromAllModules(
@@ -9659,14 +9652,29 @@ ValueDecl *ClangImporter::Implementation::importBaseMemberDecl(
   // result in multiple definitions of the same symbol.
   std::pair<ValueDecl *, DeclContext *> key = {decl, newContext};
   auto known = clonedBaseMembers.find(key);
-  if (known == clonedBaseMembers.end()) {
-    ValueDecl *cloned =
-        cloneBaseMemberDecl(*this, decl, newContext, inherit, memberAccess);
-    known = clonedBaseMembers.try_emplace(key, cloned).first;
-    clonedMembers.try_emplace(cloned, decl);
+  if (known != clonedBaseMembers.end())
+    return known->second;
+
+  ValueDecl *cloned =
+      cloneBaseMemberDecl(*this, decl, newContext, inherit, memberAccess);
+  clonedBaseMembers.try_emplace(key, cloned);
+  clonedMembers.try_emplace(cloned, decl);
+
+  if (!cloned)
+    return nullptr;
+
+  // Clone the original member's alternates, too.
+  auto alternates = getAlternateDecls(decl);
+  for (auto [kind, alternate] :
+           llvm::zip_equal(allAlternateDeclKinds(), alternates)) {
+    if (!alternate || alternate->getDeclContext() != decl->getDeclContext())
+      continue;
+    if (auto *clonedAlternate = importBaseMemberDecl(
+            alternate, newContext, inherit, projection, memberAccess))
+      insertAlternateDecl(cloned, clonedAlternate, kind);
   }
 
-  return known->second;
+  return cloned;
 }
 
 ValueDecl *ClangImporter::Implementation::importBaseMemberDecl(
