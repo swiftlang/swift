@@ -1397,6 +1397,21 @@ Type getMemberTypeForComparison(const ValueDecl *member,
 bool isOverrideBasedOnType(const ValueDecl *decl, Type declTy,
                            const ValueDecl *parentDecl);
 
+/// Returns true if the storage has a '_read' or 'yielding borrow' coroutine
+/// whose yielded value has a scoped lifetime dependence. Such a coroutine
+/// borrows its source, so no getter can be synthesized from it.
+bool hasScopedReadCoroutineDependence(AbstractStorageDecl *storage);
+
+/// Returns true if the storage, as an override, takes the overridden storage's
+/// opaque read ownership. Only a class member does. An observing override
+/// doesn't, because it reads through the overridden storage's accessors.
+bool takesOverriddenOpaqueReadOwnership(AbstractStorageDecl *storage);
+
+/// Returns true if the storage can provide the opaque read accessors for
+/// `required`, possibly by synthesizing them.
+bool canProvideOpaqueRead(AbstractStorageDecl *storage,
+                          OpaqueReadOwnership required);
+
 /// Determine whether the given declaration is an operator defined in a
 /// protocol. If \p type is not null, check specifically whether \p decl
 /// could fulfill a protocol requirement for it.
