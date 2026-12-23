@@ -1604,15 +1604,29 @@ SILInstruction *SILCombiner::createApplyWithConcreteType(
       }
       if (auto AI = FullApplySite::isa(user)) {
         if (auto *WMI = dyn_cast<WitnessMethodInst>(AI.getCallee())) {
-          if (WMI->getLookupType() ==
-              openedExistential->getType().getASTType()) {
-            ProtocolConformanceRef conformance =
+          bool isLookupTypeOpened =
+              WMI->getLookupType() == openedExistential->getType().getASTType();
+          ProtocolConformanceRef conformance = WMI->getConformance();
+          if (isLookupTypeOpened) {
+            conformance =
                 CEI.lookupExistentialConformance(WMI->getLookupProtocol());
             if (!conformance) {
               // Can't prove the concrete type satisfies this apply's
               // requirement.
               continue;
             }
+          }
+          if (!conformance.isConcrete()) {
+            // The `witness_method` cannot be devirtualized, e.g. if the
+            // concrete type is a generic parameter. Redirecting the operand
+            // would leave the apply's substitution map referring to the opened
+            // archetype while its operand provides the concrete type. So leave
+            // the sibling unchanged.
+            if (use->isConsuming())
+              consumingUses.push_back(use);
+            continue;
+          }
+          if (isLookupTypeOpened) {
             if (CEI.ConcreteType != WMI->getLookupType() ||
                 conformance != WMI->getConformance()) {
               replaceWitnessMethodInst(WMI, BuilderCtx, CEI.ConcreteType,

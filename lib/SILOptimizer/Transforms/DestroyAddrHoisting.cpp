@@ -95,6 +95,7 @@
 #include "swift/SIL/SILBasicBlock.h"
 #include "swift/SIL/SILBuilder.h"
 #include "swift/SIL/SILInstruction.h"
+#include "swift/SILOptimizer/Analysis/AliasAnalysis.h"
 #include "swift/SILOptimizer/Analysis/BasicCalleeAnalysis.h"
 #include "swift/SILOptimizer/Analysis/Reachability.h"
 #include "swift/SILOptimizer/Analysis/VisitBarrierAccessScopes.h"
@@ -456,6 +457,7 @@ class HoistDestroys {
   SmallPtrSetImpl<SILInstruction *> &remainingDestroyAddrs;
   InstructionDeleter &deleter;
   BasicCalleeAnalysis *calleeAnalysis;
+  AliasAnalysis *aliasAnalysis;
 
   // Book-keeping for the rewriting stage.
   SmallPtrSet<SILInstruction *, 4> reusedDestroys;
@@ -466,12 +468,14 @@ public:
   HoistDestroys(SILValue storageRoot, bool ignoreDeinitBarriers,
                 SmallPtrSetImpl<SILInstruction *> &remainingDestroyAddrs,
                 InstructionDeleter &deleter,
-                BasicCalleeAnalysis *calleeAnalysis)
+                BasicCalleeAnalysis *calleeAnalysis,
+                AliasAnalysis *aliasAnalysis)
       : storageRoot(storageRoot), function(storageRoot->getFunction()),
         module(function->getModule()), typeExpansionContext(*function),
         ignoreDeinitBarriers(ignoreDeinitBarriers),
         remainingDestroyAddrs(remainingDestroyAddrs), deleter(deleter),
-        calleeAnalysis(calleeAnalysis), destroyMergeBlocks(getFunction()) {}
+        calleeAnalysis(calleeAnalysis), aliasAnalysis(aliasAnalysis),
+        destroyMergeBlocks(getFunction()) {}
 
   bool perform();
 
@@ -509,6 +513,68 @@ protected:
 
 } // namespace
 
+/// The memory of a modify access scope can be read or written inside the scope
+/// through other addresses than the `begin_access`, e.g.
+///
+///     %a = begin_access [modify] %addr
+///     %v = load [copy] %addr          // reads the memory of %a
+///     store %x to [assign] %a
+///
+/// Such instructions are not found by `KnownStorageUses`, which only visits
+/// the uses of the `begin_access`. Add all instructions inside the access scope
+/// which may read or write the accessed memory as storage users, so that they
+/// are barriers for hoisting.
+static void addAliasingUsesInAccessScope(BeginAccessInst *bai,
+                                         KnownStorageUses &knownUses,
+                                         AliasAnalysis *aliasAnalysis) {
+  // The (transitive) users of the `begin_access` are already handled by
+  // `KnownStorageUses`.
+  SmallPtrSet<SILInstruction *, 16> accessUsers;
+  SmallVector<SILValue, 8> addresses = {bai};
+  while (!addresses.empty()) {
+    for (Operand *use : addresses.pop_back_val()->getUses()) {
+      SILInstruction *user = use->getUser();
+      if (!accessUsers.insert(user).second)
+        continue;
+      for (SILValue result : user->getResults()) {
+        if (result->getType().isAddress())
+          addresses.push_back(result);
+      }
+    }
+  }
+
+  SmallPtrSet<SILInstruction *, 4> scopeEnds;
+  for (auto *endAccess : bai->getEndAccesses()) {
+    scopeEnds.insert(endAccess);
+  }
+
+  // Visit all instructions in the access scope.
+  BasicBlockWorklist worklist(bai->getFunction());
+  worklist.push(bai->getParent());
+  SILBasicBlock::iterator start = std::next(bai->getIterator());
+  while (SILBasicBlock *block = worklist.pop()) {
+    if (block != bai->getParent())
+      start = block->begin();
+    bool reachedScopeEnd = false;
+    for (auto iter = start; iter != block->end(); ++iter) {
+      SILInstruction *inst = &*iter;
+      if (scopeEnds.contains(inst)) {
+        reachedScopeEnd = true;
+        break;
+      }
+      if (!accessUsers.contains(inst) && inst->mayReadOrWriteMemory() &&
+          aliasAnalysis->mayReadOrWriteMemory(inst, bai)) {
+        knownUses.storageUsers.insert(inst);
+      }
+    }
+    if (!reachedScopeEnd) {
+      for (SILBasicBlock *succ : block->getSuccessorBlocks()) {
+        worklist.pushIfNotVisited(succ);
+      }
+    }
+  }
+}
+
 bool HoistDestroys::perform() {
   auto storage = AccessStorage::computeInScope(storageRoot);
   if (!storage.isUniquelyIdentified() &&
@@ -518,6 +584,9 @@ bool HoistDestroys::perform() {
   KnownStorageUses knownUses(storage, getFunction());
   if (!knownUses.findUses())
     return false;
+
+  if (auto *bai = dyn_cast<BeginAccessInst>(storageRoot))
+    addAliasingUsesInAccessScope(bai, knownUses, aliasAnalysis);
 
   DeinitBarriers deinitBarriers(ignoreDeinitBarriers, knownUses, getFunction(),
                                 calleeAnalysis);
@@ -948,7 +1017,8 @@ void HoistDestroys::mergeDestroys(SILBasicBlock *mergeBlock) {
 bool hoistDestroys(SILValue root, bool ignoreDeinitBarriers,
                    SmallPtrSetImpl<SILInstruction *> &remainingDestroyAddrs,
                    InstructionDeleter &deleter,
-                   BasicCalleeAnalysis *calleeAnalysis) {
+                   BasicCalleeAnalysis *calleeAnalysis,
+                   AliasAnalysis *aliasAnalysis) {
   LLVM_DEBUG(llvm::dbgs() << "Performing destroy hoisting on " << root);
 
   // Don't canonicalize the lifetimes of addresses of move-only type.
@@ -970,7 +1040,7 @@ bool hoistDestroys(SILValue root, bool ignoreDeinitBarriers,
   ignoreDeinitBarriers = ignoreDeinitBarriers || !enableLexicalLifetimes;
 
   return HoistDestroys(root, ignoreDeinitBarriers, remainingDestroyAddrs,
-                       deleter, calleeAnalysis)
+                       deleter, calleeAnalysis, aliasAnalysis)
       .perform();
 }
 
@@ -994,6 +1064,7 @@ void DestroyAddrHoisting::hoistDestroys(
     SmallPtrSetImpl<SILInstruction *> &remainingDestroyAddrs,
     InstructionDeleter &deleter) {
   auto *calleeAnalysis = getAnalysis<BasicCalleeAnalysis>();
+  auto *aliasAnalysis = getAnalysis<AliasAnalysis>(getFunction());
 
   // We assume that the function is in reverse post order so visiting the
   // blocks and pushing begin_access as we see them and then popping them off
@@ -1013,7 +1084,8 @@ void DestroyAddrHoisting::hoistDestroys(
     //       it may be less confusing not to make use of the above rule and
     //       respect deinit barriers here also ( rdar://116335154 ).
     changed |= ::hoistDestroys(bai, /*ignoreDeinitBarriers=*/true,
-                               remainingDestroyAddrs, deleter, calleeAnalysis);
+                               remainingDestroyAddrs, deleter, calleeAnalysis,
+                               aliasAnalysis);
   }
   // Alloc stacks always enclose their accesses.
   for (auto *asi : asis) {
@@ -1021,7 +1093,8 @@ void DestroyAddrHoisting::hoistDestroys(
       return;
     changed |= ::hoistDestroys(asi,
                                /*ignoreDeinitBarriers=*/false,
-                               remainingDestroyAddrs, deleter, calleeAnalysis);
+                               remainingDestroyAddrs, deleter, calleeAnalysis,
+                               aliasAnalysis);
   }
   // Arguments enclose everything.
   for (auto *uncastArg : getFunction()->getArguments()) {
@@ -1046,7 +1119,7 @@ void DestroyAddrHoisting::hoistDestroys(
       bool ignoreDeinitBarriers = ignoredByConvention || lifetime.isEagerMove();
       changed |=
           ::hoistDestroys(arg, ignoreDeinitBarriers, remainingDestroyAddrs,
-                          deleter, calleeAnalysis);
+                          deleter, calleeAnalysis, aliasAnalysis);
     }
   }
 }

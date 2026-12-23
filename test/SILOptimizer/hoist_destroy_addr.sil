@@ -1627,3 +1627,33 @@ bb0(%0 : $*Vector, %1 : @owned $AnyObject):
   %8 = tuple ()
   return %8
 }
+
+class HasXField {
+  @_hasStorage var x: X
+}
+
+// The memory of a modify access scope can be read through another address
+// inside the scope (e.g. after LICM extended the access scope over the load).
+// Don't hoist the destroy (of the store [assign]) above such a read.
+//
+// CHECK-LABEL: sil [ossa] @dont_hoist_over_aliasing_load_in_modify_scope :
+// CHECK:         [[FIELD:%[^,]+]] = ref_element_addr
+// CHECK:         [[SCOPE:%[^,]+]] = begin_access [modify] [dynamic] [[FIELD]]
+// CHECK-NEXT:    [[V:%[^,]+]] = load [copy] [[FIELD]]
+// CHECK-NEXT:    store %1 to [assign] [[SCOPE]]
+// CHECK-NEXT:    end_access [[SCOPE]]
+// CHECK-LABEL: } // end sil function 'dont_hoist_over_aliasing_load_in_modify_scope'
+sil [ossa] @dont_hoist_over_aliasing_load_in_modify_scope : $@convention(thin) (@owned X, @owned X) -> @owned X {
+bb0(%0 : @owned $X, %1 : @owned $X):
+  %2 = alloc_ref $HasXField
+  %3 = begin_borrow %2
+  %4 = ref_element_addr %3, #HasXField.x
+  store %0 to [init] %4
+  %6 = begin_access [modify] [dynamic] %4
+  %7 = load [copy] %4
+  store %1 to [assign] %6
+  end_access %6
+  end_borrow %3
+  destroy_value %2
+  return %7
+}
