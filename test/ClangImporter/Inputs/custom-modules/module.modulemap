@@ -132,6 +132,10 @@ module ImportAsMember_Private {
   }
 }
 
+module ImportAsMemberSelfIndex {
+  header "ImportAsMemberSelfIndex.h"
+}
+
 module ObjCIRExtras {
   header "ObjCIRExtras.h"
   export *

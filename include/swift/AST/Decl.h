@@ -393,6 +393,9 @@ enum class ArtificialMainKind : uint8_t {
   TypeMain,
 };
 
+// The number of bits used by ImportAsMemberStatus
+enum : unsigned { NumImportAsMemberStatusBits = 7 };
+
 /// Decl - Base class for all declarations in Swift.
 class alignas(1 << DeclAlignInBits) Decl : public ASTAllocated<Decl>, public SwiftObjectHeader {
 protected:
@@ -539,7 +542,7 @@ protected:
   SWIFT_INLINE_BITFIELD(SubscriptDecl, VarDecl, 2,
     StaticSpelling : 2
   );
-  SWIFT_INLINE_BITFIELD(AbstractFunctionDecl, ValueDecl, 3+2+2+2+8+1+1+1+1+1+1,
+  SWIFT_INLINE_BITFIELD(AbstractFunctionDecl, ValueDecl, 3+2+2+2+NumImportAsMemberStatusBits+1+1+1+1+1+1,
     /// \see AbstractFunctionDecl::BodyKind
     BodyKind : 3,
 
@@ -553,7 +556,7 @@ protected:
     SILSynthesizeKind : 2,
 
     /// Import as member status.
-    IAMStatus : 8,
+    IAMStatus : NumImportAsMemberStatusBits,
 
     /// Whether the function has an implicit 'self' parameter.
     HasImplicitSelfDecl : 1,
@@ -8226,6 +8229,9 @@ class ImportAsMemberStatus {
 public:
   ImportAsMemberStatus(uint8_t rawValue = 0) : rawValue(rawValue) {}
 
+  static constexpr unsigned MaxSelfIndex =
+      (1 << NumImportAsMemberStatusBits) - 2 - 1;
+
   uint8_t getRawValue() const { return rawValue; }
 
   bool isImportAsMember() const { return rawValue != 0; }
@@ -8239,9 +8245,9 @@ public:
     assert(!isStatic() && "already set");
     rawValue = 1;
   }
-  void setSelfIndex(uint8_t idx) {
+  void setSelfIndex(unsigned idx) {
     assert(!isImportAsMember() && "already set");
-    assert(idx <= UINT8_MAX-2 && "out of bounds");
+    ASSERT(idx <= MaxSelfIndex && "out of bounds");
     rawValue = idx + 2;
   }
 };
@@ -8519,7 +8525,7 @@ public:
     newValue.setStatic();
     Bits.AbstractFunctionDecl.IAMStatus = newValue.getRawValue();
   }
-  void setSelfIndex(uint8_t idx) {
+  void setSelfIndex(unsigned idx) {
     auto newValue = getImportAsMemberStatus();
     newValue.setSelfIndex(idx);
     Bits.AbstractFunctionDecl.IAMStatus = newValue.getRawValue();
