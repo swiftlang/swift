@@ -1584,11 +1584,7 @@ public:
 
   UnconditionalCheckedCastInst *createUnconditionalCheckedCast(
       SILLocation Loc, CheckedCastInstOptions options, SILValue op,
-      CanType srcFormalTy, SILType destLoweredTy, CanType destFormalTy) {
-    return createUnconditionalCheckedCast(Loc, options, op, srcFormalTy,
-                                          destLoweredTy, destFormalTy,
-                                          op->getOwnershipKind());
-  }
+      CanType srcFormalTy, SILType destLoweredTy, CanType destFormalTy);
 
   UnconditionalCheckedCastInst *createUnconditionalCheckedCast(
       SILLocation Loc, CheckedCastInstOptions options, SILValue op,
