@@ -5131,6 +5131,7 @@ LValue SILGenLValue::visitBindOptionalExpr(BindOptionalExpr *e,
   // The chaining operator immediately evaluates the base.
   
   ManagedValue optBase;
+  bool isMoveOnly = false;
   if (isBorrowAccess(baseAccessKind)) {
     optBase = SGF.emitBorrowedLValue(e, std::move(optLV));
     
@@ -5164,7 +5165,7 @@ LValue SILGenLValue::visitBindOptionalExpr(BindOptionalExpr *e,
     }
   } else {
     optBase = SGF.emitAddressOfLValue(e, std::move(optLV));
-    bool isMoveOnly = optBase.getType().isMoveOnly();
+    isMoveOnly = optBase.getType().isMoveOnly();
     
     // Strip the move-only wrapper if any.
     if (optBase.getType().isMoveOnlyWrapped()) {
@@ -5211,7 +5212,7 @@ LValue SILGenLValue::visitBindOptionalExpr(BindOptionalExpr *e,
     getPayloadOfOptionalValue(SGF, e, optBase, valueTypeData, accessKind);
   // Disable the cleanup if consuming since the consumer should pull straight
   // from the address we give them.
-  if (optBase.getType().isMoveOnly() && isConsumeAccess(baseAccessKind)) {
+  if (isMoveOnly && isConsumeAccess(baseAccessKind)) {
     optPayload = ManagedValue::forLValue(optPayload.forward(SGF));
   }
   LValue valueLV;
