@@ -57,6 +57,7 @@ class Target {
 
   var threads: [TargetThread] = []
   var crashingThreadNdx: Int = -1
+  var unwindAlgorithm: Backtrace.UnwindAlgorithm = .auto
 
   var signalName: String {
     switch signal {
@@ -114,7 +115,9 @@ class Target {
   }
 
   init(crashInfoAddr: UInt64, limit: Int?, top: Int, cache: Bool,
-       symbolicate: SwiftBacktrace.Symbolication) {
+       symbolicate: SwiftBacktrace.Symbolication,
+       unwind: Backtrace.UnwindAlgorithm) {
+    unwindAlgorithm = unwind
     // fd #4 is reserved for the memory server
     let memserverFd: CInt = 4
 
@@ -173,7 +176,7 @@ class Target {
       let backtrace = try Backtrace.capture(from: context,
                                             using: reader,
                                             images: images,
-                                            algorithm: .auto,
+                                            algorithm: unwindAlgorithm,
                                             limit: limit,
                                             offset: 0,
                                             top: top)
@@ -244,7 +247,7 @@ class Target {
       guard let backtrace = try? Backtrace.capture(from: context,
                                                    using: reader,
                                                    images: images,
-                                                   algorithm: .auto,
+                                                   algorithm: unwindAlgorithm,
                                                    limit: limit,
                                                    offset: 0,
                                                    top: top) else {
