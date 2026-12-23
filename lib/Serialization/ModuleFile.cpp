@@ -30,6 +30,7 @@
 #include "swift/ClangImporter/ClangImporter.h"
 #include "swift/Serialization/SerializedModuleLoader.h"
 #include "swift/Subsystems.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/Support/Chrono.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/OnDiskHashTable.h"
@@ -1090,7 +1091,11 @@ ModuleFile::getLocalTypeDecls(SmallVectorImpl<TypeDecl *> &results) {
   if (!Core->LocalTypeDecls)
     return;
 
+  // A local type can be recorded under more than one mangled name.
+  llvm::SmallDenseSet<unsigned, 8> seen;
   for (auto DeclID : Core->LocalTypeDecls->data()) {
+    if (!seen.insert(DeclID).second)
+      continue;
     auto TD = cast<TypeDecl>(getDecl(DeclID));
     if (!ABIRoleInfo(TD).providesAPI()) // FIXME: flags
       continue;

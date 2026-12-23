@@ -7871,12 +7871,14 @@ void Serializer::writeAST(ModuleOrSourceFile DC) {
 
       hasLocalTypes = true;
 
-      std::string MangledName =
-          evaluateOrDefault(M->getASTContext().evaluator,
-                            MangleLocalTypeDeclRequest { TD },
-                            std::string());
-      assert(!MangledName.empty() && "Mangled type came back empty!");
-      localTypeGenerator.insert(MangledName, addDeclRef(TD));
+      // A local type can be looked up by more than one mangling, so record
+      // each of them.
+      auto Manglings = evaluateOrDefault(M->getASTContext().evaluator,
+                                         MangleLocalTypeDeclRequest{TD}, {});
+      assert(!Manglings.getManglings().empty() &&
+             "Mangled type came back empty!");
+      for (const auto &Mangling : Manglings.getManglings())
+        localTypeGenerator.insert(Mangling, addDeclRef(TD));
 
       if (auto IDC = dyn_cast<IterableDeclContext>(TD)) {
         if (auto bodyFP = IDC->getBodyFingerprint()) {

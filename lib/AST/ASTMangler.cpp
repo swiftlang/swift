@@ -1080,19 +1080,14 @@ std::string ASTMangler::mangleAccessorEntityAsUSR(AccessorKind kind,
   return finalize();
 }
 
-std::string ASTMangler::mangleLocalTypeDecl(const TypeDecl *type) {
+std::string ASTMangler::mangleLocalTypeDeclWithOptions(const TypeDecl *type) {
   if (auto abiType = getABIDecl(type)) {
-    return mangleLocalTypeDecl(abiType);
+    return mangleLocalTypeDeclWithOptions(abiType);
   }
 
   beginManglingWithoutPrefix();
   AllowNamelessEntities = true;
   OptimizeProtocolNames = false;
-
-  // Local types are not ABI anyway. To avoid problems with the ASTDemangler,
-  // don't respect @_originallyDefinedIn here, since we don't respect it
-  // when mangling DWARF types for debug info.
-  RespectOriginallyDefinedIn = false;
 
   if (auto GTD = dyn_cast<GenericTypeDecl>(type)) {
     appendAnyGenericType(GTD);
@@ -1105,6 +1100,24 @@ std::string ASTMangler::mangleLocalTypeDecl(const TypeDecl *type) {
   }
 
   return finalize();
+}
+
+LocalTypeDeclManglings ASTMangler::mangleLocalTypeDecl(const TypeDecl *type) {
+  auto &ctx = type->getASTContext();
+  LocalTypeDeclManglings manglings;
+
+  // Local types are looked up by remangling the demangled name of their type,
+  // which might come from runtime metadata or debug info, which respect
+  // @_originallyDefinedIn, or from a USR, which doesn't. Use a separate
+  // mangler for each, since mangling leaves state behind in the mangler.
+  ASTMangler runtimeMangler(ctx);
+  manglings.add(runtimeMangler.mangleLocalTypeDeclWithOptions(type));
+
+  ASTMangler usrMangler(ctx);
+  usrMangler.RespectOriginallyDefinedIn = false;
+  manglings.add(usrMangler.mangleLocalTypeDeclWithOptions(type));
+
+  return manglings;
 }
 
 std::string ASTMangler::mangleOpaqueTypeDecl(const OpaqueTypeDecl *decl) {
