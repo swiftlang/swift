@@ -257,8 +257,8 @@ static bool canonicalizeInputFunction(Function &F, ARCEntryPointBuilder &B,
 
 /// performLocalReleaseMotion - Scan backwards from the specified release,
 /// moving it earlier in the function if possible, over instructions that do not
-/// access the released object.  If we get to a retain or allocation of the
-/// object, zap both.
+/// access the released object and are not releases themselves.  If we get to a
+/// retain or allocation of the object, zap both.
 static bool performLocalReleaseMotion(CallInst &Release, BasicBlock &BB,
                                       SwiftRCIdentity &RC) {
   // FIXME: Call classifier should identify the object for us.  Too bad C++
@@ -303,24 +303,11 @@ static bool performLocalReleaseMotion(CallInst &Release, BasicBlock &BB,
     case RT_UnknownObjectRelease:
     case RT_BridgeRelease:
     case RT_ObjCRelease:
-    case RT_Release: {
-      // If we get to a release, we can generally ignore it and scan past it.
-      // However, if we get to a release of obviously the same object, we stop
-      // scanning here because it should have already be moved as early as
-      // possible, so there is no reason to move its friend to the same place.
-      //
-      // NOTE: If this occurs frequently, maybe we can have a release(Obj, N)
-      // API to drop multiple retain counts at once.
-      CallInst &ThisRelease = cast<CallInst>(*BBI);
-      Value *ThisReleasedObject = ThisRelease.getArgOperand(0);
-      ThisReleasedObject = RC.getSwiftRCIdentityRoot(ThisReleasedObject);
-      if (ThisReleasedObject == ReleasedObject) {
-        //Release.dump(); ThisRelease.dump(); BB.getParent()->dump();
-        ++BBI;
-        goto OutOfLoop;
-      }
-      continue;
-    }
+    case RT_Release:
+      // A release can run a deinitializer, so don't move this release past it
+      // or eliminate a retain/release pair across it.
+      ++BBI;
+      goto OutOfLoop;
 
     case RT_UnknownObjectRetain:
     case RT_BridgeRetain:

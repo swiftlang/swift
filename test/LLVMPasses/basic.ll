@@ -418,10 +418,12 @@ entry:
 }
 
 ; CHECK-LABEL: @retainmotion_forwarding
-; CHECK: store ptr %P, ptr %R, align 4
-; CHECK-NOT: swift_retain
-; CHECK-NOT: swift_release
-; CHECK: ret
+; CHECK-NEXT: entry:
+; CHECK-NEXT: store ptr %P, ptr %R, align 4
+; CHECK-NEXT: tail call ptr @swift_retain(ptr %P)
+; CHECK-NEXT: call void @swift_bridgeObjectRelease(ptr %B)
+; CHECK-NEXT: tail call void @swift_release(ptr %P)
+; CHECK-NEXT: ret void
 define void @retainmotion_forwarding(ptr %P, ptr %R, ptr %B) {
 entry:
   %res = tail call ptr @swift_retain(ptr %P)
@@ -445,10 +447,12 @@ entry:
 }
 
 ; CHECK-LABEL: @unknownretainmotion_forwarding
-; CHECK: store ptr %P, ptr %R, align 4
-; CHECK-NOT: swift_unknownObjectRetain
-; CHECK-NOT: swift_unknownObjectRelease
-; CHECK: ret
+; CHECK-NEXT: entry:
+; CHECK-NEXT: store ptr %P, ptr %R, align 4
+; CHECK-NEXT: tail call ptr @swift_unknownObjectRetain(ptr %P)
+; CHECK-NEXT: call void @swift_bridgeObjectRelease(ptr %B)
+; CHECK-NEXT: tail call void @swift_unknownObjectRelease(ptr %P)
+; CHECK-NEXT: ret void
 define void @unknownretainmotion_forwarding(ptr %P, ptr %R, ptr %B) {
 entry:
   %res = tail call ptr @swift_unknownObjectRetain(ptr %P)
