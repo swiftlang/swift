@@ -1039,12 +1039,13 @@ namespace {
       // Unbound instance method references always build a thunk, even if
       // we apply the arguments (eg, SomeClass.method(self)(a)), to avoid
       // representational issues.  Metatype extension instance members are
-      // bound directly since the metatype value is the instance.
-      if (!baseIsInstance && member->isInstanceMember()) {
-        if (member->getDeclContext()->isMetatypeExtension())
-          return false;
+      // bound directly since the metatype value is the instance, so they are
+      // treated like bound member references below: a direct call needs no
+      // thunk, but an unapplied reference ('P.member' as a function value)
+      // does.
+      if (!baseIsInstance && member->isInstanceMember() &&
+          !member->getDeclContext()->isMetatypeExtension())
         return true;
-      }
 
       // Bound member references that are '@objc optional' or found via dynamic
       // lookup are always represented via DynamicMemberRefExpr instead of a

@@ -2023,12 +2023,17 @@ unsigned ASTMangler::appendBoundGenericArgs(DeclContext *dc,
   if (!decl) return 0;
 
   // For a non-protocol extension declaration, use the nominal type declaration
-  // instead.
+  // instead. Protocol metatype extensions have no `Self` generic parameter of
+  // their own, so do not substitute the protocol's generic context.
   //
   // This is important when extending a nested type, because the generic
   // parameters will line up with the (semantic) nesting of the nominal type.
-  if (auto ext = dyn_cast<ExtensionDecl>(decl))
+  if (auto ext = dyn_cast<ExtensionDecl>(decl)) {
+    if (ext->isMetatypeExtension())
+      return appendBoundGenericArgs(ext->getDeclContext(), sig, subs,
+                                    isFirstArgList, forDecl);
     decl = ext->getSelfNominalTypeDecl();
+  }
 
   // Handle the generic arguments of the parent.
   unsigned currentGenericParamIdx =

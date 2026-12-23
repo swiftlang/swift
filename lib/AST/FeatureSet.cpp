@@ -1032,6 +1032,18 @@ static bool usesFeatureObjCAttrAllowsCArrays(Decl *decl) {
 
 UNINTERESTING_FEATURE(AnyReference)
 
+static bool usesFeatureProtocolMetatypeExtensions(Decl *decl) {
+  auto isNonCOMMetatypeExt = [](const ExtensionDecl *ext) {
+    if (!ext || !ext->isMetatypeExtension())
+      return false;
+    auto *proto = ext->getExtendedProtocolDecl();
+    return !proto || !proto->isCOMInterface();
+  };
+  if (auto *ext = dyn_cast<ExtensionDecl>(decl))
+    return isNonCOMMetatypeExt(ext);
+  return isNonCOMMetatypeExt(dyn_cast<ExtensionDecl>(decl->getDeclContext()));
+}
+
 // ----------------------------------------------------------------------------
 // MARK: - FeatureSet
 // ----------------------------------------------------------------------------

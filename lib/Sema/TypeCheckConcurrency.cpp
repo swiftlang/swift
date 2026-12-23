@@ -7348,6 +7348,12 @@ bool HasIsolatedSelfRequest::evaluate(
   if (!selfTypeDecl || !selfTypeDecl->isAnyActor())
     return false;
 
+  // The 'self' of a member of a protocol metatype extension is the protocol
+  // metatype value (e.g. 'P.self' for 'extension P.Protocol'), never an
+  // instance of an actor, even when 'P' is an actor protocol.
+  if (dc->isMetatypeExtension())
+    return false;
+
   // For accessors, consider the storage declaration.
   if (auto accessor = dyn_cast<AccessorDecl>(value)) {
     // distributed thunks are nonisolated, although the attached to storage

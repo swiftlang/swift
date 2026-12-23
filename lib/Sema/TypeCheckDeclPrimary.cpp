@@ -2379,6 +2379,31 @@ static bool isCOMMetatypeExtension(const ExtensionDecl *ED) {
   return proto && proto->isCOMInterface();
 }
 
+/// Whether a protocol metatype extension is allowed: always on a COM interface,
+/// and on any protocol when the `ProtocolMetatypeExtensions` experimental
+/// feature is enabled.
+///
+/// Since macros cannot guery for feature existence, and the @Resolvable
+/// macro needs to emit an extension, also permit extensions without the 
+/// feature enabler as long as the extension is empty (no-op); This
+/// allows the Resolvable macro to #if test for the feature around the 
+/// generated method inside it.
+static bool isAllowedMetatypeExtension(const ExtensionDecl *ED) {
+  if (isCOMMetatypeExtension(ED))
+    return true;
+
+  auto &ctx = ED->getASTContext();
+  if (ctx.LangOpts.hasFeature(Feature::ProtocolMetatypeExtensions))
+    return true;
+
+  // An extension macro's extensions are attached to the file of the decl the
+  // macro is attached to, so find the generated buffer from the location.
+  auto *SF =
+      ED->getModuleContext()->getSourceFileContainingLocation(ED->getStartLoc());
+  return SF && SF->getFulfilledMacroRole() == MacroRole::Extension &&
+         ED->getMembers().empty();
+}
+
 class DeclChecker : public DeclVisitor<DeclChecker> {
 public:
   ASTContext &Ctx;
@@ -4348,8 +4373,8 @@ public:
     // did not resolve — e.g. `S.Protocol` on a non-protocol `S`, which has
     // already been diagnosed as an invalid `.Protocol` spelling.
     if (ED->isMetatypeExtension() && !extType->hasError()) {
-      if (!isCOMMetatypeExtension(ED)) {
-        ED->diagnose(diag::metatype_extension_com_only);
+      if (!isAllowedMetatypeExtension(ED)) {
+        ED->diagnose(diag::metatype_extension_requires_feature);
         ED->setInvalid();
         return;
       }

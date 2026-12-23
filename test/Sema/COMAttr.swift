@@ -88,6 +88,6 @@ class CClass12 { }
 // otherwise-reserved protocol metatype extension feature.
 extension IInterface1.Protocol {}
 extension IInterface4.Protocol {}
-// expected-error@-1 {{protocol metatype extensions are reserved for COM interop}}
+// expected-error@-1 {{protocol metatype extensions are reserved for COM, or can be enabled with '-enable-experimental-feature ProtocolMetatypeExtensions'}}
 extension IInterface8.Protocol {}
-// expected-error@-1 {{protocol metatype extensions are reserved for COM interop}}
+// expected-error@-1 {{protocol metatype extensions are reserved for COM, or can be enabled with '-enable-experimental-feature ProtocolMetatypeExtensions'}}

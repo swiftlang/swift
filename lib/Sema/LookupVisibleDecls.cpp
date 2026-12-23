@@ -21,6 +21,7 @@
 #include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/Decl.h"
+#include "swift/AST/ExistentialLayout.h"
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/GenericSignature.h"
 #include "swift/AST/ImportCache.h"
@@ -162,6 +163,8 @@ static bool isDeclVisibleInLookupMode(ValueDecl *Member, LookupState LS,
       return false;
   }
 
+  bool isMetatypeExtMember = Member->getDeclContext()->isMetatypeExtension();
+
   if (auto *FD = dyn_cast<FuncDecl>(Member)) {
     // Cannot call static functions on non-metatypes.
     if (!LS.isOnMetatype() && FD->isStatic())
@@ -175,8 +178,10 @@ static bool isDeclVisibleInLookupMode(ValueDecl *Member, LookupState LS,
     if (!LS.isOnMetatype() && SD->isStatic())
       return false;
 
-    // Cannot use instance subscript on metatypes.
-    if (LS.isOnMetatype() && !SD->isStatic() && !LS.isIncludingInstanceMembers())
+    // Cannot use instance subscript on metatypes (except members of a protocol
+    // metatype extension, whose 'self' is the metatype itself).
+    if (LS.isOnMetatype() && !SD->isStatic() && !isMetatypeExtMember &&
+        !LS.isIncludingInstanceMembers())
       return false;
 
     return true;
@@ -186,8 +191,10 @@ static bool isDeclVisibleInLookupMode(ValueDecl *Member, LookupState LS,
     if (!LS.isOnMetatype() && VD->isStatic())
       return false;
 
-    // Cannot use instance properties on metatypes.
-    if (LS.isOnMetatype() && !VD->isStatic() && !LS.isIncludingInstanceMembers())
+    // Cannot use instance properties on metatypes (except members of a protocol
+    // metatype extension, whose 'self' is the metatype itself).
+    if (LS.isOnMetatype() && !VD->isStatic() && !isMetatypeExtMember &&
+        !LS.isIncludingInstanceMembers())
       return false;
 
     return true;
@@ -234,6 +241,17 @@ static void collectVisibleMemberDecls(const DeclContext *CurrDC, LookupState LS,
   }
 }
 
+/// Whether \p BaseType is the existential 'any P' for the protocol \p LookupType,
+/// so members of 'extension P.Protocol' are visible on it.
+static bool isMetatypeExtensionLookupBase(Type BaseType,
+                                          NominalTypeDecl *LookupType) {
+  if (!BaseType->isExistentialType())
+    return false;
+  auto layout = BaseType->getExistentialLayout();
+  auto protocols = layout.getProtocols();
+  return protocols.size() == 1 && protocols.front() == LookupType;
+}
+
 /// Lookup members in extensions of \p LookupType, using \p BaseType as the
 /// underlying type when checking any constraints on the extensions.
 static void doGlobalExtensionLookup(Type BaseType,
@@ -244,6 +262,14 @@ static void doGlobalExtensionLookup(Type BaseType,
                                     DeclVisibilityKind Reason) {
   // Look in each extension of this type.
   for (auto extension : LookupType->getExtensions()) {
+    // Members of a protocol metatype extension ('extension P.Protocol')
+    // are candidates for `P.member` lookup only, not for instances `x: any P`,
+    // conforming types, or refining protocols.
+    if (extension->isMetatypeExtension() &&
+        (!LS.isOnMetatype() ||
+         !isMetatypeExtensionLookupBase(BaseType, LookupType)))
+      continue;
+
     if (!evaluateOrDefault(CurrDC->getASTContext().evaluator,
         IsDeclApplicableRequest(DeclApplicabilityOwner(CurrDC, BaseType,
                                                        extension)), false))

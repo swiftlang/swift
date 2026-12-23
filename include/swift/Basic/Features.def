@@ -781,6 +781,11 @@ EXPERIMENTAL_FEATURE(ObjCAttrAllowsCArrays, true)
 /// Allow spelling and conforming to `AnyReference`.
 EXPERIMENTAL_FEATURE(AnyReference, true)
 
+/// Allow protocol metatype extensions (`extension P.Protocol`) on any protocol.
+/// Their members are accessed on the protocol itself (`P.member`) and are not
+/// inherited by conforming types.
+EXPERIMENTAL_FEATURE(ProtocolMetatypeExtensions, true)
+
 #undef EXPERIMENTAL_FEATURE_EXCLUDED_FROM_MODULE_INTERFACE
 #undef EXPERIMENTAL_FEATURE
 #undef UPCOMING_FEATURE

@@ -2521,8 +2521,9 @@ ERROR(com_generic_activatable_implementation, none,
       "generic class %0 cannot declare a COM implementation identifier",
       (DeclName))
 
-ERROR(metatype_extension_com_only, none,
-      "protocol metatype extensions are reserved for COM interop", ())
+ERROR(metatype_extension_requires_feature, none,
+      "protocol metatype extensions are reserved for COM, or can be enabled with "
+      "'-enable-experimental-feature ProtocolMetatypeExtensions'", ())
 ERROR(metatype_extension_non_protocol, none,
       "metatype extension can only extend a protocol, not %0", (Type))
 ERROR(metatype_extension_self, none,

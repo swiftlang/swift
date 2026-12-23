@@ -7398,6 +7398,14 @@ public:
   }
 
   PreWalkResult<Expr *> walkToExprPre(Expr *E) override {
+    // In 'P.member', where 'member' comes from a protocol metatype extension
+    // ('extension P.Protocol'), 'P' is the protocol itself, not the
+    // existential type 'any P', so don't ask for 'any'.
+    if (auto *TE = dyn_cast<TypeExpr>(E))
+      if (auto *parent = Parent.getAsExpr())
+        if (getMetatypeExtensionMemberBase(parent) == TE)
+          return Action::SkipNode(E);
+
     ++exprCount;
     return Action::Continue(E);
   }
@@ -7408,6 +7416,29 @@ public:
   }
 
 private:
+  /// If \p E references a member of a protocol metatype extension on a type
+  /// expression base, as in 'P.member', returns that base.
+  static TypeExpr *getMetatypeExtensionMemberBase(Expr *E) {
+    Expr *base = nullptr;
+    ValueDecl *member = nullptr;
+    if (auto *apply = dyn_cast<SelfApplyExpr>(E)) {
+      base = apply->getBase();
+      // An unapplied reference ('P.member' as a function value) applies a
+      // curry thunk to the base; look through it to the member.
+      Expr *fn = apply->getFn();
+      if (auto *thunk = dyn_cast<AutoClosureExpr>(fn))
+        if (auto *unwrapped = thunk->getUnwrappedCurryThunkExpr())
+          fn = unwrapped;
+      member = fn->getReferencedDecl().getDecl();
+    } else if (auto *memberRef = dyn_cast<MemberRefExpr>(E)) {
+      base = memberRef->getBase();
+      member = memberRef->getMember().getDecl();
+    }
+    if (!member || !member->getDeclContext()->isMetatypeExtension())
+      return nullptr;
+    return dyn_cast_or_null<TypeExpr>(base);
+  }
+
   /// Returns a Boolean value indicating whether the insertion of `any` before
   /// a type representation with the given parent requires paretheses.
   static bool anySyntaxNeedsParens(TypeRepr *parent) {
