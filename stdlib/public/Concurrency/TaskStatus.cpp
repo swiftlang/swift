@@ -1750,6 +1750,9 @@ static void overrideRunningTask(AsyncTask *task, ActiveTaskStatus newStatus,
 SWIFT_CC(swift)
 JobPriority
 static swift_task_escalateImpl(AsyncTask *task, JobPriority newPriority) {
+  // `_taskEscalate` passes the priority as a `UInt8`, and AAPCS64 leaves the
+  // high bits of the register undefined.
+  newPriority = JobPriority(uint8_t(newPriority));
   SWIFT_TASK_DEBUG_LOG("Escalating %p to %#zx priority", task, newPriority);
   auto oldStatus = task->_private()._status().load(std::memory_order_relaxed);
   auto newStatus = oldStatus;
