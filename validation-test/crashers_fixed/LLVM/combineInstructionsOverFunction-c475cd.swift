@@ -1,5 +1,5 @@
 // {"extraArgs":["-Osize","-g","-enable-library-evolution"],"kind":"emit-ir","original":"24137645","signature":"combineInstructionsOverFunction(llvm::Function&, llvm::InstructionWorklist&, llvm::AAResults*, llvm::AssumptionCache&, llvm::TargetLibraryInfo&, llvm::TargetTransformInfo&, llvm::DominatorTree&, llvm::OptimizationRemarkEmitter&, llvm::BlockFrequencyInfo*, llvm::BranchProbabilityInfo*, llvm::ProfileSummaryInfo*, llvm::InstCombineOptions const&)","signatureAssert":"Assertion failed: (!Assign->getAddressExpression()->getFragmentInfo().has_value() && \"address-expression shouldn't have fragment info\"), function salvageDbgAssignAddress","signatureNext":"performLLVMOptimizations"}
-// RUN: not --crash %target-swift-frontend -emit-ir -o /dev/null -Osize -g -enable-library-evolution %s
+// RUN: %target-swift-frontend -emit-ir -o /dev/null -Osize -g -enable-library-evolution %s
 public struct d<e> {
   var g: e
   init(_ g: e) {
