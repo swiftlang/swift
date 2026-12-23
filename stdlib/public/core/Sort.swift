@@ -511,6 +511,81 @@ internal func _findNextRun<C: RandomAccessCollection>(
 }
 
 extension UnsafeMutableBufferPointer {
+  /// Returns narrower boundaries for the two merges, skipping the merge for
+  /// elements at the start of the first run and end of the second run that
+  /// are already in their correct positions, or `nil` if the regions need no
+  /// further merging.
+  ///
+  /// - Precondition: `low..<middle` and `middle..<high` must already be sorted
+  ///   according to `areInIncreasingOrder`.
+  @_alwaysEmitIntoClient
+  internal func _trimRunEnds(
+    _ low: Int,
+    _ middle: Int,
+    _ high: Int,
+    by areInIncreasingOrder: (Element, Element) throws -> Bool
+  ) rethrows -> (low: Int, high: Int)? {
+    let base = unsafe baseAddress.unsafelyUnwrapped
+    guard try unsafe areInIncreasingOrder(base[middle], base[middle &- 1])
+    else { return nil }
+
+    var trimmedLow = low
+    if try unsafe !areInIncreasingOrder(base[middle], base[low]) {
+      let leftCount = middle &- low
+      // Gallop in `left` to find an element greater than the first element
+      // in `right`.
+      var lastOffset = 0
+      var offset = 1
+      while offset < leftCount, try unsafe !areInIncreasingOrder(
+        base[middle], base[low &+ offset]
+      ) {
+        lastOffset = offset
+        offset = offset &* 2 &+ 1
+      }
+      // Binary search to find boundary element.
+      var lower = lastOffset &+ 1
+      var upper = Swift.min(offset, leftCount)
+      while lower < upper {
+        let m = lower &+ (upper &- lower) / 2
+        if try unsafe areInIncreasingOrder(base[middle], base[low &+ m]) {
+          upper = m
+        } else {
+          lower = m &+ 1
+        }
+      }
+      trimmedLow = low &+ lower
+    }
+
+    var trimmedHigh = high
+    if try unsafe !areInIncreasingOrder(base[high &- 1], base[middle &- 1]) {
+      let rightCount = high &- middle
+      // Gallop in `right` to find an element less than the last element in
+      // `left`.
+      var lastOffset = 0
+      var offset = 1
+      while offset < rightCount, try unsafe !areInIncreasingOrder(
+        base[high &- 1 &- offset], base[middle &- 1]
+      ) {
+        lastOffset = offset
+        offset = offset &* 2 &+ 1
+      }
+      // Binary search to find boundary element.
+      var lower = high &- Swift.min(offset, rightCount)
+      var upper = high &- 1 &- lastOffset
+      while lower < upper {
+        let m = lower &+ (upper &- lower) / 2
+        if try unsafe areInIncreasingOrder(base[m], base[middle &- 1]) {
+          lower = m &+ 1
+        } else {
+          upper = m
+        }
+      }
+      trimmedHigh = lower
+    }
+
+    return (trimmedLow, trimmedHigh)
+  }
+
   // FIXME(ABI): unused return value
   /// Merges the elements at `runs[i]` and `runs[i - 1]`, using `buffer` as
   /// out-of-place storage.
@@ -535,12 +610,16 @@ extension UnsafeMutableBufferPointer {
     let middle = runs[i].lowerBound
     let high = runs[i].upperBound
     
-    try unsafe _merge(
-      low: baseAddress! + low,
-      mid: baseAddress! + middle,
-      high: baseAddress! + high,
-      buffer: buffer,
-      by: areInIncreasingOrder)
+    if let (trimmedLow, trimmedHigh) = try _trimRunEnds(
+      low, middle, high, by: areInIncreasingOrder
+    ) {
+      try unsafe _merge(
+        low: baseAddress! + trimmedLow,
+        mid: baseAddress! + middle,
+        high: baseAddress! + trimmedHigh,
+        buffer: buffer,
+        by: areInIncreasingOrder)
+    }
     
     runs[i - 1] = low..<high
     runs.remove(at: i)
