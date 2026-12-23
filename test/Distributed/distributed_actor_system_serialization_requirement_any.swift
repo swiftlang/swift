@@ -95,3 +95,38 @@ struct CrashResultHandler: DistributedTargetInvocationResultHandler {
   func onReturnVoid() async throws { }
   func onThrow<Failure: Error>(error _: Failure) async throws { }
 }
+
+// The accessor of a distributed target decodes one argument per parameter, at
+// the most general abstraction pattern, and stores a single result. Not every
+// type allows that, even if the serialization requirement does.
+
+class Base {}
+
+distributed actor Shapes {
+  typealias ActorSystem = CrashActorSystem
+
+  distributed func tupleParam(_ t: (Int, String)) {}
+  // expected-error@-1:33 {{argument 't' of tuple type '(Int, String)' is not supported in distributed instance method 'tupleParam'}}
+  distributed func emptyTupleParam(_ v: ()) {}
+  // expected-error@-1:38 {{argument 'v' of tuple type '()' is not supported in distributed instance method 'emptyTupleParam'}}
+  distributed func functionParam(_ f: @escaping () -> String) {}
+  // expected-error@-1:36 {{argument 'f' of function type '() -> String' is not supported in distributed instance method 'functionParam'}}
+  distributed func optionalFunctionParam(_ f: (() -> String)?) {}
+  // expected-error@-1:44 {{argument 'f' of function type '(() -> String)?' is not supported in distributed instance method 'optionalFunctionParam'}}
+  distributed func metatypeParam(_ t: Int.Type) {}
+  // expected-error@-1:36 {{argument 't' of metatype type 'Int.Type' is not supported in distributed instance method 'metatypeParam'}}
+  distributed func tupleResult() -> (Int, String) { (1, "") }
+  // expected-error@-1:20 {{tuple result type '(Int, String)' is not supported in distributed instance method 'tupleResult'}}
+  distributed var pair: (Int, Int) { (1, 2) }
+  // expected-error@-1:19 {{tuple result type '(Int, Int)' is not supported in distributed property 'pair'}}
+
+  // Fine, wrapped in an `Optional` the tuple is a single parameter and result
+  distributed func optionalTuple(_ t: (Int, String)?) -> (Int, String)? { t }
+
+  // Fine, the metatypes of classes and generic parameters are thick
+  distributed func classMetatype(_ t: Base.Type) {}
+  distributed func genericMetatype<T>(_ t: T.Type) {}
+
+  // Fine, not distributed
+  func localTuple(_ t: (Int, String)) -> (Int, String) { t }
+}

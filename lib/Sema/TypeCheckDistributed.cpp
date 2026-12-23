@@ -703,6 +703,20 @@ static bool checkDistributedTargetResultType(
     }
   }
 
+  // The accessor of the target stores a single result into the result buffer,
+  // while the elements of a tuple are separate results. The serialization
+  // requirement may allow a tuple though, e.g. if it is `Any`.
+  if (!C.LangOpts.hasFeature(Feature::Embedded)) {
+    if (auto tupleTy = resultType->getAs<TupleType>()) {
+      if (tupleTy->getNumElements() > 1) {
+        if (diagnose)
+          valueDecl->diagnose(diag::distributed_actor_func_tuple_result,
+                              resultType, valueDecl);
+        return true;
+      }
+    }
+  }
+
   return false;
 }
 
@@ -964,6 +978,61 @@ static bool checkEmbeddedDistributedFunction(AbstractFunctionDecl *func) {
   return anyMissing;
 }
 
+/// Returns the index of the "%select" of
+/// `distributed_actor_func_unsupported_param_type` for the kind of the type of
+/// a parameter that the accessor of a distributed target cannot decode, even
+/// though the serialization requirement of the actor system may allow it, e.g.
+/// if it is `Any`.
+///
+/// - A tuple is lowered to one parameter per element, while the accessor
+///   decodes one argument per parameter of the function.
+/// - The accessor decodes each argument at the most general abstraction
+///   pattern. Functions and metatypes of types other than classes and generic
+///   parameters are lowered differently at the abstraction pattern of the
+///   function. This includes the ones wrapped in an `Optional`, which is
+///   lowered at the abstraction pattern of its payload.
+static std::optional<unsigned>
+getUnsupportedDistributedAccessorParamKind(Type paramTy) {
+  if (paramTy->is<TupleType>())
+    return 0;
+
+  while (auto objectTy = paramTy->getOptionalObjectType())
+    paramTy = objectTy;
+
+  if (paramTy->is<AnyFunctionType>())
+    return 1;
+
+  if (auto metatypeTy = paramTy->getAs<MetatypeType>()) {
+    auto instanceTy = metatypeTy->getInstanceType();
+    if (!instanceTy->isTypeParameter() && !instanceTy->is<ArchetypeType>() &&
+        !isa_and_nonnull<ClassDecl>(instanceTy->getAnyNominal()))
+      return 2;
+  }
+
+  return std::nullopt;
+}
+
+/// Diagnose a distributed target that has unsupported generic parameters.
+///
+/// We currently do not support value generic generic parameters (`<let N: Int>`) 
+/// or parameter packs (`<each T>`).
+static bool checkDistributedTargetGenericParams(ValueDecl *target,
+                                                bool diagnose) {
+  auto sig = target->getInnermostDeclContext()->getGenericSignatureOfContext();
+  if (!sig)
+    return false;
+
+  for (auto *param : sig.getGenericParams()) {
+    if (param->isValue() || param->isParameterPack()) {
+      if (diagnose)
+        target->diagnose(diag::distributed_actor_func_unsupported_generic_param,
+                         param->isParameterPack(), param, target);
+      return true;
+    }
+  }
+  return false;
+}
+
 bool CheckDistributedFunctionRequest::evaluate(
     Evaluator &evaluator, AbstractFunctionDecl *func) const {
   if (auto *accessor = dyn_cast<AccessorDecl>(func)) {
@@ -988,6 +1057,9 @@ bool CheckDistributedFunctionRequest::evaluate(
   // single targeted diagnostic rather than also tripping the generic
   // "does not conform to serialization requirement" diagnostic.
   if (checkEmbeddedDistributedFunction(func))
+    return true;
+
+  if (checkDistributedTargetGenericParams(func, /*diagnose=*/true))
     return true;
 
   Type serializationReqType =
@@ -1110,6 +1182,17 @@ bool CheckDistributedFunctionRequest::evaluate(
           func
       );
     }
+
+    // --- Check the accessor of the target can decode the parameter
+    if (!C.LangOpts.hasFeature(Feature::Embedded)) {
+      auto paramTy = func->mapTypeIntoEnvironment(param->getInterfaceType());
+      if (auto kind = getUnsupportedDistributedAccessorParamKind(paramTy)) {
+        param->diagnose(diag::distributed_actor_func_unsupported_param_type,
+                        param->getName(), *kind, param->getInterfaceType(),
+                        func);
+        return true;
+      }
+    }
   }
 
   // --- Result type must be either void or a serialization requirement conforming type
@@ -1155,6 +1238,9 @@ bool swift::checkDistributedActorProperty(VarDecl *var, bool diagnose) {
                     var->getName());
     return true;
   }
+
+  if (checkDistributedTargetGenericParams(var, diagnose))
+    return true;
 
   auto serializationRequirement =
       getDistributedActorSerializationType(var->getDeclContext());

@@ -5225,7 +5225,10 @@ static bool canComputeRegionsForFunction(SILFunction *fn) {
     return false;
 
   // We do not check thunks. We only emit diagnostics for user created
-  // functions.
+  // functions. This includes the compiler synthesized bodies of distributed
+  // accessors, which are marked as distributed thunks. They pass the values
+  // they decoded from the task isolated invocation decoder to the 'sending'
+  // parameters of the distributed thunk and never use them again.
   if (fn->isThunk())
     return false;
 

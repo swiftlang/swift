@@ -18,6 +18,7 @@
 // RUN: %target-build-swift -Xfrontend -enable-sil-opaque-values -O -module-name main -target %target-swift-6.0-abi-triple -plugin-path %swift-plugin-dir -j2 -parse-as-library -I %t %s %S/../Inputs/FakeDistributedActorSystems.swift -o %t/a-O-opaque-values.out
 // RUN: %target-codesign %t/a-O-opaque-values.out
 // RUN: %target-run %t/a-O-opaque-values.out | %FileCheck %s
+
 //
 // REQUIRES: executable_test
 // REQUIRES: concurrency
