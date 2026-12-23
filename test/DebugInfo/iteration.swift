@@ -4,7 +4,7 @@
 func markUsed<T>(_ t: T) {}
 
 var puzzleOutput: [String] = []
-// CHECK-NOT: !DILocalVariable(name: "$letter$generator"
+// CHECK: !DILocalVariable(name: "$letter$generator",{{.*}} line: [[@LINE+3]],
 // CHECK: !DILocalVariable(name: "letter",
 // CHECK-SAME:             line: [[@LINE+1]]
 for letter in ["g", "r", "e", "a", "t"] {
@@ -19,7 +19,7 @@ markUsed(puzzleOutput)
 
 
 func count() {
-// CHECK-NOT: !DILocalVariable(name: "$i$generator"
+// CHECK: !DILocalVariable(name: "$i$generator",{{.*}} line: [[@LINE+3]],
 // CHECK: !DILocalVariable(name: "i",
 // CHECK-SAME:             line: [[@LINE+1]]
   for i in 0...100 {

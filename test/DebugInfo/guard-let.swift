@@ -4,6 +4,8 @@
 // RUN:   %FileCheck %s --check-prefix=CHECK2
 // RUN: %target-swift-frontend %s -c -emit-ir -g -o - | \
 // RUN:   %FileCheck %s --check-prefix=CHECK3
+// RUN: %target-swift-frontend %s -c -emit-ir -g -o - | \
+// RUN:   %FileCheck %s --check-prefix=CHECK4
 
 // UNSUPPORTED: OS=watchos
 
@@ -72,5 +74,45 @@ enum Stuff {
   func toArray() throws -> [Stuff] {
     guard case .array(let array) = self else { throw MyError.bad }
     return array
+  }
+}
+
+// Matching an enum case against an existential wraps the pattern in an
+// implicit cast pattern. Its bindings are still user variables.
+enum Payload {
+  case value(Int)
+}
+
+enum GenericPayload<T> {
+  case value(T)
+}
+
+public func guardCaseVar(_ a: Any) {
+  // CHECK4-DAG: !DILocalVariable(name: "w",{{.*}} line: [[@LINE+1]],
+  guard case Payload.value(var w) = a else { return }
+  w += 1
+  use(w)
+}
+
+public func ifCaseVar(_ a: Any) {
+  // CHECK4-DAG: !DILocalVariable(name: "x",{{.*}} line: [[@LINE+1]],
+  if case Payload.value(var x) = a {
+    x += 1
+    use(x)
+  }
+}
+
+public func ifCaseLetGeneric<T>(_ a: Any, _: T.Type) {
+  // CHECK4-DAG: !DILocalVariable(name: "y",{{.*}} line: [[@LINE+1]],
+  if case GenericPayload<T>.value(let y) = a {
+    use(y)
+  }
+}
+
+public func forCaseVar(_ values: [Any]) {
+  // CHECK4-DAG: !DILocalVariable(name: "z",{{.*}} line: [[@LINE+1]],
+  for case Payload.value(var z) in values {
+    z += 1
+    use(z)
   }
 }
