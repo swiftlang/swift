@@ -155,14 +155,11 @@ public typealias FloatLiteralType = Double
 public typealias BooleanLiteralType = Bool
 
 /// The default type for an otherwise-unconstrained unicode scalar literal.
-@_unavailableInEmbedded
 public typealias UnicodeScalarType = String
 /// The default type for an otherwise-unconstrained Unicode extended
 /// grapheme cluster literal.
-@_unavailableInEmbedded
 public typealias ExtendedGraphemeClusterType = String
 /// The default type for an otherwise-unconstrained string literal.
-@_unavailableInEmbedded
 public typealias StringLiteralType = String
 
 //===----------------------------------------------------------------------===//
