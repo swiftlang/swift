@@ -60,10 +60,11 @@ extension DifferentiableFunctionInst : SILCombineSimplifiable {
       return
     }
 
+    var componentCopies = [DifferentiableFunctionTypeComponent: Value]()
     for use in uses {
       switch use.instruction {
       case let beginBorrow as BeginBorrowInst:
-        splitAndRemoveExtracts(beginBorrow: beginBorrow, context)
+        splitAndRemoveExtracts(beginBorrow: beginBorrow, componentCopies: &componentCopies, context)
       case is DebugValueInst:
         break
       default:
@@ -106,23 +107,30 @@ extension DifferentiableFunctionInst : SILCombineSimplifiable {
     return hasExtract
   }
 
-  private func processExtract(differentiableFunctionExtract: DifferentiableFunctionExtractInst, beginBorrow: BeginBorrowInst, _ context: SimplifyContext) {
-    guard let extractee = self.getExtractee(extractee: differentiableFunctionExtract.extractee)
-    else {
-      return
-    }
+  private func processExtract(
+    differentiableFunctionExtract: DifferentiableFunctionExtractInst, beginBorrow: BeginBorrowInst,
+    componentCopies: inout [DifferentiableFunctionTypeComponent: Value], _ context: SimplifyContext
+  ) {
+    let component = differentiableFunctionExtract.extractee
+    guard let extractee = getExtractee(extractee: component) else { return }
 
     // If the extractee has non-trivial ownership, it is consumed by the differentiable_function instruction.
     // We must copy it before the consumption point so the copy remains live afterward.
+    // Share one copy per component and destroy it when the differentiable_function's lifetime ends.
+    // An individual borrow may be skipped or repeated on a given path.
     let effectiveExtractee: Value
-    let needsDestroy: Bool
-    if extractee.ownership != .none {
+    if extractee.ownership == .none {
+      effectiveExtractee = extractee
+    } else if let componentCopy = componentCopies[component] {
+      effectiveExtractee = componentCopy
+    } else {
       let copyBuilder = Builder(before: self, context)
       effectiveExtractee = copyBuilder.createCopyValue(operand: extractee)
-      needsDestroy = true
-    } else {
-      effectiveExtractee = extractee
-      needsDestroy = false
+      componentCopies[component] = effectiveExtractee
+      for end in uses.endingLifetime.users {
+        Builder(before: end, context).createDestroyValue(
+          operand: effectiveExtractee, isDeadEnd: (end as? DestroyValueInst)?.isDeadEnd ?? false)
+      }
     }
 
     switch differentiableFunctionExtract.ownership {
@@ -152,11 +160,7 @@ extension DifferentiableFunctionInst : SILCombineSimplifiable {
         differentiableFunctionExtract.replace(with: borrowedField, context)
       }
       for endBorrow in beginBorrow.endInstructions {
-        let endBuilder = Builder(before: endBorrow, context)
-        endBuilder.createEndBorrow(of: borrowedField)
-        if needsDestroy {
-          endBuilder.createDestroyValue(operand: effectiveExtractee)
-        }
+        Builder(before: endBorrow, context).createEndBorrow(of: borrowedField)
       }
 
     case .owned, .unowned:
@@ -164,18 +168,20 @@ extension DifferentiableFunctionInst : SILCombineSimplifiable {
     }
   }
 
-  private func splitAndRemoveExtracts(beginBorrow: BeginBorrowInst, _ context: SimplifyContext) {
+  private func splitAndRemoveExtracts(
+    beginBorrow: BeginBorrowInst, componentCopies: inout [DifferentiableFunctionTypeComponent: Value], _ context: SimplifyContext
+  ) {
     for differentiableFunctionExtract in beginBorrow.uses.users(ofType: DifferentiableFunctionExtractInst.self) {
       processExtract(
         differentiableFunctionExtract: differentiableFunctionExtract,
-        beginBorrow: beginBorrow, context)
+        beginBorrow: beginBorrow, componentCopies: &componentCopies, context)
     }
 
     for convertFunction in beginBorrow.uses.users(ofType: ConvertFunctionInst.self) {
       for differentiableFunctionExtract in convertFunction.uses.users(ofType: DifferentiableFunctionExtractInst.self) {
         processExtract(
           differentiableFunctionExtract: differentiableFunctionExtract,
-          beginBorrow: beginBorrow, context)
+          beginBorrow: beginBorrow, componentCopies: &componentCopies, context)
       }
     }
   }

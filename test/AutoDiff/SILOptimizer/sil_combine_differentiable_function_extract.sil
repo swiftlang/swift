@@ -386,3 +386,147 @@ bb0(%0 : $Float):
 
   return %52                                      // id: %56
 } // end sil function '$s3src9squareVjpySf5value_S2fc8pullbacktSfF'
+
+
+/// SIL below corresponds to the following Swift:
+///
+/// @differentiable(reverse, wrt: x)
+/// func scaled(_ x: Float, by factor: Float, enabled: Bool) -> Float {
+///   let scale: @differentiable(reverse) (Float) -> Float = { $0 * factor }
+///   return enabled ? scale(x) : x + x
+/// }
+
+enum _AD__$s3src6scaled_2by7enabledS2f_SfSbtF_bb1__Pred__src_0_wrt_0 {
+  case bb0(())
+}
+
+enum _AD__$s3src6scaled_2by7enabledS2f_SfSbtF_bb2__Pred__src_0_wrt_0 {
+  case bb0(())
+}
+
+enum _AD__$s3src6scaled_2by7enabledS2f_SfSbtF_bb3__Pred__src_0_wrt_0 {
+  case bb2((predecessor: _AD__$s3src6scaled_2by7enabledS2f_SfSbtF_bb2__Pred__src_0_wrt_0, (Float) -> (Float, Float)))
+  case bb1((predecessor: _AD__$s3src6scaled_2by7enabledS2f_SfSbtF_bb1__Pred__src_0_wrt_0, (Float) -> Float))
+}
+
+// closure #1 in scaled(_:by:enabled:)
+// Isolation: nonisolated
+sil @$s3src6scaled_2by7enabledS2f_SfSbtFS2fcfU_ : $@convention(thin) (Float, Float) -> Float
+
+// forward-mode derivative of closure #1 in scaled(_:by:enabled:)
+// Isolation: nonisolated
+sil @$s3src6scaled_2by7enabledS2f_SfSbtFS2fcfU_TJfSUpSr : $@convention(thin) (Float, Float) -> (Float, @owned @callee_guaranteed (Float) -> Float)
+
+// reverse-mode derivative of closure #1 in scaled(_:by:enabled:)
+// Isolation: nonisolated
+sil @$s3src6scaled_2by7enabledS2f_SfSbtFS2fcfU_TJrSUpSr : $@convention(thin) (Float, Float) -> (Float, @owned @callee_guaranteed (Float) -> Float)
+
+// static Float.+ infix(_:_:)
+// Isolation: unspecified
+sil @$sSf1poiyS2f_SftFZ : $@convention(method) (Float, Float, @thin Float.Type) -> Float
+
+// forward-mode derivative of static Float.+ infix(_:_:)
+// Isolation: unspecified
+sil @$sSf1poiyS2f_SftFZTJfSSUpSr : $@convention(method) (Float, Float, @thin Float.Type) -> (Float, @owned @callee_guaranteed (Float, Float) -> Float)
+
+// reverse-mode derivative of static Float.+ infix(_:_:)
+// Isolation: unspecified
+sil @$sSf1poiyS2f_SftFZTJrSSUpSr : $@convention(method) (Float, Float, @thin Float.Type) -> (Float, @owned @callee_guaranteed (Float) -> (Float, Float))
+
+// pullback of scaled(_:by:enabled:)
+// Isolation: unspecified
+sil @$s3src6scaled_2by7enabledS2f_SfSbtFTJpSUUpSr : $@convention(thin) (Float, @owned _AD__$s3src6scaled_2by7enabledS2f_SfSbtF_bb3__Pred__src_0_wrt_0) -> Float
+
+// CHECK-LABEL: {{^}}// reverse-mode derivative of scaled(_:by:enabled:){{$}}
+
+// reverse-mode derivative of scaled(_:by:enabled:)
+// Isolation: unspecified
+sil hidden [ossa] @$s3src6scaled_2by7enabledS2f_SfSbtFTJrSUUpSr : $@convention(thin) (Float, Float, Bool) -> (Float, @owned @callee_guaranteed (Float) -> Float) {
+[global: read,write,copy,destroy,allocate,deinit_barrier]
+// %0                                             // users: %37, %37, %22, %3
+// %1                                             // users: %11, %9, %7, %4
+// %2                                             // users: %14, %5
+bb0(%0 : $Float, %1 : $Float, %2 : $Bool):
+  debug_value %0, let, name "x", argno 1          // id: %3
+  debug_value %1, let, name "factor", argno 2     // id: %4
+  debug_value %2, let, name "enabled", argno 3    // id: %5
+  // function_ref closure #1 in scaled(_:by:enabled:)
+  %6 = function_ref @$s3src6scaled_2by7enabledS2f_SfSbtFS2fcfU_ : $@convention(thin) (Float, Float) -> Float // user: %7
+  %7 = partial_apply [callee_guaranteed] %6(%1) : $@convention(thin) (Float, Float) -> Float // user: %12
+  // function_ref forward-mode derivative of closure #1 in scaled(_:by:enabled:)
+  %8 = function_ref @$s3src6scaled_2by7enabledS2f_SfSbtFS2fcfU_TJfSUpSr : $@convention(thin) (Float, Float) -> (Float, @owned @callee_guaranteed (Float) -> Float) // user: %9
+  %9 = partial_apply [callee_guaranteed] %8(%1) : $@convention(thin) (Float, Float) -> (Float, @owned @callee_guaranteed (Float) -> Float) // user: %12
+
+  // function_ref reverse-mode derivative of closure #1 in scaled(_:by:enabled:)
+  %10 = function_ref @$s3src6scaled_2by7enabledS2f_SfSbtFS2fcfU_TJrSUpSr : $@convention(thin) (Float, Float) -> (Float, @owned @callee_guaranteed (Float) -> Float) // user: %11
+  // CHECK: %[[#C10:]] = function_ref @$s3src6scaled_2by7enabledS2f_SfSbtFS2fcfU_TJrSUpSr : $@convention(thin) (Float, Float) -> (Float, @owned @callee_guaranteed (Float) -> Float) // users: %[[#]], %[[#]]{{$}}
+
+  %11 = partial_apply [callee_guaranteed] %10(%1) : $@convention(thin) (Float, Float) -> (Float, @owned @callee_guaranteed (Float) -> Float) // user: %12
+  // CHECK: %[[#C11:]] = partial_apply [callee_guaranteed] %[[#C10]](%1) : $@convention(thin) (Float, Float) -> (Float, @owned @callee_guaranteed (Float) -> Float) // users: %[[#]], %[[#]], %[[#]]{{$}}
+  // CHECK: %[[#C12:]] = copy_value %[[#C11]] // user: %[[#C13:]]
+
+  %12 = differentiable_function [parameters 0] [results 0] %7 with_derivative {%9, %11} // users: %18, %38, %23, %13
+  // CHECK: %[[#C13]] = differentiable_function [parameters 0] [results 0] %[[#]] with_derivative {%[[#]], %[[#C12]]} // users: %[[#]], %[[#]], %[[#]]{{$}}
+
+  debug_value %12, let, name "scale"              // id: %13
+  %14 = struct_extract %2, #Bool._value           // user: %16
+  %15 = tuple ()                                  // users: %30, %17
+  cond_br %14, bb1, bb2                           // id: %16
+
+// CHECK: bb1:
+bb1:                                              // Preds: bb0
+  %17 = enum $_AD__$s3src6scaled_2by7enabledS2f_SfSbtF_bb1__Pred__src_0_wrt_0, #_AD__$s3src6scaled_2by7enabledS2f_SfSbtF_bb1__Pred__src_0_wrt_0.bb0!enumelt, %15 // user: %27
+  %18 = begin_borrow %12                          // users: %21, %19
+  %19 = differentiable_function_extract [vjp] %18 // user: %20
+  // CHECK-NOT: = differentiable_function_extract
+
+  %20 = copy_value %19                            // users: %24, %22
+  end_borrow %18                                  // id: %21
+
+  %22 = apply %20(%0) : $@callee_guaranteed (Float) -> (Float, @owned @callee_guaranteed (Float) -> Float) // user: %25
+  // CHECK: %[[#]] = apply %[[#C10]](%0, %1) : $@convention(thin) (Float, Float) -> (Float, @owned @callee_guaranteed (Float) -> Float) // user: %[[#]]
+
+  destroy_value %12                               // id: %23
+  // CHECK: destroy_value %[[#C13]]
+
+  destroy_value %20                               // id: %24
+  // CHECK: destroy_value %[[#C11]]
+
+  (%25, %26) = destructure_tuple %22              // users: %29, %27
+  %27 = tuple $(predecessor: _AD__$s3src6scaled_2by7enabledS2f_SfSbtF_bb1__Pred__src_0_wrt_0, @callee_guaranteed (Float) -> Float) (%17, %26) // user: %28
+  %28 = enum $_AD__$s3src6scaled_2by7enabledS2f_SfSbtF_bb3__Pred__src_0_wrt_0, #_AD__$s3src6scaled_2by7enabledS2f_SfSbtF_bb3__Pred__src_0_wrt_0.bb1!enumelt, %27 // user: %29
+  br bb3(%25, %28)                                // id: %29
+
+// CHECK: bb2:
+bb2:                                              // Preds: bb0
+  %30 = enum $_AD__$s3src6scaled_2by7enabledS2f_SfSbtF_bb2__Pred__src_0_wrt_0, #_AD__$s3src6scaled_2by7enabledS2f_SfSbtF_bb2__Pred__src_0_wrt_0.bb0!enumelt, %15 // user: %41
+  %31 = metatype $@thin Float.Type                // user: %37
+  // function_ref static Float.+ infix(_:_:)
+  %32 = function_ref @$sSf1poiyS2f_SftFZ : $@convention(method) (Float, Float, @thin Float.Type) -> Float // user: %35
+  // function_ref forward-mode derivative of static Float.+ infix(_:_:)
+  %33 = function_ref @$sSf1poiyS2f_SftFZTJfSSUpSr : $@convention(method) (Float, Float, @thin Float.Type) -> (Float, @owned @callee_guaranteed (Float, Float) -> Float) // user: %35
+  // function_ref reverse-mode derivative of static Float.+ infix(_:_:)
+  %34 = function_ref @$sSf1poiyS2f_SftFZTJrSSUpSr : $@convention(method) (Float, Float, @thin Float.Type) -> (Float, @owned @callee_guaranteed (Float) -> (Float, Float)) // user: %35
+  %35 = differentiable_function [parameters 0 1] [results 0] %32 with_derivative {%33, %34} // user: %36
+  %36 = differentiable_function_extract [vjp] %35 // user: %37
+  %37 = apply %36(%0, %0, %31) : $@convention(method) (Float, Float, @thin Float.Type) -> (Float, @owned @callee_guaranteed (Float) -> (Float, Float)) // user: %39
+
+  // CHECK: destroy_value %[[#C11]]
+  destroy_value %12                               // id: %38
+  // CHECK: destroy_value %[[#C13]]
+
+  (%39, %40) = destructure_tuple %37              // users: %43, %41
+  %41 = tuple $(predecessor: _AD__$s3src6scaled_2by7enabledS2f_SfSbtF_bb2__Pred__src_0_wrt_0, @callee_guaranteed (Float) -> (Float, Float)) (%30, %40) // user: %42
+  %42 = enum $_AD__$s3src6scaled_2by7enabledS2f_SfSbtF_bb3__Pred__src_0_wrt_0, #_AD__$s3src6scaled_2by7enabledS2f_SfSbtF_bb3__Pred__src_0_wrt_0.bb2!enumelt, %41 // user: %43
+  br bb3(%39, %42)                                // id: %43
+
+// CHECK: {{^}}bb3(
+// %44                                            // user: %48
+// %45                                            // user: %47
+bb3(%44 : $Float, %45 : @owned $_AD__$s3src6scaled_2by7enabledS2f_SfSbtF_bb3__Pred__src_0_wrt_0): // Preds: bb2 bb1
+  // function_ref pullback of scaled(_:by:enabled:)
+  %46 = function_ref @$s3src6scaled_2by7enabledS2f_SfSbtFTJpSUUpSr : $@convention(thin) (Float, @owned _AD__$s3src6scaled_2by7enabledS2f_SfSbtF_bb3__Pred__src_0_wrt_0) -> Float // user: %47
+  %47 = partial_apply [callee_guaranteed] %46(%45) : $@convention(thin) (Float, @owned _AD__$s3src6scaled_2by7enabledS2f_SfSbtF_bb3__Pred__src_0_wrt_0) -> Float // user: %48
+  %48 = tuple (%44, %47)                          // user: %49
+  return %48                                      // id: %49
+} // end sil function '$s3src6scaled_2by7enabledS2f_SfSbtFTJrSUUpSr'
