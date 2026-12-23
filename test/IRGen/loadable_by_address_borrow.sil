@@ -9,6 +9,7 @@ public struct BiggerArc { var bigArc: BigArc }
 
 sil @makeBigArc : $@convention(thin) () -> BigArc
 sil @takeBorrowBigArc : $@convention(thin) (@guaranteed Ref<BigArc>) -> ()
+sil @takeBoth : $@convention(thin) (@guaranteed BigArc, @guaranteed Ref<BigArc>) -> ()
 
 // In test1, `%1` is a `BigArc` that will already become indirected because
 // it is the result of a function call that will become an indirect return.
@@ -102,6 +103,22 @@ bb0(%0 : $BiggerArc):
   %5 = apply %4(%3) : $@convention(thin) (@guaranteed Ref<BigArc>) -> ()
   %6 = tuple ()
   return %6
+}
+
+// Like test4, but the extracted field is also passed by value.
+// This used to cause LoadableByAddress to queue the same make_borrow
+// instruction twice.
+
+// CHECK-LABEL: sil @borrowAndPassField
+// CHECK: make_addr_borrow
+sil @borrowAndPassField : $@convention(thin) (@guaranteed BiggerArc) -> () {
+bb0(%0 : $BiggerArc):
+  %1 = struct_extract %0, #BiggerArc.bigArc
+  %2 = make_borrow %1
+  %3 = struct $Ref<BigArc> (%2)
+  %4 = function_ref @takeBoth : $@convention(thin) (@guaranteed BigArc, @guaranteed Ref<BigArc>) -> ()
+  %5 = apply %4(%1, %3) : $@convention(thin) (@guaranteed BigArc, @guaranteed Ref<BigArc>) -> ()
+  return %5
 }
 
 // In test5, `%7` is a `BigArc` that is projected from a `BiggerArc` that
