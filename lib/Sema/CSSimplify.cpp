@@ -1498,6 +1498,8 @@ static ConstraintSystem::SolutionKind matchCallArguments(
   argsWithLabels.append(args.begin(), args.end());
   AnyFunctionType::relabelParams(argsWithLabels, argList);
 
+  SmallVector<ParamBinding, 4> parameterBindings;
+
   // Special case when a single tuple argument if used
   // instead of N distinct arguments e.g.:
   //
@@ -1518,28 +1520,11 @@ static ConstraintSystem::SolutionKind matchCallArguments(
     if (argTuple && argTuple->getNumElements() == params.size() &&
         !params.front().getPlainType()->is<TupleType>()) {
       argsWithLabels.pop_back();
-      // Let's make sure that labels associated with tuple elements
-      // line up with what is expected by argument list.
       SmallVector<SynthesizedArg, 4> synthesizedArgs;
       for (unsigned i = 0, n = argTuple->getNumElements(); i != n; ++i) {
         const auto &elt = argTuple->getElement(i);
-
-        // If tuple doesn't have a label for its first element
-        // and parameter does, let's assume parameter's label
-        // to aid argument matching. For example:
-        //
-        // \code
-        // func test(val: Int, _: String) {}
-        //
-        // test(val: (42, "")) // expands into `(val: 42, "")`
-        // \endcode
-        Identifier label = elt.getName();
-        if (i == 0 && !elt.hasName() && params[0].hasLabel()) {
-          label = params[0].getLabel();
-        }
-
         auto argument =
-            AnyFunctionType::Param::bodyAccess(elt.getType(), label);
+            AnyFunctionType::Param::bodyAccess(elt.getType(), elt.getName());
         synthesizedArgs.push_back(SynthesizedArg{i, argument});
         argsWithLabels.push_back(argument);
       }
@@ -1548,15 +1533,31 @@ static ConstraintSystem::SolutionKind matchCallArguments(
           AddMissingArguments::create(cs, synthesizedArgs,
                                       cs.getConstraintLocator(locator)),
           FixImpact::TypeMismatch * synthesizedArgs.size());
+
+      // Every element belongs to one parameter, so there is nothing to match.
+      // Pair them by label, as a tuple conversion does, or in order if the
+      // labels don't line up.
+      auto match = MatchCallArgumentResult::forArity(params.size());
+      auto paramTuple = AnyFunctionType::composeTuple(
+          cs.getASTContext(), params, ParameterFlagHandling::IgnoreNonEmpty);
+      SmallVector<unsigned, 4> sources;
+      if (!computeTupleShuffle(argTuple, paramTuple->castTo<TupleType>(),
+                               sources)) {
+        for (unsigned paramIdx : indices(params))
+          match.parameterBindings[paramIdx] = {sources[paramIdx]};
+      }
+
+      cs.recordMatchCallArgumentResult(cs.getConstraintLocator(locator), match);
+      parameterBindings = std::move(match.parameterBindings);
     }
   }
 
-  // Match up the call arguments to the parameters.
-  SmallVector<ParamBinding, 4> parameterBindings;
+  // Match up the call arguments to the parameters, unless the elements of an
+  // exploded tuple are already paired with them.
   TrailingClosureMatching selectedTrailingMatching =
       TrailingClosureMatching::Forward;
 
-  {
+  if (parameterBindings.empty()) {
     std::unique_ptr<ArgumentFailureTracker> listener;
     if (cs.isForCodeCompletion()) {
       if (auto completionInfo = getCompletionArgInfo(locator.getAnchor(), cs)) {
