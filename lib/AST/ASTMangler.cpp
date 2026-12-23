@@ -1724,11 +1724,9 @@ void ASTMangler::appendType(Type type, GenericSignature sig,
       appendTypeList(type, sig, forDecl);
       return appendOperator("t");
 
-    case TypeKind::Protocol: {
-      return appendExistentialLayout(
-          ExistentialLayout(CanProtocolType(cast<ProtocolType>(tybase))),
-          sig, forDecl);
-    }
+    case TypeKind::Protocol:
+      return appendExistentialLayout(tybase->getExistentialLayout(), sig,
+                                     forDecl);
 
     case TypeKind::ProtocolComposition: {
       auto *PCT = cast<ProtocolCompositionType>(tybase);
