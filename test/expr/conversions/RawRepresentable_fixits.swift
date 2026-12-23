@@ -15,15 +15,77 @@ do {
   // expected-error@-1:17 {{cannot convert value of type 'Int' to specified type 'Mask'}}{{none}}
 }
 
+postfix operator +++
+postfix func +++ <T>(x: T) -> T { x }
+
 do {
   enum E: Int {
     case a
   }
 
-  // TODO: A better fix-it is to remove the init call.
+  // https://github.com/swiftlang/swift/issues/81315
   _ = E(E.a)
-  // expected-error@-1:9 {{missing argument label 'rawValue:' in call}}{{9-9=rawValue: }}
-  // expected-error@-2:11 {{cannot convert value of type 'E' to expected argument type 'Int'}}{{12-12=.rawValue}}
+  // expected-error@-1 {{unnecessary initializer call: argument already has type 'E'}} {{7-9=}} {{12-13=}}
+
+  func take(_ e: E) {}
+  let value = E.a
+  take(E(value))
+  // expected-error@-1 {{unnecessary initializer call: argument already has type 'E'}} {{8-10=}} {{15-16=}}
+
+  // Removing the call must not change the spacing around the operator.
+  _ = E(value )==value
+  // expected-error@-1 {{unnecessary initializer call}} {{7-9=}} {{14-16=}}
+  _ = value==E( value)
+  // expected-error@-1 {{unnecessary initializer call}} {{14-17=}} {{22-23=}}
+  _ = E( value ) == value
+  // expected-error@-1 {{unnecessary initializer call}} {{7-10=}} {{15-17=}}
+  _ = E(value, )==value
+  // expected-error@-1 {{unnecessary initializer call}} {{7-9=}} {{14-17=}}
+  _ = E(value /* keep */)==value
+  // expected-error@-1 {{unnecessary initializer call}} {{7-8=}}
+  _ = value==E/* keep */(value)
+  // expected-error@-1 {{unnecessary initializer call}} {{none}}
+
+  // Keep the two operators from forming a single token.
+  _ = E(value+++)==value
+  // expected-error@-1 {{unnecessary initializer call}} {{7-8=}}
+
+  // The trailing closure must not become the body of the 'if'.
+  func make(_ f: () -> E) -> E { f() }
+  if E(make {
+    E.a
+  }) == value {}
+  // expected-error@-3 {{unnecessary initializer call}} {{6-7=}}
+  if E(make { E.a }.self)==value {}
+  // expected-error@-1 {{unnecessary initializer call}} {{6-7=}}
+
+  let _: E = .init(value)
+  // expected-error@-1 {{unnecessary initializer call: argument already has type 'E'}} {{14-20=}} {{25-26=}}
+
+  _ = E(true ? E.a : value).rawValue
+  // expected-error@-1 {{unnecessary initializer call: argument already has type 'E'}} {{7-8=}}
+
+  _ = E.init(value,)
+  // expected-error@-1 {{unnecessary initializer call: argument already has type 'E'}} {{7-14=}} {{19-21=}}
+
+  _ = E(rawValue: 0)
+  _ = E(0)
+  // expected-error@-1 {{missing argument label 'rawValue:' in call}} {{9-9=rawValue: }}
+
+  enum Other: Int { case a }
+  _ = E(Other.a)
+  // expected-error@-1 {{missing argument label 'rawValue:' in call}} {{9-9=rawValue: }}
+  // expected-error@-2 {{cannot convert value of type 'Other' to expected argument type 'Int'}} {{16-16=.rawValue}}
+
+  // The call's optional result is needed here.
+  _ = E(value).map { $0.rawValue }
+  // expected-error@-1 {{missing argument label 'rawValue:' in call}} {{9-9=rawValue: }}
+  // expected-error@-2 {{cannot convert value of type 'E' to expected argument type 'Int'}} {{14-14=.rawValue}}
+
+  struct Code<Tag>: RawRepresentable { let rawValue: String }
+  let code = Code<Int>(rawValue: "Swift")
+  _ = Code<Int>(code)
+  // expected-error@-1 {{unnecessary initializer call: argument already has type 'Code<Int>'}} {{7-17=}} {{21-22=}}
 }
 
 // Fix-its for expectation of implicit RawRepresentable <-> RawValue cast.

@@ -26,6 +26,7 @@
 #include "swift/Basic/Assertions.h"
 #include "swift/Basic/SourceManager.h"
 #include "swift/Basic/Version.h"
+#include "swift/Parse/Lexer.h"
 #include "swift/Sema/ConstraintLocator.h"
 #include "swift/Sema/ConstraintSystem.h"
 #include "swift/Sema/CSFix.h"
@@ -2099,6 +2100,65 @@ ExplicitlyConstructRawRepresentable::create(ConstraintSystem &cs,
                                             ConstraintLocator *locator) {
   return new (cs.getAllocator()) ExplicitlyConstructRawRepresentable(
       cs, rawReprType, expectedType, locator);
+}
+
+bool RemoveRedundantRawRepresentableInit::diagnose(const Solution &solution,
+                                                   bool asNote) const {
+  if (asNote)
+    return false;
+  auto *call = castToExpr<CallExpr>(getAnchor());
+  auto *args = call->getArgs();
+  auto *arg = args->getExpr(0);
+  auto &ctx = getConstraintSystem().getASTContext();
+  auto type = solution.simplifyType(solution.getType(arg))->getRValueType();
+  auto diag = ctx.Diags.diagnose(call->getStartLoc(),
+                                 diag::redundant_raw_representable_init, type);
+
+  auto &SM = ctx.SourceMgr;
+  auto lParen = args->getLParenLoc();
+  auto rParen = args->getRParenLoc();
+  auto start = arg->getStartLoc();
+  auto end = Lexer::getLocForEndOfToken(SM, arg->getEndLoc());
+  if (start.isInvalid() || end.isInvalid() ||
+      !SM.rangeContains({lParen.getAdvancedLoc(1), rParen}, {start, end}))
+    return true;
+
+  // Don't discard comments in the callee or between it and the '('.
+  auto callee = SM.extractText({SM, call->getStartLoc(), lParen});
+  if (callee.contains("/*") || callee.contains("//"))
+    return true;
+
+  // In a condition, a trailing closure (even in a member access base)
+  // could be parsed as the body of the statement.
+  bool hasTrailingClosure = false;
+  arg->forEachChildExpr([&](Expr *expr) -> Expr * {
+    auto *args = expr->getArgs();
+    if (args && args->hasAnyTrailingClosures()) {
+      hasTrailingClosure = true;
+      return nullptr;
+    }
+    return expr;
+  });
+
+  // Remove whitespace inside the call, not outside it: E(value )==other
+  // must become value==other, not value ==other.
+  auto leading = SM.extractText({SM, lParen.getAdvancedLoc(1), start});
+  auto trailing = SM.extractText({SM, end, rParen}).trim();
+  if (!hasTrailingClosure &&
+      arg->canAppendPostfixExpression(/*appendingPostfixOperator=*/true) &&
+      leading.trim().empty() && (trailing.empty() || trailing == ",")) {
+    diag.fixItRemoveChars(call->getStartLoc(), start);
+    diag.fixItRemoveChars(end, rParen.getAdvancedLoc(1));
+    return true;
+  }
+
+  // Keep the parentheses to preserve grouping and any comments.
+  diag.fixItRemoveChars(call->getStartLoc(), lParen);
+  auto next = Lexer::getTokenAtLocation(
+      SM, end, CommentRetentionMode::AttachToNextToken);
+  if (next.is(tok::comma))
+    diag.fixItRemove(next.getLoc());
+  return true;
 }
 
 bool UseRawValue::diagnose(const Solution &solution, bool asNote) const {
