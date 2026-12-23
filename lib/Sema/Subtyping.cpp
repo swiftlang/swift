@@ -1113,7 +1113,10 @@ static Type existentialConstraintJoinMeetImpl(
   if (members.empty() && inverses.empty() && !anyObject)
     return Type();
 
-  return ProtocolCompositionType::get(ctx, members, inverses, anyObject);
+  return ProtocolCompositionType::get(
+      ctx, members, inverses,
+      anyObject ? LayoutConstraintKind::Class
+                : LayoutConstraintKind::UnknownLayout);
 }
 
 static Type superclassJoinMeetImpl(Operation op, Type lhs, Type rhs) {

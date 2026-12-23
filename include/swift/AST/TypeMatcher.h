@@ -510,9 +510,8 @@ private:
                                       Type secondType,
                                       Type sugaredFirstType) {
       auto secondProtocolComposition = secondType->castTo<ProtocolCompositionType>();
-      if (firstProtocolComposition->hasExplicitAnyObject() !=
-          secondProtocolComposition->hasExplicitAnyObject() || firstProtocolComposition->hasExplicitAnyReference() !=
-          secondProtocolComposition->hasExplicitAnyReference()) {
+      if (firstProtocolComposition->getExplicitLayoutKind() !=
+          secondProtocolComposition->getExplicitLayoutKind()) {
         return mismatch(firstProtocolComposition, secondType,
                         sugaredFirstType);
       }

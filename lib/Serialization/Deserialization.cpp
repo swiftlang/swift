@@ -8574,14 +8574,21 @@ DESERIALIZE_TYPE(GENERIC_TYPE_PARAM_TYPE)(
 
 Expected<Type> DESERIALIZE_TYPE(PROTOCOL_COMPOSITION_TYPE)(
     ModuleFile &MF, SmallVectorImpl<uint64_t> &scratch, StringRef blobData) {
-  bool hasExplicitAnyObject, hasExplicitAnyReference, hasInverseCopyable,
-      hasInverseEscapable, hasInverseDeinitable;
+  uint8_t rawLayoutKind;
+  bool hasInverseCopyable, hasInverseEscapable, hasInverseDeinitable;
   ArrayRef<uint64_t> rawProtocolIDs;
 
   decls_block::ProtocolCompositionTypeLayout::readRecord(
-      scratch, hasExplicitAnyObject, hasExplicitAnyReference,
-      hasInverseCopyable, hasInverseEscapable, hasInverseDeinitable,
-      rawProtocolIDs);
+      scratch, rawLayoutKind, hasInverseCopyable, hasInverseEscapable,
+      hasInverseDeinitable, rawProtocolIDs);
+
+  // Only 'AnyObject' and 'AnyReference' can be stated in a composition.
+  auto explicitLayoutKind = getActualLayoutConstraintKind(rawLayoutKind);
+  if (!explicitLayoutKind ||
+      (*explicitLayoutKind != LayoutConstraintKind::UnknownLayout &&
+       *explicitLayoutKind != LayoutConstraintKind::Class &&
+       *explicitLayoutKind != LayoutConstraintKind::ObjectReference))
+    return MF.diagnoseFatal();
 
   SmallVector<Type, 4> protocols;
   for (TypeID protoID : rawProtocolIDs) {
@@ -8600,8 +8607,7 @@ Expected<Type> DESERIALIZE_TYPE(PROTOCOL_COMPOSITION_TYPE)(
     inverses.insert(InvertibleProtocolKind::Deinitable);
 
   return ProtocolCompositionType::get(MF.getContext(), protocols, inverses,
-                                      hasExplicitAnyObject,
-                                      hasExplicitAnyReference);
+                                      *explicitLayoutKind);
 }
 
 Expected<Type> DESERIALIZE_TYPE(PARAMETERIZED_PROTOCOL_TYPE)(

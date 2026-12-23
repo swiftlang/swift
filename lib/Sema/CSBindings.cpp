@@ -1347,8 +1347,7 @@ void BindingSet::inferTransitiveUnresolvedMemberRefBindings() {
             assert(constraintSource.has_value());
             auto ty = ProtocolCompositionType::get(CS.getASTContext(),
                                                    protocols,
-                                                   InvertibleProtocolSet(),
-                                                   false /*anyObject*/);
+                                                   InvertibleProtocolSet());
             addBinding({ty, AllowedBindingKind::Fallback, constraintSource.value()});
             // Note the fact that we modified the binding set.
             markDirty();
@@ -1392,7 +1391,7 @@ static Type getKeyPathType(ASTContext &ctx, KeyPathCapability capability,
     auto *sendable = ctx.getProtocol(KnownProtocolKind::Sendable);
     keyPathTy = ProtocolCompositionType::get(
         ctx, {keyPathTy, sendable->getDeclaredInterfaceType()},
-        /*inverses=*/{}, /*hasExplicitAnyObject=*/false);
+        /*inverses=*/{});
     return ExistentialType::get(keyPathTy);
   }
 

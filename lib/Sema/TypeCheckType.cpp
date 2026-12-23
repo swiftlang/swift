@@ -6979,8 +6979,7 @@ TypeResolver::resolveCompositionType(CompositionTypeRepr *repr,
 
   auto composition =
       ProtocolCompositionType::get(getASTContext(), Members,
-                                   /*Inverses=*/{},
-                                   /*HasExplicitAnyObject=*/false);
+                                   /*Inverses=*/{});
 
   // Flatten the composition.
   if (auto canComposition = dyn_cast<ProtocolCompositionType>(

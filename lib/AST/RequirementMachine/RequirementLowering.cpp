@@ -412,15 +412,10 @@ static void desugarConformanceRequirement(
                          paramType->getBaseType());
     paramType->getRequirements(req.getFirstType(), subReqs);
   } else if (auto *compositionType = constraintType->getAs<ProtocolCompositionType>()) {
-    if (compositionType->hasExplicitAnyObject()) {
+    auto kind = compositionType->getExplicitLayoutKind();
+    if (kind != LayoutConstraintKind::UnknownLayout)
       subReqs.emplace_back(RequirementKind::Layout, req.getFirstType(),
-                           LayoutConstraint::getLayoutConstraint(
-                             LayoutConstraintKind::Class));
-    } else if (compositionType->hasExplicitAnyReference()) {
-      subReqs.emplace_back(RequirementKind::Layout, req.getFirstType(),
-                           LayoutConstraint::getLayoutConstraint(
-                               LayoutConstraintKind::ObjectReference));
-    }
+                           LayoutConstraint::getLayoutConstraint(kind));
 
     for (auto memberType : compositionType->getMembers()) {
       subReqs.emplace_back(

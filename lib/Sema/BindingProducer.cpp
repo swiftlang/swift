@@ -60,8 +60,7 @@ static Type getOptionalSuperclass(Type type) {
 
       superclass = ExistentialType::get(ProtocolCompositionType::get(
           type->getASTContext(), members, compositionTy->getInverses(),
-          compositionTy->hasExplicitAnyObject(),
-          compositionTy->hasExplicitAnyReference()));
+          compositionTy->getExplicitLayoutKind()));
     } else {
       // Avoid producing superclass for situations like `any P` where `P` is
       // `protocol P : C`.

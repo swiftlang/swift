@@ -57,7 +57,7 @@ const uint16_t SWIFTMODULE_VERSION_MAJOR = 0;
 /// describe what change you made. The content of this comment isn't important;
 /// it just ensures a conflict if two people change the module format.
 /// Don't worry about adhering to the 80-column limit for this line.
-const uint16_t SWIFTMODULE_VERSION_MINOR = 1058; // try_begin_apply
+const uint16_t SWIFTMODULE_VERSION_MINOR = 1059; // ProtocolCompositionType layout kind
 
 /// A standard hash seed used for all string hashes in a serialized module.
 ///
@@ -1510,12 +1510,11 @@ namespace decls_block {
 
   TYPE_LAYOUT(ProtocolCompositionTypeLayout,
     PROTOCOL_COMPOSITION_TYPE,
-    BCFixed<1>,          // has AnyObject constraint
-    BCFixed<1>,          // has AnyReference constraint
-    BCFixed<1>,          // has ~Copyable constraint
-    BCFixed<1>,          // has ~Escapable constraint
-    BCFixed<1>,          // has ~Deinitable constraint
-    BCArray<TypeIDField> // protocols
+    LayoutRequirementKindField, // has AnyObject or AnyReference constraint
+    BCFixed<1>,                 // has ~Copyable constraint
+    BCFixed<1>,                 // has ~Escapable constraint
+    BCFixed<1>,                 // has ~Deinitable constraint
+    BCArray<TypeIDField>        // protocols
   );
 
   TYPE_LAYOUT(ParameterizedProtocolTypeLayout,

@@ -1407,10 +1407,8 @@ namespace {
           members.push_back(proto->getDeclaredInterfaceType());
         }
 
-        importedType = ExistentialType::get(
-            ProtocolCompositionType::get(Impl.SwiftContext, members,
-                                         /*Inverses=*/{},
-                                         /*HasExplicitAnyObject=*/false));
+        importedType = ExistentialType::get(ProtocolCompositionType::get(
+            Impl.SwiftContext, members, /*Inverses=*/{}));
       }
 
       // Class or Class<P> maps to an existential metatype.
@@ -2131,8 +2129,10 @@ private:
     auto proto = ctx.getProtocol(KnownProtocolKind::Sendable);
     members.push_back(proto->getDeclaredInterfaceType());
 
-    auto composition =
-        ProtocolCompositionType::get(ctx, members, inverses, explicitAnyObject);
+    auto composition = ProtocolCompositionType::get(
+        ctx, members, inverses,
+        explicitAnyObject ? LayoutConstraintKind::Class
+                          : LayoutConstraintKind::UnknownLayout);
 
     // If we started from a protocol or a composition we should already
     // be in an existential context. Otherwise we'd have to wrap a new

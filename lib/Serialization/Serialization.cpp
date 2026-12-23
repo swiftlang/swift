@@ -1779,6 +1779,29 @@ static uint8_t getRawStableGenericParamKind(GenericTypeParamKind kind) {
   llvm_unreachable("Unhandled RequirementKind in switch.");
 }
 
+static uint8_t getRawStableLayoutConstraintKind(LayoutConstraintKind kind) {
+#define CASE(KIND)                 \
+  case LayoutConstraintKind::KIND: \
+    return (uint8_t)serialization::LayoutRequirementKind::KIND;
+
+  switch (kind) {
+  CASE(NativeRefCountedObject)
+  CASE(RefCountedObject)
+  CASE(Trivial)
+  CASE(TrivialOfExactSize)
+  CASE(TrivialOfAtMostSize)
+  CASE(ObjectReference)
+  CASE(Class)
+  CASE(NativeClass)
+  CASE(UnknownLayout)
+  CASE(BridgeObject)
+  CASE(TrivialStride)
+  }
+#undef CASE
+
+  llvm_unreachable("Unhandled LayoutConstraintKind in switch.");
+}
+
 void Serializer::serializeGenericRequirements(
                                         ArrayRef<Requirement> requirements,
                                         SmallVectorImpl<uint64_t> &scratch) {
@@ -1802,43 +1825,7 @@ void Serializer::serializeGenericRequirements(
       } else if (layout->isTrivialStride()) {
         size = layout->getTrivialStrideInBits();
       }
-      LayoutRequirementKind rawKind = LayoutRequirementKind::UnknownLayout;
-      switch (layout->getKind()) {
-      case LayoutConstraintKind::NativeRefCountedObject:
-        rawKind = LayoutRequirementKind::NativeRefCountedObject;
-        break;
-      case LayoutConstraintKind::RefCountedObject:
-        rawKind = LayoutRequirementKind::RefCountedObject;
-        break;
-      case LayoutConstraintKind::Trivial:
-        rawKind = LayoutRequirementKind::Trivial;
-        break;
-      case LayoutConstraintKind::TrivialOfExactSize:
-        rawKind = LayoutRequirementKind::TrivialOfExactSize;
-        break;
-      case LayoutConstraintKind::TrivialOfAtMostSize:
-        rawKind = LayoutRequirementKind::TrivialOfAtMostSize;
-        break;
-      case LayoutConstraintKind::ObjectReference:
-        rawKind = LayoutRequirementKind::ObjectReference;
-        break;
-      case LayoutConstraintKind::Class:
-        rawKind = LayoutRequirementKind::Class;
-        break;
-      case LayoutConstraintKind::NativeClass:
-        rawKind = LayoutRequirementKind::NativeClass;
-        break;
-      case LayoutConstraintKind::UnknownLayout:
-        rawKind = LayoutRequirementKind::UnknownLayout;
-        break;
-      case LayoutConstraintKind::BridgeObject:
-        rawKind = LayoutRequirementKind::BridgeObject;
-        break;
-      case LayoutConstraintKind::TrivialStride:
-        rawKind = LayoutRequirementKind::TrivialStride;
-        break;
-      }
-      scratch.push_back(rawKind);
+      scratch.push_back(getRawStableLayoutConstraintKind(layout->getKind()));
       scratch.push_back(addTypeRef(req.getFirstType()));
       scratch.push_back(size);
       scratch.push_back(alignment);
@@ -6578,9 +6565,9 @@ public:
     unsigned abbrCode =
         S.DeclTypeAbbrCodes[ProtocolCompositionTypeLayout::Code];
     ProtocolCompositionTypeLayout::emitRecord(
-        S.Out, S.ScratchRecord, abbrCode, composition->hasExplicitAnyObject(),
-        composition->hasExplicitAnyReference(), inverseCopyable,
-        inverseEscapable, inverseDeinitable, protocols);
+        S.Out, S.ScratchRecord, abbrCode,
+        getRawStableLayoutConstraintKind(composition->getExplicitLayoutKind()),
+        inverseCopyable, inverseEscapable, inverseDeinitable, protocols);
   }
 
   void
