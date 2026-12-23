@@ -3514,3 +3514,81 @@ public struct ExtensionWithMembersMacro: ExtensionMacro {
     return [ext.cast(ExtensionDeclSyntax.self)]
   }
 }
+
+public struct MultiRolePeerMacro: PeerMacro, MemberMacro, MemberAttributeMacro,
+    ExtensionMacro {
+  private static func declaredName(
+    of declaration: some DeclSyntaxProtocol
+  ) -> String? {
+    if let named = declaration.asProtocol(NamedDeclSyntax.self) {
+      return named.name.text
+    }
+    if let variable = declaration.as(VariableDeclSyntax.self) {
+      return variable.bindings.first?.pattern
+        .as(IdentifierPatternSyntax.self)?.identifier.text
+    }
+    if let enumCase = declaration.as(EnumCaseDeclSyntax.self) {
+      return enumCase.elements.first?.name.text
+    }
+    return nil
+  }
+
+  public static func expansion(
+    of node: AttributeSyntax,
+    providingPeersOf declaration: some DeclSyntaxProtocol,
+    in context: some MacroExpansionContext
+  ) throws -> [DeclSyntax] {
+    guard let name = declaredName(of: declaration) else { return [] }
+    return ["func peerOf_\(raw: name)() -> String { \"peer of \(raw: name)\" }"]
+  }
+
+  public static func expansion(
+    of node: AttributeSyntax,
+    providingMembersOf declaration: some DeclGroupSyntax,
+    conformingTo protocols: [TypeSyntax],
+    in context: some MacroExpansionContext
+  ) throws -> [DeclSyntax] {
+    ["static var memberOfNominal: Int { 1 }"]
+  }
+
+  public static func expansion(
+    of node: AttributeSyntax,
+    attachedTo declaration: some DeclGroupSyntax,
+    providingAttributesFor member: some DeclSyntaxProtocol,
+    in context: some MacroExpansionContext
+  ) throws -> [AttributeSyntax] {
+    []
+  }
+
+  public static func expansion(
+    of node: AttributeSyntax,
+    attachedTo declaration: some DeclGroupSyntax,
+    providingExtensionsOf type: some TypeSyntaxProtocol,
+    conformingTo protocols: [TypeSyntax],
+    in context: some MacroExpansionContext
+  ) throws -> [ExtensionDeclSyntax] {
+    let ext: DeclSyntax = "extension \(type.trimmed): MultiRoleMarker {}"
+    return [ext.cast(ExtensionDeclSyntax.self)]
+  }
+}
+
+public struct BodyAndPeerMacro: BodyMacro, PeerMacro {
+  public static func expansion(
+    of node: AttributeSyntax,
+    providingBodyFor declaration: some DeclSyntaxProtocol & WithOptionalCodeBlockSyntax,
+    in context: some MacroExpansionContext
+  ) throws -> [CodeBlockItemSyntax] {
+    if declaration.is(FunctionDeclSyntax.self) {
+      return ["print(\"body macro ran\")"]
+    }
+    return ["return 42"]
+  }
+
+  public static func expansion(
+    of node: AttributeSyntax,
+    providingPeersOf declaration: some DeclSyntaxProtocol,
+    in context: some MacroExpansionContext
+  ) throws -> [DeclSyntax] {
+    []
+  }
+}

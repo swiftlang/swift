@@ -88,11 +88,6 @@ bool accessorMacroOnlyIntroducesObservers(
 bool accessorMacroIntroducesInitAccessor(
     MacroDecl *macro, const MacroRoleAttr *attr);
 
-/// Return true if the given macro role does not apply
-/// to the declaration kind of \c attachedTo.
-bool isInvalidAttachedMacro(MacroRole role,
-                            Decl *attachedTo);
-
 /// If \p decl is a safe-interop `@c @implementation` (its signature uses
 /// safe-interop types), run the safe-mode processing: check it against the
 /// expected declaration of the C function it implements, then synthesize and

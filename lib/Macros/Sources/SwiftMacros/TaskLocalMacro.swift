@@ -34,7 +34,12 @@ extension TaskLocalMacro: PeerMacro {
     providingPeersOf declaration: some DeclSyntaxProtocol,
     in context: some MacroExpansionContext
   ) throws -> [DeclSyntax] {
-    guard let varDecl = try requireVar(declaration, diagnose: false) else {
+    // TaskLocal should diagnose on inapplicable declarations, e.g. func decls.
+    // It's valid Swift to use a PeerMacro inhabiting macro on any decls capable
+    // of having peers, but not semantically valid for TaskMacro. Diagnose in
+    // all cases where the AccessorRole is not applied:
+    let isSubscript = declaration.is(SubscriptDeclSyntax.self)
+    guard let varDecl = try requireVar(declaration, diagnose: !isSubscript) else {
       return []
     }
     guard try requireStaticContext(varDecl, in: context, diagnose: false) else {
@@ -127,6 +132,7 @@ extension TaskLocalMacro: AccessorMacro {
     // We very specifically have to fail and diagnose in the accessor macro,
     // rather than in the peer macro, since returning [] from the accessor
     // macro adds another series of errors about it missing to emit a decl.
+    // The PeerMacro conformance diagnoses declarations without accessors.
     guard let varDecl = try requireVar(declaration) else {
       return []
     }

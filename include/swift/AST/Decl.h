@@ -1227,6 +1227,15 @@ public:
   /// unqualified lookup finds its expansion.
   void attachInternalMacro(MacroDecl *macro, MacroRole role);
 
+  /// Whether an attached macro with the given role can apply to this decl.
+  ///
+  /// \p role must be an attached macro role.
+  ///
+  /// For body and preamble roles on a variable, this asks whether the
+  /// variable has storage and is settable, which can evaluate requests and thus
+  /// expand accessor macros.
+  bool isAttachedMacroRoleApplicable(MacroRole role) const;
+
   /// Retrieve the discriminator for the given custom attribute that names
   /// an attached macro.
   unsigned getAttachedMacroDiscriminator(DeclBaseName macroName, MacroRole role,

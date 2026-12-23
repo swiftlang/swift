@@ -547,67 +547,6 @@ static Identifier makeIdentifier(ASTContext &ctx, std::nullptr_t) {
   return Identifier();
 }
 
-bool swift::isInvalidAttachedMacro(MacroRole role,
-                                   Decl *attachedTo) {
-  switch (role) {
-#define FREESTANDING_MACRO_ROLE(Name, Description) case MacroRole::Name:
-#define ATTACHED_MACRO_ROLE(Name, Description, MangledChar)
-#include "swift/Basic/MacroRoles.def"
-    llvm_unreachable("Invalid macro role for attached macro");
-
-  case MacroRole::Accessor:
-    // Only var decls and subscripts have accessors.
-    if (isa<AbstractStorageDecl>(attachedTo) && !isa<ParamDecl>(attachedTo))
-      return false;
-
-    break;
-
-  case MacroRole::MemberAttribute:
-  case MacroRole::Member:
-    // Nominal types and extensions can have members.
-    if (isa<NominalTypeDecl>(attachedTo) || isa<ExtensionDecl>(attachedTo))
-      return false;
-
-    break;
-
-  case MacroRole::Peer:
-    // Peer macros are allowed on everything except parameters.
-    if (!isa<ParamDecl>(attachedTo))
-      return false;
-
-    break;
-
-  case MacroRole::Conformance:
-  case MacroRole::Extension:
-    // Only primary declarations of nominal types
-    if (isa<NominalTypeDecl>(attachedTo))
-      return false;
-
-    break;
-
-  case MacroRole::Preamble:
-  case MacroRole::Body:
-    // Only function declarations or computed variables with an implicit getter
-    // (no explicit getter, no setter).
-    if (isa<AbstractFunctionDecl>(attachedTo))
-      return false;
-
-    if (auto *var = dyn_cast<VarDecl>(attachedTo)) {
-      if (!var->hasStorage() && !var->isSettable(/*useDC=*/nullptr)) {
-        // Disallow body macros on vars with an explicit getter — the macro
-        // should be attached directly to the getter accessor instead.
-        auto *getter = var->getParsedAccessor(AccessorKind::Get);
-        if (!getter || getter->isImplicitGetter())
-          return false;
-      }
-    }
-
-    break;
-  }
-
-  return true;
-}
-
 static void diagnoseInvalidDecl(Decl *decl,
                                 MacroDecl *macro,
                                 llvm::function_ref<bool(DeclName)> coversName) {
@@ -2007,11 +1946,17 @@ ExpandBodyMacroRequest::evaluate(Evaluator &evaluator,
   };
 
   // Body macros on a computed getter-only var are attached to the VarDecl,
-  // not to the implicit getter accessor.
+  // not to the implicit getter accessor. A macro inhabiting several roles is
+  // valid to attach to other types of var decls (e.g. stored). Ensure we don't
+  // expand in those cases.
   if (auto *functionDecl = fn.getAbstractFunctionDecl()) {
     if (auto *accessor = dyn_cast<AccessorDecl>(functionDecl)) {
       if (auto *var = dyn_cast<VarDecl>(accessor->getStorage())) {
-        var->forEachAttachedMacro(MacroRole::Body, expandMacro);
+        var->forEachAttachedMacro(
+            MacroRole::Body, [&](CustomAttr *customAttr, MacroDecl *macro) {
+              if (var->isAttachedMacroRoleApplicable(MacroRole::Body))
+                expandMacro(customAttr, macro);
+            });
 
         if (bufferID) {
           return bufferID;

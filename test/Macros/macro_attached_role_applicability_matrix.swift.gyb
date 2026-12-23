@@ -1,0 +1,111 @@
+// REQUIRES: swift_swift_parser
+// REQUIRES: swift_feature_PreambleMacros
+
+// Codifies in unit tests which declarations attached macro roles applies to.
+// Exercises a matrix of attach-macro-role ⨯ decl type. Does not validate macros
+// with multiple roles.
+
+// RUN: %empty-directory(%t)
+// RUN: %gyb %s -o %t/matrix.swift
+// RUN: not %target-swift-frontend -typecheck -diagnostic-style=llvm -enable-experimental-feature PreambleMacros -parse-as-library %t/matrix.swift 2> %t/diagnostics.txt
+
+// Every error that should be there is there...
+// RUN: %FileCheck %t/matrix.swift < %t/diagnostics.txt
+
+// ...and there are no others.
+// RUN: grep -c 'macro cannot be attached to' %t/diagnostics.txt | %FileCheck %t/matrix.swift --check-prefix=COUNT
+
+%{
+ROLES = ["accessor", "member", "memberAttribute", "peer", "extension", "body",
+         "preamble"]
+
+def cap(role):
+  return role[0].upper() + role[1:]
+
+# Tuples to populate the decls dimension of the matrix. 0 is the decl type,
+# 1 is a way to declare the decl with the attached macro, 2 is the substring
+# to match to the diagnostic if the role doesn't apply.
+# (kind, decl_template(macro_name, role_name), diagnostic_target(role_name))
+KINDS = [
+  ("function",
+   lambda R, r: "@%s func f_%s() {}" % (R, r),
+   lambda r: "global function ('f_%s')" % r),
+  ("stored property",
+   lambda R, r: "struct Stored_%s {\n  @%s var stored = 0\n}" % (r, R),
+   lambda r: "property ('stored')"),
+  ("computed property",
+   lambda R, r: "struct Computed_%s {\n  @%s var computed: Int { 0 }\n}" % (r, R),
+   lambda r: "property ('computed')"),
+  ("property with a getter",
+   lambda R, r: "struct Explicit_%s {\n  @%s var explicit: Int { get { 0 } }\n}" % (r, R),
+   lambda r: "property ('explicit')"),
+  ("property with a setter",
+   lambda R, r: "struct Settable_%s {\n  @%s var settable: Int { get { 0 } set { } }\n}" % (r, R),
+   lambda r: "property ('settable')"),
+  ("struct",
+   lambda R, r: "@%s struct Nominal_%s {}" % (R, r),
+   lambda r: "struct ('Nominal_%s')" % r),
+  ("extension",
+   lambda R, r: "@%s extension Int {}" % R,
+   lambda r: "extension (extension of 'Int')"),
+  ("parameter",
+   lambda R, r: "func parameter_%s(@%s x: Int) {}" % (r, R),
+   lambda r: "parameter ('x')"),
+  ("subscript",
+   lambda R, r: "struct Subscript_%s {\n  @%s subscript(i: Int) -> Int { 0 }\n}" % (r, R),
+   lambda r: "subscript ('subscript')"),
+  ("init",
+   lambda R, r: "struct Init_%s {\n  @%s init() {}\n}" % (r, R),
+   lambda r: "initializer ('init')"),
+  ("enum case",
+   lambda R, r: "enum EnumCase_%s {\n  @%s case value\n}" % (r, R),
+   lambda r: "enum case ('value')"),
+  ("typealias",
+   lambda R, r: "@%s typealias Alias_%s = Int" % (R, r),
+   lambda r: "type alias ('Alias_%s')" % r),
+  ("protocol",
+   lambda R, r: "@%s protocol Proto_%s {}" % (R, r),
+   lambda r: "protocol ('Proto_%s')" % r),
+]
+
+# Which roles apply to which kinds of declaration.
+# Codify semantics from proposals here:
+def applies(role, kind):
+  if role == "accessor":
+    # Variables and subscripts, but not parameters.
+    return kind in ("stored property", "computed property",
+                    "property with a getter", "property with a setter",
+                    "subscript")
+  if role in ("member", "memberAttribute"):
+    return kind in ("struct", "protocol", "extension")
+  if role == "peer":
+    return kind != "parameter"
+  if role == "extension":
+    return kind in ("struct", "protocol")
+  if role == "body":
+    # A function/initializer, or a computed variable with an implicit getter and no setter.
+    return kind in ("function", "init", "computed property")
+  if role == "preamble":
+    # FIXME: Preamble macros are not expanded on variables, only functions.
+    return kind in ("function", "init", "computed property")
+  assert False, role
+
+expected = [(kind, role, words) for (kind, _, words) in KINDS
+            for role in ROLES if not applies(role, kind)]
+}%
+% for r in ROLES:
+@attached(${r}) macro ${cap(r)}() =
+  #externalMacro(module: "Nowhere", type: "${cap(r)}Macro")
+% end
+
+% for kind, declare, _ in KINDS:
+// ${kind}
+%   for r in ROLES:
+${declare(cap(r), r)}
+%   end
+
+% end
+% for _, role, words in expected:
+// CHECK-DAG: error: '${role}' macro cannot be attached to ${words(role)}
+% end
+// COUNT: ${len(expected)}
