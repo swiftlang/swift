@@ -46,17 +46,25 @@ extension DistributedResolvableMacro {
       try throwIllegalTargetDecl(node: node, declaration)
     }
 
-    guard !proto.memberBlock.members.isEmpty else {
-      // ok, the protocol has no requirements so we no-op it
-      return []
-    }
-
     let attributes = proto.attributes.filter { attr in
       Self.attributesToCopy.contains(
         attr.as(AttributeSyntax.self)?.attributeName.trimmed.description ?? ""
       )
     }
     let access = proto.accessControlModifiers
+
+    let metatypeExtension = protocolMetatypeExtension(
+      proto, attributes: attributes, access: access)
+
+    guard !proto.memberBlock.members.isEmpty else {
+      // ok, the protocol has no requirements so we don't need default stubs
+      if let metatypeExtension {
+        return [metatypeExtension]
+      } else {
+        return []
+      }
+    }
+
     let requirementStubs = stubsFor(members: proto.memberBlock.members, access: access)
 
     let extensionDecl: DeclSyntax =
@@ -66,7 +74,126 @@ extension DistributedResolvableMacro {
         \(raw: requirementStubs)
       }
       """
-    return [extensionDecl.cast(ExtensionDeclSyntax.self)]
+    return [extensionDecl.cast(ExtensionDeclSyntax.self)] +
+      (metatypeExtension.map { [$0] } ?? [])
+  }
+
+  /// Parse the `ActorSystem` constraint from a protocol's `where` clause.
+  /// Shared between the peer macro (`$P` stub) and the metatype extension
+  /// (`P.resolve`) so both agree on whether `$P` is generic over `ActorSystem`.
+  static func actorSystemRequirement(
+    of proto: ProtocolDeclSyntax
+  ) throws -> (isGeneric: Bool, requirement: TypeSyntax?) {
+    var isGenericOverActorSystem = false
+    var specificActorSystemRequirement: TypeSyntax?
+
+    for req in proto.genericWhereClause?.requirements ?? [] {
+      switch req.requirement {
+      case .conformanceRequirement(let conformanceReq)
+           where conformanceReq.leftType.isActorSystem:
+        specificActorSystemRequirement = conformanceReq.rightType.trimmed
+        isGenericOverActorSystem = true
+
+      case .sameTypeRequirement(let sameTypeReq):
+        switch sameTypeReq.leftType {
+        case .type(let type) where type.isActorSystem:
+          switch sameTypeReq.rightType.trimmed {
+          case .type(let rightType):
+            specificActorSystemRequirement = rightType
+            isGenericOverActorSystem = false
+
+          case .expr:
+            throw DiagnosticsError(
+              syntax: sameTypeReq.rightType,
+              message: "Expression type not supported for distributed actor",
+              id: .invalidGenericArgument
+            )
+          }
+
+        default:
+          continue
+        }
+
+      default:
+        continue
+      }
+    }
+
+    return (isGenericOverActorSystem, specificActorSystemRequirement)
+  }
+
+  /// Introduce `extension MyDistributedActor.Protocol` with a `resolve(id:using:)`
+  /// that returns `some MyDistributedActor`, so callers can write
+  /// `try MyDistributedActor.resolve(id:using:)` and never spell the `$MyDistributedActor`
+  /// stub type. 
+  ///
+  /// Requires the `ProtocolMetatypeExtensions` experimental
+  /// feature. Members of a protocol metatype extension are not inherited by
+  /// conforming types, so this does not clash with `DistributedActor.resolve(id:using:)`.
+  static func protocolMetatypeExtension(
+    _ proto: ProtocolDeclSyntax,
+    attributes: AttributeListSyntax,
+    access: DeclModifierListSyntax
+  ) -> ExtensionDeclSyntax? {
+    let name = proto.name.trimmed
+    let accessPrefix = access.map { $0.trimmedDescription + " " }.joined()
+    let primaryTypes = proto.primaryAssociatedTypeClause?.primaryAssociatedTypes
+      .map { $0.name.trimmed.text } ?? []
+    guard primaryTypes.allSatisfy({ $0 == "ActorSystem" }) else {
+      return nil
+    }
+
+    guard let (isGenericOverActorSystem, specificActorSystemRequirement) =
+        try? actorSystemRequirement(of: proto) else {
+      return nil
+    }
+
+    let resolveDecl: String
+    if isGenericOverActorSystem, let requirement = specificActorSystemRequirement {
+      let returnType =
+        primaryTypes == ["ActorSystem"] ? "some \(name)<ActorSystem>" : "some \(name)"
+      resolveDecl =
+        """
+        \(accessPrefix)func resolve<ActorSystem: \(requirement)>(
+            id: ActorSystem.ActorID,
+            using actorSystem: ActorSystem
+          ) throws -> \(returnType) {
+            try $\(name)<ActorSystem>.resolve(id: id, using: actorSystem)
+          }
+        """
+    } else if !primaryTypes.isEmpty {
+      // `ActorSystem` is a primary associated type without a constraint we
+      // can copy onto a generic parameter.
+      return nil
+    } else {
+      // The stub is not generic: the actor system is either spelled out on the
+      // protocol, or inherited from a refined protocol (such as
+      // `protocol TransportActor: DistributedActor where ActorSystem == TransportActorSystem`).
+      let actorSystem = specificActorSystemRequirement.map { "\($0)" } ?? "$\(name).ActorSystem"
+      resolveDecl =
+        """
+        \(accessPrefix)func resolve(
+            id: \(actorSystem).ActorID,
+            using actorSystem: \(actorSystem)
+          ) throws -> some \(name) {
+            try $\(name).resolve(id: id, using: actorSystem)
+          }
+        """
+    }
+
+    // A macro cannot query enabled features, so the extension is always
+    // emitted and its member is guarded instead. Without the feature, Sema
+    // accepts the resulting empty extension.
+    let decl: DeclSyntax =
+      """
+      \(attributes)
+      extension \(name).Protocol {
+        #if hasFeature(ProtocolMetatypeExtensions)
+        \(raw: resolveDecl)
+        #endif
+      }
+      """
+    return decl.cast(ExtensionDeclSyntax.self)
   }
 
   /// Returns rendered string with all stub declarations for given members.
@@ -180,9 +307,6 @@ extension DistributedResolvableMacro {
       return []
     }
 
-    var isGenericOverActorSystem = false
-    var specificActorSystemRequirement: TypeSyntax?
-
     let attributes = proto.attributes.filter {
       guard let attr = $0.as(AttributeSyntax.self) else {
         return false
@@ -194,37 +318,8 @@ extension DistributedResolvableMacro {
     }
     let accessModifiers = proto.accessControlModifiers
 
-    for req in proto.genericWhereClause?.requirements ?? [] {
-      switch req.requirement {
-      case .conformanceRequirement(let conformanceReq)
-           where conformanceReq.leftType.isActorSystem:
-        specificActorSystemRequirement = conformanceReq.rightType.trimmed
-        isGenericOverActorSystem = true
-
-      case .sameTypeRequirement(let sameTypeReq):
-        switch sameTypeReq.leftType {
-        case .type(let type) where type.isActorSystem:
-          switch sameTypeReq.rightType.trimmed {
-          case .type(let rightType):
-            specificActorSystemRequirement = rightType
-            isGenericOverActorSystem = false
-
-          case .expr:
-            throw DiagnosticsError(
-              syntax: sameTypeReq.rightType,
-              message: "Expression type not supported for distributed actor",
-              id: .invalidGenericArgument
-            )
-          }
-
-        default:
-          continue
-        }
-
-      default:
-        continue
-      }
-    }
+    let (isGenericOverActorSystem, specificActorSystemRequirement) =
+      try actorSystemRequirement(of: proto)
 
     var primaryAssociatedTypes: [PrimaryAssociatedTypeSyntax] = []
     if let primaryTypes = proto.primaryAssociatedTypeClause?.primaryAssociatedTypes {
