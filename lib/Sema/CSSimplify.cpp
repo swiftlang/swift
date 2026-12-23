@@ -1890,11 +1890,18 @@ static ConstraintSystem::SolutionKind matchCallArguments(
               return constraint->getSecondType()->is<ProtocolType>();
             };
 
-            for (auto *constraint : CG[typeVar].getConstraints()) {
-              if (isTransferableConformance(constraint))
-                cs.addConstraint(ConstraintKind::TransitivelyConformsTo, argTy,
-                                 constraint->getSecondType(),
-                                 constraint->getLocator());
+            // Collect the conformances first: if `argTy` references
+            // `typeVar`, adding a new constraint appends to the node's
+            // constraint list, which may reallocate it while we iterate.
+            SmallVector<Constraint *, 4> transferable;
+            llvm::copy_if(CG[typeVar].getConstraints(),
+                          std::back_inserter(transferable),
+                          isTransferableConformance);
+
+            for (auto *constraint : transferable) {
+              cs.addConstraint(ConstraintKind::TransitivelyConformsTo, argTy,
+                               constraint->getSecondType(),
+                               constraint->getLocator());
             }
           }
         }
