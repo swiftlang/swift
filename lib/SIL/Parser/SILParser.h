@@ -226,6 +226,8 @@ public:
     return parseASTType(result, genericSig, genericParams, forceContextualType);
   }
 
+  /// Parse a formal type with parseASTType() and require it to be a pack type,
+  /// which is spelled Pack{...}.
   bool parseASTPackType(CanPackType &result) {
     SourceLoc loc;
     CanType rawType;
@@ -244,6 +246,11 @@ public:
                            GenericParamList *genericParams = nullptr,
                            bool forceContextualType = false);
 
+  /// Parse an attribute if it is one of \p expected, and return its name.
+  ///
+  /// \verbatim
+  ///   sil-optional-attribute ::= ('@' identifier)?
+  /// \endverbatim
   std::optional<StringRef>
   parseOptionalAttribute(ArrayRef<StringRef> expected) {
     // We parse here @ <identifier>.
@@ -260,6 +267,13 @@ public:
     return name;
   }
 
+  /// Parse the ownership kind of a value. A value written without one has
+  /// OwnershipKind::None.
+  ///
+  /// \verbatim
+  ///   sil-value-ownership-kind ::=
+  ///     ('@' ('unowned' | 'owned' | 'guaranteed' | 'none'))?
+  /// \endverbatim
   bool parseSILOwnership(ValueOwnershipKind &OwnershipKind) {
     // We parse here @ <identifier>.
     if (!P.consumeIf(tok::at_sign)) {
