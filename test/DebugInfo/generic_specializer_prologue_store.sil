@@ -1,0 +1,31 @@
+// RUN: %target-sil-opt %s -generic-specializer -enable-sil-verify-all -sil-print-debuginfo -sil-print-debuginfo-verbose | %FileCheck %s
+
+// When the generic specializer converts an indirect parameter to a direct one,
+// the store that spills it to its alloc_stack is part of the prologue.
+
+sil_stage canonical
+
+import Builtin
+import Swift
+
+sil_scope 1 { loc "t.swift":1:6 parent @process : $@convention(thin) <T> (@in_guaranteed T) -> () }
+
+sil @process : $@convention(thin) <T> (@in_guaranteed T) -> () {
+bb0(%0 : $*T):
+  debug_value %0 : $*T, let, name "t", argno 1, expr op_deref, loc "t.swift":1:16, scope 1
+  %1 = tuple (), loc "t.swift":2:1, scope 1
+  return %1 : $(), loc "t.swift":2:1, scope 1
+}
+
+// CHECK-LABEL: sil shared @$s7process{{.*}}Tg5 :
+// CHECK:       bb0(%0 : $Int64):
+// CHECK-NEXT:    [[ALLOC:%[0-9]+]] = alloc_stack $Int64, {{.*}} isInPrologue: true
+// CHECK-NEXT:    store %0 to [[ALLOC]], {{.*}} isInPrologue: true
+// CHECK-NEXT:    debug_value [[ALLOC]], let, name "t", argno 1, expr op_deref
+
+sil @caller : $@convention(thin) (@in_guaranteed Int64) -> () {
+bb0(%0 : $*Int64):
+  %fn = function_ref @process : $@convention(thin) <T> (@in_guaranteed T) -> ()
+  %result = apply %fn<Int64>(%0) : $@convention(thin) <T> (@in_guaranteed T) -> ()
+  return %result : $()
+}
