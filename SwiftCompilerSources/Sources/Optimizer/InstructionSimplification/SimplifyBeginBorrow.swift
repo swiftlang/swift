@@ -198,6 +198,8 @@ private func tryRemoveBorrowedForwardingCast(beginBorrow: BeginBorrowInst, _ con
         switch borrowUse.instruction {
         case is EndBorrowInst:
           break
+        case is DebugValueInst where !context.preserveDebugInfo:
+          break
         case let secondCfi as ConvertFunctionInst where !secondCfi.withoutActuallyEscaping:
           guard cast is ConvertFunctionInst else {
             return false
@@ -222,23 +224,19 @@ private func tryRemoveBorrowedForwardingCast(beginBorrow: BeginBorrowInst, _ con
   }
 
   let fromValue = cast.operand.value
-  for use in cast.uses {
-    switch use.instruction {
-    case beginBorrow:
-      let builder = Builder(before: beginBorrow, context)
-      let newBorrow = builder.createBeginBorrow(of: fromValue,
-                                                isLexical: beginBorrow.isLexical,
-                                                hasPointerEscape: beginBorrow.hasPointerEscape,
-                                                isFromVarDecl: beginBorrow.isFromVarDecl)
-      beginBorrow.replace(with: newBorrow, context)
-    case is DestroyValueInst:
-      use.set(to: fromValue, context)
-    case let debugValue as DebugValueInst:
-      context.erase(instruction: debugValue)
-    default:
-      fatalError("unexpected user")
-    }
-  }
+
+  // The type of the new borrow is different from the type of the original borrow. Therefore debug uses
+  // of the original borrow must be salvaged, i.e. moved to `cast`, before replacing it.
+  context.salvageDebugInfo(of: beginBorrow)
+  let builder = Builder(before: beginBorrow, context)
+  let newBorrow = builder.createBeginBorrow(of: fromValue,
+                                            isLexical: beginBorrow.isLexical,
+                                            hasPointerEscape: beginBorrow.hasPointerEscape,
+                                            isFromVarDecl: beginBorrow.isFromVarDecl)
+  beginBorrow.replace(with: newBorrow, context)
+
+  // The remaining non-debug uses are all `destroy_value`s.
+  cast.uses.ignoreDebugUses.replaceAll(with: fromValue, context)
   context.erase(instruction: cast)
   return true
 }

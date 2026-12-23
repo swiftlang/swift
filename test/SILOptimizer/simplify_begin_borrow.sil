@@ -594,10 +594,17 @@ bb4:
 }
 
 // CHECK-LABEL: sil [ossa] @remove_borrowed_convert_function_debug_value :
-// ONONE:         debug_value %2
-// ONONE:         begin_borrow %2
-// OPT-NOT:       debug_value
-// OPT:           begin_borrow %0
+// ONONE:         [[C:%.*]] = convert_function %0
+// ONONE-NEXT:    debug_value [[C]] : {{.*}}, let, name "f"
+// ONONE:         bb1:
+// ONONE-NEXT:      [[B:%.*]] = begin_borrow [[C]]
+// ONONE-NEXT:      debug_value [[B]] : {{.*}}, let, name "g"
+// OPT:           debug_value %0 : $@callee_guaranteed () -> (), let, name "f", transform {
+// OPT:             convert_function
+// OPT:           bb1:
+// OPT-NEXT:        begin_borrow %0
+// OPT-NEXT:        debug_value %0 : $@callee_guaranteed () -> (), let, name "g", transform {
+// OPT:               convert_function
 // CHECK-LABEL: } // end sil function 'remove_borrowed_convert_function_debug_value'
 sil [ossa] @remove_borrowed_convert_function_debug_value : $@convention(thin) (@owned @callee_guaranteed () -> (), Builtin.Int1) -> () {
 bb0(%0 : @owned $@callee_guaranteed () -> (), %1 : $Builtin.Int1):
@@ -606,6 +613,7 @@ bb0(%0 : @owned $@callee_guaranteed () -> (), %1 : $Builtin.Int1):
   br bb1
 bb1:
   %4 = begin_borrow %2
+  debug_value %4, let, name "g"
   %5 = convert_function %4 to $@callee_guaranteed () -> ()
   %6 = apply %5() : $@callee_guaranteed () -> ()
   end_borrow %4
@@ -617,6 +625,30 @@ bb3:
   destroy_value %2
   br bb4
 bb4:
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @dont_remove_borrowed_cast_with_multiple_borrows :
+// CHECK:         [[C:%.*]] = convert_function %0
+// CHECK:         begin_borrow [[C]]
+// CHECK:         begin_borrow [[C]]
+// CHECK:         destroy_value [[C]]
+// CHECK-LABEL: } // end sil function 'dont_remove_borrowed_cast_with_multiple_borrows'
+sil [ossa] @dont_remove_borrowed_cast_with_multiple_borrows : $@convention(thin) (@owned @callee_guaranteed () -> ()) -> () {
+bb0(%0 : @owned $@callee_guaranteed () -> ()):
+  %1 = convert_function %0 to $@callee_guaranteed @substituted <τ_0_0> () -> () for <Int>
+  %2 = begin_borrow %1
+  debug_value %2, let, name "a"
+  %3 = convert_function %2 to $@callee_guaranteed () -> ()
+  %4 = apply %3() : $@callee_guaranteed () -> ()
+  end_borrow %2
+  %5 = begin_borrow %1
+  debug_value %5, let, name "b"
+  %6 = convert_function %5 to $@callee_guaranteed () -> ()
+  %7 = apply %6() : $@callee_guaranteed () -> ()
+  end_borrow %5
+  destroy_value %1
   %r = tuple ()
   return %r
 }
@@ -771,7 +803,8 @@ bb4:
 // ONONE:         [[C:%.*]] = unchecked_ref_cast %0
 // ONONE-NEXT:    debug_value [[C]]
 // ONONE-NEXT:    begin_borrow [[C]]
-// OPT-NOT:       debug_value
+// OPT:           debug_value %0 : $C, let, name "o", transform {
+// OPT:             unchecked_ref_cast %0 : $C to $Builtin.BridgeObject
 // OPT:           [[B:%.*]] = begin_borrow %0
 // OPT-NEXT:      unchecked_ref_cast [[B]] : $C to $C
 // OPT:           destroy_value %0
