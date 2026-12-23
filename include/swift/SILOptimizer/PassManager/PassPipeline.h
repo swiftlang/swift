@@ -28,6 +28,8 @@
 #include "swift/Basic/LLVM.h"
 #include "swift/SILOptimizer/PassManager/Passes.h"
 #include "llvm/ADT/Hashing.h"
+#include "llvm/Support/VirtualFileSystem.h"
+#include <string>
 #include <vector>
 
 namespace swift {
@@ -36,7 +38,7 @@ class SILPassPipelinePlan;
 
 struct SILPassPipeline final {
   unsigned ID;
-  StringRef Name;
+  std::string Name;
   unsigned KindOffset;
   bool isFunctionPassPipeline;
 
@@ -92,7 +94,8 @@ public:
   static SILPassPipelinePlan getPassPipelineForKinds(const SILOptions &Options,
                                                      ArrayRef<PassKind> Kinds);
   static SILPassPipelinePlan getPassPipelineFromFile(const SILOptions &Options,
-                                                     StringRef Filename);
+                                                     StringRef Filename,
+                                                     llvm::vfs::FileSystem &FS);
 
   /// Our general format is as follows:
   ///
@@ -146,9 +149,9 @@ public:
 
 inline void SILPassPipelinePlan::
 startPipeline(StringRef Name, bool isFunctionPassPipeline) {
-  PipelineStages.push_back(SILPassPipeline{
-      unsigned(PipelineStages.size()), Name, unsigned(Kinds.size()),
-      isFunctionPassPipeline});
+  PipelineStages.push_back(SILPassPipeline{unsigned(PipelineStages.size()),
+                                           Name.str(), unsigned(Kinds.size()),
+                                           isFunctionPassPipeline});
 }
 
 inline SILPassPipelinePlan::PipelineKindRange

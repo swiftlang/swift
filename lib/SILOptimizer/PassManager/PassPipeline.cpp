@@ -1367,14 +1367,13 @@ void SILPassPipelinePlan::print(llvm::raw_ostream &os) {
   out << data;
 }
 
-SILPassPipelinePlan
-SILPassPipelinePlan::getPassPipelineFromFile(const SILOptions &options,
-                                             StringRef filename) {
+SILPassPipelinePlan SILPassPipelinePlan::getPassPipelineFromFile(
+    const SILOptions &options, StringRef filename, llvm::vfs::FileSystem &fs) {
   std::vector<YAMLPassPipeline> yamlPipelines;
   {
     // Load the input file.
     llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>> fileBufOrErr =
-        llvm::MemoryBuffer::getFileOrSTDIN(filename);
+        fs.getBufferForFile(filename);
     if (!fileBufOrErr) {
       llvm_unreachable("Failed to read yaml file");
     }
