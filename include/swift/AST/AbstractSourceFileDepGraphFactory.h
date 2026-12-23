@@ -16,6 +16,8 @@
 #include "swift/AST/Decl.h"
 #include "swift/AST/DeclContext.h"
 #include "swift/AST/FineGrainedDependencies.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/VirtualOutputBackend.h"
 #include <optional>
 
@@ -77,8 +79,7 @@ protected:
   template <NodeKind kind, typename ContentsT>
   void addAllDefinedDeclsOfAGivenType(std::vector<ContentsT> &contentsVec) {
     for (const auto &declOrPair : contentsVec) {
-      auto fp =
-          AbstractSourceFileDepGraphFactory::getFingerprintIfAny(declOrPair);
+      auto fp = getFingerprintIfAny(kind, declOrPair);
       auto key = DependencyKey::Builder{kind, DeclAspect::interface}
                     .withContext(declOrPair)
                     .withName(declOrPair)
@@ -101,22 +102,34 @@ protected:
   addAnExternalDependency(const DependencyKey &def, const DependencyKey &use,
                           std::optional<Fingerprint> dependencyFingerprint);
 
-  static std::optional<Fingerprint>
-  getFingerprintIfAny(std::pair<const NominalTypeDecl *, const ValueDecl *>) {
+  /// Record the fingerprints of \p extensions, so that the nodes of each
+  /// extended type in this graph also cover the type's extensions. Call it
+  /// before adding the nodes.
+  void addExtensionFingerprints(ArrayRef<const ExtensionDecl *> extensions);
+
+  std::optional<Fingerprint>
+  getFingerprintIfAny(NodeKind,
+                      std::pair<const NominalTypeDecl *, const ValueDecl *>) {
     return std::nullopt;
   }
 
-  static std::optional<Fingerprint> getFingerprintIfAny(const Decl *d) {
-    if (const auto *idc = dyn_cast<IterableDeclContext>(d)) {
-      return getFingerprintIncludingHeader(idc);
-    }
-    return std::nullopt;
-  }
+  /// The fingerprint of the node of kind \p kind for \p d. The \c nominal
+  /// and \c potentialMember nodes of a type also cover the type's extensions
+  /// in this graph, because an extension can add a conformance or a nested
+  /// type that clients see through those nodes.
+  std::optional<Fingerprint> getFingerprintIfAny(NodeKind kind, const Decl *d);
 
   /// The body fingerprint of \p idc, combined with its header fingerprint (see
   /// IterableDeclContext::getHeaderFingerprint) if it has one.
   static std::optional<Fingerprint>
   getFingerprintIncludingHeader(const IterableDeclContext *idc);
+
+private:
+  /// The fingerprints of the extensions in this graph, by extended type. An
+  /// extension without a fingerprint is recorded as \c None.
+  llvm::DenseMap<const NominalTypeDecl *,
+                 SmallVector<std::optional<Fingerprint>, 2>>
+      extensionFingerprints;
 };
 
 } // namespace fine_grained_dependencies
