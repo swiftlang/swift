@@ -15,7 +15,6 @@
 //===----------------------------------------------------------------------===//
 
 #include "CFTypeInfo.h"
-#include "CXXMethodBridging.h"
 #include "ClangDerivedConformances.h"
 #include "ImporterImpl.h"
 #include "SwiftDeclSynthesizer.h"
@@ -1009,18 +1008,13 @@ bool importer::canDeclareSpecialMembers(const clang::CXXRecordDecl *record) {
   return !record->isDependentContext() && areRecordFieldsComplete(record);
 }
 
-static bool hasComputedPropertyAttr(const clang::Decl *decl) {
-  return hasSwiftAttribute(decl, {"import_computed_property"});
-}
-
 /// Whether to import a member decl when importing its parent record.
 ///
 /// In theory this should just be isa<clang::FieldDecl>(decl), but currently
 /// various parts of ClangImporter still relies on eagerly importing non-field
 /// members (e.g., for deriving protocol conformances, etc.). This helper
 /// function encapsulates those edge cases.
-static bool shouldEagerlyImportClangRecordMember(const clang::NamedDecl *decl,
-                                                 const LangOptions &LangOpts) {
+static bool shouldEagerlyImportClangRecordMember(const clang::NamedDecl *decl) {
   // Look through using decls to determine whether to import decl
   while (auto *usd = dyn_cast<clang::UsingShadowDecl>(decl)) {
     // Using-declared fields are loaded with the record's inherited storage.
@@ -1059,20 +1053,8 @@ static bool shouldEagerlyImportClangRecordMember(const clang::NamedDecl *decl,
       // conformToCxxConvertibleToBoolIfNeeded().
       return true;
 
-    case clang::DeclarationName::Identifier:
-      if (auto *md = dyn_cast<clang::CXXMethodDecl>(fn)) {
-        // Name lookup doesn't know about these renamed methods, import eagerly
-        if (LangOpts.CxxInteropGettersSettersAsProperties ||
-            hasComputedPropertyAttr(fn)) {
-          if (CXXMethodBridging(md).classify() !=
-              CXXMethodBridging::Kind::unknown)
-            return true;
-        }
-      }
-
-      // All other functions can be imported lazily
-      return false;
     default:
+      // All other functions can be imported lazily.
       return false;
     }
   }
@@ -3212,9 +3194,6 @@ namespace {
       // Import each of the members.
       SmallVector<VarDecl *, 4> members;
 
-      // The name of every member.
-      llvm::DenseSet<StringRef> allMemberNames;
-
       // FIXME: Import anonymous union fields and support field access when
       // it is nested in a struct.
       for (auto m : decl->decls()) {
@@ -3264,14 +3243,7 @@ namespace {
           }
         }
 
-        // Record of all member names, even those we don't/fail to import,
-        // so that we can avoid synthesizing properties with name clashes.
-        // See also: CXXMethodBridging
-        if (nd->getDeclName().isIdentifier())
-          allMemberNames.insert(nd->getName());
-
-        if (!shouldEagerlyImportClangRecordMember(nd,
-                                                  Impl.SwiftContext.LangOpts))
+        if (!shouldEagerlyImportClangRecordMember(nd))
           continue;
 
         // A foreign reference type's fields feed no synthesized initializer,
@@ -3445,37 +3417,6 @@ namespace {
                                          "ABI is not yet available in Swift");
           }
           structResult->setIsCxxNonTrivial(isAddressOnly);
-        }
-
-        SmallVector<std::pair<FuncDecl *, FuncDecl *>, 4> gettersAndSetters;
-        if (auto it = Impl.GetterSetterMap.find(result);
-            it != Impl.GetterSetterMap.end())
-          llvm::append_range(gettersAndSetters,
-                             llvm::make_second_range(it->second));
-        for (auto [getter, setter] : gettersAndSetters) {
-          // We cannot make a computed property without a getter.
-          if (!getter || getter->getDeclContext() != result)
-            continue;
-
-          // If we have a getter and a setter make sure the types line up.
-          if (setter && !getter->getResultInterfaceType()->isEqual(
-                            setter->getParameters()->get(0)->getTypeInContext()))
-            continue;
-
-          // If the name that we would import this as already exists, then don't
-          // add a computed property, because it will conflict with an existing
-          // name and make both APIs unusable.
-          CXXMethodBridging cxxMethodBridging(
-              cast<clang::CXXMethodDecl>(getter->getClangDecl()));
-          if (allMemberNames.contains(
-                  cxxMethodBridging.importNameAsCamelCaseName()))
-            continue;
-
-          auto p =
-              synthesizer.makeComputedPropertyFromCXXMethods(getter, setter);
-          // Add computed properties directly because they won't be found from
-          // the clang decl during lazy member lookup.
-          result->addMember(p);
         }
       }
 
@@ -5475,23 +5416,6 @@ namespace {
           }
         }
       }
-
-      if (Impl.SwiftContext.LangOpts.CxxInteropGettersSettersAsProperties ||
-          hasComputedPropertyAttr(decl)) {
-        if (auto funcDecl = dyn_cast<FuncDecl>(method)) {
-          auto parent = funcDecl->getParent()->getSelfNominalTypeDecl();
-          CXXMethodBridging bridgingInfo(decl);
-          if (bridgingInfo.classify() == CXXMethodBridging::Kind::getter) {
-            auto name = bridgingInfo.getClangName().drop_front(3);
-            Impl.GetterSetterMap[parent][name].first = funcDecl;
-          } else if (bridgingInfo.classify() ==
-                     CXXMethodBridging::Kind::setter) {
-            auto name = bridgingInfo.getClangName().drop_front(3);
-            Impl.GetterSetterMap[parent][name].second = funcDecl;
-          }
-        }
-      }
-
       return method;
     }
 
@@ -12164,9 +12088,8 @@ void ClangRecordMemberLoader::load(const clang::RecordDecl *clangRecord,
     //        be and won't be in the near future). Skip adding those here to
     //        avoid double-adding the same member.
     if (isa<SubscriptDecl>(member)) {
-      const auto &LangOpts = Impl.SwiftContext.LangOpts;
       if (auto *nd = dyn_cast_or_null<clang::NamedDecl>(member->getClangDecl());
-          nd && shouldEagerlyImportClangRecordMember(nd, LangOpts))
+          nd && shouldEagerlyImportClangRecordMember(nd))
         continue;
     }
 
@@ -12233,6 +12156,7 @@ void ClangRecordMemberLoader::load(const clang::RecordDecl *clangRecord,
     (void)Impl.lookupAndImportOperatorBool(swiftDecl);
     (void)Impl.lookupAndImportSubscripts(swiftDecl);
     (void)Impl.lookupAndImportAsReference(swiftDecl);
+    Impl.lookupAndImportComputedProperties(swiftDecl);
   }
 
   if (!storage && !inheritance) {

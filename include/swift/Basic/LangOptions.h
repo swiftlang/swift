@@ -385,9 +385,6 @@ namespace swift {
       return CXXStdlib == PlatformDefaultCXXStdlib;
     }
 
-    /// Imports getters and setters as computed properties.
-    bool CxxInteropGettersSettersAsProperties = false;
-
     /// Should the compiler require C++ interoperability to be enabled
     /// when importing Swift modules that enable C++ interoperability.
     bool RequireCxxInteropToImportCxxInteropModule = true;
