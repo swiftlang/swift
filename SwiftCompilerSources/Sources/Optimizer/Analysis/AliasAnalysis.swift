@@ -755,8 +755,10 @@ private enum MemoryLocation {
   case addressWithAccessPath(AddressWithAccessPath)
 
   // The address of an modify-access, within the access scope.
-  // The difference to an arbitrary address is that we know that there are no other reads or writes to the
+  // The difference to an arbitrary address is that we know that there are no other writes to the
   // access-address within the access scope.
+  // Note that the memory can still be read through other addresses within the access scope, e.g. if
+  // LoopInvariantCodeMotion extended a modify access scope over a load of the same memory location.
   // This is used when computing the immutable-scope of a `begin_access [modify]`
   case modifyAccessScope(BeginAccessInst)
 
@@ -807,7 +809,7 @@ private enum MemoryLocation {
       // We need to consider where the address comes from
       return .up
     case .modifyAccessScope:
-      // We don't care where the access-address comes from because we know that all accesses to the address
+      // We don't care where the access-address comes from because we know that all writes to the address
       // (in the access scope) must be derived from the `begin_access`.
       return .down
     }
