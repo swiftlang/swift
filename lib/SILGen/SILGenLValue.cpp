@@ -3330,14 +3330,17 @@ public:
   AbstractionPattern Orig;
   bool forGuaranteedReturn;
   bool forGuaranteedAddressReturn;
+  bool forDereferencedBorrow;
 
   SILGenBorrowedBaseVisitor(SILGenLValue &SGL, SILGenFunction &SGF,
                             AbstractionPattern Orig,
                             bool forGuaranteedReturn = false,
-                            bool forGuaranteedAddressReturn = false)
+                            bool forGuaranteedAddressReturn = false,
+                            bool forDereferencedBorrow = false)
       : SGL(SGL), SGF(SGF), Orig(Orig),
         forGuaranteedReturn(forGuaranteedReturn),
-        forGuaranteedAddressReturn(forGuaranteedAddressReturn) {}
+        forGuaranteedAddressReturn(forGuaranteedAddressReturn),
+        forDereferencedBorrow(forDereferencedBorrow) {}
 
   static bool isNonCopyableBaseBorrow(SILGenFunction &SGF, Expr *e,
                                       LValueOptions options) {
@@ -3437,6 +3440,17 @@ public:
       orig = AbstractionPattern::getOpaque();
     }
 
+    // The referent is outside the accessor's base, so the base needs no
+    // access beyond the accessor call.
+    if (forDereferencedBorrow && isDereferencingLookup(e)) {
+      return SGL.visitRec(
+          e->getBase(),
+          getBaseAccessKind(SGF.SGM, storage, accessKind, strategy,
+                            baseFormalType, /*for borrow*/ false),
+          getBaseOptions(options, strategy, addressable)
+              .forScopedDependence(false),
+          orig);
+    }
     return visit(
         e->getBase(),
         getBaseAccessKind(SGF.SGM, storage, accessKind, strategy, baseFormalType,
@@ -3554,6 +3568,54 @@ public:
   }
 };
 
+bool Lowering::isDereferencingLookup(LookupExpr *lookup) {
+  auto *storage = dyn_cast<AbstractStorageDecl>(lookup->getMember().getDecl());
+  if (!storage)
+    return false;
+  auto *borrow = storage->getAccessor(AccessorKind::Borrow);
+  return borrow && borrow->getAttrs().hasAttribute<DereferencingAttr>();
+}
+
+bool Lowering::isDereferencedBorrow(Expr *e) {
+  for (auto *lookup = dyn_cast<LookupExpr>(e); lookup;
+       lookup = dyn_cast<LookupExpr>(lookup->getBase())) {
+    if (isDereferencingLookup(lookup))
+      return true;
+
+    auto *storage =
+        dyn_cast<AbstractStorageDecl>(lookup->getMember().getDecl());
+    if (!storage)
+      return false;
+    bool isStructField =
+        storage->hasStorage() && storage->getDeclContext()->getSelfStructDecl();
+    if (!isStructField && !storage->getAccessor(AccessorKind::Borrow))
+      return false;
+  }
+  return false;
+}
+
+/// Returns true if the access through `strategy` borrows `base`, the result of
+/// a `@_dereferencing` accessor, as the source of a scoped lifetime dependence
+/// of the accessor's result on 'self'.
+static bool borrowsDereferencedBaseForDependence(AbstractStorageDecl *storage,
+                                                 AccessStrategy strategy,
+                                                 Expr *base,
+                                                 CanType formalRValueType) {
+  if (formalRValueType->isEscapable() || !strategy.hasAccessor() ||
+      !isDereferencedBorrow(base))
+    return false;
+
+  auto *accessor = storage->getAccessor(strategy.getAccessor());
+  auto deps = accessor ? accessor->getLifetimeDependencies() : std::nullopt;
+  if (!deps)
+    return false;
+
+  unsigned selfIndex = accessor->getParameters()->size();
+  return llvm::any_of(*deps, [&](const LifetimeDependenceInfo &dep) {
+    return dep.checkScope(selfIndex);
+  });
+}
+
 static ValueOwnership mapAddressableValueOwnership(SGFAccessKind accessKind) {
   switch (accessKind) {
   case SGFAccessKind::IgnoredRead:
@@ -3624,6 +3686,15 @@ LValue SILGenLValue::visitRec(Expr *e, SGFAccessKind accessKind,
     }
     assert(!e->getType()->is<LValueType>()
         && "maybe need SGFAccessKind::BorrowedAddressRead ?");
+    return visitor.visit(e, accessKind, options);
+  }
+
+  if (options.ForScopedDependence && isBorrowAccess(accessKind)) {
+    ASSERT(isDereferencedBorrow(e));
+    SILGenBorrowedBaseVisitor visitor(*this, SGF, orig,
+                                      /*forGuaranteedReturn*/ false,
+                                      /*forGuaranteedAddressReturn*/ false,
+                                      /*forDereferencedBorrow*/ true);
     return visitor.visit(e, accessKind, options);
   }
 
@@ -4637,11 +4708,13 @@ LValue SILGenLValue::visitMemberRefExpr(MemberRefExpr *e,
     }
   }
   
+  bool borrowsReferent = borrowsDereferencedBaseForDependence(
+      var, strategy, e->getBase(), substFormalRValueType);
   LValue lv = visitRec(e->getBase(),
                        getBaseAccessKind(SGF.SGM, var, accessKind, strategy,
-                                         baseTy,
-                                         /* for borrow */ false),
-                       getBaseOptions(options, strategy, addressable),
+                                         baseTy, borrowsReferent),
+                       getBaseOptions(options, strategy, addressable)
+                           .forScopedDependence(borrowsReferent),
                        orig);
   assert(lv.isValid());
 
@@ -4866,11 +4939,13 @@ LValue SILGenLValue::visitSubscriptExpr(SubscriptExpr *e,
     orig = AbstractionPattern::getOpaque();
   }
 
+  bool borrowsReferent = borrowsDereferencedBaseForDependence(
+      decl, strategy, e->getBase(), formalRValueType);
   LValue lv = visitRec(e->getBase(),
                        getBaseAccessKind(SGF.SGM, decl, accessKind, strategy,
-                                         baseTy,
-                                         /*for borrow*/ false),
-                       getBaseOptions(options, strategy, addressable),
+                                         baseTy, borrowsReferent),
+                       getBaseOptions(options, strategy, addressable)
+                           .forScopedDependence(borrowsReferent),
                        orig);
   assert(lv.isValid());
 

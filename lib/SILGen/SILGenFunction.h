@@ -59,6 +59,10 @@ struct LValueOptions {
   bool TryAddressable = false;
   bool ForGuaranteedReturn = false;
   bool ForGuaranteedAddressReturn = false;
+  /// The l-value is borrowed as the source of a scoped lifetime dependence, so
+  /// the result of a `@_dereferencing` accessor is borrowed in place (see
+  /// isDereferencedBorrow).
+  bool ForScopedDependence = false;
 
   /// Derive options for accessing the base of an l-value, given that
   /// applying the derived component might touch the memory.
@@ -92,6 +96,12 @@ struct LValueOptions {
   LValueOptions forGuaranteedAddressReturn(bool value) const {
     auto copy = *this;
     copy.ForGuaranteedAddressReturn = value;
+    return copy;
+  }
+
+  LValueOptions forScopedDependence(bool value) const {
+    auto copy = *this;
+    copy.ForScopedDependence = value;
     return copy;
   }
 };

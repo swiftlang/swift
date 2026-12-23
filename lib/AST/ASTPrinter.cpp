@@ -3880,6 +3880,12 @@ suppressingFeatureNonexhaustiveAttribute(PrintOptions &options,
   action();
 }
 
+static void suppressingFeatureDereferencing(PrintOptions &options,
+                                            llvm::function_ref<void()> action) {
+  ExcludeAttrRAII scope(options.ExcludeAttrList, DeclAttrKind::Dereferencing);
+  action();
+}
+
 static void
 suppressingFeatureInlineAlways(PrintOptions &options,
                                llvm::function_ref<void()> action) {

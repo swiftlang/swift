@@ -867,3 +867,136 @@ bb0(%0 : @guaranteed $S, %1 : $*S, %2 : $*S):
   %12 = tuple ()
   return %12 : $()
 }
+
+// visitAccessUses reaches every address whose accessBase is the root of the walk. A mark_dependence that only uses
+// the root as its base does not forward it.
+//
+// CHECK-LABEL: begin running test 1 of 1 on testAccessDefUseProjections: access_uses with: %0
+// CHECK-NEXT:  Access uses: %0 = argument of bb0 : $*Ptr
+// CHECK-DAG:   use: operand #0 of   %{{[0-9]+}} = load [trivial] %{{[0-9]+}} : $*Int64
+// CHECK-DAG:   use: operand #1 of   %{{[0-9]+}} = mark_dependence %{{[0-9]+}} : $*Int64 on %{{[0-9]+}} : $*Ptr
+// CHECK:       end running test 1 of 1 on testAccessDefUseProjections: access_uses with: %0
+sil [ossa] @testAccessDefUseProjections : $@convention(thin) (@inout Ptr, @inout Int64) -> () {
+bb0(%0 : $*Ptr, %1 : $*Int64):
+  specify_test "access_uses %0"
+  %2 = struct_element_addr %0 : $*Ptr, #Ptr.p
+  %3 = begin_access [read] [static] %2 : $*Int64
+  %4 = load [trivial] %3 : $*Int64
+  end_access %3 : $*Int64
+  %6 = mark_dependence %1 : $*Int64 on %0 : $*Ptr
+  %7 = load [trivial] %6 : $*Int64
+  %8 = tuple ()
+  return %8 : $()
+}
+
+// The walk follows address_to_pointer to a pointer_to_address whose originatingAddress is the same address, directly
+// or through a struct.
+//
+// CHECK-LABEL: begin running test 1 of 1 on testAccessDefUsePointerRoundTrip: access_uses with: %0
+// CHECK-NEXT:  Access uses: %0 = argument of bb0 : $*Ptr
+// CHECK-DAG:   use: operand #0 of   %{{[0-9]+}} = address_to_pointer %{{[0-9]+}} : $*Int64 to $Builtin.RawPointer
+// CHECK-DAG:   use: operand #0 of   %{{[0-9]+}} = load [trivial] %{{[0-9]+}} : $*Int64
+// CHECK-DAG:   use: operand #0 of   %{{[0-9]+}} = load [trivial] %{{[0-9]+}} : $*Int64
+// CHECK:       end running test 1 of 1 on testAccessDefUsePointerRoundTrip: access_uses with: %0
+sil [ossa] @testAccessDefUsePointerRoundTrip : $@convention(thin) (@inout Ptr) -> () {
+bb0(%0 : $*Ptr):
+  specify_test "access_uses %0"
+  %1 = struct_element_addr %0 : $*Ptr, #Ptr.p
+  %2 = address_to_pointer %1 : $*Int64 to $Builtin.RawPointer
+  %3 = pointer_to_address %2 : $Builtin.RawPointer to $*Int64
+  %4 = load [trivial] %3 : $*Int64
+  %5 = struct $UnsafeRawPointer (%2 : $Builtin.RawPointer)
+  %6 = struct_extract %5 : $UnsafeRawPointer, #UnsafeRawPointer._rawValue
+  %7 = pointer_to_address %6 : $Builtin.RawPointer to $*Int64
+  %8 = load [trivial] %7 : $*Int64
+  %9 = tuple ()
+  return %9 : $()
+}
+
+// Two address_to_pointer of the same address merge at a phi. The pointer_to_address is walked once.
+//
+// CHECK-LABEL: begin running test 1 of 1 on testAccessDefUsePointerPhi: access_uses with: %0
+// CHECK-NEXT:  Access uses: %0 = argument of bb0 : $*Ptr
+// CHECK-DAG:   use: operand #0 of   %{{[0-9]+}} = address_to_pointer %{{[0-9]+}} : $*Int64 to $Builtin.RawPointer
+// CHECK-DAG:   use: operand #0 of   %{{[0-9]+}} = address_to_pointer %{{[0-9]+}} : $*Int64 to $Builtin.RawPointer
+// CHECK-DAG:   use: operand #0 of   %{{[0-9]+}} = load [trivial] %{{[0-9]+}} : $*Int64
+// CHECK-NOT:   use:
+// CHECK:       end running test 1 of 1 on testAccessDefUsePointerPhi: access_uses with: %0
+sil [ossa] @testAccessDefUsePointerPhi : $@convention(thin) (@inout Ptr) -> () {
+bb0(%0 : $*Ptr):
+  specify_test "access_uses %0"
+  %1 = struct_element_addr %0 : $*Ptr, #Ptr.p
+  cond_br undef, bb1, bb2
+
+bb1:
+  %3 = address_to_pointer %1 : $*Int64 to $Builtin.RawPointer
+  br bb3(%3 : $Builtin.RawPointer)
+
+bb2:
+  %5 = address_to_pointer %1 : $*Int64 to $Builtin.RawPointer
+  br bb3(%5 : $Builtin.RawPointer)
+
+bb3(%6 : $Builtin.RawPointer):
+  %7 = pointer_to_address %6 : $Builtin.RawPointer to $*Int64
+  %8 = load [trivial] %7 : $*Int64
+  %9 = tuple ()
+  return %9 : $()
+}
+
+// The pointers of two projections of the same base merge at a phi. The pointer_to_address has no originatingAddress, so
+// its access base is not %0.
+//
+// CHECK-LABEL: begin running test 1 of 1 on testAccessDefUsePointerPhiProjections: access_uses with: %0
+// CHECK-NEXT:  Access uses: %0 = argument of bb0 : $*TwoInts
+// CHECK-NEXT:  use: operand #0 of   %{{[0-9]+}} = address_to_pointer %{{[0-9]+}} : $*Int64 to $Builtin.RawPointer
+// CHECK-NEXT:  use: operand #0 of   %{{[0-9]+}} = address_to_pointer %{{[0-9]+}} : $*Int64 to $Builtin.RawPointer
+// CHECK-NEXT:  end running test 1 of 1 on testAccessDefUsePointerPhiProjections: access_uses with: %0
+sil [ossa] @testAccessDefUsePointerPhiProjections : $@convention(thin) (@inout TwoInts) -> () {
+bb0(%0 : $*TwoInts):
+  specify_test "access_uses %0"
+  cond_br undef, bb1, bb2
+
+bb1:
+  %2 = struct_element_addr %0 : $*TwoInts, #TwoInts.a
+  %3 = address_to_pointer %2 : $*Int64 to $Builtin.RawPointer
+  br bb3(%3 : $Builtin.RawPointer)
+
+bb2:
+  %5 = struct_element_addr %0 : $*TwoInts, #TwoInts.b
+  %6 = address_to_pointer %5 : $*Int64 to $Builtin.RawPointer
+  br bb3(%6 : $Builtin.RawPointer)
+
+bb3(%8 : $Builtin.RawPointer):
+  %9 = pointer_to_address %8 : $Builtin.RawPointer to $*Int64
+  %10 = load [trivial] %9 : $*Int64
+  %11 = tuple ()
+  return %11 : $()
+}
+
+// The pointers of two different addresses merge at a phi, so the pointer_to_address has no originatingAddress.
+//
+// CHECK-LABEL: begin running test 1 of 1 on testAccessDefUsePointerPhiDivergent: access_uses with: %0
+// CHECK-NEXT:  Access uses: %0 = argument of bb0 : $*Ptr
+// CHECK-NEXT:  use: operand #0 of   %{{[0-9]+}} = address_to_pointer %{{[0-9]+}} : $*Int64 to $Builtin.RawPointer
+// CHECK-NEXT:  end running test 1 of 1 on testAccessDefUsePointerPhiDivergent: access_uses with: %0
+sil [ossa] @testAccessDefUsePointerPhiDivergent : $@convention(thin) (@inout Ptr, @inout Ptr) -> () {
+bb0(%0 : $*Ptr, %1 : $*Ptr):
+  specify_test "access_uses %0"
+  cond_br undef, bb1, bb2
+
+bb1:
+  %2 = struct_element_addr %0 : $*Ptr, #Ptr.p
+  %3 = address_to_pointer %2 : $*Int64 to $Builtin.RawPointer
+  br bb3(%3 : $Builtin.RawPointer)
+
+bb2:
+  %5 = struct_element_addr %1 : $*Ptr, #Ptr.p
+  %6 = address_to_pointer %5 : $*Int64 to $Builtin.RawPointer
+  br bb3(%6 : $Builtin.RawPointer)
+
+bb3(%8 : $Builtin.RawPointer):
+  %9 = pointer_to_address %8 : $Builtin.RawPointer to $*Int64
+  %10 = load [trivial] %9 : $*Int64
+  %11 = tuple ()
+  return %11 : $()
+}

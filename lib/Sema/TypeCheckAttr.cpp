@@ -560,6 +560,7 @@ public:
   void visitAddressableForDependenciesAttr(AddressableForDependenciesAttr *attr);
   void visitUnsafeAttr(UnsafeAttr *attr);
   void visitUnsafeSelfDependentResultAttr(UnsafeSelfDependentResultAttr *attr);
+  void visitDereferencingAttr(DereferencingAttr *attr);
 
   void visitCoroutineAttr(CoroutineAttr *attr);
   void visitScopeParamsAttr(ScopeParamsAttr *attr);
@@ -10018,6 +10019,37 @@ void AttributeChecker::visitUnsafeSelfDependentResultAttr(
   }
   Ctx.Diags.diagnose(attr->getLocation(),
                      diag::unsafe_self_dependent_result_attr_on_invalid_decl);
+}
+
+void AttributeChecker::visitDereferencingAttr(DereferencingAttr *attr) {
+  auto *accessor = cast<AccessorDecl>(D);
+  if (!accessor->isBorrowAccessor()) {
+    diagnoseAndRemoveAttr(attr, diag::dereferencing_not_borrow_accessor);
+    return;
+  }
+  if (accessor->getAttrs().hasAttribute<UnsafeSelfDependentResultAttr>()) {
+    diagnoseAndRemoveAttr(
+        attr, diag::dereferencing_with_unsafe_self_dependent_result);
+    return;
+  }
+  auto selfType = accessor->getDeclContext()->getSelfTypeInContext();
+  if (selfType->isEscapable()) {
+    diagnoseAndRemoveAttr(attr, diag::dereferencing_escapable_self);
+    return;
+  }
+  // A noncopyable 'Self' may be an exclusive reference, like MutableRef, whose
+  // access is what enforces exclusivity on the referent.
+  if (!selfType->isCopyable()) {
+    diagnoseAndRemoveAttr(attr, diag::dereferencing_noncopyable_self);
+    return;
+  }
+  // A non-Escapable referent has a dependence of its own, which lifetime
+  // dependence diagnostics would no longer check.
+  auto resultType =
+      accessor->mapTypeIntoEnvironment(accessor->getResultInterfaceType());
+  if (!resultType->isEscapable()) {
+    diagnoseAndRemoveAttr(attr, diag::dereferencing_nonescapable_result);
+  }
 }
 
 void AttributeChecker::visitScopeParamsAttr(ScopeParamsAttr *attr) {

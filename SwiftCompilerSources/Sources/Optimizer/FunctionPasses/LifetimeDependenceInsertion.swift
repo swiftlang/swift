@@ -214,6 +214,11 @@ private extension LifetimeDependentApply.LifetimeSourceInfo {
       case .inherit:
         break
       case .scope:
+        // A borrow of a value returned by a [dereferencing] accessor inherits the dependence of the
+        // accessor's 'self', so (b) above applies.
+        if dereferencingAccessor(of: source.value) != nil {
+          break
+        }
         initializeScopedBases(source: source, context)
       }
     }

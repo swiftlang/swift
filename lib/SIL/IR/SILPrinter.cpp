@@ -3945,6 +3945,9 @@ void SILFunction::print(SILPrintContext &PrintCtx) const {
   if (hasUnsafeNonEscapableResult()) {
     OS << "[unsafe_nonescapable_result] ";
   }
+  if (isDereferencing()) {
+    OS << "[dereferencing] ";
+  }
   if (isExactSelfClass()) {
     OS << "[exact_self_class] ";
   }

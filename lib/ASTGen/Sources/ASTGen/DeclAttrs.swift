@@ -662,7 +662,8 @@ extension ASTGenVisitor {
         .CArrayProjection,
         .WarnUnqualifiedAccess,
         .WeakLinked,
-        .UnsafeSelfDependentResult:
+        .UnsafeSelfDependentResult,
+        .Dereferencing:
 
         return handle(self.generateSimpleDeclAttr(attribute: node, kind: attrKind!))
 

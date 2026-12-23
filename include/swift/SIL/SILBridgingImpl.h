@@ -1091,6 +1091,10 @@ bool BridgedFunction::hasUnsafeNonEscapableResult() const {
   return getFunction()->hasUnsafeNonEscapableResult();
 }
 
+bool BridgedFunction::isDereferencing() const {
+  return getFunction()->isDereferencing();
+}
+
 bool BridgedFunction::hasDynamicSelfMetadata() const {
   return getFunction()->hasDynamicSelfMetadata();
 }

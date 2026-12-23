@@ -251,6 +251,10 @@ void SILFunctionBuilder::addFunctionAttributes(
     F->setHasUnsafeNonEscapableResult(true);
   }
 
+  if (Attrs.hasAttribute<DereferencingAttr>()) {
+    F->setIsDereferencing(true);
+  }
+
   // Validate `@differentiable` attributes by calling `getParameterIndices`.
   // This is important for:
   // - Skipping invalid `@differentiable` attributes in non-primary files.

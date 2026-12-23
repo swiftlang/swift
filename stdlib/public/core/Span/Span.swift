@@ -510,6 +510,7 @@ extension Span where Element: ~Copyable {
   @export(implementation)
   public subscript(_ position: Index) -> Element {
     @_transparent
+    @_dereferencing
     borrow {
       _checkIndex(position)
       return unsafe self[unchecked: position]
@@ -528,7 +529,7 @@ extension Span where Element: ~Copyable {
   @unsafe
   @export(implementation)
   public subscript(unchecked position: Index) -> Element {
-    @_unsafeSelfDependentResult
+    @_dereferencing
     borrow {
       unsafe UnsafePointer<Element>(
         _unsafeAddressOfElement(unchecked: position)).pointee

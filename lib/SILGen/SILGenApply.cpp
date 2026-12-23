@@ -2543,6 +2543,19 @@ Expr *ArgumentSource::findStorageReferenceExprForBorrow(SILModule &M) && {
   return lvExpr;
 }
 
+Expr *ArgumentSource::findDereferencedBorrowExpr() && {
+  if (!isExpr())
+    return nullptr;
+
+  auto *argExpr = asKnownExpr()->getSemanticsProvidingExpr();
+  if (!isDereferencedBorrow(argExpr))
+    return nullptr;
+
+  // Claim the value of this argument.
+  (void)std::move(*this).asKnownExpr();
+  return argExpr;
+}
+
 /// Whether every reference `expr` goes through is strong, so that a dependence
 /// on storage interior to the referent can be rooted in something that outlives
 /// it.
@@ -2859,7 +2872,8 @@ public:
   void
   emitSingleArg(ArgumentSource &&arg, AbstractionPattern origParamType,
                 bool addressable,
-                std::optional<AnyFunctionType::Param> param = std::nullopt) {
+                std::optional<AnyFunctionType::Param> param = std::nullopt,
+                bool isScopedDependenceSource = false) {
     // If this is delayed default argument, prepare to emit the default argument
     // generator later.
     if (arg.isDelayedDefaultArg()) {
@@ -2874,7 +2888,8 @@ public:
       maybeEmitForeignArgument();
       return;
     }
-    emit(std::move(arg), origParamType, addressable, param);
+    emit(std::move(arg), origParamType, addressable, param,
+         isScopedDependenceSource);
     maybeEmitForeignArgument();
   }
 
@@ -2901,31 +2916,27 @@ public:
       // If the next pattern is not a pack expansion, just emit it as a
       // single argument.
       if (!origFormalParamType.isPackExpansion()) {
+        bool isScopedDependenceSource =
+            llvm::any_of(lifetimeDependencies, [&](auto &dep) {
+              return dep.checkScope(lifetimeDependenciesBaseIndex + i);
+            });
         bool addressable = origFormalType.isFunctionParamAddressable(i);
       
         // If the parameter isn't marked explicitly addressable, then the
         // parameter might otherwise be of a type that is addressable for
         // dependencies, in which case it becomes addressable when a return has
         // a scoped dependency on it.
-        if (!addressable) {
-          for (auto &dep : lifetimeDependencies) {
-            auto scoped = dep.getScopeIndices();
-            if (!scoped) {
-              continue;
-            }
-            
-            if (scoped->contains(lifetimeDependenciesBaseIndex + i)) {
-              addressable = SGF.getTypeProperties(origFormalParamType,
-                                                  origFormalParamType.getType())
-                .isAddressableForDependencies();
-            }
-          }
+        if (!addressable && isScopedDependenceSource) {
+          addressable = SGF.getTypeProperties(origFormalParamType,
+                                              origFormalParamType.getType())
+                            .isAddressableForDependencies();
         }
     
         emitSingleArg(std::move(argSources[nextArgSourceIndex]),
                     origFormalParamType,
                     addressable,
-                    params[nextArgSourceIndex]);
+                    params[nextArgSourceIndex],
+                    isScopedDependenceSource);
         ++nextArgSourceIndex;
         // Otherwise we need to emit a pack argument.
       } else {
@@ -2945,7 +2956,8 @@ public:
 private:
   void emit(ArgumentSource &&arg, AbstractionPattern origParamType,
             bool isAddressable,
-            std::optional<AnyFunctionType::Param> origParam = std::nullopt) {
+            std::optional<AnyFunctionType::Param> origParam = std::nullopt,
+            bool isScopedDependenceSource = false) {
     // An @in_cxx argument is consumed, so it cannot borrow a variable's storage
     // in place; materialize a temporary the caller destroys instead.
     if (isAddressable && ParamInfos.front().getConvention() ==
@@ -3053,6 +3065,12 @@ private:
 
       if (tryEmitBorrowExpr(std::move(arg), loweredSubstArgType,
                             loweredSubstParamType, origParamType, paramSlice))
+        return;
+
+      if (isScopedDependenceSource &&
+          tryEmitDereferencedBorrow(std::move(arg), loweredSubstArgType,
+                                    loweredSubstParamType, origParamType,
+                                    paramSlice))
         return;
 
       // If we have a guaranteed parameter, see if we have a move only type and
@@ -3298,10 +3316,28 @@ private:
     return true;
   }
 
+  bool tryEmitDereferencedBorrow(ArgumentSource &&arg,
+                                 SILType loweredSubstArgType,
+                                 SILType loweredSubstParamType,
+                                 AbstractionPattern origParamType,
+                                 ClaimedParamsRef paramsSlice) {
+    assert(paramsSlice.size() == 1);
+
+    auto *lvExpr = std::move(arg).findDereferencedBorrowExpr();
+    if (!lvExpr)
+      return false;
+
+    emitBorrowed(lvExpr, loweredSubstArgType, loweredSubstParamType,
+                 origParamType, paramsSlice,
+                 LValueOptions().forScopedDependence(true));
+    return true;
+  }
+
   void emitBorrowed(Expr *arg, SILType loweredSubstArgType,
                     SILType loweredSubstParamType,
                     AbstractionPattern origParamType,
-                    ClaimedParamsRef claimedParams) {
+                    ClaimedParamsRef claimedParams,
+                    LValueOptions options = LValueOptions()) {
     auto emissionKind = SGFAccessKind::BorrowedObjectRead;
     for (auto param : claimedParams) {
       assert(!param.isConsumedInCaller());
@@ -3311,7 +3347,7 @@ private:
       }
     }
 
-    LValue argLV = SGF.emitLValue(arg, emissionKind);
+    LValue argLV = SGF.emitLValue(arg, emissionKind, options);
 
     if (loweredSubstParamType.hasAbstractionDifference(Rep,
                                                        loweredSubstArgType)) {

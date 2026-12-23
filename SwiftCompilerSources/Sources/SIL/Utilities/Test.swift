@@ -150,6 +150,7 @@ public func registerTests() {
     fieldIndexTrieTest,
     getAccessBaseTest,
     accessPathTest,
+    accessUsesTest,
     updateBorrowedFromTest,
     replacePhisWithIncomingValuesTest,
     borrowIntroducersTest,
