@@ -61,6 +61,11 @@ class UnrollRegion {
   /// Whether each cleanup prefix has been split into its own block.
   bool PrefixesSplit = false;
 
+  /// The addresses derived from the region's stack allocations which are
+  /// duplicated along with them, found while checking whether the region's
+  /// instructions can be duplicated.
+  llvm::SmallPtrSet<ValueBase *, 16> DerivedStackAddresses;
+
   /// Records the transitive users of a stack allocation's address which are in
   /// an exit block of the loop, keeping the last one of each block.
   ///
@@ -217,9 +222,10 @@ public:
   }
 
   /// Check whether we can duplicate the instruction.
-  bool canDuplicate(SILInstruction *Inst, DeadEndBlocks *deb) const {
+  bool canDuplicate(SILInstruction *Inst, DeadEndBlocks *deb) {
     return canDuplicateRegionInstruction(
-        Inst, deb, [&](SILInstruction *I) { return contains(I); });
+        Inst, deb, [&](SILInstruction *I) { return contains(I); },
+        &DerivedStackAddresses);
   }
 
   /// The blocks in the loop and the cleanup prefixes. The prefixes must have
