@@ -1817,6 +1817,36 @@ func tupleSplatWithLabel() {
   test((vals: 23, "hello", 3.14)) // expected-error {{local function 'test' expects 3 separate arguments; remove extra parentheses to change tuple into separate arguments}}
 }
 
+// https://github.com/swiftlang/swift/issues/87792
+// The elements of a tuple are not arguments of the call, so their order used to
+// crash the out-of-order argument diagnostic.
+do {
+  func test(a: Int, b: Int) {} // expected-note 3 {{'test(a:b:)' declared here}}
+
+  test((b: 1, a: 2)) // expected-error {{local function 'test' expects 2 separate arguments; remove extra parentheses to change tuple into separate arguments}} {{8-9=}} {{19-20=}}
+  test(a: (b: 1, a: 2)) // expected-error {{local function 'test' expects 2 separate arguments; remove extra parentheses to change tuple into separate arguments}} {{11-12=}} {{22-23=}}
+  test(b: 1, a: 2) // expected-error {{argument 'a' must precede argument 'b'}} {{8-8=a: 2, }} {{12-18=}}
+
+  let tuple = (b: 1, a: 2)
+  test(tuple) // expected-error {{local function 'test' expects 2 separate arguments}}
+
+  struct S { // expected-note {{'init(x:y:)' declared here}}
+    var x: Int
+    var y: String
+
+    subscript(a a: Int, b b: Int, c c: Int) -> Int { 0 } // expected-note {{'subscript(a:b:c:)' declared here}}
+
+    func overloaded(a: Int, b: Int) {} // expected-note {{'overloaded(a:b:)' declared here}}
+    func overloaded(a: String, b: String) {}
+  }
+
+  func testMembers(s: S) {
+    _ = S((y: "", x: 1)) // expected-error {{initializer expects 2 separate arguments; remove extra parentheses to change tuple into separate arguments}} {{11-12=}} {{23-24=}}
+    _ = s[(a: 1, c: 2, b: 3)] // expected-error {{subscript expects 3 separate arguments; remove extra parentheses to change tuple into separate arguments}} {{11-12=}} {{28-29=}}
+    s.overloaded((b: 1, a: 2)) // expected-error {{instance method 'overloaded' expects 2 separate arguments; remove extra parentheses to change tuple into separate arguments}} {{18-19=}} {{29-30=}}
+  }
+}
+
 // This used to fail with "failed to produce diagnostic" due to a bug
 // where disjunction pruning would compare splatted arguments in the
 // wrong direction.

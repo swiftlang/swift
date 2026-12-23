@@ -1289,17 +1289,25 @@ public:
       unsigned argIdx, unsigned prevArgIdx,
       ArrayRef<ParamBinding> bindings) override {
     if (CS.shouldAttemptFixes()) {
+      auto *locator = CS.getConstraintLocator(Locator);
+
       // If some of the arguments are missing/extraneous, no reason to
       // record a fix for this, increase the score so there is a way
       // to identify that there is something going on besides just missing
       // arguments.
-      if (!MissingArguments.empty() || !ExtraArguments.empty()) {
+      //
+      // The same applies to a single tuple argument that has been exploded
+      // to match N distinct parameters. The missing arguments fix for it is
+      // recorded before matching, and the indices refer to the elements of
+      // the tuple, which are not part of the argument list.
+      if (!MissingArguments.empty() || !ExtraArguments.empty() ||
+          CS.hasFixFor(locator, FixKind::AddMissingArguments)) {
         CS.increaseScore(SK_Fix, Locator);
         return false;
       }
 
-      auto *fix = MoveOutOfOrderArgument::create(
-          CS, argIdx, prevArgIdx, bindings, CS.getConstraintLocator(Locator));
+      auto *fix = MoveOutOfOrderArgument::create(CS, argIdx, prevArgIdx,
+                                                 bindings, locator);
       return CS.recordFix(fix);
     }
 
