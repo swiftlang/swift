@@ -44,6 +44,7 @@
 #include "clang/Lex/Preprocessor.h"
 #include "clang/Sema/Lookup.h"
 #include "clang/Sema/Sema.h"
+#include "clang/Sema/SemaObjC.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallBitVector.h"
 #include "llvm/ADT/StringSwitch.h"
@@ -1565,12 +1566,16 @@ bool NameImporter::hasErrorMethodNameCollision(
   }
 
   auto newSelector = ctx.Selectors.getSelector(numArgs - 1, chunks.data());
+  // Only search the visible categories and protocol definitions.
+  auto &clangObjC = clangSema.ObjC();
   const clang::ObjCMethodDecl *conflict;
   if (auto iface = method->getClassInterface()) {
-    conflict = iface->lookupMethod(newSelector, method->isInstanceMethod());
+    conflict = clangObjC.LookupMethod(iface, newSelector,
+                                      method->isInstanceMethod());
   } else {
     auto protocol = cast<clang::ObjCProtocolDecl>(method->getDeclContext());
-    conflict = protocol->getMethod(newSelector, method->isInstanceMethod());
+    conflict = clangObjC.GetMethod(protocol, newSelector,
+                                   method->isInstanceMethod());
   }
 
   if (conflict == nullptr)
