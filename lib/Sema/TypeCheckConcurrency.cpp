@@ -7342,11 +7342,24 @@ InferredActorIsolation ActorIsolationRequest::evaluate(
 
 bool HasIsolatedSelfRequest::evaluate(
     Evaluator &evaluator, ValueDecl *value) const {
-  // Only ever applies to members of actors.
+  // Only ever applies to members of actors, and to 'distributed' members
+  // of protocol extensions whose 'Self' is constrained to a distributed
+  // actor. Non-distributed members of 'where Self: Actor' extensions stay
+  // nonisolated for source compatibility.
   auto dc = value->getDeclContext();
   auto selfTypeDecl = dc->getSelfNominalTypeDecl();
-  if (!selfTypeDecl || !selfTypeDecl->isAnyActor())
+  if (!selfTypeDecl)
     return false;
+  if (!selfTypeDecl->isAnyActor()) {
+    auto *member = value;
+    if (auto *accessor = dyn_cast<AccessorDecl>(value))
+      member = accessor->getStorage();
+    bool isActorConstrainedExtension =
+        isa<ExtensionDecl>(dc) &&
+        dc->getSelfTypeInContext()->isDistributedActor();
+    if (!isActorConstrainedExtension || !member->isDistributed())
+      return false;
+  }
 
   // For accessors, consider the storage declaration.
   if (auto accessor = dyn_cast<AccessorDecl>(value)) {
