@@ -4377,9 +4377,15 @@ namespace {
       if (decl->isDeleted())
         return nullptr;
 
-      if (!decl->isTemplated()) {
-        // Resolve a deferred exception specification before Swift lowers this
-        // function's type.
+      // With -use-clang-function-types the Clang type, exception spec
+      // included, is part of the SIL type, so resolve a deferred spec before
+      // Swift lowers it. Otherwise only IRGen reads it (see isCxxNoThrow), and
+      // resolving it here is costly, e.g. for defaulted comparison operators.
+      // Constructors are still resolved here so that invalid default member
+      // initializers are diagnosed when the constructor is imported.
+      if ((Impl.SwiftContext.LangOpts.UseClangFunctionTypes ||
+           isa<clang::CXXConstructorDecl>(decl)) &&
+          !decl->isTemplated()) {
         if (auto *fpt = decl->getType()->getAs<clang::FunctionProtoType>()) {
           if (clang::isUnresolvedExceptionSpec(fpt->getExceptionSpecType())) {
             (void)Impl.getClangSema().ResolveExceptionSpec(decl->getLocation(),
