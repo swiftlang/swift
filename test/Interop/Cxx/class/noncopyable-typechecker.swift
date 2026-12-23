@@ -152,6 +152,32 @@ struct ImplicitCopyConstructor {
   NonCopyable element;
 };
 
+// Copyable in C++, so only the annotation makes the enclosing types ~Copyable.
+struct SWIFT_NONCOPYABLE AnnotatedNonCopyable {
+  int x = 0;
+};
+
+struct HasAnnotatedNonCopyableField {
+  AnnotatedNonCopyable element;
+};
+
+struct HasAnnotatedNonCopyableArray {
+  AnnotatedNonCopyable elements[2];
+};
+
+struct HasAnnotatedNonCopyableMultiDimArray {
+  AnnotatedNonCopyable elements[2][3];
+};
+
+typedef AnnotatedNonCopyable AnnotatedNonCopyableArray[2];
+struct HasAnnotatedNonCopyableArrayTypedef {
+  AnnotatedNonCopyableArray elements;
+};
+
+struct HasAnnotatedNonCopyablePointerArray {
+  AnnotatedNonCopyable *elements[2];
+};
+
 template <typename T, typename P, typename R>
 struct TemplatedImplicitCopyConstructor {
   T element;
@@ -302,6 +328,20 @@ func implicitCopyConstructor(i: borrowing ImplicitCopyConstructor, t: borrowing 
   // References and pointers to non-copyable types are still copyable
   takeCopyable(p)
   takeCopyable(r)
+}
+
+func arrayOfAnnotatedNonCopyable(f: borrowing HasAnnotatedNonCopyableField,
+                                 a: borrowing HasAnnotatedNonCopyableArray,
+                                 m: borrowing HasAnnotatedNonCopyableMultiDimArray,
+                                 t: borrowing HasAnnotatedNonCopyableArrayTypedef,
+                                 p: borrowing HasAnnotatedNonCopyablePointerArray) {
+  takeCopyable(f) // expected-error {{global function 'takeCopyable' requires that 'HasAnnotatedNonCopyableField' conform to 'Copyable'}}
+  takeCopyable(a) // expected-error {{global function 'takeCopyable' requires that 'HasAnnotatedNonCopyableArray' conform to 'Copyable'}}
+  takeCopyable(m) // expected-error {{global function 'takeCopyable' requires that 'HasAnnotatedNonCopyableMultiDimArray' conform to 'Copyable'}}
+  takeCopyable(t) // expected-error {{global function 'takeCopyable' requires that 'HasAnnotatedNonCopyableArrayTypedef' conform to 'Copyable'}}
+
+  // An array of pointers to non-copyable types is still copyable
+  takeCopyable(p)
 }
 
 func defaultCopyConstructor(d: borrowing DefaultedCopyConstructor, d1: borrowing CopyableDefaultedCopyConstructor, d2: borrowing NonCopyableDefaultedCopyConstructor, d3: borrowing CopyableDerived, d4: borrowing NonCopyableDerived) {

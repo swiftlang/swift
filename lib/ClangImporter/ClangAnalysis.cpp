@@ -177,7 +177,7 @@ bool isDirectViewTypeImpl(const clang::Type *type, Evaluator &eval,
     // A base or field that is neither self-contained nor itself a direct view
     // can dangle, which disqualifies the enclosing record.
     auto canDangle = [&](clang::QualType t) {
-      const clang::Type *ty = t.getTypePtr();
+      const clang::Type *ty = getTransitiveElementOrValueType(t).getTypePtr();
       return !isSelfContainedForDirectView(ty, eval) &&
              !isDirectViewTypeImpl(ty, eval, seen);
     };
@@ -2632,6 +2632,22 @@ ClangImporter::getRefCountedPtrBridgingCtor(NominalTypeDecl *smartPtr) {
   return Impl.validateRefCountedPtr(smartPtr).getToSmartPtr();
 }
 
+clang::QualType
+importer::getTransitiveElementOrValueType(clang::QualType type) {
+  while (true) {
+    if (auto *arrayTy = type->getAsArrayTypeUnsafe())
+      type = arrayTy->getElementType();
+    else if (auto *atomicTy = type->getAs<clang::AtomicType>())
+      type = atomicTy->getValueType();
+    else if (auto *complexTy = type->getAs<clang::ComplexType>())
+      type = complexTy->getElementType();
+    else if (auto *vectorTy = type->getAs<clang::VectorType>())
+      type = vectorTy->getElementType();
+    else
+      return type;
+  }
+}
+
 CxxSendability
 ClangTypeSendability::evaluate(Evaluator &evaluator,
                                CxxSendabilityDescriptor desc) const {
@@ -2672,18 +2688,9 @@ ClangTypeSendability::evaluate(Evaluator &evaluator,
                                       {"nonisolated", "nonisolated(unsafe)"}))
         continue;
 
-      // Look through sugared types.
-      auto type = field->getType();
-      while (true) {
-        if (auto *arrayTy = type->getAsArrayTypeUnsafe())
-          type = arrayTy->getElementType();
-        else if (auto *atomicTy = type->getAs<clang::AtomicType>())
-          type = atomicTy->getValueType();
-        else
-          break;
-      }
-
-      const clang::Type *ty = type.getCanonicalType().getTypePtr();
+      const clang::Type *ty = getTransitiveElementOrValueType(field->getType())
+                                  .getCanonicalType()
+                                  .getTypePtr();
       if (isa<clang::BuiltinType>(ty) || ty->isFunctionPointerType() ||
           ty->isFunctionReferenceType())
         continue;

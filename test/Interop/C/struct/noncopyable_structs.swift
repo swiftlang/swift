@@ -75,6 +75,9 @@ func bad2(_: borrowing BadDestroyNonCopyableType2) { }
 #if CPLUSPLUS
 // expected-cplusplus-warning@+1{{'ExtraDestroy' is deprecated: destroy operation 'extraDestroy' is not allowed on types with a non-trivial destructor}}
 func extra(_: borrowing ExtraDestroy) { }
+
+// expected-cplusplus-warning@+1{{'ArrayOfNonTrivial' is deprecated: destroy operation 'destroyArrayOfNonTrivial' is not allowed on types with a non-trivial destructor}}
+func arrayOfNonTrivial(_: borrowing ArrayOfNonTrivial) { }
 #endif
 
 // CHECK-SIL: sil shared @$sSo21NonCopyableWithDeinitVfD : $@convention(method) (@owned NonCopyableWithDeinit) -> () {

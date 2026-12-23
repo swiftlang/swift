@@ -52,6 +52,12 @@ struct HasPointerMember {
 };
 inline HasPointerMember makeHasPointerMember() { return {}; }
 
+// expected-note@+1 2 {{this type has unknown escapability: its member 'numbers' is a pointer or reference, and Swift cannot tell whether it owns what it points to}}
+struct HasAtomicPointerMember {
+  _Atomic(int *) numbers;
+};
+inline HasAtomicPointerMember makeHasAtomicPointerMember() { return {}; }
+
 // Annotating the argument settles it, and nothing here is unsafe.
 struct SWIFT_ESCAPABLE Annotated {
   virtual ~Annotated() {}
@@ -183,6 +189,13 @@ func nestedChain() {
 func pointerMember() {
   let h = makeHasPointerMember() // expected-warning {{expression uses unsafe constructs but is not marked with 'unsafe'}}
   // expected-note@-1 {{reference to global function 'makeHasPointerMember()' involves unsafe type}}
+  _ = h // expected-warning {{expression uses unsafe constructs but is not marked with 'unsafe'}}
+  // expected-note@-1 {{reference to let 'h' involves unsafe type}}
+}
+
+func atomicPointerMember() {
+  let h = makeHasAtomicPointerMember() // expected-warning {{expression uses unsafe constructs but is not marked with 'unsafe'}}
+  // expected-note@-1 {{reference to global function 'makeHasAtomicPointerMember()' involves unsafe type}}
   _ = h // expected-warning {{expression uses unsafe constructs but is not marked with 'unsafe'}}
   // expected-note@-1 {{reference to let 'h' involves unsafe type}}
 }

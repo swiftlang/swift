@@ -53,5 +53,16 @@ struct __attribute__((swift_attr("~Copyable"))) __attribute__((swift_attr("destr
 };
 
 void extraDestroy(ExtraDestroy);
+
+struct HasNonTrivialDestructor {
+  ~HasNonTrivialDestructor() { }
+};
+
+struct __attribute__((swift_attr("~Copyable"))) __attribute__((swift_attr("destroy:destroyArrayOfNonTrivial"))) ArrayOfNonTrivial {
+  HasNonTrivialDestructor elements[2];
+  ArrayOfNonTrivial(ArrayOfNonTrivial&&) = default;
+};
+
+void destroyArrayOfNonTrivial(ArrayOfNonTrivial);
 }
 #endif
