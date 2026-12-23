@@ -47,6 +47,7 @@
 #include "llvm/IR/Function.h"
 
 #include "GenDecl.h"
+#include "Field.h"
 #include "GenMeta.h"
 #include "GenRecord.h"
 #include "GenType.h"
@@ -59,6 +60,8 @@
 #include "ResilientTypeInfo.h"
 #include "Signature.h"
 #include "StructMetadataVisitor.h"
+
+#include <optional>
 
 #pragma clang diagnostic ignored "-Winconsistent-missing-override"
 
@@ -94,31 +97,30 @@ static clang::CXXDestructorDecl *getCXXDestructor(SILType type) {
 namespace {
   class StructFieldInfo : public RecordField<StructFieldInfo> {
   public:
-    StructFieldInfo(VarDecl *field, const TypeInfo &type)
-      : RecordField(type), Field(field) {}
+    StructFieldInfo(swift::irgen::Field field, const TypeInfo &type)
+        : RecordField(type), Field(field) {}
 
-    StructFieldInfo(VarDecl *field, const ElementLayout &layout,
+    StructFieldInfo(swift::irgen::Field field, const ElementLayout &layout,
                     unsigned explosionBegin, unsigned explosionEnd)
-        : RecordField(layout, explosionBegin, explosionEnd), Field(field),
-          HiddenFieldName("hidden_field") {}
+        : RecordField(layout, explosionBegin, explosionEnd), Field(field) {}
 
-    /// The field.
-    VarDecl * const Field;
-    StringRef HiddenFieldName;
+    swift::irgen::Field Field;
 
-    StringRef getFieldName() const {
-      if (!HiddenFieldName.empty())
-        return HiddenFieldName;
-      return Field->getName().str();
-    }
+    StringRef getFieldName() const { return Field.getName(); }
 
     SILType getType(IRGenModule &IGM, SILType T) const {
-      return T.getFieldType(Field, IGM.getSILModule(),
-                            IGM.getMaximalTypeExpansionContext());
+      return Field.getType(IGM, T, IGM.getMaximalTypeExpansionContext());
     }
 
-    Type getInterfaceTypeForSerialization() const {
-      return Field ? Field->getInterfaceType() : Type();
+    bool matches(VarDecl *field) const {
+      return Field.getKind() == swift::irgen::Field::Var &&
+             Field.getVarDecl() == field;
+    }
+
+    VarDecl *getVarDeclOrNull() const {
+      if (Field.getKind() != swift::irgen::Field::Var)
+        return nullptr;
+      return Field.getVarDecl();
     }
   };
 
@@ -153,9 +155,9 @@ namespace {
       return {};
     }
 
-    Type getInterfaceTypeForSerialization() const {
-      return Field ? Field->getInterfaceType() : Type();
-    }
+    bool matches(VarDecl *field) const { return Field == field; }
+
+    VarDecl *getVarDeclOrNull() const { return Field; }
   };
 
   /// A common base class for structs.
@@ -197,7 +199,7 @@ namespace {
 
       // FIXME: cache the physical field index in the VarDecl.
       for (auto &fieldInfo : asImpl().getFields()) {
-        if (fieldInfo.Field == field)
+        if (fieldInfo.matches(field))
           return fieldInfo;
       }
       llvm_unreachable("field not in struct?");
@@ -223,17 +225,7 @@ namespace {
     /// single field.
     Address projectFieldAddress(IRGenFunction &IGF, Address addr, SILType T,
                                 const FieldInfoType &field) const {
-      // We can't access field.Field with deserialized TypeInfo.
-      assertNotDeserialized("StructTypeInfoBase::projectFieldAddress");
-      return asImpl().projectFieldAddress(IGF, addr, T, field.Field);
-    }
-
-    /// Given the address of a struct value, project out the address of a
-    /// single field.
-    Address projectFieldAddress(IRGenFunction &IGF, Address addr, SILType T,
-                                VarDecl *field) const {
-      auto &fieldInfo = getFieldInfo(field);
-      if (fieldInfo.isEmpty()) {
+      if (field.isEmpty()) {
         // For fields with empty types, we could return undef.
         // But if this is a struct_element_addr which is a result of an optimized
         // `MemoryLayout<S>.offset(of: \.field)` we cannot return undef. We have
@@ -243,7 +235,14 @@ namespace {
       }
 
       auto offsets = asImpl().getNonFixedOffsets(IGF, T);
-      return fieldInfo.projectAddress(IGF, addr, offsets);
+      return field.projectAddress(IGF, addr, offsets);
+    }
+
+    /// Given the address of a struct value, project out the address of a
+    /// single field.
+    Address projectFieldAddress(IRGenFunction &IGF, Address addr, SILType T,
+                                VarDecl *field) const {
+      return projectFieldAddress(IGF, addr, T, getFieldInfo(field));
     }
 
     /// Return the constant offset of a field as a Int32Ty, or nullptr if the
@@ -403,9 +402,12 @@ namespace {
             }
           };
 
-          // We can't access field.Field without AST backed TypeInfo
+          auto *fieldDecl = field.getVarDeclOrNull();
+          if (!fieldDecl)
+            continue;
+
           assertNotDeserialized("StructTypeInfoBase::verify");
-          FindOffsetOfFieldOffsetVector scanner(IGF.IGM, field.Field);
+          FindOffsetOfFieldOffsetVector scanner(IGF.IGM, fieldDecl);
           scanner.layout();
 
           if (scanner.FieldOffset == Size::invalid()
@@ -1564,7 +1566,7 @@ namespace {
   };
 
   class StructTypeBuilder :
-    public RecordTypeBuilder<StructTypeBuilder, StructFieldInfo, VarDecl*> {
+    public RecordTypeBuilder<StructTypeBuilder, StructFieldInfo, Field> {
 
     llvm::StructType *StructTy;
     CanType TheStruct;
@@ -1622,17 +1624,15 @@ namespace {
                                             structAccessible);
     }
 
-    StructFieldInfo getFieldInfo(unsigned index,
-                                 VarDecl *field, const TypeInfo &fieldTI) {
+    StructFieldInfo getFieldInfo(unsigned index, Field field,
+                                 const TypeInfo &fieldTI) {
       return StructFieldInfo(field, fieldTI);
     }
 
-    SILType getType(VarDecl *field) {
-      assert(field->getDeclContext() == TheStruct->getAnyNominal());
+    SILType getType(Field field) {
       auto silType = SILType::getPrimitiveAddressType(TheStruct);
-      return silType.getFieldType(
-          field, IGM.getSILModule(),
-          IGM.getMaximalTypeExpansionContext());
+      return field.getType(IGM, silType,
+                           IGM.getMaximalTypeExpansionContext());
     }
 
     StructLayout performLayout(ArrayRef<const TypeInfo *> fieldTypes) {
@@ -2083,10 +2083,6 @@ namespace {
   createRecordFieldTypeInfoFromSerializableRepresentation(
       IRGenModule &IGM,
       const SerializableRecordFieldRepresentation &field) {
-    if (field.type) {
-      auto loweredType = IGM.getLoweredType(field.type->getCanonicalType());
-      return IGM.getTypeInfo(loweredType);
-    }
     if (!field.typeInfo)
       llvm::report_fatal_error(
           "serialized record field has no TypeInfo representation");
@@ -2094,18 +2090,18 @@ namespace {
         createTypeInfoFromSerializableRepresentation(IGM, *field.typeInfo));
   }
 
-  template <typename FieldInfo>
+  template <typename FieldInfo, typename FieldArg>
   static void createRecordFieldsFromSerializableRepresentation(
       IRGenModule &IGM,
       const SerializableLoadableRecordTypeInfoRepresentation &representation,
-      SmallVectorImpl<FieldInfo> &fields) {
+      FieldArg fieldArg, SmallVectorImpl<FieldInfo> &fields) {
     fields.reserve(representation.fields.size());
     for (const auto &field : representation.fields) {
       const auto &fieldTypeInfo =
           createRecordFieldTypeInfoFromSerializableRepresentation(IGM, field);
       auto layout = ElementLayout::getFromSerializedStorage(
           fieldTypeInfo, field.layout);
-      fields.emplace_back(nullptr, layout, field.storage.Begin,
+      fields.emplace_back(fieldArg, layout, field.storage.Begin,
                           field.storage.End);
     }
   }
@@ -2117,8 +2113,9 @@ swift::irgen::createLoadableStructTypeInfoFromSerializableRepresentation(
     IRGenModule &IGM,
     const SerializableLoadableStructTypeInfoRepresentation &representation) {
   SmallVector<StructFieldInfo, 8> fields;
+  // TODO: Supply the child type when the serialized format carries it.
   createRecordFieldsFromSerializableRepresentation(IGM, representation,
-                                                   fields);
+                                                   Field(Type()), fields);
   return std::unique_ptr<TypeInfo>(
       LoadableStructTypeInfo::create(fields, IGM, representation));
 }
@@ -2130,7 +2127,7 @@ swift::irgen::createLoadableClangRecordTypeInfoFromSerializableRepresentation(
         &representation) {
   SmallVector<ClangFieldInfo, 8> fields;
   createRecordFieldsFromSerializableRepresentation(IGM, representation,
-                                                   fields);
+                                                   nullptr, fields);
   return std::unique_ptr<TypeInfo>(
       LoadableClangRecordTypeInfo::create(fields, IGM, representation));
 }
@@ -2200,9 +2197,8 @@ const TypeInfo *TypeConverter::convertStructType(TypeBase *key, CanType type,
   }
 
   // Collect all the fields from the type.
-  SmallVector<VarDecl*, 8> fields;
-  for (VarDecl *VD : D->getStoredProperties())
-    fields.push_back(VD);
+  SmallVector<Field, 8> fields;
+  forEachField(IGM, D, [&](Field field) { fields.push_back(field); });
 
   // Build the type.
   StructTypeBuilder builder(IGM, ty, type);

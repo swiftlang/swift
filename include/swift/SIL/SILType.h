@@ -632,6 +632,15 @@ public:
   SILType getFieldType(VarDecl *field, Lowering::TypeConverter &TC,
                        TypeExpansionContext context) const;
 
+  SILType getFieldType(MissingMemberDecl *field,
+                       Lowering::TypeConverter &TC,
+                       TypeExpansionContext context) const;
+
+  /// Lower a declaration-less field type already resolved in the enclosing
+  /// generic context, applying the requested expansion and base value category.
+  SILType getFieldType(Type fieldType, Lowering::TypeConverter &TC,
+                       TypeExpansionContext context) const;
+
   SILType getFieldType(VarDecl *field, SILModule &M,
                        TypeExpansionContext context) const;
 

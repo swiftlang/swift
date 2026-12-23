@@ -4285,7 +4285,8 @@ static void emitFieldOffsetGlobals(IRGenModule &IGM,
 
     // We should never be in this case when emitting a type.
     case Field::MissingMember:
-      llvm_unreachable("unexpected missing member when emitting type");
+    case Field::HiddenMember:
+      llvm_unreachable("field has no declaration for offset global");
 
     // We don't need to emit an offset global for the default-actor
     // storage, which is never accessed directly.

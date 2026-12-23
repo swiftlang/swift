@@ -19,9 +19,14 @@
 #define SWIFT_IRGEN_FIELD_H
 
 #include "swift/AST/Decl.h"
+#include "swift/AST/Type.h"
+#include "llvm/Support/ErrorHandling.h"
+
+#include <cstdint>
 
 namespace swift {
 class SILType;
+class TypeExpansionContext;
 
 namespace irgen {
 class IRGenModule;
@@ -41,50 +46,55 @@ unsigned getNumFields(const NominalTypeDecl *type);
 
 struct Field {
 public:
-  enum Kind: uintptr_t {
+  enum Kind : uint8_t {
     Var,
     MissingMember,
     DefaultActorStorage,
     NonDefaultDistributedActorStorage,
-    FirstArtificial = DefaultActorStorage
+    HiddenMember,
   };
-  enum : uintptr_t { KindMask = 0x3 };
+
 private:
-  uintptr_t declOrKind;
+  Kind kind;
+  union {
+    VarDecl *var;
+    MissingMemberDecl *missingMember;
+    Type memberType;
+  };
+
 public:
-  Field(VarDecl *decl)
-      : declOrKind(reinterpret_cast<uintptr_t>(decl) | Var) {
+  Field(VarDecl *decl) : kind(Var), var(decl) { assert(decl); }
+  Field(MissingMemberDecl *decl) : kind(MissingMember), missingMember(decl) {
     assert(decl);
-    assert(getKind() == Var);
   }
-  Field(MissingMemberDecl *decl)
-      : declOrKind(reinterpret_cast<uintptr_t>(decl) | MissingMember) {
-    assert(decl);
-    assert(getKind() == MissingMember);
-  }
-  Field(Kind kind) : declOrKind(kind) {
-    assert(kind >= FirstArtificial);
+  Field(Kind kind) : kind(kind), var(nullptr) {
+    assert(kind == DefaultActorStorage ||
+           kind == NonDefaultDistributedActorStorage);
   }
 
-  Kind getKind() const {
-    return Kind(declOrKind & KindMask);
-  }
+  /// A declaration-less field type, resolved in the enclosing generic context
+  /// but not yet lowered. May be empty when restoring serialized TypeInfo.
+  explicit Field(Type type) : kind(HiddenMember), memberType(type) {}
+
+  Kind getKind() const { return kind; }
   VarDecl *getVarDecl() const {
-    assert(getKind() == Var);
-    return reinterpret_cast<VarDecl*>(declOrKind);
+    assert(kind == Var);
+    return var;
   }
   MissingMemberDecl *getMissingMemberDecl() const {
-    assert(getKind() == MissingMember);
-    return reinterpret_cast<MissingMemberDecl*>(declOrKind & ~KindMask);
+    assert(kind == MissingMember);
+    return missingMember;
   }
 
-  /// Is this a concrete field?  When we're emitting a type, all the
-  /// fields should be concrete; non-concrete fields occur only with
-  /// imported declarations.
-  bool isConcrete() const { return getKind() != MissingMember; }
+  /// Whether the field comes from a real declaration or actor storage.
+  bool isConcrete() const {
+    return kind != MissingMember && kind != HiddenMember;
+  }
 
-  /// Return the type of this concrete field.
+  /// Return the lowered type of this field.
   SILType getType(IRGenModule &IGM, SILType baseType) const;
+  SILType getType(IRGenModule &IGM, SILType baseType,
+                  TypeExpansionContext context) const;
 
   /// Return the interface type of this concrete field.
   Type getInterfaceType(IRGenModule &IGM) const;
@@ -92,8 +102,26 @@ public:
   /// Return the nam eof this concrete field.
   llvm::StringRef getName() const;
 
-  bool operator==(Field other) const { return declOrKind == other.declOrKind; }
-  bool operator!=(Field other) const { return declOrKind != other.declOrKind; }
+  /// Return the declaration context of a non-artificial field.
+  DeclContext *getDeclContext() const;
+
+  bool operator==(Field other) const {
+    if (kind != other.kind)
+      return false;
+    switch (kind) {
+    case Var:
+      return var == other.var;
+    case MissingMember:
+      return missingMember == other.missingMember;
+    case DefaultActorStorage:
+    case NonDefaultDistributedActorStorage:
+      return true;
+    case HiddenMember:
+      llvm_unreachable("cannot compare hidden fields without slot identity");
+    }
+    llvm_unreachable("bad field kind");
+  }
+  bool operator!=(Field other) const { return !(*this == other); }
 };
 
 // Don't export private C++ fields that were imported as private Swift fields.

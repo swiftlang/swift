@@ -1,4 +1,4 @@
-//===--- HiddenTypeLayout.cpp - Hidden type layout analysis ---------------===//
+//===--- HiddenTypeLayout.cpp - Abstract member layout analysis -----------===//
 //
 // This source file is part of the Swift.org open source project
 //
@@ -20,197 +20,116 @@
 
 using namespace swift;
 
-void swift::forEachRequiredHiddenTypeLayout(
-    const ModuleDecl *module, ArrayRef<const FileUnit *> files,
-    llvm::function_ref<void(const HiddenTypeLayoutRequirement &)> callback) {
-  // @_implementationOnly imported types and types imported via
-  // -internal-import-bridging-header are not allowed to participate
-  // in a module's API, but they can implicitly affect its ABI by
-  // defining storage in another type that is part of the module's API.
-  // Serialize hidden representations for types used to define storage on an
-  // ABI-accessible struct or enum, or a public class.
+static bool referencesHiddenType(Type type, const DeclContext *useDC,
+                                 const ModuleDecl *module) {
+  auto isHiddenReference = [&](Type component) {
+    if (component->is<HiddenType>())
+      return true;
 
-  // Clients need complete layout information for ABI-accessible value types in
-  // order to copy them correctly. Public classes also need complete layout
-  // information so clients can use direct field access. ABI-accessible classes
-  // that are not public are intentionally excluded.
+    const TypeDecl *decl;
+    if (auto *alias = dyn_cast<TypeAliasType>(component.getPointer()))
+      decl = alias->getDecl();
+    else
+      decl = component->getAnyNominal();
+    if (!decl)
+      return false;
 
-  llvm::SmallPtrSet<const TypeBase *, 16> visitedTypes;
+    if (module->isImportedImplementationOnly(decl->getModuleContext(),
+                                             /*assumeImported=*/false))
+      return true;
 
-  auto reportHiddenType = [&](const Decl *layoutDecl, Type hiddenType,
-                              HiddenTypeLayoutOrigin origin,
-                              NominalTypeDecl *abiExposedType,
-                              ValueDecl *layoutAffectingStorage) {
-    assert(abiExposedType && layoutAffectingStorage);
-    callback({layoutDecl, hiddenType, origin, abiExposedType,
-              layoutAffectingStorage});
+    if (!decl->hasClangNode())
+      return false;
+    auto import = decl->getImportAccessFrom(useDC);
+    return import && import->accessLevel < AccessLevel::Public &&
+           import->module.importedModule->isClangBridgingHeaderImportModule();
   };
 
-  auto isInternalBridgingHeaderImportedType =
-      [&](NominalTypeDecl *nominal, DeclContext *useDC) {
-        auto importSource = nominal->getImportAccessFrom(useDC);
-        assert(importSource &&
-               "imported type should have import access information");
-        if (importSource->accessLevel >= swift::AccessLevel::Public)
-          return false;
+  // Check both alias references and their underlying types. This walks the
+  // type expression, not the stored members of its nominal declarations.
+  // TODO: Account for hidden dependencies carried only by conformances.
+  return type.findIf(isHiddenReference) ||
+         Type(type->getCanonicalType()).findIf(isHiddenReference);
+}
 
-        auto *importedModule = importSource->module.importedModule;
-        assert(importedModule &&
-               "import access should reference an imported module");
-        return importedModule->isClangBridgingHeaderImportModule();
-      };
+void swift::forEachRequiredAbstractMemberTypeLayout(
+    ModuleDecl *module, ArrayRef<const FileUnit *> files,
+    llvm::function_ref<void(
+        const AbstractMemberTypeLayoutRequirement &)> callback) {
+  llvm::SmallPtrSet<const TypeBase *, 16> visitedTypes;
+  llvm::SmallPtrSet<VarDecl *, 16> scheduledProperties;
 
-  // Traverse a type that contributes to an ABI-accessible layout. If it is
-  // hidden from clients, schedule it to receive a hidden representation.
-  // Otherwise, recurse into non-resilient structs and enums, or the public
-  // class root, looking for hidden component types.
-  std::function<void(Type, DeclContext *, NominalTypeDecl *, ValueDecl *)>
-      processTypeForHiddenLayouts =
-          [&](Type type, DeclContext *useDC,
-              NominalTypeDecl *abiExposedType,
-              ValueDecl *layoutAffectingStorage) {
-        if (auto *hiddenType = type->getAs<HiddenType>()) {
-          if (auto *layoutInfo = hiddenType->getLayoutInfoDecl())
-            reportHiddenType(layoutInfo, type,
-                             HiddenTypeLayoutOrigin::RecoveredHiddenType,
-                             abiExposedType, layoutAffectingStorage);
+  std::function<void(Type, NominalTypeDecl *)> visitLayout =
+      [&](Type type, NominalTypeDecl *root) {
+        if (!visitedTypes.insert(type->getCanonicalType().getPointer()).second)
+          return;
+
+        if (auto *tuple = type->getAs<TupleType>()) {
+          for (auto element : tuple->getElements())
+            visitLayout(element.getType(), root);
           return;
         }
 
-        if (auto *tupleType = type->getAs<TupleType>()) {
-          for (auto elt : tupleType->getElements())
-            processTypeForHiddenLayouts(elt.getType(), useDC, abiExposedType,
-                                        layoutAffectingStorage);
+        auto *nominal = type->getAnyNominal();
+        if (!isa_and_nonnull<StructDecl, EnumDecl>(nominal))
           return;
-        }
-
-        NominalTypeDecl *nominal = type->getAnyNominal();
-        if (!nominal)
-          return;
-
-        // We schedule a hidden representation for types
-        // that contribute to ABI and will not be visible to clients
-        // for some reason.
-
-        // @_implementationOnly imported types will not be provided to clients
-        ModuleDecl *typeModule = nominal->getModuleContext();
-        if (module->isImportedImplementationOnly(typeModule,
-                                                 /*assumeImported=*/false)) {
-          reportHiddenType(nominal, type,
-                           HiddenTypeLayoutOrigin::ImplementationOnly,
-                           abiExposedType, layoutAffectingStorage);
-          return;
-        }
-
-        // Types from internally imported bridging headers will not be provided to clients
-        if (nominal->hasClangNode()) {
-          if (isInternalBridgingHeaderImportedType(nominal, useDC))
-            reportHiddenType(
-                nominal, type,
-                HiddenTypeLayoutOrigin::InternalBridgingHeader, abiExposedType,
-                layoutAffectingStorage);
-          return;
-        }
-
-        // We intentionally do not handle the other disallowed origin kinds that
-        // sema's exportability analysis diagnoses:
-
-        // SPIImported, SPILocal, SPIOnly:
-
-        // SPI is about restricting access to APIs at the access control level,
-        // but definitions of SPI declarations should still be accessible to the compiler,
-        // so we don't need hidden representations I believe.
-
-        // MissingImport:
-
-        // MissingImport is just for diagnostics, it doesn't indicate a declaration won't be
-        // visible to client compiles
-
-        // FragileCxxAPI:
-
-        // This is about non stable cxx abi being exposed in resilient contexts, not visibility
-        // to the compiler.
-
-        // NonPublicImport:
-
-        // For the time being, non public import doesn't control compiler visibility, just
-        // API visibility at the typechecking level. Eventually when @_implementationOnly is
-        // retired we will need to handle these.
-
-        // ImplementationOnlyMemoryLayout:
-
-        // This should go away when @_implementationOnly is retired and we will need to handle
-        // internal types separately
-
-        // No need to recurse into a reslient type, clients don't need to know its
-        // layout (by design) in order to manipulate it properly
-        if (typeModule != module &&
-            nominal->isResilient(const_cast<ModuleDecl *>(module),
-                                 swift::ResilienceExpansion::Minimal))
-          return;
-
-        auto canonicalType = type->getCanonicalType();
-        if (!visitedTypes.insert(canonicalType.getPointer()).second)
+        if (nominal->getModuleContext() != module &&
+            nominal->isResilient(module, ResilienceExpansion::Minimal))
           return;
 
         auto substitutions = type->getContextSubstitutionMap();
-        if (isa<StructDecl>(nominal) ||
-            (isa<ClassDecl>(nominal) && nominal == abiExposedType)) {
-          for (auto *prop : nominal->getStoredProperties()) {
-            auto storedType = prop->getInterfaceType().subst(substitutions);
-            auto *storage = prop->getModuleContext() == module
-                                ? prop
-                                : layoutAffectingStorage;
-            processTypeForHiddenLayouts(storedType, prop->getDeclContext(),
-                                        abiExposedType, storage);
-          }
-        } else if (auto *innerEnum = dyn_cast<EnumDecl>(nominal)) {
-          for (auto *elt : innerEnum->getAllElements()) {
-            if (elt->isIndirect() || innerEnum->isIndirect())
+        if (auto *structure = dyn_cast<StructDecl>(nominal)) {
+          for (auto *property : structure->getStoredProperties()) {
+            auto fieldType = property->getInterfaceType();
+            // The fallback is for the declaration as serialized, not one
+            // specialization. Substitutions guide the layout walk below.
+            if (referencesHiddenType(fieldType, property->getDeclContext(),
+                                     module)) {
+              if (property->getModuleContext() == module &&
+                  !property->isExposedToClients() &&
+                  scheduledProperties.insert(property).second)
+                callback({root, property});
               continue;
-            if (auto payloadType = elt->getPayloadInterfaceType()) {
-              auto *storage = elt->getModuleContext() == module
-                                  ? elt
-                                  : layoutAffectingStorage;
-              processTypeForHiddenLayouts(payloadType.subst(substitutions),
-                                          elt->getDeclContext(), abiExposedType,
-                                          storage);
             }
+            visitLayout(fieldType.subst(substitutions), root);
           }
+          return;
+        }
+
+        // Follow inline payload storage to find structs, but do not attach a
+        // fallback to enum cases. Indirect cases store a box, not the payload.
+        auto *enumeration = cast<EnumDecl>(nominal);
+        if (enumeration->isIndirect())
+          return;
+        for (auto *element : enumeration->getAllElements()) {
+          if (element->isIndirect())
+            continue;
+          if (auto payload = element->getPayloadInterfaceType())
+            if (!referencesHiddenType(payload, element->getDeclContext(),
+                                      module))
+              visitLayout(payload.subst(substitutions), root);
         }
       };
 
-  std::function<void(Decl *)> processABIAccessibleDecls = [&](Decl *decl) {
-    if (auto *nominal = dyn_cast<NominalTypeDecl>(decl)) {
-      auto abiAccess = nominal->getFormalAccessScope(
+  std::function<void(Decl *)> processDecl = [&](Decl *decl) {
+    if (isa<StructDecl, EnumDecl>(decl)) {
+      auto *nominal = cast<NominalTypeDecl>(decl);
+      auto access = nominal->getFormalAccessScope(
           /*useDC=*/nullptr, /*treatUsableFromInlineAsPublic=*/true);
-      bool isABIAccessibleValueType =
-          (abiAccess.isPublic() || abiAccess.isPackage()) &&
-          isa<StructDecl, EnumDecl>(nominal);
-      bool isPublicClass =
-          isa<ClassDecl>(nominal) &&
-          nominal
-              ->getFormalAccessScope(
-                  /*useDC=*/nullptr, /*treatUsableFromInlineAsPublic=*/false)
-              .isPublic();
-      if (isABIAccessibleValueType || isPublicClass) {
-        processTypeForHiddenLayouts(
-            nominal->getDeclaredInterfaceType(), nominal, nominal,
-            /*layoutAffectingStorage=*/nullptr);
-      }
+      if (access.isPublicOrPackage())
+        visitLayout(nominal->getDeclaredInterfaceType(), nominal);
     }
 
     if (auto *iterable = dyn_cast<IterableDeclContext>(decl)) {
       for (auto *member : iterable->getAllMembers())
-        processABIAccessibleDecls(member);
+        processDecl(member);
     }
   };
 
-  for (auto *nextFile : files) {
+  for (auto *file : files) {
     SmallVector<Decl *, 32> fileDecls;
-    nextFile->getTopLevelDeclsWithAuxiliaryDecls(fileDecls);
-
+    file->getTopLevelDeclsWithAuxiliaryDecls(fileDecls);
     for (auto *decl : fileDecls)
-      processABIAccessibleDecls(decl);
+      processDecl(decl);
   }
 }

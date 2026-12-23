@@ -270,6 +270,8 @@ private:
     case Field::NonDefaultDistributedActorStorage:
       asImpl().addNonDefaultDistributedActorStorageFieldOffset();
       return;
+    case Field::HiddenMember:
+      llvm_unreachable("lowered field has no class metadata entry");
     }
   }
 };

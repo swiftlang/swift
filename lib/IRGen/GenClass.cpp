@@ -2825,6 +2825,9 @@ namespace {
           case Field::Kind::MissingMember:
             os << "missing_member";
             break;
+          case Field::Kind::HiddenMember:
+            os << "hidden_member";
+            break;
           case Field::Kind::DefaultActorStorage:
             os << "default_actor_storage";
             break;
