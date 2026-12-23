@@ -1791,7 +1791,11 @@ Type ConstraintSystem::getMemberReferenceTypeFromOpenedType(
   // opened archetype, so the type of the member reference must be abstracted
   // away (upcast) from context-specific types like `Self` in covariant
   // position.
-  if (isExistentialMemberAccessWithExplicitBaseExpression(
+  //
+  // Members of a protocol metatype extension have no 'Self' to erase; any
+  // type variables come from the member's own generic parameters.
+  if (!value->getDeclContext()->isMetatypeExtension() &&
+      isExistentialMemberAccessWithExplicitBaseExpression(
           baseObjTy, value, locator, isDynamicLookup) &&
       // If there are no type variables, there were no references to 'Self'.
       type->hasTypeVariable()) {
