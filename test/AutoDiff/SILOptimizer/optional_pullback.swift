@@ -8,8 +8,9 @@ import _Differentiation
 //
 // CHECK: bb0(%[[RET_TAN:.+]] : $*τ_0_0.TangentVector, %[[OPT_TAN:.+]] : $*Optional<τ_0_0>.TangentVector):
 
+// CHECK: %[[X_ADJ:[0-9]+]] = alloc_stack $τ_0_0.TangentVector, let, name "derivative of 'x'
 // CHECK: %[[ZERO1:.+]] = witness_method $τ_0_0.TangentVector, #AdditiveArithmetic.zero!getter
-// CHECK: apply %[[ZERO1]]<τ_0_0.TangentVector>(%[[RET_TAN]], %{{.*}})
+// CHECK: apply %[[ZERO1]]<τ_0_0.TangentVector>(%[[X_ADJ]], %{{.*}})
 // CHECK: %[[ADJ_IN_BB:.+]] = alloc_stack $τ_0_0.TangentVector
 //
 // CHECK: %[[TAN_VAL:.+]] = struct_element_addr %[[OPT_TAN]] : $*Optional<τ_0_0>.TangentVector, #Optional.TangentVector.value
@@ -19,8 +20,9 @@ import _Differentiation
 // CHECK: apply %[[PLUS_EQUAL]]<τ_0_0.TangentVector>(%[[ADJ_IN_BB]], %[[TAN_DATA]], %{{.*}})
 
 // CHECK: %[[PLUS_EQUAL:.+]] = witness_method $τ_0_0.TangentVector, #AdditiveArithmetic."+="
-// CHECK: apply %[[PLUS_EQUAL]]<τ_0_0.TangentVector>(%[[RET_TAN]], %[[ADJ_IN_BB]], %{{.*}})
+// CHECK: apply %[[PLUS_EQUAL]]<τ_0_0.TangentVector>(%[[X_ADJ]], %[[ADJ_IN_BB]], %{{.*}})
 // CHECK: destroy_addr %[[ADJ_IN_BB]] : $*τ_0_0.TangentVector
+// CHECK: copy_addr [take] %[[X_ADJ]] to [init] %[[RET_TAN]] : $*τ_0_0.TangentVector
 
 @differentiable(reverse)
 func givesWrongTangentVector<Element>(x: Element) -> Element? where Element: Differentiable {
