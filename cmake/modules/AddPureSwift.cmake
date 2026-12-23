@@ -21,32 +21,6 @@ function(force_add_dependencies TARGET)
   endforeach()
 endfunction()
 
-# Workaround for swift-syntax targets being rebuilt on every build.
-#
-# With CMP0157 OLD, the object files and the swiftmodule are outputs of the
-# single build step which compiles and links a Swift target. The frontend
-# doesn't re-write such files if their content did not change. Their mtime is
-# then older than the inputs and ninja considers the target (and everything
-# which depends on it) as dirty on every build.
-# swift-syntax itself doesn't handle this anymore, because it assumes that
-# CMP0157 is NEW. Remove this once the Swift language is enabled with CMP0157
-# NEW in the top-level CMakeLists.txt.
-#
-# This macro must be called in the scope which adds swift-syntax with
-# FetchContent_MakeAvailable. Targets use the rule variables of the scope in
-# which they are defined.
-macro(_swift_syntax_workaround_stale_outputs)
-  if(NOT CMAKE_Swift_COMPILATION_MODE_DEFAULT)
-    # Always write the object files.
-    string(APPEND CMAKE_Swift_FLAGS " -Xfrontend -disable-incremental-llvm-codegen")
-    # Touch the swiftmodule.
-    list(APPEND CMAKE_Swift_CREATE_SHARED_LIBRARY
-      "\"${CMAKE_COMMAND}\" -E touch_nocreate <SWIFT_MODULE>")
-    list(APPEND CMAKE_Swift_CREATE_STATIC_LIBRARY
-      "\"${CMAKE_COMMAND}\" -E touch_nocreate <SWIFT_MODULE>")
-  endif()
-endmacro()
-
 function(force_target_link_libraries TARGET)
   target_link_libraries(${TARGET} ${ARGN})
 
@@ -128,21 +102,26 @@ function(_add_host_swift_compile_options name)
   # Note: This is safe at the moment because the 5.6 compat library only
   #       contains concurrency runtime fixes, and the compiler frontend does not
   #       use concurrency at the moment.
-  target_compile_options(${name} PRIVATE
-    $<$<COMPILE_LANGUAGE:Swift>:-runtime-compatibility-version>
-    $<$<COMPILE_LANGUAGE:Swift>:none>)
-
-  target_compile_options(${name} PRIVATE $<$<COMPILE_LANGUAGE:Swift>:-target;${SWIFT_HOST_TRIPLE}>)
+  set(driver_options
+    -runtime-compatibility-version none
+    -target ${SWIFT_HOST_TRIPLE})
   if(BOOTSTRAPPING_MODE STREQUAL "CROSSCOMPILE")
     add_dependencies(${name} swift-stdlib-${SWIFT_SDK_${SWIFT_HOST_VARIANT_SDK}_LIB_SUBDIR}-${SWIFT_HOST_VARIANT_ARCH})
-    target_compile_options(${name} PRIVATE
-      $<$<COMPILE_LANGUAGE:Swift>:-sdk;${SWIFT_SDK_${SWIFT_HOST_VARIANT_SDK}_ARCH_${SWIFT_HOST_VARIANT_ARCH}_PATH};>
-      $<$<COMPILE_LANGUAGE:Swift>:-resource-dir;${SWIFTLIB_DIR};>)
+    list(APPEND driver_options
+      -sdk ${SWIFT_SDK_${SWIFT_HOST_VARIANT_SDK}_ARCH_${SWIFT_HOST_VARIANT_ARCH}_PATH}
+      -resource-dir ${SWIFTLIB_DIR})
     if(SWIFT_HOST_VARIANT_SDK STREQUAL "ANDROID" AND NOT "${SWIFT_ANDROID_NDK_PATH}" STREQUAL "")
       swift_android_tools_path(${SWIFT_HOST_VARIANT_ARCH} tools_path)
-      target_compile_options(${name} PRIVATE $<$<COMPILE_LANGUAGE:Swift>:-tools-directory;${tools_path};>)
+      list(APPEND driver_options -tools-directory ${tools_path})
     endif()
   endif()
+  # With CMP0157 NEW, Swift targets are linked in a separate step which doesn't
+  # receive the compile options. These options also affect linking, e.g. the
+  # architecture to link for or the compatibility libraries to link against.
+  target_compile_options(${name} PRIVATE
+    "$<$<COMPILE_LANGUAGE:Swift>:${driver_options}>")
+  target_link_options(${name} PRIVATE
+    "$<$<LINK_LANGUAGE:Swift>:${driver_options}>")
 
   target_compile_options(${name} PRIVATE
     $<$<COMPILE_LANGUAGE:Swift>:-color-diagnostics>
@@ -205,8 +184,8 @@ endfunction()
 function(_set_pure_swift_link_flags name relpath_to_lib_dir)
   if(SWIFT_HOST_VARIANT_SDK MATCHES "LINUX|ANDROID|OPENBSD|FREEBSD")
     # Don't add builder's stdlib RPATH automatically.
-    target_compile_options(${name} PRIVATE
-      $<$<COMPILE_LANGUAGE:Swift>:-no-toolchain-stdlib-rpath>
+    target_link_options(${name} PRIVATE
+      $<$<LINK_LANGUAGE:Swift>:-no-toolchain-stdlib-rpath>
     )
 
     set_property(TARGET ${name}
@@ -428,15 +407,6 @@ function(add_pure_swift_host_library name)
     # NOTE: workaround for CMake not setting up include flags.
     INTERFACE_INCLUDE_DIRECTORIES ${module_dir})
 
-  # Workaround to touch the library and its objects so that we don't
-  # continually rebuild (again, see corresponding change in swift-syntax).
-  add_custom_command(
-      TARGET ${name}
-      POST_BUILD
-      COMMAND "${CMAKE_COMMAND}" -E touch_nocreate $<TARGET_FILE:${name}> $<TARGET_OBJECTS:${name}> "${module_file}"
-      COMMAND_EXPAND_LISTS
-      COMMENT "Update mtime of library outputs workaround")
-
   # Downstream linking should include the swiftmodule in debug builds to allow lldb to
   # work correctly. Only do this on Darwin since neither gold (currently used by default
   # on Linux), nor the default Windows linker 'link' support '-add_ast_path'.
@@ -513,6 +483,10 @@ function(add_pure_swift_host_tool name)
 
   # Create the library.
   add_executable(${name} ${APSHT_SOURCES})
+  # With CMP0157 NEW, CMake passes -module-name for executables too and
+  # defaults it to the target name, which may not be a valid identifier.
+  string(MAKE_C_IDENTIFIER "${name}" module_name)
+  set_property(TARGET ${name} PROPERTY Swift_MODULE_NAME "${module_name}")
   _add_host_swift_compile_options(${name})
   _set_pure_swift_link_flags(${name} "../lib/")
   _set_pure_swift_package_options(${name} "${APSHT_PACKAGE_NAME}")
@@ -573,25 +547,6 @@ function(add_pure_swift_host_tool name)
     target_link_options(${name} PRIVATE
       "SHELL:-Xlinker --build-id=sha1")
   endif()
-
-  # Workaround to touch the library and its objects so that we don't
-  # continually rebuild (again, see corresponding change in swift-syntax).
-  add_custom_command(
-      TARGET ${name}
-      POST_BUILD
-      COMMAND "${CMAKE_COMMAND}" -E touch_nocreate $<TARGET_FILE:${name}> $<TARGET_OBJECTS:${name}>
-      COMMAND_EXPAND_LISTS
-      COMMENT "Update mtime of executable outputs workaround")
-
-  # Even worse hack - ${name}.swiftmodule is added as an output, even though
-  # this is an executable target. Just touch it all the time to avoid having
-  # to rebuild it every time.
-  add_custom_command(
-      TARGET ${name}
-      POST_BUILD
-      COMMAND "${CMAKE_COMMAND}" -E touch "${CMAKE_CURRENT_BINARY_DIR}/${name}.swiftmodule"
-      COMMAND_EXPAND_LISTS
-      COMMENT "Update mtime of executable outputs workaround")
 
   if(NOT APSHT_SWIFT_COMPONENT STREQUAL no_component)
     add_dependencies(${APSHT_SWIFT_COMPONENT} ${name})
