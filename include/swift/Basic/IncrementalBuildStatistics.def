@@ -37,6 +37,10 @@ INCREMENTAL_BUILD_COUNTER(Sema, NumSolverBytesAllocated)
 
 // Dependencies
 INCREMENTAL_BUILD_COUNTER(AST, NumReferencedTopLevelNames)
+INCREMENTAL_BUILD_COUNTER(AST, NumDepGraphProvidedDecls)
+INCREMENTAL_BUILD_COUNTER(AST, NumDepGraphFingerprintedDeclsWithSourceArc)
+INCREMENTAL_BUILD_COUNTER(AST, NumDepGraphNonExportedPrivateModuleDecls)
+INCREMENTAL_BUILD_COUNTER(AST, NumDepGraphNonExportedInternalModuleDecls)
 
 // SIL generation
 INCREMENTAL_BUILD_COUNTER(SILModule, NumSILGenFunctions)

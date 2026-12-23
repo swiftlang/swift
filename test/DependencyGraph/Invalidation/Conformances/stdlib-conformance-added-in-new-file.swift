@@ -1,9 +1,9 @@
 // Adding `extension Int: MyP {}` in a new file when `Int` already has an
 // extension in module `A` changes `pick(42)` from `pick(_: Any)` to
-// `pick<T: MyP>`. Because `nominal(Si)` already exists un-fingerprinted in
-// `A.swiftmodule`, cross-module invalidation relies on `Node 0` today (guarding
-// `Node 0` arc removal), while intra-module passes under `-emit-irgen` via
-// `nominal(Si)`.
+// `pick<T: MyP>`. Because `nominal(Si)` already exists in `A.swiftmodule` with
+// a fingerprint that does not update when `A` adds a conformance, cross-module
+// invalidation relies on `Node 0` today (guarding `Node 0` arc removal), while
+// intra-module passes under `-emit-irgen` via `nominal(Si)`.
 
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t
