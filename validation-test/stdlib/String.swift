@@ -1273,6 +1273,32 @@ StringTests.test("lowercased()") {
   expectEqual("\u{0069}\u{0307}", "\u{0049}\u{0307}".lowercased())
 }
 
+StringTests.test("lowercased()/Final_Sigma") {
+  expectEqual("της", "ΤΗΣ".lowercased())
+  expectEqual("σ", "Σ".lowercased())
+  expectEqual("σος", "ΣΟΣ".lowercased())
+  expectEqual("οσα", "ΟΣΑ".lowercased())
+  expectEqual("σς", "ΣΣ".lowercased())
+  expectEqual("aς!σ", "AΣ!Σ".lowercased())
+  expectEqual("οσ ςα", "οσ ςα".lowercased())
+
+  // Skip case-ignorable scalars on both sides, even when they are
+  // themselves cased, like U+0345 COMBINING GREEK YPOGEGRAMMENI.
+  expectEqual("\u{345}σ", "\u{345}Σ".lowercased())
+  expectEqual("α\u{301}'ς\u{345}", "Α\u{301}'Σ\u{345}".lowercased())
+  expectEqual("ασ\u{345}'α", "ΑΣ\u{345}'Α".lowercased())
+
+  // Only the substring's own scalars contribute to the context.
+  expectEqual("σ", "ΑΣ".dropFirst().lowercased())
+  expectEqual("ας", "ΑΣΑ".dropLast().lowercased())
+
+#if _runtime(_ObjC)
+  // A supplementary letter precedes sigma in an opaque UTF-16 string.
+  let opaque = NSSlowString(string: "\u{10400}Σ ΑΣΑ") as String
+  expectEqual("\u{10428}ς ασα", opaque.lowercased())
+#endif
+}
+
 StringTests.test("uppercased()") {
   // Use setlocale so toupper() is correct on ASCII.
   setlocale(LC_ALL, "C")
