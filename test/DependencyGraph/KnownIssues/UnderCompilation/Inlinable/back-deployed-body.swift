@@ -1,8 +1,7 @@
 // Editing a `@backDeployed` function's body changes the fallback body emitted
-// into callers targeting older OS versions, so callers must recompile. Today
-// `parseAbstractFunctionBody` skips the body (rdar://195094736).
+// into callers targeting older OS versions, so callers must recompile
+// (rdar://195094736).
 // REQUIRES: OS=macosx
-// XFAIL: *
 
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t

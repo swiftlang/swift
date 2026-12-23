@@ -1,8 +1,6 @@
 // Editing a `@_transparent` function's body changes the body mandatory-inlined
-// into cross-module callers even at `-Onone`, so `client-Use` must recompile.
-// Today `parseAbstractFunctionBody` skips the body and `client-Use` skips
+// into cross-module callers even at `-Onone`, so `client-Use` must recompile
 // (rdar://195094736).
-// XFAIL: *
 
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t

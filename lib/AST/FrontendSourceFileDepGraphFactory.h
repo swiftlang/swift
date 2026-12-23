@@ -53,6 +53,14 @@ public:
 private:
   void addAllDefinedDecls() override;
   void addAllUsedDecls() override {}
+
+  /// Also covers the bodies of members that a client can inline.
+  std::optional<Fingerprint>
+  getFingerprintOfContext(const IterableDeclContext *idc) override;
+
+  /// The body fingerprint of a function that a client can inline.
+  std::optional<Fingerprint>
+  getFingerprintOfValue(const ValueDecl *value) override;
 };
 
 } // namespace fine_grained_dependencies

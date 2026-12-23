@@ -98,8 +98,7 @@ void AbstractSourceFileDepGraphFactory::addExtensionFingerprints(
     if (ext->getDefaultAccessLevel() <= AccessLevel::FilePrivate)
       continue;
     if (const auto *nominal = ext->getExtendedNominal())
-      extensionFingerprints[nominal].push_back(
-          getFingerprintIncludingHeader(ext));
+      extensionFingerprints[nominal].push_back(getFingerprintOfContext(ext));
   }
 }
 
@@ -107,9 +106,13 @@ std::optional<Fingerprint>
 AbstractSourceFileDepGraphFactory::getFingerprintIfAny(NodeKind kind,
                                                        const Decl *d) {
   const auto *idc = dyn_cast<IterableDeclContext>(d);
-  if (!idc)
+  if (!idc) {
+    const auto *value = dyn_cast<ValueDecl>(d);
+    if (value && kind == NodeKind::topLevel)
+      return getFingerprintOfValue(value);
     return std::nullopt;
-  auto fingerprint = getFingerprintIncludingHeader(idc);
+  }
+  auto fingerprint = getFingerprintOfContext(idc);
   if (!fingerprint ||
       (kind != NodeKind::nominal && kind != NodeKind::potentialMember))
     return fingerprint;
