@@ -241,6 +241,22 @@ func canConvertToStoreBorrow(store: StoreInst,
     return false
   }
 
+  // All uses of the `alloc_stack` are replaced by the `store_borrow` (see `changeStoreToStoreBorrow`).
+  // Therefore all such uses must be dominated by the `store`. This is not the case, e.g. for an address
+  // projection (even if dead) which is located before the `store`.
+  // Only `debug_value`s are moved after the `store_borrow`, if necessary.
+  let domTree = context.dominatorTree
+  for use in allocStack.uses {
+    switch use.instruction {
+    case store, is DeallocStackInst, is DebugValueInst:
+      break
+    default:
+      if !store.dominates(use.instruction, domTree) {
+        return false
+      }
+    }
+  }
+
   var walker = AllocStackUsesWalker(initialStore: store, allowLoads: allowLoads, context)
   defer { walker.deinitialize() }
   if walker.walkDownUses(ofAddress: allocStack, path: UnusedWalkingPath()) == .abortWalk {
