@@ -1,5 +1,5 @@
 // {"extraArgs":["-enable-sil-opaque-values","-sil-verify-all"],"kind":"emit-sil","original":"0ac697a6","signature":"swift::SILInstruction::verifyOperandOwnership(swift::SILAddressConventions*) const","signatureNext":"SILVerifier::visitSILBasicBlock"}
-// RUN: not --crash %target-swift-frontend -emit-sil -enable-sil-opaque-values -sil-verify-all %s
+// RUN: not %target-swift-frontend -emit-sil -enable-sil-opaque-values -sil-verify-all %s
 protocol a {
 }
 protocol c {
