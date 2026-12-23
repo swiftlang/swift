@@ -3876,7 +3876,7 @@ StackProtectorMode IRGenModule::shouldEmitStackProtector(SILFunction *f) {
 llvm::Function *IRGenModule::getAddrOfSILFunction(
     SILFunction *f, ForDefinition_t forDefinition,
     bool isDynamicallyReplaceableImplementation,
-    bool shouldCallPreviousImplementation) {
+    bool shouldCallPreviousImplementation, bool forDebugInfo) {
   assert(forDefinition || !isDynamicallyReplaceableImplementation);
   assert(!forDefinition || !shouldCallPreviousImplementation);
 
@@ -3926,6 +3926,11 @@ llvm::Function *IRGenModule::getAddrOfSILFunction(
   if (fn && !cxxCtor) {
     if (forDefinition) {
       updateLinkageForDefinition(*this, fn, entity);
+    } else if (f->isDefinition() && !forDebugInfo &&
+               isLazilyEmittedFunction(*f, getSILModule())) {
+      // The declaration may have previously been created for debug info only,
+      // make sure it is in the queue.
+      IRGen.addLazyFunction(f);
     }
     return fn;
   }
@@ -4004,7 +4009,13 @@ llvm::Function *IRGenModule::getAddrOfSILFunction(
     }
 
   // Otherwise, if we have a lazy definition for it, be sure to queue that up.
+  // Debug info must not force an external lazily emitted function to be
+  // emitted in this module. Local functions are still emitted to avoid an
+  // LLVM verification failure.
   } else if (isDefinition && !forDefinition &&
+             !(forDebugInfo &&
+               (llvm::GlobalValue::isExternalLinkage(link.getLinkage()) ||
+                llvm::GlobalValue::isExternalWeakLinkage(link.getLinkage()))) &&
              isLazilyEmittedFunction(*f, getSILModule())) {
     IRGen.addLazyFunction(f);
   }

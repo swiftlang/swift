@@ -2095,7 +2095,8 @@ public:
   llvm::Function *
   getAddrOfSILFunction(SILFunction *f, ForDefinition_t forDefinition,
                        bool isDynamicallyReplaceableImplementation = false,
-                       bool shouldCallPreviousImplementation = false);
+                       bool shouldCallPreviousImplementation = false,
+                       bool forDebugInfo = false);
 
   llvm::Function *
   getAddrOfWitnessTableProfilingThunk(llvm::Function *witness,
