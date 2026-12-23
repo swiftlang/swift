@@ -1,0 +1,36 @@
+// RUN: %target-sil-opt -sil-verify-all=false -enable-sil-verify-all=false -emit-sorted-sil -verify-continue-on-failure -o /dev/null %s 2>&1 | %FileCheck '--implicit-check-not=Begin Error' %s
+
+// drop_deinit of a move-only type that is not a struct or enum must be a
+// verifier error, not a crash. See verifier_failures.sil for why
+// sil-verify-all is turned off.
+
+// REQUIRES: asserts
+
+sil_stage raw
+
+import Builtin
+import Swift
+
+struct NC: ~Copyable {}
+
+// CHECK-LABEL: Begin Error in function drop_deinit_tuple
+// CHECK:       SIL verification failed: drop_deinit only allowed for struct/enum types
+// CHECK-LABEL: End Error in function drop_deinit_tuple
+sil [ossa] @drop_deinit_tuple : $@convention(thin) (@owned (NC, Builtin.Int64)) -> () {
+bb0(%0 : @owned $(NC, Builtin.Int64)):
+  %1 = drop_deinit %0 : $(NC, Builtin.Int64)
+  destroy_value %1 : $(NC, Builtin.Int64)
+  %3 = tuple ()
+  return %3 : $()
+}
+
+// CHECK-LABEL: Begin Error in function drop_deinit_noncopyable_function
+// CHECK:       SIL verification failed: drop_deinit only allowed for struct/enum types
+// CHECK-LABEL: End Error in function drop_deinit_noncopyable_function
+sil [ossa] @drop_deinit_noncopyable_function : $@convention(thin) (@owned @callable(once) @callee_owned () -> ()) -> () {
+bb0(%0 : @owned $@callable(once) @callee_owned () -> ()):
+  %1 = drop_deinit %0 : $@callable(once) @callee_owned () -> ()
+  destroy_value %1 : $@callable(once) @callee_owned () -> ()
+  %3 = tuple ()
+  return %3 : $()
+}
