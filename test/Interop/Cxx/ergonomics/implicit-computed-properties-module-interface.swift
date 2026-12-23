@@ -245,10 +245,10 @@
 
 // CHECK:      struct MethodWithSameName {
 // CHECK-NEXT:    init()
-// CHECK-NOT:     var value: CInt
 // CHECK-NEXT:    mutating func value() -> CInt
 // CHECK-NEXT:    func getValue() -> CInt
 // CHECK-NEXT:    mutating func setValue(_ i: CInt)
+// CHECK-NEXT:    var value: CInt
 // CHECK-NEXT: }
 
 // CHECK:      struct PropertyWithSameName {
@@ -257,6 +257,7 @@
 // CHECK-NEXT:    var value: CInt
 // CHECK-NEXT:    func getValue() -> CInt
 // CHECK-NEXT:    mutating func setValue(_ i: CInt)
+// CHECK-NEXT:    var value: CInt
 // CHECK-NEXT: }
 
 // CHECK:      struct PrivatePropertyWithSameName {
@@ -264,6 +265,7 @@
 // CHECK-NEXT:    var value: CInt
 // CHECK-NEXT:    func getValue() -> CInt
 // CHECK-NEXT:    mutating func setValue(_ i: CInt)
+// CHECK-NEXT:    var value: CInt
 // CHECK-NEXT: }
 
 // CHECK:      struct SnakeCaseGetterSetter {
