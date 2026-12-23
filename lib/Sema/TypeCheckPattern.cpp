@@ -1100,7 +1100,7 @@ NullablePtr<Pattern> TypeChecker::trySimplifyExprPattern(ExprPattern *EP,
       return EnumElementPattern::createImplicit(
           patternTy, NLE->getLoc(), DeclNameLoc(NLE->getLoc()), NoneEnumElement,
           /*subPattern*/ nullptr, EP->getDeclContext());
-    } else {
+    } else if (!patternTy->hasError()) {
       // ...but for non-optional types it can never match! Diagnose it.
       ctx.Diags
           .diagnose(NLE->getLoc(), diag::value_type_comparison_with_nil_illegal,
