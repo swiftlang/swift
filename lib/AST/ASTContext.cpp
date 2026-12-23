@@ -3196,8 +3196,7 @@ bool ASTContext::canImportModuleImpl(
   // as *any* loader can find the queried module.
   auto lookupModule = [&]() -> bool {
     for (auto &importer : getImpl().ModuleLoaders) {
-      ModuleLoader::ModuleVersionInfo versionInfo;
-      if (!importer->canImportModule(ModuleName, loc, &versionInfo,
+      if (!importer->canImportModule(ModuleName, loc, /*versionInfo=*/nullptr,
                                      /*isTestableImport=*/false,
                                      isSourceCanImport))
         continue; // The loader can't find the module.
