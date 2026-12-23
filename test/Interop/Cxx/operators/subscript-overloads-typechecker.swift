@@ -62,8 +62,7 @@ var CharPtr = v[Overloaded.GetCharPtr()]
 var ConstCharPtr = v[Overloaded.GetConstCharPtr()]
 
 CharPtr = v[CharPtr]
-CharPtr = u[CharPtr] // expected-error {{cannot use mutating getter on immutable value}}
-                     // FIXME: ^ this should be allowed
+CharPtr = u[CharPtr]
 ConstCharPtr = v[ConstCharPtr]
 ConstCharPtr = u[ConstCharPtr]
 
@@ -99,11 +98,12 @@ u[getPtr] = uGetPtr // expected-error {{no exact matches in call to subscript}}
 
 let vGetRef: UnsafeMutablePointer<UInt32>? = v[getRef]
 // FIXME: ^why is this returning a mutable pointer?
-v[getRef] = vGetRef
+v[getRef] = vGetRef // expected-error {{cannot assign through subscript: subscript is get-only}}
 let uGetRef: UnsafeMutablePointer<UInt32>? = u[getRef] // expected-error {{cannot use mutating getter on immutable value: 'u' is a 'let' constant}}
                                                        // FIXME: ^this should complain about 'u' being a 'let' constant
-u[getRef] = uGetRef // expected-error {{failed to produce diagnostic for expression}}
-                    // FIXME: ^this should complain about 'u' being a 'let' constant
+u[getRef] = uGetRef // expected-error {{no exact matches in call to subscript}}
+                    // expected-error@-1 {{no 'uGetRef' candidates produce the expected contextual result type 'Num'}}
+                    // FIXME: ^this should complain about the subscript being get-only
 
 let vGetPtrRef: CUnsignedInt = v[getPtrRef]
 v[getPtrRef] = vGetPtrRef
