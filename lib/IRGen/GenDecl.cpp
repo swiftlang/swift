@@ -3895,6 +3895,29 @@ llvm::Function *IRGenModule::getAddrOfSILFunction(
   auto clangDecl = f->getClangDecl();
   auto cxxCtor = dyn_cast_or_null<clang::CXXConstructorDecl>(clangDecl);
 
+  // "GNU inline" semantics (accessible with the [[gnu_inline]] attribute)
+  // provide _both_ an inline implementation of the function and a non-inline
+  // one that should be accessible to the linker; these implementations can be
+  // different.
+  // C standard library functions have the particularity that many of them are
+  // also callable through a builtin, like __builtin_memcpy, which is expected
+  // to call the "real" memcpy. A GNU inline implementation of memcpy calling
+  // __builtin_memcpy is expected to route to the out-of-line implementation
+  // rather than recurse infinitely.
+  // This interaction means that specifically for C standard library functions,
+  // any GNU inline definition need to be renamed when translated to LLVM IR so
+  // that the front-end and middle-end can differentiate them.
+  // So, when calling a C standard library function with a __builtin_XYZ name,
+  // we need to check if there is a XYZ.inline function that we should be
+  // calling instead.
+  // This needs to happen here rather than below Module.getFunction, otherwise
+  // only the first call to the C stdlib function goes to the .inline
+  // implementation.
+  if (auto clangFn = dyn_cast_or_null<clang::FunctionDecl>(clangDecl)) {
+    if (auto *clone = getAddrOfClangInlineBuiltinClone(clangFn, forDefinition))
+      return clone;
+  }
+
   // Check whether we've created the function already. If the function is a C++
   // constructor, don't return the constructor here as a thunk might be needed
   // to call the constructor.
