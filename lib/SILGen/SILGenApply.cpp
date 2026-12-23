@@ -3305,7 +3305,7 @@ private:
     auto emissionKind = SGFAccessKind::BorrowedObjectRead;
     for (auto param : claimedParams) {
       assert(!param.isConsumedInCaller());
-      if (param.isIndirectInGuaranteed() && SGF.silConv.useLoweredAddresses()) {
+      if (param.isIndirectInGuaranteed() && SGF.silConv.isSILIndirect(param)) {
         emissionKind = SGFAccessKind::BorrowedAddressRead;
         break;
       }
@@ -4005,7 +4005,7 @@ static void emitBorrowedLValueRecursive(SILGenFunction &SGF,
 
   // Load if necessary.
   if (value.getType().isAddress()) {
-    if (!param.isIndirectInGuaranteed() || !SGF.silConv.useLoweredAddresses()) {
+    if (!param.isIndirectInGuaranteed() || !SGF.silConv.isSILIndirect(param)) {
       if (value.getType().isMoveOnly() && !param.isIndirectInGuaranteed()) {
         // We use a formal access load [copy] instead of a load_borrow here
         // since in the case where we have a second parameter that is consuming,
@@ -4040,7 +4040,7 @@ static void emitBorrowedLValueRecursive(SILGenFunction &SGF,
 
   // If we have an indirect_guaranteed argument, move this using store_borrow
   // into an alloc_stack.
-  if (SGF.silConv.useLoweredAddresses() &&
+  if (SGF.silConv.isSILIndirect(param) &&
       param.isIndirectInGuaranteed() && value.getType().isObject()) {
     SILValue alloca = SGF.emitTemporaryAllocation(loc, value.getType());
     value = SGF.emitFormalEvaluationManagedStoreBorrow(loc, value.getValue(),
@@ -4100,7 +4100,7 @@ static void emitConsumedLValueRecursive(SILGenFunction &SGF, SILLocation loc,
   // Load if necessary.
   if (value.getType().isAddress()) {
     if ((!param.isIndirectIn() && !param.isIndirectInCXX()) ||
-        !SGF.silConv.useLoweredAddresses()) {
+        !SGF.silConv.isSILIndirect(param)) {
       value = SGF.B.createFormalAccessLoadTake(loc, value);
 
       // If our value is a moveonlywrapped type, unwrap it using owned so that
