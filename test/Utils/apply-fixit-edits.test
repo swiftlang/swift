@@ -1,0 +1,8 @@
+# RUN: %empty-directory(%t)
+# RUN: not %{python} %utils/apply-fixit-edits.py %t > %t.out
+# RUN: echo "No remap files found" > %t.expected
+# RUN: %diff %t.expected %t.out
+
+# A remap file with no edits is still a valid input.
+# RUN: echo '[]' > %t/empty.remap
+# RUN: %{python} %utils/apply-fixit-edits.py %t
