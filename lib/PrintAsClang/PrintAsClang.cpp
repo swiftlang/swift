@@ -436,13 +436,6 @@ writeImports(raw_ostream &out, llvm::SmallPtrSetImpl<ImportModuleTy> &imports,
         return compareImportModulesByName(&left, &right, useCxxImport) < 0;
       });
 
-  auto isUnderlyingModule = [&M, bridgingHeader](ModuleDecl *import) -> bool {
-    if (bridgingHeader.empty())
-      return import != &M && import->getName() == M.getName();
-
-    return import->isClangBridgingHeaderImportModule();
-  };
-
   clang::FileSystemOptions fileSystemOptions;
   clang::FileManager fileManager{fileSystemOptions,
                                  M.getASTContext().SourceMgr.getFileSystem()};
@@ -498,7 +491,8 @@ writeImports(raw_ostream &out, llvm::SmallPtrSetImpl<ImportModuleTy> &imports,
 
   // Track printed names to handle overlay modules.
   llvm::SmallPtrSet<Identifier, 8> seenImports;
-  bool includeUnderlying = false;
+  bool includeUnderlyingModule = false;
+  bool includeBridgingHeader = false;
   StringRef importDirective =
       useCxxImport ? "#pragma clang module import" : "@import";
   StringRef importDirectiveLineEnd = useCxxImport ? "\n" : ";\n";
@@ -512,9 +506,16 @@ writeImports(raw_ostream &out, llvm::SmallPtrSetImpl<ImportModuleTy> &imports,
           textualIncludes.push_back(it->getValue());
         continue;
       }
+      if (!bridgingHeader.empty() &&
+          swiftModule->isClangBridgingHeaderImportModule()) {
+        includeBridgingHeader = true;
+        continue;
+      }
+
       auto Name = swiftModule->getName();
-      if (isUnderlyingModule(swiftModule)) {
-        includeUnderlying = true;
+      if (swiftModule != &M && Name == M.getName()) {
+        // The generated header may itself be part of this Clang module.
+        includeUnderlyingModule = true;
         continue;
       }
       if (seenImports.insert(Name).second) {
@@ -563,63 +564,60 @@ writeImports(raw_ostream &out, llvm::SmallPtrSetImpl<ImportModuleTy> &imports,
     out << "#include <" << header << ">\n";
   }
 
-  if (includeUnderlying) {
-    if (bridgingHeader.empty()) {
-      llvm::StringRef relativeToPath =
-          frontendOpts.GeneratedHeaderUnderlyingModuleIncludeBase;
-      if (relativeToPath.empty()) {
-        // Assume a framework-style umbrella header named after the module.
-        out << "#import <" << M.getName().str() << '/' << M.getName().str()
-            << ".h>\n\n";
-      } else {
-        const clang::Module *underlyingClangModule =
-            M.findUnderlyingClangModule();
-
-        llvm::SmallString<128> basePath =
-            normalizePath(relativeToPath, fileSystem);
-        if (!basePath.ends_with("/"))
-          basePath.append("/");
-        llvm::SmallSet<llvm::SmallString<128>, 10> baseSearchDir;
-        baseSearchDir.insert(basePath);
-
-        llvm::SmallSet<llvm::SmallString<128>, 10> quotedIncludes;
-        if (underlyingClangModule) {
-          llvm::SmallSet<const clang::Module *, 10> visitedUnderlyingModules;
-          collectClangModuleHeaderIncludes(
-              underlyingClangModule, fileManager, quotedIncludes,
-              visitedUnderlyingModules, baseSearchDir,
-              cwd ? StringRef(*cwd) : StringRef());
-        }
-
-        if (quotedIncludes.empty()) {
-          M.getASTContext().Diags.diagnose(
-              SourceLoc(),
-              diag::clang_header_underlying_module_headers_not_found,
-              M.getName().str());
-        } else {
-          SmallVector<llvm::SmallString<128>, 4> sortedIncludes{
-              quotedIncludes.begin(), quotedIncludes.end()};
-          llvm::sort(sortedIncludes, [](const llvm::SmallString<128> &lhs,
-                                        const llvm::SmallString<128> &rhs) {
-            return lhs.str() < rhs.str();
-          });
-          for (const auto &header : sortedIncludes) {
-            out << "#import \"" << llvm::sys::path::convert_to_slash(header)
-                << "\"\n";
-          }
-          out << "\n";
-        }
-      }
+  if (includeUnderlyingModule) {
+    llvm::StringRef relativeToPath =
+        frontendOpts.GeneratedHeaderUnderlyingModuleIncludeBase;
+    if (relativeToPath.empty()) {
+      // Assume a framework-style umbrella header named after the module.
+      out << "#import <" << M.getName().str() << '/' << M.getName().str()
+          << ".h>\n\n";
     } else {
-      // Spell the path with forward slashes: clang rejects a quoted include
-      // containing backslashes under -Wnonportable-include-path-separator.
-      auto portableHeader = llvm::sys::path::convert_to_slash(bridgingHeader);
-      out << "#if defined(__OBJC__)\n";
-      out << "#import \"" << portableHeader << "\"\n";
-      out << "#else\n";
-      out << "#include \"" << portableHeader << "\"\n";
-      out << "#endif\n\n";
+      const clang::Module *underlyingClangModule = M.findUnderlyingClangModule();
+
+      llvm::SmallString<128> basePath = normalizePath(relativeToPath, fileSystem);
+      if (!basePath.ends_with("/"))
+        basePath.append("/");
+      llvm::SmallSet<llvm::SmallString<128>, 10> baseSearchDir;
+      baseSearchDir.insert(basePath);
+
+      llvm::SmallSet<llvm::SmallString<128>, 10> quotedIncludes;
+      if (underlyingClangModule) {
+        llvm::SmallSet<const clang::Module *, 10> visitedUnderlyingModules;
+        collectClangModuleHeaderIncludes(
+            underlyingClangModule, fileManager, quotedIncludes,
+            visitedUnderlyingModules, baseSearchDir,
+            cwd ? StringRef(*cwd) : StringRef());
+      }
+
+      if (quotedIncludes.empty()) {
+        M.getASTContext().Diags.diagnose(
+            SourceLoc(), diag::clang_header_underlying_module_headers_not_found,
+            M.getName().str());
+      } else {
+        SmallVector<llvm::SmallString<128>, 4> sortedIncludes{
+            quotedIncludes.begin(), quotedIncludes.end()};
+        llvm::sort(sortedIncludes, [](const llvm::SmallString<128> &lhs,
+                                      const llvm::SmallString<128> &rhs) {
+          return lhs.str() < rhs.str();
+        });
+        for (const auto &header : sortedIncludes) {
+          out << "#import \"" << llvm::sys::path::convert_to_slash(header)
+              << "\"\n";
+        }
+        out << "\n";
+      }
     }
+  }
+
+  if (includeBridgingHeader) {
+    // Spell the path with forward slashes: clang rejects a quoted include
+    // containing backslashes under -Wnonportable-include-path-separator.
+    auto portableHeader = llvm::sys::path::convert_to_slash(bridgingHeader);
+    out << "#if defined(__OBJC__)\n";
+    out << "#import \"" << portableHeader << "\"\n";
+    out << "#else\n";
+    out << "#include \"" << portableHeader << "\"\n";
+    out << "#endif\n\n";
   }
 }
 
