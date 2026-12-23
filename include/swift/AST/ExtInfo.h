@@ -657,8 +657,8 @@ class ASTExtInfoStorage {
   // and NumMaskBits must be updated, and they must match.
   //
   // clang-format off
-  //   |representation|noEscape|concurrent|async|throws|isolation|differentiability| SendingResult |inout_result|execution_semantics| coroutine |
-  //   |    0 .. 3    |    4   |    5     |  6  |   7  | 8 .. 10 |     11 .. 13    |         14    |     15     |      16 .. 17     |    18     |
+  //   |representation|noEscape|concurrent|async|throws|isolation|differentiability| SendingResult |inout_result|execution_semantics| coroutine | preconcurrency |
+  //   |    0 .. 3    |    4   |    5     |  6  |   7  | 8 .. 10 |     11 .. 13    |         14    |     15     |      16 .. 17     |    18     |       19       |
   // clang-format on
   //
   enum : unsigned {
@@ -676,7 +676,8 @@ class ASTExtInfoStorage {
     ExecutionSemanticsMaskOffset = 16,
     ExecutionSemanticsMask = 0x3 << ExecutionSemanticsMaskOffset,
     CoroutineMask = 1 << 18,
-    NumMaskBits = 19
+    PreconcurrencyMask = 1 << 19,
+    NumMaskBits = 20
   };
 
   static_assert(FunctionTypeIsolation::Mask == 0x7, "update mask manually");
@@ -790,6 +791,17 @@ public:
   }
 
   constexpr bool isCoroutine() const { return bits & CoroutineMask; }
+
+  /// Whether this function type carries a `@preconcurrency` compatibility
+  /// treatment. Unlike `@Sendable` or isolation, this bit never affects
+  /// calling convention, ABI, or mangling: it records that the declaration
+  /// this type was computed from predates concurrency, so that
+  /// ActorIsolationChecker and SILGen can interpret the retained
+  /// concurrency attributes leniently instead of requiring a stripped
+  /// adjusted type plus conversion nodes.
+  constexpr bool isPreconcurrency() const {
+    return bits & PreconcurrencyMask;
+  }
 
   constexpr DifferentiabilityKind getDifferentiabilityKind() const {
     return DifferentiabilityKind((bits & DifferentiabilityMask) >>
@@ -976,6 +988,11 @@ public:
   [[nodiscard]]
   Derived withCoroutine(bool coroutine = true) const {
     return withBits<CoroutineMask>(coroutine);
+  }
+
+  [[nodiscard]]
+  Derived withPreconcurrency(bool preconcurrency = true) const {
+    return withBits<PreconcurrencyMask>(preconcurrency);
   }
 
   [[nodiscard]]

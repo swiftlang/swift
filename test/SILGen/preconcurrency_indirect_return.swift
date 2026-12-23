@@ -6,6 +6,6 @@ func test() -> (any Sendable)? { nil }
 
 // CHECK-LABEL: sil {{.*}} @$s{{.*}}callWithPreconcurrency
 func callWithPreconcurrency() {
-	// CHECK: unchecked_addr_cast {{.*}} to $*Optional<any Sendable>
+	// CHECK: apply {{.*}} : $@convention(thin) () -> @out Optional<any Sendable>
 	let x = test()
 }

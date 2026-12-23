@@ -222,7 +222,7 @@ class alignas(1 << TypeAlignInBits) TypeBase
   }
 
 protected:
-  enum { NumAFTExtInfoBits = 19 };
+  enum { NumAFTExtInfoBits = 20 };
   enum { NumSILExtInfoBits = 17 };
 
   // clang-format off
@@ -1412,6 +1412,14 @@ public:
   /// Whether this type differs from \p other only in what
   /// `stripConcurrency(/*recurse*/ true, /*dropGlobalActor*/ true)` removes.
   bool differsOnlyInConcurrency(Type other);
+  /// Erase the `@preconcurrency` compatibility treatment
+  /// from all function-type ExtInfos.
+  ///
+  /// Unlike \c stripConcurrency, all other attributes (including `@Sendable`
+  /// and isolation) are preserved. Used to recognize when an adjusted
+  /// declaration-reference type differs from the original only by the
+  /// compatibility treatment, in which case no conversion is needed.
+  Type stripPreconcurrencyBit(bool recurse = true);
 
   /// Whether this is the AnyObject type.
   bool isAnyObject();
@@ -3947,6 +3955,10 @@ public:
   AnyFunctionType *
   withExecutionSemantics(std::optional<ExecutionSemantics> newValue) const;
 
+  /// Return the function type setting the `@preconcurrency` compatibility
+  /// treatment to \p newValue.
+  AnyFunctionType *withPreconcurrency(bool newValue) const;
+
   /// Return the function type without yields (and coroutine flag)
   AnyFunctionType *getWithoutYields() const;
 
@@ -4003,6 +4015,10 @@ public:
 
   /// Returns true if calling a value of this function type consumes the value.
   bool isCallConsuming() const { return hasCalledAtMostOnceSemantics(); }
+
+  /// Whether this function type carries the `@preconcurrency` compatibility
+  /// treatment. See \c ASTExtInfoBuilder::isPreconcurrency.
+  bool isPreconcurrency() const { return getExtInfo().isPreconcurrency(); }
 
   /// Returns a new function type exactly like this one but with the ExtInfo
   /// replaced.
