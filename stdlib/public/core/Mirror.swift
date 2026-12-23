@@ -729,6 +729,18 @@ extension String {
   }
 }
 
+#if hasFeature(Embedded)
+// Prefer init(describing:) for unlabeled references such as xs.map(String.init).
+extension String {
+  /// Creates a string using the given value's debug description.
+  @_disfavoredOverload
+  @inlinable
+  public init<Subject: CustomDebugStringConvertible>(reflecting subject: Subject) {
+    self = subject.debugDescription
+  }
+}
+#endif
+
 @_unavailableInEmbedded
 extension String {
   /// Creates a string with a detailed representation of the given value,
