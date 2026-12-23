@@ -513,6 +513,9 @@ func complexSequence() {
 
 func takesVoid(f: Void -> ()) {} // expected-cparser-error {{single argument function types require parentheses}} {{19-23=()}} expected-astgen-error {{single argument function types require parentheses}}{{19-19=(}}{{23-24=) }} expected-astgen-warning {{when calling this function in Swift 4 or later, you must pass a '()' tuple; did you mean for the input type to be '()'?}}
 
+// An expression recovers the same way, so the metatype is that of '() -> ()'.
+let voidToVoid: (() -> ()).Type = (Void -> ()).self // expected-error {{single argument function types require parentheses}} {{36-40=()}}
+
 func takesOneArg<T>(_: T.Type) {}
 func takesTwoArgs<T>(_: T.Type, _: Int) {}
 
