@@ -3147,24 +3147,6 @@ function Write-PList {
       -OutFile $Path
 }
 
-function Load-LitTestOverrides($Filename) {
-  function Select-LitTestOverrides($Prefix) {
-    $MatchingLines = Get-Content $Filename | Select-String -Pattern "`^${Prefix}.*$"
-    return $MatchingLines | ForEach-Object { ($_ -replace $Prefix,"").Trim() }
-  }
-
-  $TestsToXFail = Select-LitTestOverrides "xfail"
-  Write-Host "TestsToXFail=$TestsToXFail"
-  if ($TestsToXFail -and $TestsToXFail.Length -ne 0) {
-    $env:LIT_XFAIL = $TestsToXFail -join ";"
-  }
-  $TestsToSkip = Select-LitTestOverrides "skip"
-  Write-Host "TestsToSkip=$TestsToSkip"
-  if ($TestsToSkip -and $TestsToSkip.Length -gt 0) {
-    $env:LIT_FILTER_OUT = "($($TestsToSkip -join '|'))"
-  }
-}
-
 function Build-CDispatch([Hashtable] $Platform,
                          [Hashtable] $CCompiler,
                          [Hashtable] $CXXCompiler,
@@ -3709,9 +3691,6 @@ function Test-Compilers([Hashtable] $Platform, [string] $Variant, [switch] $Test
     if ($TestLLDB) { $LLDBTargets += @("check-lldb") }
     elseif ($TestLLDBSwift) { $LLDBTargets += @("check-lldb-swift") }
     if ($TestLLDB -or $TestLLDBSwift) {
-      # Override test filter for known issues in downstream LLDB
-      Load-LitTestOverrides ([IO.Path]::GetFullPath([IO.Path]::Combine($PSScriptRoot, "..", "..", "llvm-project", "lldb", "test", "windows-swift-llvm-lit-test-overrides.txt")))
-
       $CompilerCache = Get-ProjectBinaryCache $Platform Stage2Compilers
       $SwiftRTSubdir = "lib\swift\windows"
 

@@ -216,24 +216,6 @@ function Build-SPMProject {
   Write-Host ""
 }
 
-function Load-LitTestOverrides($Filename) {
-  function Select-LitTestOverrides($Prefix) {
-    $MatchingLines = Get-Content $Filename | Select-String -Pattern "`^${Prefix}.*$"
-    return $MatchingLines | ForEach-Object { ($_ -replace $Prefix,"").Trim() }
-  }
-
-  $TestsToXFail = Select-LitTestOverrides "xfail"
-  Write-Host "TestsToXFail=$TestsToXFail"
-  if ($TestsToXFail -and $TestsToXFail.Length -ne 0) {
-    $env:LIT_XFAIL = $TestsToXFail -join ";"
-  }
-  $TestsToSkip = Select-LitTestOverrides "skip"
-  Write-Host "TestsToSkip=$TestsToSkip"
-  if ($TestsToSkip -and $TestsToSkip.Length -gt 0) {
-    $env:LIT_FILTER_OUT = "($($TestsToSkip -join '|'))"
-  }
-}
-
 # Bind Windows toolchain executables to the Swift runtime they were linked
 # against, instead of whichever runtime DLLs happen to sit next to them.
 # In-process plugins inherit the EXE activation context and use the same
@@ -586,8 +568,6 @@ function Test-Compilers([Hashtable] $Platform, [string[]] $Suites, [switch] $Bui
             # The tests build C and C++ code, as when ninja runs them.
             Invoke-VsDevShell $BuildConfig $Platform
             if ($Suite -eq "lldb" -or $Suite -eq "lldb-swift") {
-              # Override test filter for known issues in downstream LLDB
-              Load-LitTestOverrides ([IO.Path]::Combine($SourceCache, "llvm-project", "lldb", "test", "windows-swift-llvm-lit-test-overrides.txt"))
               $env:SDKROOT = $SwiftSDK
               # These runs exclude tests, which lit fails to write traces for.
               Invoke-LitTarget $CompilerCache $CompilerTestSuites[$Suite].Target
