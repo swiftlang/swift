@@ -65,6 +65,9 @@ SILCoverageMap::MappedRegion::getLLVMRegion(unsigned int FileID) const {
   case MappedRegion::Kind::Skipped:
     return CounterMappingRegion::makeSkipped(FileID, StartLine, StartCol,
                                              EndLine, EndCol);
+  case MappedRegion::Kind::Branch:
+    return CounterMappingRegion::makeBranchRegion(
+        Counter, FalseCounter, FileID, StartLine, StartCol, EndLine, EndCol);
   }
   llvm_unreachable("Unhandled case in switch!");
 }

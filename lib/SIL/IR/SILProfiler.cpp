@@ -48,14 +48,10 @@ public:
   }
 
   /// If an ASTNode is being stored, returns it, otherwise \c nullptr.
-  ASTNode getAsNode() const {
-    return isSourceFile() ? nullptr : Storage;
-  }
+  ASTNode getAsNode() const { return isSourceFile() ? nullptr : Storage; }
 
   /// Whether this is storing a main SourceFile.
-  bool isSourceFile() const {
-    return getAsSourceFile();
-  }
+  bool isSourceFile() const { return getAsSourceFile(); }
 
   /// If a main SourceFile is being stored, returns it, otherwise \c nullptr.
   SourceFile *getAsSourceFile() const {
@@ -209,9 +205,7 @@ void ProfileCounterRef::dump(raw_ostream &OS) const {
   }
 }
 
-void ProfileCounterRef::dump() const {
-  dump(llvm::errs());
-}
+void ProfileCounterRef::dump() const { dump(llvm::errs()); }
 
 namespace {
 
@@ -222,8 +216,8 @@ namespace {
 ///
 /// Apply \p Func if the function can be visited.
 template <typename F>
-ASTWalker::PreWalkAction
-visitFunctionDecl(ASTWalker &Walker, AbstractFunctionDecl *AFD, F Func) {
+ASTWalker::PreWalkAction visitFunctionDecl(ASTWalker &Walker,
+                                           AbstractFunctionDecl *AFD, F Func) {
   if (Walker.Parent.isNull()) {
     assert(AFD->hasBody());
     Func();
@@ -317,9 +311,7 @@ struct MapRegionCounters : public ASTWalker {
     return false;
   }
 
-  void mapRegion(ASTNode N) {
-    mapRegion(ProfileCounterRef::node(N));
-  }
+  void mapRegion(ASTNode N) { mapRegion(ProfileCounterRef::node(N)); }
 
   void mapRegion(ProfileCounterRef Ref) {
     CounterMap[Ref] = NextCounter;
@@ -469,6 +461,9 @@ public:
     /// A region that refines the counter of a node region. This doesn't have
     /// an ASTNode of its own.
     Refined,
+
+    /// A branch region.
+    Branch,
   };
 
 private:
@@ -478,6 +473,9 @@ private:
   /// The counter for an incomplete region. Note we do not store counters
   /// for nodes, as we need to be able to fix them up after popping the regions.
   std::optional<CounterExpr> Counter;
+
+  /// The false counter for a branch region.
+  std::optional<CounterExpr> FalseCounter;
 
   /// The region's starting location.
   std::optional<SourceLoc> StartLoc;
@@ -490,16 +488,20 @@ private:
   bool IsInMacroExpansion = false;
 
   SourceMappingRegion(Kind RegionKind, std::optional<CounterExpr> Counter,
-                      std::optional<SourceLoc> StartLoc)
-      : RegionKind(RegionKind), Counter(Counter), StartLoc(StartLoc) {
+                      std::optional<SourceLoc> StartLoc,
+                      std::optional<CounterExpr> FalseCounter = std::nullopt)
+      : RegionKind(RegionKind), Counter(Counter), StartLoc(StartLoc),
+        FalseCounter(FalseCounter) {
     assert((!StartLoc || StartLoc->isValid()) &&
            "Expected start location to be valid");
   }
 
   SourceMappingRegion(Kind RegionKind, ASTNode Node, SourceRange Range,
                       std::optional<CounterExpr> Counter,
-                      const SourceManager &SM)
-      : RegionKind(RegionKind), Node(Node), Counter(Counter) {
+                      const SourceManager &SM,
+                      std::optional<CounterExpr> FalseCounter = std::nullopt)
+      : RegionKind(RegionKind), Node(Node), Counter(Counter),
+        FalseCounter(FalseCounter) {
     assert(Range.isValid());
     StartLoc = Range.Start;
     EndLoc = Lexer::getLocForEndOfToken(SM, Range.End);
@@ -518,6 +520,18 @@ public:
                                /*Counter*/ std::nullopt, SM);
   }
 
+  /// Create a branch region for an ASTNode.
+  static SourceMappingRegion branch(ASTNode Node, const SourceManager &SM,
+                                    CounterExpr TrueCounter,
+                                    CounterExpr FalseCounter,
+                                    SourceRange Range = SourceRange()) {
+    if (Range.isInvalid())
+      Range = Node.getSourceRange();
+
+    return SourceMappingRegion(Kind::Branch, Node, Range, TrueCounter, SM,
+                               FalseCounter);
+  }
+
   /// Create a source region for an ASTNode that is only present for scoping of
   /// child regions, and doesn't need to be included in the resulting set of
   /// regions.
@@ -531,27 +545,28 @@ public:
   /// Create a refined region for a given counter.
   static SourceMappingRegion refined(CounterExpr Counter,
                                      std::optional<SourceLoc> StartLoc) {
+  static SourceMappingRegion refined(CounterExpr Counter,
+                                     std::optional<SourceLoc> StartLoc) {
     return SourceMappingRegion(Kind::Refined, Counter, StartLoc);
   }
 
   SourceMappingRegion(SourceMappingRegion &&Region) = default;
   SourceMappingRegion &operator=(SourceMappingRegion &&RHS) = default;
 
-  bool isInMacroExpansion() const {
-    return IsInMacroExpansion;
-  }
+    bool isInMacroExpansion() const { return IsInMacroExpansion; }
 
-  void setIsInMacroExpansion() {
-    IsInMacroExpansion = true;
-  }
+    void setIsInMacroExpansion() { IsInMacroExpansion = true; }
 
   /// Whether this region is for scoping only.
   bool isForScopingOnly() const { return RegionKind == Kind::ScopingOnly; }
 
+    bool isBranch() const { return RegionKind == Kind::Branch; }
+
   ASTNode getNode() const { return Node; }
 
-  CounterExpr getCounter(const llvm::DenseMap<ProfileCounterRef, CounterExpr>
-                             &NodeCounters) const {
+    CounterExpr getCounter(
+        const llvm::DenseMap<ProfileCounterRef, CounterExpr> &NodeCounters)
+        const {
     if (Counter)
       return *Counter;
 
@@ -623,13 +638,14 @@ struct PGOMapping : public ASTWalker {
   llvm::DenseMap<ProfileCounterRef, ProfileCounter> &LoadedCounterMap;
   llvm::DenseMap<ASTNode, ASTNode> &CondToParentMap;
 
-  PGOMapping(SILDeclRef Constant,
+    PGOMapping(
+        SILDeclRef Constant,
              const llvm::DenseMap<ProfileCounterRef, unsigned> &CounterMap,
              const llvm::InstrProfRecord &LoadedCounts,
              llvm::DenseMap<ProfileCounterRef, ProfileCounter> &LoadedCounterMap,
              llvm::DenseMap<ASTNode, ASTNode> &RegionCondToParentMap)
-      : Constant(Constant), CounterMap(CounterMap), LoadedCounts(LoadedCounts),
-        LoadedCounterMap(LoadedCounterMap),
+        : Constant(Constant), CounterMap(CounterMap),
+          LoadedCounts(LoadedCounts), LoadedCounterMap(LoadedCounterMap),
         CondToParentMap(RegionCondToParentMap) {}
 
   /// Retrieve the counter index for a leaf counter.
@@ -709,9 +725,8 @@ struct PGOMapping : public ASTWalker {
 
   PreWalkAction walkToDeclPre(Decl *D) override {
     if (auto *AFD = dyn_cast<AbstractFunctionDecl>(D)) {
-      return visitFunctionDecl(*this, AFD, [&] {
-        setKnownExecutionCount(AFD->getBody());
-      });
+        return visitFunctionDecl(
+            *this, AFD, [&] { setKnownExecutionCount(AFD->getBody()); });
     }
     if (auto *TLCD = dyn_cast<TopLevelCodeDecl>(D)) {
       setKnownExecutionCount(TLCD->getBody());
@@ -747,7 +762,8 @@ struct PGOMapping : public ASTWalker {
         auto count = parentCount;
         if (!parent) {
           auto thenVal = thenCount.getValue();
-          for (auto pCount = getCounterIndex(thenStmt); pCount > 0; --pCount) {
+            for (auto pCount = getCounterIndex(thenStmt); pCount > 0;
+                 --pCount) {
             auto cCount = LoadedCounts.Counts[pCount];
             if (cCount > thenVal) {
               count = cCount;
@@ -925,7 +941,8 @@ private:
   /// have been previously mapped by MapRegionCounters.
   CounterExpr assignKnownCounter(ProfileCounterRef Ref) {
     auto Iter = ConcreteCounters.find(Ref);
-    assert(Iter != ConcreteCounters.end() && "Should have mapped this counter");
+      assert(Iter != ConcreteCounters.end() &&
+             "Should have mapped this counter");
     auto Counter = CounterExpr::Concrete(Iter->second);
     assignCounter(Ref, Counter);
     return Counter;
@@ -972,13 +989,13 @@ private:
 
   /// Set the exit count so we can leave the scope related to \c Node
   ///
-  /// Returns the delta of the count on entering \c Node and exiting, or null if
-  /// there was no change.
+    /// Returns the delta of the count on entering \c Node and exiting, or null
+    /// if there was no change.
   std::optional<CounterExpr> setExitCount(ASTNode Node) {
-    // A `try?` absorbs child error branches, so we can assume the exit count is
-    // the same as the entry count in that case.
-    // NOTE: This assumes there is no other kind of control flow that can happen
-    // in a nested expression, which is true today, but may not always be.
+      // A `try?` absorbs child error branches, so we can assume the exit count
+      // is the same as the entry count in that case. NOTE: This assumes there
+      // is no other kind of control flow that can happen in a nested
+      // expression, which is true today, but may not always be.
     if (Node.isExpr(ExprKind::OptionalTry))
       return std::nullopt;
 
@@ -1004,16 +1021,16 @@ private:
         if (auto *DCS = dyn_cast<DoCatchStmt>(ParentStmt)) {
           // We need to handle the brace of a DoCatchStmt here specially,
           // applying the same logic we apply to the catch clauses (handled by
-          // the CaseStmt logic), we add on the exit count of the branch to the
-          // statement's exit count.
+            // the CaseStmt logic), we add on the exit count of the branch to
+            // the statement's exit count.
           addToCounter(DCS, getExitCounter());
           return;
         }
 
         // Don't apply exit adjustments to if statement branches, they should
-        // be handled at the end of the statement. This avoids creating awkward
-        // overlapping exit regions for each branch, and ensures 'break'
-        // statements only have their jump counted once for the entire
+          // be handled at the end of the statement. This avoids creating
+          // awkward overlapping exit regions for each branch, and ensures
+          // 'break' statements only have their jump counted once for the entire
         // statement.
         if (isa<IfStmt>(ParentStmt))
           return;
@@ -1051,7 +1068,8 @@ private:
     RegionStack.push_back(std::move(Region));
   }
 
-  /// Replace the current region at \p Start with a new counter. If \p Start is
+    /// Replace the current region at \p Start with a new counter. If \p Start
+    /// is
   /// \c None, or the counter is semantically zero, an 'incomplete' region is
   /// formed, which is not recorded unless followed by additional AST nodes.
   void replaceCount(CounterExpr Counter, std::optional<SourceLoc> Start) {
@@ -1070,7 +1088,8 @@ private:
   }
 
   /// Record a popped region in the resulting list of regions.
-  void takePoppedRegion(SourceMappingRegion &&Region, SourceLoc ParentEndLoc) {
+    void takePoppedRegion(SourceMappingRegion &&Region,
+                          SourceLoc ParentEndLoc) {
     LLVM_DEBUG({
       llvm::dbgs() << "Popped region: ";
       Region.print(llvm::dbgs(), SM);
@@ -1107,8 +1126,10 @@ private:
   /// Adds all regions from \c ParentNode to the top of the stack to the
   /// function's \c SourceRegions.
   void popRegions(ASTNode ParentNode) {
-    auto I = llvm::find_if(RegionStack, [&](const SourceMappingRegion &Region) {
-      return Region.getNode().getOpaqueValue() == ParentNode.getOpaqueValue();
+      auto I =
+          llvm::find_if(RegionStack, [&](const SourceMappingRegion &Region) {
+            return Region.getNode().getOpaqueValue() ==
+                   ParentNode.getOpaqueValue();
     });
     auto E = RegionStack.end();
     assert(I != E && "parent not in stack");
@@ -1121,8 +1142,8 @@ private:
     RegionStack.erase(I, E);
   }
 
-  /// Exit the given region, popping it and its children from the region stack,
-  /// and adjusting the following counter if needed.
+    /// Exit the given region, popping it and its children from the region
+    /// stack, and adjusting the following counter if needed.
   void exitRegion(ASTNode Node) {
     auto Adjust = setExitCount(Node);
     popRegions(Node);
@@ -1230,10 +1251,17 @@ public:
       assert(Start.first <= End.first && "region start and end out of order");
 
       auto Counter = Region.getCounter(CounterExprs);
-      Regions.push_back(MappedRegion::code(Start.first, Start.second, End.first,
-                                           End.second,
+        if (Region.isBranch()) {
+          Regions.push_back(
+              MappedRegion::branch(Start.first, Start.second, End.first,
+                                   End.second, Counter.getLLVMCounter(),
+                                   Region.getFalseCounter().getLLVMCounter()));
+        } else {
+          Regions.push_back(MappedRegion::code(Start.first, Start.second,
+                                               End.first, End.second,
                                            Counter.getLLVMCounter()));
     }
+      }
     // Add any skipped regions present in the outer range.
     for (auto clause : SF->getIfConfigClausesWithin(OuterRange)) {
       CharSourceRange SkipRange;
@@ -1273,9 +1301,8 @@ public:
 
   PreWalkAction walkToDeclPre(Decl *D) override {
     if (auto *AFD = dyn_cast<AbstractFunctionDecl>(D)) {
-      return visitFunctionDecl(*this, AFD, [&] {
-        assignKnownCounter(AFD->getBody());
-      });
+        return visitFunctionDecl(*this, AFD,
+                                 [&] { assignKnownCounter(AFD->getBody()); });
     } else if (auto *TLCD = dyn_cast<TopLevelCodeDecl>(D)) {
       assignKnownCounter(TLCD->getBody());
       ImplicitTopLevelBody = TLCD->getBody();
@@ -1308,8 +1335,8 @@ public:
     if (S->isImplicit() && S != ImplicitTopLevelBody)
       return Action::Continue(S);
 
-    // If we're in an 'incomplete' region, update it to include this node. This
-    // ensures we only create the region if needed.
+      // If we're in an 'incomplete' region, update it to include this node.
+      // This ensures we only create the region if needed.
     if (!RegionStack.empty())
       extendRegion(S);
 
@@ -1323,8 +1350,18 @@ public:
       assignCounter(IS, CounterExpr::Zero());
 
       // FIXME: This is a redundant region for non else-ifs.
-      if (auto *Cond = getConditionNode(IS->getCond()))
+        if (auto *Cond = getConditionNode(IS->getCond())) {
+          if (auto *Then = IS->getThenStmt()) {
+            auto ParentCounter = getCurrentCounter();
+            auto ThenCounter = getCounter(Then);
+            auto ElseCounter =
+                CounterExpr::Sub(ParentCounter, ThenCounter, CounterBuilder);
+            pushRegion(SourceMappingRegion::branch(Cond, SM, ThenCounter,
+                                                   ElseCounter));
+          } else {
         assignCounter(Cond, getCurrentCounter());
+          }
+        }
 
       // Visit the children.
       // FIXME: This is a hack.
@@ -1332,6 +1369,10 @@ public:
         SetParentRAII R(*this, S);
         for (auto Cond : IS->getCond())
           Cond.walk(*this);
+
+          if (auto *Cond = getConditionNode(IS->getCond()))
+            if (auto *Then = IS->getThenStmt())
+              popRegions(Cond);
 
         // The parent counter is taken after the condition in case e.g
         // it threw an error.
@@ -1346,13 +1387,13 @@ public:
 
         std::optional<CounterExpr> ElseDelta;
         if (auto *Else = IS->getElseStmt()) {
-          auto ElseCounter = CounterExpr::Sub(ParentCounter, ThenCounter,
-                                              CounterBuilder);
+            auto ElseCounter =
+                CounterExpr::Sub(ParentCounter, ThenCounter, CounterBuilder);
           // We handle `else if` and `else` slightly differently here. For
-          // `else` we have a BraceStmt, and can use the existing scoping logic
-          // to handle calculating the exit count. For `else if`, we need to
-          // set up a new scope to contain the child `if` statement, effectively
-          // we treat:
+            // `else` we have a BraceStmt, and can use the existing scoping
+            // logic to handle calculating the exit count. For `else if`, we
+            // need to set up a new scope to contain the child `if` statement,
+            // effectively we treat:
           //
           // if .random() {
           // } else if .random() {
@@ -1375,26 +1416,28 @@ public:
           if (isa<BraceStmt>(Else)) {
             assignCounter(Else, ElseCounter);
           } else {
-            pushRegion(SourceMappingRegion::scopingOnly(Else, SM, ElseCounter));
+              pushRegion(
+                  SourceMappingRegion::scopingOnly(Else, SM, ElseCounter));
           }
           Else->walk(*this);
 
           // Once we've walked the `else`, compute the delta exit count. For
           // a normal `else` we can use the computed exit count, for an
-          // `else if` we can take the current region count since we don't have
-          // a proper scope. This is a little hacked together, but we'll be able
-          // to do away with all of this once we re-implement as a SILOptimizer
-          // pass.
-          auto AfterElse = isa<BraceStmt>(Else) ? getExitCounter()
-                                                : getCurrentCounter();
+            // `else if` we can take the current region count since we don't
+            // have a proper scope. This is a little hacked together, but we'll
+            // be able to do away with all of this once we re-implement as a
+            // SILOptimizer pass.
+            auto AfterElse =
+                isa<BraceStmt>(Else) ? getExitCounter() : getCurrentCounter();
           if (!isa<BraceStmt>(Else))
             popRegions(Else);
 
-          ElseDelta = CounterExpr::Sub(ElseCounter, AfterElse, CounterBuilder);
+            ElseDelta =
+                CounterExpr::Sub(ElseCounter, AfterElse, CounterBuilder);
         }
         // Compute the exit count following the `if`, taking jumps to the
-        // statement by breaks into account, and the delta of the `then` branch
-        // and `else` branch if we have one.
+          // statement by breaks into account, and the delta of the `then`
+          // branch and `else` branch if we have one.
         auto AfterIf = getCurrentCounter();
         AfterIf = CounterExpr::Add(AfterIf, getCounter(IS), CounterBuilder);
         AfterIf = CounterExpr::Sub(AfterIf, ThenDelta, CounterBuilder);
@@ -1409,7 +1452,24 @@ public:
 
     } else if (auto *GS = dyn_cast<GuardStmt>(S)) {
       assignCounter(GS, CounterExpr::Zero());
+
+        auto ParentCounter = getCurrentCounter();
+        auto BodyCounter = getCounter(GS->getBody());
+        auto ElseCounter =
+            CounterExpr::Sub(ParentCounter, BodyCounter, CounterBuilder);
+
+        if (auto *Cond = getConditionNode(GS->getCond())) {
+          pushRegion(
+              SourceMappingRegion::branch(Cond, SM, BodyCounter, ElseCounter));
+        }
+
       assignKnownCounter(GS->getBody());
+
+        if (auto *Cond = getConditionNode(GS->getCond())) {
+          for (auto Cond : GS->getCond())
+            Cond.walk(*this);
+          popRegions(Cond);
+        }
 
     } else if (auto *WS = dyn_cast<WhileStmt>(S)) {
       // The counter for the while statement itself tracks the number of jumps
@@ -1437,9 +1497,9 @@ public:
       assignKnownCounter(FES->getBody());
 
     } else if (auto *SS = dyn_cast<SwitchStmt>(S)) {
-      // The counter for the switch statement itself tracks the number of jumps
-      // to it by break statements, including the implicit breaks at the end of
-      // cases.
+        // The counter for the switch statement itself tracks the number of
+        // jumps to it by break statements, including the implicit breaks at the
+        // end of cases.
       assignCounter(SS, CounterExpr::Zero());
 
       // FIXME: This is a redundant region.
@@ -1504,12 +1564,14 @@ public:
         addToCounter(E, getExitCounter());
 
     } else if (auto *RWS = dyn_cast<RepeatWhileStmt>(S)) {
-      assert(RepeatWhileStack.back() == RWS && "Malformed repeat-while stack");
+        assert(RepeatWhileStack.back() == RWS &&
+               "Malformed repeat-while stack");
       (void)RWS;
       RepeatWhileStack.pop_back();
 
     } else if (auto *CS = dyn_cast<ContinueStmt>(S)) {
-      // Continues create extra backedges, add them to the appropriate counters.
+        // Continues create extra backedges, add them to the appropriate
+        // counters.
       if (!isa<RepeatWhileStmt>(CS->getTarget()))
         addToCounter(CS->getTarget(), getCurrentCounter());
       if (auto *WS = dyn_cast<WhileStmt>(CS->getTarget())) {
@@ -1560,8 +1622,8 @@ public:
   PreWalkAction walkToParameterListPre(ParameterList *PL) override {
     // We don't walk into parameter lists. Default arguments should be visited
     // directly.
-    // FIXME: We don't yet generate coverage for default argument generators at
-    // all. This is inconsistent with property initializers, which are
+      // FIXME: We don't yet generate coverage for default argument generators
+      // at all. This is inconsistent with property initializers, which are
     // effectively default values too. Seems like coverage doesn't offer much
     // benefit in these cases, as they're unlikely to have side effects, and
     // the values can be exercized explicitly, but we should probably at least
@@ -1573,8 +1635,8 @@ public:
     if (shouldSkipExpr(E))
       return shouldWalkIntoExpr(E, Parent, Constant);
 
-    // If we're in an 'incomplete' region, update it to include this node. This
-    // ensures we only create the region if needed.
+      // If we're in an 'incomplete' region, update it to include this node.
+      // This ensures we only create the region if needed.
     if (!RegionStack.empty())
       extendRegion(E);
 
@@ -1597,8 +1659,8 @@ public:
       // but don't need it in the resulting set of regions.
       //
       // If we have a macro expansion, also push a scoping-only region. We'll
-      // discard any regions recorded within the macro, but will adjust for any
-      // control flow that may have happened within the macro.
+        // discard any regions recorded within the macro, but will adjust for
+        // any control flow that may have happened within the macro.
       assignCounter(E, getCurrentCounter());
       pushRegion(SourceMappingRegion::scopingOnly(E, SM));
     }
@@ -1644,10 +1706,11 @@ public:
     if (shouldSkipExpr(E))
       return Action::Continue(E);
 
-    // The region following the expression gets current counter minus the error
-    // branch counter, i.e the number of times we didn't throw an error.
+      // The region following the expression gets current counter minus the
+      // error branch counter, i.e the number of times we didn't throw an error.
     if (mayExpressionThrow(E)) {
-      auto ThrowCount = assignKnownCounter(ProfileCounterRef::errorBranchOf(E));
+        auto ThrowCount =
+            assignKnownCounter(ProfileCounterRef::errorBranchOf(E));
       replaceCount(
           CounterExpr::Sub(getCurrentCounter(), ThrowCount, CounterBuilder),
           Lexer::getLocForEndOfToken(SM, E->getEndLoc()));
