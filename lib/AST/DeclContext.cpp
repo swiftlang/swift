@@ -1533,10 +1533,9 @@ std::optional<Fingerprint> IterableDeclContext::getHeaderFingerprint() const {
   // file has none.
   if (!isa<SourceFile>(getAsGenericContext()->getModuleScopeContext()))
     return std::nullopt;
-  auto mutableThis = const_cast<IterableDeclContext *>(this);
+  auto *decl = const_cast<Decl *>(getDecl());
   return evaluateOrDefault(getASTContext().evaluator,
-                           DeclHeaderFingerprintRequest{mutableThis},
-                           std::nullopt);
+                           DeclHeaderFingerprintRequest{decl}, std::nullopt);
 }
 
 /// Return the DeclContext to compare when checking private access in

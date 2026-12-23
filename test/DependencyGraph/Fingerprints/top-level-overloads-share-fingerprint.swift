@@ -1,7 +1,6 @@
 // Overloads of a top-level function share one node, because a node's key holds
 // only the base name. A new overload must change the node's fingerprint in
 // both graphs, and the node must keep a fingerprint instead of losing it.
-// XFAIL: *
 
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t

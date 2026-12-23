@@ -22,6 +22,7 @@
 #include "swift/Basic/ReferenceDependencyKeys.h"
 #include "llvm/ADT/Hashing.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/VirtualOutputBackend.h"
 #include "llvm/Support/YAMLParser.h"
@@ -758,6 +759,11 @@ class SourceFileDepGraph {
   /// indistinguishable from a node it has already constructed. So it memoizes
   /// those nodes, reusing an existing node rather than creating a new one.
   Memoizer<DependencyKey, SourceFileDepGraphNode *> memoizedNodes;
+
+  /// The fingerprints of the overloads that share a top-level node, by key.
+  /// See findExistingNodeOrCreateIfNew.
+  std::unordered_map<DependencyKey, SmallVector<Fingerprint, 2>>
+      overloadFingerprints;
 
 public:
   /// For templates such as DotFileEmitter.

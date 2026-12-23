@@ -18,6 +18,7 @@
 #include "swift/AST/FineGrainedDependencyFormat.h"
 #include "swift/Basic/FileSystem.h"
 #include "swift/Basic/LLVM.h"
+#include "swift/Basic/StableHasher.h"
 #include "swift/Demangling/Demangle.h"
 #include "swift/Frontend/FrontendOptions.h"
 
@@ -165,11 +166,30 @@ SourceFileDepGraphNode *SourceFileDepGraph::findExistingNodeOrCreateIfNew(
     result->setFingerprint(fingerprint);
     return result;
   }
-  // If there are two Decls with same base name but differ only in fingerprint,
-  // since we won't be able to tell which Decl is depended-upon (is this right?)
-  // just use the one node, but erase its print:
-  if (fingerprint != result->getFingerprint())
-    result->setFingerprint(std::nullopt);
+  if (fingerprint == result->getFingerprint())
+    return result;
+  // Overloads share one top-level node, because the key holds only the base
+  // name. Combine their fingerprints, so that an edit to any of them changes
+  // the node.
+  if (fingerprint && result->getFingerprint() &&
+      key.getKind() == NodeKind::topLevel) {
+    auto &overloads = overloadFingerprints[key];
+    if (overloads.empty())
+      overloads.push_back(*result->getFingerprint());
+    overloads.push_back(*fingerprint);
+    // Sort, so that the result doesn't depend on the order of the files or
+    // the declarations.
+    SmallVector<Fingerprint, 2> sorted(overloads.begin(), overloads.end());
+    llvm::sort(sorted);
+    StableHasher hasher = StableHasher::defaultHasher();
+    for (const auto &overload : sorted)
+      hasher.combine(overload);
+    result->setFingerprint(Fingerprint{std::move(hasher)});
+    return result;
+  }
+  // Otherwise we can't tell which declaration is depended upon, so erase the
+  // fingerprint.
+  result->setFingerprint(std::nullopt);
   return result;
 }
 
