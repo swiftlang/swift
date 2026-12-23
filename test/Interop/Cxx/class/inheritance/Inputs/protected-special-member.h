@@ -1,14 +1,16 @@
 #pragma once
-#include <iostream>
+#include <cstdio>
 #include <vector>
 
 // NOTE: expected notes are suppressed due to -suppress-notes.
 
-// suppressed-note@+1 {{record 'ProtectedDtor' is not automatically available}}
+// ProtectedDtor, ProtectedCopy, ProtectedMove, and IdentifierBase are imported,
+// but can only be used as base classes.
+
 struct ProtectedDtor {
   int fromBase = 111;
 protected:
-  ~ProtectedDtor() { std::cout << "~ProtectedDtor(fromBase = " << fromBase << ")\n"; }
+  ~ProtectedDtor() { printf("~ProtectedDtor(fromBase = %d)\n", fromBase); }
 };
 
 struct InheritsProtectedDtor : ProtectedDtor {
@@ -32,9 +34,9 @@ struct ProtectedDtorBaseAndField : ProtectedDtor {
   ProtectedDtor pd{};
 };
 
-// Note that ProtectedCopy is not imported because it does not define a move
-// constructor, which means it is neither copyable nor move-only.
-// suppressed-note@+1 {{record 'ProtectedCopy' is not automatically available}}
+// ProtectedCopy cannot be used as a value: its copy constructor is protected
+// and it does not define a move constructor, so it is neither copyable nor
+// move-only.
 struct ProtectedCopy {
   int fromBase = 111;
   ProtectedCopy() = default;
@@ -84,7 +86,6 @@ struct FieldVecOfInheritsProtectedCopy {
   int get(unsigned idx) const { return v[idx].getFromBase(); }
 };
 
-// suppressed-note@+1 {{record 'ProtectedMove' is not automatically available}}
 struct ProtectedMove {
   int fromBase = 111;
   ProtectedMove() = default;
@@ -126,3 +127,28 @@ struct ProtectedCopyWithMoveField {
 struct ProtectedCopyWithMoveBaseAndField : ProtectedCopyWithMove {
   ProtectedCopyWithMove pcm;
 };
+
+// A trivial derived class, which Swift copies and destroys field by field,
+// whose base class has a trivial protected destructor (rdar://186220315).
+class IdentifierBase {
+public:
+  int toInt() const { return identifier; }
+
+protected:
+  explicit IdentifierBase(int identifier) : identifier(identifier) {}
+  ~IdentifierBase() = default;
+
+private:
+  int identifier;
+};
+
+template <typename Tag>
+class Identifier : public IdentifierBase {
+public:
+  explicit Identifier(int identifier) : IdentifierBase(identifier) {}
+};
+
+struct IdentifierTag;
+using TaggedIdentifier = Identifier<IdentifierTag>;
+
+inline IdentifierBase *asIdentifierBase(TaggedIdentifier *id) { return id; }
