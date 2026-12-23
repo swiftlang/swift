@@ -138,6 +138,8 @@ namespace swift {
 // appropriate .def file for the current library.
 #define COMPATIBILITY_OVERRIDE_INCLUDE_PATH_swiftRuntimeCore                   \
   "../CompatibilityOverride/CompatibilityOverrideRuntime.def"
+#define COMPATIBILITY_OVERRIDE_INCLUDE_PATH_swiftRuntimeCoreObjC               \
+  "../CompatibilityOverride/CompatibilityOverrideRuntime.def"
 #define COMPATIBILITY_OVERRIDE_INCLUDE_PATH_swift_Concurrency                  \
   "../CompatibilityOverride/CompatibilityOverrideConcurrency.def"
 
