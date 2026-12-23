@@ -50,6 +50,7 @@ swift_compiler_sources(Optimizer
   MandatoryDestroyHoisting.swift
   MergeBorrowScopes.swift
   MergeCondFails.swift
+  MovedAsyncVarDebugInfoPropagator.swift
   NamedReturnValueOptimization.swift
   RedundantLoadElimination.swift
   RedundantOverflowCheckRemoval.swift
