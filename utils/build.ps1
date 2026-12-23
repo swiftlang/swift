@@ -296,14 +296,14 @@ if ($UseHostToolchain -is [string]) {
 
 $DefaultPinned = @{
   AMD64 = @{
-    PinnedBuild = "https://download.swift.org/swift-6.4.x-branch/windows10/swift-6.4.x-DEVELOPMENT-SNAPSHOT-2026-11-09-a/swift-6.4.x-DEVELOPMENT-SNAPSHOT-2026-11-09-a-windows10.exe";
-    PinnedSHA256 = "23FC57903FADFF78F6AC89BACFB1EBD79A48274B0DBAD4D705A4A700CD825E52";
-    PinnedVersion = "6.4.0";
+    PinnedBuild = "https://download.swift.org/development/windows10/swift-DEVELOPMENT-SNAPSHOT-2026-12-10-a/swift-DEVELOPMENT-SNAPSHOT-2026-12-10-a-windows10.exe";
+    PinnedSHA256 = "CFA14480969B73A8D4C6C10A00106803A44B49E50BD95718688546228FE5EBB4";
+    PinnedVersion = "0.0.0";
   };
   ARM64 = @{
-    PinnedBuild = "https://download.swift.org/swift-6.4.x-branch/windows10-arm64/swift-6.4.x-DEVELOPMENT-SNAPSHOT-2026-11-09-a/swift-6.4.x-DEVELOPMENT-SNAPSHOT-2026-11-09-a-windows10-arm64.exe"
-    PinnedSHA256 = "B3A93EA91AE9FB46F31435B92BF394EE4534161F76EA8E9FE1AB9F21784D1F05";
-    PinnedVersion = "6.4.0";
+    PinnedBuild = "https://download.swift.org/development/windows10-arm64/swift-DEVELOPMENT-SNAPSHOT-2026-12-10-a/swift-DEVELOPMENT-SNAPSHOT-2026-12-10-a-windows10-arm64.exe"
+    PinnedSHA256 = "A782E4A16D870EFFD405AFFE086C645961EE21AD034CB819E97B3D89E29EBD5A";
+    PinnedVersion = "0.0.0";
   };
 }
 
@@ -1968,12 +1968,41 @@ function Get-Dependencies {
         Get-ChildItem $BundleRoot -Filter "*.msi" -Recurse | ForEach-Object {
           $LogFile = [System.IO.Path]::ChangeExtension($_.Name, "log")
           # Administrative installs do not run rtl.msi's SetDirectory actions.
-          $TargetDirectory = if ($_.Name -eq "rtl.msi") { $RuntimeTarget } else { "X:\" }
+          $TargetDirectory = if ($_.Name -match "^rtl(\.[^.]+)?\.msi$") { $RuntimeTarget } else { "X:\" }
           Invoke-Program -OutNull msiexec.exe /lvx! $TemporaryRoot\$LogFile /qn /a $_.FullName ALLUSERS=0 TARGETDIR=$TargetDirectory
         }
 
         subst.exe /d X: | Out-Null
         $DriveMapped = $false
+        # Newer installers root INSTALLROOT at ProgramFiles64Folder instead of
+        # LocalAppDataFolder\Programs, which an administrative install extracts to a
+        # different top-level directory (e.g. PFiles64). Fold it into the legacy
+        # LocalApp\Programs\Swift layout that the rest of the build expects.
+        function Merge-ExtractedDirectory([string] $Source, [string] $Destination) {
+          if (-not (Test-Path -LiteralPath $Destination)) {
+            New-Item -ItemType Directory -Path (Split-Path -Parent $Destination) -Force | Out-Null
+            [IO.Directory]::Move($Source, $Destination)
+            return
+          }
+          Get-ChildItem -LiteralPath $Source -Force | ForEach-Object {
+            $Target = Join-Path -Path $Destination -ChildPath $_.Name
+            if ($_.PSIsContainer) {
+              Merge-ExtractedDirectory $_.FullName $Target
+            } else {
+              Move-Item -LiteralPath $_.FullName -Destination $Target -Force
+            }
+          }
+          Remove-Item -LiteralPath $Source -Recurse -Force
+        }
+        $LegacyRoot = Join-Path -Path $InstallRoot -ChildPath "LocalApp\Programs\Swift"
+        Get-ChildItem -LiteralPath $InstallRoot -Directory | Where-Object { $_.Name -ne "LocalApp" } | ForEach-Object {
+          $Candidate = Join-Path -Path $_.FullName -ChildPath "Swift"
+          if ((Test-Path -LiteralPath "$Candidate\Toolchains") -or (Test-Path -LiteralPath "$Candidate\Platforms")) {
+            Merge-ExtractedDirectory $Candidate $LegacyRoot
+            Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction Ignore
+          }
+        }
+
         [IO.Directory]::Move($InstallRoot, $destination)
       } finally {
         if ($DriveMapped) {
