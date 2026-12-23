@@ -652,7 +652,16 @@ void _swift_stdlib_withExecutablePath(
   void *bodyContext
 ) {
   auto executablePath = getExecutablePath();
-  (* body)(executablePath.c_str(), executablePath.size(), bodyContext);
+  size_t count = executablePath.size();
+
+  // Ignore excess trailing newlines that may appear due to the implementations
+  // preallocating larger-than-necessary buffers.
+  auto end = executablePath.find('\0');
+  if (end != std::string::npos) {
+    count = end;
+  }
+
+  (* body)(executablePath.c_str(), count + 1, bodyContext);
 }
 #endif
 
