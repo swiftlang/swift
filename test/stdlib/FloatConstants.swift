@@ -1,4 +1,5 @@
 // RUN: %target-typecheck-verify-swift
+// RUN: %if OS=windows-msvc %{ %target-typecheck-verify-swift -cxx-interoperability-mode=default -D CXX %}
 
 #if canImport(Darwin)
   import Darwin
@@ -14,6 +15,10 @@
   import CRT
 #else
 #error("Unsupported platform")
+#endif
+
+#if CXX
+import CxxStdlib
 #endif
 
 _ = FLT_RADIX //  expected-warning {{is deprecated: Please use 'T.radix' to get the radix of a FloatingPoint type 'T'.}}{{documentation-file=deprecated-declaration}}

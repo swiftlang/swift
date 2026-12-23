@@ -48,6 +48,12 @@ roots:
       - name: SwiftUCRT.h
         type: file
         external-contents: "@CMAKE_CURRENT_SOURCE_DIR@/SwiftUCRT.h"
+      - name: SwiftFloat.h
+        type: file
+        external-contents: "@CMAKE_CURRENT_SOURCE_DIR@/SwiftFloat.h"
+      - name: SwiftFloatUndef.h
+        type: file
+        external-contents: "@CMAKE_CURRENT_SOURCE_DIR@/SwiftFloatUndef.h"
   - name: "@VCToolsInstallDir@/include"
     type: directory
     contents:
@@ -69,6 +75,8 @@ install(TARGETS ClangModules
   EXPORT SwiftOverlayTargets)
 install(FILES
   SwiftUCRT.h
+  SwiftFloat.h
+  SwiftFloatUndef.h
   ucrt.modulemap
   SwiftWinRT.h
   WinSDK.apinotes
