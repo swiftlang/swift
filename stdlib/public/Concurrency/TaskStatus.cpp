@@ -1563,39 +1563,39 @@ static void swift_task_cancelWithFlagsImpl(AsyncTask *task, size_t flags) {
   SWIFT_TASK_DEBUG_LOG("cancel task = %p (flags=%zu, reason=%zu)", task, flags,
                        reason);
 
-  auto oldStatus = task->_private()._status().load(std::memory_order_relaxed);
-  auto newStatus = oldStatus;
-  while (true) {
-    // Are we already cancelled? A task is only cancelled once, even if a
-    // cancellation shield is active. Otherwise a second cancellation would
-    // change the reason of the first one.
-    if (oldStatus.isTaskCancelled()) {
+  auto &taskStatus = task->_private()._status();
+  auto tryCancel = [&](ActiveTaskStatus &status) {
+    auto cancelled = status.withCancelled(reason);
+    // Consume here pairs with the release in addStatusRecord.
+    if (!taskStatus.compare_exchange_weak(status, cancelled,
+                                         /*success*/ SWIFT_MEMORY_ORDER_CONSUME,
+                                         /*failure*/ std::memory_order_relaxed))
+      return false;
+    _swift_tsan_consume(task);
+    cancelled.traceStatusChanged(task, status, false);
+    status = cancelled;
+    return true;
+  };
+
+  auto status = taskStatus.load(std::memory_order_relaxed);
+  while (!status.isTaskCancelled()) {
+    if (status.getInnermostRecord() != nullptr) {
+      // Publish cancellation under the record lock so a task that observes
+      // it cannot remove a handler before the cancellation walk reaches it.
+      withStatusRecordLock(task, status, [&](ActiveTaskStatus lockedStatus) {
+        while (!lockedStatus.isTaskCancelled()) {
+          if (tryCancel(lockedStatus)) {
+            cancelRecordsLocked(lockedStatus, /*end=*/nullptr, reason);
+            return;
+          }
+        }
+      });
       return;
     }
 
-    // Set cancelled bit and reason bit atomically (first cancel wins on
-    // reason). Also handle the case where the status record lock is held -
-    // the flag is set regardless.
-    newStatus = oldStatus.withCancelled(reason);
-
-    // consume here pairs with the release in addStatusRecord.
-    if (task->_private()._status().compare_exchange_weak(oldStatus, newStatus,
-            /*success*/ SWIFT_MEMORY_ORDER_CONSUME,
-            /*failure*/ std::memory_order_relaxed)) {
-      _swift_tsan_consume(task);
-      break;
-    }
+    if (tryCancel(status))
+      return;
   }
-
-  newStatus.traceStatusChanged(task, oldStatus, false);
-  if (newStatus.getInnermostRecord() == nullptr) {
-    // No records, nothing to propagate
-    return;
-  }
-
-  withStatusRecordLock(task, newStatus, [&](ActiveTaskStatus status) {
-    cancelRecordsLocked(status, /*end=*/nullptr, reason);
-  });
 }
 
 /**************************************************************************/
