@@ -64,6 +64,31 @@ public:
   bool isCached() const { return true; }
 };
 
+/// The token hash of the header of a nominal type declaration or extension:
+/// every token from the start of the declaration, including its attributes
+/// and modifiers, through the '{' of its member list.
+///
+/// The parser caches the result for every header that it parses, in every
+/// file. A deserialized declaration, or one parsed by ASTGen, has \c None.
+class DeclHeaderFingerprintRequest
+    : public SimpleRequest<DeclHeaderFingerprintRequest,
+                           std::optional<Fingerprint>(IterableDeclContext *),
+                           RequestFlags::Cached> {
+public:
+  using SimpleRequest::SimpleRequest;
+
+private:
+  friend SimpleRequest;
+
+  // Evaluation.
+  std::optional<Fingerprint> evaluate(Evaluator &evaluator,
+                                      IterableDeclContext *idc) const;
+
+public:
+  // Caching
+  bool isCached() const { return true; }
+};
+
 /// Parse the body of a function, initializer, or deinitializer.
 class ParseAbstractFunctionBodyRequest
     : public SimpleRequest<ParseAbstractFunctionBodyRequest,

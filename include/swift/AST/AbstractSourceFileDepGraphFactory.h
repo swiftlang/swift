@@ -108,10 +108,15 @@ protected:
 
   static std::optional<Fingerprint> getFingerprintIfAny(const Decl *d) {
     if (const auto *idc = dyn_cast<IterableDeclContext>(d)) {
-      return idc->getBodyFingerprint();
+      return getFingerprintIncludingHeader(idc);
     }
     return std::nullopt;
   }
+
+  /// The body fingerprint of \p idc, combined with its header fingerprint (see
+  /// IterableDeclContext::getHeaderFingerprint) if it has one.
+  static std::optional<Fingerprint>
+  getFingerprintIncludingHeader(const IterableDeclContext *idc);
 };
 
 } // namespace fine_grained_dependencies

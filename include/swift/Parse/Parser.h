@@ -142,6 +142,14 @@ public:
   /// for the token stream.
   std::optional<StableHasher> CurrentTokenHash;
 
+  /// Token hashes of the headers of the declarations being parsed, innermost
+  /// last. A header is every token from the start of a declaration, including
+  /// its attributes and modifiers, through the '{' of its member list. Each
+  /// recorded token goes into every hash in the list, so a declaration nested
+  /// in a header, such as one in a closure in an attribute argument, doesn't
+  /// hide its tokens from the outer header. See parseMemberDeclList.
+  SmallVector<StableHasher, 2> DeclHeaderHashes;
+
   void recordTokenHash(const Token Tok) {
     if (!Tok.getText().empty())
       recordTokenHash(Tok.getText());
