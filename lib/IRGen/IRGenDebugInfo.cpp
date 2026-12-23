@@ -3749,7 +3749,10 @@ llvm::DIScope *IRGenDebugInfoImpl::getOrCreateScope(const SILDebugScope *DS) {
         IGM.Context.LangOpts.hasFeature(Feature::Embedded) &&
         SILFn->isGeneric();
     if (!SILFn->getName().empty() && !SILFn->isZombie() && !genericInEmbedded)
-      Fn = IGM.getAddrOfSILFunction(SILFn, NotForDefinition);
+      Fn = IGM.getAddrOfSILFunction(SILFn, NotForDefinition,
+                                    /*isDynamicallyReplaceableImplementation=*/false,
+                                    /*shouldCallPreviousImplementation=*/false,
+                                    /*forDebugInfo=*/true);
     auto *SP = emitFunction(*SILFn, Fn);
 
     // Cache it.
