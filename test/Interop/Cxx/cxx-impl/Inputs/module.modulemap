@@ -83,6 +83,11 @@ module References {
   requires cplusplus
 }
 
+module RValueReferences {
+  header "rvalue-references.h"
+  requires cplusplus
+}
+
 module Virtual {
   header "virtual.h"
   requires cplusplus

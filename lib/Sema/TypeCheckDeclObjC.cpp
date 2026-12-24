@@ -879,15 +879,16 @@ bool swift::isRepresentableInLanguage(
     llvm_unreachable("bad kind");
   }
 
-  // A C++ method receives `this` from its caller, so a `@cxx` implementation
-  // takes `self` with default ownership: `mutating` for a non-const method
-  // and nothing for a const one. A `self` that is a `Ref` of a cell is the
-  // `this` pointer, so it is never `mutating`.
+  // A `@cxx` method takes `self` with default ownership, which is `mutating` if
+  // the C++ method is not const. A non-const `&&` method takes a `consuming`
+  // `self`, which the match checks. A `self` that is a `Ref` of a cell is the
+  // `this` pointer, so it is neither.
   if (language == ForeignLanguage::Cxx) {
     if (auto *FD = dyn_cast<FuncDecl>(AFD); FD && FD->isInstanceMember()) {
       auto selfAccess = FD->getSelfAccessKind();
-      bool isConsuming = selfAccess == SelfAccessKind::Consuming ||
-                         selfAccess == SelfAccessKind::LegacyConsuming;
+      bool isConsuming =
+          selfAccess == SelfAccessKind::LegacyConsuming ||
+          (hasCellSelf && selfAccess == SelfAccessKind::Consuming);
       bool isMutatingRef =
           hasCellSelf && selfAccess == SelfAccessKind::Mutating;
       if (isConsuming || selfAccess == SelfAccessKind::Borrowing ||
@@ -4572,21 +4573,56 @@ private:
   /// non-const one to a `mutating` method (of a value type; the methods of a
   /// foreign reference type, a class, are never `mutating`). The implementation
   /// must agree with the imported declaration on this as on the rest of the
-  /// signature.
+  /// signature. An `&&`-qualified method imports as `consuming`, but only a
+  /// non-const one of a value type moves its `this` into a `consuming` `self`.
+  /// The others are implemented like an `&`-qualified method.
   bool diagnoseCxxMutatingMismatch(const clang::FunctionDecl *clangFD,
                                    ValueDecl *req, ValueDecl *cand) {
-    const auto *method = dyn_cast<clang::CXXMethodDecl>(clangFD);
-    if (!method || !method->isInstance())
-      return false;
-
     auto *reqFD = dyn_cast<FuncDecl>(req);
     auto *candFD = dyn_cast<FuncDecl>(cand);
     if (!reqFD || !candFD)
       return false;
 
-    // A `self` that is a `Ref` of a cell agrees through the kind of cell.
+    bool isConsuming = candFD->getSelfAccessKind() == SelfAccessKind::Consuming;
+    const auto *method = dyn_cast<clang::CXXMethodDecl>(clangFD);
+    if (!method || !method->isInstance()) {
+      // A function that `swift_name` imports as an instance method has no
+      // `this` to move from.
+      if (!isConsuming)
+        return false;
+      diagnose(cand, diag::cxx_self_ownership_unsupported, candFD, 1);
+      return true;
+    }
+
     bool isConstCell;
-    if (importer::getCellSelfRecord(cand->getDeclContext(), isConstCell)) {
+    const auto *cellRecord =
+        importer::getCellSelfRecord(cand->getDeclContext(), isConstCell);
+
+    if (method->getRefQualifier() == clang::RQ_RValue && !method->isConst() &&
+        !cand->getDeclContext()
+             ->getSelfInterfaceType()
+             ->isForeignReferenceType()) {
+      if (isConsuming)
+        return false;
+      auto diag = diagnose(cand, diag::cxx_rvalue_self_requires_consuming, cand,
+                           cellRecord != nullptr, cellRecord, req);
+      if (cellRecord)
+        return true;
+      if (auto *attr = candFD->getAttrs().getAttribute<MutatingAttr>())
+        diag.fixItReplace(attr->getLocation(), "consuming");
+      else
+        diag.fixItInsert(cand->getAttributeInsertionLoc(/*forModifier=*/true),
+                         "consuming ");
+      return true;
+    }
+
+    if (isConsuming) {
+      diagnose(cand, diag::cxx_self_ownership_unsupported, candFD, 1);
+      return true;
+    }
+
+    // A `self` that is a `Ref` of a cell agrees through the kind of cell.
+    if (cellRecord) {
       if (reqFD->isMutating() != isConstCell)
         return false;
       diagnose(cand, diag::cxx_cell_self_constness_mismatch, cand,
@@ -4602,29 +4638,76 @@ private:
     return true;
   }
 
-  /// RValue references are not supported: a `T &&` parameter imports as
-  /// `consuming`, but the C++ caller destroys the referent after the call
-  /// anyway, so a Swift body consuming the value would double-destroy it.
+  /// An rvalue reference result is not supported. It imports as a pointer,
+  /// like an lvalue reference result.
   bool diagnoseCxxRValueReferences(const clang::FunctionDecl *clangFD,
                                    ValueDecl *cand, StringRef cxxName) {
-    bool usesRValueReferences =
-        clangFD->getReturnType()->isRValueReferenceType() ||
-        llvm::any_of(clangFD->parameters(), [](const auto *param) {
-          return param->getType()->isRValueReferenceType();
-        });
-    if (!usesRValueReferences)
+    if (!clangFD->getReturnType()->isRValueReferenceType())
       return false;
 
-    diagnose(cand, diag::cxx_rvalue_references_unsupported, cand, cxxName);
+    diagnose(cand, diag::cxx_rvalue_reference_result_unsupported, cand,
+             cxxName);
     return true;
   }
 
-  /// A parameter's ownership must fit the C++ parameter. A `const T &` is
-  /// `borrowing`. A non-trivial class passed by value is not `borrowing`, and
-  /// must be movable if it is consumed.
+  /// Whether destroying a C++ class in Swift calls a `destroy:` function, its
+  /// own or that of a field.
+  static bool hasDestroyFunction(Type type) {
+    auto *structDecl = type->getStructDecl();
+    if (!structDecl || !type->isNoncopyable())
+      return false;
+    return structDecl->getValueTypeDestructor() ||
+           llvm::any_of(structDecl->getStoredProperties(), [](VarDecl *field) {
+             return hasDestroyFunction(field->getInterfaceType());
+           });
+  }
+
+  /// A parameter's ownership must fit the C++ parameter. A `const T &` or
+  /// `const T &&` is `borrowing`. A non-trivial class passed by value is not
+  /// `borrowing`. The class of a consumed parameter or `self` must be movable.
   bool diagnoseCxxParamOwnership(const clang::FunctionDecl *clangFD,
                                  ValueDecl *cand, StringRef cxxName,
                                  ArrayRef<ParamDecl *> params) {
+    // The prolog moves a consumed argument, which C++ does not allow for every
+    // class, e.g. one with a deleted move constructor. The rule is the same on
+    // every target. Returns the reason for cxx_consumed_param_not_movable, if
+    // any.
+    auto whyNotMovable = [&](Type type) -> std::optional<unsigned> {
+      // FIXME: Support non-escapable classes, whose move function has to say
+      // what the lifetime of its result depends on.
+      if (!type->isEscapable())
+        return 1;
+      // A trivial move leaves the argument as it was, so a Swift caller, which
+      // destroys it after the call, would run the `destroy:` function again.
+      if (!importer::isNonTrivialCxxRecord(type) && hasDestroyFunction(type))
+        return 2;
+      const auto *record =
+          cast<clang::CXXRecordDecl>(type->getStructDecl()->getClangDecl());
+      if (!cand->getASTContext().getClangModuleLoader()->getCxxMoveFunction(
+              record))
+        return 0;
+      return std::nullopt;
+    };
+
+    // A trivial argument that C++ passes by reference is copied instead, which
+    // a move-only class does not allow.
+    auto isMovedFromReference = [](Type type) {
+      return importer::isNonTrivialCxxRecord(type) || type->isNoncopyable();
+    };
+
+    if (const auto *fn = dyn_cast<FuncDecl>(cand);
+        fn && fn->isInstanceMember() &&
+        fn->getSelfAccessKind() == SelfAccessKind::Consuming) {
+      Type selfTy = fn->getDeclContext()->getSelfTypeInContext();
+      if (isMovedFromReference(selfTy)) {
+        if (auto reason = whyNotMovable(selfTy)) {
+          diagnose(cand, diag::cxx_consumed_param_not_movable, cand, cxxName,
+                   /*isSelf=*/true, fn->getImplicitSelfDecl(), selfTy, *reason);
+          return true;
+        }
+      }
+    }
+
     for (unsigned i = 0, n = params.size(); i != n; ++i) {
       auto *param = params[i];
       auto ownership = param->getValueOwnership();
@@ -4635,9 +4718,9 @@ private:
                                                clangType))
         continue;
 
-      // A `const T &` parameter is borrowed for the call, so the implementation
-      // must spell it `borrowing`.
-      if (clangType->isLValueReferenceType() &&
+      // A `const` reference parameter is borrowed for the call, so the
+      // implementation must spell it `borrowing`.
+      if (clangType->isReferenceType() &&
           clangType->getPointeeType().isConstQualified()) {
         if (ownership == ValueOwnership::Shared)
           continue;
@@ -4655,15 +4738,18 @@ private:
       }
 
       Type paramTy = param->getTypeInContext();
-      if (!importer::isNonTrivialCxxRecord(paramTy))
-        continue;
+      bool isNonTrivial = importer::isNonTrivialCxxRecord(paramTy);
+      bool isMoved = clangType->isRValueReferenceType()
+                         ? isMovedFromReference(paramTy)
+                         : isNonTrivial;
 
       // Under the Microsoft ABI the callee owns a non-trivial class passed by
       // value, and a `borrowing` parameter would never destroy it. Under the
       // Itanium ABI the caller owns it, and an `__owned` parameter would
       // destroy it a second time. The prolog makes `consuming` work under both.
-      if (ownership == ValueOwnership::Shared ||
-          param->getSpecifier() == ParamSpecifier::LegacyOwned) {
+      if (isNonTrivial &&
+          (ownership == ValueOwnership::Shared ||
+           param->getSpecifier() == ParamSpecifier::LegacyOwned)) {
         diagnose(param->getStartLoc(), diag::cxx_param_ownership_unsupported,
                  cand, cxxName, param,
                  ParamDecl::getSpecifierSpelling(param->getSpecifier()))
@@ -4671,19 +4757,10 @@ private:
         return true;
       }
 
-      // The prolog moves a consumed argument, which C++ does not allow for
-      // every class, e.g. one with a deleted move constructor. The rule is the
-      // same on every target.
-      // FIXME: Support non-escapable classes, whose move function has to say
-      // what the lifetime of its result depends on.
-      if (ownership == ValueOwnership::Owned) {
-        bool isEscapable = paramTy->isEscapable();
-        auto *structDecl = paramTy->getStructDecl();
-        auto *record = cast<clang::CXXRecordDecl>(structDecl->getClangDecl());
-        auto *loader = cand->getASTContext().getClangModuleLoader();
-        if (!isEscapable || !loader->getCxxMoveFunction(record)) {
+      if (ownership == ValueOwnership::Owned && isMoved) {
+        if (auto reason = whyNotMovable(paramTy)) {
           diagnose(param->getStartLoc(), diag::cxx_consumed_param_not_movable,
-                   cand, cxxName, param, paramTy, !isEscapable)
+                   cand, cxxName, /*isSelf=*/false, param, paramTy, *reason)
               .highlight(param->getSourceRange());
           return true;
         }
@@ -4692,13 +4769,10 @@ private:
     return false;
   }
 
-  /// An lvalue reference parameter is implemented by an `inout` or a
-  /// `borrowing` parameter, and the `this` of a method of a C++ value type by
-  /// `self`. The optimizer assumes nothing else accesses them during the call,
-  /// but C++ code may, e.g. through an aliasing reference or from a callback,
-  /// so the implementation must be marked `@unsafe`. Two spellings are exempt:
-  /// a foreign reference type, where the parameter or `self` is the object
-  /// itself, and a `Ref` of a cell, which carries no such assumption.
+  /// The optimizer assumes nothing else accesses an `inout` or `borrowing`
+  /// parameter or the `self` of a value type during the call, but C++ code may
+  /// through a reference, so the implementation must be `@unsafe`. A foreign
+  /// reference type, a `Ref` of a cell and a `consuming` `self` are exempt.
   bool diagnoseCxxRequiresUnsafe(const clang::FunctionDecl *clangFD,
                                  ValueDecl *cand, StringRef cxxName,
                                  ArrayRef<ParamDecl *> params) {
@@ -4706,6 +4780,7 @@ private:
       return false;
 
     const auto *method = dyn_cast<clang::CXXMethodDecl>(clangFD);
+    const auto *fn = dyn_cast<FuncDecl>(cand);
     bool isConstCell;
     bool selfNeedsUnsafe =
         method && method->isInstance() &&
@@ -4713,14 +4788,17 @@ private:
         !cand->getDeclContext()
              ->getSelfInterfaceType()
              ->isForeignReferenceType() &&
-        !importer::getCellSelfRecord(cand->getDeclContext(), isConstCell);
+        !importer::getCellSelfRecord(cand->getDeclContext(), isConstCell) &&
+        !(fn && fn->getSelfAccessKind() == SelfAccessKind::Consuming);
 
     SmallVector<unsigned, 4> unsafeParams;
     for (unsigned i = 0, n = clangFD->getNumParams(); i != n; ++i) {
       const auto *clangParam = clangFD->getParamDecl(i);
       const auto *refType =
-          clangParam->getType()->getAs<clang::LValueReferenceType>();
-      if (!refType)
+          clangParam->getType()->getAs<clang::ReferenceType>();
+      // A non-const `T &&` is consumed.
+      if (!refType || (isa<clang::RValueReferenceType>(refType) &&
+                       !refType->getPointeeType().isConstQualified()))
         continue;
       auto *param = params[i];
       if (refType->getPointeeType()->isRecordType() &&
@@ -4744,10 +4822,8 @@ private:
       else
         diagnose(cand, diag::cxx_references_require_unsafe, cand, cxxName)
             .fixItInsert(insertLoc, "@unsafe ");
-      if (selfNeedsUnsafe) {
-        const auto *fn = dyn_cast<FuncDecl>(cand);
+      if (selfNeedsUnsafe)
         diagnose(cand, diag::cxx_self_aliasing, fn && fn->isMutating());
-      }
     }
 
     auto *loader = cand->getASTContext().getClangModuleLoader();
@@ -5018,9 +5094,26 @@ private:
                cand, getMemberType(cand), getMemberType(req));
       return;
 
-    case MatchOutcome::WrongParameterOwnership:
-      diagnose(cand, diag::objc_implementation_ownership_mismatch, cand);
+    case MatchOutcome::WrongParameterOwnership: {
+      auto diag =
+          diagnose(cand, diag::objc_implementation_ownership_mismatch, cand);
+      // A C++ `T &&` parameter imports as `consuming`.
+      if (!cand->getAttrs().hasAttribute<CxxDeclAttr>())
+        return;
+      for (auto [reqParam, candParam] :
+           llvm::zip(*cast<AbstractFunctionDecl>(req)->getParameters(),
+                     *cast<AbstractFunctionDecl>(cand)->getParameters())) {
+        const auto *repr = candParam->getTypeRepr();
+        if (!repr || reqParam->getValueOwnership() != ValueOwnership::Owned ||
+            candParam->getValueOwnership() == ValueOwnership::Owned)
+          continue;
+        if (const auto *ownershipRepr = dyn_cast<OwnershipTypeRepr>(repr))
+          diag.fixItReplace(ownershipRepr->getSpecifierLoc(), "consuming");
+        else
+          diag.fixItInsert(repr->getStartLoc(), "consuming ");
+      }
       return;
+    }
 
     case MatchOutcome::WrongWritability:
       diagnose(cand, diag::objc_implementation_must_be_settable, cand, req);

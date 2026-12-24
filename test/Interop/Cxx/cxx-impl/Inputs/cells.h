@@ -32,6 +32,7 @@ struct Tracked {
 };
 
 int readTracked(const Tracked &t);
+int readTrackedRvalue(const Tracked &&t);
 void bumpTracked(Tracked &t);
 void assignTracked(Tracked &dst, const Tracked &src);
 

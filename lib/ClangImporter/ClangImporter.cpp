@@ -8022,10 +8022,10 @@ static bool haveSameParameterTypes(const ValueDecl *a, const ValueDecl *b) {
   return true;
 }
 
-/// Select, among the imported \p candidates sharing \p func's foreign name,
-/// the one(s) \p func implements. Parameter types pick the overload, except
-/// for a const/non-const pair, which shares them and imports as non-mutating
-/// and `mutating`; remaining ambiguity is left to the attribute checker.
+/// Select, among the imported \p candidates sharing \p func's foreign name, the
+/// one(s) \p func implements. Parameter types pick the overload, and then
+/// `self` picks among methods that differ only in their `this`, such as a
+/// const/non-const pair. The attribute checker handles remaining ambiguity.
 static TinyPtrVector<Decl *>
 selectImplementedOverloads(const AbstractFunctionDecl *func,
                            const TinyPtrVector<Decl *> &candidates) {
@@ -8038,22 +8038,37 @@ selectImplementedOverloads(const AbstractFunctionDecl *func,
       selected.push_back(candidate);
 
   if (selected.size() > 1) {
-    auto isMutating = [](const Decl *decl) {
+    // `mutating` implements a non-const `this`, and `consuming` that of a
+    // non-const `&&` method of a value type. Any other `this` is the default.
+    enum class SelfKind { Default, Mutating, Consuming };
+    auto getSelfKind = [](const Decl *decl) {
       // A `Ref` of a `MutableCell` as `self` is a non-const `this`.
       bool isConstCell;
       if (importer::getCellSelfRecord(decl->getDeclContext(), isConstCell))
-        return !isConstCell;
-      if (const auto *fd = dyn_cast<FuncDecl>(decl))
-        return fd->isMutating();
-      return false;
+        return isConstCell ? SelfKind::Default : SelfKind::Mutating;
+      const auto *fd = dyn_cast<FuncDecl>(decl);
+      if (!fd)
+        return SelfKind::Default;
+      if (fd->isMutating())
+        return SelfKind::Mutating;
+      if (fd->getSelfAccessKind() != SelfAccessKind::Consuming)
+        return SelfKind::Default;
+      // Every `&&` method imports as `consuming`.
+      const auto *method =
+          dyn_cast_or_null<clang::CXXMethodDecl>(decl->getClangDecl());
+      if (method && (method->isConst() || fd->getDeclContext()
+                                              ->getSelfInterfaceType()
+                                              ->isForeignReferenceType()))
+        return SelfKind::Default;
+      return SelfKind::Consuming;
     };
-    bool isFuncMutating = isMutating(func);
-    TinyPtrVector<Decl *> sameMutating;
+    SelfKind funcSelfKind = getSelfKind(func);
+    TinyPtrVector<Decl *> sameSelfKind;
     for (Decl *candidate : selected)
-      if (isMutating(candidate) == isFuncMutating)
-        sameMutating.push_back(candidate);
-    if (!sameMutating.empty())
-      selected = sameMutating;
+      if (getSelfKind(candidate) == funcSelfKind)
+        sameSelfKind.push_back(candidate);
+    if (!sameSelfKind.empty())
+      selected = sameSelfKind;
   }
 
   return selected;
@@ -11068,7 +11083,11 @@ Type importer::getCellParameterProjection(Type type,
                                           clang::QualType clangType) {
   bool isConst;
   Type referent = getCellReferent(type, isConst);
-  bool isReference = clangType->isLValueReferenceType();
+  // A `const T &&` is borrowed like a `const T &`. A cell cannot spell a
+  // non-const `T &&`, which is consumed.
+  bool isReference = clangType->isLValueReferenceType() ||
+                     (clangType->isRValueReferenceType() &&
+                      clangType->getPointeeType().isConstQualified());
   if (!referent || !(isReference || isSinglePointer(clangType)) ||
       clangType->getPointeeType().isConstQualified() != isConst)
     return Type();

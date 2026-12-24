@@ -137,13 +137,10 @@ func plainConstRef(_ x: CInt) -> CInt { return x }
 func consumeConstRef(_ x: consuming CInt) -> CInt { return x }
 
 
-// RValue references are rejected.
+// An rvalue reference result is rejected (rvalue reference parameters are in
+// rvalue-references-typechecker.swift).
 
-// expected-error@+2{{global function 'takesRvalueRef(consuming:)' cannot implement C++ function 'takesRvalueRef' because rvalue reference parameters and return types are not yet supported}}
-@cxx @implementation
-func takesRvalueRef(consuming x: consuming CInt) {}
-
-// expected-error@+2{{global function 'returnsRvalueRef()' cannot implement C++ function 'returnsRvalueRef' because rvalue reference parameters and return types are not yet supported}}
+// expected-error@+2{{global function 'returnsRvalueRef()' cannot implement C++ function 'returnsRvalueRef' because rvalue reference return types are not yet supported}}
 @cxx @implementation
 func returnsRvalueRef() -> UnsafeMutablePointer<CInt> { fatalError() }
 

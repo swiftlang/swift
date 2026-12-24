@@ -64,9 +64,8 @@ int missingUnsafeUnnamed(int &);
 int plainConstRef(const int &x);
 int consumeConstRef(const int &x);
 
-// Rejected: rvalue references.
+// Rejected: an rvalue reference result.
 
-void takesRvalueRef(int &&x);
 int &&returnsRvalueRef();
 
 // Rejected: spelling a reference parameter as a pointer.

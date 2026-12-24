@@ -86,6 +86,9 @@ int main() {
     int read = readTracked(t);
     printf("readTracked: %d copies=%d\n", read, copies);
     // CHECK-NEXT: readTracked: 7 copies=0
+    read = readTrackedRvalue(static_cast<const Tracked &&>(t));
+    printf("readTrackedRvalue: %d copies=%d\n", read, copies);
+    // CHECK-NEXT: readTrackedRvalue: 7 copies=0
     bumpTracked(t);
     printf("bumpTracked: %d copies=%d\n", t.value, copies);
     // CHECK-NEXT: bumpTracked: 8 copies=0

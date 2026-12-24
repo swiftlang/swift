@@ -50,6 +50,16 @@ public func readTracked(_ t: Ref<Cell<Tracked>>) -> CInt {
   return t.value.withUnsafePointer { $0.pointee.value }
 }
 
+// int readTrackedRvalue(const Tracked &&t);
+// CHECK-LABEL: sil {{.*}}[asmname "{{.*}}readTrackedRvalue{{.*}}"] [ossa] @$s4main17readTrackedRvalue{{.*}}FTo : $@convention(c) (@guaranteed Ref<Cell<Tracked>>) -> Int32 {
+// CHECK:       bb0(%0 : @guaranteed $Ref<Cell<Tracked>>):
+// CHECK-NOT:     {{copy_addr|load \[copy\]|load \[take\]|destroy_addr}}
+// CHECK:       } // end sil function '$s4main17readTrackedRvalue{{.*}}FTo'
+@cxx @implementation
+public func readTrackedRvalue(consuming t: Ref<Cell<Tracked>>) -> CInt {
+  return t.value.withUnsafePointer { $0.pointee.value }
+}
+
 // void bumpMoveOnly(MoveOnly &m);
 // CHECK-LABEL: sil {{.*}}[asmname "{{.*}}bumpMoveOnly{{.*}}"] [ossa] @$s4main12bumpMoveOnlyyys3RefVys11MutableCellVySo0cD0VGGFTo : $@convention(c) (@guaranteed Ref<MutableCell<MoveOnly>>) -> () {
 // CHECK:       bb0(%0 : @guaranteed $Ref<MutableCell<MoveOnly>>):
