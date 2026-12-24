@@ -280,8 +280,11 @@ public:
   }
 
   /// Turn an argument list into a matching tuple or paren pattern.
+  ///
+  /// Each argument becomes a sub-pattern, so an 'inout' argument such as
+  /// `&x` ends up as an expression pattern, which is diagnosed when it's
+  /// type-checked.
   Pattern *composeTupleOrParenPattern(ArgumentList *args) {
-    assert(!args->hasAnyInOutArgs());
     if (auto *unary = args->getUnlabeledUnaryExpr()) {
       auto *subPattern = getSubExprPattern(unary);
       return new (Context)

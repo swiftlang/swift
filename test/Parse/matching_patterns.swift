@@ -410,3 +410,21 @@ func testNonBinding6(y: [Int], z: Int) -> Int {
     0
   }
 }
+
+// An 'inout' argument in an enum element pattern is matched as an expression.
+enum InOutPayload {
+  case one(Int)
+  case two(x: Int, y: Int)
+}
+func testInOutArgumentInEnumElementPattern(_ e: InOutPayload) {
+  var v = 0
+  switch e {
+  case .one(&v): break // expected-error {{'&' used with non-inout argument of type 'Int'}}
+  case InOutPayload.two(x: &v, y: 1): break // expected-error {{'&' used with non-inout argument of type 'Int'}}
+  case let .two(x: &v, y: w): _ = w
+  // expected-error@-1 {{pattern cannot match values of type 'Int'}}
+  // expected-error@-2 {{pattern variable binding cannot appear in an expression}}
+  default: break
+  }
+  if case .one(&v) = e {} // expected-error {{'&' used with non-inout argument of type 'Int'}}
+}
