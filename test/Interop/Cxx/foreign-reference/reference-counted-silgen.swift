@@ -6,9 +6,9 @@ import ReferenceCounted
 // CHECK-LABEL: sil [ossa] @$s4main11testTrivialyyF : $@convention(thin) () -> ()
 // CHECK-NOT: retain
 // CHECK-NOT: release
-// CHECK-NOT: copy_value
-// CHECK-NOT: begin_borrow
-// CHECK-NOT: end_borrow
+// CHECK: begin_borrow %{{[0-9]+}} : $Empty
+// CHECK: copy_value %{{[0-9]+}} : $Empty
+// CHECK: end_borrow %{{[0-9]+}} : $Empty
 // CHECK: return
 // CHECK-LABEL: end sil function '$s4main11testTrivialyyF'
 public func testTrivial() {

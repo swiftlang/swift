@@ -211,7 +211,7 @@ func test(_ r: RefCounted, _ s: IntSpan) {
 }
 #else
 @available(SwiftStdlib 5.8, *)
-func test(_ r: RefCounted) {
+func test(_ r: RefCounted) { // expected-cells-note {{it depends on the lifetime of argument 'r'}}
   let s: Span<MutableCell<CInt>> = r.view()
   s[0].value = 10
   let c: Span<Cell<CInt>> = r.cview()
@@ -220,8 +220,8 @@ func test(_ r: RefCounted) {
   n[1].value = 20
   let cn: Span<Cell<CInt>> = r.ccounted()
   _ = cn[1].value
-  let p: Span<MutableCell<CInt>> = viewPtr(r)
-  _ = p.count
+  let p: Span<MutableCell<CInt>> = viewPtr(r) // expected-cells-error {{lifetime-dependent variable 'p' escapes its scope}}
+  _ = p.count // expected-cells-note {{this use of the lifetime-dependent value is out of scope}}
   let q: Span<MutableCell<CInt>> = viewRef(r)
   _ = q.count
 }

@@ -1,5 +1,6 @@
-// RUN: %target-swift-emit-irgen %s -I %S/Inputs -cxx-interoperability-mode=default -Xcc -fignore-exceptions -target %target-swift-5.8-abi-triple | %FileCheck %s
+// RUN: %target-swift-emit-irgen %s -I %S/Inputs -cxx-interoperability-mode=default -Xcc -fignore-exceptions -target %target-swift-5.8-abi-triple -Onone | %FileCheck %s
 
+import POD
 import ReferenceCounted
 
 
@@ -75,3 +76,28 @@ public func getArrayOfLocalCount() -> [NS.LocalCount] {
 // CHECK:        [[C:%.*]] = call ptr @{{_ZN2NS10LocalCount6createEv|"\?create\@LocalCount\@NS\@\@SAPEAU12\@XZ"}}()
 // CHECK-NEXT:   call void @{{_Z8LCRetainPN2NS10LocalCountE|"\?LCRetain\@\@YAXPEAULocalCount\@NS\@\@\@Z"}}(ptr [[C]])
 // CHECK:      }
+
+// Copying a shared FRT calls its retain operation; copying an immortal FRT
+// (IntPair) emits nothing, even with optimizations disabled.
+
+// CHECK:      define {{.*}}swiftcc { ptr, ptr } @"$s4main12copyImmortalySo7IntPairV_ADtADF"(ptr %0)
+// CHECK-NOT:    {{[Rr]etain|[Rr]elease}}
+// CHECK:        ret { ptr, ptr }
+public func copyImmortal(_ x: IntPair) -> (IntPair, IntPair) { (x, x) }
+
+// CHECK:      define {{.*}}swiftcc { ptr, ptr } @"$s4main10copySharedySo2NSO10LocalCountV_AFtAFF"(ptr %0)
+// CHECK:        call void @{{_Z8LCRetainPN2NS10LocalCountE|"\?LCRetain\@\@YAXPEAULocalCount\@NS\@\@\@Z"}}(ptr %0)
+// CHECK:        call void @{{_Z8LCRetainPN2NS10LocalCountE|"\?LCRetain\@\@YAXPEAULocalCount\@NS\@\@\@Z"}}(ptr %0)
+// CHECK:        ret { ptr, ptr }
+public func copyShared(_ x: NS.LocalCount) -> (NS.LocalCount, NS.LocalCount) { (x, x) }
+
+// CHECK:      define {{.*}}swiftcc { ptr, ptr } @"$s4main13boundImmortalyx_xtxSo7IntPairVRbzlF"(ptr %0, ptr %T)
+// CHECK-NOT:    {{[Rr]etain|[Rr]elease}}
+// CHECK:        ret { ptr, ptr }
+public func boundImmortal<T: IntPair>(_ t: T) -> (T, T) { (t, t) }
+
+// CHECK:      define {{.*}}swiftcc { ptr, ptr } @"$s4main11boundSharedyx_xtxSo2NSO10LocalCountVRbzlF"(ptr %0, ptr %T)
+// CHECK:        call void @{{_Z8LCRetainPN2NS10LocalCountE|"\?LCRetain\@\@YAXPEAULocalCount\@NS\@\@\@Z"}}(ptr %0)
+// CHECK:        call void @{{_Z8LCRetainPN2NS10LocalCountE|"\?LCRetain\@\@YAXPEAULocalCount\@NS\@\@\@Z"}}(ptr %0)
+// CHECK:        ret { ptr, ptr }
+public func boundShared<T: NS.LocalCount>(_ t: T) -> (T, T) { (t, t) }
