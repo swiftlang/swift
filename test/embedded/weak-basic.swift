@@ -88,10 +88,11 @@ var sink: Int = 0
   print("live->nil \(load(h.ref))")
   // CHECK: live->nil -1
 
+  // `a` and `b` are copyable, so the optimizer may swap the two releases.
   a = nil
-  // CHECK: deinit 2
+  // CHECK-DAG: deinit 2
   b = nil
-  // CHECK: deinit 3
+  // CHECK-DAG: deinit 3
 }
 
 // Assigning over a slot whose object has already died.

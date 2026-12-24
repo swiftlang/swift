@@ -93,10 +93,11 @@ func load(_ t: Target?) -> Int { return t?.id ?? -1 }
   p.deallocate()
   q.deallocate()
 
+  // `t` and `u` are copyable, so the optimizer may swap the two releases.
   t = nil
-  // CHECK: deinit 3
+  // CHECK-DAG: deinit 3
   u = nil
-  // CHECK: deinit 4
+  // CHECK-DAG: deinit 4
 }
 
 // swift_weakTakeInit: moving a weak reference into uninitialized memory leaves
