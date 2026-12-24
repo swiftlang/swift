@@ -143,3 +143,16 @@ struct NoncopyablePointee: ~Copyable {
     value += 1
   }
 }
+
+// CHECK-LLVM-IR-LABEL: define{{.*}}testInstrumentGenericInout{{.*}}(ptr noalias %0, ptr %T)
+func testInstrumentGenericInout<T>(_ p: inout T) {
+// CHECK-LLVM-IR: [[SIZE:%.*]] = load i64, ptr
+// CHECK-LLVM-IR: [[NONEMPTY:%.*]] = icmp ne i64 [[SIZE]], 0
+// CHECK-LLVM-IR: br i1 [[NONEMPTY]], label %tsan.nonempty, label %tsan.cont
+// CHECK-LLVM-IR: tsan.nonempty:
+// CHECK-LLVM-IR: call void @__tsan_external_write(ptr %0, ptr null, ptr inttoptr (i64 1 to ptr))
+// CHECK-LLVM-IR: br label %tsan.cont
+// CHECK-LLVM-IR: tsan.cont:
+// CHECK-LLVM-IR: {{call|invoke}} swiftcc void @"$s20tsan_instrumentation10takesInoutyyxzlF"(ptr noalias %0, ptr %T)
+  takesInout(&p)
+}

@@ -1573,16 +1573,40 @@ void irgen::emitBuiltinCall(IRGenFunction &IGF, const BuiltinInfo &Builtin,
     auto address = args.claimNext();
 
     // The tsanInoutAccess builtin takes a single argument, the address
-    // of the accessed storage
+    // of the accessed storage.
     SILType accessedType = argTypes[0];
+    auto &ti = IGF.IGM.getTypeInfo(accessedType);
 
     // Empty types (such as structs without stored properties) have a
-    // meaningless value for their address. We not should call into the
+    // meaningless value for their address. We should not call into the
     // TSan runtime to check for data races on accesses on such addresses.
-    if (!IGF.IGM.getTypeInfo(accessedType)
-        .isKnownEmpty(ResilienceExpansion::Maximal)) {
-      IGF.emitTSanInoutAccessCall(address);
+    if (ti.isKnownEmpty(ResilienceExpansion::Maximal)) {
+      return;
     }
+
+    // Fixed-size non-empty types always have a valid address. Non-ABI-accessible
+    // types (such as OpaqueImmovableTypeInfo) cannot query dynamic size via VWT.
+    if (ti.isFixedSize(ResilienceExpansion::Maximal) || !ti.isABIAccessible()) {
+      IGF.emitTSanInoutAccessCall(address);
+      return;
+    }
+
+    // Non-fixed-size types (such as generic archetypes or resilient types)
+    // may still be zero-sized at runtime and therefore carry an undef address.
+    // Guard the TSan runtime call on dynamic size != 0.
+    auto *size = ti.getSize(IGF, accessedType.getObjectType());
+    auto *isNonEmpty =
+        IGF.Builder.CreateICmpNE(size, IGF.IGM.getSize(Size(0)));
+
+    auto *nonEmptyBB = IGF.createBasicBlock("tsan.nonempty");
+    auto *contBB = IGF.createBasicBlock("tsan.cont");
+    IGF.Builder.CreateCondBr(isNonEmpty, nonEmptyBB, contBB);
+
+    IGF.Builder.emitBlock(nonEmptyBB);
+    IGF.emitTSanInoutAccessCall(address);
+    IGF.Builder.CreateBr(contBB);
+
+    IGF.Builder.emitBlock(contBB);
     return;
   }
 
