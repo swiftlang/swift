@@ -2152,3 +2152,26 @@ struct TestInitError {
   // expected-error@+1 {{cannot convert value of type 'Int' to specified type 'WrapperWithFailableInit<Int>'}}
   @WrapperWithFailableInit var value: Int = 10
 }
+
+
+// A mismatch between the property type and the 'wrappedValue' type is anchored
+// on the property, not on an expression, so it doesn't get expression fix-its.
+class MismatchBase {}
+class MismatchDerived: MismatchBase {}
+@propertyWrapper struct WrapsString { var wrappedValue: String }
+@propertyWrapper struct WrapsInt { var wrappedValue: Int }
+@propertyWrapper struct WrapsOptionalInt { var wrappedValue: Int? }
+@propertyWrapper struct WrapsMismatchBase { var wrappedValue: MismatchBase }
+@propertyWrapper struct WrapsMismatchDerived { var wrappedValue: MismatchDerived }
+
+struct WrappedValueMismatchFixIts {
+  @WrapsString var substring: Substring // expected-error {{property type 'Substring' does not match 'wrappedValue' type 'String'}} {{none}}
+  @WrapsInt var int32: Int32 // expected-error {{property type 'Int32' does not match 'wrappedValue' type 'Int'}} {{none}}
+  @WrapsOptionalInt var int: Int // expected-error {{property type 'Int' does not match 'wrappedValue' type 'Int?'}} {{none}}
+  @WrapsMismatchBase var derived: MismatchDerived // expected-error {{property type 'MismatchDerived' does not match 'wrappedValue' type 'MismatchBase'}} {{none}}
+  @WrapsMismatchDerived var base: MismatchBase // expected-error {{property type 'MismatchBase' does not match 'wrappedValue' type 'MismatchDerived'}} {{none}}
+
+  func local() {
+    @WrapsString var substring: Substring // expected-error {{property type 'Substring' does not match 'wrappedValue' type 'String'}} {{none}}
+  }
+}

@@ -3582,6 +3582,11 @@ bool ContextualFailure::tryIntegerCastFixIts(
   if (!isIntegerType(fromType) || !isIntegerType(toType))
     return false;
 
+  // The fix-its below rewrite the anchor, so it has to be an expression.
+  auto *expr = getAsExpr(anchor);
+  if (!expr)
+    return false;
+
   auto getInnerCastedExpr = [&](const Expr *expr) -> Expr * {
     if (auto *CE = dyn_cast<CoerceExpr>(expr))
       return CE->getSubExpr();
@@ -3594,15 +3599,13 @@ bool ContextualFailure::tryIntegerCastFixIts(
     return CE->getArgs()->getUnlabeledUnaryExpr();
   };
 
-  if (auto *expr = getAsExpr(anchor)) {
-    if (Expr *innerE = getInnerCastedExpr(expr)) {
-      Type innerTy = getType(innerE);
-      if (TypeChecker::isConvertibleTo(innerTy, toType, getDC())) {
-        // Remove the unnecessary cast.
-        diagnostic.fixItRemoveChars(getLoc(), innerE->getStartLoc())
-            .fixItRemove(getSourceRange().End);
-        return true;
-      }
+  if (Expr *innerE = getInnerCastedExpr(expr)) {
+    Type innerTy = getType(innerE);
+    if (TypeChecker::isConvertibleTo(innerTy, toType, getDC())) {
+      // Remove the unnecessary cast.
+      diagnostic.fixItRemoveChars(getLoc(), innerE->getStartLoc())
+          .fixItRemove(getSourceRange().End);
+      return true;
     }
   }
 
@@ -3648,7 +3651,11 @@ bool ContextualFailure::trySequenceSubsequenceFixIts(
   // Wrap in String.init
   if (getFromType()->isSubstring()) {
     if (getToType()->isString()) {
-      auto *anchor = castToExpr(getAnchor())->getSemanticsProvidingExpr();
+      auto *anchor = getAsExpr(getAnchor());
+      if (!anchor)
+        return false;
+
+      anchor = anchor->getSemanticsProvidingExpr();
 
       if (auto *call = dyn_cast<CallExpr>(anchor)) {
         auto *fnExpr = call->getFn();
@@ -3670,6 +3677,11 @@ bool ContextualFailure::trySequenceSubsequenceFixIts(
 
 bool ContextualFailure::tryTypeCoercionFixIt(
     InFlightDiagnostic &diagnostic) const {
+  // The fix-its below are inserted after the anchor, so it has to be an
+  // expression.
+  if (!getAsExpr(getAnchor()))
+    return false;
+
   auto fromType = getFromType();
   auto toType = getToType();
 
