@@ -20,6 +20,7 @@ add_swift_unittest(SwiftBasicTests
   FileSystemTest.cpp
   FileTypes.cpp
   FixedBitSetTest.cpp
+  FlagSetTest.cpp
   FrozenMultiMapTest.cpp
   ImmutablePointerSetTest.cpp
   JSONSerialization.cpp
