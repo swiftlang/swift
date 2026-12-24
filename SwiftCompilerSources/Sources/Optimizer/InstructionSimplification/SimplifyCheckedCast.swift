@@ -95,6 +95,12 @@ private extension UnconditionalCheckedCastInst {
     else {
       return
     }
+    // `any P` also requires Copyable and Escapable, even if P itself does not.
+    guard !sourceInstanceType.loweredType(in: parentFunction).isMoveOnly,
+          sourceInstanceType.isEscapable
+    else {
+      return
+    }
     
     let builder = Builder(before: self, context)
     let conformances = sourceInstanceType.collectExistentialConformances(existentialType: targetInstanceType)
