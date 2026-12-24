@@ -383,11 +383,12 @@ PrintOptions PrintOptions::printSwiftInterfaceFile(ModuleDecl *ModuleToPrint,
       //
       // A Safe Foreign Function Implementation (SafeFFImpl) is the exception:
       // no C declaration declares its Swift signature, and clients can call it
-      // directly, so print it.
+      // directly, so print it. Not that of a virtual C++ method, which
+      // clients cannot call.
       if (auto AFD = dyn_cast<AbstractFunctionDecl>(D)) {
         if (options.excludeAttrKind(DeclAttrKind::ObjCImplementation) &&
             AFD->isObjCImplementation() && AFD->getCDeclKind() &&
-            !AFD->isSafeFFImpl())
+            (!AFD->isSafeFFImpl() || AFD->isSafeFFImplOfVirtualMethod()))
           return false;
       }
 
@@ -1683,10 +1684,10 @@ void PrintAST::printAttributes(const Decl *D) {
     }
   }
 
-  // Suppress @c on a Safe Foreign Function Implementation
+  // Suppress @c and @cxx on a Safe Foreign Function Implementation
   // (SafeFFImpl) printed without @implementation. Without @implementation, @c
   // would declare an ordinary C function but it wouldn't be allowed because it
-  // uses Safe non-C types in its interface.
+  // uses Safe non-C types in its interface, and @cxx isn't allowed at all.
   // TODO: This is here specifically for generating `.swiftinterface` files
   // but the correct design needs to be decided for other users of this code
   // (#95293).
@@ -1694,6 +1695,7 @@ void PrintAST::printAttributes(const Decl *D) {
     if (AFD->isSafeFFImpl() &&
         Options.excludeAttrKind(DeclAttrKind::ObjCImplementation)) {
       scope.Options.ExcludeAttrList.push_back(DeclAttrKind::CDecl);
+      scope.Options.ExcludeAttrList.push_back(DeclAttrKind::CxxDecl);
     }
   }
 

@@ -2034,8 +2034,8 @@ ERROR(attr_objc_implementation_func_not_found,none,
       (StringRef, ValueDecl*))
 ERROR(attr_objc_implementation_func_ambiguous_overload,none,
       "%kind0 could implement any of several imported overloads of '%1' that "
-      "have the same signature in Swift",
-      (ValueDecl*, StringRef))
+      "have the same %select{signature in Swift|safe-interop signature}2",
+      (ValueDecl*, StringRef, bool))
 NOTE(attr_objc_implementation_fixit_remove_category_name,none,
      "remove arguments to implement the main '@interface' for this class",
      ())
@@ -2045,22 +2045,23 @@ ERROR(attr_objc_implementation_no_category_for_func,none,
       (ValueDecl*))
 ERROR(implementation_safe_requires_c,none,
       "'@implementation' of %kind0 with a safe-interop parameter or result "
-      "type requires a non-underscored '@c' attribute",
+      "type requires '@cxx' or a non-underscored '@c' attribute",
       (ValueDecl*))
 ERROR(implementation_safe_requires_feature,none,
       "'@implementation' of %kind0 with a safe-interop parameter or result "
       "type requires the experimental feature 'SafeForeignFunctionImpl'",
       (ValueDecl *))
 ERROR(implementation_safe_no_annotations,none,
-      "cannot lower safe-interop '@implementation' of %kind0 to a C signature",
-      (ValueDecl *))
+      "cannot lower safe-interop '@implementation' of %kind0 to a "
+      "%select{C|C++}1 signature",
+      (ValueDecl *, bool))
 NOTE(implementation_safe_no_signature_here,none,
      "no safe-interop signature can be derived from the declaration of %0",
      (const ValueDecl *))
 ERROR(implementation_safe_cannot_lower,none,
-      "cannot generate a C entry point for safe-interop '@implementation' of "
-      "%kind0",
-      (ValueDecl *))
+      "cannot generate a %select{C|C++}1 entry point for safe-interop "
+      "'@implementation' of %kind0",
+      (ValueDecl *, bool))
 ERROR(implementation_safe_param_type_mismatch,none,
       "'@implementation' %kind0 parameter %1 has type %2, but the matching C "
       "declaration requires %3",
@@ -2406,6 +2407,33 @@ NOTE(cxx_self_aliasing,none,
      (bool))
 NOTE(cxx_reference_param_declared_here,none,
      "%select{parameter|%1}0 declared as a C++ reference here",
+     (bool, const clang::NamedDecl *))
+ERROR(cxx_safe_impl_superclass_conflict,none,
+      "%kind0 cannot implement C++ function '%1' because superclass %2 has a "
+      "method with the same name and type",
+      (ValueDecl *, StringRef, const ClassDecl *))
+ERROR(cxx_safe_impl_param_count_mismatch,none,
+      "%kind0 cannot implement C++ function '%1' because it must have %2 "
+      "parameter%s2",
+      (ValueDecl *, StringRef, unsigned))
+ERROR(cxx_safe_impl_param_type_mismatch,none,
+      "%kind0 cannot implement C++ function '%1' because parameter %2 must "
+      "have type %3",
+      (ValueDecl *, StringRef, const ParamDecl *, Type))
+ERROR(cxx_safe_impl_param_ownership_mismatch,none,
+      "%kind0 cannot implement C++ function '%1' because parameter %2 must "
+      "%select{not |}3be '%4'",
+      (ValueDecl *, StringRef, const ParamDecl *, bool, StringRef))
+ERROR(cxx_safe_impl_param_requires_inout,none,
+      "%kind0 cannot implement C++ function '%1' because parameter %2 must be "
+      "'inout' to match a C++ reference",
+      (ValueDecl *, StringRef, const ParamDecl *))
+ERROR(cxx_safe_impl_result_type_mismatch,none,
+      "%kind0 cannot implement C++ function '%1' because its result type "
+      "must be %2",
+      (ValueDecl *, StringRef, Type))
+NOTE(cxx_safe_impl_param_declared_here,none,
+     "%select{parameter|%1}0 declared here",
      (bool, const clang::NamedDecl *))
 NOTE(cdecl_suggest_objc,none,
      "use '@objc' to expose this function to Objective-C",

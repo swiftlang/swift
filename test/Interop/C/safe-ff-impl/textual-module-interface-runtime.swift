@@ -53,7 +53,9 @@ module CHeader {
 #define __counted_by(x) __attribute__((__counted_by__(x)))
 #define __noescape __attribute__((__noescape__))
 
-int sum_span(const int * _Nonnull __counted_by(len) __noescape x, int len);
+// `restrict`, so that the implementation takes a `Span<CInt>`, like the
+// safe wrapper.
+int sum_span(const int *__restrict__ _Nonnull __counted_by(len) __noescape x, int len);
 
 //--- Impl.swift
 import CHeader

@@ -603,7 +603,10 @@ void Decl::attachInternalMacro(MacroDecl *macro, MacroRole role) {
   // source lookup cache may already have been populated. The normal
   // cache-population path won't find it; register the names it introduces
   // explicitly so unqualified lookup of those names finds the expanded peer.
-  getModuleContext()->recordMacroIntroducedNames(this, customAttr, macro, role);
+  // The peer of a member is not a top-level declaration.
+  if (getDeclContext()->isModuleScopeContext())
+    getModuleContext()->recordMacroIntroducedNames(this, customAttr, macro,
+                                                   role);
 }
 
 unsigned Decl::getAttachedMacroDiscriminator(DeclBaseName macroName,
@@ -1303,6 +1306,15 @@ Decl *Decl::getMacroExpansionOriginatingDecl() const {
   if (!sf || sf->Kind != SourceFileKind::MacroExpansion)
     return nullptr;
   return dyn_cast<Decl *>(sf->getMacroExpansion());
+}
+
+Decl *Decl::getCorrespondingSafeFFImpl() const {
+  auto *sf = getModuleContext()->getSourceFileContainingLocation(getLoc());
+  CustomAttr *attr = sf ? sf->getAttachedMacroAttribute() : nullptr;
+  MacroDecl *macro = attr ? attr->getResolvedMacro() : nullptr;
+  if (!macro || !macro->isSafeFFImplMacro())
+    return nullptr;
+  return getMacroExpansionOriginatingDecl();
 }
 
 bool Decl::isInMacroExpansionFromClangHeader() const {
@@ -2768,6 +2780,27 @@ bool AbstractFunctionDecl::isSafeFFImpl() const {
   return isObjCImplementation() && hasSafeInteropSignature();
 }
 
+bool AbstractFunctionDecl::isSafeFFImplOfVirtualMethod() const {
+  // Only a C++ method is virtual.
+  if (!isInstanceMember() || !getAttrs().hasAttribute<CxxDeclAttr>() ||
+      !isSafeFFImpl())
+    return false;
+
+  auto interfaces = getAllImplementedObjCDecls();
+  if (interfaces.size() != 1)
+    return false;
+  const auto *interface = dyn_cast<FuncDecl>(interfaces.front());
+  if (!interface)
+    return false;
+  // A virtual method of a foreign reference type is imported as a thunk.
+  auto *loader = getASTContext().getClangModuleLoader();
+  if (const auto *original = loader->getOriginalForVirtualThunk(interface))
+    interface = original;
+  const auto *method =
+      dyn_cast_or_null<clang::CXXMethodDecl>(interface->getClangDecl());
+  return method && method->isVirtual();
+}
+
 bool Decl::hasOnlyCEntryPoint() const {
   if (ExternAttr::find(getAttrs(), ExternKind::C))
     return true;
@@ -2788,8 +2821,11 @@ bool Decl::hasOnlyCEntryPoint() const {
     }
   }
 
-  if (getAttrs().hasAttribute<CxxDeclAttr>())
-    return true;
+  if (getAttrs().hasAttribute<CxxDeclAttr>()) {
+    // As for `@c`, the peer of a SafeFFImpl provides the C++ entry point.
+    auto *AFD = dyn_cast<AbstractFunctionDecl>(this);
+    return !(AFD && AFD->isSafeFFImpl());
+  }
 
   // @objc global function with a C-compatible signature uses the @c model
   // (single C entry point, no Swift symbol or bridging thunk).
@@ -6337,6 +6373,19 @@ bool ValueDecl::isObjCMemberImplementation() const {
               this, [&]() { return this->getFormalAccess(); });
 }
 
+/// Whether a use in \p useDC can name the Safe Foreign Function
+/// Implementation (SafeFFImpl) \p safeDecl.
+static bool isSafeFFImplAccessibleFrom(const DeclContext *useDC,
+                                       const AbstractFunctionDecl *safeDecl) {
+  if (!safeDecl->isSafeFFImplOfVirtualMethod())
+    return true;
+
+  // Only the `@_AddSafeFFImplPeer` peer generated for it calls the
+  // implementation of a virtual method.
+  const Decl *use = useDC->getInnermostDeclarationDeclContext();
+  return use && use->getCorrespondingSafeFFImpl() == safeDecl;
+}
+
 /// Checks if \p VD may be used from \p useDC, taking \@testable and \@_spi
 /// imports into account.
 ///
@@ -6357,7 +6406,8 @@ static bool checkAccess(const DeclContext *useDC, const ValueDecl *VD,
   //
   // Exception: a Safe Foreign Function Implementation (SafeFFImpl) remains
   // callable from Swift. Its C entry point is a separate, generated
-  // `@_AddSafeFFImplPeer` peer that calls into the Swift function.
+  // `@_AddSafeFFImplPeer` peer that calls into the Swift function. The
+  // SafeFFImpl of a virtual C++ method is callable from that peer only.
   //
   // FIXME: Passing `true` for `isAccessOnSelf` may cause false positives.
   //
@@ -6368,7 +6418,7 @@ static bool checkAccess(const DeclContext *useDC, const ValueDecl *VD,
   auto *AFD = dyn_cast<AbstractFunctionDecl>(VD);
   if ((VD->isObjCImplementation() ||
        isObjCMemberImplementation(VD, getAccessLevel)) &&
-      !(AFD && AFD->isSafeFFImpl()) &&
+      !(AFD && AFD->isSafeFFImpl() && isSafeFFImplAccessibleFrom(useDC, AFD)) &&
       VD->getAccessSemanticsFromContext(useDC, /*isAccessOnSelf=*/true) !=
           AccessSemantics::DirectToStorage)
     return false;

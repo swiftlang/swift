@@ -68,29 +68,6 @@ using namespace importer;
 #define DLOG_SCOPE(x) do {} while(false);
 #endif
 
-namespace SafeFFImpl {
-/// Whether \p ty has a bounds-safety annotation that SafeFFImpl doesn't
-/// transform yet but might in the future.
-static bool
-isCurrentlyUnsupportedBoundsSafetyAnnotatedType(clang::QualType ty) {
-  // `__ended_by`, `__null_terminated`, and `__terminated_by` may be supported
-  // in the future.
-  if (ty->isDynamicRangePointerType() || ty->isValueTerminatedType())
-    return true;
-  // `__single` and `__counted_by` or `__sized_by` on the same pointer convey
-  // conflicting information, so ideally we wouldn't see both
-  // (swiftlang/llvm-project#15548). For now, let `__counted_by` win, which is
-  // the right answer when the `__single` comes from a typedef:
-  //
-  // ```
-  // typedef int *__single IntTy;
-  // int test(IntTy __counted_by(count) ptr, size_t count);
-  // ```
-  return ty->hasAttr(clang::attr::PtrSingle) &&
-         !ty->getAs<clang::CountAttributedType>();
-}
-} // namespace SafeFFImpl
-
 namespace {
 #ifndef NDEBUG
 struct LogIndentTracker {
@@ -129,6 +106,26 @@ static clang::QualType getStdSpanElementType(clang::QualType clangType) {
   auto *decl = dyn_cast<clang::ClassTemplateSpecializationDecl>(
       clangType->getAsCXXRecordDecl());
   return decl ? decl->getTemplateArgs()[0].getAsType() : clang::QualType();
+}
+
+/// The element type of the `std::span` \p clangType, with the type aliases it
+/// is written with. Swift source can name an alias but not the template
+/// instantiation behind it.
+static clang::QualType
+getStdSpanElementTypeAsWritten(const clang::ASTContext &ctx,
+                               clang::QualType clangType) {
+  clang::QualType element = getStdSpanElementType(clangType);
+  if (element.isNull())
+    return element;
+  const auto *written = clangType->getAs<clang::TemplateSpecializationType>();
+  if (!written || written->template_arguments().empty())
+    return element;
+  // The arguments of an alias template are not those of `std::span`.
+  const clang::TemplateArgument &argument = written->template_arguments()[0];
+  if (argument.getKind() != clang::TemplateArgument::Type ||
+      !ctx.hasSameType(argument.getAsType(), element))
+    return element;
+  return argument.getAsType();
 }
 
 /// Returns the index of the Swift parameter that the clang parameter at
@@ -1623,6 +1620,17 @@ struct SafeFFImplParamInfo : ClangBoundsInfo {
   /// Referenced purely as another parameter's bound, so dropped from the
   /// forwarding call.
   bool isElidedBoundsParam = false;
+  /// The span has cells for elements.
+  bool hasCellElements = false;
+  /// The element type of a `std::span` that does not escape, which carries
+  /// its own bounds, and whether its elements can be written to.
+  Type stdSpanElement = Type();
+  bool isStdSpanMutable = false;
+
+  bool isStdSpan() const { return !stdSpanElement.isNull(); }
+  /// Whether the parameter is a span or a buffer pointer in the safe
+  /// signature.
+  bool isTransformed() const { return hasBoundsAnnotation() || isStdSpan(); }
 };
 
 /// The classification of a (possibly optional) pointer type.
@@ -1668,22 +1676,34 @@ struct SafeBufferSpelling {
   /// The pointer is an `OpaquePointer`, which the raw buffer initializers do
   /// not accept directly; it has to be converted to an `UnsafeRawPointer`.
   bool castToRawPointer = false;
+  /// "MutableCell" or "Cell" if the elements are cells of `pointee`, to which
+  /// the pointer has to be rebound.
+  StringRef cellName = {};
 
   /// Select the type for a parameter based on its bounds flags and mutability.
   static SafeBufferSpelling forParam(const SafeFFImplParamInfo &info,
                                      Type pty) {
-    ASSERT(info.CAT && "std::span not yet supported in _AddSafeFFImplPeer");
+    // A `std::span` is rebound from its `data()`.
+    if (info.isStdSpan())
+      return {"Span",
+              "_unsafeStart",
+              "count",
+              info.stdSpanElement,
+              /*castToRawPointer=*/false,
+              info.isStdSpanMutable ? "MutableCell" : "Cell"};
+    ASSERT(info.CAT && "neither a counted pointer nor a std::span");
     auto [pointee, isMutable] = classifyPointerType(pty);
     bool span = info.nonescaping;
     bool raw = info.CAT->isCountInBytes();
 
     // Each (span, raw) combination maps to a distinct type family; within a
-    // family, mutability picks the concrete spelling.
+    // family, mutability picks the concrete spelling. A span of cells is a
+    // `Span` either way, and mutability picks the cell.
     StringRef name;
     if (span && raw)
       name = isMutable ? "MutableRawSpan" : "RawSpan";
     else if (span)
-      name = isMutable ? "MutableSpan" : "Span";
+      name = isMutable && !info.hasCellElements ? "MutableSpan" : "Span";
     else if (raw)
       name = isMutable ? "UnsafeMutableRawBufferPointer"
                        : "UnsafeRawBufferPointer";
@@ -1699,7 +1719,11 @@ struct SafeBufferSpelling {
       unwrapped = object;
     bool isOpaque = raw && unwrapped->getAnyNominal() ==
                                pty->getASTContext().getOpaquePointerDecl();
-    return {name, initLabel, countLabel, raw ? Type() : pointee, isOpaque};
+    StringRef cellName;
+    if (info.hasCellElements)
+      cellName = isMutable ? "MutableCell" : "Cell";
+    return {name,     initLabel, countLabel, raw ? Type() : pointee,
+            isOpaque, cellName};
   }
 
   /// Emit the initializer expression producing the safe value from a pointer
@@ -1709,17 +1733,34 @@ struct SafeBufferSpelling {
                         const llvm::Twine &countExpr) const {
     os << "unsafe " << name << "(" << initLabel << ": ";
     // `UnsafeRawPointer.init?(_: OpaquePointer?)` preserves optionality.
-    if (castToRawPointer)
+    if (castToRawPointer) {
       os << "UnsafeRawPointer(" << ptrExpr << ")";
-    else
+    } else if (!cellName.empty()) {
+      // A cell has the layout of its value.
+      os << "UnsafeRawPointer(" << ptrExpr << ").assumingMemoryBound(to: ";
+      printElementTypeName(os);
+      os << ".self)";
+    } else {
       os << ptrExpr;
+    }
     os << ", " << countLabel << ": " << countExpr << ")";
+  }
+
+  void printElementTypeName(llvm::raw_ostream &os) const {
+    // The module selector keeps a C or C++ type named `Cell` out of the way.
+    if (!cellName.empty())
+      os << "Swift::" << cellName << "<" << pointee << ">";
+    else
+      os << pointee;
   }
 
   void printTypeName(llvm::raw_ostream &os) const {
     os << name;
-    if (pointee)
-      os << "<" << pointee << ">";
+    if (pointee) {
+      os << "<";
+      printElementTypeName(os);
+      os << ">";
+    }
   }
 
   /// The type printTypeName spells, or a null type if the standard library
@@ -1731,7 +1772,15 @@ struct SafeBufferSpelling {
       return Type();
     if (!pointee)
       return nominal->getDeclaredInterfaceType();
-    return NominalType::get(nominal, Type(), {pointee}, ctx);
+    Type element = pointee;
+    if (!cellName.empty()) {
+      auto *cell =
+          dyn_cast_or_null<NominalTypeDecl>(getKnownSingleDecl(ctx, cellName));
+      if (!cell)
+        return Type();
+      element = NominalType::get(cell, Type(), {pointee}, ctx);
+    }
+    return NominalType::get(nominal, Type(), {element}, ctx);
   }
 
   /// Whether the type is `MutableSpan` or `MutableRawSpan`, which a parameter
@@ -1776,14 +1825,31 @@ std::string emitSafeValueBinding(ClangImporter::Implementation &Impl,
                                  const SafeFFImplParamInfo &info,
                                  const ParamDecl *targetParam, Type safeType,
                                  std::string bindingName, std::string countName,
-                                 bool isInout, llvm::raw_ostream &os) {
+                                 std::string dataName, bool isInout,
+                                 llvm::raw_ostream &os) {
   DLOG_SCOPE("Binding safe buffer\n");
-  ASSERT(info.CAT && "std::span not yet supported in _AddSafeFFImplPeer");
   std::string pointerName = escapeSwiftIdentifier(targetParam->getName());
   Type pty = targetParam->getInterfaceType();
   StringRef bindKeyword = isInout ? "var" : "let";
 
   SafeBufferSpelling typeInfo = SafeBufferSpelling::forParam(info, pty);
+
+  // A `std::span` holds its pointer and its count. An empty one may have no
+  // pointer, which gives an empty span.
+  if (info.isStdSpan()) {
+    os << "    let " << countName << " = Int(" << pointerName << ".size())\n";
+    os << "    let " << bindingName << " = if let " << dataName << " = unsafe "
+       << pointerName << ".data() { ";
+    typeInfo.printInitializer(os, dataName, countName);
+    os << " } else { ";
+    // A cell of a pointer, for one, is itself unsafe.
+    if (info.stdSpanElement->isUnsafe())
+      os << "unsafe ";
+    typeInfo.printTypeName(os);
+    os << "() }\n";
+    return bindingName;
+  }
+  ASSERT(info.CAT && "neither a counted pointer nor a std::span");
 
   bool isOptionalPointer = !pty->getOptionalObjectType().isNull();
 
@@ -1862,7 +1928,7 @@ std::string emitSafeValueBinding(ClangImporter::Implementation &Impl,
 /// referenced purely as another parameter's count (which are dropped from the
 /// forwarding call). \p infos is indexed by clang parameter position
 /// (`clangFD->getNumParams()` entries). Returns false if there is no safe
-/// signature.
+/// signature. The rules are the same for a C and for a C++ function.
 bool deriveParamInfo(ClangImporter::Implementation &Impl,
                      const AbstractFunctionDecl *importedAFD,
                      const clang::FunctionDecl *clangFD,
@@ -1871,13 +1937,22 @@ bool deriveParamInfo(ClangImporter::Implementation &Impl,
   assert(infos.empty());
   ASSERT(importedAFD->getParameters()->size() == clangFD->getNumParams() &&
          "imported and clang parameter lists should agree");
+  // The generated entry point is Swift source, which cannot name an unaliased
+  // template instantiation.
+  auto hasUnaliasedTemplate = [](clang::QualType type) {
+    return UnaliasedInstantiationVisitor::checkTemplates(
+        type, /*hasLifetime=*/false, /*isStdSpan=*/false);
+  };
+  // FIXME: Support operators.
+  if (clangFD->isOverloadedOperator() ||
+      hasUnaliasedTemplate(clangFD->getReturnType())) {
+    DLOG("Operator or unaliased template result\n");
+    return false;
+  }
   // A safe result isn't supported yet (#95186). Reject a `__counted_by` or
-  // `__sized_by` result, or one with an annotation that isn't supported yet,
-  // even if _SwiftifyImport keeps it unsafe: if it's made safe later, the
-  // signature changes, which would be a source break.
+  // `__sized_by` result.
   clang::QualType resultType = clangFD->getReturnType();
-  if (resultType->getAs<clang::CountAttributedType>() ||
-      SafeFFImpl::isCurrentlyUnsupportedBoundsSafetyAnnotatedType(resultType)) {
+  if (resultType->getAs<clang::CountAttributedType>()) {
     DLOG("Annotated result\n");
     return false;
   }
@@ -1895,23 +1970,38 @@ bool deriveParamInfo(ClangImporter::Implementation &Impl,
   }
   SwiftCountExprEmitter SCEE(Impl, importedAFD);
   for (const clang::ParmVarDecl *clangParam : clangFD->parameters()) {
-    // SafeFFCall doesn't generate an overload when a parameter is annotated
-    // with `__lifetimebound` (outside its legacy `SafeInteropWrappers` mode),
-    // because `__lifetimebound` doesn't guarantee that the parameter doesn't
-    // also escape some other way. Replicate that rule for now, so that
-    // decoupling SafeFFImpl from SafeFFCall doesn't change the behavior.
-    //
-    // TODO: Consider lifting this restriction for SafeFFImpl (#95776).
-    if (clangParam->hasAttr<clang::LifetimeBoundAttr>()) {
-      DLOG("Lifetimebound parameter\n");
-      return false;
-    }
-    if (SafeFFImpl::isCurrentlyUnsupportedBoundsSafetyAnnotatedType(
-            clangParam->getType())) {
-      DLOG("Currently unsupported bounds-safety annotation\n");
+    clang::QualType paramType = clangParam->getType();
+    if (hasUnaliasedTemplate(paramType)) {
+      DLOG("Unaliased template parameter\n");
       return false;
     }
     SafeFFImplParamInfo info{ClangBoundsInfo::forParam(clangParam)};
+    // A `std::span` that does not escape is a span of cells too.
+    if (info.nonescaping && isStdSpanType(paramType)) {
+      clang::QualType element =
+          getStdSpanElementTypeAsWritten(clangFD->getASTContext(), paramType);
+      // The generated source names the element type.
+      if (element.isNull() || hasUnaliasedTemplate(element)) {
+        DLOG("std::span element that cannot be named\n");
+        return false;
+      }
+      // As for a counted pointer, the element is what the imported pointer
+      // points to. A pointer to a foreign reference type is imported as an
+      // object, which has no such element.
+      Type pointerType = Impl.importTypeIgnoreIUO(
+          clangFD->getASTContext().getPointerType(element),
+          ImportTypeKind::Value, [](Diagnostic &&) {},
+          /*allowNSUIntegerAsInt=*/false, Bridgeability::None,
+          ImportTypeAttrs());
+      if (pointerType)
+        info.stdSpanElement = ConcretePointeeType(pointerType);
+      if (!info.stdSpanElement) {
+        DLOG("std::span element without an imported pointer\n");
+        return false;
+      }
+      info.isStdSpanMutable = !element.isConstQualified();
+      info.hasCellElements = true;
+    }
     if (!info.CAT) {
       infos.push_back(info);
       continue;
@@ -1934,25 +2024,43 @@ bool deriveParamInfo(ClangImporter::Implementation &Impl,
       return false;
     }
 
+    // A C or C++ caller may alias a pointer that is not `restrict`, which
+    // `[Mutable]Span` rules out, so its span has cells for elements.
+    if (info.nonescaping && !paramType.isRestrictQualified()) {
+      // FIXME: Support a byte count, for which there is no span of cells.
+      if (info.CAT->isCountInBytes()) {
+        DLOG("Byte count that may be aliased\n");
+        return false;
+      }
+      info.hasCellElements = true;
+    }
+
     infos.push_back(info);
   }
 
   // A bound may refer to a later parameter, so the elided parameters can only
   // be flagged once every entry exists.
   for (const SafeFFImplParamInfo &info : infos)
-    if (std::optional<unsigned> idx = info.getReferencedParamIndex())
+    if (std::optional<unsigned> idx = info.getReferencedParamIndex()) {
+      // FIXME: Support a count that is passed by reference.
+      if (clangFD->getParamDecl(*idx)->getType()->isReferenceType()) {
+        DLOG("Count passed by reference\n");
+        return false;
+      }
       infos[*idx].isElidedBoundsParam = true;
+    }
 
   // Without a `__counted_by` or `__sized_by` parameter, nothing is made safe,
   // so there's no safe signature: such a C function is implemented with an
   // unsafe `@c @implementation`.
   return llvm::any_of(infos, [](const SafeFFImplParamInfo &info) {
-    return info.hasBoundsAnnotation();
+    return info.isTransformed();
   });
 }
 
 /// Synthesizes the declaration that a safe `@c @implementation` of
-/// \p importedAFD must match, or returns null if there's no safe signature.
+/// \p importedAFD must match, or a safe `@cxx @implementation` if \p isCxx.
+/// Returns null if there's no safe signature.
 ///
 /// Currently the parameters of the returned `FuncDecl` are those of the
 /// `importedAFD` except:
@@ -1961,7 +2069,13 @@ bool deriveParamInfo(ClangImporter::Implementation &Impl,
 /// * Count parameters used by __counted_by like types might be removed.
 FuncDecl *
 synthesizeExpectedSafeFFImplDecl(ClangImporter::Implementation &Impl,
-                                 const AbstractFunctionDecl *importedAFD) {
+                                 const AbstractFunctionDecl *importedAFD,
+                                 bool isCxx) {
+  // A virtual method of a foreign reference type is imported as a thunk. The
+  // method the thunk calls has the C++ declaration.
+  if (const auto *thunk = dyn_cast<FuncDecl>(importedAFD))
+    if (const auto *method = Impl.getOriginalForVirtualThunk(thunk))
+      importedAFD = method;
   const auto *importedFD = dyn_cast<FuncDecl>(importedAFD);
   const auto *clangFD =
       dyn_cast_or_null<clang::FunctionDecl>(importedAFD->getClangDecl());
@@ -1975,47 +2089,72 @@ synthesizeExpectedSafeFFImplDecl(ClangImporter::Implementation &Impl,
   DeclContext *dc = importedFD->getDeclContext();
   llvm::SmallVector<ParamDecl *, 8> params;
   llvm::SmallVector<Identifier, 8> labels;
-  for (auto [info, importedParam] :
-       llvm::zip_equal(infos, *importedFD->getParameters())) {
+  for (auto [info, importedParam, clangParam] : llvm::zip_equal(
+           infos, *importedFD->getParameters(), clangFD->parameters())) {
     if (info.isElidedBoundsParam)
       continue;
     Type type = importedParam->getInterfaceType();
+    // A C++ reference is spelled as in any `@cxx` implementation, `inout` or,
+    // if it is const, `borrowing`.
     auto specifier = ParamSpecifier::Default;
+    clang::QualType clangType = clangParam->getType();
+    if (importedParam->isInOut())
+      specifier = ParamSpecifier::InOut;
+    else if (clangType->isLValueReferenceType() &&
+             clangType->getPointeeType().isConstQualified())
+      specifier = ParamSpecifier::Borrowing;
     bool isIUO = importedParam->isImplicitlyUnwrappedOptional();
-    if (info.hasBoundsAnnotation()) {
+    if (info.isTransformed()) {
       SafeBufferSpelling spelling = SafeBufferSpelling::forParam(info, type);
       Type safeType = spelling.getType(ctx);
       if (!safeType)
         return nullptr;
       // Only an `_or_null` pointer keeps its optionality, unless it is
       // implicitly unwrapped.
-      if (info.CAT->isOrNull() && type->getOptionalObjectType() && !isIUO)
+      if (info.CAT && info.CAT->isOrNull() && type->getOptionalObjectType() &&
+          !isIUO)
         safeType = OptionalType::get(safeType);
       type = safeType;
       isIUO = false;
       if (spelling.isMutableSpan())
         specifier = ParamSpecifier::InOut;
     }
-    auto *param = ParamDecl::createImplicit(
-        ctx, importedParam->getArgumentName(),
-        importedParam->getParameterName(), type, dc, specifier);
+    // The parameter has the Clang node of the parameter it stands for.
+    auto *param = Impl.createDeclWithClangNode<ParamDecl>(
+        clangParam, AccessLevel::Private, SourceLoc(), SourceLoc(),
+        importedParam->getArgumentName(), SourceLoc(),
+        importedParam->getParameterName(), dc);
+    param->setImplicit();
+    param->setSpecifier(specifier);
+    param->setInterfaceType(type);
     param->setImplicitlyUnwrappedOptional(isIUO);
     params.push_back(param);
     labels.push_back(importedParam->getArgumentName());
   }
 
+  // A member of a C++ namespace, or a static method.
+  auto staticSpelling = importedFD->isStatic()
+                            ? StaticSpellingKind::KeywordStatic
+                            : StaticSpellingKind::None;
   auto *decl = FuncDecl::createImplicit(
-      ctx, StaticSpellingKind::None,
-      DeclName(ctx, importedFD->getBaseName(), labels), SourceLoc(),
+      ctx, staticSpelling, DeclName(ctx, importedFD->getBaseName(), labels),
+      SourceLoc(),
       /*Async=*/false, /*Throws=*/false, /*ThrownType=*/Type(),
       /*GenericParams=*/nullptr, ParameterList::create(ctx, params),
       importedFD->getResultInterfaceType(), dc);
   decl->setImplicitlyUnwrappedOptional(
       importedFD->isImplicitlyUnwrappedOptional());
+  // A method that is not const.
+  if (importedFD->isMutating())
+    decl->setSelfAccessKind(SelfAccessKind::Mutating);
   // Explicit, like the attributes the user writes, so that a diagnostic that
   // prints the declaration shows them.
-  decl->getAttrs().add(new (ctx) CDeclAttr(/*Name=*/"", /*Implicit=*/false,
-                                           /*Underscored=*/false));
+  if (isCxx)
+    decl->getAttrs().add(new (ctx) CxxDeclAttr(/*Name=*/"",
+                                               /*Implicit=*/false));
+  else
+    decl->getAttrs().add(new (ctx) CDeclAttr(/*Name=*/"", /*Implicit=*/false,
+                                             /*Underscored=*/false));
   decl->getAttrs().add(new (ctx) ObjCImplementationAttr(
       Identifier(), SourceLoc(), SourceRange()));
   return decl;
@@ -2023,24 +2162,60 @@ synthesizeExpectedSafeFFImplDecl(ClangImporter::Implementation &Impl,
 
 /// Emit the generated peer's `@c @implementation func NAME(PARAMS) -> RET {`
 /// header, inheriting access from the safe original \p safeDecl and taking the
-/// signature \p targetParams of the imported C entry point.
+/// signature \p targetParams of the imported C entry point. The peer of a
+/// `@cxx` safe original is a `@cxx @implementation`, which spells a C++
+/// reference of \p clangFD as `inout` or `borrowing`.
 void emitPeerSignature(llvm::raw_ostream &os,
                        const AbstractFunctionDecl *safeDecl,
                        const AbstractFunctionDecl *importedAFD,
-                       const ParameterList *targetParams, Type resultTy) {
+                       const clang::FunctionDecl *clangFD,
+                       const ParameterList *targetParams, Type resultTy,
+                       Identifier name) {
   DLOG_SCOPE("Emitting peer signature\n");
-  os << "@c @implementation\n";
-  if (StringRef access = getAccessLevelSpelling(safeDecl->getFormalAccess());
-      !access.empty())
-    os << access << " ";
+  if (safeDecl->getAttrs().hasAttribute<CxxDeclAttr>()) {
+    if (safeDecl->getExplicitSafety() == ExplicitSafety::Unsafe)
+      os << "@unsafe ";
+    // The C++ name is spelled out, as the safe original may be renamed.
+    os << "@cxx(";
+    printIdentifierEscapingIfNeeded(safeDecl->getCDeclName(), os);
+    os << ") @implementation\n";
+  } else {
+    os << "@c @implementation\n";
+  }
+  // The access level an extension gives its members needs no modifier, which
+  // would be redundant there.
+  AccessLevel access = safeDecl->getFormalAccess();
+  auto *ext = dyn_cast<ExtensionDecl>(safeDecl->getDeclContext());
+  if (!ext || ext->getDefaultAccessLevel() != access)
+    if (StringRef spelling = getAccessLevelSpelling(access); !spelling.empty())
+      os << spelling << " ";
+  // A member of a C++ namespace, or a static method.
+  if (importedAFD->isStatic())
+    os << "static ";
+  // A method that is not const, unless its `self` is a `Ref` of a cell.
+  if (const auto *safeFD = dyn_cast<FuncDecl>(safeDecl);
+      safeFD && safeFD->isMutating())
+    os << "mutating ";
+  // A method that overrides a method of a Swift superclass.
+  auto *loader = safeDecl->getASTContext().getClangModuleLoader();
+  if (loader->getOverriddenSuperclassMember(importedAFD))
+    os << "override ";
   os << "func ";
-  printSwiftIdentifier(importedAFD->getBaseIdentifier(), os);
+  printSwiftIdentifier(name, os);
   os << "(";
-  llvm::interleaveComma(*targetParams, os, [&os](auto *param) {
+  unsigned index = 0;
+  llvm::interleaveComma(*targetParams, os, [&](auto *param) {
     os << "_ ";
     printSwiftIdentifier(param->getName(), os,
                          PrintNameContext::FunctionParameterLocal);
-    os << ": " << param->getInterfaceType();
+    os << ": ";
+    clang::QualType clangType = clangFD->getParamDecl(index++)->getType();
+    if (param->isInOut())
+      os << "inout ";
+    else if (clangType->isLValueReferenceType() &&
+             clangType->getPointeeType().isConstQualified())
+      os << "borrowing ";
+    os << param->getInterfaceType();
   });
   os << ")";
   if (resultTy)
@@ -2095,20 +2270,27 @@ bool emitArgumentBindings(llvm::raw_ostream &os,
     const ParamDecl *sourceParam = sourceParams->get(callArgIdx);
     bool isInout = sourceParam->isInOut();
     Identifier label = sourceParam->getArgumentName();
-    if (info.hasBoundsAnnotation()) {
+    if (info.isTransformed()) {
       Type srcType = sourceParam->getInterfaceType();
+      std::string dataName;
+      if (info.isStdSpan())
+        dataName = uniqueLocalName("_data" + llvm::Twine(localIdx));
       callArgs.emplace_back(
           label,
           emitSafeValueBinding(
               Impl, importedAFD, info, param, srcType,
               uniqueLocalName("_safeArg" + llvm::Twine(localIdx)),
-              uniqueLocalName("_count" + llvm::Twine(localIdx)), isInout, os),
-          isInout, /*isUnsafe=*/!info.nonescaping);
+              uniqueLocalName("_count" + llvm::Twine(localIdx)), dataName,
+              isInout, os),
+          isInout, /*isUnsafe=*/!info.nonescaping || srcType->isUnsafe());
       ++localIdx;
     } else {
-      assert(!isInout); // plain C params should never be 'inout'
+      // A C++ reference that is not const is forwarded 'inout'. Plain C params
+      // are never 'inout'.
+      if (!assertExpr(isInout == param->isInOut()))
+        return false;
       callArgs.emplace_back(label, escapeSwiftIdentifier(param->getName()),
-                            false, param->getInterfaceType()->isUnsafe());
+                            isInout, param->getInterfaceType()->isUnsafe());
     }
     ++callArgIdx;
   }
@@ -2124,6 +2306,10 @@ void emitForwardingCall(llvm::raw_ostream &os, ArrayRef<CallArg> callArgs,
       llvm::any_of(callArgs, [](const CallArg &arg) { return arg.isUnsafe; });
   os << "    " << (resultTy ? "return " : "")
      << (forwardsUnsafe ? "unsafe " : "");
+  // Only this peer can name the safe original of a virtual method, which
+  // unqualified lookup does not take into account.
+  if (safeDecl->isSafeFFImplOfVirtualMethod())
+    os << "self.";
   // The C entry point calls the safe original, so call it by its own name. For
   // `@c`, that's also the imported function's base name.
   printSwiftIdentifier(safeDecl->getBaseIdentifier(), os);
@@ -2175,7 +2361,7 @@ std::string SafeFFImplMacro::expandAttached(ASTContext &ctx,
   auto cannotLower = [&](Decl *at) -> std::string {
     if (auto *vd = dyn_cast_or_null<ValueDecl>(at))
       ctx.Diags.diagnose(vd->getLoc(), diag::implementation_safe_cannot_lower,
-                         vd);
+                         vd, vd->getAttrs().hasAttribute<CxxDeclAttr>());
     return "";
   };
 
@@ -2193,6 +2379,12 @@ std::string SafeFFImplMacro::expandAttached(ASTContext &ctx,
     DLOG("Cannot find original C function\n");
     return cannotLower(safeDecl);
   }
+  // A virtual method of a foreign reference type is imported as a thunk,
+  // which has its Swift name. The peer implements the method the thunk calls.
+  Identifier peerName = importedAFD->getBaseIdentifier();
+  if (auto *thunk = dyn_cast<FuncDecl>(importedAFD))
+    if (auto *method = Impl.getOriginalForVirtualThunk(thunk))
+      importedAFD = method;
   const auto *clangFD =
       dyn_cast_or_null<clang::FunctionDecl>(importedAFD->getClangDecl());
   if (!clangFD) {
@@ -2210,9 +2402,9 @@ std::string SafeFFImplMacro::expandAttached(ASTContext &ctx,
   auto *sourceParams = safeDecl->getParameters();
 
   // The forwarding loop below indexes `infos` (clang parameter domain) by the
-  // imported Swift parameter position. The signatures always align for a plain
-  // top level C function, but a `swift_name`/`swift_error` remapping could make
-  // them diverge in the future when ObjC or C++ support is added.
+  // imported Swift parameter position. The signatures always align for a C or
+  // C++ function, but a `swift_name`/`swift_error` remapping could make them
+  // diverge in the future when ObjC support is added.
   if (targetParams->size() != clangFD->getNumParams()) {
     DLOG("Mismatching parameter lists between Swift and clang decls\n");
     return cannotLower(safeDecl);
@@ -2237,7 +2429,8 @@ std::string SafeFFImplMacro::expandAttached(ASTContext &ctx,
   // Emit directly into the final buffer, in source order.
   std::string result;
   llvm::raw_string_ostream os(result);
-  emitPeerSignature(os, safeDecl, importedAFD, targetParams, resultTy);
+  emitPeerSignature(os, safeDecl, importedAFD, clangFD, targetParams, resultTy,
+                    peerName);
   llvm::SmallVector<CallArg, 16> callArgs;
   if (!emitArgumentBindings(os, Impl, importedAFD, targetParams, sourceParams,
                             infos, callArgs)) {
@@ -2250,11 +2443,13 @@ std::string SafeFFImplMacro::expandAttached(ASTContext &ctx,
 
 } // namespace
 
-FuncDecl *ExpectedSafeFFImplDeclRequest::evaluate(
-    Evaluator &evaluator, const AbstractFunctionDecl *imported) const {
+FuncDecl *
+ExpectedSafeFFImplDeclRequest::evaluate(Evaluator &evaluator,
+                                        const AbstractFunctionDecl *imported,
+                                        bool isCxx) const {
   auto *importer = static_cast<ClangImporter *>(
       imported->getASTContext().getClangModuleLoader());
-  return synthesizeExpectedSafeFFImplDecl(importer->Impl, imported);
+  return synthesizeExpectedSafeFFImplDecl(importer->Impl, imported, isCxx);
 }
 
 MacroDecl *ClangImporter::Implementation::createSafeFFImplMacroDecl(
