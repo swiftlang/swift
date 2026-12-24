@@ -11,14 +11,14 @@ import Singleton
 
 // CHECK: [[CREATE_FN:%.*]] = function_ref @$sSo21DeletedSpecialMembersV6createAByFZTo : $@convention(c) () -> DeletedSpecialMembers
 // CHECK: [[CREATED_PTR:%.*]] = apply [[CREATE_FN]]() : $@convention(c) () -> DeletedSpecialMembers
-// CHECK: store [[CREATED_PTR]] to [trivial] [[BOX]] : $*DeletedSpecialMembers
+// CHECK: store [[CREATED_PTR]] to [init] [[BOX]] : $*DeletedSpecialMembers
 // CHECK: [[ACCESS_1:%.*]] = begin_access [read] [unknown] [[BOX]] : $*DeletedSpecialMembers
-// CHECK: [[X_1:%.*]] = load [trivial] [[ACCESS_1]] : $*DeletedSpecialMembers
+// CHECK: [[X_1:%.*]] = load [copy] [[ACCESS_1]] : $*DeletedSpecialMembers
 
 // CHECK: [[TEST_FN:%.*]] = function_ref @$sSo21DeletedSpecialMembersV4tests5Int32VyFTo : $@convention(cxx_method) (DeletedSpecialMembers) -> Int32
 // CHECK: apply [[TEST_FN]]([[X_1]]) : $@convention(cxx_method) (DeletedSpecialMembers) -> Int32
 // CHECK: [[ACCESS_2:%.*]] = begin_access [read] [unknown] [[BOX]] : $*DeletedSpecialMembers
-// CHECK: [[X_2:%.*]] = load [trivial] [[ACCESS_2]] : $*DeletedSpecialMembers
+// CHECK: [[X_2:%.*]] = load [copy] [[ACCESS_2]] : $*DeletedSpecialMembers
 
 // CHECK: [[MOVE_IN_RES_FN:%.*]] = function_ref @$sSo8mutateItyySo21DeletedSpecialMembersVFTo : $@convention(c) (DeletedSpecialMembers) -> ()
 // CHECK: apply [[MOVE_IN_RES_FN]]([[X_2]]) : $@convention(c) (DeletedSpecialMembers) -> ()

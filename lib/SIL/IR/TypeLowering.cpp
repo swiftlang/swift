@@ -2655,12 +2655,6 @@ namespace {
     }
   };
 
-  static bool isImmortalForeignReferenceType(CanType type) {
-    if (type.isForeignReferenceType() || isa<ArchetypeType>(type))
-      return type->getReferenceCounting() == ReferenceCounting::None;
-    return false;
-  }
-
   /// Build the appropriate TypeLowering subclass for the given type,
   /// which is assumed to already have been lowered.
   class LowerType
@@ -2692,10 +2686,8 @@ namespace {
                                   SILTypeProperties properties) {
       properties = mergeHasPack(HasPack_t(type->hasAnyPack()), properties);
       auto silType = SILType::getPrimitiveObjectType(type);
-      if (isImmortalForeignReferenceType(type))
-        return new (TC) TrivialTypeLowering(
-            silType, SILTypeProperties::forTrivial(), Expansion);
-
+      // Immortal foreign reference types are references too, but their retain
+      // and release methods are no-ops.
       return new (TC) ReferenceTypeLowering(silType, properties, Expansion);
     }
 
@@ -2763,12 +2755,8 @@ namespace {
              "HiddenTypeLayoutInfoDecl should have abstract layout");
       auto properties = mergeIsTypeExpansionSensitive(
           isSensitive, layoutInfo->Layout->typeProperties);
-      if (layoutInfo->Layout->referenceCountingSystem) {
-        if (*layoutInfo->Layout->referenceCountingSystem ==
-            ReferenceCounting::None)
-          return handleTrivial(type, properties);
+      if (layoutInfo->Layout->referenceCountingSystem)
         return handleReference(type, properties);
-      }
       if (properties.isAddressOnly())
         return handleAddressOnly(type, properties);
       assert(properties.isFixedABI() && "unsupported combination for now");
@@ -3956,13 +3944,6 @@ void TypeConverter::verifyTrivialLowering(const TypeLowering &lowering,
             if (constraint && constraint->isTrivial()) {
               return false;
             }
-          }
-
-          // Case (11): an archetype bounded by an immortal foreign reference
-          // superclass. Trivially lowered like the concrete immortal foreign
-          // reference type but doesn't conform to BitwiseCopyable.
-          if (isImmortalForeignReferenceType(ty)) {
-            return false;
           }
 
           auto *nominal = ty.getAnyNominal();

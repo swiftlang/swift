@@ -11,9 +11,9 @@ import MoveOnly
 
 // CHECK: [[CREATE_FN:%.*]] = function_ref @$sSo8MoveOnlyV6createAByFZTo : $@convention(c) () -> MoveOnly
 // CHECK: [[CREATED_PTR:%.*]] = apply [[CREATE_FN]]() : $@convention(c) () -> MoveOnly
-// CHECK: store [[CREATED_PTR]] to [trivial] [[BOX]] : $*MoveOnly
+// CHECK: store [[CREATED_PTR]] to [init] [[BOX]] : $*MoveOnly
 // CHECK: [[ACCESS_1:%.*]] = begin_access [read] [unknown] [[BOX]] : $*MoveOnly
-// CHECK: [[X_1:%.*]] = load [trivial] [[ACCESS_1]] : $*MoveOnly
+// CHECK: [[X_1:%.*]] = load [copy] [[ACCESS_1]] : $*MoveOnly
 
 // CHECK: [[TEST_FN:%.*]] = function_ref @$sSo8MoveOnlyV4tests5Int32VyFTo : $@convention(cxx_method) (MoveOnly) -> Int32
 // CHECK: apply [[TEST_FN]]([[X_1]]) : $@convention(cxx_method) (MoveOnly) -> Int32
