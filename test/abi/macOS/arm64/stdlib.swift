@@ -1395,3 +1395,6 @@ Added: _$ss4CellVMa
 Added: _$ss4CellVMn
 Added: _$ss11MutableCellVMa
 Added: _$ss11MutableCellVMn
+
+// property descriptor for Swift.EnumeratedSequence.underestimatedCount : Swift.Int
+Added: _$ss18EnumeratedSequenceV19underestimatedCountSivpMV
