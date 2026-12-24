@@ -33,6 +33,11 @@ module Virtual {
   requires cplusplus
 }
 
+module CellSelf {
+  header "cell-self.h"
+  requires cplusplus
+}
+
 module StdSpan {
   header "std-span.h"
   requires cplusplus

@@ -2192,9 +2192,9 @@ void emitPeerSignature(llvm::raw_ostream &os,
   // A member of a C++ namespace, or a static method.
   if (importedAFD->isStatic())
     os << "static ";
-  // A method that is not const.
-  if (const auto *importedFD = dyn_cast<FuncDecl>(importedAFD);
-      importedFD && importedFD->isMutating())
+  // A method that is not const, unless its `self` is a `Ref` of a cell.
+  if (const auto *safeFD = dyn_cast<FuncDecl>(safeDecl);
+      safeFD && safeFD->isMutating())
     os << "mutating ";
   // A method that overrides a method of a Swift superclass.
   auto *loader = safeDecl->getASTContext().getClangModuleLoader();

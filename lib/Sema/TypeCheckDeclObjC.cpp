@@ -5301,9 +5301,10 @@ public:
   }
 
   /// Notes at \p importedAFD the declaration \p expected that a safe
-  /// implementation of it must match.
+  /// implementation of it must match, `mutating` only if \p printMutating.
   void noteExpectedSafeFFImplDecl(const AbstractFunctionDecl *importedAFD,
-                                  const FuncDecl *expected) {
+                                  const FuncDecl *expected,
+                                  bool printMutating = true) {
     ASTContext &ctx = importedAFD->getASTContext();
     std::string printed;
     llvm::raw_string_ostream os(printed);
@@ -5312,6 +5313,7 @@ public:
     options.PrintAccess = false;
     // Keep the declaration on one line, so the note can quote it.
     options.PrintLongAttrsOnSeparateLines = false;
+    options.PrintSelfAccessKindKeyword = printMutating;
     expected->print(os, options);
     ctx.Diags.diagnose(importedAFD, diag::implementation_safe_signature_here,
                        importedAFD, printed);
@@ -5445,14 +5447,12 @@ public:
     const auto *clangFD = cast<clang::FunctionDecl>(interface->getClangDecl());
     StringRef cxxName = interface->getCDeclName();
 
-    // FIXME: Support a `self` that is a `Ref` of a cell.
+    // A `self` that is a `Ref` of a cell is the `this` pointer, so it is
+    // never `mutating`.
     bool isConstCell;
-    if (cand->isInstanceMember() &&
-        importer::getCellSelfRecord(cand->getDeclContext(), isConstCell)) {
-      diagnose(cand, diag::implementation_safe_cannot_lower, cand,
-               /*isCxx=*/true);
-      return true;
-    }
+    bool hasCellSelf =
+        cand->isInstanceMember() &&
+        importer::getCellSelfRecord(cand->getDeclContext(), isConstCell);
 
     // A function that has a definition or is pure virtual cannot be
     // implemented at all, whatever the implementation's signature.
@@ -5500,7 +5500,7 @@ public:
     if (candParams->size() != expectedParams->size()) {
       diagnose(cand, diag::cxx_safe_impl_param_count_mismatch, cand, cxxName,
                expectedParams->size());
-      noteExpectedSafeFFImplDecl(interface, expected);
+      noteExpectedSafeFFImplDecl(interface, expected, !hasCellSelf);
       return true;
     }
 
@@ -5583,7 +5583,7 @@ public:
       diagnose(cand, diag::cxx_safe_impl_result_type_mismatch, cand, cxxName,
                expectedResult)
           .highlight(cand->getResultTypeSourceRange());
-      noteExpectedSafeFFImplDecl(interface, expected);
+      noteExpectedSafeFFImplDecl(interface, expected, !hasCellSelf);
       mismatched = true;
     }
     if (mismatched)
@@ -5605,8 +5605,12 @@ public:
       auto selfAccess = cand->getSelfAccessKind();
       bool isConsuming = selfAccess == SelfAccessKind::Consuming ||
                          selfAccess == SelfAccessKind::LegacyConsuming;
-      if (isConsuming || selfAccess == SelfAccessKind::Borrowing) {
-        diagnose(cand, diag::cxx_self_ownership_unsupported, cand, isConsuming);
+      bool isMutatingRef =
+          hasCellSelf && selfAccess == SelfAccessKind::Mutating;
+      if (isConsuming || selfAccess == SelfAccessKind::Borrowing ||
+          isMutatingRef) {
+        diagnose(cand, diag::cxx_self_ownership_unsupported, cand,
+                 isMutatingRef ? 2 : isConsuming);
         return true;
       }
     }

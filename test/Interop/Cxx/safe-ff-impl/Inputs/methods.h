@@ -63,11 +63,6 @@ struct Stats {
   int count(const int *_Nonnull COUNTED_BY(n) NOESCAPE p, int n) const;
   int count(const long long *_Nonnull COUNTED_BY(n) NOESCAPE p, int n) const;
 
-  // Implemented in an extension of a `Ref` of a cell, which is not supported
-  // yet.
-
-  int sumCellMethod(const int *_Nonnull COUNTED_BY(n) NOESCAPE p, int n) const;
-
   // A static and an instance overload.
 
   static int mixed(const int *_Nonnull COUNTED_BY(n) NOESCAPE p, int n);

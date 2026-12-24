@@ -89,6 +89,11 @@ struct Accumulator {
   static int count(ConstSpanOfInt s NOESCAPE);
   int sum(ConstSpanOfInt s NOESCAPE) const;
   void add(ConstSpanOfInt s NOESCAPE);
+
+  // Implemented in extensions of a `Ref` of a cell.
+
+  int peak(ConstSpanOfInt s NOESCAPE) const;
+  void clear(SpanOfInt s NOESCAPE);
 };
 
 // Methods of a foreign reference type, one of them virtual.

@@ -107,7 +107,8 @@ func pickConst(_ s: Span<Cell<CInt>>) -> CInt { 0 }
 func pickMutable(_ s: Span<MutableCell<CInt>>) -> CInt { 1 }
 
 
-// Methods of a value type and of a foreign reference type.
+// Methods of a value type, two of them in extensions of a `Ref` of a cell,
+// and of a foreign reference type.
 
 extension Accumulator {
   @cxx @implementation
@@ -118,6 +119,18 @@ extension Accumulator {
 
   @unsafe @cxx @implementation
   mutating func add(_ s: Span<Cell<CInt>>) {}
+}
+
+@available(SwiftStdlib 6.2, *)
+extension Ref<Cell<Accumulator>> {
+  @cxx @implementation
+  func peak(_ s: Span<Cell<CInt>>) -> CInt { value.value.total }
+}
+
+@available(SwiftStdlib 6.2, *)
+extension Ref<MutableCell<Accumulator>> {
+  @cxx @implementation
+  func clear(_ s: Span<MutableCell<CInt>>) {}
 }
 
 extension Shape {

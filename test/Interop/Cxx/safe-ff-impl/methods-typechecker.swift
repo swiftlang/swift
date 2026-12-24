@@ -257,17 +257,6 @@ extension Abstract {
 }
 
 
-// A method implemented in an extension of a `Ref` of a cell is not supported
-// yet.
-
-@available(SwiftStdlib 6.2, *)
-extension Ref<Cell<Stats>> {
-  // expected-error@+2{{cannot generate a C++ entry point for safe-interop '@implementation' of instance method 'sumCellMethod'}}
-  @cxx @implementation
-  func sumCellMethod(_ p: Span<Cell<CInt>>) -> CInt { 0 }
-}
-
-
 // A static method is implemented by a static method, an instance method by an
 // instance method.
 
