@@ -94,23 +94,28 @@ int ubp_sum_nullable(const int * _Nullable __counted_by(len) x, int len);
 void mspan_fill(int * _Nonnull __counted_by(len) __noescape x, int len, int val);
 void mubp_fill(int * _Nonnull __counted_by(len) x, int len, int val);
 int ornull_ubp_sum(const int * _Nullable __counted_by_or_null(len) x, int len);
-int raw_sum(const void * _Nonnull __sized_by(size) __noescape p, int size);
-void raw_fill(void * _Nonnull __sized_by(size) __noescape p, int size, int val);
+// A `restrict` pointer isn't aliased, so it's a `Span` or a `MutableSpan`
+// instead of a span of cells. A `__sized_by` pointer that doesn't escape has
+// no safe type without it.
+int restrict_span_sum(const int *__restrict__ _Nonnull __counted_by(len) __noescape x, int len);
+void restrict_mspan_fill(int *__restrict__ _Nonnull __counted_by(len) __noescape x, int len, int val);
+int raw_sum(const void *__restrict__ _Nonnull __sized_by(size) __noescape p, int size);
+void raw_fill(void *__restrict__ _Nonnull __sized_by(size) __noescape p, int size, int val);
 
 //--- impl.swift
 import CHeader
 
 @c @implementation
-public func span_sum(_ x: Span<CInt>) -> CInt {
+public func span_sum(_ x: Span<Cell<CInt>>) -> CInt {
   var total: CInt = 0
-  for i in x.indices { total += x[i] }
+  for i in x.indices { total += x[i].value }
   return total
 }
 
 @c @implementation
-public func span_sum_nullable(_ x: Span<CInt>) -> CInt {
+public func span_sum_nullable(_ x: Span<Cell<CInt>>) -> CInt {
   var total: CInt = 0
-  for i in x.indices { total += x[i] }
+  for i in x.indices { total += x[i].value }
   return total
 }
 
@@ -129,8 +134,8 @@ public func ubp_sum_nullable(_ x: UnsafeBufferPointer<CInt>) -> CInt {
 }
 
 @c @implementation
-public func mspan_fill(_ x: inout MutableSpan<CInt>, _ val: CInt) {
-  for i in x.indices { x[i] = val }
+public func mspan_fill(_ x: Span<MutableCell<CInt>>, _ val: CInt) {
+  for i in x.indices { x[i].value = val }
 }
 
 @c @implementation
@@ -144,6 +149,18 @@ public func ornull_ubp_sum(_ x: UnsafeBufferPointer<CInt>?) -> CInt {
   var total: CInt = 0
   for i in x.indices { total += unsafe x[i] }
   return total
+}
+
+@c @implementation
+public func restrict_span_sum(_ x: Span<CInt>) -> CInt {
+  var total: CInt = 0
+  for i in x.indices { total += x[i] }
+  return total
+}
+
+@c @implementation
+public func restrict_mspan_fill(_ x: inout MutableSpan<CInt>, _ val: CInt) {
+  for i in x.indices { x[i] = val }
 }
 
 @c @implementation
@@ -188,7 +205,7 @@ Suite.test("Span/basic") {
 }
 
 // Calls the `_SwiftifyImport` safe wrapper generated from header.h, not the
-// safe implementation, even though both take a Span. The wrapper converts the
+// safe implementation, which takes a span of cells. The wrapper converts the
 // Span into a pointer and count:
 //   safe wrapper -> C call -> peer -> safe implementation
 Suite.test("Span/basic/via-wrapper") {
@@ -265,8 +282,8 @@ Suite.test("MutableSpan/fill") {
   expectEqual(arr, [42, 42, 42, 42])
 }
 
-// Calls the `_SwiftifyImport` safe wrapper, not the safe implementation, even
-// though both take a MutableSpan:
+// Calls the `_SwiftifyImport` safe wrapper, not the safe implementation, which
+// takes a span of mutable cells:
 //   safe wrapper -> C call -> peer -> safe implementation
 Suite.test("MutableSpan/fill/via-wrapper") {
   var arr: [CInt] = [0, 0, 0, 0]
@@ -454,6 +471,17 @@ int main(int argc, char **argv) {
     mubp_fill(buf, 0, 9);
     for (int i = 0; i < 3; ++i)
       CHECK_EQ(buf[i], -1);
+  }
+
+  // A `restrict` pointer is a Span or a MutableSpan.
+  CHECK_EQ(restrict_span_sum(ints, 5), 15);
+  CHECK_EQ(restrict_span_sum(ints, 0), 0);
+  {
+    int buf[4] = {0, 0, 0, -1};
+    restrict_mspan_fill(buf, 3, 5);
+    for (int i = 0; i < 3; ++i)
+      CHECK_EQ(buf[i], 5);
+    CHECK_EQ(buf[3], -1);
   }
 
   // __sized_by: the size is in bytes.

@@ -240,6 +240,12 @@ bool fixDeclarationObjCName(InFlightDiagnostic &diag, const Decl *decl,
 bool diagnoseSafeFFImplSignature(AbstractFunctionDecl *safeAFD,
                                  AbstractFunctionDecl *importedAFD);
 
+/// Checks the safe `@cxx @implementation` function \p safeAFD against the C++
+/// function \p importedAFD it implements. Returns true if an error was
+/// diagnosed.
+bool diagnoseSafeCxxImplementation(AbstractFunctionDecl *safeAFD,
+                                   AbstractFunctionDecl *importedAFD);
+
 } // end namespace swift
 
 #endif // SWIFT_SEMA_TYPE_CHECK_OBJC_H

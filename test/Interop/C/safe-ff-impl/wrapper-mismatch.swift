@@ -38,9 +38,9 @@ public func unannotated(_ p: UnsafeBufferPointer<CInt>, _ len: CInt) {}
 // FIXME: look up other functions with the same base name and diagnose further
 @c @implementation
 // expected-error@+3{{'@implementation' global function 'unelided_count' has 2 parameters, but the matching C declaration requires 1}} {{children:
-//   expected-note@#unelided_count{{'unelided_count' can be implemented in Swift as '@c @implementation func unelided_count(_ x: Span<CInt>)'}}
+//   expected-note@#unelided_count{{'unelided_count' can be implemented in Swift as '@c @implementation func unelided_count(_ x: Span<Cell<CInt>>)'}}
 // }}
-public func unelided_count(_ x: Span<CInt>, _ len: CInt) {}
+public func unelided_count(_ x: Span<Cell<CInt>>, _ len: CInt) {}
 
 // FIXME: add return buffer support
 @c @implementation
@@ -69,8 +69,9 @@ void escapability_mismatch(const int *__counted_by(len) x, int len); // #escapab
 //   expected-remark@5{{macro content: |}|}}
 // }}
 
-void ownership_mismatch(int * _Nonnull __counted_by(len) __noescape x, int len); // #ownership_mismatch
-// expected-expansion@-1:79{{
+// `restrict`, so that the parameter is an `inout MutableSpan`.
+void ownership_mismatch(int *__restrict__ _Nonnull __counted_by(len) __noescape x, int len); // #ownership_mismatch
+// expected-expansion@-1:91{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
 //   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_lifetime(x: copy x) @_disfavoredOverload public func ownership_mismatch(_ x: inout MutableSpan<CInt>) {|}}
 //   expected-remark@3{{macro content: |    let len = CInt(exactly: x.count)!|}}

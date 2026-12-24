@@ -96,7 +96,9 @@ func caller2(_ s: Span<CInt>) {
 #define __counted_by(x) __attribute__((__counted_by__(x)))
 #define __noescape __attribute__((noescape))
 
-void foo(const int * _Nonnull __counted_by(len) __noescape x, int len);
+// `restrict`, so that the implementation takes a `Span<CInt>`, like the
+// safe wrapper.
+void foo(const int *__restrict__ _Nonnull __counted_by(len) __noescape x, int len);
 
 //--- module.modulemap
 module CHeader {

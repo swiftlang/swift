@@ -25,8 +25,10 @@ module CFoo { header "foo.h" export * }
 //--- foo.h
 #define __counted_by(x) __attribute__((__counted_by__(x)))
 #define __noescape __attribute__((noescape))
-int sum_span(const int * _Nonnull __counted_by(len) __noescape buf, int len);
-// expected-expansion@-1:76{{
+// `restrict`, so that the implementation takes a `Span<CInt>`, like the
+// safe wrapper.
+int sum_span(const int *__restrict__ _Nonnull __counted_by(len) __noescape buf, int len);
+// expected-expansion@-1:88{{
 //   expected-remark@1{{macro content: |/// This is an auto-generated wrapper for safer interop|}}
 //   expected-remark@2{{macro content: |@_alwaysEmitIntoClient @inline(always) @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *) @_disfavoredOverload public func sum_span(_ buf: Span<CInt>) -> CInt {|}}
 //   expected-remark@3{{macro content: |    let len = CInt(exactly: buf.count)!|}}

@@ -41,7 +41,9 @@ module CHeader {
 #define __counted_by(x) __attribute__((__counted_by__(x)))
 #define __noescape __attribute__((__noescape__))
 
-int foo(const int * _Nonnull __counted_by(n) __noescape x, int n);
+// `restrict`, so that the implementation takes a `Span<CInt>`, like the
+// safe wrapper.
+int foo(const int *__restrict__ _Nonnull __counted_by(n) __noescape x, int n);
 
 //--- Impl.swift
 import CHeader

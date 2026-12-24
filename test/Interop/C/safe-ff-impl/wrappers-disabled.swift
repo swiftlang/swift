@@ -37,40 +37,40 @@
 
 //--- test.swift
 @c @implementation
-public func cb_int_const_ne(_ p: Span<CInt>) {}
-// expected-expansion@-1:48{{
+public func cb_int_const_ne(_ p: Span<Cell<CInt>>) {}
+// expected-expansion@-1:54{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cb_int_const_ne(_ p: UnsafePointer<CInt>?, _ n: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int(n)|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
 //   expected-remark@5{{macro content: |    precondition(unsafe p != nil || _count0 == 0, "null buffer with non-zero count")|}}
-//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe p != nil { unsafe Span(_unsafeStart: p!, count: _count0) } else { Span<CInt>() }|}}
+//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe p != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(p!).assumingMemoryBound(to: Swift::Cell<CInt>.self), count: _count0) } else { Span<Swift::Cell<CInt>>() }|}}
 //   expected-remark@7{{macro content: |    cb_int_const_ne(_safeArg0)|}}
 //   expected-remark@8{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cb_int_const_ne_literal(_ p: Span<CInt>) {}
-// expected-expansion@-1:56{{
+public func cb_int_const_ne_literal(_ p: Span<Cell<CInt>>) {}
+// expected-expansion@-1:62{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cb_int_const_ne_literal(_ p: UnsafePointer<CInt>?) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = Int(CInt(4))|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "buffer with negative count")|}}
 //   expected-remark@5{{macro content: |    precondition(unsafe p != nil || _count0 == 0, "null buffer with non-zero count")|}}
-//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe p != nil { unsafe Span(_unsafeStart: p!, count: _count0) } else { Span<CInt>() }|}}
+//   expected-remark@6{{macro content: |    let _safeArg0 = if unsafe p != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(p!).assumingMemoryBound(to: Swift::Cell<CInt>.self), count: _count0) } else { Span<Swift::Cell<CInt>>() }|}}
 //   expected-remark@7{{macro content: |    cb_int_const_ne_literal(_safeArg0)|}}
 //   expected-remark@8{{macro content: |}|}}
 // }}
 
 @c @implementation
-public func cbon_int_mut_ne_nullable(_ p: inout MutableSpan<CInt>?) {}
+public func cbon_int_mut_ne_nullable(_ p: Span<MutableCell<CInt>>?) {}
 // expected-expansion@-1:71{{
 //   expected-remark@1{{macro content: |@c @implementation|}}
 //   expected-remark@2{{macro content: |public func cbon_int_mut_ne_nullable(_ p: UnsafeMutablePointer<CInt>?, _ n: CInt) {|}}
 //   expected-remark@3{{macro content: |    let _count0 = (unsafe p != nil) ? Int(n) : 0|}}
 //   expected-remark@4{{macro content: |    precondition(_count0 >= 0, "non-null buffer with negative count")|}}
-//   expected-remark@5{{macro content: |    var _safeArg0: MutableSpan<CInt>? = if unsafe p != nil { unsafe MutableSpan(_unsafeStart: p!, count: _count0) } else { nil }|}}
-//   expected-remark@6{{macro content: |    cbon_int_mut_ne_nullable(&_safeArg0)|}}
+//   expected-remark@5{{macro content: |    let _safeArg0: Span<Swift::MutableCell<CInt>>? = if unsafe p != nil { unsafe Span(_unsafeStart: UnsafeRawPointer(p!).assumingMemoryBound(to: Swift::MutableCell<CInt>.self), count: _count0) } else { nil }|}}
+//   expected-remark@6{{macro content: |    cbon_int_mut_ne_nullable(_safeArg0)|}}
 //   expected-remark@7{{macro content: |}|}}
 // }}
 
@@ -100,32 +100,32 @@ public func sbon_void_mut_nullable(_ p: UnsafeMutableRawBufferPointer?) {}
 // }}
 
 @c @implementation
-// expected-error@+3{{'@implementation' global function 'cb_int_const_ne_impl_unsafe_buffer_pointer' parameter 1 has type 'UnsafeBufferPointer<CInt>' (aka 'UnsafeBufferPointer<Int32>'), but the matching C declaration requires 'Span<CInt>' (aka 'Span<Int32>')}} {{children:
-//   expected-note@#cb_int_const_ne_impl_unsafe_buffer_pointer{{'cb_int_const_ne_impl_unsafe_buffer_pointer' can be implemented in Swift as '@c @implementation func cb_int_const_ne_impl_unsafe_buffer_pointer(_ p: Span<CInt>)'}}
+// expected-error@+3{{'@implementation' global function 'cb_int_const_ne_impl_unsafe_buffer_pointer' parameter 1 has type 'UnsafeBufferPointer<CInt>' (aka 'UnsafeBufferPointer<Int32>'), but the matching C declaration requires 'Span<Cell<CInt>>' (aka 'Span<Cell<Int32>>')}} {{children:
+//   expected-note@#cb_int_const_ne_impl_unsafe_buffer_pointer{{'cb_int_const_ne_impl_unsafe_buffer_pointer' can be implemented in Swift as '@c @implementation func cb_int_const_ne_impl_unsafe_buffer_pointer(_ p: Span<Cell<CInt>>)'}}
 // }}
 public func cb_int_const_ne_impl_unsafe_buffer_pointer(_ p: UnsafeBufferPointer<CInt>) {}
 
 @c @implementation
 // expected-error@-1{{could not find imported function 'cb_int_const_ne_impl_wrong_label' matching global function 'cb_int_const_ne_impl_wrong_label(x:)'; make sure you import the module or header that declares it}}
-public func cb_int_const_ne_impl_wrong_label(x p: Span<CInt>) {}
+public func cb_int_const_ne_impl_wrong_label(x p: Span<Cell<CInt>>) {}
 
 @c @implementation
 // expected-error@-1{{cannot lower safe-interop '@implementation' of global function 'unannotated_int_const_ne' to a C signature}} {{children:
 //   expected-note@#unannotated_int_const_ne{{no safe-interop signature can be derived from the declaration of 'unannotated_int_const_ne'}}
 // }}
-public func unannotated_int_const_ne(_ p: Span<CInt>, _ n: CInt) {}
+public func unannotated_int_const_ne(_ p: Span<Cell<CInt>>, _ n: CInt) {}
 
 @c @implementation
 // expected-error@-1{{cannot lower safe-interop '@implementation' of global function 'cb_int_const_ne_result_cb' to a C signature}} {{children:
 //   expected-note@#cb_int_const_ne_result_cb{{no safe-interop signature can be derived from the declaration of 'cb_int_const_ne_result_cb'}}
 // }}
-public func cb_int_const_ne_result_cb(_ p: Span<CInt>) -> UnsafePointer<CInt>! {}
+public func cb_int_const_ne_result_cb(_ p: Span<Cell<CInt>>) -> UnsafePointer<CInt>! {}
 
 @c @implementation
 // expected-error@+3{{'@implementation' global function 'cb_int_const_ne_impl_kept_count' has 2 parameters, but the matching C declaration requires 1}} {{children:
-//   expected-note@#cb_int_const_ne_impl_kept_count{{'cb_int_const_ne_impl_kept_count' can be implemented in Swift as '@c @implementation func cb_int_const_ne_impl_kept_count(_ p: Span<CInt>)'}}
+//   expected-note@#cb_int_const_ne_impl_kept_count{{'cb_int_const_ne_impl_kept_count' can be implemented in Swift as '@c @implementation func cb_int_const_ne_impl_kept_count(_ p: Span<Cell<CInt>>)'}}
 // }}
-public func cb_int_const_ne_impl_kept_count(_ p: Span<CInt>, _ n: CInt) {}
+public func cb_int_const_ne_impl_kept_count(_ p: Span<Cell<CInt>>, _ n: CInt) {}
 
 //--- test.h
 #define __counted_by(x) __attribute__((__counted_by__(x)))

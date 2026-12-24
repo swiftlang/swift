@@ -51,5 +51,5 @@ SWIFT_REQUEST(ClangImporter, CxxIteratorInfoRequest,
               std::optional<CxxIteratorCategory>(CxxRecordDeclDescriptor),
               Cached, NoLocationInfo)
 SWIFT_REQUEST(ClangImporter, ExpectedSafeFFImplDeclRequest,
-              FuncDecl *(const AbstractFunctionDecl *), Cached,
+              FuncDecl *(const AbstractFunctionDecl *, bool), Cached,
               NoLocationInfo)

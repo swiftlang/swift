@@ -11,11 +11,11 @@
 // features would just lead to misleading errors.
 @c @implementation
 // expected-error@-1 {{'@c' global function cannot be asynchronous}}
-public func foo(_ x: Span<CInt>) async {}
+public func foo(_ x: Span<Cell<CInt>>) async {}
 
 @c @implementation
 // expected-error@-1 {{raising errors from '@c' functions is not supported}}
-public func bar(_ x: Span<CInt>) throws {}
+public func bar(_ x: Span<Cell<CInt>>) throws {}
 
 //--- test.h
 #define __counted_by(x) __attribute__((__counted_by__(x)))

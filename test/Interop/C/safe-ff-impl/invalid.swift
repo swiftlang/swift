@@ -8,9 +8,9 @@
 func no_lang(_ p: Span<CInt>) {}
 
 @_cdecl("under_c") @implementation
-// expected-error@-1 {{'@implementation' of global function 'under_c' with a safe-interop parameter or result type requires a non-underscored '@c' attribute}}
+// expected-error@-1 {{'@implementation' of global function 'under_c' with a safe-interop parameter or result type requires '@cxx' or a non-underscored '@c' attribute}}
 func under_c(_ p: Span<CInt>) {}
 
 @cxx @implementation
-// expected-error@-1 {{'@implementation' of global function 'cxx' with a safe-interop parameter or result type requires a non-underscored '@c' attribute}}
+// expected-error@-1 {{could not find imported function 'cxx' matching global function 'cxx'}}
 func cxx(_ p: Span<CInt>) {}

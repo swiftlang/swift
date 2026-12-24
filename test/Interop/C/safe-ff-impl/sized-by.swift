@@ -29,7 +29,9 @@
 // - <pointee>: `void`, `char`, `byte` (`unsigned char`) or `opaque`
 //   (`struct fwd_t`, an incomplete type).
 // - `mut` or `const`: the pointee is mutable or `const`.
-// - `ne`: the parameter is `__noescape`.
+// - `ne`: the parameter is `__noescape` and `restrict`. Without `restrict` a
+//   byte count that doesn't escape has no safe type (see
+//   unsupported-annotations.swift).
 // - <nullability>: `nonnull` for `_Nonnull` or `nullable` for `_Nullable`.
 //   Omitted if the nullability is unspecified.
 // - <count>: `compound` for `size * len`; `compound_half_shared` for
@@ -4096,40 +4098,40 @@ void sb_void_mut_compound_half_shared(void *__sized_by(size * len) p1, int size,
 
 void sb_void_mut_neg(void *__sized_by(-size) p, int size);
 
-void sb_char_const_ne_nullable(const char * _Nullable __sized_by(n) __noescape p, int n);
+void sb_char_const_ne_nullable(const char *__restrict__ _Nullable __sized_by(n) __noescape p, int n);
 
 struct fwd_t;
-void sb_opaque_const_ne(const struct fwd_t * __sized_by(n) __noescape p, int n);
+void sb_opaque_const_ne(const struct fwd_t *__restrict__ __sized_by(n) __noescape p, int n);
 
-const char * _Nonnull sb_void_mut_ne_nonnull_result_nonnull(void * _Nonnull __sized_by(n) __noescape p, int n);
+const char * _Nonnull sb_void_mut_ne_nonnull_result_nonnull(void *__restrict__ _Nonnull __sized_by(n) __noescape p, int n);
 
-const char * _Nullable sb_void_mut_ne_nonnull_result_nullable(void * _Nonnull __sized_by(n) __noescape p, int n);
+const char * _Nullable sb_void_mut_ne_nonnull_result_nullable(void *__restrict__ _Nonnull __sized_by(n) __noescape p, int n);
 
-void sb_void_mut_ne_nonnull_impl_explicit_unsafe(void * _Nonnull __sized_by(n) __noescape p, int n);
+void sb_void_mut_ne_nonnull_impl_explicit_unsafe(void *__restrict__ _Nonnull __sized_by(n) __noescape p, int n);
 
-const char * _Nonnull sb_void_const_ne_nonnull_result_nonnull(const void * _Nonnull __sized_by(n) __noescape p, int n);
+const char * _Nonnull sb_void_const_ne_nonnull_result_nonnull(const void *__restrict__ _Nonnull __sized_by(n) __noescape p, int n);
 
-const char * _Nullable sb_void_const_ne_nonnull_result_nullable(const void * _Nonnull __sized_by(n) __noescape p, int n);
+const char * _Nullable sb_void_const_ne_nonnull_result_nullable(const void *__restrict__ _Nonnull __sized_by(n) __noescape p, int n);
 
-void sb_void_const_ne_nonnull_impl_explicit_unsafe(const void * _Nonnull __sized_by(n) __noescape p, int n);
-
-// expected-warning@+1{{combining '__sized_by_or_null' and '_Nonnull'; did you mean '__sized_by' instead?}}
-const char * _Nonnull sbon_void_mut_ne_nonnull_result_nonnull(void * _Nonnull __sized_by_or_null(n) __noescape p, int n);
+void sb_void_const_ne_nonnull_impl_explicit_unsafe(const void *__restrict__ _Nonnull __sized_by(n) __noescape p, int n);
 
 // expected-warning@+1{{combining '__sized_by_or_null' and '_Nonnull'; did you mean '__sized_by' instead?}}
-const char * _Nullable sbon_void_mut_ne_nonnull_result_nullable(void * _Nonnull __sized_by_or_null(n) __noescape p, int n);
+const char * _Nonnull sbon_void_mut_ne_nonnull_result_nonnull(void *__restrict__ _Nonnull __sized_by_or_null(n) __noescape p, int n);
 
 // expected-warning@+1{{combining '__sized_by_or_null' and '_Nonnull'; did you mean '__sized_by' instead?}}
-void sbon_void_mut_ne_nonnull_impl_explicit_unsafe(void * _Nonnull __sized_by_or_null(n) __noescape p, int n);
+const char * _Nullable sbon_void_mut_ne_nonnull_result_nullable(void *__restrict__ _Nonnull __sized_by_or_null(n) __noescape p, int n);
 
 // expected-warning@+1{{combining '__sized_by_or_null' and '_Nonnull'; did you mean '__sized_by' instead?}}
-const char * _Nonnull sbon_void_const_ne_nonnull_result_nonnull(const void * _Nonnull __sized_by_or_null(n) __noescape p, int n);
+void sbon_void_mut_ne_nonnull_impl_explicit_unsafe(void *__restrict__ _Nonnull __sized_by_or_null(n) __noescape p, int n);
 
 // expected-warning@+1{{combining '__sized_by_or_null' and '_Nonnull'; did you mean '__sized_by' instead?}}
-const char * _Nullable sbon_void_const_ne_nonnull_result_nullable(const void * _Nonnull __sized_by_or_null(n) __noescape p, int n);
+const char * _Nonnull sbon_void_const_ne_nonnull_result_nonnull(const void *__restrict__ _Nonnull __sized_by_or_null(n) __noescape p, int n);
 
 // expected-warning@+1{{combining '__sized_by_or_null' and '_Nonnull'; did you mean '__sized_by' instead?}}
-void sbon_void_const_ne_nonnull_impl_explicit_unsafe(const void * _Nonnull __sized_by_or_null(n) __noescape p, int n);
+const char * _Nullable sbon_void_const_ne_nonnull_result_nullable(const void *__restrict__ _Nonnull __sized_by_or_null(n) __noescape p, int n);
+
+// expected-warning@+1{{combining '__sized_by_or_null' and '_Nonnull'; did you mean '__sized_by' instead?}}
+void sbon_void_const_ne_nonnull_impl_explicit_unsafe(const void *__restrict__ _Nonnull __sized_by_or_null(n) __noescape p, int n);
 
 // Every other combination of attribute, pointee, const, __noescape,
 // nullability and count shape:
@@ -4152,29 +4154,29 @@ void sb_void_mut_nullable_compound_half_shared(void * _Nullable __sized_by(size 
 
 void sb_void_mut_nullable_neg(void * _Nullable __sized_by(-size) p, int size);
 
-void sb_void_mut_ne(void * __sized_by(n) __noescape p, int n);
+void sb_void_mut_ne(void *__restrict__ __sized_by(n) __noescape p, int n);
 
-void sb_void_mut_ne_compound(void * __sized_by(size * len) __noescape p, int size, int len);
+void sb_void_mut_ne_compound(void *__restrict__ __sized_by(size * len) __noescape p, int size, int len);
 
-void sb_void_mut_ne_compound_half_shared(void * __sized_by(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
+void sb_void_mut_ne_compound_half_shared(void *__restrict__ __sized_by(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
 
-void sb_void_mut_ne_neg(void * __sized_by(-size) __noescape p, int size);
+void sb_void_mut_ne_neg(void *__restrict__ __sized_by(-size) __noescape p, int size);
 
-void sb_void_mut_ne_nonnull(void * _Nonnull __sized_by(n) __noescape p, int n);
+void sb_void_mut_ne_nonnull(void *__restrict__ _Nonnull __sized_by(n) __noescape p, int n);
 
-void sb_void_mut_ne_nonnull_compound(void * _Nonnull __sized_by(size * len) __noescape p, int size, int len);
+void sb_void_mut_ne_nonnull_compound(void *__restrict__ _Nonnull __sized_by(size * len) __noescape p, int size, int len);
 
-void sb_void_mut_ne_nonnull_compound_half_shared(void * _Nonnull __sized_by(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
+void sb_void_mut_ne_nonnull_compound_half_shared(void *__restrict__ _Nonnull __sized_by(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
 
-void sb_void_mut_ne_nonnull_neg(void * _Nonnull __sized_by(-size) __noescape p, int size);
+void sb_void_mut_ne_nonnull_neg(void *__restrict__ _Nonnull __sized_by(-size) __noescape p, int size);
 
-void sb_void_mut_ne_nullable(void * _Nullable __sized_by(n) __noescape p, int n);
+void sb_void_mut_ne_nullable(void *__restrict__ _Nullable __sized_by(n) __noescape p, int n);
 
-void sb_void_mut_ne_nullable_compound(void * _Nullable __sized_by(size * len) __noescape p, int size, int len);
+void sb_void_mut_ne_nullable_compound(void *__restrict__ _Nullable __sized_by(size * len) __noescape p, int size, int len);
 
-void sb_void_mut_ne_nullable_compound_half_shared(void * _Nullable __sized_by(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
+void sb_void_mut_ne_nullable_compound_half_shared(void *__restrict__ _Nullable __sized_by(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
 
-void sb_void_mut_ne_nullable_neg(void * _Nullable __sized_by(-size) __noescape p, int size);
+void sb_void_mut_ne_nullable_neg(void *__restrict__ _Nullable __sized_by(-size) __noescape p, int size);
 
 void sb_void_const(const void * __sized_by(n) p, int n);
 
@@ -4200,29 +4202,29 @@ void sb_void_const_nullable_compound_half_shared(const void * _Nullable __sized_
 
 void sb_void_const_nullable_neg(const void * _Nullable __sized_by(-size) p, int size);
 
-void sb_void_const_ne(const void * __sized_by(n) __noescape p, int n);
+void sb_void_const_ne(const void *__restrict__ __sized_by(n) __noescape p, int n);
 
-void sb_void_const_ne_compound(const void * __sized_by(size * len) __noescape p, int size, int len);
+void sb_void_const_ne_compound(const void *__restrict__ __sized_by(size * len) __noescape p, int size, int len);
 
-void sb_void_const_ne_compound_half_shared(const void * __sized_by(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
+void sb_void_const_ne_compound_half_shared(const void *__restrict__ __sized_by(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
 
-void sb_void_const_ne_neg(const void * __sized_by(-size) __noescape p, int size);
+void sb_void_const_ne_neg(const void *__restrict__ __sized_by(-size) __noescape p, int size);
 
-void sb_void_const_ne_nonnull(const void * _Nonnull __sized_by(n) __noescape p, int n);
+void sb_void_const_ne_nonnull(const void *__restrict__ _Nonnull __sized_by(n) __noescape p, int n);
 
-void sb_void_const_ne_nonnull_compound(const void * _Nonnull __sized_by(size * len) __noescape p, int size, int len);
+void sb_void_const_ne_nonnull_compound(const void *__restrict__ _Nonnull __sized_by(size * len) __noescape p, int size, int len);
 
-void sb_void_const_ne_nonnull_compound_half_shared(const void * _Nonnull __sized_by(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
+void sb_void_const_ne_nonnull_compound_half_shared(const void *__restrict__ _Nonnull __sized_by(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
 
-void sb_void_const_ne_nonnull_neg(const void * _Nonnull __sized_by(-size) __noescape p, int size);
+void sb_void_const_ne_nonnull_neg(const void *__restrict__ _Nonnull __sized_by(-size) __noescape p, int size);
 
-void sb_void_const_ne_nullable(const void * _Nullable __sized_by(n) __noescape p, int n);
+void sb_void_const_ne_nullable(const void *__restrict__ _Nullable __sized_by(n) __noescape p, int n);
 
-void sb_void_const_ne_nullable_compound(const void * _Nullable __sized_by(size * len) __noescape p, int size, int len);
+void sb_void_const_ne_nullable_compound(const void *__restrict__ _Nullable __sized_by(size * len) __noescape p, int size, int len);
 
-void sb_void_const_ne_nullable_compound_half_shared(const void * _Nullable __sized_by(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
+void sb_void_const_ne_nullable_compound_half_shared(const void *__restrict__ _Nullable __sized_by(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
 
-void sb_void_const_ne_nullable_neg(const void * _Nullable __sized_by(-size) __noescape p, int size);
+void sb_void_const_ne_nullable_neg(const void *__restrict__ _Nullable __sized_by(-size) __noescape p, int size);
 
 void sb_byte_mut(unsigned char * __sized_by(n) p, int n);
 
@@ -4248,29 +4250,29 @@ void sb_byte_mut_nullable_compound_half_shared(unsigned char * _Nullable __sized
 
 void sb_byte_mut_nullable_neg(unsigned char * _Nullable __sized_by(-size) p, int size);
 
-void sb_byte_mut_ne(unsigned char * __sized_by(n) __noescape p, int n);
+void sb_byte_mut_ne(unsigned char *__restrict__ __sized_by(n) __noescape p, int n);
 
-void sb_byte_mut_ne_compound(unsigned char * __sized_by(size * len) __noescape p, int size, int len);
+void sb_byte_mut_ne_compound(unsigned char *__restrict__ __sized_by(size * len) __noescape p, int size, int len);
 
-void sb_byte_mut_ne_compound_half_shared(unsigned char * __sized_by(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
+void sb_byte_mut_ne_compound_half_shared(unsigned char *__restrict__ __sized_by(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
 
-void sb_byte_mut_ne_neg(unsigned char * __sized_by(-size) __noescape p, int size);
+void sb_byte_mut_ne_neg(unsigned char *__restrict__ __sized_by(-size) __noescape p, int size);
 
-void sb_byte_mut_ne_nonnull(unsigned char * _Nonnull __sized_by(n) __noescape p, int n);
+void sb_byte_mut_ne_nonnull(unsigned char *__restrict__ _Nonnull __sized_by(n) __noescape p, int n);
 
-void sb_byte_mut_ne_nonnull_compound(unsigned char * _Nonnull __sized_by(size * len) __noescape p, int size, int len);
+void sb_byte_mut_ne_nonnull_compound(unsigned char *__restrict__ _Nonnull __sized_by(size * len) __noescape p, int size, int len);
 
-void sb_byte_mut_ne_nonnull_compound_half_shared(unsigned char * _Nonnull __sized_by(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
+void sb_byte_mut_ne_nonnull_compound_half_shared(unsigned char *__restrict__ _Nonnull __sized_by(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
 
-void sb_byte_mut_ne_nonnull_neg(unsigned char * _Nonnull __sized_by(-size) __noescape p, int size);
+void sb_byte_mut_ne_nonnull_neg(unsigned char *__restrict__ _Nonnull __sized_by(-size) __noescape p, int size);
 
-void sb_byte_mut_ne_nullable(unsigned char * _Nullable __sized_by(n) __noescape p, int n);
+void sb_byte_mut_ne_nullable(unsigned char *__restrict__ _Nullable __sized_by(n) __noescape p, int n);
 
-void sb_byte_mut_ne_nullable_compound(unsigned char * _Nullable __sized_by(size * len) __noescape p, int size, int len);
+void sb_byte_mut_ne_nullable_compound(unsigned char *__restrict__ _Nullable __sized_by(size * len) __noescape p, int size, int len);
 
-void sb_byte_mut_ne_nullable_compound_half_shared(unsigned char * _Nullable __sized_by(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
+void sb_byte_mut_ne_nullable_compound_half_shared(unsigned char *__restrict__ _Nullable __sized_by(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
 
-void sb_byte_mut_ne_nullable_neg(unsigned char * _Nullable __sized_by(-size) __noescape p, int size);
+void sb_byte_mut_ne_nullable_neg(unsigned char *__restrict__ _Nullable __sized_by(-size) __noescape p, int size);
 
 void sb_byte_const(const unsigned char * __sized_by(n) p, int n);
 
@@ -4296,29 +4298,29 @@ void sb_byte_const_nullable_compound_half_shared(const unsigned char * _Nullable
 
 void sb_byte_const_nullable_neg(const unsigned char * _Nullable __sized_by(-size) p, int size);
 
-void sb_byte_const_ne(const unsigned char * __sized_by(n) __noescape p, int n);
+void sb_byte_const_ne(const unsigned char *__restrict__ __sized_by(n) __noescape p, int n);
 
-void sb_byte_const_ne_compound(const unsigned char * __sized_by(size * len) __noescape p, int size, int len);
+void sb_byte_const_ne_compound(const unsigned char *__restrict__ __sized_by(size * len) __noescape p, int size, int len);
 
-void sb_byte_const_ne_compound_half_shared(const unsigned char * __sized_by(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
+void sb_byte_const_ne_compound_half_shared(const unsigned char *__restrict__ __sized_by(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
 
-void sb_byte_const_ne_neg(const unsigned char * __sized_by(-size) __noescape p, int size);
+void sb_byte_const_ne_neg(const unsigned char *__restrict__ __sized_by(-size) __noescape p, int size);
 
-void sb_byte_const_ne_nonnull(const unsigned char * _Nonnull __sized_by(n) __noescape p, int n);
+void sb_byte_const_ne_nonnull(const unsigned char *__restrict__ _Nonnull __sized_by(n) __noescape p, int n);
 
-void sb_byte_const_ne_nonnull_compound(const unsigned char * _Nonnull __sized_by(size * len) __noescape p, int size, int len);
+void sb_byte_const_ne_nonnull_compound(const unsigned char *__restrict__ _Nonnull __sized_by(size * len) __noescape p, int size, int len);
 
-void sb_byte_const_ne_nonnull_compound_half_shared(const unsigned char * _Nonnull __sized_by(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
+void sb_byte_const_ne_nonnull_compound_half_shared(const unsigned char *__restrict__ _Nonnull __sized_by(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
 
-void sb_byte_const_ne_nonnull_neg(const unsigned char * _Nonnull __sized_by(-size) __noescape p, int size);
+void sb_byte_const_ne_nonnull_neg(const unsigned char *__restrict__ _Nonnull __sized_by(-size) __noescape p, int size);
 
-void sb_byte_const_ne_nullable(const unsigned char * _Nullable __sized_by(n) __noescape p, int n);
+void sb_byte_const_ne_nullable(const unsigned char *__restrict__ _Nullable __sized_by(n) __noescape p, int n);
 
-void sb_byte_const_ne_nullable_compound(const unsigned char * _Nullable __sized_by(size * len) __noescape p, int size, int len);
+void sb_byte_const_ne_nullable_compound(const unsigned char *__restrict__ _Nullable __sized_by(size * len) __noescape p, int size, int len);
 
-void sb_byte_const_ne_nullable_compound_half_shared(const unsigned char * _Nullable __sized_by(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
+void sb_byte_const_ne_nullable_compound_half_shared(const unsigned char *__restrict__ _Nullable __sized_by(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
 
-void sb_byte_const_ne_nullable_neg(const unsigned char * _Nullable __sized_by(-size) __noescape p, int size);
+void sb_byte_const_ne_nullable_neg(const unsigned char *__restrict__ _Nullable __sized_by(-size) __noescape p, int size);
 
 void sb_opaque_mut(struct fwd_t * __sized_by(n) p, int n);
 
@@ -4344,29 +4346,29 @@ void sb_opaque_mut_nullable_compound_half_shared(struct fwd_t * _Nullable __size
 
 void sb_opaque_mut_nullable_neg(struct fwd_t * _Nullable __sized_by(-size) p, int size);
 
-void sb_opaque_mut_ne(struct fwd_t * __sized_by(n) __noescape p, int n);
+void sb_opaque_mut_ne(struct fwd_t *__restrict__ __sized_by(n) __noescape p, int n);
 
-void sb_opaque_mut_ne_compound(struct fwd_t * __sized_by(size * len) __noescape p, int size, int len);
+void sb_opaque_mut_ne_compound(struct fwd_t *__restrict__ __sized_by(size * len) __noescape p, int size, int len);
 
-void sb_opaque_mut_ne_compound_half_shared(struct fwd_t * __sized_by(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
+void sb_opaque_mut_ne_compound_half_shared(struct fwd_t *__restrict__ __sized_by(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
 
-void sb_opaque_mut_ne_neg(struct fwd_t * __sized_by(-size) __noescape p, int size);
+void sb_opaque_mut_ne_neg(struct fwd_t *__restrict__ __sized_by(-size) __noescape p, int size);
 
-void sb_opaque_mut_ne_nonnull(struct fwd_t * _Nonnull __sized_by(n) __noescape p, int n);
+void sb_opaque_mut_ne_nonnull(struct fwd_t *__restrict__ _Nonnull __sized_by(n) __noescape p, int n);
 
-void sb_opaque_mut_ne_nonnull_compound(struct fwd_t * _Nonnull __sized_by(size * len) __noescape p, int size, int len);
+void sb_opaque_mut_ne_nonnull_compound(struct fwd_t *__restrict__ _Nonnull __sized_by(size * len) __noescape p, int size, int len);
 
-void sb_opaque_mut_ne_nonnull_compound_half_shared(struct fwd_t * _Nonnull __sized_by(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
+void sb_opaque_mut_ne_nonnull_compound_half_shared(struct fwd_t *__restrict__ _Nonnull __sized_by(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
 
-void sb_opaque_mut_ne_nonnull_neg(struct fwd_t * _Nonnull __sized_by(-size) __noescape p, int size);
+void sb_opaque_mut_ne_nonnull_neg(struct fwd_t *__restrict__ _Nonnull __sized_by(-size) __noescape p, int size);
 
-void sb_opaque_mut_ne_nullable(struct fwd_t * _Nullable __sized_by(n) __noescape p, int n);
+void sb_opaque_mut_ne_nullable(struct fwd_t *__restrict__ _Nullable __sized_by(n) __noescape p, int n);
 
-void sb_opaque_mut_ne_nullable_compound(struct fwd_t * _Nullable __sized_by(size * len) __noescape p, int size, int len);
+void sb_opaque_mut_ne_nullable_compound(struct fwd_t *__restrict__ _Nullable __sized_by(size * len) __noescape p, int size, int len);
 
-void sb_opaque_mut_ne_nullable_compound_half_shared(struct fwd_t * _Nullable __sized_by(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
+void sb_opaque_mut_ne_nullable_compound_half_shared(struct fwd_t *__restrict__ _Nullable __sized_by(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
 
-void sb_opaque_mut_ne_nullable_neg(struct fwd_t * _Nullable __sized_by(-size) __noescape p, int size);
+void sb_opaque_mut_ne_nullable_neg(struct fwd_t *__restrict__ _Nullable __sized_by(-size) __noescape p, int size);
 
 void sb_opaque_const(const struct fwd_t * __sized_by(n) p, int n);
 
@@ -4392,27 +4394,27 @@ void sb_opaque_const_nullable_compound_half_shared(const struct fwd_t * _Nullabl
 
 void sb_opaque_const_nullable_neg(const struct fwd_t * _Nullable __sized_by(-size) p, int size);
 
-void sb_opaque_const_ne_compound(const struct fwd_t * __sized_by(size * len) __noescape p, int size, int len);
+void sb_opaque_const_ne_compound(const struct fwd_t *__restrict__ __sized_by(size * len) __noescape p, int size, int len);
 
-void sb_opaque_const_ne_compound_half_shared(const struct fwd_t * __sized_by(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
+void sb_opaque_const_ne_compound_half_shared(const struct fwd_t *__restrict__ __sized_by(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
 
-void sb_opaque_const_ne_neg(const struct fwd_t * __sized_by(-size) __noescape p, int size);
+void sb_opaque_const_ne_neg(const struct fwd_t *__restrict__ __sized_by(-size) __noescape p, int size);
 
-void sb_opaque_const_ne_nonnull(const struct fwd_t * _Nonnull __sized_by(n) __noescape p, int n);
+void sb_opaque_const_ne_nonnull(const struct fwd_t *__restrict__ _Nonnull __sized_by(n) __noescape p, int n);
 
-void sb_opaque_const_ne_nonnull_compound(const struct fwd_t * _Nonnull __sized_by(size * len) __noescape p, int size, int len);
+void sb_opaque_const_ne_nonnull_compound(const struct fwd_t *__restrict__ _Nonnull __sized_by(size * len) __noescape p, int size, int len);
 
-void sb_opaque_const_ne_nonnull_compound_half_shared(const struct fwd_t * _Nonnull __sized_by(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
+void sb_opaque_const_ne_nonnull_compound_half_shared(const struct fwd_t *__restrict__ _Nonnull __sized_by(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
 
-void sb_opaque_const_ne_nonnull_neg(const struct fwd_t * _Nonnull __sized_by(-size) __noescape p, int size);
+void sb_opaque_const_ne_nonnull_neg(const struct fwd_t *__restrict__ _Nonnull __sized_by(-size) __noescape p, int size);
 
-void sb_opaque_const_ne_nullable(const struct fwd_t * _Nullable __sized_by(n) __noescape p, int n);
+void sb_opaque_const_ne_nullable(const struct fwd_t *__restrict__ _Nullable __sized_by(n) __noescape p, int n);
 
-void sb_opaque_const_ne_nullable_compound(const struct fwd_t * _Nullable __sized_by(size * len) __noescape p, int size, int len);
+void sb_opaque_const_ne_nullable_compound(const struct fwd_t *__restrict__ _Nullable __sized_by(size * len) __noescape p, int size, int len);
 
-void sb_opaque_const_ne_nullable_compound_half_shared(const struct fwd_t * _Nullable __sized_by(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
+void sb_opaque_const_ne_nullable_compound_half_shared(const struct fwd_t *__restrict__ _Nullable __sized_by(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
 
-void sb_opaque_const_ne_nullable_neg(const struct fwd_t * _Nullable __sized_by(-size) __noescape p, int size);
+void sb_opaque_const_ne_nullable_neg(const struct fwd_t *__restrict__ _Nullable __sized_by(-size) __noescape p, int size);
 
 void sbon_void_mut(void * __sized_by_or_null(n) p, int n);
 
@@ -4442,33 +4444,33 @@ void sbon_void_mut_nullable_compound_half_shared(void * _Nullable __sized_by_or_
 
 void sbon_void_mut_nullable_neg(void * _Nullable __sized_by_or_null(-size) p, int size);
 
-void sbon_void_mut_ne(void * __sized_by_or_null(n) __noescape p, int n);
+void sbon_void_mut_ne(void *__restrict__ __sized_by_or_null(n) __noescape p, int n);
 
-void sbon_void_mut_ne_compound(void * __sized_by_or_null(size * len) __noescape p, int size, int len);
+void sbon_void_mut_ne_compound(void *__restrict__ __sized_by_or_null(size * len) __noescape p, int size, int len);
 
-void sbon_void_mut_ne_compound_half_shared(void * __sized_by_or_null(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
+void sbon_void_mut_ne_compound_half_shared(void *__restrict__ __sized_by_or_null(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
 
-void sbon_void_mut_ne_neg(void * __sized_by_or_null(-size) __noescape p, int size);
-
-// expected-warning@+1{{combining '__sized_by_or_null' and '_Nonnull'; did you mean '__sized_by' instead?}}
-void sbon_void_mut_ne_nonnull(void * _Nonnull __sized_by_or_null(n) __noescape p, int n);
+void sbon_void_mut_ne_neg(void *__restrict__ __sized_by_or_null(-size) __noescape p, int size);
 
 // expected-warning@+1{{combining '__sized_by_or_null' and '_Nonnull'; did you mean '__sized_by' instead?}}
-void sbon_void_mut_ne_nonnull_compound(void * _Nonnull __sized_by_or_null(size * len) __noescape p, int size, int len);
+void sbon_void_mut_ne_nonnull(void *__restrict__ _Nonnull __sized_by_or_null(n) __noescape p, int n);
 
 // expected-warning@+1{{combining '__sized_by_or_null' and '_Nonnull'; did you mean '__sized_by' instead?}}
-void sbon_void_mut_ne_nonnull_compound_half_shared(void * _Nonnull __sized_by_or_null(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
+void sbon_void_mut_ne_nonnull_compound(void *__restrict__ _Nonnull __sized_by_or_null(size * len) __noescape p, int size, int len);
 
 // expected-warning@+1{{combining '__sized_by_or_null' and '_Nonnull'; did you mean '__sized_by' instead?}}
-void sbon_void_mut_ne_nonnull_neg(void * _Nonnull __sized_by_or_null(-size) __noescape p, int size);
+void sbon_void_mut_ne_nonnull_compound_half_shared(void *__restrict__ _Nonnull __sized_by_or_null(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
 
-void sbon_void_mut_ne_nullable(void * _Nullable __sized_by_or_null(n) __noescape p, int n);
+// expected-warning@+1{{combining '__sized_by_or_null' and '_Nonnull'; did you mean '__sized_by' instead?}}
+void sbon_void_mut_ne_nonnull_neg(void *__restrict__ _Nonnull __sized_by_or_null(-size) __noescape p, int size);
 
-void sbon_void_mut_ne_nullable_compound(void * _Nullable __sized_by_or_null(size * len) __noescape p, int size, int len);
+void sbon_void_mut_ne_nullable(void *__restrict__ _Nullable __sized_by_or_null(n) __noescape p, int n);
 
-void sbon_void_mut_ne_nullable_compound_half_shared(void * _Nullable __sized_by_or_null(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
+void sbon_void_mut_ne_nullable_compound(void *__restrict__ _Nullable __sized_by_or_null(size * len) __noescape p, int size, int len);
 
-void sbon_void_mut_ne_nullable_neg(void * _Nullable __sized_by_or_null(-size) __noescape p, int size);
+void sbon_void_mut_ne_nullable_compound_half_shared(void *__restrict__ _Nullable __sized_by_or_null(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
+
+void sbon_void_mut_ne_nullable_neg(void *__restrict__ _Nullable __sized_by_or_null(-size) __noescape p, int size);
 
 void sbon_void_const(const void * __sized_by_or_null(n) p, int n);
 
@@ -4498,33 +4500,33 @@ void sbon_void_const_nullable_compound_half_shared(const void * _Nullable __size
 
 void sbon_void_const_nullable_neg(const void * _Nullable __sized_by_or_null(-size) p, int size);
 
-void sbon_void_const_ne(const void * __sized_by_or_null(n) __noescape p, int n);
+void sbon_void_const_ne(const void *__restrict__ __sized_by_or_null(n) __noescape p, int n);
 
-void sbon_void_const_ne_compound(const void * __sized_by_or_null(size * len) __noescape p, int size, int len);
+void sbon_void_const_ne_compound(const void *__restrict__ __sized_by_or_null(size * len) __noescape p, int size, int len);
 
-void sbon_void_const_ne_compound_half_shared(const void * __sized_by_or_null(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
+void sbon_void_const_ne_compound_half_shared(const void *__restrict__ __sized_by_or_null(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
 
-void sbon_void_const_ne_neg(const void * __sized_by_or_null(-size) __noescape p, int size);
-
-// expected-warning@+1{{combining '__sized_by_or_null' and '_Nonnull'; did you mean '__sized_by' instead?}}
-void sbon_void_const_ne_nonnull(const void * _Nonnull __sized_by_or_null(n) __noescape p, int n);
+void sbon_void_const_ne_neg(const void *__restrict__ __sized_by_or_null(-size) __noescape p, int size);
 
 // expected-warning@+1{{combining '__sized_by_or_null' and '_Nonnull'; did you mean '__sized_by' instead?}}
-void sbon_void_const_ne_nonnull_compound(const void * _Nonnull __sized_by_or_null(size * len) __noescape p, int size, int len);
+void sbon_void_const_ne_nonnull(const void *__restrict__ _Nonnull __sized_by_or_null(n) __noescape p, int n);
 
 // expected-warning@+1{{combining '__sized_by_or_null' and '_Nonnull'; did you mean '__sized_by' instead?}}
-void sbon_void_const_ne_nonnull_compound_half_shared(const void * _Nonnull __sized_by_or_null(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
+void sbon_void_const_ne_nonnull_compound(const void *__restrict__ _Nonnull __sized_by_or_null(size * len) __noescape p, int size, int len);
 
 // expected-warning@+1{{combining '__sized_by_or_null' and '_Nonnull'; did you mean '__sized_by' instead?}}
-void sbon_void_const_ne_nonnull_neg(const void * _Nonnull __sized_by_or_null(-size) __noescape p, int size);
+void sbon_void_const_ne_nonnull_compound_half_shared(const void *__restrict__ _Nonnull __sized_by_or_null(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
 
-void sbon_void_const_ne_nullable(const void * _Nullable __sized_by_or_null(n) __noescape p, int n);
+// expected-warning@+1{{combining '__sized_by_or_null' and '_Nonnull'; did you mean '__sized_by' instead?}}
+void sbon_void_const_ne_nonnull_neg(const void *__restrict__ _Nonnull __sized_by_or_null(-size) __noescape p, int size);
 
-void sbon_void_const_ne_nullable_compound(const void * _Nullable __sized_by_or_null(size * len) __noescape p, int size, int len);
+void sbon_void_const_ne_nullable(const void *__restrict__ _Nullable __sized_by_or_null(n) __noescape p, int n);
 
-void sbon_void_const_ne_nullable_compound_half_shared(const void * _Nullable __sized_by_or_null(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
+void sbon_void_const_ne_nullable_compound(const void *__restrict__ _Nullable __sized_by_or_null(size * len) __noescape p, int size, int len);
 
-void sbon_void_const_ne_nullable_neg(const void * _Nullable __sized_by_or_null(-size) __noescape p, int size);
+void sbon_void_const_ne_nullable_compound_half_shared(const void *__restrict__ _Nullable __sized_by_or_null(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
+
+void sbon_void_const_ne_nullable_neg(const void *__restrict__ _Nullable __sized_by_or_null(-size) __noescape p, int size);
 
 void sbon_byte_mut(unsigned char * __sized_by_or_null(n) p, int n);
 
@@ -4554,33 +4556,33 @@ void sbon_byte_mut_nullable_compound_half_shared(unsigned char * _Nullable __siz
 
 void sbon_byte_mut_nullable_neg(unsigned char * _Nullable __sized_by_or_null(-size) p, int size);
 
-void sbon_byte_mut_ne(unsigned char * __sized_by_or_null(n) __noescape p, int n);
+void sbon_byte_mut_ne(unsigned char *__restrict__ __sized_by_or_null(n) __noescape p, int n);
 
-void sbon_byte_mut_ne_compound(unsigned char * __sized_by_or_null(size * len) __noescape p, int size, int len);
+void sbon_byte_mut_ne_compound(unsigned char *__restrict__ __sized_by_or_null(size * len) __noescape p, int size, int len);
 
-void sbon_byte_mut_ne_compound_half_shared(unsigned char * __sized_by_or_null(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
+void sbon_byte_mut_ne_compound_half_shared(unsigned char *__restrict__ __sized_by_or_null(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
 
-void sbon_byte_mut_ne_neg(unsigned char * __sized_by_or_null(-size) __noescape p, int size);
-
-// expected-warning@+1{{combining '__sized_by_or_null' and '_Nonnull'; did you mean '__sized_by' instead?}}
-void sbon_byte_mut_ne_nonnull(unsigned char * _Nonnull __sized_by_or_null(n) __noescape p, int n);
+void sbon_byte_mut_ne_neg(unsigned char *__restrict__ __sized_by_or_null(-size) __noescape p, int size);
 
 // expected-warning@+1{{combining '__sized_by_or_null' and '_Nonnull'; did you mean '__sized_by' instead?}}
-void sbon_byte_mut_ne_nonnull_compound(unsigned char * _Nonnull __sized_by_or_null(size * len) __noescape p, int size, int len);
+void sbon_byte_mut_ne_nonnull(unsigned char *__restrict__ _Nonnull __sized_by_or_null(n) __noescape p, int n);
 
 // expected-warning@+1{{combining '__sized_by_or_null' and '_Nonnull'; did you mean '__sized_by' instead?}}
-void sbon_byte_mut_ne_nonnull_compound_half_shared(unsigned char * _Nonnull __sized_by_or_null(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
+void sbon_byte_mut_ne_nonnull_compound(unsigned char *__restrict__ _Nonnull __sized_by_or_null(size * len) __noescape p, int size, int len);
 
 // expected-warning@+1{{combining '__sized_by_or_null' and '_Nonnull'; did you mean '__sized_by' instead?}}
-void sbon_byte_mut_ne_nonnull_neg(unsigned char * _Nonnull __sized_by_or_null(-size) __noescape p, int size);
+void sbon_byte_mut_ne_nonnull_compound_half_shared(unsigned char *__restrict__ _Nonnull __sized_by_or_null(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
 
-void sbon_byte_mut_ne_nullable(unsigned char * _Nullable __sized_by_or_null(n) __noescape p, int n);
+// expected-warning@+1{{combining '__sized_by_or_null' and '_Nonnull'; did you mean '__sized_by' instead?}}
+void sbon_byte_mut_ne_nonnull_neg(unsigned char *__restrict__ _Nonnull __sized_by_or_null(-size) __noescape p, int size);
 
-void sbon_byte_mut_ne_nullable_compound(unsigned char * _Nullable __sized_by_or_null(size * len) __noescape p, int size, int len);
+void sbon_byte_mut_ne_nullable(unsigned char *__restrict__ _Nullable __sized_by_or_null(n) __noescape p, int n);
 
-void sbon_byte_mut_ne_nullable_compound_half_shared(unsigned char * _Nullable __sized_by_or_null(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
+void sbon_byte_mut_ne_nullable_compound(unsigned char *__restrict__ _Nullable __sized_by_or_null(size * len) __noescape p, int size, int len);
 
-void sbon_byte_mut_ne_nullable_neg(unsigned char * _Nullable __sized_by_or_null(-size) __noescape p, int size);
+void sbon_byte_mut_ne_nullable_compound_half_shared(unsigned char *__restrict__ _Nullable __sized_by_or_null(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
+
+void sbon_byte_mut_ne_nullable_neg(unsigned char *__restrict__ _Nullable __sized_by_or_null(-size) __noescape p, int size);
 
 void sbon_byte_const(const unsigned char * __sized_by_or_null(n) p, int n);
 
@@ -4610,35 +4612,35 @@ void sbon_byte_const_nullable_compound_half_shared(const unsigned char * _Nullab
 
 void sbon_byte_const_nullable_neg(const unsigned char * _Nullable __sized_by_or_null(-size) p, int size);
 
-void sbon_byte_const_ne(const unsigned char * __sized_by_or_null(n) __noescape p, int n);
+void sbon_byte_const_ne(const unsigned char *__restrict__ __sized_by_or_null(n) __noescape p, int n);
 
-void sbon_byte_const_ne_compound(const unsigned char * __sized_by_or_null(size * len) __noescape p, int size, int len);
+void sbon_byte_const_ne_compound(const unsigned char *__restrict__ __sized_by_or_null(size * len) __noescape p, int size, int len);
 
-void sbon_byte_const_ne_compound_half_shared(const unsigned char * __sized_by_or_null(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
+void sbon_byte_const_ne_compound_half_shared(const unsigned char *__restrict__ __sized_by_or_null(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
 
-void sbon_byte_const_ne_neg(const unsigned char * __sized_by_or_null(-size) __noescape p, int size);
-
-// expected-warning@+1{{combining '__sized_by_or_null' and '_Nonnull'; did you mean '__sized_by' instead?}}
-void sbon_byte_const_ne_nonnull(const unsigned char * _Nonnull __sized_by_or_null(n) __noescape p, int n);
+void sbon_byte_const_ne_neg(const unsigned char *__restrict__ __sized_by_or_null(-size) __noescape p, int size);
 
 // expected-warning@+1{{combining '__sized_by_or_null' and '_Nonnull'; did you mean '__sized_by' instead?}}
-void sbon_byte_const_ne_nonnull_compound(const unsigned char * _Nonnull __sized_by_or_null(size * len) __noescape p, int size, int len);
+void sbon_byte_const_ne_nonnull(const unsigned char *__restrict__ _Nonnull __sized_by_or_null(n) __noescape p, int n);
 
 // expected-warning@+1{{combining '__sized_by_or_null' and '_Nonnull'; did you mean '__sized_by' instead?}}
-void sbon_byte_const_ne_nonnull_compound_half_shared(const unsigned char * _Nonnull __sized_by_or_null(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
+void sbon_byte_const_ne_nonnull_compound(const unsigned char *__restrict__ _Nonnull __sized_by_or_null(size * len) __noescape p, int size, int len);
 
 // expected-warning@+1{{combining '__sized_by_or_null' and '_Nonnull'; did you mean '__sized_by' instead?}}
-void sbon_byte_const_ne_nonnull_neg(const unsigned char * _Nonnull __sized_by_or_null(-size) __noescape p, int size);
+void sbon_byte_const_ne_nonnull_compound_half_shared(const unsigned char *__restrict__ _Nonnull __sized_by_or_null(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
 
-void sbon_byte_const_ne_nullable(const unsigned char * _Nullable __sized_by_or_null(n) __noescape p, int n);
+// expected-warning@+1{{combining '__sized_by_or_null' and '_Nonnull'; did you mean '__sized_by' instead?}}
+void sbon_byte_const_ne_nonnull_neg(const unsigned char *__restrict__ _Nonnull __sized_by_or_null(-size) __noescape p, int size);
 
-void sbon_byte_const_ne_nullable_compound(const unsigned char * _Nullable __sized_by_or_null(size * len) __noescape p, int size, int len);
+void sbon_byte_const_ne_nullable(const unsigned char *__restrict__ _Nullable __sized_by_or_null(n) __noescape p, int n);
 
-void sbon_byte_const_ne_nullable_compound_half_shared(const unsigned char * _Nullable __sized_by_or_null(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
+void sbon_byte_const_ne_nullable_compound(const unsigned char *__restrict__ _Nullable __sized_by_or_null(size * len) __noescape p, int size, int len);
 
-void sbon_byte_const_ne_nullable_neg(const unsigned char * _Nullable __sized_by_or_null(-size) __noescape p, int size);
+void sbon_byte_const_ne_nullable_compound_half_shared(const unsigned char *__restrict__ _Nullable __sized_by_or_null(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
 
-void sbon_char_const_ne_nullable(const char * _Nullable __sized_by_or_null(n) __noescape p, int n);
+void sbon_byte_const_ne_nullable_neg(const unsigned char *__restrict__ _Nullable __sized_by_or_null(-size) __noescape p, int size);
+
+void sbon_char_const_ne_nullable(const char *__restrict__ _Nullable __sized_by_or_null(n) __noescape p, int n);
 
 void sbon_opaque_mut(struct fwd_t * __sized_by_or_null(n) p, int n);
 
@@ -4668,33 +4670,33 @@ void sbon_opaque_mut_nullable_compound_half_shared(struct fwd_t * _Nullable __si
 
 void sbon_opaque_mut_nullable_neg(struct fwd_t * _Nullable __sized_by_or_null(-size) p, int size);
 
-void sbon_opaque_mut_ne(struct fwd_t * __sized_by_or_null(n) __noescape p, int n);
+void sbon_opaque_mut_ne(struct fwd_t *__restrict__ __sized_by_or_null(n) __noescape p, int n);
 
-void sbon_opaque_mut_ne_compound(struct fwd_t * __sized_by_or_null(size * len) __noescape p, int size, int len);
+void sbon_opaque_mut_ne_compound(struct fwd_t *__restrict__ __sized_by_or_null(size * len) __noescape p, int size, int len);
 
-void sbon_opaque_mut_ne_compound_half_shared(struct fwd_t * __sized_by_or_null(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
+void sbon_opaque_mut_ne_compound_half_shared(struct fwd_t *__restrict__ __sized_by_or_null(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
 
-void sbon_opaque_mut_ne_neg(struct fwd_t * __sized_by_or_null(-size) __noescape p, int size);
-
-// expected-warning@+1{{combining '__sized_by_or_null' and '_Nonnull'; did you mean '__sized_by' instead?}}
-void sbon_opaque_mut_ne_nonnull(struct fwd_t * _Nonnull __sized_by_or_null(n) __noescape p, int n);
+void sbon_opaque_mut_ne_neg(struct fwd_t *__restrict__ __sized_by_or_null(-size) __noescape p, int size);
 
 // expected-warning@+1{{combining '__sized_by_or_null' and '_Nonnull'; did you mean '__sized_by' instead?}}
-void sbon_opaque_mut_ne_nonnull_compound(struct fwd_t * _Nonnull __sized_by_or_null(size * len) __noescape p, int size, int len);
+void sbon_opaque_mut_ne_nonnull(struct fwd_t *__restrict__ _Nonnull __sized_by_or_null(n) __noescape p, int n);
 
 // expected-warning@+1{{combining '__sized_by_or_null' and '_Nonnull'; did you mean '__sized_by' instead?}}
-void sbon_opaque_mut_ne_nonnull_compound_half_shared(struct fwd_t * _Nonnull __sized_by_or_null(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
+void sbon_opaque_mut_ne_nonnull_compound(struct fwd_t *__restrict__ _Nonnull __sized_by_or_null(size * len) __noescape p, int size, int len);
 
 // expected-warning@+1{{combining '__sized_by_or_null' and '_Nonnull'; did you mean '__sized_by' instead?}}
-void sbon_opaque_mut_ne_nonnull_neg(struct fwd_t * _Nonnull __sized_by_or_null(-size) __noescape p, int size);
+void sbon_opaque_mut_ne_nonnull_compound_half_shared(struct fwd_t *__restrict__ _Nonnull __sized_by_or_null(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
 
-void sbon_opaque_mut_ne_nullable(struct fwd_t * _Nullable __sized_by_or_null(n) __noescape p, int n);
+// expected-warning@+1{{combining '__sized_by_or_null' and '_Nonnull'; did you mean '__sized_by' instead?}}
+void sbon_opaque_mut_ne_nonnull_neg(struct fwd_t *__restrict__ _Nonnull __sized_by_or_null(-size) __noescape p, int size);
 
-void sbon_opaque_mut_ne_nullable_compound(struct fwd_t * _Nullable __sized_by_or_null(size * len) __noescape p, int size, int len);
+void sbon_opaque_mut_ne_nullable(struct fwd_t *__restrict__ _Nullable __sized_by_or_null(n) __noescape p, int n);
 
-void sbon_opaque_mut_ne_nullable_compound_half_shared(struct fwd_t * _Nullable __sized_by_or_null(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
+void sbon_opaque_mut_ne_nullable_compound(struct fwd_t *__restrict__ _Nullable __sized_by_or_null(size * len) __noescape p, int size, int len);
 
-void sbon_opaque_mut_ne_nullable_neg(struct fwd_t * _Nullable __sized_by_or_null(-size) __noescape p, int size);
+void sbon_opaque_mut_ne_nullable_compound_half_shared(struct fwd_t *__restrict__ _Nullable __sized_by_or_null(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
+
+void sbon_opaque_mut_ne_nullable_neg(struct fwd_t *__restrict__ _Nullable __sized_by_or_null(-size) __noescape p, int size);
 
 void sbon_opaque_const(const struct fwd_t * __sized_by_or_null(n) p, int n);
 
@@ -4724,33 +4726,33 @@ void sbon_opaque_const_nullable_compound_half_shared(const struct fwd_t * _Nulla
 
 void sbon_opaque_const_nullable_neg(const struct fwd_t * _Nullable __sized_by_or_null(-size) p, int size);
 
-void sbon_opaque_const_ne(const struct fwd_t * __sized_by_or_null(n) __noescape p, int n);
+void sbon_opaque_const_ne(const struct fwd_t *__restrict__ __sized_by_or_null(n) __noescape p, int n);
 
-void sbon_opaque_const_ne_compound(const struct fwd_t * __sized_by_or_null(size * len) __noescape p, int size, int len);
+void sbon_opaque_const_ne_compound(const struct fwd_t *__restrict__ __sized_by_or_null(size * len) __noescape p, int size, int len);
 
-void sbon_opaque_const_ne_compound_half_shared(const struct fwd_t * __sized_by_or_null(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
+void sbon_opaque_const_ne_compound_half_shared(const struct fwd_t *__restrict__ __sized_by_or_null(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
 
-void sbon_opaque_const_ne_neg(const struct fwd_t * __sized_by_or_null(-size) __noescape p, int size);
-
-// expected-warning@+1{{combining '__sized_by_or_null' and '_Nonnull'; did you mean '__sized_by' instead?}}
-void sbon_opaque_const_ne_nonnull(const struct fwd_t * _Nonnull __sized_by_or_null(n) __noescape p, int n);
+void sbon_opaque_const_ne_neg(const struct fwd_t *__restrict__ __sized_by_or_null(-size) __noescape p, int size);
 
 // expected-warning@+1{{combining '__sized_by_or_null' and '_Nonnull'; did you mean '__sized_by' instead?}}
-void sbon_opaque_const_ne_nonnull_compound(const struct fwd_t * _Nonnull __sized_by_or_null(size * len) __noescape p, int size, int len);
+void sbon_opaque_const_ne_nonnull(const struct fwd_t *__restrict__ _Nonnull __sized_by_or_null(n) __noescape p, int n);
 
 // expected-warning@+1{{combining '__sized_by_or_null' and '_Nonnull'; did you mean '__sized_by' instead?}}
-void sbon_opaque_const_ne_nonnull_compound_half_shared(const struct fwd_t * _Nonnull __sized_by_or_null(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
+void sbon_opaque_const_ne_nonnull_compound(const struct fwd_t *__restrict__ _Nonnull __sized_by_or_null(size * len) __noescape p, int size, int len);
 
 // expected-warning@+1{{combining '__sized_by_or_null' and '_Nonnull'; did you mean '__sized_by' instead?}}
-void sbon_opaque_const_ne_nonnull_neg(const struct fwd_t * _Nonnull __sized_by_or_null(-size) __noescape p, int size);
+void sbon_opaque_const_ne_nonnull_compound_half_shared(const struct fwd_t *__restrict__ _Nonnull __sized_by_or_null(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
 
-void sbon_opaque_const_ne_nullable(const struct fwd_t * _Nullable __sized_by_or_null(n) __noescape p, int n);
+// expected-warning@+1{{combining '__sized_by_or_null' and '_Nonnull'; did you mean '__sized_by' instead?}}
+void sbon_opaque_const_ne_nonnull_neg(const struct fwd_t *__restrict__ _Nonnull __sized_by_or_null(-size) __noescape p, int size);
 
-void sbon_opaque_const_ne_nullable_compound(const struct fwd_t * _Nullable __sized_by_or_null(size * len) __noescape p, int size, int len);
+void sbon_opaque_const_ne_nullable(const struct fwd_t *__restrict__ _Nullable __sized_by_or_null(n) __noescape p, int n);
 
-void sbon_opaque_const_ne_nullable_compound_half_shared(const struct fwd_t * _Nullable __sized_by_or_null(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
+void sbon_opaque_const_ne_nullable_compound(const struct fwd_t *__restrict__ _Nullable __sized_by_or_null(size * len) __noescape p, int size, int len);
 
-void sbon_opaque_const_ne_nullable_neg(const struct fwd_t * _Nullable __sized_by_or_null(-size) __noescape p, int size);
+void sbon_opaque_const_ne_nullable_compound_half_shared(const struct fwd_t *__restrict__ _Nullable __sized_by_or_null(size * len) __noescape p1, int size, int len, int *__counted_by(len) p2);
+
+void sbon_opaque_const_ne_nullable_neg(const struct fwd_t *__restrict__ _Nullable __sized_by_or_null(-size) __noescape p, int size);
 
 //--- header_diagnostics.swift
 // Intentionally empty: see the RUN lines.

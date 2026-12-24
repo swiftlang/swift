@@ -19,11 +19,11 @@
 //--- test.swift
 @c @implementation
 // expected-error@+1{{cannot generate a C entry point for safe-interop '@implementation' of global function 'cb_int_const_ne_unnamed'}}
-public func cb_int_const_ne_unnamed(_ p: Span<CInt>) {}
+public func cb_int_const_ne_unnamed(_ p: Span<Cell<CInt>>) {}
 
 @c @implementation
 // expected-error@+1{{cannot generate a C entry point for safe-interop '@implementation' of global function 'cb_int_const_ne_other_unnamed'}}
-public func cb_int_const_ne_other_unnamed(_ p: Span<CInt>, _ x: CInt) {}
+public func cb_int_const_ne_other_unnamed(_ p: Span<Cell<CInt>>, _ x: CInt) {}
 
 //--- test.h
 #include <ptrcheck.h>

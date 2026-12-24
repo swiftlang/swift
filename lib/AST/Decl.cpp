@@ -1305,6 +1305,15 @@ Decl *Decl::getMacroExpansionOriginatingDecl() const {
   return dyn_cast<Decl *>(sf->getMacroExpansion());
 }
 
+Decl *Decl::getCorrespondingSafeFFImpl() const {
+  auto *sf = getModuleContext()->getSourceFileContainingLocation(getLoc());
+  CustomAttr *attr = sf ? sf->getAttachedMacroAttribute() : nullptr;
+  MacroDecl *macro = attr ? attr->getResolvedMacro() : nullptr;
+  if (!macro || !macro->isSafeFFImplMacro())
+    return nullptr;
+  return getMacroExpansionOriginatingDecl();
+}
+
 bool Decl::isInMacroExpansionFromClangHeader() const {
   SourceLoc declLoc = getLoc();
   if (declLoc.isInvalid())
@@ -2788,8 +2797,11 @@ bool Decl::hasOnlyCEntryPoint() const {
     }
   }
 
-  if (getAttrs().hasAttribute<CxxDeclAttr>())
-    return true;
+  if (getAttrs().hasAttribute<CxxDeclAttr>()) {
+    // As for `@c`, the peer of a SafeFFImpl provides the C++ entry point.
+    auto *AFD = dyn_cast<AbstractFunctionDecl>(this);
+    return !(AFD && AFD->isSafeFFImpl());
+  }
 
   // @objc global function with a C-compatible signature uses the @c model
   // (single C entry point, no Swift symbol or bridging thunk).
