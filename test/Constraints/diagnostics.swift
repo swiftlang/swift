@@ -1618,3 +1618,32 @@ do {
     }
   }
 }
+
+// https://github.com/swiftlang/swift/issues/91727 (duplicate #94898)
+func issue94898_takesAClosure<Result>(_ body: () -> Result) -> Result { fatalError() }
+
+func issue94898_global() -> Bool {
+  // expected-error@+2 {{conflicting arguments to generic parameter 'Result' ('()' vs. 'Bool')}}
+  // expected-note@+1 {{generic parameter 'Result' inferred as 'Bool' from context}}
+  issue94898_takesAClosure { } // expected-note {{generic parameter 'Result' inferred as '()' from closure return expression}}
+}
+
+struct Issue94898Instance {
+  func takesAClosure<Result>(_ body: () -> Result) -> Result { fatalError() }
+
+  func issue94898_instance() -> Bool {
+    // expected-error@+2 {{conflicting arguments to generic parameter 'Result' ('()' vs. 'Bool')}}
+    // expected-note@+1 {{generic parameter 'Result' inferred as 'Bool' from context}}
+    takesAClosure { } // expected-note {{generic parameter 'Result' inferred as '()' from closure return expression}}
+  }
+}
+
+enum Issue94898Static {
+  static func takesAClosure<Result>(_ body: () -> Result) -> Result { fatalError() }
+}
+
+func issue94898_static() -> Bool {
+  // expected-error@+2 {{conflicting arguments to generic parameter 'Result' ('()' vs. 'Bool')}}
+  // expected-note@+1 {{generic parameter 'Result' inferred as 'Bool' from context}}
+  Issue94898Static.takesAClosure { } // expected-note {{generic parameter 'Result' inferred as '()' from closure return expression}}
+}
