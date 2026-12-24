@@ -593,7 +593,6 @@ bb4:
   unreachable
 }
 
-
 // The try_begin_apply stays, but the dead code in its normal block goes away.
 //
 // CHECK-LABEL: sil [ossa] @dce_try_begin_apply :
@@ -631,4 +630,45 @@ bb1(%yield : $Builtin.Int64, %token : @guaranteed $Builtin.SILToken, %alloc : $*
 
 bb2(%error : @owned $any Error):
   throw %error : $any Error
+}
+
+// CHECK-LABEL: sil [ossa] @test_keep_reporting_overflow_cond_fail
+// CHECK: builtin "sadd_with_overflow_Int64"
+// CHECK: cond_fail
+// CHECK-LABEL: } // end sil function 'test_keep_reporting_overflow_cond_fail'
+sil [ossa] @test_keep_reporting_overflow_cond_fail : $@convention(thin) (Builtin.Int64, Builtin.Int64) -> () {
+bb0(%0 : $Builtin.Int64, %1 : $Builtin.Int64):
+  %false = integer_literal $Builtin.Int1, 0
+  %res = builtin "sadd_with_overflow_Int64"(%0 : $Builtin.Int64, %1 : $Builtin.Int64, %false : $Builtin.Int1) : $(Builtin.Int64, Builtin.Int1)
+  %ovf = tuple_extract %res : $(Builtin.Int64, Builtin.Int1), 1
+  cond_fail %ovf : $Builtin.Int1, "precondition failure"
+  %t = tuple ()
+  return %t : $()
+}
+
+// CHECK-LABEL: sil [ossa] @test_keep_checked_trunc_cond_fail
+// CHECK: builtin "s_to_s_checked_trunc_Int64_Int32"
+// CHECK: cond_fail
+// CHECK-LABEL: } // end sil function 'test_keep_checked_trunc_cond_fail'
+sil [ossa] @test_keep_checked_trunc_cond_fail : $@convention(thin) (Builtin.Int64) -> () {
+bb0(%0 : $Builtin.Int64):
+  %res = builtin "s_to_s_checked_trunc_Int64_Int32"(%0 : $Builtin.Int64) : $(Builtin.Int32, Builtin.Int1)
+  %ovf = tuple_extract %res : $(Builtin.Int32, Builtin.Int1), 1
+  cond_fail %ovf : $Builtin.Int1, "precondition failure"
+  %t = tuple ()
+  return %t : $()
+}
+
+// CHECK-LABEL: sil [ossa] @test_keep_field0_cond_fail
+// CHECK: builtin "sadd_with_overflow_Int1"
+// CHECK: cond_fail
+// CHECK-LABEL: } // end sil function 'test_keep_field0_cond_fail'
+sil [ossa] @test_keep_field0_cond_fail : $@convention(thin) (Builtin.Int1, Builtin.Int1) -> () {
+bb0(%0 : $Builtin.Int1, %1 : $Builtin.Int1):
+  %true = integer_literal $Builtin.Int1, -1
+  %res = builtin "sadd_with_overflow_Int1"(%0 : $Builtin.Int1, %1 : $Builtin.Int1, %true : $Builtin.Int1) : $(Builtin.Int1, Builtin.Int1)
+  %sum = tuple_extract %res : $(Builtin.Int1, Builtin.Int1), 0
+  cond_fail %sum : $Builtin.Int1, "precondition failure"
+  %t = tuple ()
+  return %t : $()
 }
