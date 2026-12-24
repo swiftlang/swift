@@ -29,3 +29,40 @@ bb0:
   return %2 : $()
 // CHECK:   ret void
 }
+
+// CHECK-LABEL: define{{( dllexport)?}}{{( protected)?}} swiftcc void @genericInoutAccess(ptr noalias %0, ptr %T)
+sil @genericInoutAccess : $@convention(thin) <T> (@inout T) -> () {
+bb0(%0 : $*T):
+  %1 = builtin "tsanInoutAccess"(%0 : $*T) : $()
+// CHECK: [[VWT_ADDR:%.*]] = getelementptr inbounds ptr, ptr %T, {{(i32|i64)}} -1
+// CHECK: [[VWT:%.*]] = load ptr, ptr [[VWT_ADDR]]
+// CHECK: [[SIZE_ADDR:%.*]] = getelementptr inbounds{{( nuw)?}} %swift.vwtable, ptr {{%.*}}, i32 0, i32 8
+// CHECK: [[SIZE:%.*]] = load [[INT:(i32|i64)]], ptr [[SIZE_ADDR]]
+// CHECK: [[NONEMPTY:%.*]] = icmp ne [[INT]] [[SIZE]], 0
+// CHECK: br i1 [[NONEMPTY]], label %tsan.nonempty, label %tsan.cont
+// CHECK: tsan.nonempty:
+// CHECK: call void @__tsan_external_write(ptr %0, ptr null, ptr inttoptr ([[INT]] 1 to ptr))
+// CHECK: br label %tsan.cont
+// CHECK: tsan.cont:
+// CHECK: ret void
+
+  %2 = tuple ()
+  return %2 : $()
+}
+
+// CHECK-LABEL: define{{( dllexport)?}}{{( protected)?}} swiftcc void @fixedArrayInoutAccess(ptr noalias %0, {{(i32|i64)}} %N, ptr %T)
+sil @fixedArrayInoutAccess : $@convention(thin) <let N: Int, T> (@inout Builtin.FixedArray<N, T>) -> () {
+bb0(%0 : $*Builtin.FixedArray<N, T>):
+  %1 = builtin "tsanInoutAccess"(%0 : $*Builtin.FixedArray<N, T>) : $()
+// CHECK: [[SIZE:%.*]] = mul [[INT:(i32|i64)]]
+// CHECK: [[NONEMPTY:%.*]] = icmp ne [[INT]] [[SIZE]], 0
+// CHECK: br i1 [[NONEMPTY]], label %tsan.nonempty, label %tsan.cont
+// CHECK: tsan.nonempty:
+// CHECK: call void @__tsan_external_write(ptr %0, ptr null, ptr inttoptr ([[INT]] 1 to ptr))
+// CHECK: br label %tsan.cont
+// CHECK: tsan.cont:
+// CHECK: ret void
+
+  %2 = tuple ()
+  return %2 : $()
+}
