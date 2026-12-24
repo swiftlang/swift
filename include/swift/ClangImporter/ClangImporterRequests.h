@@ -36,7 +36,7 @@ namespace swift {
 class Decl;
 class DeclName;
 class EnumDecl;
-enum class ExplicitSafety;
+class ExplicitSafety;
 
 /// The input type for a namespace member lookup request.
 struct CXXNamespaceMemberLookupDescriptor final {

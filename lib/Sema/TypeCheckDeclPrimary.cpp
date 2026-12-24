@@ -2561,8 +2561,8 @@ public:
     // Preconcurrency imports aren't strictly memory-safe when we have strict
     // concurrency checking enabled.
     if (ID->preconcurrency() &&
-        Ctx.LangOpts.StrictConcurrencyLevel == StrictConcurrency::Complete &&
-        ID->getExplicitSafety() != ExplicitSafety::Unsafe) {
+        Ctx.LangOpts.StrictConcurrencyLevel == StrictConcurrency::Complete) {
+      // `diagnoseUnsafeUse` will suppress the warning if the import is marked unsafe.
       diagnoseUnsafeUse(UnsafeUse::forPreconcurrencyImport(ID));
     }
   }
