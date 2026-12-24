@@ -20,12 +20,45 @@
 
 #include <type_traits>
 #include <assert.h>
+#include <climits>
 
 namespace swift {
 
+/// A function that checks a condition, reporting \p message if it's false.
+using FlagSetCheck = void (*)(bool condition, const char *message);
+
+namespace flag_set_detail {
+constexpr void checkWithAssert(bool condition, const char *) {
+  (void)condition;
+  assert(condition && "value out of range");
+}
+
+template <typename FieldType, unsigned BitWidth>
+constexpr FieldType defaultMaxValue() {
+  // Templates can't compute the max value of an enum easily. Give enums a
+  // sentinel 0, which Field's static assertion rejects, so enum fields must
+  // provide a max value.
+  if constexpr (std::is_enum<FieldType>::value)
+    return FieldType(0);
+  else if constexpr (std::is_same<FieldType, bool>::value)
+    return true;
+  else {
+    using Unsigned = std::make_unsigned_t<FieldType>;
+    if constexpr (BitWidth >= sizeof(Unsigned) * CHAR_BIT)
+      return FieldType(~Unsigned(0));
+    else
+      return FieldType((Unsigned(1) << BitWidth) - 1);
+  }
+}
+} // end namespace flag_set_detail
+
 /// A template designed to simplify the task of defining a wrapper type
 /// for a flags bitfield.
-template <typename IntType>
+///
+/// \p Check defaults to calling \c assert but can be configured in the compiler
+/// to use always-on asserts, e.g. `FlagSet<uint16_t, ASSERT_fn>`.
+template <typename IntType,
+          FlagSetCheck Check = &flag_set_detail::checkWithAssert>
 class FlagSet {
   static_assert(std::is_integral<IntType>::value,
                 "storage type for FlagSet must be an integral type");
@@ -34,7 +67,13 @@ class FlagSet {
 protected:
   template <unsigned BitWidth>
   static constexpr IntType lowMaskFor() {
-    return IntType((1 << BitWidth) - 1);
+    using Unsigned = std::make_unsigned_t<IntType>;
+    constexpr unsigned storageBits = sizeof(IntType) * CHAR_BIT;
+    static_assert(BitWidth <= storageBits, "mask wider than the storage");
+    if constexpr (BitWidth == storageBits)
+      return IntType(~Unsigned(0));
+    else
+      return IntType((Unsigned(1) << BitWidth) - 1);
   }
 
   template <unsigned FirstBit, unsigned BitWidth = 1>
@@ -43,6 +82,38 @@ protected:
   }
 
   constexpr FlagSet(IntType bits = 0) : Bits(bits) {}
+
+  /// Declare type checked FlagSet fields as structs deriving from this
+  /// template. Describes a field of \p BitWidth bits starting at \p FirstBit,
+  /// holding values of \p FieldType up to \p MaxValue.
+  ///
+  /// Will attempt to compute \p MaxValue automatically, but \p MaxValue is
+  /// required for enums.
+  ///
+  /// Using this template creates a type that aggregates all the properties of a
+  /// FlagSet field, which other templates can handle generically, and provides
+  /// additional safety compared to FLAGSET_DEFINE_FIELD_ACCESSORS:
+  /// - static checks that the field fits its storage and its maximum value fits
+  ///   its bit width
+  /// - runtime checks that values are within expected range, instead of just
+  ///   fitting within the provided bits
+  template <unsigned FirstBit, unsigned BitWidth, typename FieldType = bool,
+            FieldType MaxValue =
+                flag_set_detail::defaultMaxValue<FieldType, BitWidth>()>
+  struct Field {
+    using Type = FieldType;
+    static constexpr unsigned firstBit = FirstBit;
+    static constexpr unsigned bitWidth = BitWidth;
+    static constexpr FieldType maxValue = MaxValue;
+
+    static_assert(BitWidth > 0, "zero width field");
+    static_assert(FirstBit + BitWidth <= sizeof(IntType) * CHAR_BIT,
+                  "field larger than storage");
+    static_assert(!std::is_enum<FieldType>::value || MaxValue != FieldType(0),
+                  "enum fields need an explicit MaxValue");
+    static_assert(IntType(MaxValue) <= lowMaskFor<BitWidth>(),
+                  "MaxValue cannot be represented in BitWidth");
+  };
 
   /// Read a single-bit flag.
   template <unsigned Bit>
@@ -71,11 +142,30 @@ protected:
   constexpr void
   setField(typename std::enable_if<true, FieldType>::type value) {
     // Note that we suppress template argument deduction for FieldType.
-    assert(IntType(value) <= lowMaskFor<BitWidth>() && "value out of range");
-    Bits = (Bits & ~maskFor<FirstBit, BitWidth>())
-         | (IntType(value) << FirstBit);
+    Check(IntType(value) <= lowMaskFor<BitWidth>(), "value out of range");
+    assignField<FirstBit, BitWidth>(IntType(value));
   }
 
+  /// Read the field described by \p F.
+  template <typename F>
+  constexpr typename F::Type getField() const {
+    return getField<F::firstBit, F::bitWidth, typename F::Type>();
+  }
+
+  /// Assign to the field described by \p F.
+  template <typename F>
+  constexpr void setField(typename F::Type value) {
+    Check(IntType(value) <= IntType(F::maxValue), "value out of range");
+    assignField<F::firstBit, F::bitWidth>(IntType(value));
+  }
+
+private:
+  template <unsigned FirstBit, unsigned BitWidth>
+  constexpr void assignField(IntType value) {
+    Bits = (Bits & ~maskFor<FirstBit, BitWidth>()) | (value << FirstBit);
+  }
+
+protected:
   // A convenient macro for defining a getter and setter for a flag.
   // Intended to be used in the body of a subclass of FlagSet.
 #define FLAGSET_DEFINE_FLAG_ACCESSORS(BIT, GETTER, SETTER) \

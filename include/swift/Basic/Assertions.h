@@ -60,6 +60,13 @@
 // Function that reports the actual failure when it occurs.
 void ASSERT_failure(const char *expr, const char *file, int line, const char *func);
 
+// A function form of the `ASSERT` macro that takes a message, to pass to
+// templates with configurable assertions, like `FlagSet<unsigned, ASSERT_fn>`.
+constexpr void ASSERT_fn(bool condition, const char *message) {
+  if (ASSERT_UNLIKELY(!condition))
+    ASSERT_failure(message, _FILENAME_FOR_ASSERT, __LINE__, __func__);
+}
+
 // ================================ Conditional Asserts ================================
 
 // `CONDITIONAL_ASSERT(expr)`:
