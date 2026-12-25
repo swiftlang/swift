@@ -79,6 +79,18 @@ namespace irgen {
     llvm::Value *casted;
   };
 
+  /// Emit an i1 that is true if the type metadata pointers \p lhs and \p rhs
+  /// denote the same type.
+  ///
+  /// Outside of Embedded Swift metadata is unique and this is pointer equality.
+  /// In Embedded Swift, non-unique metadata is also compared by mangled name,
+  /// unless \p lhsType or \p rhsType (if non-null, the type statically known
+  /// to be described by the respective metadata) has unique metadata.
+  llvm::Value *emitIsSameTypeMetadata(IRGenFunction &IGF, llvm::Value *lhs,
+                                      llvm::Value *rhs,
+                                      CanType lhsType = CanType(),
+                                      CanType rhsType = CanType());
+
   /// Convert the given value to the exact destination type.
   FailableCastResult emitClassIdenticalCast(IRGenFunction &IGF,
                                             llvm::Value *from,

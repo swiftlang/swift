@@ -1777,7 +1777,11 @@ extension AnyRandomAccessCollection {
 
 @usableFromInline
 internal protocol _AnyIndexBox: AnyObject {
+  // Metatypes have no unique ObjectIdentifier in Embedded Swift
+  // (rdar://185587733); compare the box types with `==` there instead.
+#if !$Embedded
   var _typeID: ObjectIdentifier { get }
+#endif
 
   func _unbox<T: Comparable>() -> T?
 
@@ -1802,10 +1806,12 @@ internal final class _IndexBox<BaseIndex: Comparable>: _AnyIndexBox {
     return unsafe unsafeDowncast(other, to: _IndexBox.self)._base
   }
 
+#if !$Embedded
   @inlinable
   internal var _typeID: ObjectIdentifier {
     return ObjectIdentifier(type(of: self))
   }
+#endif
 
   @inlinable
   internal func _unbox<T: Comparable>() -> T? {
@@ -1844,10 +1850,12 @@ public struct AnyIndex {
     self._box = _box
   }
 
+#if !$Embedded
   @inlinable
   internal var _typeID: ObjectIdentifier {
     return _box._typeID
   }
+#endif
 }
 
 @available(*, unavailable)
@@ -1865,7 +1873,12 @@ extension AnyIndex: Comparable {
   ///   - rhs: Another index to compare.
   @inlinable
   public static func == (lhs: AnyIndex, rhs: AnyIndex) -> Bool {
+#if $Embedded
+    _precondition(type(of: lhs._box) == type(of: rhs._box),
+                  "Base index types differ")
+#else
     _precondition(lhs._typeID == rhs._typeID, "Base index types differ")
+#endif
     return lhs._box._isEqual(to: rhs._box)
   }
 
@@ -1879,7 +1892,12 @@ extension AnyIndex: Comparable {
   ///   - rhs: Another index to compare.
   @inlinable
   public static func < (lhs: AnyIndex, rhs: AnyIndex) -> Bool {
+#if $Embedded
+    _precondition(type(of: lhs._box) == type(of: rhs._box),
+                  "Base index types differ")
+#else
     _precondition(lhs._typeID == rhs._typeID, "Base index types differ")
+#endif
     return lhs._box._isLess(than: rhs._box)
   }
 }

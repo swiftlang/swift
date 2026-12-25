@@ -388,7 +388,9 @@ IRGenModule::IRGenModule(IRGenerator &irgen,
     TypeMetadataStructTy
   });
 
+  // See MetadataAdjustmentIndex::EmbeddedWithExistentials for the layout.
   EmbeddedExistentialsMetadataStructTy = createStructType(*this, "swift.embedded_existential_type", {
+    Int8PtrTy,
     WitnessTablePtrTy,
     TypeMetadataStructTy
   });

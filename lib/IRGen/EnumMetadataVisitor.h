@@ -46,10 +46,11 @@ public:
 
   void embeddedLayout() {
     // The embedded layout consists of:
-    // +    // -1 : vwt
-    // +    //  0 : metadata flags
+    // -2 : mangled type name or null (see addEmbeddedMetadataHeader)
+    // -1 : vwt
+    //  0 : metadata flags
     // and, for Optional only:
-    // +    //  1 : payload (Wrapped) metadata
+    //  1 : payload (Wrapped) metadata
     super::layout();
 
     // The casting runtime needs the payload type to unwrap an Optional.

@@ -24,6 +24,74 @@ struct ValueWitnessFlags {
   static let IsNonCopyable = UInt32(0x00800000)
 }
 
+/// The mangled name stored in the header of Embedded Swift type metadata, or
+/// nil if the metadata is unique.
+///
+/// A type's metadata can be emitted by more than one module, so the same type
+/// can have several metadata records. Each such non-unique record stores the
+/// type's mangled name two words before its address point (see
+/// `MetadataAdjustmentIndex::EmbeddedWithExistentials` in IRGen).
+@inline(__always)
+internal func _embeddedMetadataTypeName(
+  _ metadata: UnsafeRawPointer
+) -> UnsafePointer<UInt8>? {
+  unsafe metadata.load(
+    fromByteOffset: -2 * MemoryLayout<UnsafeRawPointer>.size,
+    as: UnsafePointer<UInt8>?.self)
+}
+
+/// Whether two type metadata pointers denote the same type.
+///
+/// Unique metadata is identified by its address. Non-unique metadata is
+/// identified by its mangled name. A type has either unique or non-unique
+/// metadata, so names only need to be compared if both have one.
+@c
+public func swift_isSameTypeMetadata(
+  _ lhs: UnsafeRawPointer,
+  _ rhs: UnsafeRawPointer
+) -> Bool {
+  if unsafe lhs == rhs {
+    return true
+  }
+  guard let lhsName = unsafe _embeddedMetadataTypeName(lhs),
+        let rhsName = unsafe _embeddedMetadataTypeName(rhs) else {
+    return false
+  }
+  var i = 0
+  while true {
+    let c = unsafe lhsName[i]
+    let d = unsafe rhsName[i]
+    if c != d {
+      return false
+    }
+    if c == 0 {
+      return true
+    }
+    i &+= 1
+  }
+}
+
+/// A hash of the type that `metadata` denotes, consistent with
+/// `swift_isSameTypeMetadata`.
+internal func _embeddedTypeMetadataHash(
+  _ metadata: UnsafeRawPointer,
+  into hasher: inout Hasher
+) {
+  guard let name = unsafe _embeddedMetadataTypeName(metadata) else {
+    hasher.combine(UInt(bitPattern: metadata))
+    return
+  }
+  var i = 0
+  while true {
+    let c = unsafe name[i]
+    if c == 0 {
+      break
+    }
+    hasher.combine(c)
+    i &+= 1
+  }
+}
+
 /// The representation of an existential type, which describes its layout it
 /// memory.
 enum ExistentialTypeRepresentation: UInt8 {
@@ -197,7 +265,7 @@ private func tryCast(
   takeOnSuccess: Bool,
 ) -> DynamicCastResult {
   // If types match exactly, the cast succeeds. We just move/copy the data.
-  if unsafe srcMetadata == dstMetadata {
+  if unsafe swift_isSameTypeMetadata(srcMetadata, dstMetadata) {
     guard let dst = unsafe dst else {
       return .testSuccess
     }
@@ -418,8 +486,7 @@ public func swift_dynamicCastClass(
   var type = unsafe _swift_embedded_get_heap_object_metadata_pointer(
     UnsafeMutableRawPointer(mutating: sourceObj)
   ).assumingMemoryBound(to: ClassMetadata.self)
-  let targetType = unsafe targetMetadata.assumingMemoryBound(to: ClassMetadata.self)
-  while unsafe type != targetType {
+  while unsafe !swift_isSameTypeMetadata(UnsafeRawPointer(type), targetMetadata) {
     guard let superType = unsafe type.pointee.superclassMetadata else {
       return nil
     }

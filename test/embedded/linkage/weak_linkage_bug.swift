@@ -26,8 +26,8 @@
 // CHECK: MyClass.foo
 
 // Make sure the vtable layouts match.
-// VTABLE-C: @"$e1C7MyClassCySiGMf" = linkonce_odr hidden constant <{ ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr }>
-// VTABLE-D: @"$e1C7MyClassCySiGMf" = linkonce_odr hidden constant <{ ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr }>
+// VTABLE-C: @"$e1C7MyClassCySiGMf" = linkonce_odr hidden constant <{ ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr }>
+// VTABLE-D: @"$e1C7MyClassCySiGMf" = linkonce_odr hidden constant <{ ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr }>
 
 //--- C.swift
 public class BaseClass {}

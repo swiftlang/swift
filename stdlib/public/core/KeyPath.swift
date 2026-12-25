@@ -257,7 +257,14 @@ extension AnyKeyPath: Hashable {
   ///   of this instance.
   @_effects(releasenone)
   final public func hash(into hasher: inout Hasher) {
+    // In Embedded Swift type metadata is not necessarily unique; hash types
+    // consistently with how `==` compares them.
+#if $Embedded
+    unsafe _embeddedTypeMetadataHash(
+      unsafeBitCast(type(of: self), to: UnsafeRawPointer.self), into: &hasher)
+#else
     ObjectIdentifier(type(of: self)).hash(into: &hasher)
+#endif
     return unsafe withBuffer {
       var buffer = unsafe $0
       if unsafe buffer.data.isEmpty { return }
@@ -265,7 +272,12 @@ extension AnyKeyPath: Hashable {
         let (component, type) = unsafe buffer.next()
         unsafe hasher.combine(component.value)
         if let type = type {
+#if $Embedded
+          unsafe _embeddedTypeMetadataHash(
+            unsafeBitCast(type, to: UnsafeRawPointer.self), into: &hasher)
+#else
           unsafe hasher.combine(unsafeBitCast(type, to: Int.self))
+#endif
         } else {
           break
         }

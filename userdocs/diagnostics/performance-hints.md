@@ -31,6 +31,9 @@ can also be enabled or controlled independently:
 
 - <doc:heap-allocation>: Warns on operations that perform heap allocation in Embedded Swift, such as creating a class instance or an escaping closure.
 
+- <doc:nonunique-type-metadata>: Warns on casts in Embedded Swift to types
+  whose metadata is not unique, which may compare type names at runtime.
+
 For example, to enable only the `UntypedThrows` checks as warnings:
 
 ```

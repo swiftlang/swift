@@ -63,7 +63,8 @@ actor MyActor {
 // CHECK: value: 42
 
 // EXIST-IR:      @swift_deletedAsyncMethodErrorTu =
-// EXIST-IR: @"$e4main7MyActorCMf" = {{.*}} <{ ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr }> <{
+// EXIST-IR: @"$e4main7MyActorCMf" = {{.*}} <{ ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr }> <{
+// EXIST-IR-SAME:  ptr {{@[^,]*}},
 // EXIST-IR-SAME:  ptr @"$eBoWV{{(.ptrauth[.0-9]*)?}}",
 // EXIST-IR-SAME:  ptr null,
 // EXIST-IR-SAME:  ptr @"$e4main7MyActorCfD{{(.ptrauth[.0-9]*)?}}",
