@@ -18,6 +18,7 @@
 #include "Scope.h"
 #include "TupleGenerators.h"
 
+#include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/DiagnosticsSIL.h"
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/ParameterList.h"
@@ -27,6 +28,7 @@
 #include "swift/SIL/SILArgument.h"
 #include "swift/SIL/SILArgumentConvention.h"
 #include "swift/SIL/SILInstruction.h"
+#include "clang/AST/DeclCXX.h"
 
 using namespace swift;
 using namespace Lowering;
@@ -711,6 +713,20 @@ public:
   }
 };
 
+/// Initialize \p dest from the `@in_cxx` argument \p arg with the C++ move
+/// constructor, leaving \p arg in its moved-from state for the C++ caller,
+/// which owns and destroys it.
+static void emitCxxMoveConstruction(SILGenFunction &SGF, SILLocation loc,
+                                    SILValue dest, SILFunctionArgument *arg) {
+  auto *record = cast<clang::CXXRecordDecl>(
+      arg->getType().getStructDecl()->getClangDecl());
+  FuncDecl *moveFn =
+      SGF.getASTContext().getClangModuleLoader()->getCxxMoveFunction(record);
+  ASSERT(moveFn && "the type checker rejects a class that cannot be moved");
+  SILValue fn = SGF.emitGlobalFunctionRef(loc, SILDeclRef(moveFn).asForeign());
+  SGF.B.createApply(loc, fn, SubstitutionMap(), {dest, arg});
+}
+
 /// A helper for creating SILArguments and binding variables to the argument
 /// names.
 class ArgumentInitHelper {
@@ -1032,6 +1048,19 @@ private:
           SGF.emitLocalVariableWithCleanup(pd,
                                            /*uninitialized kind*/ std::nullopt,
                                            ArgNo);
+      // The C++ caller destroys an @in_cxx argument after the call, so move the
+      // argument into the box instead of taking it.
+      if (auto *arg = dyn_cast<SILFunctionArgument>(argrv.getValue());
+          arg && arg->getArgumentConvention() ==
+                     SILArgumentConvention::Indirect_In_CXX) {
+        SILValue dest =
+            mutableBox->getAddressForInPlaceInitialization(SGF, loc);
+        if (dest->getType().isMoveOnlyWrapped())
+          dest = SGF.B.createMoveOnlyWrapperToCopyableAddr(loc, dest);
+        emitCxxMoveConstruction(SGF, loc, dest, arg);
+        mutableBox->finishInitialization(SGF);
+        return;
+      }
       argrv.ensurePlusOne(SGF, loc).forwardInto(SGF, loc, mutableBox.get());
       return;
     }

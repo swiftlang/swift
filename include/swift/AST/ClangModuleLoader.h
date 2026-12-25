@@ -407,6 +407,12 @@ public:
   /// imported into Swift.
   virtual bool isCxxMoveOnlyType(const clang::CXXRecordDecl *decl) = 0;
 
+  /// Returns an imported C++ function that move-constructs an object of the
+  /// C++ class \p decl from a reference to another one, which it leaves in its
+  /// moved-from state. Returns `nullptr` if C++ cannot implicitly move an
+  /// object of \p decl, e.g. because its move constructor is deleted.
+  virtual FuncDecl *getCxxMoveFunction(const clang::CXXRecordDecl *decl) = 0;
+
   virtual bool isUnsafeCXXMethod(const FuncDecl *func) = 0;
 
   /// Emit a note explaining why \p decl or \p type was imported as unsafe,
