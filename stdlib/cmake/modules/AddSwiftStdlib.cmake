@@ -391,7 +391,7 @@ function(_add_target_variant_c_compile_flags)
     list(APPEND result "-D_WASI_EMULATED_MMAN" "-D_WASI_EMULATED_PROCESS_CLOCKS" "-D_WASI_EMULATED_SIGNAL")
   endif()
 
-  if(NOT SWIFT_STDLIB_ENABLE_OBJC_INTEROP)
+  if(NOT ("${CFLAGS_SDK}" IN_LIST SWIFT_DARWIN_PLATFORMS AND SWIFT_STDLIB_ENABLE_OBJC_INTEROP))
     list(APPEND result "-DSWIFT_OBJC_INTEROP=0")
   endif()
 
@@ -437,7 +437,7 @@ function(_add_target_variant_c_compile_flags)
     list(APPEND result "-DSWIFT_STDLIB_HAS_DARWIN_LIBMALLOC=0")
   endif()
 
-  if(SWIFT_STDLIB_HAS_ASL)
+  if("${CFLAGS_SDK}" IN_LIST SWIFT_DARWIN_PLATFORMS AND SWIFT_STDLIB_HAS_ASL)
     list(APPEND result "-DSWIFT_STDLIB_HAS_ASL")
   endif()
 
@@ -499,7 +499,7 @@ function(_add_target_variant_c_compile_flags)
     list(APPEND result "-DSWIFT_STDLIB_ENABLE_UNICODE_DATA")
   endif()
 
-  if(SWIFT_STDLIB_TRACING)
+  if("${CFLAGS_SDK}" IN_LIST SWIFT_DARWIN_PLATFORMS AND SWIFT_STDLIB_TRACING)
     list(APPEND result "-DSWIFT_STDLIB_TRACING")
   endif()
 
@@ -660,7 +660,7 @@ function(_add_target_variant_link_flags)
   # TODO: Evaluate/enable -f{function,data}-sections --gc-sections for bfd,
   # gold, and lld.
   if(NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
-    if(CMAKE_SYSTEM_NAME MATCHES "Darwin")
+    if(LFLAGS_SDK IN_LIST SWIFT_DARWIN_PLATFORMS)
       # See rdar://48283130: This gives 6MB+ size reductions for swift and
       # SourceKitService, and much larger size reductions for sil-opt etc.
       list(APPEND result "-Wl,-dead_strip")
@@ -2691,8 +2691,10 @@ function(add_swift_target_library name)
             continue()
           endif()
 
+          if(NOT "${mod}" STREQUAL "Android")
           list(APPEND swiftlib_module_dependency_targets
               "swift${mod}${MODULE_VARIANT_SUFFIX}")
+          endif()
 
           list(APPEND swiftlib_private_link_libraries_targets
               "swift${mod}${VARIANT_SUFFIX}")
@@ -2779,6 +2781,14 @@ function(add_swift_target_library name)
         list(APPEND swiftlib_link_flags_all "-Wl,-soname,lib${name}.so")
         # Ensure compatibility with Android 15+ devices using 16KB memory pages.
         list(APPEND swiftlib_link_flags_all "-Wl,-z,max-page-size=16384")
+      endif()
+
+      if((NOT sdk IN_LIST SWIFT_DARWIN_PLATFORMS OR NOT SWIFT_STDLIB_ENABLE_OBJC_INTEROP) AND name STREQUAL "swiftStdlibStubs")
+        list(REMOVE_ITEM sources SwiftNativeNSXXXBaseARC.m)
+      endif()
+
+      if(NOT sdk IN_LIST SWIFT_DARWIN_PLATFORMS)
+        list(REMOVE_ITEM swiftlib_link_flags_all "LINKER:-not_for_dyld_shared_cache")
       endif()
 
       if (SWIFTLIB_BACK_DEPLOYMENT_LIBRARY)
@@ -2953,7 +2963,7 @@ function(add_swift_target_library name)
       endif()
 
       set(lipo_target "${name}-${library_subdir}")
-      if("${CMAKE_SYSTEM_NAME}" STREQUAL "Darwin" AND SWIFTLIB_SHARED)
+      if(sdk IN_LIST SWIFT_DARWIN_PLATFORMS AND SWIFTLIB_SHARED)
         set(codesign_arg CODESIGN)
       endif()
       precondition(THIN_INPUT_TARGETS)
@@ -3693,7 +3703,7 @@ function(add_swift_target_executable name)
     endif()
 
     set(lipo_target "${name}-${sdk}")
-    if("${CMAKE_SYSTEM_NAME}" STREQUAL "Darwin")
+    if(sdk IN_LIST SWIFT_DARWIN_PLATFORMS)
       set(codesign_arg CODESIGN)
     endif()
 

@@ -27,7 +27,6 @@ endif()
 set(swift_concurrency_incorporate_object_libraries_so swiftThreading)
 
 if("${SWIFT_CONCURRENCY_GLOBAL_EXECUTOR}" STREQUAL "dispatch")
-  if(NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin")
     set(swift_concurrency_dispatch_include_directories
       ${SWIFT_PATH_TO_LIBDISPATCH_SOURCE})
     if(TARGET dispatch)
@@ -49,7 +48,6 @@ if("${SWIFT_CONCURRENCY_GLOBAL_EXECUTOR}" STREQUAL "dispatch")
     # on soft-linking.
     list(APPEND swift_concurrency_link_libraries
       dispatch)
-  endif()
 elseif("${SWIFT_CONCURRENCY_GLOBAL_EXECUTOR}" STREQUAL "singlethreaded" OR
        "${SWIFT_CONCURRENCY_GLOBAL_EXECUTOR}" STREQUAL "hooked" OR
        "${SWIFT_CONCURRENCY_GLOBAL_EXECUTOR}" STREQUAL "none")
