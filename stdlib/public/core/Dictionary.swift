@@ -784,6 +784,8 @@ extension Dictionary: Collection {
   ///     var frequencies: [String: Int] = [:]
   ///     print(frequencies.isEmpty)
   ///     // Prints "true"
+  ///
+  /// - Complexity: O(1)
   @inlinable
   public var isEmpty: Bool {
     return count == 0
