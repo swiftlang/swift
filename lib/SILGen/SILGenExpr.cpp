@@ -27,8 +27,10 @@
 #include "StorageRefResult.h"
 #include "SwitchEnumBuilder.h"
 #include "Varargs.h"
+#include "swift/ABI/MetadataValues.h"
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/ASTMangler.h"
+#include "swift/AST/ActorIsolation.h"
 #include "swift/AST/Builtins.h"
 #include "swift/AST/CArrayProjection.h"
 #include "swift/AST/CanTypeVisitor.h"
@@ -674,6 +676,7 @@ namespace {
         LinearToDifferentiableFunctionExpr *E, SGFContext C);
     RValue visitConsumeExpr(ConsumeExpr *E, SGFContext C);
     RValue visitCopyExpr(CopyExpr *E, SGFContext C);
+    RValue visitNowaitExpr(NowaitExpr *E, SGFContext C);
     RValue visitMacroExpansionExpr(MacroExpansionExpr *E, SGFContext C);
     RValue visitCurrentContextIsolationExpr(CurrentContextIsolationExpr *E, SGFContext C);
     RValue visitTypeValueExpr(TypeValueExpr *E, SGFContext C);
@@ -7986,9 +7989,15 @@ RValue RValueEmitter::visitTapExpr(TapExpr *E, SGFContext C) {
 
 RValue RValueEmitter::visitDefaultArgumentExpr(DefaultArgumentExpr *E,
                                                SGFContext C) {
-  // We should only be emitting this as an rvalue for caller-side default
-  // arguments such as magic literals. Other default arguments get handled
-  // specially.
+  // Default arguments in an argument list are handled specially. Only
+  // caller-side default arguments such as magic literals, and the default
+  // arguments which a 'nowait' call of a synchronous function evaluates at
+  // the call site (see 'lowerSynchronousNowait' in CSApply), are emitted as an
+  // rvalue
+  if (!E->isCallerSide())
+    return SGF.emitApplyOfDefaultArgGenerator(
+        E, E->getDefaultArgsOwner(), E->getParamIndex(),
+        E->getType()->getCanonicalType(), E->isImplicitlyAsync(), C);
   return SGF.emitRValue(E->getCallerSideDefaultExpr());
 }
 
@@ -8001,6 +8010,290 @@ RValue RValueEmitter::visitErrorExpr(ErrorExpr *E, SGFContext C) {
   // Use report_fatal_error to ensure we trap in release builds instead of
   // miscompiling.
   llvm::report_fatal_error("Found an ErrorExpr but didn't emit an error?");
+}
+
+RValue RValueEmitter::visitNowaitExpr(NowaitExpr *E, SGFContext C) {
+  // 'nowait <call>' lowers to an unstructured, discarding task that runs the
+  // wrapped operation closure and returns control to the caller immediately
+  auto &ctx = SGF.getASTContext();
+  SILLocation loc = E;
+
+  // A 'nowait' call to a synchronous function has already been lowered by the
+  // type checker to a synchronous call of '_enqueueOneway' /
+  // '_enqueueOnewayIsolatedAny'. There is no operation closure here, just emit
+  // the call
+  if (!isAnyClosureExpr(E->getSubExpr())) {
+    SGF.emitIgnoredExpr(E->getSubExpr());
+    return SGF.emitEmptyTupleRValue(E, C);
+  }
+
+  auto executorOptTy =
+      SGF.getLoweredType(ctx.TheExecutorType.wrapInOptionalType());
+  auto rawPtrOptTy =
+      SGF.getLoweredType(ctx.TheRawPointerType.wrapInOptionalType());
+
+  CanType taskExecutorElemTy;
+  if (auto proto = ctx.getProtocol(KnownProtocolKind::TaskExecutor)) {
+    taskExecutorElemTy =
+        proto->getDeclaredExistentialType()->getCanonicalType();
+  } else {
+    taskExecutorElemTy = ctx.TheExecutorType;
+  }
+  auto taskExecutorConsumingOptTy =
+      SGF.getLoweredType(taskExecutorElemTy.wrapInOptionalType());
+
+  ManagedValue initialSerialExecutor =
+      SGF.B.createManagedOptionalNone(loc, executorOptTy);
+
+  // Build '.some(actorTy's serial executor)' as a '(Builtin.Executor)?' via
+  // the 'buildDefaultActorExecutorRef' builtin
+  auto buildSomeDefaultActorExecutor = [&](ManagedValue actorMV,
+                                           Type actorTy) -> SILValue {
+    auto builtinID = ctx.getIdentifier(
+        getBuiltinName(BuiltinValueKind::BuildDefaultActorExecutorRef));
+    auto *builtinFn = getBuiltinValueDecl(ctx, builtinID);
+    auto subs = SubstitutionMap::get(
+        cast<FuncDecl>(builtinFn)->getGenericSignature(),
+        ArrayRef<Type>{actorTy}, LookUpConformanceInModule());
+    SILValue actorBorrowed = actorMV.borrow(SGF, loc).getValue();
+    SILValue exec = SGF.B.createBuiltin(
+        loc, builtinID, SILType::getPrimitiveObjectType(ctx.TheExecutorType),
+        subs, {actorBorrowed});
+    return SGF.B.createEnum(loc, exec, ctx.getOptionalSomeDecl(), executorOptTy);
+  };
+
+  // Set the serial executor of 'actorMV', a value of the actor type
+  // 'actorTy', as the task's initial serial executor. The executor of a
+  // default actor is built directly. Any other actor, like an existential or
+  // generic one, or an actor with a custom executor, is asked for its
+  // 'unownedExecutor' by 'extract_executor'
+  auto deriveActorExecutor = [&](ManagedValue actorMV, Type actorTy) {
+    auto *cd = actorTy->getClassDecl();
+    SILValue someExec;
+    if (cd && cd->isDefaultActor(SGF.SGM.SwiftModule,
+                                 SGF.F.getResilienceExpansion())) {
+      someExec = buildSomeDefaultActorExecutor(actorMV, actorTy);
+    } else {
+      SILValue actor = actorMV.borrow(SGF, loc).getValue();
+      SILValue exec = SGF.B.createExtractExecutor(loc, actor);
+      someExec = SGF.B.createEnum(loc, exec, ctx.getOptionalSomeDecl(),
+                                  executorOptTy);
+    }
+    initialSerialExecutor =
+        ManagedValue::forObjectRValueWithoutOwnership(someExec);
+  };
+
+  // Set the serial executor of the global actor 'globalActor'
+  auto deriveGlobalActorExecutor = [&](Type globalActor) {
+    globalActor = SGF.F.mapTypeIntoEnvironment(globalActor);
+    auto *globalActorDecl = globalActor->getAnyNominal();
+    if (globalActorDecl && globalActorDecl->isMainActor()) {
+      // The main actor is a singleton with a dedicated builtin (it does not
+      // go through the default-actor executor scheme)
+      auto builtinID = ctx.getIdentifier(
+          getBuiltinName(BuiltinValueKind::BuildMainActorExecutorRef));
+      SILValue exec = SGF.B.createBuiltin(
+          loc, builtinID, SILType::getPrimitiveObjectType(ctx.TheExecutorType),
+          SubstitutionMap(), {});
+      SILValue someExec =
+          SGF.B.createEnum(loc, exec, ctx.getOptionalSomeDecl(), executorOptTy);
+      initialSerialExecutor =
+          ManagedValue::forObjectRValueWithoutOwnership(someExec);
+      return;
+    }
+    auto shared =
+        SGF.emitLoadOfGlobalActorShared(loc, globalActor->getCanonicalType());
+    deriveActorExecutor(shared.first, shared.second);
+  };
+
+  // Set the serial executor of the actor which 'actorExpr' evaluates to, if
+  // it is a reference to a variable, usually the capture variable which the
+  // receiver or an argument of the call was evaluated into at the call site.
+  // Other expressions are not evaluated a second time, as they might have
+  // side effects. A distributed actor gets its executor the same way as for
+  // a hop to it: a local one runs the call, a remote one cannot be enqueued
+  // on, just like an 'await' of the same call
+  auto deriveActorExpressionExecutor = [&](Expr *actorExpr) {
+    // Look through the conversions of an argument to the type of an
+    // 'isolated' parameter, like 'any Actor' or 'any DistributedActor'
+    Expr *semantic = actorExpr;
+    while (semantic) {
+      semantic = semantic->getSemanticsProvidingExpr();
+      if (isa<LoadExpr>(semantic) || isa<ErasureExpr>(semantic) ||
+          isa<DerivedToBaseExpr>(semantic) ||
+          isa<ArchetypeToSuperExpr>(semantic))
+        semantic = cast<ImplicitConversionExpr>(semantic)->getSubExpr();
+      else
+        break;
+    }
+    if (!semantic || !isa<DeclRefExpr>(semantic))
+      return;
+    Type actorTy = actorExpr->getType();
+    if (!actorTy)
+      return;
+    actorTy = actorTy->getRValueType();
+    if (!actorTy->isAnyActorType())
+      return;
+    ManagedValue actorMV = SGF.emitRValueAsSingleValue(actorExpr);
+    deriveActorExecutor(actorMV, actorTy);
+  };
+
+  // FIFO: when we can statically tell the target's serial executor, pass it
+  // as the task's initial serial executor above, so that successive 'nowait'
+  // calls enqueue on it in program order. Dig the underlying call out of the
+  // operation closure '{ try await <call> }' to find the target
+  auto deriveInitialSerialExecutor = [&](AbstractClosureExpr *operation) {
+    auto *closure = dyn_cast<ClosureExpr>(operation);
+    if (!closure)
+      return;
+    Expr *body = closure->getSingleExpressionBody();
+    if (!body)
+      return;
+    if (auto *anyTry = dyn_cast<AnyTryExpr>(body))
+      body = anyTry->getSubExpr();
+    body = body->getSemanticsProvidingExpr();
+
+    // A call on an existential receiver is made on the opened existential
+    Expr *existentialReceiver = nullptr;
+    if (auto *open = dyn_cast<OpenExistentialExpr>(body)) {
+      existentialReceiver = open->getExistentialValue();
+      body = open->getSubExpr()->getSemanticsProvidingExpr();
+    }
+
+    auto *call = dyn_cast<ApplyExpr>(body);
+    if (!call)
+      return;
+
+    // A method call's receiver is the base of the inner 'self'-apply (the
+    // dot-syntax call). The method reference may be converted, like in the
+    // lowering of the 'nowait' in CSApply, which finds the receiver the same way
+    Expr *fn = call->getFn();
+    while (auto *conversion = dyn_cast<ImplicitConversionExpr>(fn))
+      fn = conversion->getSubExpr();
+    auto *selfApply = dyn_cast<SelfApplyExpr>(fn);
+    ValueDecl *calleeVD = call->getCalledValue(/*skipFunctionConversions=*/true);
+    if (!calleeVD && selfApply)
+      calleeVD = selfApply->getCalledValue(/*skipFunctionConversions=*/true);
+
+    if (auto *calleeFn = dyn_cast_or_null<AbstractFunctionDecl>(calleeVD)) {
+      // A distributed function called through its thunk may be on a remote
+      // actor; a direct local call on an isolated/known-local actor has no
+      // thunk and starts on that actor's executor.
+      if (calleeFn->isDistributed() && call->shouldApplyDistributedThunk())
+        return;
+
+      ActorIsolation isolation = swift::getActorIsolation(calleeFn);
+
+      // (1) actor-instance target: the callee is isolated to its 'self', the
+      // actor which the call is made on. A 'nonisolated' method of an actor
+      // does not run on the actor, so it has no initial serial executor
+      if (isolation.isActorInstanceIsolated() &&
+          isolation.isActorInstanceForSelfParameter()) {
+        if (selfApply)
+          deriveActorExpressionExecutor(
+              existentialReceiver ? existentialReceiver : selfApply->getBase());
+        return;
+      }
+
+      // (2) the callee is isolated to the actor passed to its 'isolated'
+      // parameter
+      if (isolation.isActorInstanceIsolated() &&
+          !isolation.isActorInstanceForCapture()) {
+        unsigned index = isolation.getActorInstanceParameterIndex();
+        if (index < call->getArgs()->size())
+          deriveActorExpressionExecutor(call->getArgs()->getExpr(index));
+        return;
+      }
+
+      // (3) global-actor target: the callee is isolated to a global actor
+      if (isolation.isGlobalActor())
+        deriveGlobalActorExecutor(isolation.getGlobalActor());
+      return;
+    }
+
+    // (4) a function value whose type is isolated to a global actor, or to
+    // the actor passed to its 'isolated' parameter
+    Type fnTy = call->getFn()->getType();
+    auto *anyFnTy = fnTy ? fnTy->getAs<AnyFunctionType>() : nullptr;
+    if (!anyFnTy)
+      return;
+    FunctionTypeIsolation fnIsolation = anyFnTy->getIsolation();
+    if (fnIsolation.isGlobalActor()) {
+      deriveGlobalActorExecutor(fnIsolation.getGlobalActorType());
+      return;
+    }
+    if (fnIsolation.isParameter()) {
+      auto params = anyFnTy->getParams();
+      for (unsigned index : indices(params)) {
+        if (params[index].isIsolated() && index < call->getArgs()->size()) {
+          deriveActorExpressionExecutor(call->getArgs()->getExpr(index));
+          return;
+        }
+      }
+    }
+  };
+
+  // The operation closure: '{ try await <call> }', of type
+  // '() async throws -> Void' (thick). Usually its capture list evaluates the
+  // receiver and the arguments of the call at the call site; derive the
+  // executor from the evaluated receiver, before the closure consumes its
+  // 'sending' captures
+  ManagedValue operationVal;
+  if (auto *captureList = dyn_cast<CaptureListExpr>(E->getSubExpr())) {
+    operationVal = emitCaptureListExpr(
+        SGF, captureList, [&](AbstractClosureExpr *operation) {
+          deriveInitialSerialExecutor(operation);
+          return visitAbstractClosureExpr(operation, SGFContext())
+              .getScalarValue();
+        });
+  } else {
+    auto *operation = cast<AbstractClosureExpr>(E->getSubExpr());
+    operationVal = SGF.emitRValueAsSingleValue(operation);
+    deriveInitialSerialExecutor(operation);
+  }
+
+  // Task creation flags:
+  // - copy task-locals
+  // - result discarding, we always ignore the result of the call
+  //
+  // We do NOT inherit the caller's actor context, but the task is NOT detached,
+  // so vouchers should propagate still. We may add @oneway(detached) to influence
+  // this in the future.
+  TaskCreateFlags taskFlags;
+  taskFlags.setCopyTaskLocals(true);
+  taskFlags.setEnqueueJob(true);
+  taskFlags.setIsDiscardingTask(true);
+  if (operationVal.getType().castTo<SILFunctionType>()->isCalleeConsumed())
+    taskFlags.setIsTaskFunctionConsumed(true);
+  SILValue flags = SGF.emitWrapIntegerLiteral(
+      loc, SGF.getLoweredType(ctx.getIntType()), taskFlags.getOpaqueValue());
+
+  ManagedValue taskGroup = SGF.B.createManagedOptionalNone(loc, rawPtrOptTy);
+  ManagedValue initialTaskExecutor =
+      SGF.B.createManagedOptionalNone(loc, executorOptTy);
+  ManagedValue initialTaskExecutorConsuming =
+      SGF.B.createManagedOptionalNone(loc, taskExecutorConsumingOptTy);
+  ManagedValue taskName = SGF.B.createManagedOptionalNone(loc, rawPtrOptTy);
+
+  SILValue builtinArgs[] = {
+      flags,
+      initialSerialExecutor.forward(SGF),
+      taskGroup.forward(SGF),
+      initialTaskExecutor.forward(SGF),
+      initialTaskExecutorConsuming.forward(SGF),
+      taskName.forward(SGF),
+      operationVal.forward(SGF),
+  };
+
+  auto resultTy = SGF.getLoweredType(getAsyncTaskAndContextType(ctx));
+  SILValue result = SGF.B.createBuiltin(loc, BuiltinNames::CreateAsyncTask,
+                                        resultTy, SubstitutionMap(),
+                                        builtinArgs);
+
+  // Fire-and-forget: drop our reference to the unstructured task
+  SGF.emitManagedRValueWithCleanup(result);
+
+  return SGF.emitEmptyTupleRValue(E, C);
 }
 
 RValue RValueEmitter::visitConsumeExpr(ConsumeExpr *E, SGFContext C) {

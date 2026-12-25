@@ -1695,11 +1695,20 @@ getSILDeclRefChecked(ModuleFile *MF, ArrayRef<uint64_t> ListOfValues,
   auto *decl = cast<ValueDecl>(declOrErr.get());
   auto kind = (SILDeclRef::Kind)ListOfValues[NextIdx+1];
   // Distributed thunks are serialized as the decl they were synthesized for.
+  // Bit 1 of the foreign field selects the oneway thunk of a '@oneway'
+  // distributed function rather than its regular thunk.
+  bool isDistributedOnewayThunk = (ListOfValues[NextIdx+2] & 2) != 0;
   if (kind == SILDeclRef::Kind::DistributedThunk)
-    if (auto *afd = dyn_cast<AbstractFunctionDecl>(decl))
-      if (auto *thunk = afd->getDistributedThunk())
+    if (auto *afd = dyn_cast_or_null<AbstractFunctionDecl>(decl)) {
+      FuncDecl *thunk = isDistributedOnewayThunk
+                            ? afd->getDistributedOnewayThunk()
+                            : afd->getDistributedThunk();
+      if (!thunk)
+        thunk = afd->getDistributedThunk();
+      if (thunk)
         decl = thunk;
-  SILDeclRef DRef(decl, kind, /*isForeign=*/ListOfValues[NextIdx+2] > 0);
+    }
+  SILDeclRef DRef(decl, kind, /*isForeign=*/(ListOfValues[NextIdx+2] & 1) != 0);
   NextIdx += 3;
   return DRef;
 }

@@ -1054,8 +1054,15 @@ namespace {
           declRef = declRef.asAutoDiffDerivativeFunction(
               entry.getFunction().getAutoDiffDerivativeFunctionIdentifier());
         if (entry.getFunction().isDistributedThunk()) {
-          flags = flags.withIsAsync(true);
-          declRef = declRef.getDistributedThunkDeclRef();
+          // The synchronous oneway thunk of a '@oneway' function is not async.
+          auto *thunkFunc = dyn_cast_or_null<FuncDecl>(func.getDecl());
+          bool isOnewayThunk =
+              thunkFunc && thunkFunc->isDistributedOnewayThunk();
+          if (!isOnewayThunk)
+            flags = flags.withIsAsync(true);
+          declRef = declRef.getDistributedThunkDeclRef(
+              isOnewayThunk ? DistributedThunkKind::Oneway
+                            : DistributedThunkKind::Regular);
         }
         addDiscriminator(flags, schema, declRef);
       }
@@ -7891,6 +7898,7 @@ SpecialProtocol irgen::getSpecialProtocolID(ProtocolDecl *P) {
   case KnownProtocolKind::DistributedActor:
   case KnownProtocolKind::DistributedActorStub:
   case KnownProtocolKind::DistributedActorSystem:
+  case KnownProtocolKind::DistributedOnewayActorSystem:
   case KnownProtocolKind::DistributedTargetInvocationEncoder:
   case KnownProtocolKind::DistributedTargetInvocationDecoder:
   case KnownProtocolKind::DistributedTargetInvocationResultHandler:

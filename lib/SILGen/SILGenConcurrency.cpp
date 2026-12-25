@@ -880,6 +880,13 @@ void SILGenFunction::emitPreconditionCheckExpectedExecutor(
 bool SILGenFunction::unsafelyInheritsExecutor() {
   if (auto fn = dyn_cast<AbstractFunctionDecl>(FunctionDC))
     return fn->getAttrs().hasAttribute<UnsafeInheritExecutorAttr>();
+  // The operation closure of a 'nowait' call starts on the executor of the
+  // callee, the task's initial serial executor, and must not hop off it
+  // before it makes the call: the call would then be enqueued on the callee
+  // again, behind the calls of later 'nowait's. The closure is nonisolated, so
+  // it can run on any executor
+  if (auto closure = dyn_cast<ClosureExpr>(FunctionDC))
+    return closure->isOnewayNowaitOperation();
   return false;
 }
 

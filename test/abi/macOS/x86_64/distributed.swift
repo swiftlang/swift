@@ -149,3 +149,20 @@ Added: _swift_distributed_trace_invoke_target_end
 Added: _swift_distributed_trace_is_enabled
 Added: _swift_distributed_trace_remote_call_outbound_begin
 Added: _swift_distributed_trace_remote_call_outbound_end
+
+// === DistributedOnewayActorSystem & RemoteCallTarget.isOnewayTarget
+// protocol descriptor for Distributed.DistributedOnewayActorSystem
+Added: _$s11Distributed0A17OnewayActorSystemMp
+// dispatch thunk of Distributed.DistributedOnewayActorSystem.remoteCallOneway
+Added: _$s11Distributed0A17OnewayActorSystemP010remoteCallB02on6target10invocationyqd___AA06RemoteF6TargetV17InvocationEncoderQzztKAA0aC0Rd__2IDQyd__0cN0RtzlFTj
+// method descriptor for Distributed.DistributedOnewayActorSystem.remoteCallOneway
+Added: _$s11Distributed0A17OnewayActorSystemP010remoteCallB02on6target10invocationyqd___AA06RemoteF6TargetV17InvocationEncoderQzztKAA0aC0Rd__2IDQyd__0cN0RtzlFTq
+// base conformance descriptor for Distributed.DistributedOnewayActorSystem: Distributed.DistributedActorSystem
+Added: _$s11Distributed0A17OnewayActorSystemPAA0acD0Tb
+// protocol requirements base descriptor for Distributed.DistributedOnewayActorSystem
+Added: _$s11Distributed0A17OnewayActorSystemTL
+// RemoteCallTarget.isOnewayTarget modify / getter / property descriptor / setter
+Added: _$s11Distributed16RemoteCallTargetV08isOnewayD0SbvM
+Added: _$s11Distributed16RemoteCallTargetV08isOnewayD0Sbvg
+Added: _$s11Distributed16RemoteCallTargetV08isOnewayD0SbvpMV
+Added: _$s11Distributed16RemoteCallTargetV08isOnewayD0Sbvs

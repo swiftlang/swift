@@ -2868,13 +2868,22 @@ void IRGenSILFunction::emitSILFunction() {
     emitCoroFunctionPointer(IGM, CurFn, LinkEntity::forSILFunction(CurSILFn));
   }
 
-  if (CurSILFn->isRuntimeAccessible())
+  // The synchronous oneway thunk of a '@oneway' distributed function is never
+  // looked up by name at runtime, so it has no accessor or accessible-function
+  // record: the receiving side dispatches through the regular async thunk's
+  // record.
+  bool isOnewayThunk = false;
+  if (auto *thunk = CurSILFn->getDeclRef().getDistributedThunk())
+    isOnewayThunk = thunk->isDistributedOnewayThunk();
+
+  if (CurSILFn->isRuntimeAccessible() && !isOnewayThunk)
     IGM.addAccessibleFunction(
         AccessibleFunction::forSILFunction(IGM, CurSILFn));
 
   // Emit distributed accessor, and mark the thunk as accessible
   // by name at runtime through it.
-  if (CurSILFn->isDistributed() && CurSILFn->isThunk() == IsThunk) {
+  if (CurSILFn->isDistributed() && CurSILFn->isThunk() == IsThunk &&
+      !isOnewayThunk) {
     IGM.emitDistributedTargetAccessor(CurSILFn);
   }
 

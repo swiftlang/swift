@@ -10,7 +10,8 @@
 //
 //===----------------------------------------------------------------------===//
 import Swift
-import _Concurrency
+// For '_enqueueOnewayUnchecked', see '_enqueueOnewayDistributed(on:_:)'
+@_spi(OnewayNowait) import _Concurrency
 
 /// A distributed actor system underpins and implements all functionality of distributed actors.
 ///
@@ -540,6 +541,110 @@ extension DistributedActorSystem {
   public func resignRemoteID(_ id: ActorID) {}
 }
 #endif // !$Embedded
+
+// ==== -----------------------------------------------------------------------
+// MARK: Distributed Oneway Actor System
+
+/// A distributed actor system that supports `@oneway` distributed methods.
+///
+/// A `@oneway` distributed method, such as `@oneway distributed func stop()`,
+/// can be called fire-and-forget using `try nowait`, e.g.
+/// `try nowait worker.stop()`. Its synthesized synchronous distributed thunk
+/// does not wait for the call to execute on either a local or remote actor.
+/// A remote `try nowait` call is handed to
+/// ``remoteCallOneway(on:target:invocation:)``.
+///
+/// A `@oneway` distributed method can only be declared on a distributed actor
+/// whose ``DistributedActor/ActorSystem`` is known to conform to this
+/// protocol: either a concrete conforming type, or a generic parameter
+/// constrained to conform to it (including in a protocol or constrained
+/// extension):
+///
+/// ```swift
+/// @Resolvable
+/// protocol Worker: DistributedActor
+///   where ActorSystem: DistributedOnewayActorSystem<any Codable> {
+///   @oneway distributed func stop()
+/// }
+/// ```
+///
+/// ### Wire Compatibility
+/// Both `try nowait` and `try await` calls to a `@oneway` distributed method
+/// use the same ``RemoteCallTarget/identifier`` (the method's regular
+/// distributed thunk identifier). Whether a reply is expected is conveyed by
+/// which entry point the thunk calls (`remoteCallOneway` vs. `remoteCallVoid`),
+/// so an actor system must record any no-reply flag in its own wire envelope.
+/// A peer running on an older runtime may treat an incoming oneway call as a
+/// regular request and send a reply; the actor system should drop unexpected
+/// replies.
+@available(SwiftStdlib 6.6, *)
+public protocol DistributedOnewayActorSystem<SerializationRequirement>: DistributedActorSystem {
+  /// Invoked by the Swift runtime when making a fire-and-forget remote call
+  /// to a `@oneway` distributed method, e.g. `try nowait worker.stop()`.
+  ///
+  /// The `invocation` was previously created by `makeInvocationEncoder()` and
+  /// has been populated with all arguments, and `target` has
+  /// ``RemoteCallTarget/isOnewayTarget`` set to `true`.
+  ///
+  /// Unlike ``DistributedActorSystem/remoteCallVoid(on:target:invocation:throwing:)``,
+  /// this method is synchronous. The synchronous distributed thunk calls it
+  /// without `await`, so neither the thunk nor its callers need a suspension
+  /// point. An implementation must return as soon as the invocation has been
+  /// handed to the transport and must never wait for a reply from the remote
+  /// peer.
+  ///
+  /// ## Errors
+  /// This method may throw if handing the call to the transport fails (for
+  /// example, due to a serialization or transport error), and the error is
+  /// rethrown to the `try nowait` caller. There is no `throwing:` parameter:
+  /// a `@oneway` method cannot throw, so there is no remote error to report.
+  ///
+  /// ### Embedded Swift
+  /// In Embedded Swift, the target actor's actor system must be `Self` rather
+  /// than only ID-compatible, matching
+  /// ``DistributedActorSystem/remoteCallVoid(on:target:invocation:throwing:)``.
+#if $Embedded
+  func remoteCallOneway<Act>(
+      on actor: Act,
+      target: RemoteCallTarget,
+      invocation: inout InvocationEncoder
+  ) throws
+      where Act: DistributedActor,
+            Act.ActorSystem == Self
+#else
+  func remoteCallOneway<Act>(
+      on actor: Act,
+      target: RemoteCallTarget,
+      invocation: inout InvocationEncoder
+  ) throws
+      where Act: DistributedActor,
+            Act.ID == ActorID
+#endif
+}
+
+/// Run the synchronous `body` on the local distributed actor `actor` from a
+/// new discarding task, without waiting for it.
+///
+/// The task copies the task locals of the caller and starts on the actor's
+/// executor, so calls enqueued on the same actor run in the order they were
+/// enqueued.
+///
+/// SPI: used by the compiler to lower `nowait` calls on a known-local
+/// distributed actor (including the local branch of a synchronous `@oneway`
+/// distributed thunk). Do not use.
+@_spi(OnewayNowait)
+@available(SwiftStdlib 5.9, *)
+@export(implementation)
+public func _enqueueOnewayDistributed<DA: DistributedActor>(
+  on actor: DA,
+  _ body: @escaping (isolated DA) -> Void
+) {
+  // The body only ever runs on the actor's executor, so it is safe to drop
+  // the 'isolated' from its parameter. See '_enqueueOneway(on:_:)'
+  let unisolatedBody: (DA) -> Void = Builtin.reinterpretCast(body)
+  unsafe _enqueueOnewayUnchecked(
+    on: actor.unownedExecutor, actor, unisolatedBody)
+}
 
 // ==== ----------------------------------------------------------------------------------------------------------------
 // MARK: Execute Distributed Methods
@@ -1073,13 +1178,32 @@ internal func _validateMatchingResultHandler<
 public struct RemoteCallTarget: CustomStringConvertible, Hashable {
   private let _identifier: String
 
+  // Backing storage for 'isOnewayTarget'
+  private var _isOnewayTarget: Bool
+
   public init(_ identifier: String) {
     self._identifier = identifier
+    self._isOnewayTarget = false
   }
 
   /// The underlying identifier of the target, returned as-is.
   public var identifier: String {
     return _identifier
+  }
+
+  /// Whether the target method is declared `@oneway`.
+  ///
+  /// Both synthesized distributed thunks of a `@oneway` distributed method
+  /// set this to `true`: the synchronous thunk used by `try nowait` and the
+  /// regular async thunk used by `try await`. A `try await` call of a
+  /// non-`@oneway` method leaves it `false`.
+  ///
+  /// This property is settable so tests and actor systems can construct
+  /// targets directly. It does not participate in `Equatable` or `Hashable`.
+  @available(SwiftStdlib 6.6, *)
+  public var isOnewayTarget: Bool {
+    get { _isOnewayTarget }
+    set { _isOnewayTarget = newValue }
   }
 
   /// Attempts to pretty format the underlying target identifier.
@@ -1090,6 +1214,16 @@ public struct RemoteCallTarget: CustomStringConvertible, Hashable {
     } else {
       return "\(_identifier)"
     }
+  }
+
+  // A target's identity is its identifier; 'isOnewayTarget' does not
+  // participate in equality or hashing.
+  public static func ==(lhs: RemoteCallTarget, rhs: RemoteCallTarget) -> Bool {
+    lhs._identifier == rhs._identifier
+  }
+
+  public func hash(into hasher: inout Hasher) {
+    hasher.combine(_identifier)
   }
 }
 #else
@@ -1115,6 +1249,19 @@ private let _immortalStaticStorage: Int = 0
 @available(SwiftStdlib 6.5, *)
 public struct RemoteCallTarget: ~Escapable {
   @usableFromInline internal let _identifier: RawSpan
+
+  // Backing storage for 'isOnewayTarget'
+  @usableFromInline internal var _isOnewayTarget: Bool = false
+
+  /// Whether the target method is declared `@oneway`.
+  ///
+  /// Both synthesized distributed thunks of a `@oneway` distributed method
+  /// set this to `true`: the synchronous thunk used by `try nowait` and the
+  /// regular async thunk used by `try await`.
+  public var isOnewayTarget: Bool {
+    get { _isOnewayTarget }
+    set { _isOnewayTarget = newValue }
+  }
 
   /// Create a target from a compile-time constant mangled name.
   ///

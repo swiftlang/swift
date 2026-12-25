@@ -1676,8 +1676,22 @@ bool SILParser::parseSILDeclRef(SILDeclRef &Result,
         break;
       } else if (Id.str() == "distributed_thunk") {
         Kind = SILDeclRef::Kind::DistributedThunk;
+        bool isOnewayThunk = false;
+        if (P.consumeIf(tok::period)) {
+          Identifier subId;
+          SourceLoc subLoc;
+          if (P.parseIdentifier(subId, subLoc,
+                                /*diagnoseDollarPrefix=*/false,
+                                diag::expected_sil_value_name) ||
+              subId.str() != "oneway") {
+            return true;
+          }
+          isOnewayThunk = true;
+        }
         if (auto *afd = dyn_cast_or_null<AbstractFunctionDecl>(VD)) {
-          if (auto *thunk = afd->getDistributedThunk())
+          FuncDecl *thunk = isOnewayThunk ? afd->getDistributedOnewayThunk()
+                                          : afd->getDistributedThunk();
+          if (thunk)
             VD = thunk;
         }
         consumeOptionalDeclPointerPayload(P); // ignore payload of legacy `!distributed_thunk(0x...)`

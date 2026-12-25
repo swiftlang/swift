@@ -121,6 +121,7 @@ extension Parser.LanguageFeatures {
     mapFeature(.OnceFunctions, to: .onceFunctions)
     mapFeature(.CoroutineFunctions, to: .coroutineFunctions)
     mapFeature(.ExtendedSpecializedAttribute, to: .extendedSpecializedAttribute)
+    mapFeature(.OnewayCalls, to: .onewayCalls)
     // Likewise, the C++ parser always reads `-> yield T` as a yield result and
     // leaves it to the type checker to require the feature.
     insert(.singleYieldFunctions)

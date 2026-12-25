@@ -122,6 +122,18 @@ void SILGenModule::emitDistributedThunkForDecl(
   auto thunk = SILDeclRef(thunkDecl).getDistributedThunkDeclRef();
   emitFunctionDefinition(thunk,
                          getFunction(thunk, ForDefinition));
+
+  // A '@oneway' distributed function also has a synchronous oneway thunk for
+  // 'try nowait' calls.
+  if (auto *onewayThunkDecl = afd->getDistributedOnewayThunk()) {
+    if (onewayThunkDecl->hasBody() && !onewayThunkDecl->isBodySkipped()) {
+      auto onewayThunk =
+          SILDeclRef(onewayThunkDecl)
+              .getDistributedThunkDeclRef(DistributedThunkKind::Oneway);
+      emitFunctionDefinition(onewayThunk,
+                             getFunction(onewayThunk, ForDefinition));
+    }
+  }
 }
 
 void SILGenModule::emitDistributedResolvableProxyAdapterThunkForDecl(

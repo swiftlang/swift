@@ -300,6 +300,12 @@ BridgedUnsafeExpr BridgedUnsafeExpr_createParsed(BridgedASTContext cContext,
   return new (cContext.unbridged()) UnsafeExpr(unsafeLoc, cSubExpr.unbridged());
 }
 
+BridgedNowaitExpr BridgedNowaitExpr_createParsed(BridgedASTContext cContext,
+                                             SourceLoc nowaitLoc,
+                                             BridgedExpr cSubExpr) {
+  return new (cContext.unbridged()) NowaitExpr(nowaitLoc, cSubExpr.unbridged());
+}
+
 BridgedInOutExpr BridgedInOutExpr_createParsed(BridgedASTContext cContext,
                                                SourceLoc loc,
                                                BridgedExpr cSubExpr) {

@@ -965,6 +965,18 @@ RequirementMatch swift::matchWitness(
       }
     }
 
+    // A '@oneway' requirement can only be witnessed by a '@oneway' function,
+    // because callers of the requirement may invoke its synchronous oneway
+    // thunk via 'try nowait'. The other direction is allowed: a '@oneway'
+    // distributed function also has a regular async thunk and may witness a
+    // non-'@oneway' requirement.
+    if (auto *reqFunc = dyn_cast<FuncDecl>(req)) {
+      if (auto *witnessFunc = dyn_cast<FuncDecl>(witness)) {
+        if (reqFunc->isOneway() && !witnessFunc->isOneway())
+          return RequirementMatch(witness, MatchKind::OnewayConflict);
+      }
+    }
+
     if (witnessFnType->hasExtInfo()) {
       // If the witness is 'async', the requirement must be.
       if (witnessFnType->getExtInfo().isAsync() &&
@@ -1792,8 +1804,13 @@ swift::lookupValueWitnesses(DeclContext *DC, ValueDecl *req, bool *ignoringNames
       auto func = dyn_cast<AbstractFunctionDecl>(req);
       if (func && func->isDistributedThunk()) {
         if (auto candidate = dyn_cast<AbstractFunctionDecl>(witness)) {
-          if (auto thunk = candidate->getDistributedThunk())
+          auto *reqThunk = dyn_cast<FuncDecl>(func);
+          if (reqThunk && reqThunk->isDistributedOnewayThunk()) {
+            if (auto thunk = candidate->getDistributedOnewayThunk())
+              return thunk;
+          } else if (auto thunk = candidate->getDistributedThunk()) {
             return thunk;
+          }
         }
       }
 
@@ -3434,6 +3451,10 @@ diagnoseMatch(ModuleDecl *module, NormalProtocolConformance *conformance,
     diags.diagnose(match.Witness, diag::protocol_witness_async_conflict,
                    cast<AbstractFunctionDecl>(match.Witness)->hasAsync(),
                    req->isObjC());
+    break;
+
+  case MatchKind::OnewayConflict:
+    diags.diagnose(match.Witness, diag::protocol_witness_oneway_conflict);
     break;
 
   case MatchKind::ThrowsConflict:

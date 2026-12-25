@@ -150,6 +150,8 @@ static void assertDistributedThunkLoc(ValueDecl *vd, SILDeclRef::Kind kind) {
   auto *afd = dyn_cast_or_null<AbstractFunctionDecl>(vd);
   if (!afd)
     return;
+  if (auto *fd = dyn_cast<FuncDecl>(afd); fd && fd->isDistributedOnewayThunk())
+    return;
   auto *thunk = afd->getDistributedThunk();
   assert((!thunk || thunk == afd) &&
          "SILDeclRef with DistributedThunk kind must be a distributed_thunk");
@@ -248,14 +250,21 @@ SILDeclRef::SILDeclRef(SILDeclRef::Loc baseLoc,
 }
 
 SILDeclRef SILDeclRef::getDistributedThunkDeclRef() const {
+  return getDistributedThunkDeclRef(DistributedThunkKind::Regular);
+}
+
+SILDeclRef SILDeclRef::getDistributedThunkDeclRef(
+    DistributedThunkKind thunkKind) const {
   auto opaqueLoc = loc.getOpaqueValue();
 
   // Make sure the new 'loc' is a distributed thunk.
-  // If we're in a decl that as a distributed thunk, get it and store it as the new loc.
-  // If it already is the right decl, this still just works.
+  // If we're in a decl that has a distributed thunk, get it and store it as
+  // the new loc. If it already is the right decl, this still just works.
   if (auto *afd = dyn_cast_or_null<AbstractFunctionDecl>(
           dyn_cast_if_present<ValueDecl *>(loc))) {
-    auto *thunk = afd->getDistributedThunk();
+    FuncDecl *thunk = (thunkKind == DistributedThunkKind::Oneway)
+                          ? afd->getDistributedOnewayThunk()
+                          : afd->getDistributedThunk();
     assert(thunk && "decl has no synthesized distributed thunk to point at, "
                     "this is a mistake in the compiler in how asDistributed() is used");
     opaqueLoc = Loc(thunk).getOpaqueValue();
@@ -2169,8 +2178,11 @@ bool SILDeclRef::isDynamicallyReplaceable() const {
 }
 
 bool SILDeclRef::hasAsync() const {
-  if (isDistributedThunk())
+  if (isDistributedThunk()) {
+    if (auto *thunk = getDistributedThunk())
+      return thunk->hasAsync();
     return true;
+  }
 
   if (hasDecl()) {
     if (auto afd = dyn_cast<AbstractFunctionDecl>(getDecl())) {

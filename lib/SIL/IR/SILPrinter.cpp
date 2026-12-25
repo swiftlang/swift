@@ -363,6 +363,9 @@ void SILDeclRef::print(raw_ostream &OS) const {
       }
       if (isDistributedThunk()) {
         OS << "!distributed_thunk";
+        if (auto *thunk = getDistributedThunk();
+            thunk && thunk->isDistributedOnewayThunk())
+          OS << ".oneway";
       }
       isDot = false;
       break;

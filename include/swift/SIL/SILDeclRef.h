@@ -35,6 +35,7 @@ namespace llvm {
 }
 
 namespace swift {
+  enum class DistributedThunkKind : uint8_t;
   enum class EffectsKind : uint8_t;
   class AbstractFunctionDecl;
   class AbstractClosureExpr;
@@ -469,8 +470,13 @@ struct SILDeclRef {
                       defaultArgIndex, isAsyncLetClosure,
                       cast<AutoDiffDerivativeFunctionIdentifier *>(pointer));
   }
-  /// Returns a SILDeclRef pointing to the corresponding 'distributed_thunk' of the current loc.
+  /// Returns a SILDeclRef pointing to the regular 'distributed_thunk' of
+  /// the current loc.
   SILDeclRef getDistributedThunkDeclRef() const;
+
+  /// Returns a SILDeclRef pointing to the 'distributed_thunk' of \p kind for
+  /// the current loc.
+  SILDeclRef getDistributedThunkDeclRef(DistributedThunkKind kind) const;
 
   /// Returns the distributed known-to-be-local entry point corresponding to
   /// the same decl.

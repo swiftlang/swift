@@ -1736,6 +1736,17 @@ public:
     Expr *calleeFn = nullptr;
     auto fnRef = AbstractFunction::getAppliedFn(E, &calleeFn);
 
+    // A 'nowait' call of an 'async' '@oneway' distributed function calls its
+    // synchronous oneway distributed thunk, which is not 'async'. Any other
+    // call of it calls its regular 'async' thunk.
+    if (fnType->isAsync() && E->shouldApplyDistributedThunk() &&
+        E->isOnewayNowaitOperand()) {
+      auto *calleeFunc = dyn_cast_or_null<FuncDecl>(
+          E->getCalledValue(/*skipFunctionConversions=*/true));
+      if (calleeFunc && calleeFunc->hasDistributedOnewayThunk())
+        fnType = fnType->withExtInfo(fnType->getExtInfo().withAsync(false));
+    }
+
     auto *args = E->getArgs();
     return classifyApply(
         E, fnRef, calleeFn, fnType, args,
@@ -4120,6 +4131,14 @@ class CheckEffectsCoverage : public EffectsHandlingWalker<CheckEffectsCoverage> 
     }
   };
 
+  /// The operation closure of a 'nowait' if it is the current context
+  ClosureExpr *getNowaitOperationClosure() const {
+    auto *closure = dyn_cast<ClosureExpr>(CurContext.getDeclContext());
+    if (closure && closure->isOnewayNowaitOperation())
+      return closure;
+    return nullptr;
+  }
+
   /// Retrieve the type of the error that can be caught when an error is
   /// thrown from the given location.
   Type getCaughtErrorTypeAt(SourceLoc loc) {
@@ -4133,6 +4152,14 @@ class CheckEffectsCoverage : public EffectsHandlingWalker<CheckEffectsCoverage> 
         return *type;
 
       // Otherwise, the closure does not throw.
+      return Ctx.getNeverType();
+    }
+
+    // Neither can the operation closure of a 'nowait', which pre-checking
+    // creates after parsing
+    if (auto *closure = getNowaitOperationClosure()) {
+      if (auto type = closure->getEffectiveThrownType())
+        return *type;
       return Ctx.getNeverType();
     }
 
@@ -4695,7 +4722,9 @@ private:
     // produce an error.
     if (!Flags.has(ContextFlags::HasAnyAsyncSite)) {
       if (CurContext.handlesAsync(ConditionalEffectKind::Conditional)) {
-        diagnoseRedundantAwait(E);
+        // The implicit 'await' of a 'nowait' call cannot be removed by the user
+        if (!E->isImplicit() || !getNowaitOperationClosure())
+          diagnoseRedundantAwait(E);
       } else {
         CurContext.diagnoseUnhandledAsyncSite(Ctx.Diags, E, std::nullopt,
                                               /*forAwait=*/true);

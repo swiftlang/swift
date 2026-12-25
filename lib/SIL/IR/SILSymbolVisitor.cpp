@@ -541,11 +541,19 @@ public:
     {
       // Distributed functions emit a number of thunks that we need to replicate here.
 
-      // Record the 'distributed_thunk'
+      // Record the regular 'distributed_thunk'
       if (AFD->getDistributedThunk()) {
         auto thunk = SILDeclRef(AFD).getDistributedThunkDeclRef();
         addFunction(thunk);
         addAsyncFunctionPointer(thunk);
+      }
+
+      // Record the synchronous oneway 'distributed_thunk' (no async function
+      // pointer).
+      if (auto *onewayThunk = AFD->getDistributedOnewayThunk()) {
+        auto thunk = SILDeclRef(onewayThunk)
+                         .getDistributedThunkDeclRef(DistributedThunkKind::Oneway);
+        addFunction(thunk);
       }
 
       // Record the recipient-side 'distributed_proxy_adapter_thunk'

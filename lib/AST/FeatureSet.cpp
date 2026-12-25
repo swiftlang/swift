@@ -19,6 +19,7 @@
 #include "swift/AST/Decl.h"
 #include "swift/AST/DeclExportabilityVisitor.h"
 #include "swift/AST/ExistentialLayout.h"
+#include "swift/AST/Expr.h"
 #include "swift/AST/GenericParamList.h"
 #include "swift/AST/NameLookup.h"
 #include "swift/AST/Pattern.h"
@@ -690,6 +691,48 @@ static bool usesFeatureAsyncExecutionBehaviorAttributes(Decl *decl) {
 
 static bool usesFeatureNonexhaustiveAttribute(Decl *decl) {
   return decl->getAttrs().hasAttribute<NonexhaustiveAttr>();
+}
+
+static bool usesFeatureOnewayCalls(Decl *decl) {
+  // Whether the body of 'afd' is printed into a module interface, because it
+  // is inlinable, and contains a 'nowait' call
+  auto hasInlinableNowaitCall = [](AbstractFunctionDecl *afd) {
+    if (afd->getResilienceExpansion() != ResilienceExpansion::Minimal ||
+        !afd->hasInlinableBodyText())
+      return false;
+    auto *body = afd->getBody(/*canSynthesize=*/false);
+    if (!body)
+      return false;
+
+    class NowaitCallFinder : public ASTWalker {
+    public:
+      bool found = false;
+
+      PreWalkResult<Expr *> walkToExprPre(Expr *E) override {
+        // The body is printed as written, so only an explicit 'nowait' matters
+        if (isa<NowaitExpr>(E) && !E->isImplicit()) {
+          found = true;
+          return Action::Stop();
+        }
+        return Action::Continue(E);
+      }
+    };
+
+    NowaitCallFinder finder;
+    body->walk(finder);
+    return finder.found;
+  };
+
+  // The '@oneway' attribute is gated on this feature
+  if (decl->getAttrs().hasAttribute<OnewayAttr>())
+    return true;
+
+  // An inlinable body which uses 'nowait' is printed into the interface
+  if (auto *afd = dyn_cast<AbstractFunctionDecl>(decl))
+    return hasInlinableNowaitCall(afd);
+  if (auto *storage = dyn_cast<AbstractStorageDecl>(decl))
+    return llvm::any_of(storage->getAllAccessors(), hasInlinableNowaitCall);
+  return false;
 }
 
 static bool usesFeatureAlwaysInheritActorContext(Decl *decl) {

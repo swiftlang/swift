@@ -101,6 +101,8 @@ FEATURE(OnceClosureDestroyedError,                      (6, 5))
 FEATURE(SynchronousOperationTask,                       (6, 5))
 FEATURE(SplitContinuation,                              (6, 5))
 
+FEATURE(DistributedOnewayFunction,                      (6, 6))
+
 FEATURE(CustomGlobalExecutors,                          FUTURE)
 FEATURE(Differentiation,                                FUTURE)
 FEATURE(ClearSensitive,                                 FUTURE)

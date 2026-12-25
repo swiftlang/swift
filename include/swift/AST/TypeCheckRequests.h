@@ -1594,15 +1594,18 @@ public:
     bool isCached() const { return true; }
 };
 
+void simple_display(llvm::raw_ostream &out, DistributedThunkKind kind);
+
 /// Obtain the 'distributed thunk' for the passed-in function.
 ///
-/// The thunk is responsible for invoking 'remoteCall' when invoked on a remote
-/// 'distributed actor'.
+/// The thunk is responsible for invoking 'remoteCall' (Regular) or
+/// 'remoteCallOneway' (Oneway) when invoked on a remote 'distributed actor'.
 class GetDistributedThunkRequest
     : public SimpleRequest<GetDistributedThunkRequest,
                            FuncDecl *(
                                llvm::PointerUnion<AbstractStorageDecl *,
-                                                  AbstractFunctionDecl *>),
+                                                  AbstractFunctionDecl *>,
+                               DistributedThunkKind),
                            RequestFlags::Cached> {
   using Originator =
       llvm::PointerUnion<AbstractStorageDecl *, AbstractFunctionDecl *>;
@@ -1613,7 +1616,8 @@ public:
 private:
   friend SimpleRequest;
 
-  FuncDecl *evaluate(Evaluator &evaluator, Originator originator) const;
+  FuncDecl *evaluate(Evaluator &evaluator, Originator originator,
+                     DistributedThunkKind kind) const;
 
 public:
   // Caching
