@@ -131,7 +131,7 @@ SDKNodeDecl::SDKNodeDecl(SDKNodeInitInfo Info, SDKNodeKind Kind)
       introVersions({Info.IntromacOS, Info.IntroiOS, Info.IntrotvOS,
                      Info.IntrowatchOS, Info.IntrovisionOS, Info.Introswift,
                      Info.IntroAnyAppleOS}),
-      ObjCName(Info.ObjCName) {}
+      ObjCName(Info.ObjCName), GlobalActor(Info.GlobalActor) {}
 
 SDKNodeType::SDKNodeType(SDKNodeInitInfo Info, SDKNodeKind Kind):
   SDKNode(Info, Kind), TypeAttributes(Info.TypeAttrs),
@@ -180,6 +180,7 @@ SDKNodeDeclMacro::SDKNodeDeclMacro(SDKNodeInitInfo Info):
 
 SDKNodeDeclAbstractFunc::SDKNodeDeclAbstractFunc(SDKNodeInitInfo Info,
   SDKNodeKind Kind): SDKNodeDecl(Info, Kind), IsThrowing(Info.IsThrowing),
+                     IsAsync(Info.IsAsync),
                      ThrownType(Info.ThrownType),
                      ReqNewWitnessTableEntry(Info.ReqNewWitnessTableEntry),
                      SelfIndex(Info.SelfIndex) {}
@@ -193,7 +194,7 @@ SDKNodeDeclConstructor::SDKNodeDeclConstructor(SDKNodeInitInfo Info):
 
 SDKNodeDeclAccessor::SDKNodeDeclAccessor(SDKNodeInitInfo Info):
   SDKNodeDeclAbstractFunc(Info, SDKNodeKind::DeclAccessor),
-  AccKind(Info.AccKind) {}
+  AccKind(Info.AccKind), FuncSelfKind(Info.FuncSelfKind) {}
 
 SDKNodeDeclImport::SDKNodeDeclImport(SDKNodeInitInfo Info):
   SDKNodeDecl(Info, SDKNodeKind::DeclImport) {}
@@ -1228,6 +1229,23 @@ static bool isFuncThrowing(ValueDecl *VD) {
   return false;
 }
 
+static bool isFuncAsync(ValueDecl *VD) {
+  if (auto AF = dyn_cast<AbstractFunctionDecl>(VD)) {
+    return AF->hasAsync();
+  }
+  return false;
+}
+
+// The fully-qualified name of the global actor named by an explicit
+// global actor attribute (e.g. `@MainActor`) on the declaration, if any.
+// Such attributes are otherwise recorded only as a generic `Custom`
+// attribute, and global actor isolation is not part of the mangled name.
+static StringRef getGlobalActorName(SDKContext &Ctx, Decl *D) {
+  if (auto Attr = D->getGlobalActorAttr())
+    return getPrintedName(Ctx, Attr->second->getDeclaredInterfaceType());
+  return StringRef();
+}
+
 // The thrown error type of a typed-throws function. Empty for non-throwing
 // functions and for untyped `throws`, which is the same as `throws(any Error)`.
 // `throws(Never)` is kept since it is mangled differently from `throws`.
@@ -1509,6 +1527,7 @@ SDKNodeInitInfo::SDKNodeInitInfo(SDKContext &Ctx, Decl *D)
       Introswift(Ctx.getLanguageIntroVersion(D)),
       IntroAnyAppleOS(Ctx.getPlatformIntroVersion(D, PlatformKind::anyAppleOS)),
       ObjCName(Ctx.getObjcName(D)), InitKind(Ctx.getInitKind(D)),
+      GlobalActor(getGlobalActorName(Ctx, D)),
       IsImplicit(D->isImplicit()), IsDeprecated(D->isDeprecated()),
       IsFromExtension(isDeclaredInExtension(D)),
       DeclAttrs(collectDeclAttributes(D)) {
@@ -1574,6 +1593,7 @@ SDKNodeInitInfo::SDKNodeInitInfo(SDKContext &Ctx, ValueDecl *VD)
   Usr = calculateUsr(Ctx, VD);
   MangledName = calculateMangledName(Ctx, VD);
   IsThrowing = isFuncThrowing(VD);
+  IsAsync = isFuncAsync(VD);
   ThrownType = getFuncThrownType(Ctx, VD);
   IsStatic = VD->isStatic();
   IsOverriding = VD->getOverriddenDecl();
@@ -2199,6 +2219,7 @@ void SDKNodeDecl::jsonize(json::Output &out) {
   output(out, KeyKind::KK_intro_anyAppleOS, introVersions.anyappleos);
   output(out, KeyKind::KK_objc_name, ObjCName);
   out.mapOptional(getKeyContent(Ctx, KeyKind::KK_declAttributes).data(), DeclAttributes);
+  output(out, KeyKind::KK_globalActor, GlobalActor);
   out.mapOptional(getKeyContent(Ctx, KeyKind::KK_fixedbinaryorder).data(), FixedBinaryOrder);
   // Strong reference is implied, no need for serialization.
   if (getReferenceOwnership() != ReferenceOwnership::Strong) {
@@ -2212,6 +2233,7 @@ void SDKNodeDecl::jsonize(json::Output &out) {
 void SDKNodeDeclAbstractFunc::jsonize(json::Output &out) {
   SDKNodeDecl::jsonize(out);
   output(out, KeyKind::KK_throwing, IsThrowing);
+  output(out, KeyKind::KK_async, IsAsync);
   output(out, KeyKind::KK_thrownType, ThrownType);
   output(out, KeyKind::KK_reqNewWitnessTableEntry, ReqNewWitnessTableEntry);
   out.mapOptional(getKeyContent(Ctx, KeyKind::KK_selfIndex).data(), SelfIndex);
@@ -2269,6 +2291,7 @@ void SDKNodeDeclVar::jsonize(json::Output &out) {
 void SDKNodeDeclAccessor::jsonize(json::Output &out) {
   SDKNodeDeclAbstractFunc::jsonize(out);
   out.mapRequired(getKeyContent(Ctx, KeyKind::KK_accessorKind).data(), AccKind);
+  output(out, KeyKind::KK_funcSelfKind, FuncSelfKind);
 }
 
 

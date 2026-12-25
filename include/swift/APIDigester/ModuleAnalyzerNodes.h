@@ -370,6 +370,7 @@ class SDKNodeDecl: public SDKNode {
   std::optional<uint8_t> FixedBinaryOrder;
   PlatformIntroVersion introVersions;
   StringRef ObjCName;
+  StringRef GlobalActor;
 
 protected:
   SDKNodeDecl(SDKNodeInitInfo Info, SDKNodeKind Kind);
@@ -409,6 +410,7 @@ public:
   uint8_t getFixedBinaryOrder() const { return *FixedBinaryOrder; }
   PlatformIntroVersion getIntroducingVersion() const { return introVersions; }
   StringRef getObjCName() const { return ObjCName; }
+  StringRef getGlobalActor() const { return GlobalActor; }
   SourceLoc getLoc() const { return Loc; }
   virtual void jsonize(json::Output &Out) override;
   virtual void diagnose(SDKNode *Right) override;
@@ -689,6 +691,7 @@ public:
 
 class SDKNodeDeclAbstractFunc : public SDKNodeDecl {
   bool IsThrowing;
+  bool IsAsync;
   StringRef ThrownType;
   bool ReqNewWitnessTableEntry;
   std::optional<uint8_t> SelfIndex;
@@ -698,6 +701,7 @@ protected:
   virtual ~SDKNodeDeclAbstractFunc() = default;
 public:
   bool isThrowing() const { return IsThrowing; }
+  bool isAsync() const { return IsAsync; }
   StringRef getThrownType() const { return ThrownType; }
   bool reqNewWitnessTableEntry() const { return ReqNewWitnessTableEntry; }
   uint8_t getSelfIndex() const { return SelfIndex.value(); }
@@ -746,11 +750,13 @@ public:
 class SDKNodeDeclAccessor: public SDKNodeDeclAbstractFunc {
   SDKNodeDecl *Owner;
   AccessorKind AccKind;
+  StringRef FuncSelfKind;
   friend class SDKNodeDeclVar;
   friend class SDKNodeDeclSubscript;
 public:
   SDKNodeDeclAccessor(SDKNodeInitInfo Info);
   AccessorKind getAccessorKind() const { return AccKind; }
+  StringRef getSelfAccessKind() const { return FuncSelfKind; }
   static bool classof(const SDKNode *N);
   SDKNodeDecl* getStorage() const { return Owner; }
   void jsonize(json::Output &Out) override;
