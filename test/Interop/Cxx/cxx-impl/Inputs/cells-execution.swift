@@ -54,6 +54,11 @@ public func readTracked(_ t: Ref<Cell<Tracked>>) -> CInt {
 }
 
 @cxx @implementation
+public func readTrackedRvalue(consuming t: Ref<Cell<Tracked>>) -> CInt {
+  return t.value.withUnsafePointer { $0.pointee.value }
+}
+
+@cxx @implementation
 public func bumpTracked(_ t: Ref<MutableCell<Tracked>>) {
   t.value.withUnsafeMutablePointer { $0.pointee.value += 1 }
 }

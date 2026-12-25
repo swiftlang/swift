@@ -402,6 +402,19 @@ public:
   makeBaseClassPointerCastFunction(const clang::CXXRecordDecl *derivedClass,
                                    const clang::CXXRecordDecl *baseClass);
 
+  /// Synthesize (and import) a C++ function that move-constructs an object of
+  /// \p record from a reference to another one, i.e.
+  ///
+  /// \code
+  /// static T __swift_interopMove_...(T &from) {
+  ///   return static_cast<T &&>(from);
+  /// }
+  /// \endcode
+  ///
+  /// C++ picks the constructor, so a class without a move constructor is
+  /// copied. Returns `nullptr` if C++ cannot move the class.
+  FuncDecl *makeCxxMoveFunction(const clang::CXXRecordDecl *record);
+
   /// Look for an explicitly-provided "destroy" operation. If one exists
   /// and the type has been imported as noncopyable, add an explicit `deinit`
   /// that calls that destroy operation.

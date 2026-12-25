@@ -18,6 +18,11 @@ module Cells {
   requires cplusplus
 }
 
+module Consuming {
+  header "consuming.h"
+  requires cplusplus
+}
+
 module ForeignReference {
   header "foreign-reference.h"
   requires cplusplus
@@ -75,6 +80,11 @@ module Overloads {
 
 module References {
   header "references.h"
+  requires cplusplus
+}
+
+module RValueReferences {
+  header "rvalue-references.h"
   requires cplusplus
 }
 

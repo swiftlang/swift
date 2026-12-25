@@ -793,6 +793,8 @@ public:
 
   bool isCxxMoveOnlyType(const clang::CXXRecordDecl *decl) override;
 
+  FuncDecl *getCxxMoveFunction(const clang::CXXRecordDecl *decl) override;
+
   bool isUnsafeCXXMethod(const FuncDecl *func) override;
 
   void diagnoseCxxUnsafetyReason(const ValueDecl *decl, Type type,

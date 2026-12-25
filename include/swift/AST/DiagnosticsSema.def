@@ -2372,6 +2372,11 @@ ERROR(cxx_mutating_mismatch,none,
       "%kind0 should%select{|| not}1 be 'mutating' to match "
       "%select{non-'const' ||'const' }1%kindonly2 declared by the header",
       (ValueDecl *, unsigned, const ValueDecl *))
+ERROR(cxx_rvalue_self_requires_consuming,none,
+      "%kind0 should be %select{'consuming'|declared 'consuming' in an "
+      "extension of %2}1 to match non-'const' '&&'-qualified %kindonly3 "
+      "declared by the header",
+      (ValueDecl *, bool, const ValueDecl *, const ValueDecl *))
 ERROR(cxx_cell_self_constness_mismatch,none,
       "%kind0 should be declared in an extension of a 'Ref' of a "
       "'%select{MutableCell|Cell}1' to match %select{non-'const'|'const'}1 "
@@ -2379,15 +2384,21 @@ ERROR(cxx_cell_self_constness_mismatch,none,
       (ValueDecl *, bool, const ValueDecl *))
 ERROR(cxx_param_ownership_unsupported,none,
       "%kind0 cannot implement C++ function '%1' because parameter %2 of "
-      "non-trivial C++ class type is '%select{borrowing|consuming}3'",
-      (ValueDecl *, StringRef, const ParamDecl *, bool))
+      "non-trivial C++ class type is '%3'",
+      (ValueDecl *, StringRef, const ParamDecl *, StringRef))
+ERROR(cxx_consumed_param_not_movable,none,
+      "%kind0 cannot implement C++ function '%1' because "
+      "%select{parameter %3|'self'}2 is consumed, but its C++ class type %4 "
+      "%select{cannot be moved implicitly|is non-escapable, which is not yet "
+      "supported|has a 'destroy:' function, which is not yet supported}5",
+      (ValueDecl *, StringRef, bool, const ParamDecl *, Type, unsigned))
 ERROR(cxx_const_ref_param_requires_borrowing,none,
       "%kind0 cannot implement C++ function '%1' because parameter %2 must be "
       "'borrowing' to match a C++ 'const' reference",
       (ValueDecl *, StringRef, const ParamDecl *))
-ERROR(cxx_rvalue_references_unsupported,none,
+ERROR(cxx_rvalue_reference_result_unsupported,none,
       "%kind0 cannot implement C++ function '%1' because rvalue reference "
-      "parameters and return types are not yet supported",
+      "return types are not yet supported",
       (ValueDecl *, StringRef))
 ERROR(cxx_references_require_unsafe,none,
       "%kind0 must be marked '@unsafe' to implement C++ function '%1'",
