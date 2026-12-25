@@ -16,7 +16,7 @@ The example below shows several functions that are all related to a `Color` type
 The `CF_SWIFT_NAME` macro is applied to each function, giving each one a new name
 for Swift that's nested together under the `Color` type:
 
-```occ
+```c
 Color ColorCreateWithCMYK(float c, float m, float y, float k) CF_SWIFT_NAME(Color.init(c:m:y:k:));
 
 float ColorGetHue(Color color) CF_SWIFT_NAME(getter:Color.hue(self:));
