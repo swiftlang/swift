@@ -2,7 +2,7 @@
 //
 // This source file is part of the Swift.org open source project
 //
-// Copyright (c) 2014 - 2017 Apple Inc. and the Swift project authors
+// Copyright (c) 2014 - 2026 Apple Inc. and the Swift project authors
 // Licensed under Apache License v2.0 with Runtime Library Exception
 //
 // See https://swift.org/LICENSE.txt for license information
@@ -57,6 +57,8 @@ class ExecutorBreadcrumb;
 struct LValueOptions {
   bool IsNonAccessing = false;
   bool TryAddressable = false;
+  bool TakesBaseByValue = false;
+  bool ResultNotScopedToBase = false;
   bool ForGuaranteedReturn = false;
   bool ForGuaranteedAddressReturn = false;
 
@@ -80,6 +82,18 @@ struct LValueOptions {
   LValueOptions withAddressable(bool addressable) const {
     auto copy = *this;
     copy.TryAddressable = addressable;
+    return copy;
+  }
+
+  LValueOptions withBaseTakenByValue(bool byValue) const {
+    auto copy = *this;
+    copy.TakesBaseByValue = byValue;
+    return copy;
+  }
+
+  LValueOptions withResultNotScopedToBase(bool notScoped) const {
+    auto copy = *this;
+    copy.ResultNotScopedToBase = notScoped;
     return copy;
   }
 
@@ -438,6 +452,10 @@ public:
   /// The cleanup depth and BB for when the operand of a
   /// BindOptionalExpr is a missing value.
   SmallVector<JumpDest, 2> BindOptionalFailureDests;
+
+  /// For each entry of BindOptionalFailureDests, whether its BindOptionalExprs
+  /// copy the wrapped value.
+  SmallVector<bool, 2> BindOptionalChainCopiesBase;
 
   /// The cleanup depth and epilog BB for "return" statements.
   JumpDest ReturnDest = JumpDest::invalid();
@@ -1697,8 +1715,13 @@ public:
   /// the referenced parameter is not addressable, or the requested
   /// \c ownership is not compatible with the parameter's ownership. \c arg
   /// is consumed only if the operation succeeds.
-  ManagedValue tryEmitAddressableParameterAsAddress(ArgumentSource &&arg,
-                                                    ValueOwnership ownership);
+  ///
+  /// When \c copiesCopyableBase is set, an argument that binds the payload of
+  /// a copyable optional yields a null ManagedValue.
+  ManagedValue
+  tryEmitAddressableParameterAsAddress(ArgumentSource &&arg,
+                                       ValueOwnership ownership,
+                                       bool copiesCopyableBase = false);
   
   //===--------------------------------------------------------------------===//
   // Type conversions for expr emission and thunks
@@ -2669,7 +2692,7 @@ public:
 
   void emitOptionalEvaluation(SILLocation loc, Type optionalType,
                               SmallVectorImpl<ManagedValue> &results,
-                              SGFContext C,
+                              SGFContext C, Expr *chainBody,
                       llvm::function_ref<void(SmallVectorImpl<ManagedValue> &,
                                               SGFContext primaryC)>
                                 generateNormalResults);

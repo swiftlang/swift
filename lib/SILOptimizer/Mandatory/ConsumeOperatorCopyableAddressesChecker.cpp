@@ -2,7 +2,7 @@
 //
 // This source file is part of the Swift.org open source project
 //
-// Copyright (c) 2014 - 2021 Apple Inc. and the Swift project authors
+// Copyright (c) 2014 - 2026 Apple Inc. and the Swift project authors
 // Licensed under Apache License v2.0 with Runtime Library Exception
 //
 // See https://swift.org/LICENSE.txt for license information
@@ -1333,8 +1333,8 @@ bool GatherLexicalLifetimeUseVisitor::visitUse(Operand *op,
 
   if (auto fas = FullApplySite::isa(op->getUser())) {
     auto convention = fas.getCaptureConvention(*op);
-    // Bail on non-inout apply uses of fields.
     if (convention != SILArgumentConvention::Indirect_Inout &&
+        convention != SILArgumentConvention::Indirect_In_Guaranteed &&
         stripAccessMarkers(op->get()) != useState.address) {
       LLVM_DEBUG(
           llvm::dbgs()

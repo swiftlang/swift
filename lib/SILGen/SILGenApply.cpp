@@ -2,7 +2,7 @@
 //
 // This source file is part of the Swift.org open source project
 //
-// Copyright (c) 2014 - 2018 Apple Inc. and the Swift project authors
+// Copyright (c) 2014 - 2026 Apple Inc. and the Swift project authors
 // Licensed under Apache License v2.0 with Runtime Library Exception
 //
 // See https://swift.org/LICENSE.txt for license information
@@ -2582,7 +2582,12 @@ static bool hasStrongReferenceChain(Expr *expr) {
 
 ManagedValue
 SILGenFunction::tryEmitAddressableParameterAsAddress(ArgumentSource &&arg,
-                                                     ValueOwnership ownership) {
+                                                     ValueOwnership ownership,
+                                                     bool copiesCopyableBase) {
+  if (ownership == ValueOwnership::Owned) {
+    return ManagedValue();
+  }
+
   if (!arg.isExpr()) {
     return ManagedValue();
   }
@@ -2605,8 +2610,9 @@ SILGenFunction::tryEmitAddressableParameterAsAddress(ArgumentSource &&arg,
     if (auto *underlying = OpaqueExprs.lookup(OV))
       expr = underlying;
   }
+  expr = expr->getSemanticsProvidingExpr();
   if (auto le = dyn_cast<LoadExpr>(expr)) {
-    expr = le->getSubExpr();
+    expr = le->getSubExpr()->getSemanticsProvidingExpr();
   }
   if (auto dre = dyn_cast<DeclRefExpr>(expr)) {
     if (auto param = dyn_cast<VarDecl>(dre->getDecl())) {
@@ -2615,6 +2621,40 @@ SILGenFunction::tryEmitAddressableParameterAsAddress(ArgumentSource &&arg,
         return ManagedValue::forBorrowedAddressRValue(addr);
       }
     }
+  }
+  // Borrow the base of an optional chain in place, and branch out of the chain
+  // when the optional is nil.
+  if (auto *bind = dyn_cast<BindOptionalExpr>(expr)) {
+    assert(bind->getDepth() < BindOptionalFailureDests.size());
+    auto failureDepth = BindOptionalFailureDests.size() - bind->getDepth() - 1;
+    if ((copiesCopyableBase || BindOptionalChainCopiesBase[failureDepth]) &&
+        !bind->getType()->isNoncopyable()) {
+      return notAddressable();
+    }
+    auto optAddr = tryEmitAddressableParameterAsAddress(
+        ArgumentSource(bind->getSubExpr()), ownership, copiesCopyableBase);
+    if (!optAddr) {
+      return notAddressable();
+    }
+    if (optAddr.getType().isMoveOnlyWrapped()) {
+      optAddr = ManagedValue::forBorrowedAddressRValue(
+          B.createMoveOnlyWrapperToCopyableAddr(bind, optAddr.getValue()));
+    }
+
+    auto failureDest = BindOptionalFailureDests[failureDepth];
+    assert(failureDest.isValid() && "too big to fail");
+
+    auto *someBB = createBasicBlock();
+    auto hasValue = emitDoesOptionalHaveValue(bind, optAddr.getValue());
+    auto *noneBB = Cleanups.emitBlockForCleanups(failureDest, bind);
+    B.createCondBranch(bind, hasValue, someBB, noneBB);
+    B.setInsertionPoint(someBB);
+
+    auto wrappedTy = optAddr.getType().getOptionalObjectType().getAddressType();
+    auto wrapped = B.createUncheckedInPlaceEnumDataAddr(
+        bind, optAddr.getValue(), getASTContext().getOptionalSomeDecl(),
+        wrappedTy);
+    return ManagedValue::forBorrowedAddressRValue(wrapped);
   }
   if (auto ae = dyn_cast<ApplyExpr>(expr)) {
     if (auto declRef = ae->getFn()->getReferencedDecl()) {
@@ -2731,7 +2771,7 @@ SILGenFunction::tryEmitAddressableParameterAsAddress(ArgumentSource &&arg,
     // of the base, if it has one. Try to get the stable address for the
     // base.
     auto baseAddr = tryEmitAddressableParameterAsAddress(
-      ArgumentSource(lookupExpr->getBase()), ownership);
+      ArgumentSource(lookupExpr->getBase()), ownership, copiesCopyableBase);
 
     if (!baseAddr) {
       return notAddressable();
@@ -2773,7 +2813,8 @@ SILGenFunction::tryEmitAddressableParameterAsAddress(ArgumentSource &&arg,
         : ValueOwnership::Shared;
       
       base = tryEmitAddressableParameterAsAddress(
-        ArgumentSource(lookupExpr->getBase()), baseOwnership);
+        ArgumentSource(lookupExpr->getBase()), baseOwnership,
+        /*copiesCopyableBase=*/false);
     }
     
     // Otherwise, project the base as an lvalue.
@@ -2859,7 +2900,8 @@ public:
   void
   emitSingleArg(ArgumentSource &&arg, AbstractionPattern origParamType,
                 bool addressable,
-                std::optional<AnyFunctionType::Param> param = std::nullopt) {
+                std::optional<AnyFunctionType::Param> param = std::nullopt,
+                bool copiesCopyableBase = false) {
     // If this is delayed default argument, prepare to emit the default argument
     // generator later.
     if (arg.isDelayedDefaultArg()) {
@@ -2874,7 +2916,8 @@ public:
       maybeEmitForeignArgument();
       return;
     }
-    emit(std::move(arg), origParamType, addressable, param);
+    emit(std::move(arg), origParamType, addressable, param,
+         copiesCopyableBase);
     maybeEmitForeignArgument();
   }
 
@@ -2902,19 +2945,20 @@ public:
       // single argument.
       if (!origFormalParamType.isPackExpansion()) {
         bool addressable = origFormalType.isFunctionParamAddressable(i);
+        bool explicitlyAddressable = addressable;
+        bool scopedDependence = false;
       
-        // If the parameter isn't marked explicitly addressable, then the
-        // parameter might otherwise be of a type that is addressable for
-        // dependencies, in which case it becomes addressable when a return has
-        // a scoped dependency on it.
-        if (!addressable) {
-          for (auto &dep : lifetimeDependencies) {
-            auto scoped = dep.getScopeIndices();
-            if (!scoped) {
-              continue;
-            }
-            
-            if (scoped->contains(lifetimeDependenciesBaseIndex + i)) {
+        for (auto &dep : lifetimeDependencies) {
+          auto scoped = dep.getScopeIndices();
+          if (!scoped) {
+            continue;
+          }
+
+          if (scoped->contains(lifetimeDependenciesBaseIndex + i)) {
+            scopedDependence = true;
+            // A parameter that isn't marked explicitly addressable becomes
+            // addressable if its type is addressable for dependencies.
+            if (!explicitlyAddressable) {
               addressable = SGF.getTypeProperties(origFormalParamType,
                                                   origFormalParamType.getType())
                 .isAddressableForDependencies();
@@ -2925,7 +2969,8 @@ public:
         emitSingleArg(std::move(argSources[nextArgSourceIndex]),
                     origFormalParamType,
                     addressable,
-                    params[nextArgSourceIndex]);
+                    params[nextArgSourceIndex],
+                    explicitlyAddressable && !scopedDependence);
         ++nextArgSourceIndex;
         // Otherwise we need to emit a pack argument.
       } else {
@@ -2945,7 +2990,8 @@ public:
 private:
   void emit(ArgumentSource &&arg, AbstractionPattern origParamType,
             bool isAddressable,
-            std::optional<AnyFunctionType::Param> origParam = std::nullopt) {
+            std::optional<AnyFunctionType::Param> origParam = std::nullopt,
+            bool copiesCopyableBase = false) {
     // An @in_cxx argument is consumed, so it cannot borrow a variable's storage
     // in place; materialize a temporary the caller destroys instead.
     if (isAddressable && ParamInfos.front().getConvention() ==
@@ -2964,8 +3010,8 @@ private:
       } else {
         paramOwnership = ValueOwnership::Owned;
       }
-      if (auto addr = SGF.tryEmitAddressableParameterAsAddress(std::move(arg),
-                                                              paramOwnership)) {
+      if (auto addr = SGF.tryEmitAddressableParameterAsAddress(
+              std::move(arg), paramOwnership, copiesCopyableBase)) {
         // Under opaque values, an addressable parameter is still lowered as an
         // '@in_guaranteed' parameter, but that is a by-value object rather than
         // an address. Load the addressable buffer so the argument matches the
