@@ -709,6 +709,12 @@ bool isAccessibleAcrossActors(
     const DeclContext *fromDC,
     std::optional<ReferencedActor> actorInstance = std::nullopt);
 
+/// Determine whether the isolated 'async' witness for \p requirement can be
+/// called through a nonisolated conformance. It hops to its actor on entry,
+/// so arguments, 'self', and the result must all be 'Sendable' or 'sending'.
+bool isAsyncWitnessUsableAcrossActors(NormalProtocolConformance *conformance,
+                                      ValueDecl *requirement);
+
 /// Determines if the 'let' can be read from anywhere within the given module,
 /// regardless of the isolation or async-ness of the context in which
 /// the var is read.
