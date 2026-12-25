@@ -890,6 +890,39 @@ extension SIMD where Scalar: FixedWidthInteger {
     return result
   }
   
+  @export(implementation) @_transparent
+  internal static func _apply16(
+    _ a: Self, _ b: Self, into result: inout Self, startingAt start: Int,
+    _ operation: (Scalar, Scalar) -> Scalar
+  ) {
+    for offset in 0..<16 {
+      let i = start + offset
+      result[i] = operation(a[i], b[i])
+    }
+  }
+
+  @export(implementation) @_transparent
+  internal static func _applyBitwise(
+    _ a: Self, _ b: Self, _ operation: (Scalar, Scalar) -> Scalar
+  ) -> Self {
+    var result = Self()
+    let count = result.scalarCount
+    // The optimizer can leave a scalar loop for 32 or 64 lanes. Give it
+    // 16-lane loops with constant offsets so it can fully unroll each one.
+    // Keep a single loop when the vector type is unknown.
+    if _isConcrete(Self.self), count == 32 || count == 64 {
+      _apply16(a, b, into: &result, startingAt: 0, operation)
+      _apply16(a, b, into: &result, startingAt: 16, operation)
+      if count == 64 {
+        _apply16(a, b, into: &result, startingAt: 32, operation)
+        _apply16(a, b, into: &result, startingAt: 48, operation)
+      }
+    } else {
+      for i in 0..<count { result[i] = operation(a[i], b[i]) }
+    }
+    return result
+  }
+
   /// Returns the pointwise result of a bitwise AND operation on the operands.
   ///
   /// - Parameters:
@@ -897,9 +930,7 @@ extension SIMD where Scalar: FixedWidthInteger {
   ///   - b: The right-hand side operand.
   @_transparent
   public static func &(a: Self, b: Self) -> Self {
-    var result = Self()
-    for i in result.indices { result[i] = a[i] & b[i] }
-    return result
+    _applyBitwise(a, b, &)
   }
   
   /// Returns the pointwise result of a bitwise XOR operation on the operands.
@@ -909,9 +940,7 @@ extension SIMD where Scalar: FixedWidthInteger {
   ///   - b: The right-hand side operand.
   @_transparent
   public static func ^(a: Self, b: Self) -> Self {
-    var result = Self()
-    for i in result.indices { result[i] = a[i] ^ b[i] }
-    return result
+    _applyBitwise(a, b, ^)
   }
   
   /// Returns the pointwise result of a bitwise OR operation on the operands.
@@ -921,9 +950,7 @@ extension SIMD where Scalar: FixedWidthInteger {
   ///   - b: The right-hand side operand.
   @_transparent
   public static func |(a: Self, b: Self) -> Self {
-    var result = Self()
-    for i in result.indices { result[i] = a[i] | b[i] }
-    return result
+    _applyBitwise(a, b, |)
   }
   
   /// Returns the pointwise result of shifting `a` left by `b`, masking the
