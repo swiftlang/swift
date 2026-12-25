@@ -102,6 +102,13 @@ if(EXISTS "${SWIFT_RUNTIME_OUTPUT_INTDIR}/swift-driver${CMAKE_EXECUTABLE_SUFFIX}
     DESTINATION "swiftc${CMAKE_EXECUTABLE_SUFFIX}"
     WORKING_DIRECTORY "${SWIFT_RUNTIME_OUTPUT_INTDIR}")
 
+  # `swift-cache` is the compilation caching compiler launcher mode of
+  # `swift-driver`, e.g. for `CMAKE_Swift_COMPILER_LAUNCHER`.
+  swift_create_post_build_symlink(swift-frontend
+    SOURCE "swift-driver${CMAKE_EXECUTABLE_SUFFIX}"
+    DESTINATION "swift-cache${CMAKE_EXECUTABLE_SUFFIX}"
+    WORKING_DIRECTORY "${SWIFT_RUNTIME_OUTPUT_INTDIR}")
+
   message(STATUS "Pointing 'swift-legacy-driver' and 'swiftc-legacy-driver' symlinks at 'swift-frontend'.")
   swift_create_post_build_symlink(swift-frontend
     SOURCE "swift-frontend${CMAKE_EXECUTABLE_SUFFIX}"
@@ -218,6 +225,9 @@ if(EXISTS "${SWIFT_RUNTIME_OUTPUT_INTDIR}/swift-driver${CMAKE_EXECUTABLE_SUFFIX}
                              DESTINATION "bin"
                              COMPONENT compiler)
   swift_install_in_component(PROGRAMS "${SWIFT_RUNTIME_OUTPUT_INTDIR}/swift-help${CMAKE_EXECUTABLE_SUFFIX}"
+                             DESTINATION "bin"
+                             COMPONENT compiler)
+  swift_install_in_component(FILES "${SWIFT_RUNTIME_OUTPUT_INTDIR}/swift-cache${CMAKE_EXECUTABLE_SUFFIX}"
                              DESTINATION "bin"
                              COMPONENT compiler)
   swift_install_in_component(FILES "${SWIFT_RUNTIME_OUTPUT_INTDIR}/swiftc-legacy-driver${CMAKE_EXECUTABLE_SUFFIX}"

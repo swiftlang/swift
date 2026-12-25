@@ -3935,6 +3935,7 @@ function Patch-mimalloc() {
     "swiftc.exe",
     "swift-api-digester.exe",
     "swift-autolink-extract.exe",
+    "swift-cache.exe",
     "swift-driver.exe",
     "swift-frontend.exe",
     "swift-symbolgraph-extract.exe",
@@ -5876,6 +5877,9 @@ function Repair-Toolchain([string] $ToolchainInstallRoot) {
   Copy-Item -Force `
     -Path ([IO.Path]::Combine((Get-ProjectBinaryCache $HostPlatform Driver), "bin", "swift-help.exe")) `
     -Destination "$ToolchainInstallRoot\usr\bin\swift-help.exe"
+  Copy-Item -Force `
+    -Path $SwiftDriver `
+    -Destination "$ToolchainInstallRoot\usr\bin\swift-cache.exe"
 
   # Copy swift-inspect tools.
   Copy-Item -Force `
