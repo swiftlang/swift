@@ -143,19 +143,19 @@ class Git:
 
 
 def is_git_repository(path: Path) -> bool:
-    """Returns whether a Path object is a Git repository.
-
-    Args:
-        path (Path): The path object to check.
-
-    Returns:
-        bool: Whether the path is a Git repository.
-    """
-
-    if not path.is_dir():
+    """Return whether a path has a valid Git checkout marker."""
+    marker = path / ".git"
+    if marker.is_dir():
+        return True
+    if not marker.is_file():
         return False
-    git_dir_path = path.joinpath(".git")
-    return git_dir_path.exists() and git_dir_path.is_dir()
+
+    # Linked worktrees and separate Git directories use a gitfile.
+    _, status, _ = Git.run(
+        path, ["rev-parse", "--resolve-git-dir", ".git"],
+        allow_non_zero_exit=True,
+    )
+    return status == 0
 
 
 def iter_git_repositories(source_root: Path) -> Iterator[Path]:

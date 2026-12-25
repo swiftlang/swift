@@ -45,6 +45,51 @@ class TestStatusCommand(unittest.TestCase):
             self.assertIn("  - [repo_1] 1 active change", output)
             self.assertIn("  - [repo_2] 1 active change", output)
 
+    def init_linked_worktree(self, root: Path) -> Path:
+        repo = root / "main"
+        worktree = root / "linked"
+        repo.mkdir()
+        self.init_repo(repo, False)
+        self.call(
+            ["git", "worktree", "add", "-b", "linked", str(worktree)], cwd=repo
+        )
+        return worktree
+
+    def test_linked_worktree_with_active_changes(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            worktree = self.init_linked_worktree(root)
+            (worktree / "file.txt").write_text("modified\n")
+
+            result = subprocess.run(
+                [UPDATE_CHECKOUT_PATH, "--source-root", str(root), "status"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+
+            self.assertIn("  - [linked] 1 active change", result.stdout)
+            self.assertNotIn("  - [main]", result.stdout)
+
+    def test_status_ignores_invalid_git_file(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            clean_repo = root / "clean"
+            clean_repo.mkdir()
+            self.init_repo(clean_repo, False)
+            not_a_repo = root / "not-a-repo"
+            not_a_repo.mkdir()
+            (not_a_repo / ".git").write_text("gitdir: missing\n")
+
+            result = subprocess.run(
+                [UPDATE_CHECKOUT_PATH, "--source-root", str(root), "status"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+
+            self.assertIn("No repositories have active changes.", result.stdout)
+
     def test_repositories_without_active_changes(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
