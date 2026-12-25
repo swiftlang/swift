@@ -41,7 +41,7 @@ using llvm::BCVBR;
 const unsigned char MODULE_DEPENDENCY_CACHE_FORMAT_SIGNATURE[] = {'I', 'M', 'D','C'};
 const unsigned MODULE_DEPENDENCY_CACHE_FORMAT_VERSION_MAJOR = 10;
 /// Increment this on every change.
-const unsigned MODULE_DEPENDENCY_CACHE_FORMAT_VERSION_MINOR = 9;
+const unsigned MODULE_DEPENDENCY_CACHE_FORMAT_VERSION_MINOR = 11;
 
 /// Various identifiers in this format will rely on having their strings mapped
 /// using this ID.
@@ -247,6 +247,8 @@ using SwiftInterfaceModuleDetailsLayout =
     BCRecordLayout<SWIFT_INTERFACE_MODULE_DETAILS_NODE, // ID
                    FileIDField,                         // outputFilePath
                    FileIDField,                         // swiftInterfaceFile
+                   FileIDField,                         // moduleDocPath
+                   FileIDField,                         // moduleSourceInfoPath
                    FileIDArrayIDField,        // compiledModuleCandidates
                    FlagIDArrayIDField,        // buildCommandLine
                    ContextHashIDField,        // contextHash
@@ -260,7 +262,9 @@ using SwiftInterfaceModuleDetailsLayout =
                    IdentifierIDField,         // CASFileSystemRootID
                    IdentifierIDField,         // bridgingHeaderIncludeTree
                    IdentifierIDField,         // moduleCacheKey
-                   IdentifierIDField          // UserModuleVersion
+                   IdentifierIDField,         // UserModuleVersion
+                   IdentifierIDField,         // moduleDocCacheKey
+                   IdentifierIDField          // moduleSourceInfoCacheKey
                    >;
 
 using SwiftSourceModuleDetailsLayout =
@@ -294,7 +298,9 @@ using SwiftBinaryModuleDetailsLayout =
                    IsResilientField,                 // isResilient
                    IsStrictMemorySafetyField,        // isStrictMemorySafety
                    IdentifierIDField,                // moduleCacheKey
-                   IdentifierIDField                 // UserModuleVersion
+                   IdentifierIDField,                // UserModuleVersion
+                   IdentifierIDField,                // moduleDocCacheKey
+                   IdentifierIDField                 // moduleSourceInfoCacheKey
                    >;
 
 using ClangModuleDetailsLayout =
