@@ -29,6 +29,7 @@ The protocol is documented in the following format:
 | [Indexing](#indexing) | source.request.indexsource  |
 | [Protocol Version](#protocol-version) | source.request.protocol_version |
 | [Compiler Version](#compiler-version) | source.request.compiler_version |
+| [Extract Comment](#extract-comment) | source.request.editor.extract.comment |
 
 
 # Requests
@@ -831,6 +832,44 @@ var-type-info ::=
 
 ```
 $ sourcekitd-test -req=collect-var-type /path/to/file.swift -- /path/to/file.swift
+```
+
+## Extract Comment
+
+This request extracts normalized plain text from a Swift comment or documentation comment string, stripping comment delimiters (such as `//`, `///`, `/*`, `/**`, and `*/`) and common leading indentation. If the input text does not contain a comment, the response contains an empty string.
+
+### Request
+
+```
+{
+    <key.request>:    (UID)    <source.request.editor.extract.comment>,
+    <key.sourcetext>: (string) // The raw comment source text to extract.
+}
+```
+
+### Response
+
+```
+{
+    <key.sourcetext>: (string) // The extracted plain text of the comment, or an empty string if no comment was found.
+}
+```
+
+### Testing
+
+```
+$ sourcekitd-test -req=extract-comment -pass-as-sourcetext /path/to/file.swift
+```
+
+or
+
+```
+$ sourcekitd-repl
+Welcome to SourceKit.  Type ':help' for assistance.
+(SourceKit) {
+    key.request: source.request.editor.extract.comment,
+    key.sourcetext: "/// Line 1\n/// Line 2\n"
+}
 ```
 
 # UIDs
