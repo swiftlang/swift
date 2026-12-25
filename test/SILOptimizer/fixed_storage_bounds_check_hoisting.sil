@@ -512,3 +512,88 @@ bb3:
   %t = tuple ()
   return %t : $()
 }
+
+sil [_semantics "fixed_storage.check_index"] @checkIndex_other : $@convention(method) (Int, @guaranteed Span<Int>) -> ()
+
+// CHECK-LABEL: sil [ossa] @test_no_hoist_udiv_across_cond_fail :
+// CHECK: [[CHECK:%[0-9]+]] = function_ref @checkIndex
+// CHECK: apply [[CHECK]]
+// CHECK: cond_fail
+// CHECK: builtin "udiv_Int64"
+// CHECK: apply [[CHECK]]
+// CHECK-LABEL: } // end sil function 'test_no_hoist_udiv_across_cond_fail'
+sil [ossa] @test_no_hoist_udiv_across_cond_fail : $@convention(thin) (@guaranteed Span<Int>, Builtin.Int64, Builtin.Int64) -> () {
+bb0(%0 : @guaranteed $Span<Int>, %1 : $Builtin.Int64, %2 : $Builtin.Int64):
+  %zero = integer_literal $Builtin.Int64, 0
+  %idx0 = struct $Int (%zero)
+  %check_fn = function_ref @checkIndex : $@convention(method) (Int, @guaranteed Span<Int>) -> ()
+  %c1 = apply %check_fn(%idx0, %0) : $@convention(method) (Int, @guaranteed Span<Int>) -> ()
+  %is_zero = builtin "cmp_eq_Int64"(%2, %zero) : $Builtin.Int1
+  cond_fail %is_zero, "Division by zero"
+  %q = builtin "udiv_Int64"(%1, %2) : $Builtin.Int64
+  %idx1 = struct $Int (%q)
+  %c2 = apply %check_fn(%idx1, %0) : $@convention(method) (Int, @guaranteed Span<Int>) -> ()
+  %t = tuple ()
+  return %t : $()
+}
+
+// CHECK-LABEL: sil [ossa] @test_no_hoist_copy_value_ossa :
+// CHECK: [[CHECK:%[0-9]+]] = function_ref @checkIndex
+// CHECK: apply [[CHECK]]
+// CHECK: copy_value
+// CHECK: apply [[CHECK]]
+// CHECK-LABEL: } // end sil function 'test_no_hoist_copy_value_ossa'
+sil [ossa] @test_no_hoist_copy_value_ossa : $@convention(thin) (@guaranteed Span<Int>, @owned NonTrivialWrapper) -> () {
+bb0(%0 : @guaranteed $Span<Int>, %1 : @owned $NonTrivialWrapper):
+  %zero = integer_literal $Builtin.Int64, 0
+  %idx0 = struct $Int (%zero)
+  %check_fn = function_ref @checkIndex : $@convention(method) (Int, @guaranteed Span<Int>) -> ()
+  %c1 = apply %check_fn(%idx0, %0) : $@convention(method) (Int, @guaranteed Span<Int>) -> ()
+  %copy = copy_value %1
+  %b = begin_borrow %copy
+  %idx1 = struct_extract %b, #NonTrivialWrapper.i
+  end_borrow %b
+  %c2 = apply %check_fn(%idx1, %0) : $@convention(method) (Int, @guaranteed Span<Int>) -> ()
+  destroy_value %copy
+  destroy_value %1
+  %t = tuple ()
+  return %t : $()
+}
+
+// CHECK-LABEL: sil [ossa] @test_undef_index :
+// CHECK: [[CHECK:%[0-9]+]] = function_ref @checkIndex
+// CHECK: apply [[CHECK]]
+// CHECK: apply [[CHECK]]
+// CHECK-LABEL: } // end sil function 'test_undef_index'
+sil [ossa] @test_undef_index : $@convention(thin) (@guaranteed Span<Int>) -> () {
+bb0(%0 : @guaranteed $Span<Int>):
+  %zero = integer_literal $Builtin.Int64, 0
+  %idx0 = struct $Int (%zero)
+  %check_fn = function_ref @checkIndex : $@convention(method) (Int, @guaranteed Span<Int>) -> ()
+  %c1 = apply %check_fn(%idx0, %0) : $@convention(method) (Int, @guaranteed Span<Int>) -> ()
+  %use_fn = function_ref @use : $@convention(thin) (Int) -> ()
+  %u = apply %use_fn(%idx0) : $@convention(thin) (Int) -> ()
+  %c2 = apply %check_fn(undef, %0) : $@convention(method) (Int, @guaranteed Span<Int>) -> ()
+  %t = tuple ()
+  return %t : $()
+}
+
+// CHECK-LABEL: sil [ossa] @test_different_check_callee :
+// CHECK: [[C1:%[0-9]+]] = function_ref @checkIndex
+// CHECK: apply [[C1]]
+// CHECK: [[C2:%[0-9]+]] = function_ref @checkIndex_other
+// CHECK: apply [[C2]]
+// CHECK-LABEL: } // end sil function 'test_different_check_callee'
+sil [ossa] @test_different_check_callee : $@convention(thin) (@guaranteed Span<Int>) -> () {
+bb0(%0 : @guaranteed $Span<Int>):
+  %zero = integer_literal $Builtin.Int64, 0
+  %idx0 = struct $Int (%zero)
+  %c1_fn = function_ref @checkIndex : $@convention(method) (Int, @guaranteed Span<Int>) -> ()
+  %c1 = apply %c1_fn(%idx0, %0) : $@convention(method) (Int, @guaranteed Span<Int>) -> ()
+  %use_fn = function_ref @use : $@convention(thin) (Int) -> ()
+  %u = apply %use_fn(%idx0) : $@convention(thin) (Int) -> ()
+  %c2_fn = function_ref @checkIndex_other : $@convention(method) (Int, @guaranteed Span<Int>) -> ()
+  %c2 = apply %c2_fn(%idx0, %0) : $@convention(method) (Int, @guaranteed Span<Int>) -> ()
+  %t = tuple ()
+  return %t : $()
+}

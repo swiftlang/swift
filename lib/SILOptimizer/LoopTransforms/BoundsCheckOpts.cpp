@@ -1316,6 +1316,16 @@ bool BoundsCheckOpts::hoistFixedStorageBoundsChecksInBlock(SILBasicBlock &block)
     for (unsigned i = 1, e = checks.size(); i < e; ++i) {
       auto check = checks[i];
 
+      // Only reuse checks[0]'s callee when both calls invoke the exact same
+      // function with the same substitutions.
+      if (!isa<FunctionRefInst>(checks[0]->getCallee()) ||
+          !isa<FunctionRefInst>(check->getCallee()) ||
+          check->getReferencedFunctionOrNull() !=
+              checks[0]->getReferencedFunctionOrNull() ||
+          check->getSubstitutionMap() != checks[0]->getSubstitutionMap()) {
+        continue;
+      }
+
       auto indexValue = check.getIndex();
       auto clonedValue =
           cloneFixedStorageIndex(indexValue, *checks[0]);
@@ -2017,6 +2027,62 @@ static void mapResults(SILInstruction *cloned, SILInstruction *original,
   }
 }
 
+/// Returns true if \p inst can be cloned earlier within the same basic block
+/// to compute a fixed-storage bounds check index without reordering memory
+/// reads, exposing UB from guarded operations, or leaking OSSA values.
+static bool canCloneFixedStorageIndexInst(SILInstruction *inst,
+                                          bool hasOwnership) {
+  if (!inst->isTriviallyDuplicatable() || !inst->isPure()) {
+    return false;
+  }
+
+  // Calls and unchecked enum projections can be UB if hoisted past a guard or
+  // duplicate work even when marked readnone.
+  if (FullApplySite::isa(inst) || isa<UncheckedEnumDataInst>(inst)) {
+    return false;
+  }
+
+  // These builtins are modeled as readnone, but have UB on bad inputs (e.g.
+  // divide by zero, Int.min / -1, violated assumptions) and must not move
+  // above an intervening guard.
+  if (auto *bi = dyn_cast<BuiltinInst>(inst)) {
+    switch (bi->getBuiltinInfo().ID) {
+    case BuiltinValueKind::SDiv:
+    case BuiltinValueKind::ExactSDiv:
+    case BuiltinValueKind::UDiv:
+    case BuiltinValueKind::ExactUDiv:
+    case BuiltinValueKind::SRem:
+    case BuiltinValueKind::URem:
+    case BuiltinValueKind::GenericSDiv:
+    case BuiltinValueKind::GenericExactSDiv:
+    case BuiltinValueKind::GenericUDiv:
+    case BuiltinValueKind::GenericExactUDiv:
+    case BuiltinValueKind::GenericSRem:
+    case BuiltinValueKind::GenericURem:
+    case BuiltinValueKind::AssumeNonNegative:
+    case BuiltinValueKind::AssumeAlignment:
+      return false;
+    default:
+      break;
+    }
+  }
+
+  if (hasOwnership) {
+    for (auto &operand : inst->getAllOperands()) {
+      if (operand.isLifetimeEnding()) {
+        return false;
+      }
+    }
+    for (auto result : inst->getResults()) {
+      if (result->getOwnershipKind() == OwnershipKind::Owned) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
 std::optional<SILValue>
 BoundsCheckOpts::cloneFixedStorageIndex(SILValue indexValue,
                                         SILInstruction *insertPos) {
@@ -2024,38 +2090,21 @@ BoundsCheckOpts::cloneFixedStorageIndex(SILValue indexValue,
   llvm::DenseMap<ValueBase *, SILValue> valueMap;
   ValueSet visited(getFunction());
 
-
   std::function<bool(SILValue)> collectOperands = [&](SILValue value) -> bool {
     if (!visited.insert(value)) {
       return true;
     }
     auto *inst = value->getDefiningInstruction();
 
-    // In ossa, bailout when we have an instruction with lifetime ending
-    // operands to avoid creating a possible over-consume.
-    if (inst && getFunction()->hasOwnership()) {
-      for (auto &operand : inst->getAllOperands()) {
-        if (operand.isLifetimeEnding()) {
-          return false;
-        }
-      }
-    }
-
-    // If the value appears to be before the insertion point, cloning is not
-    // necessary, because we can just reuse the value. Note that if the value is
-    // in a different block it must come before the insertion point because the
-    // value dominates insertion point.
-    if (isa<SILArgument>(value) ||
-        inst->getParent() != insertPos->getParent() ||
+    // If the value is not defined by an instruction in this block or already
+    // precedes the insertion point, cloning is not necessary.
+    if (!inst || inst->getParent() != insertPos->getParent() ||
         inst->strictlyDominatesInBlock(insertPos)) {
       mapValue(value, value, valueMap);
       return true;
     }
 
-    // Don't clone instructions that have memory side-effects: the clone is
-    // placed before `insertPos` and memory may be written before the original
-    // instruction.
-    if (!inst->isTriviallyDuplicatable() || inst->mayReadOrWriteMemory()) {
+    if (!canCloneFixedStorageIndexInst(inst, getFunction()->hasOwnership())) {
       return false;
     }
 
