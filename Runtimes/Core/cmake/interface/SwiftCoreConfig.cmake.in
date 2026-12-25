@@ -1,6 +1,8 @@
 @PACKAGE_INIT@
 include("${CMAKE_CURRENT_LIST_DIR}/SwiftCoreTargets.cmake")
 
+set(SwiftCore_EMBEDDED @SwiftCore_EMBEDDED@)
+
 set(SwiftCore_ENABLE_LIBRARY_EVOLUTION @SwiftCore_ENABLE_LIBRARY_EVOLUTION@)
 
 set(SwiftCore_ENABLE_VECTOR_TYPES @SwiftCore_ENABLE_VECTOR_TYPES@)
