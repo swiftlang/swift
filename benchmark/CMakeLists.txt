@@ -235,6 +235,7 @@ set(SWIFT_BENCH_MODULES
     single-source/Concurrency/SplitContinuation
     single-source/Concurrency/TaskCancellation
     single-source/Concurrency/TaskDeadlines
+    single-source/Concurrency/TaskGroupCompletion
     single-source/WithUnsafeCurrentTask
     single-source/WordCount
     single-source/XorLoop
