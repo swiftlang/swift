@@ -2028,13 +2028,15 @@ namespace {
 
         // Because we are only pulling out the result type from the contextual
         // type, we avoid prematurely converting any inferrable types by setting
-        // forConstraint=false. Later on in inferClosureType we call
-        // replaceInferableTypesWithTypeVars before returning to ensure we don't
-        // introduce any placeholders into the constraint system.
+        // forConstraint=false, and open them here instead. Use the result
+        // locator so that failures in the opened types, e.g. unsatisfied
+        // requirements of an unbound generic type, can be attributed to the
+        // closure result rather than to the closure itself.
         if (auto contextualType =
                 CS.getContextualType(closure, /*forConstraint=*/false)) {
           if (auto fnType = contextualType->getAs<FunctionType>())
-            return fnType->getResult();
+            return CS.replaceInferableTypesWithTypeVars(fnType->getResult(),
+                                                        resultLocator);
         }
 
         // If no return type was specified, create a fresh type
