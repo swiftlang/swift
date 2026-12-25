@@ -118,16 +118,15 @@ class DiscardingTaskGroup;
 /************************** QUEUE IMPL ***************************************/
 /*****************************************************************************/
 
-// A FIFO queue of the (at most one, for a discarding task group; many, for
-// an accumulating task group) tasks that have completed and are ready to be
-// consumed. Rather than allocating a separate queue node per item, task-
-// backed items are threaded through an intrusive linked list stored in the
+// A FIFO queue of the tasks of an accumulating task group that have completed
+// and are ready to be consumed. Rather than allocating a separate queue node
+// per item, items are threaded through an intrusive linked list stored in the
 // task itself (AsyncTask::GroupChildFragment's NextReadyTask), since a
 // task-group child task is only ever offered to (and thus only ever
-// enqueued into the ready queue of) its own group, and only once. A
-// discarding task group may additionally hold a single task-less raw error
-// (thrown directly by the group's body); that has no backing task to link
-// through, so it's stored directly in this queue as a scalar instead.
+// enqueued into the ready queue of) its own group, and only once.
+//
+// A discarding task group does not use this queue; it only ever keeps a
+// single error around, see `DiscardingTaskGroup::storedError`.
 //
 // T is always ReadyQueueItem; this remains a template only so its body,
 // which is defined ahead of ReadyQueueItem/ReadyStatus (nested inside
@@ -137,10 +136,6 @@ template<typename T>
 class NaiveTaskGroupQueue {
   AsyncTask *head = nullptr;
   AsyncTask *tail = nullptr;
-
-  /// Storage for a discarding task group's at-most-one raw (task-less)
-  /// error, using 0 (matching ReadyStatus::Empty) as the "none" sentinel.
-  uintptr_t rawErrorStorage = 0;
 
 public:
   NaiveTaskGroupQueue() = default;
@@ -152,20 +147,13 @@ public:
   NaiveTaskGroupQueue(NaiveTaskGroupQueue<T> &&other) {
     head = other.head;
     tail = other.tail;
-    rawErrorStorage = other.rawErrorStorage;
     other.head = nullptr;
     other.tail = nullptr;
-    other.rawErrorStorage = 0;
   }
 
   ~NaiveTaskGroupQueue() {}
 
   bool dequeue(T &output) {
-    if (rawErrorStorage != 0) {
-      output = T{rawErrorStorage};
-      rawErrorStorage = 0;
-      return true;
-    }
     if (!head) {
       return false;
     }
@@ -181,21 +169,10 @@ public:
   }
 
   bool isEmpty() const {
-    return head == nullptr && rawErrorStorage == 0;
+    return head == nullptr;
   }
 
   void enqueue(const T item) {
-    if (item.isRawError()) {
-      assert(isEmpty() &&
-             "task group ready queue may only ever hold a single raw "
-             "error, with nothing else enqueued alongside it");
-      rawErrorStorage = item.storage;
-      return;
-    }
-
-    assert(rawErrorStorage == 0 &&
-           "cannot enqueue a task-based ready item while a raw error is "
-           "pending");
     AsyncTask *task = item.getTask();
     auto *fragment = task->groupChildFragment();
     fragment->setNextReadyTask(nullptr);
@@ -224,19 +201,10 @@ public:
     /// The storage is not accessible.
     Empty = 0b00,
 
-    /// A raw SwiftError is stored in the item's storage, rather than a Task with an Error inside.
-    ///
-    /// Only used by DiscardingTaskGroup.
-    RawError = 0b01,
-
     /// The future has completed with result (of type \c resultType).
-    ///
-    /// Only used by AccumulatingTaskGroup.
     Success = 0b10,
 
     /// The future has completed by throwing an error (an \c Error existential).
-    ///
-    /// Only used by AccumulatingTaskGroup.
     Error = 0b11,
   };
 
@@ -325,14 +293,7 @@ public:
     }
 
     AsyncTask *getTask() const {
-      assert(getStatus() != ReadyStatus::RawError && "storage did contain raw error pointer, not task!");
       return reinterpret_cast<AsyncTask *>(storage & ~statusMask);
-    }
-
-    SwiftError *getRawError(DiscardingTaskGroup *group) const {
-      assert(group && "only a discarding task group uses raw errors in the ready queue");
-      assert(getStatus() == ReadyStatus::RawError && "storage did not contain raw error pointer!");
-      return reinterpret_cast<SwiftError *>(storage & ~statusMask);
     }
 
     static ReadyQueueItem get(ReadyStatus status, AsyncTask *task) {
@@ -341,20 +302,10 @@ public:
           reinterpret_cast<uintptr_t>(task) | static_cast<uintptr_t>(status)};
     }
 
-    static ReadyQueueItem getRawError(DiscardingTaskGroup *group, SwiftError *error) {
-      assert(group && "only a discarding task group uses raw errors in the ready queue");
-      return ReadyQueueItem{
-          reinterpret_cast<uintptr_t>(error) | static_cast<uintptr_t>(ReadyStatus::RawError)};
-    }
-
     // The following are used by NaiveTaskGroupQueue, which is defined above
     // this type (and thus cannot name ReadyStatus/ReadyQueueItem directly),
     // to store/restore items via the intrusive AsyncTask linked list without
     // needing to spell out those types there.
-
-    bool isRawError() const {
-      return getStatus() == ReadyStatus::RawError;
-    }
 
     bool hadErrorResult() const {
       return getStatus() == ReadyStatus::Error;
@@ -523,9 +474,7 @@ public:
   PreparedWaitingTask prepareWaitingTaskWithTask(AsyncTask *waitingTask,
                          AsyncTask *completedTask,
                          TaskGroupStatus &assumed,
-                         bool hadErrorResult,
-                         bool alreadyDecremented = false,
-                         bool taskWasRetained = false);
+                         bool hadErrorResult);
 
   // NOTE: In today's implementation we MUST hold the group lock when claiming a task.
   AsyncTask *claimWaitingTask();
@@ -1001,10 +950,28 @@ public:
 class DiscardingTaskGroup: public TaskGroupBase {
   friend class ::swift::AsyncTask;
 
+  /// The error the group's `waitAll` will throw, if any.
+  ///
+  /// A discarding group only ever needs a single error: the first error
+  /// thrown by a child task, unless the group's body throws, in which case
+  /// the body's error always wins (see SWIFT_TASK_GROUP_BODY_THROWN_ERROR_WINS).
+  ///
+  /// The slot owns a +1 retain of the stored error. Storing the error itself,
+  /// rather than the failed child task, lets failed children be detached and
+  /// destroyed as soon as they complete, like successful ones.
+  ///
+  /// Child tasks store into the slot without taking the group lock, using a
+  /// compare-and-swap from null, so concurrently failing children agree on
+  /// the first error. The slot is only emptied by whoever resumes the waiting
+  /// task: the owning task in `waitAll`, or the child completing the last
+  /// pending task while the owner is suspended.
+  std::atomic<SwiftError *> storedError;
+
 public:
 
   explicit DiscardingTaskGroup(ResultTypeInfo T)
-    : TaskGroupBase(T, TaskGroupStatus::initial().status) {}
+    : TaskGroupBase(T, TaskGroupStatus::initial().status),
+      storedError(nullptr) {}
 
   virtual void destroy() override;
 
@@ -1055,12 +1022,32 @@ public:
   /// and the waitingTask eventually be woken up by a completion.
   PollResult poll(AsyncTask *waitingTask);
 
+  /// Store the error of a failed child task, unless an error is already
+  /// stored, in which case the first stored error wins.
+  ///
+  /// Must be called while the child task is still pending in the group.
+  void offerChildError(SwiftError *error);
+
+  /// Store the error thrown by the group's body, replacing (and releasing)
+  /// any error previously stored by a child task. The body error always wins.
+  ///
+  /// Must be called by the owning task, holding the group lock.
+  void offerBodyError(SwiftError *error);
+
+  /// Take the stored error out of the group, if any.
+  ///
+  /// The caller receives the +1 retain owned by the slot and must release it.
+  /// Only the task resuming the waiting task may call this.
+  SwiftError *takeStoredError();
+
 private:
-  /// Resume waiting task with specified error
-  PreparedWaitingTask prepareWaitingTaskWithError(AsyncTask* waitingTask,
-                                  SwiftError *error,
-                                  TaskGroupStatus &assumed,
-                                  bool alreadyDecremented);
+  /// Resume the waiting task with the given error (if not null), or with a
+  /// successful (empty) completion otherwise.
+  ///
+  /// Must be called while holding the TaskGroup lock, after the last pending
+  /// task was completed and the waiting task was claimed.
+  PreparedWaitingTask prepareWaitingTaskWithError(AsyncTask *waitingTask,
+                                                  SwiftError *error);
 };
 
 } // end anonymous namespace
@@ -1301,6 +1288,10 @@ void DiscardingTaskGroup::destroy() {
   // all tasks inside the group must have been awaited on already.
   // This is done in Swift's withTaskGroup function explicitly.
 
+  // Any stored error was taken out of the group by waitAll
+  assert(storedError.load(std::memory_order_relaxed) == nullptr &&
+         "Discarding task group still has a stored error!");
+
   // destroy the group's storage
   this->~DiscardingTaskGroup();
 }
@@ -1372,15 +1363,6 @@ static void _enqueueCompletedTask(NaiveTaskGroupQueue<ReadyQueueItem> *readyQueu
   readyQueue->enqueue(readyItem);
 }
 
-#if SWIFT_CONCURRENCY_TASK_TO_THREAD_MODEL
-static void _enqueueRawError(DiscardingTaskGroup *group,
-                             NaiveTaskGroupQueue<ReadyQueueItem> *readyQueue,
-                             SwiftError *error) {
-  auto readyItem = ReadyQueueItem::getRawError(group, error);
-  readyQueue->enqueue(readyItem);
-}
-#endif
-
 // TaskGroup is locked upon entry and exit
 void AccumulatingTaskGroup::enqueueCompletedTask(AsyncTask *completedTask, bool hadErrorResult) {
   // Retain the task while it is in the queue; it must remain alive until
@@ -1390,32 +1372,11 @@ void AccumulatingTaskGroup::enqueueCompletedTask(AsyncTask *completedTask, bool 
   _enqueueCompletedTask(&readyQueue, completedTask, hadErrorResult);
 }
 
-// TaskGroup is locked upon entry and exit
 void DiscardingTaskGroup::enqueueCompletedTask(AsyncTask *completedTask, bool hadErrorResult) {
-  if (!readyQueue.isEmpty()) {
-    SWIFT_TASK_GROUP_DEBUG_LOG(this, "discard task, we already have an error stored, completedTask:%p",
-                               completedTask);
-  }
-
-  if (hadErrorResult) {
-    // we only store the FIRST error in discardResults mode
-    SWIFT_TASK_GROUP_DEBUG_LOG(this, "store first error, completedTask:%p", completedTask);
-    // continue handling as usual, which will perform the enqueue
-  } else {
-    SWIFT_TASK_GROUP_DEBUG_LOG(this, "discard successful result, %p", completedTask);
-    // DO NOT RETAIN THE TASK.
-    // We know it is Void, so we don't need to store the result;
-    // By releasing tasks eagerly we're able to keep "infinite" task groups,
-    // running, that never consume their values. Even more-so,
-    return;
-  }
-
-  // Retain the task while it is in the queue; it must remain alive until
-  // it is found by poll.  This retain will be balanced by the release in waitAll.
-  assert(hadErrorResult); // a discarding group may only store an errored task.
-  swift_retain(completedTask);
-
-  _enqueueCompletedTask(&readyQueue, completedTask, hadErrorResult);
+  // A discarding group never keeps completed tasks around, it only stores the
+  // first error, see offerChildError.
+  swift_Concurrency_fatalError(
+      0, "discarding task group must not enqueue completed tasks");
 }
 
 void TaskGroup::offer(AsyncTask *completedTask, AsyncContext *context) {
@@ -1494,6 +1455,46 @@ void AccumulatingTaskGroup::offer(AsyncTask *completedTask, AsyncContext *contex
   }
 }
 
+void DiscardingTaskGroup::offerChildError(SwiftError *error) {
+  assert(error);
+  // Only the first error is kept, so avoid the retain/release traffic if an
+  // error was already stored, e.g. while all siblings are failing in response
+  // to the cancellation caused by the first failure.
+  if (storedError.load(std::memory_order_relaxed))
+    return;
+
+  swift_errorRetain(error);
+  SwiftError *expected = nullptr;
+  if (!storedError.compare_exchange_strong(expected, error,
+                                           /*success*/ std::memory_order_release,
+                                           /*failure*/ std::memory_order_relaxed)) {
+    // Another child, or the group's body, stored its error first.
+    swift_errorRelease(error);
+  }
+}
+
+void DiscardingTaskGroup::offerBodyError(SwiftError *error) {
+  assert(error);
+  swift_errorRetain(error);
+  // The body thrown error always "wins" over an error stored by a child task,
+  // so we must discard any error a child had stored before we got here.
+  //
+  // This is not merely an optimization: throwing out of the body cancels the
+  // group, which routinely wakes up a child that then fails as well. Whether
+  // that child's error gets stored before or after we get here is a race, and
+  // the body error must win either way. Any child failing after this point
+  // finds the slot occupied and discards its error.
+  if (auto previous = storedError.exchange(error, std::memory_order_acq_rel)) {
+    SWIFT_TASK_GROUP_DEBUG_LOG(this, "bodyError wins, discard stored error:%p",
+                               previous);
+    swift_errorRelease(previous);
+  }
+}
+
+SwiftError *DiscardingTaskGroup::takeStoredError() {
+  return storedError.exchange(nullptr, std::memory_order_acquire);
+}
+
 void DiscardingTaskGroup::offer(AsyncTask *completedTask, AsyncContext *context) {
   assert(completedTask);
   assert(completedTask->isFuture());
@@ -1501,195 +1502,75 @@ void DiscardingTaskGroup::offer(AsyncTask *completedTask, AsyncContext *context)
   assert(completedTask->hasGroupChildFragment());
   assert(completedTask->groupChildFragment()->getGroup() == asAbstract(this));
 
-  lock();
-
-  // Since we don't maintain ready counts in a discarding group, only load the status.
-  TaskGroupStatus assumed = statusLoadAcquire();
-
   auto asyncContextPrefix = reinterpret_cast<FutureAsyncContextPrefix *>(
       reinterpret_cast<char *>(context) - sizeof(FutureAsyncContextPrefix));
-  bool hadErrorResult = false;
-  auto errorObject = asyncContextPrefix->errorResult;
-  if (errorObject) {
-    // instead, we need to enqueue this result:
-    hadErrorResult = true;
-  }
+  SwiftError *error = asyncContextPrefix->errorResult;
 
-  SWIFT_TASK_GROUP_DEBUG_LOG(this, "offer, completedTask:%p, error:%d, status:%s",
-                             completedTask, hadErrorResult, assumed.to_string(this).c_str());
+  SWIFT_TASK_GROUP_DEBUG_LOG(this, "offer, completedTask:%p, error:%p, status:%s",
+                             completedTask, error, statusString().c_str());
 
-  // Immediately decrement the pending count.
-  // We can do this, since in this mode there is no ready count to keep track of,
-  // and we immediately discard the result.
-  auto afterComplete = statusCompletePendingAssumeRelease();
-  const bool alreadyDecrementedStatus = true;
-  SWIFT_TASK_GROUP_DEBUG_LOG(this, "offer, complete, status afterComplete:%s", afterComplete.to_string(this).c_str());
+  // Until we complete the pending task below, the group cannot become empty,
+  // and thus the owning task cannot return from waitAll and destroy the group.
+  // So everything which does not need to coordinate with the waiting task is
+  // done first, without holding the group lock.
+  if (error) {
+    // We only keep the first error (or the body's error) around; storing the
+    // error itself rather than retaining the failed task allows us to detach
+    // and destroy the failed task right away.
+    offerChildError(error);
 
-  // Errors need special treatment
-  if (hadErrorResult) {
     // Discarding results mode immediately treats a child failure as group cancellation.
     // "All for one, one for all!" - any task failing must cause the group and all sibling tasks to be cancelled,
     // such that the discarding group can exit as soon as possible.
     auto parent = completedTask->childFragment()->getParent();
     cancelAll(parent, /*unspecified=*/0);
-
-    if (afterComplete.hasWaitingTask() && afterComplete.pendingTasks(this) == 0) {
-      // We grab the waiting task while holding the group lock, because this
-      // allows a single task to get the waiting task and attempt to complete it.
-      // As another offer gets to run, it will have either a different waiting task, or no waiting task at all.
-      auto waitingTask = claimWaitingTask();
-
-      // This is the last pending task, and we must resume the waiting task.
-      // - if there already was a previous error stored, we resume using it,
-      // - otherwise, we resume using this current (failed) completedTask
-      ReadyQueueItem readyErrorItem;
-      if (readyQueue.dequeue(readyErrorItem)) {
-        // Always detach the completed task, we're instead going to use the stored value from the readyQueue
-        _swift_taskGroup_detachChild(asAbstract(this), completedTask);
-
-        switch (readyErrorItem.getStatus()) {
-        case ReadyStatus::RawError: {
-          SWIFT_TASK_GROUP_DEBUG_LOG(
-              this, "offer, complete, resume waitingTask:%p, with raw error:%p",
-              waitingTask, readyErrorItem.getRawError(this));
-          auto prepared = prepareWaitingTaskWithError(
-              /*complete=*/waitingTask,
-              /*with=*/readyErrorItem.getRawError(this), assumed,
-              alreadyDecrementedStatus);
-          // we must unlock before running the waiting task,
-          // in order to avoid the potential for the resumed task
-          // to cause a group destroy, in which case the unlock might
-          // attempt memory in an invalid state.
-          unlock();
-          return runWaitingTask(prepared);
-        }
-        case ReadyStatus::Error: {
-          // The completed task failed, but we already stored a different failed
-          // task. Thus we discard this error and complete with the previously
-          // stored.
-          SWIFT_TASK_GROUP_DEBUG_LOG(
-              this,
-              "offer, complete waitingTask:%p, discard error completedTask:%p, "
-              "resume with errorItem.task:%p",
-              waitingTask, completedTask, readyErrorItem.getTask());
-          auto prepared = prepareWaitingTaskWithTask(
-              /*complete*/ waitingTask,
-              /*with=*/readyErrorItem.getTask(), assumed,
-              /*hadErrorResult=*/true, alreadyDecrementedStatus,
-              /*taskWasRetained=*/true);
-          // we must unlock before running the waiting task,
-          // in order to avoid the potential for the resumed task
-          // to cause a group destroy, in which case the unlock might
-          // attempt memory in an invalid state.
-          unlock();
-          return runWaitingTask(prepared);
-        }
-        default: {
-          swift_Concurrency_fatalError(
-              0, "only errors can be stored by a discarding task group, yet it "
-                 "wasn't an error! 1");
-        }
-        }
-      } else {
-        // The following MUST be done in the following order: detach, unlock, resume waitingTask.
-        // because we do not want to allow another task to run and have the potential to lock or even destroy
-        // the group before we've given up the lock.
-        _swift_taskGroup_detachChild(asAbstract(this), completedTask);
-        // There was no prior failed task stored, so we should resume the waitingTask with this (failed) completedTask
-        auto prepared = prepareWaitingTaskWithTask(/*complete=*/waitingTask, /*with=*/completedTask,
-                                 assumed, hadErrorResult, alreadyDecrementedStatus);
-        // we must unlock before running the waiting task,
-        // in order to avoid the potential for the resumed task
-        // to cause a group destroy, in which case the unlock might
-        // attempt memory in an invalid state.
-        unlock();
-        return runWaitingTask(prepared);
-      }
-    } else if (readyQueue.isEmpty()) {
-      // There was no waiting task, or other tasks are still pending, so we cannot
-      // it is the first error we encountered, thus we need to store it for future throwing
-      SWIFT_TASK_GROUP_DEBUG_LOG(this, "offer, enqueue child task:%p", completedTask);
-      enqueueCompletedTask(completedTask, hadErrorResult);
-      return unlock();
-    } else {
-      SWIFT_TASK_GROUP_DEBUG_LOG(this, "offer, complete, discard child task:%p", completedTask);
-      _swift_taskGroup_detachChild(asAbstract(this), completedTask);
-      return unlock();
-    }
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wunreachable-code"
-    // This _should_ be statically unreachable, but we leave it in as a
-    // safeguard in case the control flow above changes.
-    swift_unreachable("expected to early return from when handling offer of last task in group");
-#pragma clang diagnostic pop
   }
 
-  assert(!hadErrorResult && "only successfully completed tasks can reach here");
-  if (afterComplete.hasWaitingTask() && afterComplete.pendingTasks(this) == 0) {
-    // We grab the waiting task while holding the group lock, because this
-    // allows a single task to get the waiting task and attempt to complete it.
-    // As another offer gets to run, it will have either a different waiting task, or no waiting task at all.
-    auto waitingTask = claimWaitingTask();
-    SWIFT_TASK_GROUP_DEBUG_LOG(this,
-                               "offer, last pending task completed successfully, resume waitingTask:%p with completedTask:%p",
-                               waitingTask, completedTask);
+  // A discarding group never hands out the result of a child task, so the
+  // completed task can always be detached immediately.
+  _swift_taskGroup_detachChild(asAbstract(this), completedTask);
 
-    /// If there was an error previously stored, we must resume the waitingTask using that error.
-    ReadyQueueItem readyErrorItem;
-    if (readyQueue.dequeue(readyErrorItem)) {
-      // Always detach the completed task, we're instead going to use the stored value from the readyQueue
-      _swift_taskGroup_detachChild(asAbstract(this), completedTask);
+  lock();
 
-      switch (readyErrorItem.getStatus()) {
-      case ReadyStatus::RawError: {
-        auto task = prepareWaitingTaskWithError(
-            /*complete=*/waitingTask, /*with=*/readyErrorItem.getRawError(this),
-            assumed, alreadyDecrementedStatus);
-        // we must unlock before running the waiting task,
-        // in order to avoid the potential for the resumed task
-        // to cause a group destroy, in which case the unlock might
-        // attempt memory in an invalid state.
-        unlock();
-        return runWaitingTask(task);
-      }
-      case ReadyStatus::Error: {
-        auto preparedWaitingTask = prepareWaitingTaskWithTask(
-            /*complete=*/waitingTask,
-            /*with=*/readyErrorItem.getTask(), assumed,
-            /*hadErrorResult=*/true, alreadyDecrementedStatus,
-            /*taskWasRetained=*/true);
-        // we must unlock before running the waiting task,
-        // in order to avoid the potential for the resumed task
-        // to cause a group destroy, in which case the unlock might
-        // attempt memory in an invalid state.
-        unlock();
-        return runWaitingTask(preparedWaitingTask);
-      }
-      default: {
-        swift_Concurrency_fatalError(
-            0, "only errors can be stored by a discarding task group, yet it "
-               "wasn't an error! 2");
-      }
-      }
-    } else {
-      // This is the last task, we have a waiting task and there was no error stored previously;
-      // We must resume the waiting task with a success, so let us return here.
-      auto prepared = prepareWaitingTaskWithTask(
-          /*complete=*/waitingTask, /*with=*/completedTask,
-          assumed, /*hadErrorResult=*/false, alreadyDecrementedStatus);
-      // we must unlock before running the waiting task,
-      // in order to avoid the potential for the resumed task
-      // to cause a group destroy, in which case the unlock might
-      // attempt memory in an invalid state.
-      unlock();
-      return runWaitingTask(prepared);
-    }
-  } else {
-    // it wasn't the last pending task, and there is no-one to resume;
-    // Since this is a successful result, and we're a discarding task group -- always just ignore this task.
-    _swift_taskGroup_detachChild(asAbstract(this), completedTask);
+  // Since there is no ready count to keep track of in this mode, the
+  // completion of a task is just a decrement of the pending count.
+  auto afterComplete = statusCompletePendingAssumeRelease();
+  SWIFT_TASK_GROUP_DEBUG_LOG(this, "offer, complete, status afterComplete:%s",
+                             afterComplete.to_string(this).c_str());
+
+  if (!afterComplete.hasWaitingTask() || afterComplete.pendingTasks(this) != 0) {
+    // Either other tasks are still pending, or nobody is waiting yet, in which
+    // case waitAll will observe the empty group (and the stored error, if any)
+    // as it gets to run.
     return unlock();
   }
+
+  // This was the last pending task, and the owning task is waiting for it.
+  //
+  // We grab the waiting task while holding the group lock, because this
+  // allows a single task to get the waiting task and attempt to complete it.
+  auto waitingTask = claimWaitingTask();
+
+#if SWIFT_CONCURRENCY_TASK_TO_THREAD_MODEL
+  // In the task-to-thread model, child tasks are always actually run
+  // synchronously on the parent task's thread, as a subroutine of waitAll.
+  // waitAll re-evaluates the group once we return to it, and will find the
+  // stored error (if any) itself.
+  (void)waitingTask;
+  return unlock();
+#else
+  // All other tasks have completed, and each stored its error (if any) before
+  // completing, so the stored error is final now; the waiting task is
+  // suspended, and so we are the only one who may take it.
+  SwiftError *storedError = takeStoredError();
+  auto prepared = prepareWaitingTaskWithError(waitingTask, storedError);
+
+  // We must unlock before running the waiting task, in order to avoid the
+  // potential for the resumed task to cause a group destroy, in which case
+  // the unlock might attempt memory in an invalid state.
+  unlock();
+  runWaitingTask(prepared);
+#endif
 }
 
 /// Must be called while holding the TaskGroup lock.
@@ -1697,14 +1578,11 @@ TaskGroupBase::PreparedWaitingTask TaskGroupBase::prepareWaitingTaskWithTask(
     AsyncTask *waitingTask,
     AsyncTask *completedTask,
     TaskGroupStatus &assumed,
-    bool hadErrorResult,
-    bool alreadyDecremented,
-    bool taskWasRetained) {
+    bool hadErrorResult) {
   SWIFT_TASK_GROUP_DEBUG_LOG(this,
                              "resume, waitingTask = %p, completedTask = %p, "
-                             "alreadyDecremented:%d, error:%d",
-                             waitingTask, completedTask, alreadyDecremented,
-                             hadErrorResult);
+                             "error:%d",
+                             waitingTask, completedTask, hadErrorResult);
   assert(waitingTask && "waitingTask must not be null when attempting to resume it");
   assert(assumed.hasWaitingTask());
 #if SWIFT_CONCURRENCY_TASK_TO_THREAD_MODEL
@@ -1724,8 +1602,7 @@ TaskGroupBase::PreparedWaitingTask TaskGroupBase::prepareWaitingTaskWithTask(
         enqueueCompletedTask(completedTask, hadErrorResult);
         return {nullptr};
 #else /* SWIFT_CONCURRENCY_TASK_TO_THREAD_MODEL */
-        if (!alreadyDecremented)
-          statusCompletePendingReadyWaiting(assumed);
+        statusCompletePendingReadyWaiting(assumed);
 
         // Populate the waiting task with value from completedTask.
         auto result = PollResult::get(completedTask, hadErrorResult);
@@ -1747,11 +1624,6 @@ TaskGroupBase::PreparedWaitingTask TaskGroupBase::prepareWaitingTaskWithTask(
         // locks) because we know that the child task is completed and
         // we can't be holding its locks ourselves.
         _swift_taskGroup_detachChild(asAbstract(this), completedTask);
-        if (isDiscardingResults() && hadErrorResult && taskWasRetained) {
-          // We only used the task to keep the error in the future fragment around
-          // so now that we emitted the error and detached the task, we are free to release the task immediately.
-          swift_release(completedTask);
-        }
 
         _swift_tsan_acquire(static_cast<Job *>(waitingTask));
         return {waitingTask};
@@ -1761,45 +1633,26 @@ TaskGroupBase::PreparedWaitingTask TaskGroupBase::prepareWaitingTaskWithTask(
 /// Must be called while holding the TaskGroup lock.
 TaskGroupBase::PreparedWaitingTask
 DiscardingTaskGroup::prepareWaitingTaskWithError(AsyncTask *waitingTask,
-                                                 SwiftError *error,
-                                                 TaskGroupStatus &assumed,
-                                                 bool alreadyDecremented) {
+                                                 SwiftError *error) {
   assert(waitingTask && "cannot resume 'null' waiting task!");
   SWIFT_TASK_GROUP_DEBUG_LOG(this,
                              "resume waiting task = %p, with error = %p",
                              waitingTask, error);
-  assert(assumed.hasWaitingTask());
-
-#if SWIFT_CONCURRENCY_TASK_TO_THREAD_MODEL
-  // In the task-to-thread model, child tasks are always actually
-  // run synchronously on the parent task's thread.  For task groups
-  // specifically, this means that poll() will pick a child task
-  // that was added to the group and run it to completion as a
-  // subroutine.  Therefore, when we enter offer(), we know that
-  // the parent task is waiting and we can just return to it.
-
-  // The task-to-thread logic in poll() currently expects the child
-  // task to enqueue itself instead of just filling in the result in
-  // the waiting task.  This is a little wasteful; there's no reason
-  // we can't just have the parent task set itself up as a waiter.
-  // But since it's what we're doing, we basically take the same
-  // path as we would if there wasn't a waiter.
-  _enqueueRawError(this, &readyQueue, error);
-  return {nullptr};
-#else /* SWIFT_CONCURRENCY_TASK_TO_THREAD_MODEL */
-  if (!alreadyDecremented)
-    statusCompletePendingReadyWaiting(assumed);
-
-  // Run the task.
-  auto result = PollResult::getError(error);
 
   auto waitingContext = static_cast<TaskFutureWaitAsyncContext *>(
       waitingTask->ResumeContext);
 
-  fillGroupNextResult(waitingContext, result);
+  if (error) {
+    // Filling the result retains the error, so balance the retain owned by
+    // the stored error slot which we took the error out of.
+    fillGroupNextErrorResult(waitingContext, error);
+    swift_errorRelease(error);
+  } else {
+    fillGroupNextResult(waitingContext, PollResult::getEmpty(successType));
+  }
+
   _swift_tsan_acquire(static_cast<Job *>(waitingTask));
   return {waitingTask};
-#endif /* SWIFT_CONCURRENCY_TASK_TO_THREAD_MODEL */
 }
 
 SWIFT_CC(swiftasync)
@@ -1968,10 +1821,7 @@ reevaluate_if_taskgroup_has_results:;
     bool taskDequeued = readyQueue.dequeue(item);
     assert(taskDequeued); (void) taskDequeued;
 
-    auto futureFragment =
-        item.getStatus() == ReadyStatus::RawError ?
-        nullptr :
-        item.getTask()->futureFragment();
+    auto futureFragment = item.getTask()->futureFragment();
 
     // Store the task in the result, so after we're done processing it may
     // be swift_release'd; we kept it alive while it was in the readyQueue by
@@ -2011,9 +1861,6 @@ reevaluate_if_taskgroup_has_results:;
         result.successType = this->successType;
         unlock();
         return result;
-
-      case ReadyStatus::RawError:
-        swift_Concurrency_fatalError(0, "accumulating task group should never use raw-errors!");
     }
     swift_Concurrency_fatalError(0, "must return result when status compare-and-swap was successful");
   }
@@ -2128,18 +1975,14 @@ void TaskGroupBase::waitAll(SwiftError* bodyError, AsyncTask *waitingTask,
   if (assumed.isEmpty(this)) {
     /// A discarding task group may be empty already, but have stored an error that must be thrown
     /// out of waitAll - providing the "the first error gets thrown" semantics of the group.
-    /// The readyQueue is allowed to have exactly one error element in this case.
+    ///
+    /// We own the +1 retain of the stored error once we took it out of the group.
+    SwiftError *storedError = nullptr;
     if (isDiscardingResults()) {
       // ---- 1.1) A discarding group needs to check if there is a stored error to throw
-      auto discardingGroup = asDiscardingImpl(this);
-      ReadyQueueItem firstErrorItem;
-      if (readyQueue.dequeue(firstErrorItem)) {
-        if (firstErrorItem.getStatus() == ReadyStatus::Error) {
-          result = PollResult::get(firstErrorItem.getTask(), /*hadErrorResult=*/true);
-        } else if (firstErrorItem.getStatus() == ReadyStatus::RawError) {
-          result.storage = reinterpret_cast<OpaqueValue*>(firstErrorItem.getRawError(discardingGroup));
-          result.status = PollStatus::Error;
-        }
+      storedError = asDiscardingImpl(this)->takeStoredError();
+      if (storedError) {
+        result = PollResult::getError(storedError);
       } // else, we're definitely Empty
     } // else (in an accumulating group), a waitAll can bail out early Empty
 
@@ -2157,13 +2000,12 @@ void TaskGroupBase::waitAll(SwiftError* bodyError, AsyncTask *waitingTask,
 #else // so, not SWIFT_TASK_GROUP_BODY_THROWN_ERROR_WINS
     fillGroupNextResult(context, polled);
 #endif // SWIFT_TASK_GROUP_BODY_THROWN_ERROR_WINS
-    if (auto completedTask = result.retainedTask) {
-      // Remove the child from the task group's running tasks list.
-      _swift_taskGroup_detachChild(asAbstract(this), completedTask);
+    assert(!result.retainedTask &&
+           "waitAll never completes with a retained child task");
 
-      // Balance the retain done by enqueueCompletedTask.
-      swift_release(completedTask);
-    }
+    // Filling the result retained the error, if it was used.
+    if (storedError)
+      swift_errorRelease(storedError);
 
     // We MUST release the lock before we resume the waiting task, because the resumption
     // will allow it to destroy the task group, in which case the unlock()
@@ -2178,48 +2020,7 @@ void TaskGroupBase::waitAll(SwiftError* bodyError, AsyncTask *waitingTask,
 
   // ---- 2.1) Discarding task group must store the bodyError before we park
   if (bodyError && isDiscardingResults()) {
-    auto discardingGroup = asDiscardingImpl(this);
-
-    // The body thrown error always "wins" over an error stored by a child task,
-    // so we must discard any error a child had stored before we got here.
-    //
-    // This is not merely an optimization: throwing out of the body cancels the
-    // group, which routinely wakes up a child that then fails as well. Whether
-    // that child's error lands in the readyQueue before or after we get here is
-    // a race, and the body error must win either way.
-    ReadyQueueItem storedErrorItem;
-    while (readyQueue.dequeue(storedErrorItem)) {
-      switch (storedErrorItem.getStatus()) {
-      case ReadyStatus::Error: {
-        // We only kept the failed child task around in order to keep its error
-        // alive; since the body error wins we can detach and release it right
-        // away, balancing the retain performed when it was enqueued.
-        auto storedErrorTask = storedErrorItem.getTask();
-        SWIFT_TASK_GROUP_DEBUG_LOG(this,
-                                   "waitAll, bodyError wins, discard stored "
-                                   "error of child task:%p",
-                                   storedErrorTask);
-        _swift_taskGroup_detachChild(asAbstract(this), storedErrorTask);
-        swift_release(storedErrorTask);
-        break;
-      }
-      case ReadyStatus::RawError:
-        // The only raw error a discarding group ever stores is a body error,
-        // i.e. this very error, which we are about to store again. We do not
-        // own it -- it is kept alive by the task running the group body.
-        assert(storedErrorItem.getRawError(discardingGroup) == bodyError &&
-               "discarding group stored a raw error other than the body error");
-        break;
-      default:
-        swift_Concurrency_fatalError(
-            0, "only errors can be stored by a discarding task group, yet it "
-               "wasn't an error!");
-      }
-    }
-
-    auto readyItem = ReadyQueueItem::getRawError(discardingGroup, bodyError);
-    SWIFT_TASK_GROUP_DEBUG_LOG(this, "enqueue %#" PRIxPTR, readyItem.storage);
-    readyQueue.enqueue(readyItem);
+    asDiscardingImpl(this)->offerBodyError(bodyError);
   }
 
   auto waitHead = waitQueue.load(std::memory_order_acquire);
