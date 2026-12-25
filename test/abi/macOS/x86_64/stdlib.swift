@@ -1389,3 +1389,11 @@ Added: _$ss4CellVMa
 Added: _$ss4CellVMn
 Added: _$ss11MutableCellVMa
 Added: _$ss11MutableCellVMn
+
+// Relaxed floating-point operators
+Added: _$sSF3ameoiyyxz_xtFZTj
+Added: _$sSF3ameoiyyxz_xtFZTq
+Added: _$sSF3apeoiyyxz_xtFZTj
+Added: _$sSF3apeoiyyxz_xtFZTq
+Added: _$sSF3aseoiyyxz_xtFZTj
+Added: _$sSF3aseoiyyxz_xtFZTq

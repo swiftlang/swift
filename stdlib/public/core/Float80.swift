@@ -563,6 +563,110 @@ extension Float80: BinaryFloatingPoint {
   public mutating func addProduct(_ lhs: Float80, _ rhs: Float80) {
     _value = Builtin.int_fma_FPIEEE80(lhs._value, rhs._value, _value)
   }
+  
+#if hasFeature(BuiltinRelaxedFP)
+  /// Adds `b` to `a`, with relaxed floating-point semantics.
+  ///
+  /// Relaxed floating-point semantics permits the compiler to apply algebraic
+  /// transformations that apply to the real numbers, but which may perturb the
+  /// precise rounding of floating-point results. The compiler is allowed to
+  /// assume that operations are associative and that the sign of zero does not
+  /// have semantic meaning.
+  ///
+  /// - Parameters:
+  ///   - a: A numeric value.
+  ///   - b: The value to add to `a`.
+  @export(implementation) @_transparent
+  public static func &+=(a: inout Float80, b: Float80) {
+    a._value = Builtin.fadd_relaxed_FPIEEE80(a._value, b._value)
+  }
+  
+  /// Subtracts `b` from `a`, with relaxed floating-point semantics.
+  ///
+  /// Relaxed floating-point semantics permits the compiler to apply algebraic
+  /// transformations that apply to the real numbers, but which may perturb the
+  /// precise rounding of floating-point results. The compiler is allowed to
+  /// assume that operations are associative and that the sign of zero does not
+  /// have semantic meaning.
+  ///
+  /// - Parameters:
+  ///   - a: A numeric value.
+  ///   - b: The value to subtract from `a`.
+  @export(implementation) @_transparent
+  public static func &-=(a: inout Float80, b: Float80) {
+    a._value = Builtin.fsub_relaxed_FPIEEE80(a._value, b._value)
+  }
+  
+  /// Multiplies `a` by `b`, with relaxed floating-point semantics.
+  ///
+  /// Relaxed floating-point semantics permits the compiler to apply algebraic
+  /// transformations that apply to the real numbers, but which may perturb the
+  /// precise rounding of floating-point results. The compiler is allowed to
+  /// assume that operations are associative and that the sign of zero does not
+  /// have semantic meaning.
+  ///
+  /// - Parameters:
+  ///   - a: A numeric value.
+  ///   - b: The value to multiply into `a`.
+  @export(implementation) @_transparent
+  public static func &*=(a: inout Float80, b: Float80) {
+    a._value = Builtin.fmul_relaxed_FPIEEE80(a._value, b._value)
+  }
+  
+  // Need to have an explicit implementation of these; we cannot just depend
+  // on the default implementations provided by FloatingPoint because they
+  // have 6.6 availability and we want these to be unconditionally available.
+  
+  /// The sum of `a` and `b` evaluated with relaxed floating-point semantics.
+  ///
+  /// Relaxed floating-point semantics permits the compiler to apply algebraic
+  /// transformations that apply to the real numbers, but which may perturb the
+  /// precise rounding of floating-point results. The compiler is allowed to
+  /// assume that operations are associative and that the sign of zero does not
+  /// have semantic meaning.
+  ///
+  /// - Parameters:
+  ///   - a: The first addend.
+  ///   - b: The second addend.
+  @export(implementation) @_transparent
+  public static func &+(a: Float80, b: Float80) -> Float80 {
+    Float80(Builtin.fadd_relaxed_FPIEEE80(a._value, b._value))
+  }
+  
+  /// The difference of `a` and `b` evaluated with relaxed floating-point
+  /// semantics.
+  ///
+  /// Relaxed floating-point semantics permits the compiler to apply algebraic
+  /// transformations that apply to the real numbers, but which may perturb the
+  /// precise rounding of floating-point results. The compiler is allowed to
+  /// assume that operations are associative and that the sign of zero does not
+  /// have semantic meaning.
+  ///
+  /// - Parameters:
+  ///   - a: The minuend.
+  ///   - b: The subtrahend.
+  @export(implementation) @_transparent
+  public static func &-(a: Float80, b: Float80) -> Float80 {
+    Float80(Builtin.fsub_relaxed_FPIEEE80(a._value, b._value))
+  }
+  
+  /// The product of `a` and `b` evaluated with relaxed floating-point
+  /// semantics.
+  ///
+  /// Relaxed floating-point semantics permits the compiler to apply algebraic
+  /// transformations that apply to the real numbers, but which may perturb the
+  /// precise rounding of floating-point results. The compiler is allowed to
+  /// assume that operations are associative and that the sign of zero does not
+  /// have semantic meaning.
+  ///
+  /// - Parameters:
+  ///   - a: The first multiplicand.
+  ///   - b: The second multiplicand.
+  @export(implementation) @_transparent
+  public static func &*(a: Float80, b: Float80) -> Float80 {
+    Float80(Builtin.fmul_relaxed_FPIEEE80(a._value, b._value))
+  }
+#endif
 
   @_transparent
   public func isEqual(to other: Float80) -> Bool {
