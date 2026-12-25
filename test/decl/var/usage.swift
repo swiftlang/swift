@@ -584,3 +584,10 @@ final class A {
 
  func f() {}
 }
+
+// An 'is' check that requires unwrapping is rewritten as an EnumIsCaseExpr,
+// which needs parentheses before a postfix expression can be appended.
+func unusedBindingOfIsCheck(_ x: Any?) {
+  if let d = x is Int {} // expected-warning {{initializer for conditional binding has non-optional type 'Bool'}}
+  // expected-warning@-1 {{value 'd' was defined but never used; consider replacing with boolean test}} {{6-14=(}} {{15-15=) != nil}}
+}

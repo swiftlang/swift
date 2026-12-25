@@ -699,6 +699,7 @@ bool Expr::canAppendPostfixExpression(bool appendingPostfixOperator) const {
   case ExprKind::SuperRef:
   case ExprKind::OtherConstructorDeclRef:
   case ExprKind::DotSyntaxBaseIgnored:
+  case ExprKind::TypeValue:
     return true;
 
   case ExprKind::Type:
@@ -815,7 +816,6 @@ bool Expr::canAppendPostfixExpression(bool appendingPostfixOperator) const {
   case ExprKind::DifferentiableFunctionExtractOriginal:
   case ExprKind::LinearFunctionExtractOriginal:
   case ExprKind::LinearToDifferentiableFunction:
-  case ExprKind::EnumIsCase:
   case ExprKind::ConditionalBridgeFromObjC:
   case ExprKind::BridgeFromObjC:
   case ExprKind::BridgeToObjC:
@@ -823,7 +823,6 @@ bool Expr::canAppendPostfixExpression(bool appendingPostfixOperator) const {
   case ExprKind::Unreachable:
   case ExprKind::ActorIsolationErasure:
   case ExprKind::UnsafeCast:
-  case ExprKind::TypeValue:
     // Implicit conversion nodes have no syntax of their own; defer to the
     // subexpression.
     return cast<ImplicitConversionExpr>(this)->getSubExpr()
@@ -832,6 +831,7 @@ bool Expr::canAppendPostfixExpression(bool appendingPostfixOperator) const {
   case ExprKind::ForcedCheckedCast:
   case ExprKind::ConditionalCheckedCast:
   case ExprKind::Is:
+  case ExprKind::EnumIsCase:
   case ExprKind::Coerce:
     return false;
 
