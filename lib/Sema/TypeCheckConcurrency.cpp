@@ -702,6 +702,40 @@ findReference(Expr *expr) {
   return std::nullopt;
 }
 
+/// Find the declaration called by the given application.
+///
+/// In addition to the cases handled by \c ApplyExpr::getCalledValue, this
+/// looks through optional chaining and force unwrapping of a dynamic member
+/// reference, such as a call to an `@objc` optional protocol requirement
+/// (`p.foo?()`) or an `AnyObject` method (`obj.foo!()`).
+static ValueDecl *getCalledValueForIsolation(ApplyExpr *apply) {
+  if (auto *decl = apply->getCalledValue(/*skipFunctionConversions=*/true))
+    return decl;
+
+  Expr *fn = apply->getFn();
+  while (true) {
+    fn = fn->getValueProvidingExpr();
+
+    if (auto *bindOpt = dyn_cast<BindOptionalExpr>(fn)) {
+      fn = bindOpt->getSubExpr();
+    } else if (auto *force = dyn_cast<ForceValueExpr>(fn)) {
+      fn = force->getSubExpr();
+    } else if (auto *optEval = dyn_cast<OptionalEvaluationExpr>(fn)) {
+      fn = optEval->getSubExpr();
+    } else if (auto *inject = dyn_cast<InjectIntoOptionalExpr>(fn)) {
+      fn = inject->getSubExpr();
+    } else if (auto *openExist = dyn_cast<OpenExistentialExpr>(fn)) {
+      fn = openExist->getSubExpr();
+    } else if (auto *fnConv = dyn_cast<FunctionConversionExpr>(fn)) {
+      fn = fnConv->getSubExpr();
+    } else if (auto *dynamicMemberRef = dyn_cast<DynamicMemberRefExpr>(fn)) {
+      return dynamicMemberRef->getMember().getDecl();
+    } else {
+      return nullptr;
+    }
+  }
+}
+
 /// Return true if the callee of an ApplyExpr is async
 ///
 /// Note that this must be called after the implicitlyAsync flag has been set,
@@ -4135,7 +4169,7 @@ namespace {
       std::optional<ActorIsolation> unsatisfiedIsolation;
       bool mayExitToNonisolated = true;
       Expr *argForIsolatedParam = nullptr;
-      auto calleeDecl = apply->getCalledValue(/*skipFunctionConversions=*/true);
+      auto calleeDecl = getCalledValueForIsolation(apply);
 
       if (calleeDecl &&
           calleeDecl->getAttrs().hasAttribute<UnsafeInheritExecutorAttr>())
