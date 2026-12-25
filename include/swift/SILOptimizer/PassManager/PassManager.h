@@ -19,6 +19,7 @@
 #include "swift/SILOptimizer/PassManager/PassPipeline.h"
 #include "swift/SILOptimizer/PassManager/Passes.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/Chrono.h"
@@ -234,6 +235,12 @@ class SILPassManager {
   /// pass manager is destroyed.
   DeserializationNotificationHandler *deserializationNotificationHandler;
 
+  /// Whether to record deserialized functions.
+  bool isRecordingDeserializedFunctions = false;
+
+  /// Functions whose bodies were deserialized during the running pass.
+  llvm::SmallSetVector<SILFunction *, 8> deserializedFunctions;
+
   std::chrono::nanoseconds totalPassRuntime = std::chrono::nanoseconds(0);
 
   /// State of the running closure group block; null outside one.
@@ -308,6 +315,25 @@ public:
     for (auto AP : Analyses) {
       AP->notifyAddedOrModifiedFunction(F);
     }
+  }
+
+  /// Called when the body of \p F was deserialized.
+  void notifyDeserializedFunctionBody(SILFunction *F) {
+    if (isRecordingDeserializedFunctions)
+      deserializedFunctions.insert(F);
+  }
+
+  /// Removes and returns a function whose body was deserialized during the
+  /// running pass, or NULL if there is none. The pass must opt in.
+  SILFunction *popDeserializedFunction() {
+    ASSERT(isRecordingDeserializedFunctions &&
+           "pass doesn't record deserialized functions");
+    while (!deserializedFunctions.empty()) {
+      SILFunction *F = deserializedFunctions.pop_back_val();
+      if (!F->isZombie())
+        return F;
+    }
+    return nullptr;
   }
 
   /// Broadcast the invalidation of the function to all analysis.

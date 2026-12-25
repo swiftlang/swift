@@ -351,6 +351,10 @@ void BridgedPassContext::deserializeAllCallees(BridgedFunction function, bool de
                                                              SILModule::LinkingMode::LinkNormal);
 }
 
+OptionalBridgedFunction BridgedPassContext::popDeserializedFunction() const {
+  return {invocation->getPassManager()->popDeserializedFunction()};
+}
+
 bool BridgedPassContext::specializeClassMethodInst(BridgedInstruction cm) const {
   return ::specializeClassMethodInst(cm.getAs<ClassMethodInst>());
 }

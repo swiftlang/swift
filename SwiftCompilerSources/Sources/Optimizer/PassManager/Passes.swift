@@ -34,8 +34,15 @@ struct ModulePass {
   let name: String
   let runFunction: (ModulePassContext) -> ()
 
-  init(name: String, _ runFunction: @escaping (ModulePassContext) -> ()) {
+  /// Whether the functions whose bodies get deserialized while the pass runs
+  /// are recorded, so that the pass can get them from
+  /// `ModulePassContext.popDeserializedFunction`.
+  let recordsDeserializedFunctions: Bool
+
+  init(name: String, recordsDeserializedFunctions: Bool = false,
+       _ runFunction: @escaping (ModulePassContext) -> ()) {
     self.name = name
+    self.recordsDeserializedFunctions = recordsDeserializedFunctions
     self.runFunction = runFunction
   }
 
