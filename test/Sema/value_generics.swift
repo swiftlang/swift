@@ -255,3 +255,12 @@ func valueOnlyExpansion<each U>(_: ValueOnly<repeat each U>) {}
 
 func inlineArrayExpansion<each U>(_: InlineArray<repeat each U, Int>) {}
 // expected-error@-1 {{pack expansion 'repeat each U' can only appear in a function parameter list, tuple element, or generic argument of a variadic type}}
+
+// A reference to a value generic parameter can have a postfix expression
+// appended to it when offering fix-its.
+struct ValueAsCondition<let N: Int> {
+  func test() {
+    if N {} // expected-error {{type 'Int' cannot be used as a boolean; test for '!= 0' instead}} {{8-8=(}} {{9-9= != 0)}}
+    guard !N else { return } // expected-error {{type 'Int' cannot be used as a boolean; test for '== 0' instead}} {{11-12=}} {{12-12=(}} {{13-13= == 0)}}
+  }
+}
