@@ -656,7 +656,7 @@ function(_compile_swift_files
     list(APPEND swift_flags "-Xfrontend" "-disable-standard-substitutions-in-reflection-mangling")
   endif()
 
-  if(NOT SWIFT_STDLIB_ENABLE_OBJC_INTEROP)
+  if(NOT "${sdk}" IN_LIST SWIFT_DARWIN_PLATFORMS OR NOT SWIFT_STDLIB_ENABLE_OBJC_INTEROP)
     list(APPEND swift_flags "-Xfrontend" "-disable-objc-interop")
   endif()
 

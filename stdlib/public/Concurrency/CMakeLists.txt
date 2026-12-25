@@ -26,36 +26,12 @@ endif()
 
 set(swift_concurrency_incorporate_object_libraries_so swiftThreading)
 
-if("${SWIFT_CONCURRENCY_GLOBAL_EXECUTOR}" STREQUAL "dispatch")
-  if(NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin")
-    set(swift_concurrency_dispatch_include_directories
-      ${SWIFT_PATH_TO_LIBDISPATCH_SOURCE})
-    if(TARGET dispatch)
-      get_target_property(dispatch_include_directories
-        dispatch INTERFACE_INCLUDE_DIRECTORIES)
-      if(dispatch_include_directories)
-        list(APPEND swift_concurrency_dispatch_include_directories
-          ${dispatch_include_directories})
-      endif()
-    endif()
-    list(REMOVE_DUPLICATES swift_concurrency_dispatch_include_directories)
-    foreach(directory ${swift_concurrency_dispatch_include_directories})
-      list(APPEND SWIFT_RUNTIME_CONCURRENCY_C_FLAGS
-        "-I${directory}")
-    endforeach()
-
-    # FIXME: we can't rely on libdispatch having been built for the
-    # target at this point in the process.  Currently, we're relying
-    # on soft-linking.
-    list(APPEND swift_concurrency_link_libraries
-      dispatch)
-  endif()
-elseif("${SWIFT_CONCURRENCY_GLOBAL_EXECUTOR}" STREQUAL "singlethreaded" OR
+if("${SWIFT_CONCURRENCY_GLOBAL_EXECUTOR}" STREQUAL "singlethreaded" OR
        "${SWIFT_CONCURRENCY_GLOBAL_EXECUTOR}" STREQUAL "hooked" OR
        "${SWIFT_CONCURRENCY_GLOBAL_EXECUTOR}" STREQUAL "none")
   list(APPEND SWIFT_RUNTIME_CONCURRENCY_C_FLAGS
     "-DSWIFT_CONCURRENCY_ENABLE_DISPATCH=0")
-else()
+elseif(NOT "${SWIFT_CONCURRENCY_GLOBAL_EXECUTOR}" STREQUAL "dispatch")
   message(FATAL_ERROR "Invalid value for SWIFT_CONCURRENCY_GLOBAL_EXECUTOR (\"${SWIFT_CONCURRENCY_GLOBAL_EXECUTOR}\").")
 endif()
 
