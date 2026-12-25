@@ -685,7 +685,7 @@ actor NonIsolatedDeinitExceptionForSwift5 {
   }
 }
 
-@available(SwiftStdlib 6.1, *)
+@available(SwiftStdlib 6.3, *)
 actor IsolatedDeinitExceptionForSwift5 {
   var x: Int = 0
 

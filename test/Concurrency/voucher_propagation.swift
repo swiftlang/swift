@@ -75,7 +75,7 @@ actor Counter {
   func get() -> Int { n }
 }
 
-@available(SwiftStdlib 6.1, *)
+@available(SwiftStdlib 6.3, *)
 actor ActorWithSelfIsolatedDeinit {
   let expectedVoucher: voucher_t?
   let group: DispatchGroup
@@ -102,7 +102,7 @@ actor ActorWithSelfIsolatedDeinit {
   }
 }
 
-@available(SwiftStdlib 6.1, *)
+@available(SwiftStdlib 6.3, *)
 actor ActorWithDeinitIsolatedOnAnother {
   let expectedVoucher: voucher_t?
   let group: DispatchGroup
@@ -122,7 +122,7 @@ actor ActorWithDeinitIsolatedOnAnother {
   }
 }
 
-@available(SwiftStdlib 6.1, *)
+@available(SwiftStdlib 6.3, *)
 class ClassWithIsolatedDeinit {
   let expectedVoucher: voucher_t?
   let group: DispatchGroup
@@ -430,7 +430,7 @@ if #available(SwiftStdlib 5.1, *) {
    }
   }
 
-  if #available(SwiftStdlib 6.1, *) {
+  if #available(SwiftStdlib 6.3, *) {
     tests.test("voucher propagation in isolated deinit [fast path]") {
       withVouchers { v1, v2, v3 in
         let group = DispatchGroup()
