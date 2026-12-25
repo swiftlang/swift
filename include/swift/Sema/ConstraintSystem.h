@@ -827,6 +827,7 @@ public:
   friend class MissingMemberFailure;
   friend struct ClosureIsolatedByPreconcurrency;
   friend class SolverTrail;
+  friend class SolverDisjunction;
 
   /// Expressions that are known to be unevaluated.
   /// Note: this is only used to support ObjCSelectorExpr at the moment.
@@ -4362,6 +4363,13 @@ bool isArgumentOfReferenceEqualityOperator(ConstraintLocator *locator);
 /// Determine whether the given AST node is a reference to a
 /// pattern-matching operator `~=`
 bool isPatternMatchingOperator(ASTNode node);
+
+/// Whether \p type is an l-value type or a type variable that can bind to one.
+bool isOrCanBeLValueType(Type type);
+
+/// The yielded type of \p fnType, as an l-value if it yields `inout` and
+/// \p callExprType is an lvalue.
+Type getSingleYieldCallType(AnyFunctionType *fnType, Type callExprType);
 
 /// Determine whether the given AST node is a reference to a
 /// "standard" comparison operator such as "==", "!=", ">" etc.
