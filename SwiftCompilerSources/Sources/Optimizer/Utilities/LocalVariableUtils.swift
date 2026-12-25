@@ -193,15 +193,16 @@ class LocalVariableAccessInfo: CustomStringConvertible {
     case .load, .dependenceSource, .dependenceDest:
       self._isFullyAssigned = .no
     case .store, .storeBorrow:
-      if let store = localAccess.instruction as? StoringInstruction {
-        self._isFullyAssigned = LocalVariableAccessInfo.isBase(address: store.destination) ? .value : .no
-
-      } else if localAccess.instruction is InjectEnumAddrInst {
+      switch localAccess.instruction {
+      case is InjectEnumAddrInst:
         // inject_enum_addr only sets the tag of a payload that was already initialized via init_enum_data_addr (or
         // has no payload). It does not kill the dependence of the stored payload.
         self._isFullyAssigned = .no
-      } else {
+      case is DestroyValueInst:
         self._isFullyAssigned = .value
+      default:
+        // A store of a projection or a destroy_addr of a field does not kill the whole value.
+        self._isFullyAssigned = LocalVariableAccessInfo.isBase(address: localAccess.operand!.value) ? .value : .no
       }
     case .apply:
       // This logic is consistent with AddressInitializationWalker.appliedAddressUse()
@@ -265,12 +266,21 @@ class LocalVariableAccessInfo: CustomStringConvertible {
 
   // Does this address correspond to the local variable's base address? Any writes to this address will be a full
   // assignment. This should match any instructions that the LocalVariableAccessMap initializer below recognizes as an
-  // allocation.
+  // allocation. LocalVariableAccessWalker only visits addresses derived from the allocation, so any access base of
+  // the allocation's kind is the allocation itself.
   static private func isBase(address: Value) -> Bool {
     // TODO: create an API alternative to 'accessPath' that bails out on the first path component and succeeds on the
     // first begin_access.
     let path = address.accessPath
-    return path.base.isLocal && path.projectionPath.isEmpty
+    guard path.projectionPath.isEmpty else {
+      return false
+    }
+    switch path.base {
+    case .box, .stack, .argument:
+      return true
+    case .global, .class, .tail, .yield, .storeBorrow, .pointer, .borrowMutateAccessor, .index, .unidentified:
+      return false
+    }
   }
 }
 
