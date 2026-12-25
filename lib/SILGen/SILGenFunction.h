@@ -2758,6 +2758,13 @@ public:
                               SILType loweredResultTy,
                               SGFContext ctx = SGFContext());
 
+  /// Expand a materialized tuple into the callee's lowered arguments.
+  void emitExpandedTupleArgument(SILLocation loc, ManagedValue tuple,
+                                 AbstractionPattern origType,
+                                 CanTupleType substType,
+                                 ArrayRef<SILParameterInfo> params,
+                                 SmallVectorImpl<ManagedValue> &args);
+
   /// Convert a value with the abstraction patterns of the substituted
   /// type to a value with the abstraction patterns of the original type.
   ManagedValue emitSubstToOrigValue(SILLocation loc, ManagedValue input,
