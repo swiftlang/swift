@@ -411,8 +411,8 @@ static bool isParamListRepresentableInLanguage(const AbstractFunctionDecl *AFD,
     // implements.
     Type paramType = param->getTypeInContext();
     bool isConst;
-    if (language == ForeignLanguage::Cxx ||
-        (language == ForeignLanguage::C && AFD->isObjCImplementation()))
+    if (language == ForeignLanguage::Cxx || AFD->isObjCImplementation() ||
+        AFD->isObjCMemberImplementation())
       if (Type referent = importer::getCellReferent(paramType, isConst))
         paramType = referent;
 
@@ -4279,33 +4279,72 @@ private:
     return restoreCxxOperatorResult(decl, type);
   }
 
-  /// Whether \p param, at \p index of an implementation of \p req, is a cell.
-  static bool isCellParameter(const ValueDecl *req, const ParamDecl *param,
-                              unsigned index) {
-    const auto *clangFD = dyn_cast_or_null<clang::FunctionDecl>(
-        getCxxInterface(req)->getClangDecl());
-    return clangFD && index < clangFD->getNumParams() &&
-           importer::getCellParameterProjection(
-               param->getInterfaceType(),
-               clangFD->getParamDecl(index)->getType());
+  /// Returns the parameters of the clang declaration of \p req, without the
+  /// Objective-C error or completion handler parameter that \p req drops.
+  static SmallVector<const clang::ParmVarDecl *, 4>
+  getClangParameters(const ValueDecl *req) {
+    SmallVector<const clang::ParmVarDecl *, 4> result;
+    const clang::Decl *clangDecl = getCxxInterface(req)->getClangDecl();
+    if (const auto *clangFD =
+            dyn_cast_or_null<clang::FunctionDecl>(clangDecl)) {
+      result.append(clangFD->param_begin(), clangFD->param_end());
+      return result;
+    }
+    const auto *method = dyn_cast_or_null<clang::ObjCMethodDecl>(clangDecl);
+    const auto *reqAFD = dyn_cast<AbstractFunctionDecl>(req);
+    if (!method || !reqAFD)
+      return result;
+    std::optional<unsigned> errorIndex, completionHandlerIndex;
+    if (auto error = reqAFD->getForeignErrorConvention())
+      if (!error->isErrorParameterReplacedWithVoid())
+        errorIndex = error->getErrorParameterIndex();
+    if (auto async = reqAFD->getForeignAsyncConvention())
+      completionHandlerIndex = async->completionHandlerParamIndex();
+    for (auto [index, param] : llvm::enumerate(method->parameters()))
+      if (index != errorIndex && index != completionHandlerIndex)
+        result.push_back(param);
+    return result;
   }
 
-  /// Returns \p type, the member type of an implementation of \p req, with
-  /// each cell parameter replaced by the imported type of the parameter it
-  /// spells.
-  static Type projectCellParameters(const ValueDecl *req, Type type) {
-    const auto *clangFD = dyn_cast_or_null<clang::FunctionDecl>(
-        getCxxInterface(req)->getClangDecl());
+  /// Like importer::getCellParameterProjection, but an Objective-C
+  /// implementation \p cand takes a cell only for a `__single` pointer.
+  static Type getCellProjection(const ValueDecl *cand, Type type,
+                                const clang::ParmVarDecl *clangParam) {
+    clang::QualType clangType = clangParam->getType();
+    if (clangType->isReferenceType()) {
+      if (isa<clang::ObjCMethodDecl>(clangParam->getDeclContext()))
+        return Type();
+      if (const auto *candAFD = dyn_cast<AbstractFunctionDecl>(cand))
+        if (candAFD->getCDeclKind() == ForeignLanguage::ObjectiveC)
+          return Type();
+    }
+    return importer::getCellParameterProjection(type, clangType);
+  }
+
+  /// Whether \p param, at \p index of \p cand, is a cell.
+  static bool isCellParameter(const ValueDecl *cand,
+                              ArrayRef<const clang::ParmVarDecl *> clangParams,
+                              const ParamDecl *param, unsigned index) {
+    return index < clangParams.size() &&
+           getCellProjection(cand, param->getInterfaceType(),
+                             clangParams[index]);
+  }
+
+  /// Returns \p type, the member type of \p cand, with each cell parameter
+  /// replaced by the imported type of the parameter of \p req it spells.
+  static Type projectCellParameters(const ValueDecl *req, const ValueDecl *cand,
+                                    Type type) {
+    auto clangParams = getClangParameters(req);
     auto *fnTy = type->getAs<FunctionType>();
-    if (!clangFD || !fnTy)
+    if (clangParams.empty() || !fnTy)
       return type;
     SmallVector<AnyFunctionType::Param, 4> params(fnTy->getParams());
     bool changed = false;
     for (auto [index, param] : llvm::enumerate(params)) {
-      if (index >= clangFD->getNumParams())
+      if (index >= clangParams.size())
         break;
-      Type projected = importer::getCellParameterProjection(
-          param.getOldType(), clangFD->getParamDecl(index)->getType());
+      Type projected =
+          getCellProjection(cand, param.getOldType(), clangParams[index]);
       if (!projected)
         continue;
       param = param.withType(projected->getInOutObjectType())
@@ -4422,7 +4461,7 @@ private:
     if (cand->getKind() != req->getKind())
       return MatchOutcome::WrongDeclKind;
 
-    Type candTy = projectCellParameters(req, getMemberType(cand));
+    Type candTy = projectCellParameters(req, cand, getMemberType(cand));
     auto matchTypesOutcome = matchTypes(getMemberType(req), candTy, cand);
     if (matchTypesOutcome == MatchOutcome::WrongType)
       return MatchOutcome::WrongType;
@@ -4441,11 +4480,12 @@ private:
       if (reqAFD->getForeignErrorConvention() !=
           candAFD->getForeignErrorConvention())
         return MatchOutcome::WrongForeignErrorConvention;
+      auto clangParams = getClangParameters(req);
       for (auto [index, params] : llvm::enumerate(llvm::zip(
                *reqAFD->getParameters(), *candAFD->getParameters()))) {
         auto [reqParam, candParam] = params;
         // A cell is passed as a `Ref`, by value.
-        if (isCellParameter(req, candParam, index))
+        if (isCellParameter(cand, clangParams, candParam, index))
           continue;
         // In case the ObjC owership is unowned and the swift is owned, the ObjC
         // thunk will make the necessary adjustment.
@@ -4830,6 +4870,28 @@ private:
     return true;
   }
 
+  /// Reject an `async` implementation with a `Ref` of a cell, whose `__single`
+  /// pointer is valid only until the method returns. Returns true if an error
+  /// was diagnosed.
+  bool diagnoseAsyncCellParameter(ValueDecl *req, ValueDecl *cand) {
+    const auto *candAFD = dyn_cast<AbstractFunctionDecl>(cand);
+    if (!candAFD || !candAFD->hasAsync())
+      return false;
+    // Like \p cand, the async alternative has no completion handler.
+    if (auto *asyncReq = getAsyncAlternative(req))
+      req = asyncReq;
+    auto clangParams = getClangParameters(req);
+    for (auto [index, param] : llvm::enumerate(*candAFD->getParameters())) {
+      if (!isCellParameter(cand, clangParams, param, index))
+        continue;
+      diagnose(param->getStartLoc(), diag::objc_implementation_async_cell, cand,
+               getObjCName(req), param)
+          .highlight(param->getSourceRange());
+      return true;
+    }
+    return false;
+  }
+
   /// Reject a `@c`, `@_cdecl` or `@objc` implementation of a function with
   /// C++ language linkage, which only `@cxx` can implement. Returns true if an
   /// error was diagnosed.
@@ -4919,7 +4981,8 @@ private:
     case MatchOutcome::MatchWithExplicitObjCName:
       // Successful outcomes!
       if (diagnoseInvalidCxxMatch(req, cand) ||
-          diagnoseUnretainedForeignResult(req, cand))
+          diagnoseUnretainedForeignResult(req, cand) ||
+          diagnoseAsyncCellParameter(req, cand))
         return;
       diagnoseCxxOverrideKeyword(req, cand);
       // If this member will require a vtable entry, diagnose that now.

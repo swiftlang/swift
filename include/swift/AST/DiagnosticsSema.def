@@ -2165,6 +2165,12 @@ ERROR(objc_implementation_ownership_mismatch,none,
       "the declaration in the header",
       (ValueDecl *))
 
+ERROR(objc_implementation_async_cell,none,
+      "'async' %kind0 cannot implement Objective-C method %1 because "
+      "parameter %2 is a 'Ref' of a cell; the '__single' pointer is valid only "
+      "until the method returns",
+      (const ValueDecl *, ObjCSelector, const ParamDecl *))
+
 ERROR(objc_implementation_required_attr_mismatch,none,
       "%kind0 should%select{ not|}2 be 'required' to match %kindonly1 declared "
       "by the header",
