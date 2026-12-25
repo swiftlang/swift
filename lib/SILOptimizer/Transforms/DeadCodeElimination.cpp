@@ -243,21 +243,41 @@ void DCE::markOwnedDeadValueLive(SILValue v) {
   }
 }
 
-/// Gets the producing instruction of a cond_fail condition. Currently these
-/// are overflow builtins but may be extended to other instructions in the
-/// future.
+/// Gets the producing instruction of a cond_fail condition. Only matches
+/// trapping *_with_overflow builtins (ShouldReportFlag == 1); explicit checks
+/// such as precondition(!o) on *ReportingOverflow must not be eliminated.
 static BuiltinInst *getProducer(CondFailInst *CFI) {
   // Check for the pattern:
-  //   %1 = builtin "some_operation_with_overflow"
-  //   %2 = tuple_extract %1
+  //   %1 = builtin "*_with_overflow"(..., %true)
+  //   %2 = tuple_extract %1, 1
   //   %3 = cond_fail %2
-  SILValue FailCond = CFI->getOperand();
-  if (auto *TEI = dyn_cast<TupleExtractInst>(FailCond)) {
-    if (auto *BI = dyn_cast<BuiltinInst>(TEI->getOperand())) {
-      return BI;
-    }
+  auto *TEI = dyn_cast<TupleExtractInst>(CFI->getOperand());
+  if (!TEI || TEI->getFieldIndex() != 1) {
+    return nullptr;
   }
-  return nullptr;
+  auto *BI = dyn_cast<BuiltinInst>(TEI->getOperand());
+  if (!BI) {
+    return nullptr;
+  }
+  switch (BI->getBuiltinInfo().ID) {
+  case BuiltinValueKind::SAddOver:
+  case BuiltinValueKind::UAddOver:
+  case BuiltinValueKind::SSubOver:
+  case BuiltinValueKind::USubOver:
+  case BuiltinValueKind::SMulOver:
+  case BuiltinValueKind::UMulOver:
+    break;
+  default:
+    return nullptr;
+  }
+  if (BI->getArguments().size() != 3) {
+    return nullptr;
+  }
+  auto *ShouldReport = dyn_cast<IntegerLiteralInst>(BI->getArguments()[2]);
+  if (!ShouldReport || ShouldReport->getValue() != 1) {
+    return nullptr;
+  }
+  return BI;
 }
 
 void DCE::processBorrow(BorrowedValue borrow) {
