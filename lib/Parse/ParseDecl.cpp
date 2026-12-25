@@ -9483,6 +9483,24 @@ void Parser::ParsedAccessors::classify(Parser &P, AbstractStorageDecl *storage,
 }
 
 
+/// Checks whether a global's initial value is hidden from other files: the
+/// global is private to its file, and it has an explicit type, so the value
+/// can't change the type.
+static bool isInitializerHiddenFromOtherFiles(const DeclAttributes &Attributes,
+                                              Pattern *pattern) {
+  auto *access = Attributes.getAttribute<AccessControlAttr>();
+  if (!access || access->getAccess() > AccessLevel::FilePrivate)
+    return false;
+  auto *typed = dyn_cast<TypedPattern>(pattern);
+  auto *repr = typed ? typed->getTypeRepr() : nullptr;
+  if (!repr)
+    return false;
+  // With '_' or 'some', part of the type still comes from the value.
+  return !repr->hasOpaque() && !repr->findIf([](TypeRepr *repr) {
+    return isa<PlaceholderTypeRepr>(repr);
+  });
+}
+
 /// Parse a 'var', 'let', or 'inout' declaration, doing no token skipping on error.
 ParserResult<PatternBindingDecl>
 Parser::parseDeclVar(ParseDeclOptions Flags,
@@ -9643,7 +9661,16 @@ Parser::parseDeclVar(ParseDeclOptions Flags,
       SourceLoc EqualLoc = consumeToken(tok::equal);
       PBDEntries.back().setEqualLoc(EqualLoc);
 
+      // Like a function body, such a value isn't part of the interface hash.
+      // Script mode is excluded, because there the binding is top-level code.
+      std::optional<llvm::SaveAndRestore<std::optional<StableHasher>>>
+          initHashSkipper;
+      if (BindingContext->isModuleScopeContext() &&
+          isInitializerHiddenFromOtherFiles(Attributes, pattern))
+        initHashSkipper.emplace(CurrentTokenHash, std::nullopt);
+
       ParserResult<Expr> init = parseExpr(diag::expected_init_value);
+      initHashSkipper.reset();
       PBDEntries.back().setOriginalInit(init.getPtrOrNull());
 
       // If this Pattern binding was not supposed to have an initializer, but it
