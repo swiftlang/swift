@@ -231,6 +231,7 @@ import StringWalk
 import SubstringTest
 import Suffix
 import SuperChars
+import TaskGroupCompletion
 import TaskGroups
 import TaskCancellation
 import TaskIDBenchmark
@@ -469,6 +470,7 @@ register(StringWalk.benchmarks)
 register(SubstringTest.benchmarks)
 register(Suffix.benchmarks)
 register(SuperChars.benchmarks)
+register(TaskGroupCompletion.benchmarks)
 register(TaskGroups.benchmarks)
 register(TaskCancellation.benchmarks)
 register(TaskIDBenchmark.benchmarks)
