@@ -367,6 +367,13 @@ void PolymorphicConvention::considerWitnessSelf(CanSILFunctionType fnType) {
   CanType selfTy = fnType->getSelfInstanceType(
       IGM.getSILModule(), IGM.getMaximalTypeExpansionContext());
   auto conformance = fnType->getWitnessMethodConformanceOrInvalid();
+  // selfTy is the lowered type of the self parameter, which may not be a
+  // formal type (e.g. Optional of a function type), so take the formal Self
+  // from the conformance instead. Keep a generic parameter as is: it's already
+  // formal, and class-constrained witnesses rely on Self being a separate
+  // parameter bound by the class.
+  if (!selfTy->isTypeParameter())
+    selfTy = conformance.getType()->getCanonicalType();
 
   // First, bind type metadata for Self.
   Sources.emplace_back(MetadataSource::Kind::SelfMetadata, selfTy);
@@ -629,11 +636,10 @@ void EmitPolymorphicParameters::bindExtraSource(
       assert(metadata && "no Self metadata for witness method");
 
       // Mark this as the cached metatype for Self.
-      auto selfTy = FnType->getSelfInstanceType(
-          IGM.getSILModule(), IGM.getMaximalTypeExpansionContext());
-      CanType argTy = getTypeInContext(selfTy);
+      // source.Type is the formal Self chosen by considerWitnessSelf.
+      CanType argTy = getTypeInContext(source.Type);
       setTypeMetadataName(IGF.IGM, metadata, argTy);
-      auto *CD = selfTy.getClassDecl();
+      auto *CD = argTy.getClassDecl();
       // The self metadata here corresponds to the conforming type.
       // For an inheritable conformance, that may be a subclass of the static
       // type, and so the self metadata will be inexact. Currently, all
@@ -653,9 +659,8 @@ void EmitPolymorphicParameters::bindExtraSource(
       auto conformance = FnType->getWitnessMethodConformanceOrInvalid();
       auto selfProto = conformance.getProtocol();
 
-      auto selfTy = FnType->getSelfInstanceType(
-          IGM.getSILModule(), IGM.getMaximalTypeExpansionContext());
-      CanType argTy = getTypeInContext(selfTy);
+      // As above, source.Type is the formal Self from considerWitnessSelf.
+      CanType argTy = getTypeInContext(source.Type);
 
       setProtocolWitnessTableName(IGF.IGM, selfTable, argTy, selfProto);
       IGF.setUnscopedLocalTypeData(
