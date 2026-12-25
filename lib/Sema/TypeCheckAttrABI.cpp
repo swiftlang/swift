@@ -863,15 +863,6 @@ public:
     auto behaviors = DeclAttribute::getBehaviors(kind);
 
     switch (behaviors & DeclAttribute::InABIAttrMask) {
-    case DeclAttribute::UnreachableInABIAttr:
-      ASSERT(abiAttr->canAppearOnDecl(apiDecl)
-                && "checking @abi on decl that can't have it???");
-      ASSERT(!abiAttr->canAppearOnDecl(apiDecl)
-                 && "unreachable-in-@abi attr on reachable decl???");
-
-      // If the asserts are disabled, fall through to no checking.
-      LLVM_FALLTHROUGH;
-
     case DeclAttribute::UnconstrainedInABIAttr:
       // Warn if the attribute is on the API decl but has no effect there. The
       // decls can still have different attributes, so there's no mismatch.
@@ -879,6 +870,7 @@ public:
         diagnoseUnusedAPIAttr(api, abi, abiDecl);
       return false;
 
+    case DeclAttribute::UnreachableInABIAttr:
     case DeclAttribute::ForbiddenInABIAttr:
       // Diagnose if ABI has attribute.
       if (abi) {
