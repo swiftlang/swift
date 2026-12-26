@@ -489,3 +489,37 @@ do {
   func test(_: AnyObject?) {}
   test(.testProp) // expected-error {{static member 'testProp' cannot be used on protocol metatype '(any AnyObject).Type'}}
 }
+
+// The types of 'weak' and 'unowned' members are compared without the storage.
+@objc protocol FirstDelegate {}
+@objc protocol SecondDelegate {}
+
+class StorageA : NSObject {
+  @objc weak var weakProp: FirstDelegate? // expected-note 2 {{found this candidate}}
+  @objc unowned var unownedProp: A // expected-note {{found this candidate}}
+  @objc unowned(unsafe) var unsafeProp: FirstDelegate? // expected-note {{found this candidate}}
+  @objc weak var classOrProtocolProp: A? // expected-note {{found this candidate}}
+  @objc weak var subclassProp: A?
+
+  init(a: A) { unownedProp = a }
+}
+
+class StorageB : NSObject {
+  @objc weak var weakProp: SecondDelegate? // expected-note 2 {{found this candidate}}
+  @objc unowned var unownedProp: C // expected-note {{found this candidate}}
+  @objc unowned(unsafe) var unsafeProp: SecondDelegate? // expected-note {{found this candidate}}
+  @objc weak var classOrProtocolProp: SecondDelegate? // expected-note {{found this candidate}}
+  @objc weak var subclassProp: B?
+
+  init(c: C) { unownedProp = c }
+}
+
+func testReferenceStorage(_ x: AnyObject, _ y: AnyObject?) {
+  _ = x.weakProp // expected-error {{ambiguous use of 'weakProp'}}
+  _ = y?.weakProp // expected-error {{ambiguous use of 'weakProp'}}
+  _ = x.unownedProp // expected-error {{ambiguous use of 'unownedProp'}}
+  _ = x.unsafeProp // expected-error {{ambiguous use of 'unsafeProp'}}
+  _ = x.classOrProtocolProp // expected-error {{ambiguous use of 'classOrProtocolProp'}}
+  _ = x.subclassProp // Okay, the subclass is more specialized.
+  _ = x.weakProp as FirstDelegate??
+}
