@@ -2341,6 +2341,49 @@ bb0(%0 : $*Builtin.NativeObject):
   return undef : $()
 }
 
+sil @use_in_guaranteed : $@convention(thin) <T> (@in_guaranteed T) -> ()
+
+// Make sure that we treat an indirect guaranteed argument as a guaranteed use of
+// an object which is stored at that address.
+//
+// CHECK-LABEL: sil @indirect_guaranteed_argument : $@convention(thin) (@guaranteed Container) -> () {
+// CHECK: strong_retain
+// CHECK: apply
+// CHECK: strong_release
+// CHECK: } // end sil function 'indirect_guaranteed_argument'
+sil @indirect_guaranteed_argument : $@convention(thin) (@guaranteed Container) -> () {
+bb0(%0 : $Container):
+  %1 = ref_element_addr %0 : $Container, #Container.c
+  %2 = load %1 : $*Cls
+  strong_retain %2 : $Cls
+  %4 = alloc_stack $Cls
+  store %2 to %4 : $*Cls
+  %6 = function_ref @use_in_guaranteed : $@convention(thin) <T> (@in_guaranteed T) -> ()
+  apply %6<Cls>(%4) : $@convention(thin) <T> (@in_guaranteed T) -> ()
+  strong_release %2 : $Cls
+  dealloc_stack %4 : $*Cls
+  %10 = tuple()
+  return %10 : $()
+}
+
+// The memory of a trivial argument cannot contain a reference.
+//
+// CHECK-LABEL: sil @indirect_guaranteed_trivial_argument : $@convention(thin) (@guaranteed Container, @in_guaranteed Builtin.Int32) -> () {
+// CHECK-NOT: strong_retain
+// CHECK-NOT: strong_release
+// CHECK: } // end sil function 'indirect_guaranteed_trivial_argument'
+sil @indirect_guaranteed_trivial_argument : $@convention(thin) (@guaranteed Container, @in_guaranteed Builtin.Int32) -> () {
+bb0(%0 : $Container, %1 : $*Builtin.Int32):
+  %2 = ref_element_addr %0 : $Container, #Container.c
+  %3 = load %2 : $*Cls
+  strong_retain %3 : $Cls
+  %5 = function_ref @use_in_guaranteed : $@convention(thin) <T> (@in_guaranteed T) -> ()
+  apply %5<Builtin.Int32>(%1) : $@convention(thin) <T> (@in_guaranteed T) -> ()
+  strong_release %3 : $Cls
+  %8 = tuple()
+  return %8 : $()
+}
+
 // Make sure that we treat applications of callee_guaranteed functions as a
 // guaranteed use of the function object.
 //
