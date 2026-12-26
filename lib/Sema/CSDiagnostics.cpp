@@ -316,8 +316,14 @@ ValueDecl *RequirementFailure::getDeclRef() const {
     // and its contextual requirements, it means that affected declaration
     // is a declarer of a contextual "result" type e.g. member of a
     // type, local function etc.
-    if (contextualPurpose == CTP_ReturnStmt)
-      return cast<ValueDecl>(getDC()->getAsDecl());
+    //
+    // A closure that a result builder transforms has this purpose too. It can
+    // be in a context without a value declaration, e.g. in a macro expansion
+    // at file scope or in an initial value. Keep looking for one then.
+    if (contextualPurpose == CTP_ReturnStmt) {
+      if (auto *D = dyn_cast_or_null<ValueDecl>(getDC()->getAsDecl()))
+        return D;
+    }
 
     if (contextualPurpose == CTP_DefaultParameter ||
         contextualPurpose == CTP_AutoclosureDefaultParameter) {
