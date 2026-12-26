@@ -1340,9 +1340,14 @@ struct UnavailableSubscripts {
     _ = self[old: 3] // expected-error {{'subscript(old:)' has been renamed to 'subscript(new:)'}} {{14-17=new}}
     _ = x[old: 3] // expected-error {{'subscript(old:)' has been renamed to 'subscript(new:)'}} {{11-14=new}}
 
-    _ = self.getValue(old: 3) // expected-error {{'getValue(old:)' has been renamed to 'subscript(new:)'}} {{14-22=[}} {{29-30=]}} {{23-26=new}}
-    _ = getValue(old: 3) // expected-error {{'getValue(old:)' has been renamed to 'subscript(new:)'}} {{9-9=self}} {{9-17=[}} {{24-25=]}} {{18-21=new}}
-    _ = x.getValue(old: 3) // expected-error {{'getValue(old:)' has been renamed to 'subscript(new:)'}} {{11-19=[}} {{26-27=]}} {{20-23=new}}
+    _ = self.getValue(old: 3) // expected-error {{'getValue(old:)' has been renamed to 'subscript(new:)'}} {{13-23=[}} {{29-30=]}} {{23-26=new}} {{none}}
+    _ = getValue(old: 3) // expected-error {{'getValue(old:)' has been renamed to 'subscript(new:)'}} {{9-18=self[}} {{24-25=]}} {{18-21=new}} {{none}}
+    _ = x.getValue(old: 3) // expected-error {{'getValue(old:)' has been renamed to 'subscript(new:)'}} {{10-20=[}} {{26-27=]}} {{20-23=new}} {{none}}
+    _ = x.getValue /* keep */ (old: 3) // expected-error {{'getValue(old:)' has been renamed to 'subscript(new:)'}} {{none}}
+    _ = x
+      #if true
+      .getValue(old: 3) // expected-error {{'getValue(old:)' has been renamed to 'subscript(new:)'}} {{none}}
+      #endif
 
     _ = self[getAValue: 3] // expected-error {{'subscript(getAValue:)' has been renamed to 'getAValue(new:)'}} {{13-14=.getAValue(}} {{26-27=)}} {{14-23=new}}
     _ = x[getAValue: 3] // expected-error {{'subscript(getAValue:)' has been renamed to 'getAValue(new:)'}} {{10-11=.getAValue(}} {{23-24=)}} {{11-20=new}}
@@ -1358,5 +1363,35 @@ struct UnavailableSubscripts {
 
     _ = self[to: 3] // expected-warning {{'subscript(to:)' is deprecated: renamed to 'subscriptTo(_:)'}}{{documentation-file=deprecated-declaration}} // expected-note {{use 'subscriptTo(_:)' instead}} {{13-14=.subscriptTo(}} {{19-20=)}} {{14-18=}}
     _ = x[to: 3] // expected-warning {{'subscript(to:)' is deprecated: renamed to 'subscriptTo(_:)'}}{{documentation-file=deprecated-declaration}} // expected-note {{use 'subscriptTo(_:)' instead}} {{10-11=.subscriptTo(}} {{16-17=)}} {{11-15=}}
+  }
+}
+
+struct MethodRenamedToSubscript {
+  subscript(_ i: Int) -> Int { i }
+  subscript(_ body: () -> Int) -> Int { body() }
+
+  @available(*, deprecated, renamed: "subscript(_:)")
+  func value(_ i: Int) -> Int { self[i] }
+
+  @available(*, deprecated, renamed: "subscript(_:)")
+  func callAsFunction(_ body: () -> Int) -> Int { self[body] }
+
+  func test(_ x: Self, _ y: Self?) {
+    _ = x.value(42) // expected-warning {{'value' is deprecated: renamed to 'subscript(_:)'}}{{documentation-file=deprecated-declaration}}
+    // expected-note@-1 {{use 'subscript(_:)' instead}} {{10-17=[}} {{19-20=]}} {{none}}
+    _ = y?.value(42) // expected-warning {{'value' is deprecated: renamed to 'subscript(_:)'}}{{documentation-file=deprecated-declaration}}
+    // expected-note@-1 {{use 'subscript(_:)' instead}} {{11-18=[}} {{20-21=]}} {{none}}
+    _ = x
+      .value(42) // expected-warning {{'value' is deprecated: renamed to 'subscript(_:)'}}{{documentation-file=deprecated-declaration}}
+    // expected-note@-1 {{use 'subscript(_:)' instead}} {{-1:10-+0:14=[}} {{16-17=]}} {{none}}
+
+    _ = x.callAsFunction() { 42 } // expected-warning {{'callAsFunction' is deprecated: renamed to 'subscript(_:)'}}{{documentation-file=deprecated-declaration}}
+    // expected-note@-1 {{use 'subscript(_:)' instead}} {{10-26=[}} {{26-27=]}} {{none}}
+    _ = x.callAsFunction { 42 } // expected-warning {{'callAsFunction' is deprecated: renamed to 'subscript(_:)'}}{{documentation-file=deprecated-declaration}}
+    // expected-note@-1 {{use 'subscript(_:)' instead}} {{10-25=[]}} {{none}}
+    _ = x.callAsFunction(_:) { 42 } // expected-warning {{'callAsFunction' is deprecated: renamed to 'subscript(_:)'}}{{documentation-file=deprecated-declaration}}
+    // expected-note@-1 {{use 'subscript(_:)' instead}} {{none}}
+    _ = x { 42 } // expected-warning {{'callAsFunction' is deprecated: renamed to 'subscript(_:)'}}{{documentation-file=deprecated-declaration}}
+    // expected-note@-1 {{use 'subscript(_:)' instead}} {{none}}
   }
 }

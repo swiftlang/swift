@@ -1388,18 +1388,45 @@ static void fixItAvailableAttrRename(InFlightDiagnostic &diag,
 
   } else if (parsed.IsSubscript) {
     if (auto *CE = dyn_cast_or_null<CallExpr>(call)) {
-      // Renaming from CallExpr to SubscriptExpr. Remove function name and
-      // replace parens with square brackets.
+      auto *member = dyn_cast<DotSyntaxCallExpr>(CE->getFn());
+      if (!member || member->getFn()->isImplicit())
+        return;
+      auto name = member->getFn()->getNameLoc();
+      if (name.isInvalid() || name.isCompound())
+        return;
 
-      if (auto *DSCE = dyn_cast<DotSyntaxCallExpr>(CE->getFn())) {
-        if (DSCE->getBase()->isImplicit()) {
-          // If self is implicit, self must be inserted before subscript syntax.
-          diag.fixItInsert(CE->getStartLoc(), "self");
-        }
+      auto *args = CE->getArgs()->getOriginalArgs();
+      auto lParen = args->getLParenLoc();
+      auto rParen = args->getRParenLoc();
+      if (lParen.isValid() != rParen.isValid() ||
+          (!lParen && !args->hasAnyTrailingClosures()))
+        return;
+
+      // A '[' on the next line would start an array literal.
+      auto dot = member->getDotLoc();
+      auto start = CE->getStartLoc();
+      if (dot)
+        start = Lexer::getLocForEndOfToken(sourceMgr,
+                                           member->getBase()->getEndLoc());
+
+      // Skip the fix-it if it would remove a comment or a #if directive.
+      auto end = start;
+      for (auto loc : {dot, name.getBaseNameLoc(), lParen}) {
+        if (!loc)
+          continue;
+        auto token = Lexer::getTokenAtLocation(sourceMgr, end);
+        if (token.getLoc() != loc)
+          return;
+        end = token.getRange().getEnd();
       }
 
-      diag.fixItReplace(CE->getFn()->getEndLoc(), "[");
-      diag.fixItReplace(CE->getEndLoc(), "]");
+      if (lParen) {
+        diag.fixItReplaceChars(start, end, dot ? "[" : "self[");
+        diag.fixItReplace(rParen, "]");
+      } else {
+        // x.f { ... } becomes x[] { ... }.
+        diag.fixItReplaceChars(start, end, dot ? "[]" : "self[]");
+      }
     }
   } else {
     // Just replace the base name.
