@@ -230,3 +230,9 @@ class TestShellSplitType(unittest.TestCase):
             '-QUX',
             '42',
         ])
+
+    def test_hash_in_path(self):
+        split = types.ShellSplitType()(
+            'test/issue#123.swift,validation-test/Other.swift')
+        self.assertEqual(split, ['test/issue#123.swift',
+                                 'validation-test/Other.swift'])

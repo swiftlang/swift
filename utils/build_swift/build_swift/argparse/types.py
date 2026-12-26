@@ -184,6 +184,7 @@ class ShellSplitType(object):
 
     def __call__(self, value):
         lex = shlex.shlex(value, posix=True)
+        lex.commenters = ''
         lex.whitespace_split = True
         lex.whitespace += ','
         return list(lex)
