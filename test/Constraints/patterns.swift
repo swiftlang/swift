@@ -1328,3 +1328,36 @@ func testAsPatternImplicitOptionalUnwrap(maybeInt: Int?, int: Int, doubleOpt: In
   if case let x as Int = doubleOpt { _ = x } // no warning
   if case let x as Int?? = doubleOpt { _ = x } // expected-warning {{'as' test is always true}} expected-warning {{'if' condition is always true}}
 }
+
+// Pack expansions aren't supported in tuple patterns. A parenthesized pack
+// expansion is a single-element, unlabeled tuple expression, which previously
+// crashed when resolved to a tuple pattern.
+func testPackExpansionInTuplePattern<each T>(_ t: repeat each T, x: Int, y: Int?, z: (Int, Int), l: (a: Int, b: Int)) {
+  switch x {
+  case (repeat each t): break // expected-error {{value pack expansion is not supported in a tuple pattern}}
+  default: break
+  }
+
+  if case (repeat each t)? = y {} // expected-error {{value pack expansion is not supported in a tuple pattern}}
+  if case .some((repeat each t)) = y {} // expected-error {{value pack expansion is not supported in a tuple pattern}}
+
+  switch (repeat each t) {
+  case (repeat each t): break // expected-error {{value pack expansion is not supported in a tuple pattern}}
+  default: break
+  }
+
+  switch (repeat each t, 0) {
+  case (repeat each t, 0): break // expected-error {{value pack expansion is not supported in a tuple pattern}}
+  default: break
+  }
+
+  switch z {
+  case (repeat each t, let w): _ = w // expected-error {{value pack expansion is not supported in a tuple pattern}}
+  default: break
+  }
+
+  switch l {
+  case (a: repeat each t, b: 0): break // expected-error {{value pack expansion is not supported in a tuple pattern}}
+  default: break
+  }
+}

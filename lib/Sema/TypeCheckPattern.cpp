@@ -410,11 +410,35 @@ public:
     SmallVector<TuplePatternElt, 4> patternElts;
 
     for (unsigned i = 0, e = E->getNumElements(); i != e; ++i) {
-      Pattern *pattern = getSubExprPattern(E->getElement(i));
+      auto *elt = E->getElement(i);
+
+      // Pack expansions aren't supported in tuple patterns yet. Rather than
+      // treating the whole tuple as an expression pattern, which would commit
+      // us to matching it with a pack '~=', reject the expansion and replace
+      // it with '_' so that the rest of the pattern is still checked.
+      if (isa<PackExpansionExpr>(elt)) {
+        Context.Diags.diagnose(elt->getLoc(),
+                               diag::pack_expansion_in_tuple_pattern)
+            .highlight(elt->getSourceRange());
+        patternElts.push_back(TuplePatternElt(
+            E->getElementName(i), E->getElementNameLoc(i),
+            new (Context) AnyPattern(elt->getLoc())));
+        continue;
+      }
+
+      Pattern *pattern = getSubExprPattern(elt);
       patternElts.push_back(TuplePatternElt(E->getElementName(i),
                                             E->getElementNameLoc(i),
                                             pattern));
     }
+
+    // A single-element tuple can only be unlabeled if its element is a pack
+    // expansion, e.g. `(repeat each x)`, which has been replaced above. There
+    // is no single-element unlabeled tuple pattern, so use a paren pattern.
+    if (patternElts.size() == 1 && patternElts[0].getLabel().empty())
+      return new (Context) ParenPattern(E->getLParenLoc(),
+                                        patternElts[0].getPattern(),
+                                        E->getRParenLoc());
 
     return TuplePattern::create(Context, E->getLoc(), patternElts,
                                 E->getRParenLoc());
