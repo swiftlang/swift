@@ -503,6 +503,12 @@ mayGuaranteedUseValue(SILInstruction *User, SILValue Ptr, AliasAnalysis *AA) {
     if (!Params[i].isGuaranteedInCaller())
       continue;
     SILValue Op = FAS.getArgumentsWithoutIndirectResults()[i];
+    // An indirect argument is an address. Alias analysis can only tell that the
+    // address does not alias Ptr, but the memory at the address can still
+    // contain a reference to Ptr. Be conservative.
+    if (Op->getType().isAddress() &&
+        !Op->getType().isTrivial(*FAS.getFunction()))
+      return true;
     if (AA->mayAlias(Op, Ptr))
       return true;
   }
