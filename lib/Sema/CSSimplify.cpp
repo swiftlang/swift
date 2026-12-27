@@ -5825,6 +5825,16 @@ bool ConstraintSystem::repairFailures(
         return true;
     }
 
+    // The type of a property wrapper is equal to the type of its initial value.
+    // If the value has an error, its type is a hole.
+    if (isExpr<TypeExpr>(anchor)) {
+      if (lhs->is<HoleType>() || rhs->is<HoleType>()) {
+        recordTypeVariablesAsHoles(lhs);
+        recordTypeVariablesAsHoles(rhs);
+        return true;
+      }
+    }
+
     // This could be:
     // - `InOutExpr` used with r-value e.g. `foo(&x)` where `x` is a `let`.
     // - `ForceValueExpr` e.g. `foo.bar! = 42` where `bar` or `foo` are
@@ -6410,6 +6420,13 @@ bool ConstraintSystem::repairFailures(
   }
 
   case ConstraintLocator::WrappedValue: {
+    // The value of an outer property wrapper is a hole, so the inner one is too.
+    if (lhs->is<HoleType>() || rhs->is<HoleType>()) {
+      recordTypeVariablesAsHoles(lhs);
+      recordTypeVariablesAsHoles(rhs);
+      return true;
+    }
+
     conversionsOrFixes.push_back(AllowWrappedValueMismatch::create(
             *this, lhs, rhs, getConstraintLocator(locator)));
     break;

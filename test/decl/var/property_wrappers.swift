@@ -2152,3 +2152,24 @@ struct TestInitError {
   // expected-error@+1 {{cannot convert value of type 'Int' to specified type 'WrapperWithFailableInit<Int>'}}
   @WrapperWithFailableInit var value: Int = 10
 }
+
+// https://github.com/swiftlang/swift/issues/94396
+// Report only the error in the initial value of a wrapped property.
+struct TestInvalidInitialValue {
+  struct Model {
+    static let invalid = Model.missing // expected-error {{type 'TestInvalidInitialValue.Model' has no member 'missing'}}
+    var values: [Int] = []
+  }
+
+  @WrapperWithInitialValue var a = Model.missing // expected-error {{type 'TestInvalidInitialValue.Model' has no member 'missing'}}
+  @WrapperWithInitialValue var b: Model = Model.missing // expected-error {{type 'TestInvalidInitialValue.Model' has no member 'missing'}}
+  @WrapperWithInitialValue var c = Model().values.missing // expected-error {{value of type '[Int]' has no member 'missing'}}
+  @WrapperWithInitialValue var d = Model.invalid
+  @WrapperWithInitialValue @WrapperWithInitialValue var e = Model.missing // expected-error {{type 'TestInvalidInitialValue.Model' has no member 'missing'}}
+
+  func test() {
+    @WrapperWithInitialValue var a = missing // expected-error {{cannot find 'missing' in scope}}
+    @WrapperWithInitialValue var b: Model = missing // expected-error {{cannot find 'missing' in scope}}
+    @WrapperWithInitialValue @WrapperWithInitialValue var c = missing // expected-error {{cannot find 'missing' in scope}}
+  }
+}
