@@ -2446,11 +2446,14 @@ bool AssignmentFailure::diagnoseAsError() {
     // If we're trying to set an unapplied method, say that.
     if (auto *VD = choice->getDecl()) {
       std::string message = "'";
-      message += VD->getBaseIdentifier().str();
+      message += VD->getBaseName().userFacingName();
       message += "'";
 
       auto diagID = DeclDiagnostic;
-      if (auto *AFD = dyn_cast<AbstractFunctionDecl>(VD)) {
+      if (isa<ConstructorDecl>(VD)) {
+        message += " is an initializer";
+        diagID = diag::assignment_lhs_is_immutable_variable;
+      } else if (auto *AFD = dyn_cast<AbstractFunctionDecl>(VD)) {
         if (AFD->hasImplicitSelfDecl()) {
           message += " is a method";
           diagID = diag::assignment_lhs_is_immutable_variable;
