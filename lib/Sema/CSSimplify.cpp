@@ -10307,6 +10307,11 @@ ConstraintSystem::simplifyOptionalObjectConstraint(
     objectTy = optTy;
   }
 
+  // The object type can already be a hole, for example if the value is an
+  // argument of a missing function.
+  if (shouldAttemptFixes() && simplifyType(second)->is<HoleType>())
+    return SolutionKind::Solved;
+
   // The object type is an lvalue if the optional was.
   if (optLValueTy->is<LValueType>())
     objectTy = LValueType::get(objectTy);
