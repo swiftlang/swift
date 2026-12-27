@@ -660,6 +660,22 @@ func f(a : FooClass, b : LetStructMembers) {
   b.f = 42    // expected-error {{cannot assign to value: 'f' is a method}}
 }
 
+struct HasInitializers {
+  init() {}
+  init(x: Int) {}
+}
+
+// Diagnosing these used to crash, because an initializer's base name is not an
+// identifier.
+func assignToInitializer<T: RangeReplaceableCollection>(_: T.Type) {
+  func takesInout<U>(_: inout U) {}
+
+  HasInitializers.init = 1 // expected-error {{cannot assign to value: 'init' is an initializer}}
+  HasInitializers.init(x:) = HasInitializers.init(x:) // expected-error {{cannot assign to value: 'init' is an initializer}}
+  T.init(repeating:count:) = T.init(repeating:count:) // expected-error {{cannot assign to value: 'init' is an initializer}}
+  takesInout(&HasInitializers.init(x:)) // expected-error {{cannot assign to value: 'init' is an initializer}}
+}
+
 // https://github.com/apple/swift/issues/44961
 // Reject subscript declarations with mutable parameters.
 class MutableSubscripts {
