@@ -687,8 +687,10 @@ bool CompareDeclSpecializationRequest::evaluate(
       return completeResult(inProto2);
   }
 
-  Type type1 = decl1->getInterfaceType();
-  Type type2 = decl2->getInterfaceType();
+  // Compare the types of the values. The interface type of a 'weak' or
+  // 'unowned' variable is a storage type, which the solver can't match.
+  Type type1 = decl1->getInterfaceType()->getReferenceStorageReferent();
+  Type type2 = decl2->getInterfaceType()->getReferenceStorageReferent();
 
   // Add curried 'self' types if necessary.
   if (!decl1->hasCurriedSelf())
