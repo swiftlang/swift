@@ -286,13 +286,17 @@ static int compareImportModulesByName(const ImportModuleTy *left,
   return 1;
 }
 
-// Makes the provided path absolute and removes any "." or ".." segments from
-// the path
+// Make the path absolute for comparison with header search paths.
 static llvm::SmallString<128> normalizePath(const llvm::StringRef path,
                                             llvm::vfs::FileSystem &fs) {
   llvm::SmallString<128> result = path;
   llvm::sys::path::remove_dots(result, /* remove_dot_dot */ true);
   (void)fs.makeAbsolute(result);
+
+  // The VFS working directory can add a '.' component. Preserve any leading
+  // '..' from the relative path since it may cross a symlink.
+  if (llvm::sys::path::is_relative(path))
+    llvm::sys::path::remove_dots(result);
   return result;
 }
 
