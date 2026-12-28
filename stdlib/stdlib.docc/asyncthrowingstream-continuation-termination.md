@@ -4,5 +4,5 @@
 
 ### Termination States
 
-- ``Swift/AsyncThrowingStream/Continuation/Termination/finished(_:)``
-- ``Swift/AsyncThrowingStream/Continuation/Termination/cancelled``
+- ``finished(_:)``
+- ``cancelled``
