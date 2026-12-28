@@ -8,6 +8,12 @@ set(SUPPORTED_OSX_ARCHS "x86_64;arm64")
 set(SUPPORTED_XROS_ARCHS "arm64;arm64e")
 set(SUPPORTED_XROS_SIMULATOR_ARCHS "arm64")
 
+# 32-bit iOS ends with iOS 10, so only offer those architectures when deploying
+# to a release that can run them.
+if(SWIFT_DARWIN_DEPLOYMENT_VERSION_IOS VERSION_LESS "11.0")
+  list(APPEND SUPPORTED_IOS_ARCHS "armv7" "armv7s")
+endif()
+
 is_sdk_requested(OSX swift_build_osx)
 if(swift_build_osx)
   configure_sdk_darwin(
