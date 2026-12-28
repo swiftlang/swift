@@ -1,0 +1,61 @@
+// RUN: %target-sil-opt -enable-sil-verify-all -closure-specialization -sil-opt-pass-count=60 %s -o %t
+// RUN: %FileCheck %s --implicit-check-not=TTTTT < %t
+// RUN: %FileCheck %s --check-prefix=TOTAL < %t
+
+// Each recursive call adds one of two different thunks. Specialize for
+// chains of length zero through four (1 + 2 + 4 + 8 + 16). Choosing the
+// fifth thunk as a new root would restart the search in another round.
+// Limit the pass count so a regression fails instead of hanging.
+// TOTAL-COUNT-31: sil shared [noinline] [ossa] @$s3rec
+// TOTAL-NOT: sil shared [noinline] [ossa] @$s3rec
+
+sil_stage canonical
+
+import Swift
+
+sil @base : $@convention(thin) (Bool) -> Bool
+sil [transparent] [reabstraction_thunk] @adapter : $@convention(thin) (Bool, @guaranteed @callee_guaranteed (Bool) -> Bool) -> Bool
+sil [transparent] [reabstraction_thunk] @wrap : $@convention(thin) (Bool, @guaranteed @callee_guaranteed (Bool) -> Bool) -> Bool
+
+// Distinct reabstractions of the same root lead to distinct specializations.
+// CHECK-DAG: sil shared [noinline] [ossa] @$s3rec4base7adapterTf1ncT_n : $@convention(thin) (Bool) -> Bool {
+// CHECK-DAG: sil shared [noinline] [ossa] @$s3rec4base4wrapA3CTf1ncTTTT_n : $@convention(thin) (Bool) -> Bool {
+sil [noinline] [ossa] @rec : $@convention(thin) (Bool, @owned @callee_guaranteed (Bool) -> Bool) -> Bool {
+bb0(%x : $Bool, %f : @owned $@callee_guaranteed (Bool) -> Bool):
+  %b = begin_borrow %f : $@callee_guaranteed (Bool) -> Bool
+  %y = apply %b(%x) : $@callee_guaranteed (Bool) -> Bool
+  end_borrow %b : $@callee_guaranteed (Bool) -> Bool
+  %cond = struct_extract %y : $Bool, #Bool._value
+  cond_br %cond, bb1, bb2
+bb1:
+  destroy_value %f
+  br bb5(%y : $Bool)
+bb2:
+  %choose = struct_extract %x : $Bool, #Bool._value
+  %r = function_ref @rec : $@convention(thin) (Bool, @owned @callee_guaranteed (Bool) -> Bool) -> Bool
+  cond_br %choose, bb3, bb4
+bb3:
+  %w = function_ref @wrap : $@convention(thin) (Bool, @guaranteed @callee_guaranteed (Bool) -> Bool) -> Bool
+  %p = partial_apply [callee_guaranteed] %w(%f) : $@convention(thin) (Bool, @guaranteed @callee_guaranteed (Bool) -> Bool) -> Bool
+  %z = apply %r(%y, %p) : $@convention(thin) (Bool, @owned @callee_guaranteed (Bool) -> Bool) -> Bool
+  br bb5(%z : $Bool)
+bb4:
+  %t = function_ref @adapter : $@convention(thin) (Bool, @guaranteed @callee_guaranteed (Bool) -> Bool) -> Bool
+  %q = partial_apply [callee_guaranteed] %t(%f) : $@convention(thin) (Bool, @guaranteed @callee_guaranteed (Bool) -> Bool) -> Bool
+  %v = apply %r(%y, %q) : $@convention(thin) (Bool, @owned @callee_guaranteed (Bool) -> Bool) -> Bool
+  br bb5(%v : $Bool)
+bb5(%result : $Bool):
+  return %result : $Bool
+}
+
+// CHECK-LABEL: sil [ossa] @caller
+// CHECK:         [[PLAIN:%.*]] = function_ref @$s3rec4baseTf1nc_n
+// CHECK:         apply [[PLAIN]](%0)
+sil [ossa] @caller : $@convention(thin) (Bool) -> Bool {
+bb0(%x : $Bool):
+  %base = function_ref @base : $@convention(thin) (Bool) -> Bool
+  %f = thin_to_thick_function %base : $@convention(thin) (Bool) -> Bool to $@callee_guaranteed (Bool) -> Bool
+  %rec = function_ref @rec : $@convention(thin) (Bool, @owned @callee_guaranteed (Bool) -> Bool) -> Bool
+  %z = apply %rec(%x, %f) : $@convention(thin) (Bool, @owned @callee_guaranteed (Bool) -> Bool) -> Bool
+  return %z : $Bool
+}

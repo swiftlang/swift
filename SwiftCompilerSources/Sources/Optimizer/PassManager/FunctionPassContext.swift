@@ -146,17 +146,19 @@ struct FunctionPassContext : MutatingContext {
     case previousArgumentIndex(Int)
   }
 
-  func mangle(withClosureArguments closureArgs: [(argumentIndex: Int, argumentValue: ClosureArgumentMangling)],
+  func mangle(withClosureArguments closureArgs: [(argumentIndex: Int, value: Value, root: ClosureArgumentMangling)],
               from applySiteCallee: Function
   ) -> String {
     let bridgedArgManglings = closureArgs.map {
-      switch $0.argumentValue {
+      switch $0.root {
       case .closure(let closure):
         return BridgedPassContext.ClosureArgMangling(argIdx: $0.argumentIndex,
+                                                     value: $0.value.bridged,
                                                      inst: Optional<Instruction>(closure).bridged,
                                                      otherArgIdx: -1)
       case .previousArgumentIndex(let idx):
         return BridgedPassContext.ClosureArgMangling(argIdx: $0.argumentIndex,
+                                                     value: $0.value.bridged,
                                                      inst: OptionalBridgedInstruction(),
                                                      otherArgIdx: idx)
       }

@@ -1625,6 +1625,13 @@ Remangler::mangleFunctionSignatureSpecializationParam(Node *node,
   const char *constPropPrefix = "p";
 
   size_t idx = 0, end = node->getNumChildren();
+  auto mangleThunks = [&] {
+    if (idx + 1 < end &&
+        node->getChild(idx)->getKind() ==
+            Node::Kind::FunctionSignatureSpecializationParamPayload &&
+        node->getChild(idx + 1)->getKind() == Node::Kind::Identifier)
+      Buffer << node->getChild(idx++)->getText();
+  };
   while (idx < end) {
     Node *kindNd = node->getChild(idx++);
     if (kindNd->getKind() != Node::Kind::FunctionSignatureSpecializationParamKind)
@@ -1674,15 +1681,19 @@ Remangler::mangleFunctionSignatureSpecializationParam(Node *node,
       break;
     case FunctionSigSpecializationParamKind::ClosureProp:
       Buffer << 'c';
+      mangleThunks();
       break;
     case FunctionSigSpecializationParamKind::EscapingClosureProp:
       Buffer << 'E';
+      mangleThunks();
       break;
     case FunctionSigSpecializationParamKind::ClosurePropPreviousArg:
       Buffer << 'C' << node->getChild(idx++)->getIndex();
+      mangleThunks();
       break;
     case FunctionSigSpecializationParamKind::DifferentiableFunctionProp:
       Buffer << 'a';
+      mangleThunks();
       break;
     case FunctionSigSpecializationParamKind::BoxToValue:
       Buffer << 'i';

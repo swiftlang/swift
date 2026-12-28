@@ -68,7 +68,7 @@ AutoDiffClosureSpecSingleBBTests.testWithLeakChecking("Test2") {
   // CHECK2-LABEL: {{^}}// reverse-mode derivative of test2 #1 (_:)
   // CHECK2-NEXT: {{^}}// Isolation: nonisolated
   // CHECK2-NEXT:  sil private @$s3outyycfU0_5test2L_yS2fFTJrSpSr : $@convention(thin) (Float) -> (Float, @owned @callee_guaranteed (Float) -> Float) {
-  // CHECK2:         %[[#B19:]] = function_ref @$s3outyycfU0_5test2L_yS2fFTJpSpSr073$sSf16_DifferentiationE12_vjpMultiply3lhs3rhsSf5value_Sf_SftSfc8pullbacktj1_k5FZSf_K6SfcfU_S2f022$s16_Differentiation7_g4Sinyi15_S2fc8pullbacktJ8FS2fcfU_SfADSf0o1_p1_g4Cosyi1_rjS2U_SfACS2fAESf0cd1_e3E7_g11Add3lhs3rhsi1_j1_klj1_km1_kN2U_Tf1nEEEEEEc_n : $@convention(thin) (Float, Float, Float, Float, Float, Float, Float, Float, Float) -> Float
+  // CHECK2:         %[[#B19:]] = function_ref @[[PULLBACK:\$s3outyycfU0_5test2L_yS2fFTJpSpSr[^ ]+Tf1nETEEEEEc_n]] : $@convention(thin) (Float, Float, Float, Float, Float, Float, Float, Float, Float) -> Float
   // CHECK2:         %[[#B20:]] = partial_apply [callee_guaranteed] %[[#B19]](%[[#]], %[[#]], %[[#]], %[[#]], %[[#]], %[[#]], %[[#]], %[[#]]) : $@convention(thin) (Float, Float, Float, Float, Float, Float, Float, Float, Float) -> Float
   // CHECK2:         %[[#B21:]] = tuple (%[[#]], %[[#B20]])
   // CHECK2:         return %[[#B21]]
@@ -76,7 +76,7 @@ AutoDiffClosureSpecSingleBBTests.testWithLeakChecking("Test2") {
 
   // CHECK2-NONE:  {{^}}// pullback of test2 #1 (_:)
   // CHECK2:       {{^}}// specialized pullback of test2 #1 (_:)
-  // CHECK2:       sil private @$s3outyycfU0_5test2L_yS2fFTJpSpSr073$sSf16_DifferentiationE12_vjpMultiply3lhs3rhsSf5value_Sf_SftSfc8pullbacktj1_k5FZSf_K6SfcfU_S2f022$s16_Differentiation7_g4Sinyi15_S2fc8pullbacktJ8FS2fcfU_SfADSf0o1_p1_g4Cosyi1_rjS2U_SfACS2fAESf0cd1_e3E7_g11Add3lhs3rhsi1_j1_klj1_km1_kN2U_Tf1nEEEEEEc_n : $@convention(thin) (Float, Float, Float, Float, Float, Float, Float, Float, Float) -> Float {
+  // CHECK2:       sil private @[[PULLBACK]] : $@convention(thin) (Float, Float, Float, Float, Float, Float, Float, Float, Float) -> Float {
 
   @differentiable(reverse)
   func test2(_ x: Float) -> Float {

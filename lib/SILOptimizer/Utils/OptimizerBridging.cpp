@@ -462,9 +462,11 @@ BridgedOwnedString BridgedPassContext::mangleWithClosureArgs(
   for (ClosureArgMangling argElmt : closureArgs) {
     auto closureArgIndex = (unsigned)argElmt.argIdx;
     if (SILInstruction *inst = argElmt.inst.unbridged()) {
-      mangler.setArgumentClosureProp(closureArgIndex, inst);
+      mangler.setArgumentClosureProp(closureArgIndex,
+                                     argElmt.value.getSILValue(), inst);
     } else {
-      mangler.setArgumentClosurePropPreviousArg(closureArgIndex, argElmt.otherArgIdx);
+      mangler.setArgumentClosurePropPreviousArg(
+          closureArgIndex, argElmt.value.getSILValue(), argElmt.otherArgIdx);
     }
   }
 

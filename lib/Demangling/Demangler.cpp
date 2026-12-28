@@ -3571,6 +3571,20 @@ NodePointer Demangler::demangleFunctionSpecialization() {
 
     size_t fixedChildren = Param->getNumChildren();
     NodePointer paramToAdd = Param;
+    // A closure or thunk is an identifier followed by zero or more types.
+    auto popClosure = [&] {
+      while (NodePointer Ty = popNode(Node::Kind::Type))
+        paramToAdd = addChild(paramToAdd, Ty);
+      paramToAdd = addChild(paramToAdd, popNode(Node::Kind::Identifier));
+    };
+    auto popThunks = [&] {
+      NodePointer suffix = Param->getLastChild();
+      if (!suffix->hasText())
+        return;
+      for (size_t i = 0; i < suffix->getText().size(); ++i)
+        popClosure();
+    };
+
     for (size_t childIdx = 0; childIdx < fixedChildren; ++childIdx) {
       NodePointer KindNd = Param->getChild(fixedChildren - childIdx - 1);
       if (KindNd->getKind() != Node::Kind::FunctionSignatureSpecializationParamKind)
@@ -3579,13 +3593,15 @@ NodePointer Demangler::demangleFunctionSpecialization() {
       auto ParamKind = (FunctionSigSpecializationParamKind)KindNd->getIndex();
       switch (ParamKind) {
         case FunctionSigSpecializationParamKind::ClosureProp:
-        case FunctionSigSpecializationParamKind::EscapingClosureProp: {
-          while (NodePointer Ty = popNode(Node::Kind::Type)) {
-            paramToAdd = addChild(paramToAdd, Ty);
-          }
-          break;
-        }
+        case FunctionSigSpecializationParamKind::EscapingClosureProp:
+          popThunks();
+          popClosure();
+          continue;
+        case FunctionSigSpecializationParamKind::ClosurePropPreviousArg:
+          popThunks();
+          continue;
         case FunctionSigSpecializationParamKind::DifferentiableFunctionProp: {
+          popThunks();
           for (int I = 0; I != 3; ++I) {
             paramToAdd = addChild(paramToAdd, popNode(Node::Kind::Type));
             paramToAdd = addChild(paramToAdd, popNode(Node::Kind::Identifier));
@@ -3619,40 +3635,59 @@ NodePointer Demangler::demangleFuncSpecParam(Node::Kind Kind) {
   assert(Kind == Node::Kind::FunctionSignatureSpecializationParam ||
          Kind == Node::Kind::FunctionSignatureSpecializationReturn);
   NodePointer Param = createNode(Kind);
+  auto addThunks = [&](StringRef tags) {
+    if (Kind != Node::Kind::FunctionSignatureSpecializationParam)
+      return Param;
+
+    // Keep the sequence of thunks for each component, outermost first.
+    size_t Start = Pos;
+    for (char tag : tags) {
+      while (nextIf(tag))
+        ;
+    }
+    if (Pos != Start)
+      addChild(Param, createNode(Node::Kind::FunctionSignatureSpecializationParamPayload,
+                                 Text.slice(Start, Pos)));
+    return Param;
+  };
+
   switch (nextChar()) {
     case 'n':
       return Param;
     case 'c':
       // Consumes an identifier and multiple type parameters.
       // The parameters will be added later.
-      return addChild(Param, createNode(
+      addChild(Param, createNode(
         Node::Kind::FunctionSignatureSpecializationParamKind,
         uint64_t(FunctionSigSpecializationParamKind::ClosureProp)));
+      return addThunks("T");
     case 'E':
       // Like 'c', but for escaping closures. Consumes an identifier and
       // multiple type parameters. The parameters will be added later.
-      return addChild(Param, createNode(
+      addChild(Param, createNode(
         Node::Kind::FunctionSignatureSpecializationParamKind,
         uint64_t(FunctionSigSpecializationParamKind::EscapingClosureProp)));
+      return addThunks("T");
     case 'a':
       // Consumes three (function identifier, component type) pairs, ordered
       // original, JVP, VJP. The parameters will be added later.
-      return addChild(
+      addChild(
           Param,
           createNode(Node::Kind::FunctionSignatureSpecializationParamKind,
                      uint64_t(FunctionSigSpecializationParamKind::
                                   DifferentiableFunctionProp)));
+      return addThunks("TJV");
     case 'C': {
-      // Consumes an identifier and multiple type parameters.
-      // The parameters will be added later.
+      // The root is shared, but this argument has its own thunks.
       addChild(Param, createNode(
         Node::Kind::FunctionSignatureSpecializationParamKind,
         uint64_t(FunctionSigSpecializationParamKind::ClosurePropPreviousArg)));
       int prevArgIdx = demangleNatural();
       if (prevArgIdx < 0)
         return nullptr;
-      return addChild(Param, createNode(
+      addChild(Param, createNode(
          Node::Kind::FunctionSignatureSpecializationParamPayload, (Node::IndexType)prevArgIdx));
+      return addThunks("T");
     }
     case 'p': {
       for (;;) {

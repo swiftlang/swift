@@ -1,0 +1,75 @@
+// RUN: %target-sil-opt -enable-sil-verify-all -closure-specialization -sil-combine %s | %FileCheck %s
+
+sil_stage canonical
+
+import Swift
+
+sil @base : $@convention(thin) () -> Bool
+sil [transparent] [reabstraction_thunk] @wrap : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> Bool) -> Bool
+
+// The first argument is always wrap(base). The second is wrapped five times,
+// beyond the traversal limit, so it must remain a parameter even when it
+// shares the innermost wrap with the first argument.
+// CHECK-LABEL: {{^}}// specialized consume
+// CHECK:       sil shared {{.*}} @[[SPEC:[^ ]+]] : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> Bool) -> (Bool, Bool) {
+// CHECK:         [[WRAP:%.*]] = function_ref @wrap
+// CHECK:         [[BASE:%.*]] = function_ref @base
+// CHECK:         [[ROOT:%.*]] = thin_to_thick_function [[BASE]]
+// CHECK:         [[A:%.*]] = apply [[WRAP]]([[ROOT]])
+// CHECK:         [[B:%.*]] = apply %0()
+// CHECK:         [[RESULT:%.*]] = tuple ([[A]], [[B]])
+// CHECK:         return [[RESULT]]
+sil [noinline] [ossa] @consume : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> Bool, @guaranteed @noescape @callee_guaranteed () -> Bool) -> (Bool, Bool) {
+bb0(%first : @guaranteed $@noescape @callee_guaranteed () -> Bool, %second : @guaranteed $@noescape @callee_guaranteed () -> Bool):
+  %a = apply %first() : $@noescape @callee_guaranteed () -> Bool
+  %b = apply %second() : $@noescape @callee_guaranteed () -> Bool
+  %result = tuple (%a : $Bool, %b : $Bool)
+  return %result : $(Bool, Bool)
+}
+
+// Reusing the specialization created for (%a1, %a5) must not replace @base
+// with %f when the second argument has an independent chain.
+// CHECK-LABEL: sil [ossa] @caller :
+// CHECK:         [[SHARED:%.*]] = function_ref @[[SPEC]]
+// CHECK:         apply [[SHARED]]({{%[0-9]+}})
+// CHECK:         [[B1:%.*]] = partial_apply {{.*}}(%0)
+// CHECK:         [[B2:%.*]] = partial_apply {{.*}}([[B1]])
+// CHECK:         [[B3:%.*]] = partial_apply {{.*}}([[B2]])
+// CHECK:         [[B4:%.*]] = partial_apply {{.*}}([[B3]])
+// CHECK:         [[B5:%.*]] = partial_apply {{.*}}([[B4]])
+// CHECK:         [[OTHER:%.*]] = function_ref @[[SPEC]]
+// CHECK:         [[PAIR:%.*]] = apply [[OTHER]]([[B5]])
+// CHECK:         return [[PAIR]]
+sil [ossa] @caller : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> Bool) -> (Bool, Bool) {
+bb0(%f : @guaranteed $@noescape @callee_guaranteed () -> Bool):
+  %base = function_ref @base : $@convention(thin) () -> Bool
+  %root = thin_to_thick_function %base : $@convention(thin) () -> Bool to $@noescape @callee_guaranteed () -> Bool
+  %w = function_ref @wrap : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> Bool) -> Bool
+  %c = function_ref @consume : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> Bool, @guaranteed @noescape @callee_guaranteed () -> Bool) -> (Bool, Bool)
+
+  %a1 = partial_apply [callee_guaranteed] [on_stack] %w(%root) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> Bool) -> Bool
+  %a2 = partial_apply [callee_guaranteed] [on_stack] %w(%a1) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> Bool) -> Bool
+  %a3 = partial_apply [callee_guaranteed] [on_stack] %w(%a2) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> Bool) -> Bool
+  %a4 = partial_apply [callee_guaranteed] [on_stack] %w(%a3) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> Bool) -> Bool
+  %a5 = partial_apply [callee_guaranteed] [on_stack] %w(%a4) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> Bool) -> Bool
+  %shared = apply %c(%a1, %a5) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> Bool, @guaranteed @noescape @callee_guaranteed () -> Bool) -> (Bool, Bool)
+
+  %b1 = partial_apply [callee_guaranteed] [on_stack] %w(%f) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> Bool) -> Bool
+  %b2 = partial_apply [callee_guaranteed] [on_stack] %w(%b1) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> Bool) -> Bool
+  %b3 = partial_apply [callee_guaranteed] [on_stack] %w(%b2) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> Bool) -> Bool
+  %b4 = partial_apply [callee_guaranteed] [on_stack] %w(%b3) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> Bool) -> Bool
+  %b5 = partial_apply [callee_guaranteed] [on_stack] %w(%b4) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> Bool) -> Bool
+  %independent = apply %c(%a1, %b5) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> Bool, @guaranteed @noescape @callee_guaranteed () -> Bool) -> (Bool, Bool)
+
+  destroy_value %b5
+  destroy_value %b4
+  destroy_value %b3
+  destroy_value %b2
+  destroy_value %b1
+  destroy_value %a5
+  destroy_value %a4
+  destroy_value %a3
+  destroy_value %a2
+  destroy_value %a1
+  return %independent : $(Bool, Bool)
+}

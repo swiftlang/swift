@@ -1423,10 +1423,13 @@ Some kinds need arguments, which precede ``Tf``.
   REPR-CHANGED ::= 'r'                       // function type representation changed
 
   ARG-SPEC-KIND ::= 'n'                      // Unmodified argument
-  ARG-SPEC-KIND ::= 'c'                      // Consumes n 'type' arguments which are closed over types in argument order
+  ARG-SPEC-KIND ::= 'c' 'T'*                 // Consumes n 'type' arguments which are closed over types in argument order
                                              // and one 'identifier' argument which is the closure symbol name
-  ARG-SPEC-KIND ::= 'E'                      // like 'c', but for escaping closures
-  ARG-SPEC-KIND ::= 'C' NATURAL-ZERO         // the same closure as a previous argument <n>
+  ARG-SPEC-KIND ::= 'E' 'T'*                 // like 'c', but for escaping closures
+  ARG-SPEC-KIND ::= 'C' NATURAL-ZERO 'T'*    // the same root closure as a previous argument <n>
+  ARG-SPEC-KIND ::= 'a' 'T'* 'J'* 'V'*       // Differentiable function with (identifier, type) pairs for the original, JVP and VJP
+  // Thunks follow the roots, outermost first per component. Each 'T' (closure or original),
+  // 'J' (JVP) or 'V' (VJP) consumes a thunk identifier followed by its substitution types.
   ARG-SPEC-KIND ::= 'p' CONST-PROP           // Constant propagated argument
   ARG-SPEC-KIND ::= 'e' 'D'? 'G'? 'X'?       // Generic argument, with optional dead, owned=>guaranteed or exploded-specifier
   ARG-SPEC-KIND ::= 'd' 'G'? 'X'?            // Dead argument, with optional owned=>guaranteed or exploded-specifier

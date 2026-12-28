@@ -12,6 +12,7 @@
 // RUN: cat %t/out.sil | %FileCheck %s --check-prefix=CHECK7
 // RUN: cat %t/out.sil | %FileCheck %s --check-prefix=CHECK7DISTINCT
 // RUN: cat %t/out.sil | %FileCheck %s --check-prefix=CHECK8
+// RUN: cat %t/out.sil | %FileCheck %s --check-prefix=CHECK9
 
 import _Differentiation
 import StdlibUnittest
@@ -333,6 +334,32 @@ public func test8Entry(_ x: Double) -> Double {
   return test8WithSquare(test8Evaluate)
 }
 
+// https://github.com/swiftlang/swift/issues/95723
+// The two conversions of test9Scale share the same VJP root. Its argument
+// thunks determine whether the tag is nil or contains a nil boxed as Any.
+@differentiable(reverse, wrt: x)
+@inline(never)
+func test9Scale(_ x: Float, _ tag: Any?) -> Float {
+  tag == nil ? x : 7 * x
+}
+
+// Each component has one thunk for the direct conversion and two for the boxed one.
+// CHECK9-DAG: sil shared [noinline] @$s3src10test9Slope{{.*}}Tf1aTJV_n : $@convention(thin) () -> Float
+// CHECK9-DAG: sil shared [noinline] @$s3src10test9Slope{{.*}}Tf1aTTJJVV_n : $@convention(thin) () -> Float
+@inline(never)
+func test9Slope(
+  _ f: @escaping @differentiable(reverse) (Float, @noDerivative Int?) -> Float
+) -> Float {
+  gradient(at: Float(1)) { f($0, nil) }
+}
+
+@inline(never)
+func test9Entry(
+  _ f: @escaping @differentiable(reverse) (Float, @noDerivative Any?) -> Float
+) -> (Float, Float) {
+  (test9Slope(f), test9Slope(f as @differentiable(reverse) (Float, @noDerivative Any) -> Float))
+}
+
 private struct Test1Value: Test1Protocol {
   let x: Double
 
@@ -401,6 +428,12 @@ tests.test("Test8") {
   for x in [-3.0, 0.0, 2.0, 5.0] {
     expectEqual(2 * x, test8Entry(x))
   }
+}
+
+tests.test("Test9") {
+  let (direct, boxed) = test9Entry(test9Scale)
+  expectEqual(1, direct)
+  expectEqual(7, boxed)
 }
 
 runAllTests()

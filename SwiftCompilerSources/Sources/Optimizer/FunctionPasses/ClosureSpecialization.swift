@@ -420,10 +420,8 @@ private func analyzeArguments(of apply: ApplySite, _ context: FunctionPassContex
   defer { rootClosuresAdded.deinitialize() }
 
   for argOp in apply.argumentOperands {
-    var visited = ValueSet(context)
-    defer { visited.deinitialize() }
     var argumentDependencies = [CapturedDependency]()
-    if let closure = findSpecializableClosure(of: argOp.value, &visited, &argumentDependencies),
+    if let closure = findSpecializableClosure(of: argOp.value, &argumentDependencies, context),
        // Ok, we know that we can perform the optimization but not whether or not the optimization
        // is profitable. Check if the closure is actually called in the callee (or in a function
        // called by the callee). This opens optimization opportunities, like inlining.
@@ -470,9 +468,22 @@ private func analyzeDifferentiableFunctionArguments(of apply: ApplySite, _ conte
                              rootClosures: [], capturedDependencies: []), argumentManglings)
 }
 
-// Walks down the use-def chain of a function argument, recursively, to find a rootClosure.
-private func findSpecializableClosure(of value: Value, _ visited: inout ValueSet,
-                                      _ capturedDependencies: inout [CapturedDependency]) -> Closure? {
+/// A recursive call can add a thunk on each specialization without changing
+/// the callee or root closure. Each longer chain produces a new name.
+private func findSpecializableClosure(of value: Value, _ capturedDependencies: inout [CapturedDependency],
+                                      _ context: FunctionPassContext) -> Closure? {
+  var visited = ValueSet(context)
+  defer { visited.deinitialize() }
+  var remainingThunks = 4
+  let root = findClosureRoot(of: value, &visited, &capturedDependencies, &remainingThunks)
+  // Reject the entire argument on overflow, even if the search fell back to
+  // an intermediate thunk that another argument shares.
+  return remainingThunks >= 0 ? root : nil
+}
+
+private func findClosureRoot(of value: Value, _ visited: inout ValueSet,
+                             _ capturedDependencies: inout [CapturedDependency],
+                             _ remainingThunks: inout Int) -> Closure? {
   visited.insert(value)
 
   let specializationLevelLimit = 2
@@ -482,7 +493,7 @@ private func findSpecializableClosure(of value: Value, _ visited: inout ValueSet
     guard mdi.value.type.isNoEscapeFunction, mdi.value.type.isThickFunction else {
       return nil
     }
-    guard let operandClosure = findSpecializableClosure(of: mdi.value, &visited, &capturedDependencies) else {
+    guard let operandClosure = findClosureRoot(of: mdi.value, &visited, &capturedDependencies, &remainingThunks) else {
       return nil
     }
     // A base not in the closure's use-def chain must be a root-closure capture; record it for `uniqueCaptureArguments`.
@@ -505,16 +516,18 @@ private func findSpecializableClosure(of value: Value, _ visited: inout ValueSet
     //   %3 = partial_apply %2(%1)      // re-abstraction
     //   apply %f(%3)
     // ```
-    // The thunk's partial_apply is cloned into the specialized function. 
+    // The thunk's partial_apply is cloned into the specialized function.
     // It may have substitutions that reference archetypes of the caller, bailout.
     if partialApply.isPartialApplyOfThunk,
        !partialApply.substitutionMap.replacementTypes.contains(where: { $0.hasArchetype })
     {
+      remainingThunks -= 1
+      guard remainingThunks >= 0 else { return nil }
       // Keep the recorded dependencies only if the thunk's argument provides the root closure;
       // otherwise the thunk's partial_apply itself is tried as the root, below.
       var argumentDependencies = [CapturedDependency]()
-      if let argumentClosure = findSpecializableClosure(of: partialApply.arguments[0], &visited,
-                                                        &argumentDependencies) {
+      if let argumentClosure = findClosureRoot(of: partialApply.arguments[0], &visited,
+                                              &argumentDependencies, &remainingThunks) {
         capturedDependencies.append(contentsOf: argumentDependencies)
         return argumentClosure
       }
@@ -574,7 +587,7 @@ private func findSpecializableClosure(of value: Value, _ visited: inout ValueSet
     guard let operand = forwardedClosureOperand(of: value) else {
       return nil
     }
-    return findSpecializableClosure(of: operand.value, &visited, &capturedDependencies)
+    return findClosureRoot(of: operand.value, &visited, &capturedDependencies, &remainingThunks)
   }
 }
 
@@ -593,10 +606,8 @@ private func findSpecializableDifferentiableFunction(of value: Value, _ context:
       guard let value = differentiableFunction.getExtractee(extractee: component) else {
         return nil
       }
-      var visited = ValueSet(context)
-      defer { visited.deinitialize() }
       var capturedDependencies = [CapturedDependency]()
-      return findSpecializableClosure(of: value, &visited, &capturedDependencies) as? ThinToThickFunctionInst
+      return findSpecializableClosure(of: value, &capturedDependencies, context) as? ThinToThickFunctionInst
     }
     guard let originalRoot = findComponentRoot(.original),
           let jvpRoot = findComponentRoot(.jvp),
@@ -712,10 +723,10 @@ private struct SpecializationInfo {
         //
         // sil @specialized_closure_user : (Int, Int) -> () {
         //
-        return (argIdx, FunctionPassContext.ClosureArgumentMangling.previousArgumentIndex(prevArgIdx))
+        return (argIdx, argOp.value, FunctionPassContext.ClosureArgumentMangling.previousArgumentIndex(prevArgIdx))
       } else {
         visited[closure] = argIdx
-        return (argIdx, FunctionPassContext.ClosureArgumentMangling.closure(closure))
+        return (argIdx, argOp.value, FunctionPassContext.ClosureArgumentMangling.closure(closure))
       }
     }
     return context.mangle(withClosureArguments: argumentManglings, from: callee)
