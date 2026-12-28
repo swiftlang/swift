@@ -17,8 +17,8 @@ public protocol BorrowingIteratorProtocol<Element, Failure>: ~Copyable, ~Escapab
 
   associatedtype Failure: Error = Never
   
-  /// Returns a span over the next group of elements that are ready to by visited,
-  /// up to the specifed maximum.
+  /// Returns a span over the next group of elements that are ready to be visited,
+  /// up to the specified maximum.
   ///
   /// If the underlying type stores its elements in one or more blocks of
   /// contiguous memory, then the returned span typically directly
@@ -92,8 +92,8 @@ public protocol BorrowingIteratorProtocol<Element, Failure>: ~Copyable, ~Escapab
 
 @available(SwiftStdlib 6.4, *)
 extension BorrowingIteratorProtocol where Self: ~Copyable & ~Escapable, Element: ~Copyable {
-  /// Returns a span over the next group of elements that are ready to by visited,
-  /// up to the specifed maximum.
+  /// Returns a span over the next group of elements that are ready to be visited,
+  /// up to the specified maximum.
   @available(SwiftStdlib 6.4, *)
   @export(implementation)
   @_lifetime(&self)
