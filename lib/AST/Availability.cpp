@@ -1058,6 +1058,12 @@ AvailabilityRange ASTContext::getSwiftAvailability(unsigned major,
                                                    bool ignoreMinOS) const {
   auto target = LangOpts.Target;
 
+  // 32-bit iOS ended before Swift became part of the OS, so the runtime is
+  // always bundled and matches the compiler.
+  if (target.isiOS() && !target.isTvOS() && target.isArch32Bit() &&
+      !target.isSimulatorEnvironment())
+    return AvailabilityRange::alwaysAvailable();
+
   // Deal with special cases for Swift 5.3 and lower
   if (major == 5 && minor <= 3 && !ignoreMinOS) {
     if (target.getArchName() == "arm64e")
