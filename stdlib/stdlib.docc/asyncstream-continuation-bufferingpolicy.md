@@ -4,6 +4,6 @@
 
 ### Buffering Policies
 
-- ``Swift/AsyncStream/Continuation/BufferingPolicy/unbounded``
-- ``Swift/AsyncStream/Continuation/BufferingPolicy/bufferingOldest(_:)``
-- ``Swift/AsyncStream/Continuation/BufferingPolicy/bufferingNewest(_:)``
+- ``unbounded``
+- ``bufferingOldest(_:)``
+- ``bufferingNewest(_:)``

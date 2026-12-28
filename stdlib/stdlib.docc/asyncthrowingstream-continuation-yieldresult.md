@@ -4,6 +4,6 @@
 
 ### Yield Results
 
-- ``Swift/AsyncThrowingStream/Continuation/YieldResult/enqueued(remaining:)``
-- ``Swift/AsyncThrowingStream/Continuation/YieldResult/dropped(_:)``
-- ``Swift/AsyncThrowingStream/Continuation/YieldResult/terminated``
+- ``enqueued(remaining:)``
+- ``dropped(_:)``
+- ``terminated``

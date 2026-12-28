@@ -4,43 +4,48 @@
 
 ### Creating a Continuation-Based Stream
 
-- ``Swift/AsyncThrowingStream/init(_:bufferingPolicy:_:)``
-- ``Swift/AsyncThrowingStream/Continuation/BufferingPolicy``
-- ``Swift/AsyncThrowingStream/Continuation``
+- ``init(_:bufferingPolicy:_:)``
+- ``makeStream(of:throwing:bufferingPolicy:)``
+- ``Continuation/BufferingPolicy``
+- ``Continuation``
+
+### Creating a Stream from an Asynchronous Function
+
+- ``init(unfolding:)``
 
 ### Finding Elements
 
-- ``Swift/AsyncThrowingStream/contains(_:)``
-- ``Swift/AsyncThrowingStream/contains(where:)``
-- ``Swift/AsyncThrowingStream/allSatisfy(_:)``
-- ``Swift/AsyncThrowingStream/first(where:)``
-- ``Swift/AsyncThrowingStream/min()``
-- ``Swift/AsyncThrowingStream/min(by:)``
-- ``Swift/AsyncThrowingStream/max()``
-- ``Swift/AsyncThrowingStream/max(by:)``
+- ``contains(_:)``
+- ``contains(where:)``
+- ``allSatisfy(_:)``
+- ``first(where:)``
+- ``min()``
+- ``min(by:)``
+- ``max()``
+- ``max(by:)``
 
 ### Selecting Elements
 
-- ``Swift/AsyncThrowingStream/prefix(_:)``
-- ``Swift/AsyncThrowingStream/prefix(while:)``
+- ``prefix(_:)``
+- ``prefix(while:)``
 
 ### Excluding Elements
 
-- ``Swift/AsyncThrowingStream/dropFirst(_:)``
-- ``Swift/AsyncThrowingStream/drop(while:)``
-- ``Swift/AsyncThrowingStream/filter(_:)``
+- ``dropFirst(_:)``
+- ``drop(while:)``
+- ``filter(_:)``
 
 ### Transforming a Sequence
 
-- ``Swift/AsyncThrowingStream/map(_:)-4a4ke``
-- ``Swift/AsyncThrowingStream/map(_:)-58nrj``
-- ``Swift/AsyncThrowingStream/compactMap(_:)-7mgih``
-- ``Swift/AsyncThrowingStream/compactMap(_:)-944nt``
-- ``Swift/AsyncThrowingStream/flatMap(_:)-vhin``
-- ``Swift/AsyncThrowingStream/reduce(_:_:)``
-- ``Swift/AsyncThrowingStream/reduce(into:_:)``
+- ``map(_:)-4a4ke``
+- ``map(_:)-58nrj``
+- ``compactMap(_:)-7mgih``
+- ``compactMap(_:)-944nt``
+- ``flatMap(_:)-vhin``
+- ``reduce(_:_:)``
+- ``reduce(into:_:)``
 
 ### Creating an Iterator
 
-- ``Swift/AsyncThrowingStream/makeAsyncIterator()``
-- ``Swift/AsyncThrowingStream/Iterator``
+- ``makeAsyncIterator()``
+- ``Iterator``

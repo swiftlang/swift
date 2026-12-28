@@ -4,16 +4,17 @@
 
 ### Producing Elements
 
-- ``Swift/AsyncStream/Continuation/yield(_:)``
-- ``Swift/AsyncStream/Continuation/yield(with:)``
-- ``Swift/AsyncStream/Continuation/yield()``
-- ``Swift/AsyncStream/Continuation/YieldResult``
+- ``yield(_:)``
+- ``yield(with:)``
+- ``yield()``
+- ``YieldResult``
+- ``BufferingPolicy``
 
 ### Finishing the Stream
 
-- ``Swift/AsyncStream/Continuation/finish()``
+- ``finish()``
 
 ### Handling Termination
 
-- ``Swift/AsyncStream/Continuation/onTermination``
-- ``Swift/AsyncStream/Continuation/Termination``
+- ``onTermination``
+- ``Termination``

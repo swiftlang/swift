@@ -4,48 +4,48 @@
 
 ### Creating a Continuation-Based Stream
 
-- ``Swift/AsyncStream/init(_:bufferingPolicy:_:)``
-- ``Swift/AsyncStream/Continuation/BufferingPolicy``
-- ``Swift/AsyncStream/Continuation``
+- ``init(_:bufferingPolicy:_:)``
+- ``makeStream(of:bufferingPolicy:)``
+- ``Continuation/BufferingPolicy``
+- ``Continuation``
 
 ### Creating a Stream from an Asynchronous Function
 
-- ``Swift/AsyncStream/init(unfolding:onCancel:)``
+- ``init(unfolding:onCancel:)``
 
 ### Finding Elements
 
-- ``Swift/AsyncStream/contains(_:)``
-- ``Swift/AsyncStream/contains(where:)``
-- ``Swift/AsyncStream/allSatisfy(_:)``
-- ``Swift/AsyncStream/first(where:)``
-- ``Swift/AsyncStream/min()``
-- ``Swift/AsyncStream/min(by:)``
-- ``Swift/AsyncStream/max()``
-- ``Swift/AsyncStream/max(by:)``
+- ``contains(_:)``
+- ``contains(where:)``
+- ``allSatisfy(_:)``
+- ``first(where:)``
+- ``min()``
+- ``min(by:)``
+- ``max()``
+- ``max(by:)``
 
 ### Selecting Elements
 
-- ``Swift/AsyncStream/prefix(_:)``
-- ``Swift/AsyncStream/prefix(while:)``
+- ``prefix(_:)``
+- ``prefix(while:)``
 
 ### Excluding Elements
 
-- ``Swift/AsyncStream/dropFirst(_:)``
-- ``Swift/AsyncStream/drop(while:)``
-- ``Swift/AsyncStream/filter(_:)``
+- ``dropFirst(_:)``
+- ``drop(while:)``
+- ``filter(_:)``
 
 ### Transforming a Sequence
 
-- ``Swift/AsyncStream/map(_:)-58nsf``
-- ``Swift/AsyncStream/map(_:)-4a4la``
-- ``Swift/AsyncStream/compactMap(_:)-7mgjd``
-- ``Swift/AsyncStream/compactMap(_:)-944op``
-- ``Swift/AsyncStream/flatMap(_:)-vhhr``
-- ``Swift/AsyncStream/reduce(_:_:)``
-- ``Swift/AsyncStream/reduce(into:_:)``
+- ``map(_:)-58nsf``
+- ``map(_:)-4a4la``
+- ``compactMap(_:)-7mgjd``
+- ``compactMap(_:)-944op``
+- ``flatMap(_:)-vhhr``
+- ``reduce(_:_:)``
+- ``reduce(into:_:)``
 
 ### Creating an Iterator
 
-- ``Swift/AsyncStream/makeAsyncIterator()``
-- ``Swift/AsyncStream/Iterator``
-
+- ``makeAsyncIterator()``
+- ``Iterator``
