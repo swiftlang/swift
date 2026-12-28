@@ -242,7 +242,13 @@ extension SIMD {
   /// ```
   @_transparent
   public mutating func replace(with other: Self, where mask: SIMDMask<MaskStorage>) {
-    for i in indices { self[i] = mask[i] ? other[i] : self[i] }
+    if _isConcrete(Self.self) {
+      Self._forEachLane(scalarCount) { i in
+        self[i] = mask[i] ? other[i] : self[i]
+      }
+    } else {
+      for i in indices { self[i] = mask[i] ? other[i] : self[i] }
+    }
   }
   
   /// Creates a vector from the specified elements.
@@ -890,39 +896,6 @@ extension SIMD where Scalar: FixedWidthInteger {
     return result
   }
   
-  @export(implementation) @_transparent
-  internal static func _apply16(
-    _ a: Self, _ b: Self, into result: inout Self, startingAt start: Int,
-    _ operation: (Scalar, Scalar) -> Scalar
-  ) {
-    for offset in 0..<16 {
-      let i = start + offset
-      result[i] = operation(a[i], b[i])
-    }
-  }
-
-  @export(implementation) @_transparent
-  internal static func _applyBitwise(
-    _ a: Self, _ b: Self, _ operation: (Scalar, Scalar) -> Scalar
-  ) -> Self {
-    var result = Self()
-    let count = result.scalarCount
-    // The optimizer can leave a scalar loop for 32 or 64 lanes. Give it
-    // 16-lane loops with constant offsets so it can fully unroll each one.
-    // Keep a single loop when the vector type is unknown.
-    if _isConcrete(Self.self), count == 32 || count == 64 {
-      _apply16(a, b, into: &result, startingAt: 0, operation)
-      _apply16(a, b, into: &result, startingAt: 16, operation)
-      if count == 64 {
-        _apply16(a, b, into: &result, startingAt: 32, operation)
-        _apply16(a, b, into: &result, startingAt: 48, operation)
-      }
-    } else {
-      for i in 0..<count { result[i] = operation(a[i], b[i]) }
-    }
-    return result
-  }
-
   /// Returns the pointwise result of a bitwise AND operation on the operands.
   ///
   /// - Parameters:
@@ -930,7 +903,9 @@ extension SIMD where Scalar: FixedWidthInteger {
   ///   - b: The right-hand side operand.
   @_transparent
   public static func &(a: Self, b: Self) -> Self {
-    _applyBitwise(a, b, &)
+    var result = Self()
+    _forEachLane(result.scalarCount) { i in result[i] = a[i] & b[i] }
+    return result
   }
   
   /// Returns the pointwise result of a bitwise XOR operation on the operands.
@@ -940,7 +915,9 @@ extension SIMD where Scalar: FixedWidthInteger {
   ///   - b: The right-hand side operand.
   @_transparent
   public static func ^(a: Self, b: Self) -> Self {
-    _applyBitwise(a, b, ^)
+    var result = Self()
+    _forEachLane(result.scalarCount) { i in result[i] = a[i] ^ b[i] }
+    return result
   }
   
   /// Returns the pointwise result of a bitwise OR operation on the operands.
@@ -950,7 +927,9 @@ extension SIMD where Scalar: FixedWidthInteger {
   ///   - b: The right-hand side operand.
   @_transparent
   public static func |(a: Self, b: Self) -> Self {
-    _applyBitwise(a, b, |)
+    var result = Self()
+    _forEachLane(result.scalarCount) { i in result[i] = a[i] | b[i] }
+    return result
   }
   
   /// Returns the pointwise result of shifting `a` left by `b`, masking the
@@ -1065,7 +1044,7 @@ extension SIMD where Scalar: FloatingPoint {
   @_transparent
   public static func +(a: Self, b: Self) -> Self {
     var result = Self()
-    for i in result.indices { result[i] = a[i] + b[i] }
+    _forEachLane(result.scalarCount) { i in result[i] = a[i] + b[i] }
     return result
   }
   
@@ -1077,7 +1056,7 @@ extension SIMD where Scalar: FloatingPoint {
   @_transparent
   public static func -(a: Self, b: Self) -> Self {
     var result = Self()
-    for i in result.indices { result[i] = a[i] - b[i] }
+    _forEachLane(result.scalarCount) { i in result[i] = a[i] - b[i] }
     return result
   }
   
@@ -1089,7 +1068,7 @@ extension SIMD where Scalar: FloatingPoint {
   @_transparent
   public static func *(a: Self, b: Self) -> Self {
     var result = Self()
-    for i in result.indices { result[i] = a[i] * b[i] }
+    _forEachLane(result.scalarCount) { i in result[i] = a[i] * b[i] }
     return result
   }
   
@@ -1101,7 +1080,7 @@ extension SIMD where Scalar: FloatingPoint {
   @_transparent
   public static func /(a: Self, b: Self) -> Self {
     var result = Self()
-    for i in result.indices { result[i] = a[i] / b[i] }
+    _forEachLane(result.scalarCount) { i in result[i] = a[i] / b[i] }
     return result
   }
   
@@ -2285,5 +2264,30 @@ extension SIMD where Self: AdditiveArithmetic, Self.Scalar: FloatingPoint {
   @export(implementation)
   public static func -=(a: inout Self, b: Self) {
     a = a - b
+  }
+}
+
+extension SIMD {
+
+  @export(implementation) @_transparent
+  internal static func _forEachLane16(startingAt start: Int, _ body: (Int) -> Void) {
+    for offset in 0..<16 { body(start + offset) }
+  }
+
+  @export(implementation) @_transparent
+  internal static func _forEachLane(_ count: Int, _ body: (Int) -> Void) {
+    // The optimizer can leave a scalar loop for 32 or 64 lanes. Give it
+    // 16-lane loops with constant offsets so it can fully unroll each one.
+    // Keep a single loop when the vector type is unknown.
+    if _isConcrete(Self.self), count == 32 || count == 64 {
+      _forEachLane16(startingAt: 0, body)
+      _forEachLane16(startingAt: 16, body)
+      if count == 64 {
+        _forEachLane16(startingAt: 32, body)
+        _forEachLane16(startingAt: 48, body)
+      }
+    } else {
+      for i in 0..<count { body(i) }
+    }
   }
 }
