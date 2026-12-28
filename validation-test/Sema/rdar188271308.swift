@@ -6,5 +6,5 @@ final class R {
 }
 
 func test(_ o: R) {
-  _ = o.missing(R.get()!) // expected-error {{failed to produce diagnostic for expression; please submit a bug report}}
+  _ = o.missing(R.get()!) // expected-error {{value of type 'R' has no member 'missing'}}
 }

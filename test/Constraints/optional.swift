@@ -677,3 +677,18 @@ do {
     // expected-note@-4 {{force-unwrap using '!' to abort execution if the optional value contains 'nil'}}
   }
 }
+
+// A force-unwrapped argument of a missing function is a hole before the solver
+// chooses one of the declarations of `target`.
+do {
+  struct Link {
+    var target: Int?
+    func target(from base: Int) -> Int? { base }
+  }
+
+  func test(_ link: Link) {
+    Link.missing(link.target!) // expected-error {{type 'Link' has no member 'missing'}}
+    let _ = Link.missing(link.target!) // expected-error {{type 'Link' has no member 'missing'}}
+    Link.missing.open(link.target!) // expected-error {{type 'Link' has no member 'missing'}}
+  }
+}
