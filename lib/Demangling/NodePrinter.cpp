@@ -1193,12 +1193,49 @@ void NodePrinter::printFunctionSigSpecializationParams(NodePointer Node,
   unsigned Idx = 0;
   unsigned argIdx = 0;
   unsigned End = Node->getNumChildren();
+  auto getThunkKinds = [&]() -> StringRef {
+    // The old mangling used a payload for the closure name itself. A thunk
+    // list is always followed by a root or thunk identifier.
+    if (Idx + 1 < End &&
+        Node->getChild(Idx)->getKind() ==
+            Node::Kind::FunctionSignatureSpecializationParamPayload &&
+        Node->getChild(Idx + 1)->getKind() == Node::Kind::Identifier)
+      return Node->getChild(Idx++)->getText();
+    return {};
+  };
+  auto printTypes = [&] {
+    unsigned Start = Idx;
+    while (Idx < End && Node->getChild(Idx)->getKind() == Node::Kind::Type) {
+      if (Idx != Start)
+        Printer << ", ";
+      print(Node->getChild(Idx++), depth + 1);
+    }
+  };
+  auto printThunks = [&](StringRef Thunks, bool IsDifferentiable = false) {
+    for (char Thunk : Thunks) {
+      if (Idx == End)
+        return;
+      Printer << ", ";
+      if (IsDifferentiable)
+        Printer << (Thunk == 'T'   ? "Original "
+                    : Thunk == 'J' ? "JVP "
+                                   : "VJP ");
+      Printer << "Thunk : ";
+      print(Node->getChild(Idx++), depth + 1);
+      if (Idx < End && Node->getChild(Idx)->getKind() == Node::Kind::Type) {
+        Printer << "<";
+        printTypes();
+        Printer << ">";
+      }
+    }
+  };
   while (Idx < End) {
     NodePointer child = Node->getChild(Idx);
     if (!child->hasIndex())
       return;
     unsigned V = child->getIndex();
     auto K = FunctionSigSpecializationParamKind(V);
+    StringRef Thunks;
     switch (K) {
     case FunctionSigSpecializationParamKind::BoxToValue:
     case FunctionSigSpecializationParamKind::BoxToStack:
@@ -1256,25 +1293,17 @@ void NodePrinter::printFunctionSigSpecializationParams(NodePointer Node,
       break;
     case FunctionSigSpecializationParamKind::ClosureProp:
     case FunctionSigSpecializationParamKind::EscapingClosureProp:
-      if (Idx + 2 > End)
-        return;
       Printer << "[";
       print(Node->getChild(Idx++), depth + 1);
+      Thunks = getThunkKinds();
+      if (Idx == End)
+        return;
       Printer << " : ";
       print(Node->getChild(Idx++), depth + 1);
       Printer << ", Argument Types : [";
-      for (unsigned e = Node->getNumChildren(); Idx < e;) {
-        NodePointer child = Node->getChild(Idx);
-        // Until we no longer have a type node, keep demangling.
-        if (child->getKind() != Node::Kind::Type)
-          break;
-        print(child, depth + 1);
-        ++Idx;
-
-        // If we are not done, print the ", ".
-        if (Idx < e && Node->getChild(Idx)->hasText())
-          Printer << ", ";
-      }
+      printTypes();
+      Printer << "]";
+      printThunks(Thunks);
       Printer << "]";
       break;
     case FunctionSigSpecializationParamKind::ClosurePropPreviousArg:
@@ -1284,13 +1313,15 @@ void NodePrinter::printFunctionSigSpecializationParams(NodePointer Node,
       print(Node->getChild(Idx++), depth + 1);
       Printer << " ";
       print(Node->getChild(Idx++), depth + 1);
+      printThunks(getThunkKinds());
       Printer << "]";
       break;
     case FunctionSigSpecializationParamKind::DifferentiableFunctionProp:
-      if (Idx + 7 > End)
-        return;
       Printer << "[";
       print(Node->getChild(Idx++), depth + 1);
+      Thunks = getThunkKinds();
+      if (Idx + 6 > End)
+        return;
       Printer << ", Components : [";
       for (int I = 0; I != 3; ++I) {
         if (I != 0)
@@ -1299,7 +1330,9 @@ void NodePrinter::printFunctionSigSpecializationParams(NodePointer Node,
         Printer << " : ";
         print(Node->getChild(Idx++), depth + 1);
       }
-      Printer << "]]";
+      Printer << "]";
+      printThunks(Thunks, /*IsDifferentiable=*/true);
+      Printer << "]";
       break;
     default:
       assert(
@@ -2045,7 +2078,7 @@ NodePointer NodePrinter::print(NodePointer Node, unsigned depth,
       Printer << "Differentiable Function Propagated";
       return nullptr;
     case FunctionSigSpecializationParamKind::ClosurePropPreviousArg:
-      Printer << "Same As Argument";
+      Printer << "Same Root As Argument";
       return nullptr;
     case FunctionSigSpecializationParamKind::ExistentialToGeneric:
     case FunctionSigSpecializationParamKind::Dead:

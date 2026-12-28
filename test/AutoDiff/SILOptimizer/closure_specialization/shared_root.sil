@@ -1,0 +1,37 @@
+// RUN: %target-sil-opt -enable-sil-verify-all -autodiff-closure-specialization -sil-combine %s -o - | %FileCheck %s
+
+sil_stage canonical
+
+import Swift
+
+sil @root : $@convention(thin) (Float, Float) -> Float
+sil [reabstraction_thunk] @wrap : $@convention(thin) (Float, @owned @callee_guaranteed (Float) -> Float) -> Float
+
+// The unapplied seed occupies callee argument 0. Both captures share the
+// root at argument 1, but only the second goes through @wrap (C1T).
+// CHECK-LABEL: sil private [ossa] @$s4pair4rootSf4wrapTf1nEC1T_n : $@convention(thin) (Float, Float) -> Float {
+sil private [ossa] @pair : $@convention(thin) (Float, @owned @callee_guaranteed (Float) -> Float, @owned @callee_guaranteed (Float) -> Float) -> Float {
+bb0(%seed : $Float, %f : @owned $@callee_guaranteed (Float) -> Float, %g : @owned $@callee_guaranteed (Float) -> Float):
+  %a = apply %f(%seed) : $@callee_guaranteed (Float) -> Float
+  %b = apply %g(%a) : $@callee_guaranteed (Float) -> Float
+  destroy_value %g
+  destroy_value %f
+  return %b : $Float
+}
+
+// CHECK-LABEL: sil hidden [ossa] @$s4test1iyS2fFTJrSpSr
+// CHECK-NOT:     partial_apply
+// CHECK:         [[PB:%.*]] = function_ref @$s4pair4rootSf4wrapTf1nEC1T_n
+// CHECK:         partial_apply [callee_guaranteed] [[PB]](%0)
+sil hidden [ossa] @$s4test1iyS2fFTJrSpSr : $@convention(thin) (Float) -> (Float, @owned @callee_guaranteed (Float) -> Float) {
+bb0(%x : $Float):
+  %r = function_ref @root : $@convention(thin) (Float, Float) -> Float
+  %c = partial_apply [callee_guaranteed] %r(%x) : $@convention(thin) (Float, Float) -> Float
+  %copy = copy_value %c
+  %t = function_ref @wrap : $@convention(thin) (Float, @owned @callee_guaranteed (Float) -> Float) -> Float
+  %w = partial_apply [callee_guaranteed] %t(%copy) : $@convention(thin) (Float, @owned @callee_guaranteed (Float) -> Float) -> Float
+  %p = function_ref @pair : $@convention(thin) (Float, @owned @callee_guaranteed (Float) -> Float, @owned @callee_guaranteed (Float) -> Float) -> Float
+  %pb = partial_apply [callee_guaranteed] %p(%c, %w) : $@convention(thin) (Float, @owned @callee_guaranteed (Float) -> Float, @owned @callee_guaranteed (Float) -> Float) -> Float
+  %result = tuple (%x : $Float, %pb : $@callee_guaranteed (Float) -> Float)
+  return %result : $(Float, @callee_guaranteed (Float) -> Float)
+}

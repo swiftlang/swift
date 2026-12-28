@@ -214,7 +214,7 @@ bb0(%0 : $Float, %1 : @owned $@callee_guaranteed (Float) -> X.TangentVector):
 
 sil hidden [ossa] @$s5test21g1xSfAA1XV_tFTJrSpSr : $@convention(thin) (X) -> (Float, @owned @callee_guaranteed (Float) -> X.TangentVector) {
 bb0(%0 : $X):
-  // CHECK:         sil shared [ossa] @$s10pullback_g0A2_fTf1nc_n : $@convention(thin) (Float) -> X.TangentVector {
+  // CHECK:         sil shared [ossa] @$s10pullback_g0A2_f28$sS3fIegydd_TJSpSSUpSrUSUPSRTf1ncT_n : $@convention(thin) (Float) -> X.TangentVector {
   // CHECK:         bb0(%0 : $Float):
   // CHECK:           %[[#D3:]] = function_ref @$sS3fIegydd_TJSpSSUpSrUSUPSR : $@convention(thin) (Float, @guaranteed @callee_guaranteed (Float, Double) -> X.TangentVector) -> X.TangentVector
   // CHECK:           %[[#D1:]] = function_ref @pullback_f : $@convention(thin) (Float, Double) -> X.TangentVector
@@ -227,7 +227,7 @@ bb0(%0 : $X):
   // CHECK:           %[[#D6:]] = struct_extract %0 : $X, #X.a
   // COMBINE-NOT:     function_ref @pullback_f
   // COMBINE-NOT:     function_ref @$sS3fIegydd_TJSpSSUpSrUSUPSR
-  // CHECK:           %[[#D7:]] = function_ref @$s10pullback_g0A2_fTf1nc_n : $@convention(thin) (Float) -> X.TangentVector
+  // CHECK:           %[[#D7:]] = function_ref @$s10pullback_g0A2_f28$sS3fIegydd_TJSpSSUpSrUSUPSRTf1ncT_n : $@convention(thin) (Float) -> X.TangentVector
   // COMBINE:         %[[#D8:]] = thin_to_thick_function %[[#D7]] : $@convention(thin) (Float) -> X.TangentVector to $@callee_guaranteed (Float) -> X.TangentVector
   // CHECK:           %[[#D9:]] = tuple (%[[#D6]] : $Float, %[[#D8]] : $@callee_guaranteed (Float) -> X.TangentVector)
   // CHECK:           return %[[#D9]]
@@ -272,7 +272,7 @@ bb0(%0 : $Float, %1 : @owned $@callee_guaranteed (Float) -> Float):
 // reverse-mode derivative of h(x:)
 sil hidden [ossa] @$s5test21h1xS2f_tFTJrSpSr : $@convention(thin) (Float) -> (Float, @owned @callee_guaranteed (Float) -> Float) {
 bb0(%0 : $Float):
-  // COMBINE:       sil private [signature_optimized_thunk] [heuristic_always_inline] [ossa] @$s10pullback_h0A14_f_specializedxq_q0_Ri_zRi1_zRi0_zRi__Ri1__Ri0__Ri_0_Ri1_0_Ri0_0_r1_lyS3fIsegnrr_Tf1nE_n : $@convention(thin) (Float, @owned @callee_guaranteed @substituted <τ_0_0, τ_0_1, τ_0_2> (@in_guaranteed τ_0_0) -> (@out τ_0_1, @out τ_0_2) for <Float, Float, Float>) -> Float {
+  // COMBINE:       sil private [signature_optimized_thunk] [heuristic_always_inline] [ossa] @[[H_PB:\$s10pullback_h0A14_f_specialized[^ ]+Tf1nET_n]] : $@convention(thin) (Float, @owned @callee_guaranteed @substituted <τ_0_0, τ_0_1, τ_0_2> (@in_guaranteed τ_0_0) -> (@out τ_0_1, @out τ_0_2) for <Float, Float, Float>) -> Float {
   // COMBINE:       bb0(%0 : $Float, %1 : @owned $@callee_guaranteed @substituted <τ_0_0, τ_0_1, τ_0_2> (@in_guaranteed τ_0_0) -> (@out τ_0_1, @out τ_0_2) for <Float, Float, Float>):
   // COMBINE:         %[[#E8:]] = function_ref @$sS2fIegnr_S2fIegyd_TR : $@convention(thin) (Float, @guaranteed @callee_guaranteed (@in_guaranteed Float) -> @out Float) -> Float
   // COMBINE:         %[[#E6:]] = function_ref @pullback_f_specialized : $@convention(thin) (@in_guaranteed Float, @owned @callee_guaranteed @substituted <τ_0_0, τ_0_1, τ_0_2> (@in_guaranteed τ_0_0) -> (@out τ_0_1, @out τ_0_2) for <Float, Float, Float>) -> @out Float
@@ -293,7 +293,7 @@ bb0(%0 : $Float):
   // COMBINE:         %[[#E6:]] = partial_apply [callee_guaranteed] %[[#E5]](%[[#E4]]) : $@convention(thin) (@in_guaranteed Float, @guaranteed @callee_guaranteed (Float) -> (Float, Float)) -> (@out Float, @out Float)
   // COMBINE:         %[[#E7:]] = convert_function %[[#E6]] : $@callee_guaranteed (@in_guaranteed Float) -> (@out Float, @out Float) to $@callee_guaranteed @substituted <τ_0_0, τ_0_1, τ_0_2> (@in_guaranteed τ_0_0) -> (@out τ_0_1, @out τ_0_2) for <Float, Float, Float>
   // COMBINE:         %[[#E13:]] = struct $Float (%[[#E12]] : $Builtin.FPIEEE32)
-  // COMBINE:         %[[#E14:]] = function_ref @$s10pullback_h0A14_f_specializedxq_q0_Ri_zRi1_zRi0_zRi__Ri1__Ri0__Ri_0_Ri1_0_Ri0_0_r1_lyS3fIsegnrr_Tf1nE_n : $@convention(thin) (Float, @owned @callee_guaranteed @substituted <τ_0_0, τ_0_1, τ_0_2> (@in_guaranteed τ_0_0) -> (@out τ_0_1, @out τ_0_2) for <Float, Float, Float>) -> Float
+  // COMBINE:         %[[#E14:]] = function_ref @[[H_PB]] : $@convention(thin) (Float, @owned @callee_guaranteed @substituted <τ_0_0, τ_0_1, τ_0_2> (@in_guaranteed τ_0_0) -> (@out τ_0_1, @out τ_0_2) for <Float, Float, Float>) -> Float
   // COMBINE:         %[[#E15:]] = partial_apply [callee_guaranteed] %9(%7) : $@convention(thin) (Float, @owned @callee_guaranteed @substituted <τ_0_0, τ_0_1, τ_0_2> (@in_guaranteed τ_0_0) -> (@out τ_0_1, @out τ_0_2) for <Float, Float, Float>) -> Float
   // COMBINE:         %[[#E16:]] = tuple (%[[#E13]] : $Float, %[[#E15]] : $@callee_guaranteed (Float) -> Float)
   // COMBINE:         return %[[#E16]] : $(Float, @callee_guaranteed (Float) -> Float)
@@ -343,7 +343,7 @@ bb0(%0 : $Float, %1 : @owned $@callee_guaranteed (Float) -> Float):
 
 sil hidden [ossa] @$s5test21z1xS2f_tFTJrSpSr : $@convention(thin) (Float) -> (Float, @owned @callee_guaranteed (Float) -> Float) {
 bb0(%0 : $Float):
-  // CHECK:         sil private [signature_optimized_thunk] [heuristic_always_inline] [ossa] @$s10pullback_z0A14_y_specializedTf1nc_n : $@convention(thin) (Float) -> Float {
+  // CHECK:         sil private [signature_optimized_thunk] [heuristic_always_inline] [ossa] @$s10pullback_z0A14_y_specialized19reabstraction_thunkTf1ncT_n : $@convention(thin) (Float) -> Float {
   // CHECK:         bb0(%0 : $Float):
   // CHECK:           %[[#F3:]] = function_ref @reabstraction_thunk : $@convention(thin) (Float, @guaranteed @callee_guaranteed (@in_guaranteed Float) -> @out Float) -> Float
   // CHECK:           %[[#F1:]] = function_ref @pullback_y_specialized : $@convention(thin) (@in_guaranteed Float) -> @out Float
@@ -355,7 +355,7 @@ bb0(%0 : $Float):
   // CHECK:         bb0(%0 : $Float):
   // COMBINE-NOT:   function_ref @pullback_y_specialized
   // COMBINE-NOT:   function_ref @reabstraction_thunk
-  // CHECK:         %[[#F6:]] = function_ref @$s10pullback_z0A14_y_specializedTf1nc_n : $@convention(thin) (Float) -> Float
+  // CHECK:         %[[#F6:]] = function_ref @$s10pullback_z0A14_y_specialized19reabstraction_thunkTf1ncT_n : $@convention(thin) (Float) -> Float
   // COMBINE:       %[[#F7:]] = thin_to_thick_function %[[#F6]] : $@convention(thin) (Float) -> Float to $@callee_guaranteed (Float) -> Float
   // CHECK:         %[[#F8:]] = tuple (%0 : $Float, %[[#F7]] : $@callee_guaranteed (Float) -> Float)
   // CHECK:         return %[[#F8]]

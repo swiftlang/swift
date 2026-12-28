@@ -249,6 +249,7 @@ struct BridgedPassContext {
 
   struct ClosureArgMangling {
     SwiftInt argIdx;
+    BridgedValue value;
     OptionalBridgedInstruction inst;
     SwiftInt otherArgIdx;
   };

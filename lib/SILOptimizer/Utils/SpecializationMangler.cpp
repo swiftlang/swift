@@ -53,17 +53,20 @@ void FunctionSignatureSpecializationMangler::setArgumentDead(
 }
 
 void FunctionSignatureSpecializationMangler::setArgumentClosureProp(
-    unsigned OrigArgIdx, SILInstruction *closure) {
+    unsigned OrigArgIdx, SILValue argument, SILInstruction *closure) {
   ASSERT(isa<PartialApplyInst>(closure) || isa<ThinToThickFunctionInst>(closure));
   auto &Info = OrigArgs[OrigArgIdx];
   Info.kind = ArgumentModifier::ClosureProp;
+  Info.closureArgument = argument;
   Info.inst = closure;
 }
 
 void FunctionSignatureSpecializationMangler::setArgumentClosurePropPreviousArg(
-    unsigned OrigArgIdx, unsigned otherArgIdx) {
+    unsigned OrigArgIdx, SILValue argument, unsigned otherArgIdx) {
+  ASSERT(OrigArgs[otherArgIdx].kind == ArgumentModifier::ClosureProp);
   auto &Info = OrigArgs[OrigArgIdx];
   Info.kind = ArgumentModifier::ClosurePropPreviousArg;
+  Info.closureArgument = argument;
   Info.otherArgIdx = otherArgIdx;
 }
 
@@ -280,6 +283,30 @@ FunctionSignatureSpecializationMangler::mangleClosureProp(SILInstruction *Inst) 
   }
 }
 
+// Closure specialization clones the entire forwarding chain. Even with the
+// same root and final type, the intervening thunks can change behavior, e.g.
+// converting Int? to Any? directly or first boxing it as Any.
+void FunctionSignatureSpecializationMangler::mangleClosureThunks(
+    SILValue argument, SILInstruction *root, char tag) {
+  while (argument != cast<SingleValueInstruction>(root)) {
+    auto *inst = cast<SingleValueInstruction>(argument);
+    if (auto *thunk = dyn_cast<PartialApplyInst>(inst)) {
+      auto *callee = thunk->getReferencedFunctionOrNull();
+      ASSERT(callee && thunk->getNumArguments() == 1);
+      ArgOpBuffer << tag;
+      appendIdentifier(callee->getName());
+      for (auto type : thunk->getSubstitutionMap().getReplacementTypes())
+        appendType(type, nullptr);
+      argument = thunk->getArgument(0);
+    } else {
+      // Swift already validated the chain. Only mark_dependence has
+      // another real operand, the dependence base.
+      ASSERT(inst->getNumRealOperands() == 1 || isa<MarkDependenceInst>(inst));
+      argument = inst->getOperand(0);
+    }
+  }
+}
+
 void FunctionSignatureSpecializationMangler::mangleDifferentiableFunctionProp(
     const DifferentiableFunctionInfo &Info) {
   auto *DFI = cast<DifferentiableFunctionInst>(Info.inst);
@@ -296,6 +323,12 @@ void FunctionSignatureSpecializationMangler::mangleDifferentiableFunctionProp(
                   NormalDifferentiableFunctionTypeComponent::Original);
   MangleComponent(Info.jvpRoot, NormalDifferentiableFunctionTypeComponent::JVP);
   MangleComponent(Info.vjpRoot, NormalDifferentiableFunctionTypeComponent::VJP);
+
+  using Component = NormalDifferentiableFunctionTypeComponent;
+  mangleClosureThunks(DFI->getExtractee(Component::Original), Info.originalRoot,
+                      'T');
+  mangleClosureThunks(DFI->getExtractee(Component::JVP), Info.jvpRoot, 'J');
+  mangleClosureThunks(DFI->getExtractee(Component::VJP), Info.vjpRoot, 'V');
 }
 
 void FunctionSignatureSpecializationMangler::mangleArgument(ArgInfo argInfo) {
@@ -308,6 +341,7 @@ void FunctionSignatureSpecializationMangler::mangleArgument(ArgInfo argInfo) {
 
   case ArgumentModifier::ClosureProp:
     mangleClosureProp(argInfo.inst);
+    mangleClosureThunks(argInfo.closureArgument, argInfo.inst, 'T');
     return;
 
   case ArgumentModifier::Unmodified:
@@ -328,6 +362,8 @@ void FunctionSignatureSpecializationMangler::mangleArgument(ArgInfo argInfo) {
 
   case ArgumentModifier::ClosurePropPreviousArg:
     ArgOpBuffer << 'C' << argInfo.otherArgIdx;
+    mangleClosureThunks(argInfo.closureArgument,
+                        OrigArgs[argInfo.otherArgIdx].inst, 'T');
     return;
 
   case ArgumentModifier::DifferentiableFunctionProp:

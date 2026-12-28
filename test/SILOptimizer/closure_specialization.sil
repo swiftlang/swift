@@ -608,7 +608,7 @@ bb0(%0 : $*Int, %1 : @guaranteed $@noescape @callee_guaranteed () -> @out Int):
 
 sil [reabstraction_thunk] @reabstractionThunk : $@convention(thin) (@noescape @callee_guaranteed () -> Int) -> @out Int
 
-// CHECK-LABEL: sil shared [ossa] @$s25testClosureThunkNoEscape20aB14ConvertHelper2SiTf1nE_n : $@convention(thin) (Int) -> @out Int
+// CHECK-LABEL: sil shared [ossa] @$s25testClosureThunkNoEscape20aB14ConvertHelper2Si013reabstractionC0Tf1nET_n : $@convention(thin) (Int) -> @out Int
 // CHECK: [[PA1:%.*]] = partial_apply
 // CHECK: convert_escape_to_noescape
 // CHECK: [[PA2:%.*]] = partial_apply
@@ -620,7 +620,7 @@ sil [reabstraction_thunk] @reabstractionThunk : $@convention(thin) (@noescape @c
 // CHECK: return
 
 // CHECK-LABEL: sil [ossa] @reabstractionTest : $@convention(thin) (Int) -> ()
-// CHECK: [[F:%.*]] = function_ref @$s25testClosureThunkNoEscape20aB14ConvertHelper2SiTf1nE_n
+// CHECK: [[F:%.*]] = function_ref @$s25testClosureThunkNoEscape20aB14ConvertHelper2Si013reabstractionC0Tf1nET_n
 // CHECK: apply [[F]]
 // CHECK: return
 sil [ossa] @reabstractionTest : $(Int) -> () {
@@ -660,7 +660,7 @@ entry(%empty : $*(), %closure : @owned $@noescape @callee_guaranteed @substitute
 // CHECK:         [[HELPER:%[^,]+]] = function_ref @testClosureConvertHelper3
 // CHECK:         [[CLOSURE:%[^,]+]] = partial_apply [callee_guaranteed] [[HELPER]]
 // CHECK:         [[NOESCAPE_CLOSURE:%[^,]+]] = convert_escape_to_noescape [[CLOSURE]]
-// CHECK:         [[SPECIALIZATION:%[^,]+]] = function_ref @$s25testClosureThunkNoEscape30aB14ConvertHelper3SiTf1nE_n
+// CHECK:         [[SPECIALIZATION:%[^,]+]] = function_ref @$s25testClosureThunkNoEscape30aB14ConvertHelper3Si19reabstractionThunk3Tf1nET_n
 // CHECK:         apply [[SPECIALIZATION]]{{.*}}
 // CHECK:         destroy_value [[CLOSURE]]
 // CHECK:         destroy_value [[NOESCAPE_CLOSURE]]
@@ -710,7 +710,7 @@ bb2(%error : $any Error):
 // CHECK:         [[HELPER:%[^,]+]] = function_ref @testThrowingClosureConvertHelper
 // CHECK:         [[CLOSURE:%[^,]+]] = partial_apply [callee_guaranteed] [[HELPER]]
 // CHECK:         [[NOESCAPE_CLOSURE:%[^,]+]] = convert_escape_to_noescape [[CLOSURE]]
-// CHECK:         [[SPECIALIZATION:%[^,]+]] = function_ref @$s32testClosureThunkNoEscapeThrowing0afB13ConvertHelperSiTf1nE_n
+// CHECK:         [[SPECIALIZATION:%[^,]+]] = function_ref @$s32testClosureThunkNoEscapeThrowing0afB13ConvertHelperSi013reabstractioncF0Tf1nET_n
 // CHECK:         try_apply [[SPECIALIZATION]]{{.*}}normal [[NORMAL_BLOCK:bb[0-9]+]], error [[ERROR_BLOCK:bb[0-9]+]]
 // CHECK:       [[NORMAL_BLOCK]]
 // CHECK:         destroy_value [[NOESCAPE_CLOSURE]]
@@ -764,7 +764,7 @@ bb0(%0 : $*Int, %1 : @owned $@callee_guaranteed () -> @out Int):
 // CHECK: [[CVT:%.*]] = convert_escape_to_noescape [[PA]]
 // CHECK: [[F2:%.*]] = function_ref @reabstractionThunk
 // CHECK: [[PA2:%.*]] = partial_apply [callee_guaranteed] [[F2]]([[CVT]])
-// CHECK: [[F3:%.*]] = function_ref @$s17testClosureThunk40aB14ConvertHelper2SiTf1nE_n : $@convention(thin) (Int) -> @out Int
+// CHECK: [[F3:%.*]] = function_ref @$s17testClosureThunk40aB14ConvertHelper2Si18reabstractionThunkTf1nET_n : $@convention(thin) (Int) -> @out Int
 // CHECK:  apply [[F3]]([[STK]], %0)
 // CHECK:  destroy_value [[PA]]
 // CHECK:  dealloc_stack [[STK]]
@@ -792,7 +792,7 @@ sil [reabstraction_thunk] @reabstractionThunk2 : $@convention(thin) (@guaranteed
 // CHECK-LABEL: sil [ossa] @reabstractionTest3 : $@convention(thin) (Int) -> () {
 // CHECK: bb0(%0 : $Int):
 // CHECK:  [[STK:%.*]] = alloc_stack $Int
-// CHECK:  [[SPEC:%.*]] = function_ref @$s25testClosureThunkNoEscape20aB14ConvertHelper2SiTf1nE_n : $@convention(thin) (Int) -> @out Int // user: %9
+// CHECK:  [[SPEC:%.*]] = function_ref @$s25testClosureThunkNoEscape20aB14ConvertHelper2Si19reabstractionThunk2Tf1nET_n : $@convention(thin) (Int) -> @out Int // user: %9
 // CHECK:    = apply [[SPEC]]([[STK]], %0) : $@convention(thin) (Int) -> @out Int
 // CHECK:  dealloc_stack [[STK]] : $*Int
 // CHECK:  return
@@ -857,7 +857,7 @@ bb3:
 // CHECK-LABEL: sil [ossa] @reabstractionTest_on_stack
 // CHECK: bb0([[A:%.*]] : $Int):
 // CHECK:  [[R:%.*]] = alloc_stack $Int
-// CHECK:  [[F:%.*]] = function_ref @$s25testClosureThunkNoEscape20aB14ConvertHelper2SiTf1nc_n
+// CHECK:  [[F:%.*]] = function_ref @$s25testClosureThunkNoEscape20aB14ConvertHelper2Si013reabstractionC0Tf1ncT_n
 // CHECK: apply [[F]]([[R]], [[A]])
 sil [ossa] @reabstractionTest_on_stack : $(Int) -> () {
 bb0(%0 : $Int):
@@ -1238,10 +1238,17 @@ bb0(%0 : $*any P):
   return %9 : $()
 }
 
-// A concrete substitution does not depend on the caller, so specializing is fine.
+public struct Other : P {
+  public static func foo(cl: () -> Int) -> Int
+}
+
+// Concrete substitutions do not depend on the caller. They must distinguish
+// specializations even when they don't occur in the thunk's function type.
 // CHECK-LABEL: sil [ossa] @concrete_thunk :
-// CHECK:         [[F:%.*]] = function_ref @$s12take_closure0B5_bodyTf1c_n :
+// CHECK:         [[F:%.*]] = function_ref @$s12take_closure0B5_body13generic_thunk4main1SVTf1cT_n :
 // CHECK:         apply [[F]]()
+// CHECK:         [[G:%.*]] = function_ref @$s12take_closure0B5_body13generic_thunk4main5OtherVTf1cT_n :
+// CHECK:         apply [[G]]()
 // CHECK:       } // end sil function 'concrete_thunk'
 sil [ossa] @concrete_thunk : $@convention(thin) () -> () {
 bb0:
@@ -1252,6 +1259,9 @@ bb0:
   %6 = function_ref @take_closure : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> ()
   %7 = apply %6(%5) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> ()
   destroy_value %5 : $@noescape @callee_guaranteed () -> ()
+  %other = partial_apply [callee_guaranteed] [on_stack] %4<Other>(%3) : $@convention(thin) <T where T : P> (@guaranteed @noescape @callee_guaranteed () -> ()) -> ()
+  apply %6(%other) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> ()
+  destroy_value %other : $@noescape @callee_guaranteed () -> ()
   %9 = tuple ()
   return %9 : $()
 }
@@ -1330,7 +1340,7 @@ sil @useClosure : $@convention(thin) (@guaranteed @callee_guaranteed () -> Int) 
 // each of them before any closure is deleted.
 // CHECK-LABEL: sil [ossa] @testThunkPassedTwice :
 // CHECK:         [[C:%.*]] = partial_apply [callee_guaranteed] {{%.*}}(%0)
-// CHECK:         [[F:%.*]] = function_ref @$s13callTwoThunks25testClosureConvertHelper2SiTf1EC0_n
+// CHECK:         [[F:%.*]] = function_ref @$s13callTwoThunks25testClosureConvertHelper2Si19reabstractionThunk2ACTf1ETC0T_n
 // CHECK-NEXT:    apply [[F]](%0)
 // CHECK:         [[U:%.*]] = function_ref @useClosure
 // CHECK-NEXT:    apply [[U]]([[C]])

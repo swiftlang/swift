@@ -92,6 +92,7 @@ class FunctionSignatureSpecializationMangler : public SpecializationMangler {
 
   struct ArgInfo {
     ArgumentModifier kind;
+    SILValue closureArgument; // before looking through conversions and thunks
     union {
       SILInstruction *inst;
       unsigned otherArgIdx; // only for `ClosurePropPreviousArg`
@@ -122,8 +123,10 @@ public:
   void setArgumentConstantProp(unsigned OrigArgIdx, SILInstruction *constInst);
   void appendStringAsIdentifier(StringRef str);
 
-  void setArgumentClosureProp(unsigned OrigArgIdx, SILInstruction *closure);
-  void setArgumentClosurePropPreviousArg(unsigned OrigArgIdx, unsigned otherArgIdx);
+  void setArgumentClosureProp(unsigned OrigArgIdx, SILValue argument,
+                              SILInstruction *closure);
+  void setArgumentClosurePropPreviousArg(unsigned OrigArgIdx, SILValue argument,
+                                         unsigned otherArgIdx);
   void setArgumentDifferentiableFunctionProp(
       unsigned OrigArgIdx, SILInstruction *DifferentiableFunction,
       SILInstruction *OriginalRoot, SILInstruction *JVPRoot,
@@ -143,10 +146,11 @@ public:
   void setRemovedEffect(EffectKind effect);
 
   std::string mangle();
-  
+
 private:
   void mangleConstantProp(SILInstruction *constInst);
   void mangleClosureProp(SILInstruction *Inst);
+  void mangleClosureThunks(SILValue argument, SILInstruction *root, char tag);
   void mangleDifferentiableFunctionProp(const DifferentiableFunctionInfo &Info);
   void mangleArgument(ArgInfo argInfo);
   void mangleReturnValue(ReturnValueModifierIntBase RetMod);
