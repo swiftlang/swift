@@ -2,7 +2,7 @@
 
 ## Topics
 
-### Creating an Asynchronous Iterator 
+### Creating an Asynchronous Iterator
 
 - ``makeAsyncIterator()``
 
