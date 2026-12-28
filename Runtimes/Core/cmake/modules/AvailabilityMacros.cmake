@@ -4,6 +4,13 @@ configure_file("${SwiftCore_SWIFTC_SOURCE_DIR}/utils/availability-macros.def"
 file(STRINGS "${CMAKE_CURRENT_BINARY_DIR}/availability-macros.def" availability_defs)
 list(FILTER availability_defs EXCLUDE REGEX "^\\s*(#.*)?$")
 foreach(def ${availability_defs})
+  # A runtime that is always bundled with the binaries that use it is as
+  # available as the deployment target, whichever release first shipped the
+  # declaration in the OS.
+  if(SwiftCore_ENABLE_BUNDLED_RUNTIME_AVAILABILITY AND SwiftCore_SWIFT_AVAILABILITY_PLATFORM)
+    string(REGEX REPLACE ":.*" ":${SwiftCore_SWIFT_AVAILABILITY_PLATFORM} ${CMAKE_OSX_DEPLOYMENT_TARGET}" def "${def}")
+  endif()
+
   list(APPEND availability_definitions "-Xfrontend -define-availability -Xfrontend \"${def}\"")
 
   if("${def}" MATCHES "SwiftStdlib .*")
