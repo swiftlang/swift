@@ -115,7 +115,7 @@ enum MyEnum {
 // CHECKX:         "precise": "s:19cursor_symbol_graph1xSivp"
 // CHECKX:       },
 // CHECKX:       "kind": {
-// CHECKX:         "displayName": "Global Variable",
+// CHECKX:         "displayName": "Global variable",
 // CHECKX:         "identifier": "swift.var"
 // CHECKX:       },
 // CHECKX:       "location": {
@@ -251,7 +251,7 @@ enum MyEnum {
 // CHECKY:         "precise": "s:19cursor_symbol_graph1y33_153B1E8D9396FFABCE21DE5D3EC1833ALLSSvp"
 // CHECKY:       },
 // CHECKY:       "kind": {
-// CHECKY:         "displayName": "Global Variable",
+// CHECKY:         "displayName": "Global variable",
 // CHECKY:         "identifier": "swift.var"
 // CHECKY:       },
 // CHECKY:       "location": {
@@ -574,7 +574,7 @@ enum MyEnum {
 // CHECKBAR_ALL:         "precise": "s:19cursor_symbol_graph3FooV3bar1xyx_tSQRzlF"
 // CHECKBAR_ALL:       },
 // CHECKBAR_ALL:       "kind": {
-// CHECKBAR_ALL:         "displayName": "Instance Method",
+// CHECKBAR_ALL:         "displayName": "Instance method",
 // CHECKBAR_ALL:         "identifier": "swift.method"
 // CHECKBAR_ALL:       },
 // CHECKBAR_ALL:       "location": {

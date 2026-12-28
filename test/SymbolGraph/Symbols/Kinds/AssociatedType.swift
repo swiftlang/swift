@@ -5,7 +5,7 @@
 
 public protocol P {
   // CHECK: "identifier": "swift.associatedtype"
-  // CHECK-NEXT: "displayName": "Associated Type"
+  // CHECK-NEXT: "displayName": "Associated type"
   // CHECK: pathComponents
   // CHECK-NEXT: "P"
   // CHECK-NEXT: "Thing"

@@ -4,7 +4,7 @@
 // RUN: %FileCheck %s --input-file %t/GlobalVariable.symbols.json
 
 // CHECK: "identifier": "swift.var"
-// CHECK-NEXT: "displayName": "Global Variable"
+// CHECK-NEXT: "displayName": "Global variable"
 // CHECK: pathComponents
 // CHECK-NEXT: "global"
 public let global = 2

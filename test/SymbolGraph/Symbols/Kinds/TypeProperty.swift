@@ -5,7 +5,7 @@
 
 public struct S {
   // CHECK: "identifier": "swift.type.property"
-  // CHECK-NEXT: "displayName": "Type Property"
+  // CHECK-NEXT: "displayName": "Type property"
   // CHECK: pathComponents
   // CHECK-NEXT: "S"
   // CHECK-NEXT: "y"

@@ -178,7 +178,7 @@ let dictNonCost = [1:2, 3:d]
 // CHECK-REPLACEMENT4:         "precise": "s:Sa6appendyyxnF"
 // CHECK-REPLACEMENT4:       },
 // CHECK-REPLACEMENT4:       "kind": {
-// CHECK-REPLACEMENT4:         "displayName": "Instance Method",
+// CHECK-REPLACEMENT4:         "displayName": "Instance method",
 // CHECK-REPLACEMENT4:         "identifier": "swift.method"
 // CHECK-REPLACEMENT4:       },
 // CHECK-REPLACEMENT4:       "names": {

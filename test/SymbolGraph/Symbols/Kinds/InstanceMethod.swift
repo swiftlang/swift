@@ -5,7 +5,7 @@
 
 public struct S {
   // CHECK: "identifier": "swift.method"
-  // CHECK-NEXT: "displayName": "Instance Method"
+  // CHECK-NEXT: "displayName": "Instance method"
   // CHECK: pathComponents
   // CHECK-NEXT: "S"
   // CHECK-NEXT: "foo()"
