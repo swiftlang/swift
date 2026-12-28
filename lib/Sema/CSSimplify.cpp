@@ -5825,6 +5825,17 @@ bool ConstraintSystem::repairFailures(
         return true;
     }
 
+    // The type of a force unwrap is equal to the object type of the optional.
+    // It can already be a hole, for example if the force unwrap is an argument
+    // of a missing function.
+    if (isExpr<ForceValueExpr>(anchor)) {
+      if (lhs->is<HoleType>() || rhs->is<HoleType>()) {
+        recordTypeVariablesAsHoles(lhs);
+        recordTypeVariablesAsHoles(rhs);
+        return true;
+      }
+    }
+
     // This could be:
     // - `InOutExpr` used with r-value e.g. `foo(&x)` where `x` is a `let`.
     // - `ForceValueExpr` e.g. `foo.bar! = 42` where `bar` or `foo` are
@@ -10306,11 +10317,6 @@ ConstraintSystem::simplifyOptionalObjectConstraint(
     // "fixed" object type and continue.
     objectTy = optTy;
   }
-
-  // The object type can already be a hole, for example if the value is an
-  // argument of a missing function.
-  if (shouldAttemptFixes() && simplifyType(second)->is<HoleType>())
-    return SolutionKind::Solved;
 
   // The object type is an lvalue if the optional was.
   if (optLValueTy->is<LValueType>())
