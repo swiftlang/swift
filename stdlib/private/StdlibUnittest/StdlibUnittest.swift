@@ -2332,6 +2332,13 @@ func _getSystemVersionPlistProperty(_ propertyName: String) -> String? {
 #endif
 
 public enum StdlibVersion: String {
+  case stdlib_5_0  = "5.0"
+  case stdlib_5_1  = "5.1"
+  case stdlib_5_2  = "5.2"
+  case stdlib_5_3  = "5.3"
+  case stdlib_5_4  = "5.4"
+  case stdlib_5_5  = "5.5"
+  case stdlib_5_6  = "5.6"
   case stdlib_5_7  = "5.7"
   case stdlib_5_8  = "5.8"
   case stdlib_5_9  = "5.9"
@@ -2342,9 +2349,24 @@ public enum StdlibVersion: String {
   case stdlib_6_3  = "6.3"
   case stdlib_6_4  = "6.4"
   case stdlib_6_5  = "6.5"
+  case stdlib_6_6  = "6.6"
 
   var isAvailable: Bool {
     switch self {
+    case .stdlib_5_0:
+      return if #available(SwiftStdlib 5.0, *)  { true } else { false }
+    case .stdlib_5_1:
+      return if #available(SwiftStdlib 5.1, *)  { true } else { false }
+    case .stdlib_5_2:
+      return if #available(SwiftStdlib 5.2, *)  { true } else { false }
+    case .stdlib_5_3:
+      return if #available(SwiftStdlib 5.3, *)  { true } else { false }
+    case .stdlib_5_4:
+      return if #available(SwiftStdlib 5.4, *)  { true } else { false }
+    case .stdlib_5_5:
+      return if #available(SwiftStdlib 5.5, *)  { true } else { false }
+    case .stdlib_5_6:
+      return if #available(SwiftStdlib 5.6, *)  { true } else { false }
     case .stdlib_5_7:
       return if #available(SwiftStdlib 5.7, *)  { true } else { false }
     case .stdlib_5_8:
@@ -2365,6 +2387,8 @@ public enum StdlibVersion: String {
       return if #available(SwiftStdlib 6.4, *)  { true } else { false }
     case .stdlib_6_5:
       return if #available(SwiftStdlib 6.5, *)  { true } else { false }
+    case .stdlib_6_6:
+      return if #available(SwiftStdlib 6.6, *)  { true } else { false }
     }
   }
 }

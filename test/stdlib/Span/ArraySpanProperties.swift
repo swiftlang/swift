@@ -20,10 +20,7 @@ var suite = TestSuite("Array-Backed Span Properties")
 defer { runAllTests() }
 
 suite.test("Array.span property")
-.skip(.custom(
-  { if #available(SwiftStdlib 6.2, *) { false } else { true } },
-  reason: "Requires Swift 6.2's standard library"
-))
+.require(.minimumStdlib(.stdlib_6_2))
 .code {
   guard #available(SwiftStdlib 6.2, *) else { return }
 
@@ -49,10 +46,7 @@ suite.test("Array.mutableSpan property")
 }
 
 suite.test("ContiguousArray.span property")
-.skip(.custom(
-  { if #available(SwiftStdlib 6.2, *) { false } else { true } },
-  reason: "Requires Swift 6.2's standard library"
-))
+.require(.minimumStdlib(.stdlib_6_2))
 .code {
   guard #available(SwiftStdlib 6.2, *) else { return }
 
@@ -78,10 +72,7 @@ suite.test("ContiguousArray.mutableSpan property")
 }
 
 suite.test("ArraySlice.span property")
-.skip(.custom(
-  { if #available(SwiftStdlib 6.2, *) { false } else { true } },
-  reason: "Requires Swift 6.2's standard library"
-))
+.require(.minimumStdlib(.stdlib_6_2))
 .code {
   guard #available(SwiftStdlib 6.2, *) else { return }
 
@@ -102,10 +93,7 @@ suite.test("ArraySlice.span property")
 }
 
 suite.test("KeyValuePairs.span property")
-.skip(.custom(
-  { if #available(SwiftStdlib 6.2, *) { false } else { true } },
-  reason: "Requires Swift 6.2's standard library"
-))
+.require(.minimumStdlib(.stdlib_6_2))
 .code {
   guard #available(SwiftStdlib 6.2, *) else { return }
   

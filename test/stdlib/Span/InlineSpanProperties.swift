@@ -23,10 +23,7 @@ var suite = TestSuite("Span properties backed by inline storage")
 defer { runAllTests() }
 
 suite.test("CollectionOfOne.span property")
-.skip(.custom(
-  { if #available(SwiftStdlib 6.2, *) { false } else { true } },
-  reason: "Requires Swift 6.2's standard library"
-))
+.require(.minimumStdlib(.stdlib_6_2))
 .code {
   guard #available(SwiftStdlib 6.2, *) else { return }
 
@@ -41,10 +38,7 @@ suite.test("CollectionOfOne.span property")
 }
 
 suite.test("CollectionOfOne.span property (simple)")
-.skip(.custom(
-  { if #available(SwiftStdlib 6.2, *) { false } else { true } },
-  reason: "Requires Swift 6.2's standard library"
-))
+.require(.minimumStdlib(.stdlib_6_2))
 .code {
   guard #available(SwiftStdlib 6.2, *) else { return }
   
@@ -59,10 +53,7 @@ struct Padded: BitwiseCopyable {
 }
 
 suite.test("CollectionOfOne.span stride test")
-.skip(.custom(
-  { if #available(SwiftStdlib 6.2, *) { false } else { true } },
-  reason: "Requires Swift 6.2's standard library"
-))
+.require(.minimumStdlib(.stdlib_6_2))
 .code {
   guard #available(SwiftStdlib 6.2, *) else { return }
 
@@ -86,10 +77,7 @@ suite.test("CollectionOfOne.mutableSpan property (simple)")
 }
 
 suite.test("InlineArray.span property")
-.skip(.custom(
-  { if #available(SwiftStdlib 6.2, *) { false } else { true } },
-  reason: "Requires Swift 6.2's standard library"
-))
+.require(.minimumStdlib(.stdlib_6_2))
 .code {
   guard #available(SwiftStdlib 6.2, *) else { return }
 
@@ -103,10 +91,7 @@ suite.test("InlineArray.span property")
 }
 
 suite.test("InlineArray.span property (String)")
-.skip(.custom(
-  { if #available(SwiftStdlib 6.2, *) { false } else { true } },
-  reason: "Requires Swift 6.2's standard library"
-))
+.require(.minimumStdlib(.stdlib_6_2))
 .code {
   guard #available(SwiftStdlib 6.2, *) else { return }
 

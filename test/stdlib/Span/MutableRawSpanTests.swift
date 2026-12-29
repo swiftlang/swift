@@ -21,10 +21,7 @@ var suite = TestSuite("MutableRawSpan Tests")
 defer { runAllTests() }
 
 suite.test("Basic Initializer")
-.skip(.custom(
-  { if #available(SwiftStdlib 6.2, *) { false } else { true } },
-  reason: "Requires Swift 6.2's standard library"
-))
+.require(.minimumStdlib(.stdlib_6_2))
 .code {
   guard #available(SwiftStdlib 6.2, *) else { return }
 
@@ -73,10 +70,7 @@ suite.test("Initializer from MutableSpan")
 }
 
 suite.test("isEmpty property")
-.skip(.custom(
-  { if #available(SwiftStdlib 6.2, *) { false } else { true } },
-  reason: "Requires Swift 6.2's standard library"
-))
+.require(.minimumStdlib(.stdlib_6_2))
 .code {
   guard #available(SwiftStdlib 6.2, *) else { return }
 
@@ -92,10 +86,7 @@ suite.test("isEmpty property")
 }
 
 suite.test("indices property")
-.skip(.custom(
-  { if #available(SwiftStdlib 6.2, *) { false } else { true } },
-  reason: "Requires Swift 6.2's standard library"
-))
+.require(.minimumStdlib(.stdlib_6_2))
 .code {
   guard #available(SwiftStdlib 6.2, *) else { return }
 
@@ -109,10 +100,7 @@ suite.test("indices property")
 }
 
 suite.test("withUnsafeBytes()")
-.skip(.custom(
-  { if #available(SwiftStdlib 6.2, *) { false } else { true } },
-  reason: "Requires Swift 6.2's standard library"
-))
+.require(.minimumStdlib(.stdlib_6_2))
 .code {
   guard #available(SwiftStdlib 6.2, *) else { return }
 
@@ -135,10 +123,7 @@ suite.test("withUnsafeBytes()")
 }
 
 suite.test("withUnsafeMutableBytes")
-.skip(.custom(
-  { if #available(SwiftStdlib 6.2, *) { false } else { true } },
-  reason: "Requires Swift 6.2's standard library"
-))
+.require(.minimumStdlib(.stdlib_6_2))
 .code {
   guard #available(SwiftStdlib 6.2, *) else { return }
 
@@ -165,10 +150,7 @@ suite.test("withUnsafeMutableBytes")
 }
 
 suite.test("bytes property")
-.skip(.custom(
-  { if #available(SwiftStdlib 6.2, *) { false } else { true } },
-  reason: "Requires Swift 6.2's standard library"
-))
+.require(.minimumStdlib(.stdlib_6_2))
 .code {
   guard #available(SwiftStdlib 6.2, *) else { return }
 
@@ -181,10 +163,7 @@ suite.test("bytes property")
 }
 
 suite.test("unsafeView(as:)")
-.skip(.custom(
-  { if #available(SwiftStdlib 6.2, *) { false } else { true } },
-  reason: "Requires Swift 6.2's standard library"
-))
+.require(.minimumStdlib(.stdlib_6_2))
 .code {
   guard #available(SwiftStdlib 6.2, *) else { return }
 
@@ -197,10 +176,7 @@ suite.test("unsafeView(as:)")
 }
 
 suite.test("unsafeMutableView(as:)")
-.skip(.custom(
-  { if #available(SwiftStdlib 6.2, *) { false } else { true } },
-  reason: "Requires Swift 6.2's standard library"
-))
+.require(.minimumStdlib(.stdlib_6_2))
 .code {
   guard #available(SwiftStdlib 6.2, *) else { return }
 
@@ -215,10 +191,7 @@ suite.test("unsafeMutableView(as:)")
 }
 
 suite.test("unsafeLoad(as:)")
-.skip(.custom(
-  { if #available(SwiftStdlib 6.2, *) { false } else { true } },
-  reason: "Requires Swift 6.2's standard library"
-))
+.require(.minimumStdlib(.stdlib_6_2))
 .code {
   guard #available(SwiftStdlib 6.2, *) else { return }
 
@@ -238,10 +211,7 @@ suite.test("unsafeLoad(as:)")
 }
 
 suite.test("unsafeLoadUnaligned(as:)")
-.skip(.custom(
-  { if #available(SwiftStdlib 6.2, *) { false } else { true } },
-  reason: "Requires Swift 6.2's standard library"
-))
+.require(.minimumStdlib(.stdlib_6_2))
 .code {
   guard #available(SwiftStdlib 6.2, *) else { return }
 

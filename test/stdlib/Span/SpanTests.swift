@@ -94,10 +94,7 @@ extension Span where Element: Equatable {
 }
 
 suite.test("Initialize with ordinary element")
-.skip(.custom(
-  { if #available(SwiftStdlib 6.2, *) { false } else { true } },
-  reason: "Requires Swift 6.2's standard library"
-))
+.require(.minimumStdlib(.stdlib_6_2))
 .code {
   guard #available(SwiftStdlib 6.2, *) else { return }
 
@@ -126,10 +123,7 @@ suite.test("Initialize with ordinary element")
 }
 
 suite.test("Initialize with BitwiseCopyable element")
-.skip(.custom(
-  { if #available(SwiftStdlib 6.2, *) { false } else { true } },
-  reason: "Requires Swift 6.2's standard library"
-))
+.require(.minimumStdlib(.stdlib_6_2))
 .code {
   guard #available(SwiftStdlib 6.2, *) else { return }
 
@@ -180,10 +174,7 @@ suite.test("Initialize with BitwiseCopyable element")
 }
 
 suite.test("isEmpty")
-.skip(.custom(
-  { if #available(SwiftStdlib 6.2, *) { false } else { true } },
-  reason: "Requires Swift 6.2's standard library"
-))
+.require(.minimumStdlib(.stdlib_6_2))
 .code {
   guard #available(SwiftStdlib 6.2, *) else { return }
 
@@ -200,10 +191,7 @@ suite.test("isEmpty")
 }
 
 suite.test("RawSpan from Span")
-.skip(.custom(
-  { if #available(SwiftStdlib 6.2, *) { false } else { true } },
-  reason: "Requires Swift 6.2's standard library"
-))
+.require(.minimumStdlib(.stdlib_6_2))
 .code {
   guard #available(SwiftStdlib 6.2, *) else { return }
 
@@ -217,10 +205,7 @@ suite.test("RawSpan from Span")
 }
 
 suite.test("indices property")
-.skip(.custom(
-  { if #available(SwiftStdlib 6.2, *) { false } else { true } },
-  reason: "Requires Swift 6.2's standard library"
-))
+.require(.minimumStdlib(.stdlib_6_2))
 .code {
   guard #available(SwiftStdlib 6.2, *) else { return }
 
@@ -239,10 +224,7 @@ suite.test("indices property")
 }
 
 suite.test("_elementsEqual(_: Span)")
-.skip(.custom(
-  { if #available(SwiftStdlib 6.2, *) { false } else { true } },
-  reason: "Requires Swift 6.2's standard library"
-))
+.require(.minimumStdlib(.stdlib_6_2))
 .code {
   guard #available(SwiftStdlib 6.2, *) else { return }
 
@@ -270,10 +252,7 @@ suite.test("_elementsEqual(_: Span)")
 }
 
 suite.test("_elementsEqual(_: some Collection)")
-.skip(.custom(
-  { if #available(SwiftStdlib 6.2, *) { false } else { true } },
-  reason: "Requires Swift 6.2's standard library"
-))
+.require(.minimumStdlib(.stdlib_6_2))
 .code {
   guard #available(SwiftStdlib 6.2, *) else { return }
 
@@ -289,10 +268,7 @@ suite.test("_elementsEqual(_: some Collection)")
 }
 
 suite.test("_elementsEqual(_: some Sequence")
-.skip(.custom(
-  { if #available(SwiftStdlib 6.2, *) { false } else { true } },
-  reason: "Requires Swift 6.2's standard library"
-))
+.require(.minimumStdlib(.stdlib_6_2))
 .code {
   guard #available(SwiftStdlib 6.2, *) else { return }
 
@@ -309,10 +285,7 @@ suite.test("_elementsEqual(_: some Sequence")
 }
 
 suite.test("subscript with ordinary element")
-.skip(.custom(
-  { if #available(SwiftStdlib 6.2, *) { false } else { true } },
-  reason: "Requires Swift 6.2's standard library"
-))
+.require(.minimumStdlib(.stdlib_6_2))
 .code {
   guard #available(SwiftStdlib 6.2, *) else { return }
 
@@ -325,10 +298,7 @@ suite.test("subscript with ordinary element")
 }
 
 suite.test("subscript with BitwiseCopyable element")
-.skip(.custom(
-  { if #available(SwiftStdlib 6.2, *) { false } else { true } },
-  reason: "Requires Swift 6.2's standard library"
-))
+.require(.minimumStdlib(.stdlib_6_2))
 .code {
   guard #available(SwiftStdlib 6.2, *) else { return }
 
@@ -504,10 +474,7 @@ suite.test("withUnsafeBufferPointer")
 }
 
 suite.test("withUnsafeBytes()")
-.skip(.custom(
-  { if #available(SwiftStdlib 6.2, *) { false } else { true } },
-  reason: "Requires Swift 6.2's standard library"
-))
+.require(.minimumStdlib(.stdlib_6_2))
 .code {
   guard #available(SwiftStdlib 6.2, *) else { return }
 
@@ -534,10 +501,7 @@ suite.test("withUnsafeBytes()")
 }
 
 suite.test("isTriviallyIdentical(to:)")
-.skip(.custom(
-  { if #available(SwiftStdlib 6.2, *) { false } else { true } },
-  reason: "Requires Swift 6.2's standard library"
-))
+.require(.minimumStdlib(.stdlib_6_2))
 .code {
   guard #available(SwiftStdlib 6.2, *) else { return }
 
@@ -608,10 +572,7 @@ suite.test("isTriviallyIdentical(to:)")
 }
 
 suite.test("indices(of:)")
-.skip(.custom(
-  { if #available(SwiftStdlib 6.2, *) { false } else { true } },
-  reason: "Requires Swift 6.2's standard library"
-))
+.require(.minimumStdlib(.stdlib_6_2))
 .code {
   guard #available(SwiftStdlib 6.2, *) else { return }
 
@@ -652,10 +613,7 @@ suite.test("indices(of:)")
 }
 
 suite.test("initialize from raw memory")
-.skip(.custom(
-  { if #available(SwiftStdlib 6.2, *) { false } else { true } },
-  reason: "Requires Swift 6.2's standard library"
-))
+.require(.minimumStdlib(.stdlib_6_2))
 .code {
   guard #available(SwiftStdlib 6.2, *) else { return }
 

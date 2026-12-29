@@ -20,10 +20,7 @@ var suite = TestSuite("RawSpan Tests")
 defer { runAllTests() }
 
 suite.test("Initialize with Span<Int>")
-.skip(.custom(
-  { if #available(SwiftStdlib 6.2, *) { false } else { true } },
-  reason: "Requires Swift 6.2's standard library"
-))
+.require(.minimumStdlib(.stdlib_6_2))
 .code {
   guard #available(SwiftStdlib 6.2, *) else { return }
 
@@ -47,10 +44,7 @@ suite.test("Initialize with Span<Int>")
 }
 
 suite.test("Initialize with UnsafeRawBufferPointer")
-.skip(.custom(
-  { if #available(SwiftStdlib 6.2, *) { false } else { true } },
-  reason: "Requires Swift 6.2's standard library"
-))
+.require(.minimumStdlib(.stdlib_6_2))
 .code {
   guard #available(SwiftStdlib 6.2, *) else { return }
 
@@ -68,10 +62,7 @@ suite.test("Initialize with UnsafeRawBufferPointer")
 }
 
 suite.test("Initialize with UnsafeRawPointer")
-.skip(.custom(
-  { if #available(SwiftStdlib 6.2, *) { false } else { true } },
-  reason: "Requires Swift 6.2's standard library"
-))
+.require(.minimumStdlib(.stdlib_6_2))
 .code {
   guard #available(SwiftStdlib 6.2, *) else { return }
 
@@ -97,10 +88,7 @@ suite.test("Initialize with UnsafeRawPointer")
 }
 
 suite.test("unsafeLoad(as:)")
-.skip(.custom(
-  { if #available(SwiftStdlib 6.2, *) { false } else { true } },
-  reason: "Requires Swift 6.2's standard library"
-))
+.require(.minimumStdlib(.stdlib_6_2))
 .code {
   guard #available(SwiftStdlib 6.2, *) else { return }
 
@@ -120,10 +108,7 @@ suite.test("unsafeLoad(as:)")
 }
 
 suite.test("unsafeLoadUnaligned(as:)")
-.skip(.custom(
-  { if #available(SwiftStdlib 6.2, *) { false } else { true } },
-  reason: "Requires Swift 6.2's standard library"
-))
+.require(.minimumStdlib(.stdlib_6_2))
 .code {
   guard #available(SwiftStdlib 6.2, *) else { return }
 
@@ -313,10 +298,7 @@ suite.test("extracting(droppingFirst:) bound checking")
 }
 
 suite.test("withUnsafeBytes()")
-.skip(.custom(
-  { if #available(SwiftStdlib 6.2, *) { false } else { true } },
-  reason: "Requires Swift 6.2's standard library"
-))
+.require(.minimumStdlib(.stdlib_6_2))
 .code {
   guard #available(SwiftStdlib 6.2, *) else { return }
 
@@ -343,10 +325,7 @@ suite.test("withUnsafeBytes()")
 }
 
 suite.test("byteOffsets(of:)")
-.skip(.custom(
-  { if #available(SwiftStdlib 6.2, *) { false } else { true } },
-  reason: "Requires Swift 6.2's standard library"
-))
+.require(.minimumStdlib(.stdlib_6_2))
 .code {
   guard #available(SwiftStdlib 6.2, *) else { return }
 

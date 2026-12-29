@@ -9,9 +9,7 @@ import StdlibUnittest
 var UnsafeRawPointerTestSuite = TestSuite("UnsafeRawPointerTestSuite")
 
 UnsafeRawPointerTestSuite.test("load.unaligned.largeAlignment")
-.skip(.custom({
-  if #available(SwiftStdlib 5.7, *) { return false } else { return true }
-}, reason: "Requires standard library from Swift 5.7"))
+.require(.minimumStdlib(.stdlib_5_7))
 .code {
   guard #available(SwiftStdlib 5.7, *) else { return }
   var offset = 3
@@ -37,9 +35,7 @@ UnsafeRawPointerTestSuite.test("load.unaligned.largeAlignment")
 }
 
 UnsafeRawPointerTestSuite.test("load.unaligned.largeAlignment.mutablePointer")
-.skip(.custom({
-  if #available(SwiftStdlib 5.7, *) { return false } else { return true }
-}, reason: "Requires standard library from Swift 5.7"))
+.require(.minimumStdlib(.stdlib_5_7))
 .code {
   guard #available(SwiftStdlib 5.7, *) else { return }
   var offset = 11

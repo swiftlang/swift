@@ -1479,9 +1479,7 @@ UnsafeRawBufferPointerTestSuite.test("assumingMemoryBound") {
 }
 
 UnsafeMutableBufferPointerTestSuite.test("UMBP.initialize.collection.overflow")
-.skip(.custom({
-  if #available(SwiftStdlib 5.8, *) { return false } else { return true }
-}, reason: "Requires standard library from Swift 5.8"))
+.require(.minimumStdlib(.stdlib_5_8))
 .code {
   let s = Array<Int>(0..<8)
   let b = UnsafeMutableBufferPointer<Int>.allocate(capacity: s.count-1)
@@ -1492,9 +1490,7 @@ UnsafeMutableBufferPointerTestSuite.test("UMBP.initialize.collection.overflow")
 }
 
 UnsafeMutableBufferPointerTestSuite.test("UMBP.update.collection.overflow")
-.skip(.custom({
-  if #available(SwiftStdlib 5.8, *) { return false } else { return true }
-}, reason: "Requires standard library from Swift 5.8"))
+.require(.minimumStdlib(.stdlib_5_8))
 .code {
   let s = Array(0..<8)
   var b = Array(repeating: 0, count: s.count-1)
@@ -1506,9 +1502,7 @@ UnsafeMutableBufferPointerTestSuite.test("UMBP.update.collection.overflow")
 }
 
 UnsafeMutableBufferPointerTestSuite.test("UMBP.moveInitialize.overflow")
-.skip(.custom({
-  if #available(SwiftStdlib 5.8, *) { return false } else { return true }
-}, reason: "Requires standard library from Swift 5.8"))
+.require(.minimumStdlib(.stdlib_5_8))
 .code {
   let s = UnsafeMutableBufferPointer<Int>.allocate(capacity: 8)
   defer { s.deallocate() }
@@ -1522,9 +1516,7 @@ UnsafeMutableBufferPointerTestSuite.test("UMBP.moveInitialize.overflow")
 }
 
 UnsafeMutableBufferPointerTestSuite.test("UMBP.moveUpdate.overflow")
-.skip(.custom({
-  if #available(SwiftStdlib 5.8, *) { return false } else { return true }
-}, reason: "Requires standard library from Swift 5.8"))
+.require(.minimumStdlib(.stdlib_5_8))
 .code {
   let s = UnsafeMutableBufferPointer<Int>.allocate(capacity: 8)
   defer { s.deallocate() }
@@ -1539,9 +1531,7 @@ UnsafeMutableBufferPointerTestSuite.test("UMBP.moveUpdate.overflow")
 }
 
 UnsafeMutableRawBufferPointerTestSuite.test("UMRBP.initializeMemory.collection.overflow")
-.skip(.custom({
-  if #available(SwiftStdlib 5.8, *) { return false } else { return true }
-}, reason: "Requires standard library from Swift 5.8"))
+.require(.minimumStdlib(.stdlib_5_8))
 .code {
   let s = Array<Int>(0..<8)
   let b = UnsafeMutableRawBufferPointer.allocate(
@@ -1559,9 +1549,7 @@ UnsafeMutableRawBufferPointerTestSuite.test("UMRBP.initializeMemory.collection.o
 }
 
 UnsafeMutableRawBufferPointerTestSuite.test("UMRBP.moveInitializeMemory.overflow")
-.skip(.custom({
-  if #available(SwiftStdlib 5.8, *) { return false } else { return true }
-}, reason: "Requires standard library from Swift 5.8"))
+.require(.minimumStdlib(.stdlib_5_8))
 .code {
   let s = UnsafeMutableBufferPointer<Int>.allocate(capacity: 8)
   defer { s.deallocate() }
