@@ -6146,6 +6146,24 @@ static void ensureRequirementsAreSatisfied(ASTContext &ctx,
           availability.intersectWith(
               AvailabilityContext::forDeclSignature(assocType)
                   .getPlatformRange());
+        } else if (depTy->is<GenericTypeParamType>() &&
+                   proto->getAttrs().hasAttribute<ReparentableAttr>()) {
+          // A conformance to an inherited reparentable protocol only needs to
+          // be as available as that protocol, since the inheritance didn't
+          // exist before it. If our protocol is reparented onto it, the
+          // @reparented extension may establish the inheritance even later.
+          availability.intersectWith(
+              AvailabilityContext::forDeclSignature(proto).getPlatformRange());
+          auto *conformingProto = conformance->getProtocol();
+          for (auto &[newBase, ext, index] :
+               conformingProto->getReparentingProtocols()) {
+            if (newBase == proto) {
+              availability.intersectWith(
+                  AvailabilityContext::forDeclSignature(ext)
+                      .getPlatformRange());
+              break;
+            }
+          }
         }
 
         diagnoseConformanceAvailability(
