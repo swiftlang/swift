@@ -4585,6 +4585,67 @@ findImportedCaseWithMatchingSuffix(Type instanceTy, DeclNameRef name) {
   return bestMatch;
 }
 
+/// A failed lookup in another argument can leave a shared generic parameter
+/// unbound. The protocol used for implicit member lookup during recovery
+/// isn't necessarily the type the caller intended.
+static bool hasFailedSiblingLookup(const Solution &solution, Expr *member) {
+  auto &cs = solution.getConstraintSystem();
+  auto *chain = dyn_cast_or_null<UnresolvedMemberChainResultExpr>(
+      cs.getParentExpr(member));
+  if (!chain)
+    return false;
+
+  auto *call = dyn_cast_or_null<CallExpr>(
+      cs.getSemanticsProvidingParentExpr(chain));
+  if (!call || !solution.hasType(call->getFn()))
+    return false;
+
+  auto *fn = solution.simplifyType(solution.getType(call->getFn()))
+                 ->getAs<FunctionType>();
+  if (!fn)
+    return false;
+
+  auto *loc = cs.getConstraintLocator(call, {LocatorPathElt::ApplyArgument()});
+  auto match = solution.argumentMatchingChoices.find(loc);
+  if (match == solution.argumentMatchingChoices.end())
+    return false;
+
+  // Compare the original generic parameters, since unrelated arguments can
+  // both have error types. Account for default arguments and autoclosures.
+  auto getUnboundParam = [&](Expr *arg) -> GenericTypeParamType * {
+    auto idx = call->getArgs()->findArgumentExpr(arg);
+    if (!idx)
+      return nullptr;
+    for (auto &&[binding, param] :
+         llvm::zip(match->second.parameterBindings, fn->getParams())) {
+      if (!llvm::is_contained(binding, *idx))
+        continue;
+      auto type = param.getPlainType();
+      if (param.isAutoClosure() && type->is<FunctionType>())
+        type = type->castTo<FunctionType>()->getResult();
+      auto *error = type->getAs<ErrorType>();
+      if (error && error->getOriginalType())
+        return error->getOriginalType()->getAs<GenericTypeParamType>();
+    }
+    return nullptr;
+  };
+
+  auto *param = getUnboundParam(chain);
+  if (!param)
+    return false;
+
+  for (auto *fix : solution.Fixes) {
+    auto *arg = getAsExpr(fix->getAnchor());
+    if (!arg || !isa<ErrorExpr, UnresolvedDotExpr>(arg))
+      continue;
+    if ((fix->getKind() == FixKind::IgnoreInvalidASTNode ||
+         fix->getKind() == FixKind::DefineMemberBasedOnUse) &&
+        getUnboundParam(arg) == param)
+      return true;
+  }
+  return false;
+}
+
 bool MissingMemberFailure::diagnoseAsError() {
   auto anchor = getRawAnchor();
   auto memberBase = getAnchor();
@@ -4607,6 +4668,9 @@ bool MissingMemberFailure::diagnoseAsError() {
   if (auto *UDE = getAsExpr<UnresolvedDotExpr>(anchor)) {
     nameLoc = UDE->getNameLoc();
   } else if (auto *UME = getAsExpr<UnresolvedMemberExpr>(anchor)) {
+    if (baseType->getMetatypeInstanceType()->isExistentialType() &&
+        hasFailedSiblingLookup(getSolution(), UME))
+      return false;
     nameLoc = UME->getNameLoc();
   }
 
