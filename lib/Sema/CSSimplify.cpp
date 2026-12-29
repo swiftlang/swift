@@ -5877,6 +5877,15 @@ bool ConstraintSystem::repairFailures(
         if (hasFixFor(fixLocator))
           return false;
 
+        // Let the closure result constraint diagnose the full optional chain.
+        // A fix on the inner expression loses both the optionality and the
+        // closure result context.
+        Expr *result = OEE;
+        while (auto *paren = dyn_cast_or_null<ParenExpr>(getParentExpr(result)))
+          result = paren;
+        if (getContextualTypePurpose(result) == CTP_ClosureResult)
+          return false;
+
         conversionsOrFixes.push_back(
               IgnoreContextualType::create(*this, lhs, rhs, fixLocator));
         return true;
