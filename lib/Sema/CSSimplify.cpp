@@ -7221,6 +7221,16 @@ bool ConstraintSystem::repairFailures(
     if (hasAnyRestriction())
       break;
 
+    // A delayed payload conversion for an optional chain has no enclosing
+    // generic type locators. Recover the optionals for the diagnostic.
+    if (elt.is<LocatorPathElt::OptionalPayload>() && path.empty() &&
+        isExpr<OptionalEvaluationExpr>(anchor)) {
+      conversionsOrFixes.push_back(GenericArgumentsMismatch::create(
+          *this, OptionalType::get(lhs), OptionalType::get(rhs), {0},
+          getConstraintLocator(anchor)));
+      return true;
+    }
+
     Type fromType;
     Type toType;
 
