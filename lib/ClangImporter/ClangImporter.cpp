@@ -7595,7 +7595,12 @@ static ValueDecl *cloneBaseMemberDecl(ClangImporter::Implementation &Impl,
     if (!markedUnavailable)
       handleAmbiguousOverrides(Impl, fn, out);
     out->setBodySynthesizer(synthesizeBaseClassMethodBody, fn);
-    out->setSelfAccessKind(fn->getSelfAccessKind());
+    // A foreign reference type is imported as a class, so its methods can't be
+    // mutating.
+    if (isa<ClassDecl>(newContext))
+      out->setSelfAccessKind(SelfAccessKind::NonMutating);
+    else
+      out->setSelfAccessKind(fn->getSelfAccessKind());
     return out;
   }
 

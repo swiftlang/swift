@@ -176,3 +176,15 @@ func constructsFromInheritedFactory() {
   let _ = HasCreateMethodImportedAsInitializer(n: 5)
   let _ = DerivedFromHasCreateMethodImportedAsInitializer(n: 5) // expected-error {{argument passed to call that takes no arguments}}
 }
+
+@available(SwiftStdlib 5.8, *)
+func callsNonConstMethodInheritedFromValueBase(
+    _ frt: FRTInheritingValueBase, _ derived: DerivedFromFRTInheritingValueBase) {
+  frt.increment()
+  derived.increment()
+
+  var frtVar = frt // expected-warning {{variable 'frtVar' was never mutated; consider changing to 'let' constant}}
+  frtVar.increment()
+  var derivedVar = derived // expected-warning {{variable 'derivedVar' was never mutated; consider changing to 'let' constant}}
+  derivedVar.increment()
+}

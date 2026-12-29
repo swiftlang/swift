@@ -167,3 +167,16 @@
 
 // CHECK: class RenamedDerivedWithInitMethod : RenamedBaseWithInitMethod {
 // CHECK: }
+
+// CHECK: struct ValueBaseWithNonConstMethod {
+// CHECK:   mutating func increment()
+// CHECK: }
+
+// CHECK: class FRTInheritingValueBase {
+// CHECK-NOT: mutating
+// CHECK:   func increment()
+// CHECK: }
+
+// CHECK: class DerivedFromFRTInheritingValueBase : FRTInheritingValueBase {
+// CHECK-NOT: func increment()
+// CHECK: }
