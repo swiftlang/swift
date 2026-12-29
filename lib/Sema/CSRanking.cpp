@@ -1292,6 +1292,22 @@ SolutionCompareResult ConstraintSystem::compareSolutions(
       }
     }
 
+    // When an unapplied operator is passed as a value, ranking partial
+    // solutions by specialization can discard equally scored candidates
+    // before we diagnose their unsatisfied conformance requirements.
+    if (cs.inSalvageMode() && decl1->isOperator() &&
+        choice1.getFunctionRefInfo().isUnappliedBaseName()) {
+      auto hasMissingConformance = [&](const Solution &solution) {
+        return llvm::any_of(solution.Fixes, [&](const ConstraintFix *fix) {
+          return fix->getKind() == FixKind::AddConformance &&
+                 fix->getAnchor() == overload.locator->getAnchor();
+        });
+      };
+      if (hasMissingConformance(solutions[idx1]) &&
+          hasMissingConformance(solutions[idx2]))
+        continue;
+    }
+
     bool decl1InSubprotocol = false;
     bool decl2InSubprotocol = false;
     if (dc1->getContextKind() == DeclContextKind::GenericTypeDecl &&

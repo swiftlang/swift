@@ -392,3 +392,13 @@ do {
     return result // Ok
   }
 }
+
+// https://github.com/swiftlang/swift/issues/95818
+// Sorting the dictionary first should not single out a SIMD overload of '*'.
+func testReduceOperator(_ counts: [Int: Int]) {
+  _ = counts.reduce(1, *) // expected-error {{no exact matches in reference to operator function '*'}}
+  _ = counts.sorted(by: { $0.value > $1.value })
+    .reduce(1, *) // expected-error {{no exact matches in reference to operator function '*'}}
+
+  let _: Int = counts.values.sorted().reduce(1, *)
+}
