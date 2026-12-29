@@ -1032,155 +1032,6 @@ std::pair<FullApplySite, bool> swift::tryDevirtualizeClassMethod(
 //                        Witness Method Optimization
 //===----------------------------------------------------------------------===//
 
-/// Compute substitutions for making a direct call to a SIL function with
-/// @convention(witness_method) convention.
-///
-/// Such functions have a substituted generic signature where the
-/// abstract `Self` parameter from the original type of the protocol
-/// requirement is replaced by a concrete type.
-///
-/// Thus, the original substitutions of the apply instruction that
-/// are written in terms of the requirement's generic signature need
-/// to be remapped to substitutions suitable for the witness signature.
-///
-/// Supported remappings are:
-///
-/// - (Concrete witness thunk) Original substitutions:
-///   [Self := ConcreteType, R0 := X0, R1 := X1, ...]
-/// - Requirement generic signature:
-///   <Self : P, R0, R1, ...>
-/// - Witness thunk generic signature:
-///   <W0, W1, ...>
-/// - Remapped substitutions:
-///   [W0 := X0, W1 := X1, ...]
-///
-/// - (Class witness thunk) Original substitutions:
-///   [Self := C<A0, A1>, T0 := X0, T1 := X1, ...]
-/// - Requirement generic signature:
-///   <Self : P, R0, R1, ...>
-/// - Witness thunk generic signature:
-///   <Self : C<B0, B1>, B0, B1, W0, W1, ...>
-/// - Remapped substitutions:
-///   [Self := C<B0, B1>, B0 := A0, B1 := A1, W0 := X0, W1 := X1]
-///
-/// - (Default witness thunk) Original substitutions:
-///   [Self := ConcreteType, R0 := X0, R1 := X1, ...]
-/// - Requirement generic signature:
-///   <Self : P, R0, R1, ...>
-/// - Witness thunk generic signature:
-///   <Self : P, W0, W1, ...>
-/// - Remapped substitutions:
-///   [Self := ConcreteType, W0 := X0, W1 := X1, ...]
-///
-/// \param conformanceRef The (possibly-specialized) conformance
-/// \param requirementSig The generic signature of the requirement
-/// \param witnessThunkSig The generic signature of the witness method
-/// \param origSubMap The substitutions from the call instruction
-/// \param isSelfAbstract True if the Self type of the witness method is
-/// still abstract (i.e., not a concrete type).
-/// \param classWitness The ClassDecl if this is a class witness method
-static SubstitutionMap
-getWitnessMethodSubstitutions(
-    ASTContext &ctx,
-    ProtocolConformanceRef conformanceRef,
-    GenericSignature requirementSig,
-    GenericSignature witnessThunkSig,
-    SubstitutionMap origSubMap,
-    bool isSelfAbstract,
-    ClassDecl *classWitness) {
-
-  if (witnessThunkSig.isNull())
-    return SubstitutionMap();
-
-  if (isSelfAbstract && !classWitness)
-    return origSubMap;
-
-  assert(!conformanceRef.isAbstract());
-  auto conformance = conformanceRef.getConcrete();
-
-  auto selfType = conformance->getProtocol()->getSelfInterfaceType();
-
-  // If `Self` maps to a bound generic type, this gives us the
-  // substitutions for the concrete type's generic parameters.
-  auto baseSubMap = conformance->getSubstitutionMap();
-
-  auto *rootConformance = conformance->getRootConformance();
-  unsigned baseDepth = rootConformance->getGenericSignature().getNextDepth();
-
-  // witnessThunkSig begins with the optional class 'Self', followed by the
-  // generic parameters of the concrete conforming type, followed by the
-  // generic parameters of the protocol requirement, if any.
-  //
-  // - The 'Self' parameter is replaced with the conforming type.
-  // - The conforming type's generic parameters are replaced by the
-  //   conformance substitutions.
-  // - The protocol requirement's generic parameters are replaced from the
-  //   substitution map at the call site.
-  return SubstitutionMap::get(
-      witnessThunkSig,
-      [&](SubstitutableType *type) {
-        auto *paramType = type->castTo<GenericTypeParamType>();
-        unsigned depth = paramType->getDepth();
-
-        if (classWitness != nullptr) {
-          if (depth == 0) {
-            assert(paramType->getIndex() == 0);
-            return selfType.subst(origSubMap);
-          }
-
-          --depth;
-        }
-
-        if (depth < baseDepth) {
-          paramType = paramType->withDepth(depth);
-          return Type(paramType).subst(baseSubMap);
-        }
-
-        depth = depth - baseDepth + 1;
-
-        paramType = paramType->withDepth(depth);
-        return Type(paramType).subst(origSubMap);
-      },
-      [&](InFlightSubstitution &IFS, Type type, ProtocolDecl *proto) {
-        auto *paramType = type->getRootGenericParam();
-        unsigned depth = paramType->getDepth();
-
-        if (classWitness != nullptr) {
-          if (depth == 0) {
-            assert(type->isEqual(paramType));
-            assert(paramType->getIndex() == 0);
-            return conformanceRef;
-          }
-
-          --depth;
-        }
-
-        if (depth < baseDepth) {
-          type = CanType(type.transformRec([&](TypeBase *t) -> std::optional<Type> {
-            if (t == paramType)
-              return paramType->withDepth(depth);
-
-            assert(!isa<GenericTypeParamType>(t));
-            return std::nullopt;
-          }));
-
-          return baseSubMap.lookupConformance(type->getCanonicalType(), proto);
-        }
-
-        depth = depth - baseDepth + 1;
-
-        type = CanType(type.transformRec([&](TypeBase *t) -> std::optional<Type> {
-          if (t == paramType)
-            return paramType->withDepth(depth);
-
-          assert(!isa<GenericTypeParamType>(t));
-          return std::nullopt;
-        }));
-
-        return origSubMap.lookupConformance(type->getCanonicalType(), proto);
-      });
-}
-
 SubstitutionMap
 swift::getWitnessMethodSubstitutions(SILModule &module, ApplySite applySite,
                                      SILFunction *f,
@@ -1195,7 +1046,6 @@ swift::getWitnessMethodSubstitutions(SILModule &module, ApplySite applySite,
 
   SubstitutionMap origSubs = applySite.getSubstitutionMap();
 
-  auto &ctx = module.getASTContext();
   bool isSelfAbstract =
       witnessFnTy
           ->getSelfInstanceType(
@@ -1204,9 +1054,9 @@ swift::getWitnessMethodSubstitutions(SILModule &module, ApplySite applySite,
   auto *classWitness = witnessFnTy->getWitnessMethodClass(
       module, applySite.getFunction()->getTypeExpansionContext());
 
-  return ::getWitnessMethodSubstitutions(ctx, cRef, requirementSig,
-                                         witnessThunkSig, origSubs,
-                                         isSelfAbstract, classWitness);
+  return swift::getWitnessMethodSubstitutions(cRef, requirementSig,
+                                              witnessThunkSig, origSubs,
+                                              isSelfAbstract, classWitness);
 }
 
 /// Generate a new apply of a function_ref to replace an apply of a
