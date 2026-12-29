@@ -25,25 +25,21 @@ extension AllocRefDynamicInst : OnoneSimplifiable {
     ///   %7 = upcast %6 : $SubClass to $BaseClass
     ///   %8 = (... some use of ...) %7 : $BaseClass
 
-    let type: Type
-    let emitUpcast: Bool
-    if let metatypeInst = metatypeOperand.value as? MetatypeInst {
-      type = metatypeInst.type.loweredInstanceTypeOfMetatype(in: parentFunction)
-      emitUpcast = false
-    } else if let upcastInst = metatypeOperand.value as? UpcastInst,
-        let metatypeInst = upcastInst.operands[0].value as? MetatypeInst {
-      type = metatypeInst.type.loweredInstanceTypeOfMetatype(in: parentFunction)
-      emitUpcast = true
-    } else {
+    let upcast = metatypeOperand.value as? UpcastInst
+    let metatype = upcast?.operand.value ?? metatypeOperand.value
+    // Lowering dynamic Self would lose the runtime subclass.
+    guard let metatypeInst = metatype as? MetatypeInst,
+          !metatypeInst.type.canonicalType.instanceTypeOfMetatype.isDynamicSelf else {
       return
     }
 
+    let type = metatypeInst.type.loweredInstanceTypeOfMetatype(in: parentFunction)
     let builder = Builder(before: self, context)
     let newAlloc = builder.createAllocRef(type, isObjC: self.isObjC, canAllocOnStack: self.canAllocOnStack, isBare: false, isNested: self.isStackAllocationNested,
       tailAllocatedTypes: self.tailAllocatedTypes, tailAllocatedCounts: Array(self.tailAllocatedCounts.values))
     
     let result: Value
-    if emitUpcast {
+    if upcast != nil {
       result = builder.createUpcast(from: newAlloc, to: self.type)
     } else {
       result = newAlloc

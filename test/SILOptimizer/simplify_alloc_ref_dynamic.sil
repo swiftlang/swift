@@ -1,5 +1,5 @@
-// RUN: %target-sil-opt -sil-print-types -enable-sil-verify-all %s -onone-simplification -simplify-instruction=alloc_ref_dynamic | %FileCheck %s
-
+// RUN: %target-sil-opt -sil-print-types -enable-sil-verify-all %s -onone-simplification -simplify-instruction=alloc_ref_dynamic | %FileCheck %s --check-prefixes=CHECK,DYNAMIC
+// RUN: %target-sil-opt -sil-print-types -enable-sil-verify-all %s -sil-combine | %FileCheck %s --check-prefix=DYNAMIC
 
 import Swift
 import Builtin
@@ -40,4 +40,24 @@ bb0(%0 : $Builtin.Word):
   %12 = alloc_ref_dynamic [tail_elems $Int * %0 : $Builtin.Word] %4 : $@thick BaseClass.Type, $BaseClass
   %13 = move_value [lexical] [var_decl] %12 : $BaseClass
   return %13 : $BaseClass
+}
+
+// A dynamic Self metatype may refer to a subclass at runtime.
+// DYNAMIC-LABEL: sil [ossa] @test_dynamic_self_with_upcast
+// DYNAMIC: alloc_ref_dynamic
+sil [ossa] @test_dynamic_self_with_upcast : $@convention(method) (@thick SubClass.Type) -> @owned BaseClass {
+bb0(%0 : $@thick SubClass.Type):
+  %1 = metatype $@thick @dynamic_self SubClass.Type
+  %2 = upcast %1 : $@thick @dynamic_self SubClass.Type to $@thick BaseClass.Type
+  %3 = alloc_ref_dynamic %2 : $@thick BaseClass.Type, $BaseClass
+  return %3 : $BaseClass
+}
+
+// DYNAMIC-LABEL: sil [ossa] @test_dynamic_self_without_upcast
+// DYNAMIC: alloc_ref_dynamic
+sil [ossa] @test_dynamic_self_without_upcast : $@convention(method) (@thick BaseClass.Type) -> @owned BaseClass {
+bb0(%0 : $@thick BaseClass.Type):
+  %1 = metatype $@thick @dynamic_self BaseClass.Type
+  %2 = alloc_ref_dynamic %1 : $@thick @dynamic_self BaseClass.Type, $BaseClass
+  return %2 : $BaseClass
 }
