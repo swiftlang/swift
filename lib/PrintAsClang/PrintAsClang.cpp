@@ -290,13 +290,15 @@ static int compareImportModulesByName(const ImportModuleTy *left,
 static llvm::SmallString<128> normalizePath(const llvm::StringRef path,
                                             llvm::vfs::FileSystem &fs) {
   llvm::SmallString<128> result = path;
+  // FIXME: This drops 'link/..' as text, so '-Ilink/../headers' can include
+  // the wrong header if 'link' is a symlink.
   llvm::sys::path::remove_dots(result, /* remove_dot_dot */ true);
   (void)fs.makeAbsolute(result);
 
-  // The VFS working directory can add a '.' component. Preserve any leading
-  // '..' from the relative path since it may cross a symlink.
+  // The VFS working directory can add a '.' component. This call removes it
+  // but keeps any leading '..' from the path, which may cross a symlink.
   if (llvm::sys::path::is_relative(path))
-    llvm::sys::path::remove_dots(result);
+    llvm::sys::path::remove_dots(result, /* remove_dot_dot */ false);
   return result;
 }
 
