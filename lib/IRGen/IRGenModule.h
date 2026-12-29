@@ -77,6 +77,7 @@ namespace clang {
   template <class> class CanQual;
   class CodeGenerator;
   class CXXDestructorDecl;
+  class CXXMethodDecl;
   class Decl;
   class FunctionDecl;
   class GlobalDecl;
@@ -1873,6 +1874,7 @@ public:
   emitCanonicalTypeProtocolConformance(const ConformanceDescription &record);
   void emitNestedTypeDecls(DeclRange members);
   void emitClangDecl(const clang::Decl *decl);
+  void emitCXXVTableMembers(const clang::CXXMethodDecl *keyFunction);
   void emitClangModuleInitializers();
 
   void finalizeClangCodeGen();
