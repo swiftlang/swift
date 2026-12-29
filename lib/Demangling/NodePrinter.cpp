@@ -1272,10 +1272,10 @@ void NodePrinter::printFunctionSigSpecializationParams(NodePointer Node,
         ++Idx;
 
         // If we are not done, print the ", ".
-        if (Idx < e && Node->getChild(Idx)->hasText())
+        if (Idx < e && Node->getChild(Idx)->getKind() == Node::Kind::Type)
           Printer << ", ";
       }
-      Printer << "]";
+      Printer << "]]";
       break;
     case FunctionSigSpecializationParamKind::ClosurePropPreviousArg:
       if (Idx + 2 > End)
