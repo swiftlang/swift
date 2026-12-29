@@ -166,7 +166,7 @@ TEST_F(CursorInfoTest, FileNotExist) {
   EXPECT_STREQ("Int", Info.Typename.c_str());
 }
 
-static const char *ExpensiveInit =
+static constexpr char ExpensiveInit[] =
     "[0:0,0:0,0:0,0:0,0:0,0:0,0:0]";
 
 TEST_F(CursorInfoTest, EditAfter) {

@@ -2623,7 +2623,7 @@ Identifier GenericTypeParamType::getName() const {
   llvm::SmallString<10> nameBuf;
   llvm::raw_svector_ostream os(nameBuf);
 
-  static const char *tau = SWIFT_UTF8("\u03C4_");
+  const char *const tau = SWIFT_UTF8("\u03C4_");
 
   os << tau << getDepth() << '_' << getIndex();
   Identifier name = C.getIdentifier(os.str());

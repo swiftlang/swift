@@ -18,15 +18,15 @@
 namespace sourcekitd {
 namespace xpc {
 
-static const char *KeyMsg = "msg";
-static const char *KeyInternalMsg = "internal_msg";
-static const char *KeySemaEditorDelay = "semantic_editor_delay";
-static const char *KeyTracingEnabled = "tracing_enabled";
-static const char *KeyMsgResponse = "response";
-static const char *KeyCancelToken = "cancel_token";
-static const char *KeyCancelRequest = "cancel_request";
-static const char *KeyDisposeRequestHandle = "dispose_request_handle";
-static const char *KeyPlugins = "plugins";
+static constexpr char KeyMsg[] = "msg";
+static constexpr char KeyInternalMsg[] = "internal_msg";
+static constexpr char KeySemaEditorDelay[] = "semantic_editor_delay";
+static constexpr char KeyTracingEnabled[] = "tracing_enabled";
+static constexpr char KeyMsgResponse[] = "response";
+static constexpr char KeyCancelToken[] = "cancel_token";
+static constexpr char KeyCancelRequest[] = "cancel_request";
+static constexpr char KeyDisposeRequestHandle[] = "dispose_request_handle";
+static constexpr char KeyPlugins[] = "plugins";
 
 enum class Message {
   Initialization,
