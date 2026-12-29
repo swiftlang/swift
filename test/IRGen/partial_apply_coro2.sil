@@ -463,7 +463,7 @@ bb2:
 // CHECK-LABEL: define{{.*}} swiftcc { ptr, ptr } @partial_apply_class
 // CHECK-SAME: (ptr %[[ARG:.*]])
 // CHECK: entry:
-// CHECK-NEXT:   %[[RET:.*]] = insertvalue { ptr, ptr } { ptr @"$s28partially_applyable_to_classTA", ptr undef }, ptr %[[ARG]], 1
+// CHECK-NEXT:   %[[RET:.*]] = insertvalue { ptr, ptr } { ptr @"$s28partially_applyable_to_classTATwc", ptr undef }, ptr %[[ARG]], 1
 // CHECK-NEXT:   ret { ptr, ptr } %[[RET]]
 // CHECK: }
 //
@@ -506,7 +506,7 @@ sil @use_closure_two : $@convention(thin) (@noescape @yield_once_2 @callee_guara
 // CHECK-LABEL: define{{.*}} swiftcc void @partial_apply_class_on_stack
 // CHECK-SAME: (ptr %[[ARG:.*]])
 // CHECK: entry:
-// CHECK-NEXT:   call swiftcc void @use_closure(ptr @"$s28partially_applyable_to_classTA.{{[0-9]+}}", ptr %[[ARG]])
+// CHECK-NEXT:   call swiftcc void @use_closure(ptr @"$s28partially_applyable_to_classTA.{{[0-9]+}}Twc", ptr %[[ARG]])
 // CHECK-NEXT:   call void @swift_release(ptr %[[ARG]])
 // CHECK-NEXT:   ret void
 // CHECK: }
@@ -585,7 +585,7 @@ bb2:
 // CHECK-NEXT:   %[[SLOT1:.*]] = getelementptr inbounds{{.*}} <{ %swift.refcounted, ptr, ptr }>, ptr %[[CTX]], i32 0, i32 2
 // CHECK-32-NEXT:   store ptr %[[ARG1]], ptr %[[SLOT1]], align 4
 // CHECK-64-NEXT:   store ptr %[[ARG1]], ptr %[[SLOT1]], align 8
-// CHECK-NEXT:   call swiftcc void @use_closure_two(ptr @"$s34partially_applyable_to_two_classesTA", ptr %[[CTX]])
+// CHECK-NEXT:   call swiftcc void @use_closure_two(ptr @"$s34partially_applyable_to_two_classesTATwc", ptr %[[CTX]])
 // CHECK-NEXT:   call void @llvm.lifetime.end.p0(ptr %[[CTX]])
 // CHECK-NEXT:   call void @swift_release(ptr %[[ARG]])
 // CHECK-NEXT:   call void @swift_release(ptr %[[ARG1]])
@@ -679,7 +679,7 @@ bb2:
 // CHECK-32-NEXT:   store ptr %[[V]], ptr %[[SLOT1]], align 4
 // CHECK-64-NEXT:   store ptr %[[V]], ptr %[[SLOT1]], align 8
 // CHECK-NEXT:   call void @llvm.lifetime.end.p0(ptr %[[V]])
-// CHECK-NEXT:   %[[RET:.*]] = insertvalue { ptr, ptr } { ptr @"$s22generic_captured_paramTA", ptr undef }, ptr %[[PA_CTX_BOX]], 1
+// CHECK-NEXT:   %[[RET:.*]] = insertvalue { ptr, ptr } { ptr @"$s22generic_captured_paramTATwc", ptr undef }, ptr %[[PA_CTX_BOX]], 1
 // CHECK-NEXT:   ret { ptr, ptr } %[[RET]]
 // CHECK: }
 //
@@ -755,7 +755,7 @@ entry(%i : $*T, %io : $*T):
 // CHECK-64-NEXT:   store ptr %[[TY]], ptr %[[SLOT]], align 8
 // CHECK-64-NEXT:   %[[SLOT1:.*]] = getelementptr inbounds{{.*}} <{ %swift.refcounted, [8 x i8], ptr }>, ptr %[[PA_CTX_BOX]], i32 0, i32 2
 // CHECK-64-NEXT:   store ptr %[[CTX]], ptr %[[SLOT1]], align 8
-// CHECK-NEXT:   %[[RET:.*]] = insertvalue { ptr, ptr } { ptr @"$s31generic_captured_and_open_paramTA", ptr undef }, ptr %[[PA_CTX_BOX]], 1
+// CHECK-NEXT:   %[[RET:.*]] = insertvalue { ptr, ptr } { ptr @"$s31generic_captured_and_open_paramTATwc", ptr undef }, ptr %[[PA_CTX_BOX]], 1
 // CHECK-NEXT:   ret { ptr, ptr } %[[RET]]
 // CHECK: }
 //
@@ -824,7 +824,7 @@ entry(%i : $Int, %c : $SwiftClass):
 // CHECK-LABEL: define{{.*}} swiftcc { ptr, ptr } @partial_apply_guaranteed_class_param
 // CHECK-SAME: (ptr %[[ARG:.*]])
 // CHECK: entry:
-// CHECK-NEXT:   %[[RET:.*]] = insertvalue { ptr, ptr } { ptr @"$s31guaranteed_captured_class_paramTA", ptr undef }, ptr %[[ARG]], 1
+// CHECK-NEXT:   %[[RET:.*]] = insertvalue { ptr, ptr } { ptr @"$s31guaranteed_captured_class_paramTATwc", ptr undef }, ptr %[[ARG]], 1
 // CHECK-NEXT:   ret { ptr, ptr } %[[RET]]
 // CHECK: }
 //
@@ -885,7 +885,7 @@ entry(%i : $Int, %c : $*SwiftClass):
 // CHECK: entry:
 // CHECK-32-NEXT:   %[[PTR:.*]] = load ptr, ptr %[[CTX]], align 4
 // CHECK-64-NEXT:   %[[PTR:.*]] = load ptr, ptr %[[CTX]], align 8
-// CHECK-NEXT:   %[[RET:.*]] = insertvalue { ptr, ptr } { ptr @"$s40indirect_guaranteed_captured_class_paramTA", ptr undef }, ptr %[[PTR]], 1
+// CHECK-NEXT:   %[[RET:.*]] = insertvalue { ptr, ptr } { ptr @"$s40indirect_guaranteed_captured_class_paramTATwc", ptr undef }, ptr %[[PTR]], 1
 // CHECK-NEXT:   ret { ptr, ptr } %[[RET]]
 // CHECK: }
 //
@@ -948,7 +948,7 @@ entry(%i : $Int, %c : $*SwiftClass):
 // CHECK: entry:
 // CHECK-32-NEXT:   %[[PTR:.*]] = load ptr, ptr %[[CTX]], align 4
 // CHECK-64-NEXT:   %[[PTR:.*]] = load ptr, ptr %[[CTX]], align 8
-// CHECK-NEXT:   %[[RET:.*]] = insertvalue { ptr, ptr } { ptr @"$s38indirect_consumed_captured_class_paramTA", ptr undef }, ptr %[[PTR]], 1
+// CHECK-NEXT:   %[[RET:.*]] = insertvalue { ptr, ptr } { ptr @"$s38indirect_consumed_captured_class_paramTATwc", ptr undef }, ptr %[[PTR]], 1
 // CHECK-NEXT:   ret { ptr, ptr } %[[RET]]
 // CHECK: }
 //
@@ -1025,7 +1025,7 @@ entry(%i : $Int, %c : $SwiftClassPair):
 // CHECK-NEXT:   %[[SLOT2:.*]] = getelementptr inbounds{{.*}} %T19partial_apply_coro214SwiftClassPairV, ptr %[[SLOT]], i32 0, i32 1
 // CHECK-32-NEXT:   store ptr %[[ARG1]], ptr %[[SLOT2]], align 4
 // CHECK-64-NEXT:   store ptr %[[ARG1]], ptr %[[SLOT2]], align 8
-// CHECK-NEXT:   %[[RET:.*]] = insertvalue { ptr, ptr } { ptr @"$s36guaranteed_captured_class_pair_paramTA", ptr undef }, ptr %[[PA_CTX_BOX]], 1
+// CHECK-NEXT:   %[[RET:.*]] = insertvalue { ptr, ptr } { ptr @"$s36guaranteed_captured_class_pair_paramTATwc", ptr undef }, ptr %[[PA_CTX_BOX]], 1
 // CHECK-NEXT:   ret { ptr, ptr } %[[RET]]
 // CHECK: }
 //
@@ -1100,7 +1100,7 @@ entry(%i : $Int, %c : $*SwiftClassPair):
 // CHECK-NEXT:   %[[SLOT:.*]] = getelementptr inbounds{{.*}} <{ %swift.refcounted, %T19partial_apply_coro214SwiftClassPairV }>, ptr %[[PA_CTX_BOX]], i32 0, i32 1
 // CHECK-32-NEXT:   call void @llvm.memcpy.p0.p0.i32(ptr align 4 %[[SLOT]], ptr align 4 %[[CTX]], i32 8, i1 false)
 // CHECK-64-NEXT:   call void @llvm.memcpy.p0.p0.i64(ptr align 8 %[[SLOT]], ptr align 8 %[[CTX]], i64 16, i1 false)
-// CHECK-NEXT:   %[[RET:.*]] = insertvalue { ptr, ptr } { ptr @"$s45indirect_guaranteed_captured_class_pair_paramTA", ptr undef }, ptr %[[PA_CTX_BOX]], 1
+// CHECK-NEXT:   %[[RET:.*]] = insertvalue { ptr, ptr } { ptr @"$s45indirect_guaranteed_captured_class_pair_paramTATwc", ptr undef }, ptr %[[PA_CTX_BOX]], 1
 // CHECK-NEXT:   ret { ptr, ptr } %[[RET]]
 // CHECK: }
 //
@@ -1169,7 +1169,7 @@ entry(%i : $Int, %c : $*SwiftClassPair):
 // CHECK-NEXT:   %[[SLOT:.*]] = getelementptr inbounds{{.*}} <{ %swift.refcounted, %T19partial_apply_coro214SwiftClassPairV }>, ptr %[[PA_CTX_BOX]], i32 0, i32 1
 // CHECK-32-NEXT:   call void @llvm.memcpy.p0.p0.i32(ptr align 4 %[[SLOT]], ptr align 4 %[[CTX]], i32 8, i1 false)
 // CHECK-64-NEXT:   call void @llvm.memcpy.p0.p0.i64(ptr align 8 %[[SLOT]], ptr align 8 %[[CTX]], i64 16, i1 false)
-// CHECK-NEXT:   %[[RET:.*]] = insertvalue { ptr, ptr } { ptr @"$s43indirect_consumed_captured_class_pair_paramTA", ptr undef }, ptr %[[PA_CTX_BOX]], 1
+// CHECK-NEXT:   %[[RET:.*]] = insertvalue { ptr, ptr } { ptr @"$s43indirect_consumed_captured_class_pair_paramTATwc", ptr undef }, ptr %[[PA_CTX_BOX]], 1
 // CHECK-NEXT:   ret { ptr, ptr } %[[RET]]
 // CHECK: }
 //
@@ -1268,7 +1268,7 @@ entry(%c : $SwiftClass, %a : $*A, %i : $Int):
 // CHECK-NEXT:   %[[SLOT8:.*]] = getelementptr inbounds{{.*}} %TSi, ptr %[[SLOT7]], i32 0, i32 0
 // CHECK-32-NEXT:   store i32 %[[ARG2]], ptr %[[SLOT8]], align 4
 // CHECK-64-NEXT:   store i64 %[[ARG2]], ptr %[[SLOT8]], align 8
-// CHECK-NEXT:   %[[RET:.*]] = insertvalue { ptr, ptr } { ptr @"$s35captured_fixed_and_dependent_paramsTA", ptr undef }, ptr %[[PA_CTX_BOX]], 1
+// CHECK-NEXT:   %[[RET:.*]] = insertvalue { ptr, ptr } { ptr @"$s35captured_fixed_and_dependent_paramsTATwc", ptr undef }, ptr %[[PA_CTX_BOX]], 1
 // CHECK-NEXT:   ret { ptr, ptr } %[[RET]]
 // CHECK: }
 //
@@ -1372,7 +1372,7 @@ entry(%o : $*A, %i : $*A):
 // CHECK-32-NEXT:   %[[PTR1:.*]] = load ptr, ptr %[[SLOT5]], align 4
 // CHECK-64-NEXT:   %[[PTR1:.*]] = load ptr, ptr %[[SLOT5]], align 8
 // CHECK-NEXT:   %[[CALL:.*]] = call ptr %[[PTR1]](ptr noalias %[[SLOT4]], ptr noalias %[[CTX]], ptr %[[TY]])
-// CHECK-NEXT:   %[[RET:.*]] = insertvalue { ptr, ptr } { ptr @"$s28captured_dependent_out_paramTA", ptr undef }, ptr %[[PA_CTX_BOX]], 1
+// CHECK-NEXT:   %[[RET:.*]] = insertvalue { ptr, ptr } { ptr @"$s28captured_dependent_out_paramTATwc", ptr undef }, ptr %[[PA_CTX_BOX]], 1
 // CHECK-NEXT:   ret { ptr, ptr } %[[RET]]
 // CHECK: }
 //
@@ -1452,7 +1452,7 @@ bb0(%x : $*T):
 // CHECK-64-NEXT:   store ptr %[[ARG2]], ptr %[[SLOT2]], align 8
 // CHECK-64-NEXT:   %[[SLOT3:.*]] = getelementptr inbounds{{.*}} <{ %swift.refcounted, %Ts5Int32V, [4 x i8], ptr, ptr }>, ptr %[[PA_CTX_BOX]], i32 0, i32 4
 // CHECK-64-NEXT:   store ptr %[[ARG1]], ptr %[[SLOT3]], align 8
-// CHECK-NEXT:   %[[RET:.*]] = insertvalue { ptr, ptr } { ptr @"$sTA", ptr undef }, ptr %[[PA_CTX_BOX]], 1
+// CHECK-NEXT:   %[[RET:.*]] = insertvalue { ptr, ptr } { ptr @"$sTATwc", ptr undef }, ptr %[[PA_CTX_BOX]], 1
 // CHECK-NEXT:   ret { ptr, ptr } %[[RET]]
 // CHECK: }
 //
@@ -1520,7 +1520,7 @@ bb0(%x : $Int32, %f : $@yield_once_2 @callee_guaranteed (Int32) -> (@out T, @yie
 // CHECK-NEXT:   %[[SLOT3:.*]] = getelementptr inbounds{{.*}} <{ %swift.refcounted, %Ts5Int64V, ptr, ptr }>, ptr %[[PA_CTX_BOX]], i32 0, i32 3
 // CHECK-32-NEXT:   store ptr %[[ARG1]], ptr %[[SLOT3]], align 4
 // CHECK-64-NEXT:   store ptr %[[ARG1]], ptr %[[SLOT3]], align 8
-// CHECK-NEXT:   %[[RET:.*]] = insertvalue { ptr, ptr } { ptr @"$sTA.{{[0-9]+}}", ptr undef }, ptr %[[PA_CTX_BOX]], 1
+// CHECK-NEXT:   %[[RET:.*]] = insertvalue { ptr, ptr } { ptr @"$sTA.{{[0-9]+}}Twc", ptr undef }, ptr %[[PA_CTX_BOX]], 1
 // CHECK-NEXT:   ret { ptr, ptr } %[[RET]]
 // CHECK: }
 //
@@ -1615,11 +1615,11 @@ bb2:
 // CHECK-64:   %[[CTX:.*]] = alloca i8, i64 %{{.*}}, align 16
 // CHECK-64-NEXT:   %[[CALL:.*]] = call swiftcc %swift.metadata_response @"$s19partial_apply_coro23SubCMa"(i64 0)
 // CHECK-NEXT:   %[[MD:.*]] = extractvalue %swift.metadata_response %[[CALL]], 0
-// CHECK:   %[[CALL1:.*]] = call swiftcc ptr %{{.*}}(ptr noalias %[[CTX]], ptr swiftcoro @_swift_coro_malloc_allocator, ptr @"$s26parametric_casting_closureTA.{{[0-9]+}}", ptr %[[ARG]], ptr %[[MD]])
+// CHECK:   %[[CALL1:.*]] = call swiftcc ptr %{{.*}}(ptr noalias %[[CTX]], ptr swiftcoro @_swift_coro_malloc_allocator, ptr @"$s26parametric_casting_closureTA.{{[0-9]+}}Twc", ptr %[[ARG]], ptr %[[MD]])
 // CHECK-NEXT:   call swiftcc void %[[CALL1]](ptr noalias %[[CTX]], ptr swiftcoro @_swift_coro_malloc_allocator)
 // CHECK-32:   %[[CTX1:.*]] = alloca i8, i32 %{{.*}}, align 16
 // CHECK-64:   %[[CTX1:.*]] = alloca i8, i64 %{{.*}}, align 16
-// CHECK:   %[[CALL2:.*]] = call swiftcc ptr %{{.*}}(ptr noalias %[[CTX1]], ptr swiftcoro @_swift_coro_malloc_allocator, ptr @"$s26parametric_casting_closureTA", ptr null, ptr %[[MD]])
+// CHECK:   %[[CALL2:.*]] = call swiftcc ptr %{{.*}}(ptr noalias %[[CTX1]], ptr swiftcoro @_swift_coro_malloc_allocator, ptr @"$s26parametric_casting_closureTATwc", ptr null, ptr %[[MD]])
 // CHECK-NEXT:   call swiftcc void %[[CALL2]](ptr noalias %[[CTX1]], ptr swiftcoro @_swift_coro_malloc_allocator)
 // CHECK-NEXT:   ret void
 // CHECK: }
@@ -1890,7 +1890,7 @@ entry(%i : $Int):
 // CHECK-NEXT:   %[[SLOT1:.*]] = getelementptr inbounds{{.*}} %TSi, ptr %[[SLOT]], i32 0, i32 0
 // CHECK-32-NEXT:   store i32 %[[ARG]], ptr %[[SLOT1]], align 4
 // CHECK-64-NEXT:   store i64 %[[ARG]], ptr %[[SLOT1]], align 8
-// CHECK-NEXT:   %[[RET:.*]] = insertvalue { ptr, ptr } { ptr @"$s23generic_indirect_returnTA", ptr undef }, ptr %[[PA_CTX_BOX]], 1
+// CHECK-NEXT:   %[[RET:.*]] = insertvalue { ptr, ptr } { ptr @"$s23generic_indirect_returnTATwc", ptr undef }, ptr %[[PA_CTX_BOX]], 1
 // CHECK-NEXT:   ret { ptr, ptr } %[[RET]]
 // CHECK: }
 //
@@ -1960,7 +1960,7 @@ entry(%i : $Int):
 // CHECK-NEXT:   %[[SLOT1:.*]] = getelementptr inbounds{{.*}} %TSi, ptr %[[SLOT]], i32 0, i32 0
 // CHECK-32-NEXT:   store i32 %[[ARG]], ptr %[[SLOT1]], align 4
 // CHECK-64-NEXT:   store i64 %[[ARG]], ptr %[[SLOT1]], align 8
-// CHECK-NEXT:   %[[RET:.*]] = insertvalue { ptr, ptr } { ptr @"$s24generic_indirect_return2TA", ptr undef }, ptr %[[PA_CTX_BOX]], 1
+// CHECK-NEXT:   %[[RET:.*]] = insertvalue { ptr, ptr } { ptr @"$s24generic_indirect_return2TATwc", ptr undef }, ptr %[[PA_CTX_BOX]], 1
 // CHECK-NEXT:   ret { ptr, ptr } %[[RET]]
 // CHECK: }
 //
@@ -2020,7 +2020,7 @@ entry(%t : $@thin SwiftStruct.Type, %c : $SwiftClass):
 // CHECK-LABEL: define{{.*}} swiftcc { ptr, ptr } @partial_apply_thin_type
 // CHECK-SAME: (ptr %[[ARG:.*]])
 // CHECK: entry:
-// CHECK-NEXT:   %[[RET:.*]] = insertvalue { ptr, ptr } { ptr @"$s3funTA", ptr undef }, ptr %[[ARG]], 1
+// CHECK-NEXT:   %[[RET:.*]] = insertvalue { ptr, ptr } { ptr @"$s3funTATwc", ptr undef }, ptr %[[ARG]], 1
 // CHECK-NEXT:   ret { ptr, ptr } %[[RET]]
 // CHECK: }
 //
@@ -2109,7 +2109,7 @@ entry(%a : $*A2<A3>):
 // CHECK-64-NEXT:   %[[PTR1:.*]] = load ptr, ptr %[[V1]], align 8
 // CHECK-NEXT:   call void @llvm.lifetime.end.p0(ptr %[[V1]])
 // CHECK-NEXT:   call void @llvm.lifetime.end.p0(ptr %[[V]])
-// CHECK-NEXT:   %[[RET:.*]] = insertvalue { ptr, ptr } { ptr @"$s7amethodTA", ptr undef }, ptr %[[PTR1]], 1
+// CHECK-NEXT:   %[[RET:.*]] = insertvalue { ptr, ptr } { ptr @"$s7amethodTATwc", ptr undef }, ptr %[[PTR1]], 1
 // CHECK-NEXT:   ret { ptr, ptr } %[[RET]]
 // CHECK: }
 //
@@ -2163,7 +2163,7 @@ bb0(%0 : $*A2<A3>):
 // CHECK-NEXT:   %[[SLOT:.*]] = getelementptr inbounds{{.*}} <{ %swift.refcounted, %T19partial_apply_coro214SwiftClassPairV }>, ptr %[[PA_CTX_BOX]], i32 0, i32 1
 // CHECK-32-NEXT:   call void @llvm.memcpy.p0.p0.i32(ptr align 4 %[[SLOT]], ptr align 4 %[[CTX]], i32 8, i1 false)
 // CHECK-64-NEXT:   call void @llvm.memcpy.p0.p0.i64(ptr align 8 %[[SLOT]], ptr align 8 %[[CTX]], i64 16, i1 false)
-// CHECK-NEXT:   %[[RET:.*]] = insertvalue { ptr, ptr } { ptr @"$s45indirect_guaranteed_captured_class_pair_paramTA.{{[0-9]+}}", ptr undef }, ptr %[[PA_CTX_BOX]], 1
+// CHECK-NEXT:   %[[RET:.*]] = insertvalue { ptr, ptr } { ptr @"$s45indirect_guaranteed_captured_class_pair_paramTA.{{[0-9]+}}Twc", ptr undef }, ptr %[[PA_CTX_BOX]], 1
 // CHECK-NEXT:   ret { ptr, ptr } %[[RET]]
 // CHECK: }
 //
@@ -2219,12 +2219,12 @@ sil public_external @use_closure2 : $@yield_once_2 @convention(thin) (@noescape 
 // CHECK-NEXT:   %[[SLOT:.*]] = getelementptr inbounds{{.*}} <{ %swift.refcounted, ptr }>, ptr %[[CTX1]], i32 0, i32 1
 // CHECK-32-NEXT:   store ptr %[[CTX]], ptr %[[SLOT]], align 4
 // CHECK-32:   %[[CTX2:.*]] = alloca i8, i32 %{{.*}}, align 16
-// CHECK-32:   %[[YIELD_PAIR:.*]] = call swiftcc { ptr, i32 } %{{.*}}(ptr noalias %[[CTX2]], ptr swiftcoro @_swift_coro_malloc_allocator, ptr @"$s45indirect_guaranteed_captured_class_pair_paramTA.{{[0-9]+}}", ptr %[[CTX1]])
+// CHECK-32:   %[[YIELD_PAIR:.*]] = call swiftcc { ptr, i32 } %{{.*}}(ptr noalias %[[CTX2]], ptr swiftcoro @_swift_coro_malloc_allocator, ptr @"$s45indirect_guaranteed_captured_class_pair_paramTA.{{[0-9]+}}Twc", ptr %[[CTX1]])
 // CHECK-32-NEXT:   %[[RESUME:.*]] = extractvalue { ptr, i32 } %[[YIELD_PAIR]], 0
 // CHECK-32-NEXT:   %[[YIELD:.*]] = extractvalue { ptr, i32 } %[[YIELD_PAIR]], 1
 // CHECK-64-NEXT:   store ptr %[[CTX]], ptr %[[SLOT]], align 8
 // CHECK-64:   %[[CTX2:.*]] = alloca i8, i64 %{{.*}}, align 16
-// CHECK-64:   %[[YIELD_PAIR:.*]] = call swiftcc { ptr, i64 } %{{.*}}(ptr noalias %[[CTX2]], ptr swiftcoro @_swift_coro_malloc_allocator, ptr @"$s45indirect_guaranteed_captured_class_pair_paramTA.{{[0-9]+}}", ptr %[[CTX1]])
+// CHECK-64:   %[[YIELD_PAIR:.*]] = call swiftcc { ptr, i64 } %{{.*}}(ptr noalias %[[CTX2]], ptr swiftcoro @_swift_coro_malloc_allocator, ptr @"$s45indirect_guaranteed_captured_class_pair_paramTA.{{[0-9]+}}Twc", ptr %[[CTX1]])
 // CHECK-64-NEXT:   %[[RESUME:.*]] = extractvalue { ptr, i64 } %[[YIELD_PAIR]], 0
 // CHECK-64-NEXT:   %[[YIELD:.*]] = extractvalue { ptr, i64 } %[[YIELD_PAIR]], 1
 // CHECK-NEXT:   call swiftcc void %[[RESUME]](ptr noalias %[[CTX2]], ptr swiftcoro @_swift_coro_malloc_allocator)
@@ -2307,12 +2307,12 @@ entry(%i : $Int, %p : $*SwiftClassPair):
 // CHECK-NEXT:   %[[SLOT:.*]] = getelementptr inbounds{{.*}} <{ %swift.refcounted, ptr }>, ptr %[[CTX1]], i32 0, i32 1
 // CHECK-32-NEXT:   store ptr %[[CTX]], ptr %[[SLOT]], align 4
 // CHECK-32:   %[[CTX2:.*]] = alloca i8, i32 %{{.*}}, align 16
-// CHECK-32:   %[[YIELD_PAIR:.*]] = call swiftcc { ptr, i32 } %{{.*}}(ptr noalias %[[CTX2]], ptr swiftcoro @_swift_coro_malloc_allocator, ptr @"$s37indirect_in_captured_class_pair_paramTA", ptr %[[CTX1]])
+// CHECK-32:   %[[YIELD_PAIR:.*]] = call swiftcc { ptr, i32 } %{{.*}}(ptr noalias %[[CTX2]], ptr swiftcoro @_swift_coro_malloc_allocator, ptr @"$s37indirect_in_captured_class_pair_paramTATwc", ptr %[[CTX1]])
 // CHECK-32-NEXT:   %[[RESUME:.*]] = extractvalue { ptr, i32 } %[[YIELD_PAIR]], 0
 // CHECK-32-NEXT:   %[[YIELD:.*]] = extractvalue { ptr, i32 } %[[YIELD_PAIR]], 1
 // CHECK-64-NEXT:   store ptr %[[CTX]], ptr %[[SLOT]], align 8
 // CHECK-64:   %[[CTX2:.*]] = alloca i8, i64 %{{.*}}, align 16
-// CHECK-64:   %[[YIELD_PAIR:.*]] = call swiftcc { ptr, i64 } %{{.*}}(ptr noalias %[[CTX2]], ptr swiftcoro @_swift_coro_malloc_allocator, ptr @"$s37indirect_in_captured_class_pair_paramTA", ptr %[[CTX1]])
+// CHECK-64:   %[[YIELD_PAIR:.*]] = call swiftcc { ptr, i64 } %{{.*}}(ptr noalias %[[CTX2]], ptr swiftcoro @_swift_coro_malloc_allocator, ptr @"$s37indirect_in_captured_class_pair_paramTATwc", ptr %[[CTX1]])
 // CHECK-64-NEXT:   %[[RESUME:.*]] = extractvalue { ptr, i64 } %[[YIELD_PAIR]], 0
 // CHECK-64-NEXT:   %[[YIELD:.*]] = extractvalue { ptr, i64 } %[[YIELD_PAIR]], 1
 // CHECK-NEXT:   call swiftcc void %[[RESUME]](ptr noalias %[[CTX2]], ptr swiftcoro @_swift_coro_malloc_allocator)
@@ -2624,12 +2624,12 @@ entry(%i : $Int, %ic : $*SwiftClassPair):
 // CHECK-NEXT:   %[[SLOT:.*]] = getelementptr inbounds{{.*}} <{ %swift.refcounted, ptr }>, ptr %[[CTX1]], i32 0, i32 1
 // CHECK-32-NEXT:   store ptr %[[CTX]], ptr %[[SLOT]], align 4
 // CHECK-32:   %[[CTX2:.*]] = alloca i8, i32 %{{.*}}, align 16
-// CHECK-32:   %[[YIELD_PAIR:.*]] = call swiftcc { ptr, i32 } %{{.*}}(ptr noalias %[[CTX2]], ptr swiftcoro @_swift_coro_malloc_allocator, ptr @"$s46indirect_in_constant_captured_class_pair_paramTA", ptr %[[CTX1]])
+// CHECK-32:   %[[YIELD_PAIR:.*]] = call swiftcc { ptr, i32 } %{{.*}}(ptr noalias %[[CTX2]], ptr swiftcoro @_swift_coro_malloc_allocator, ptr @"$s46indirect_in_constant_captured_class_pair_paramTATwc", ptr %[[CTX1]])
 // CHECK-32-NEXT:   %[[RESUME:.*]] = extractvalue { ptr, i32 } %[[YIELD_PAIR]], 0
 // CHECK-32-NEXT:   %[[YIELD:.*]] = extractvalue { ptr, i32 } %[[YIELD_PAIR]], 1
 // CHECK-64-NEXT:   store ptr %[[CTX]], ptr %[[SLOT]], align 8
 // CHECK-64:   %[[CTX2:.*]] = alloca i8, i64 %{{.*}}, align 16
-// CHECK-64:   %[[YIELD_PAIR:.*]] = call swiftcc { ptr, i64 } %{{.*}}(ptr noalias %[[CTX2]], ptr swiftcoro @_swift_coro_malloc_allocator, ptr @"$s46indirect_in_constant_captured_class_pair_paramTA", ptr %[[CTX1]])
+// CHECK-64:   %[[YIELD_PAIR:.*]] = call swiftcc { ptr, i64 } %{{.*}}(ptr noalias %[[CTX2]], ptr swiftcoro @_swift_coro_malloc_allocator, ptr @"$s46indirect_in_constant_captured_class_pair_paramTATwc", ptr %[[CTX1]])
 // CHECK-64-NEXT:   %[[RESUME:.*]] = extractvalue { ptr, i64 } %[[YIELD_PAIR]], 0
 // CHECK-64-NEXT:   %[[YIELD:.*]] = extractvalue { ptr, i64 } %[[YIELD_PAIR]], 1
 // CHECK-NEXT:   call swiftcc void %[[RESUME]](ptr noalias %[[CTX2]], ptr swiftcoro @_swift_coro_malloc_allocator)
@@ -2718,7 +2718,7 @@ bb0(%x : $*SwiftClassPair):
 // CHECK-64-NEXT:   store ptr %[[ARG1]], ptr %[[SLOT6]], align 8
 // CHECK-64-NEXT:   %[[SLOT7:.*]] = getelementptr inbounds{{.*}} <{ %swift.refcounted, %Ts5Int32V, [4 x i8], ptr, ptr }>, ptr %[[PA_CTX_BOX1]], i32 0, i32 4
 // CHECK-64-NEXT:   store ptr %[[ARG]], ptr %[[SLOT7]], align 8
-// CHECK-NEXT:   %[[RET:.*]] = insertvalue { ptr, ptr } { ptr @"$sTA.{{[0-9]+}}", ptr undef }, ptr %[[PA_CTX_BOX]], 1
+// CHECK-NEXT:   %[[RET:.*]] = insertvalue { ptr, ptr } { ptr @"$sTA.{{[0-9]+}}Twc", ptr undef }, ptr %[[PA_CTX_BOX]], 1
 // CHECK-NEXT:   ret { ptr, ptr } %[[RET]]
 // CHECK: }
 //
@@ -2780,7 +2780,7 @@ sil @external_closure : $@convention(thin) @yield_once_2 (Int, Int) -> (Int, @er
 // CHECK-NEXT:   %[[SLOT1:.*]] = getelementptr inbounds{{.*}} %TSi, ptr %[[SLOT]], i32 0, i32 0
 // CHECK-32-NEXT:   store i32 %[[ARG]], ptr %[[SLOT1]], align 4
 // CHECK-64-NEXT:   store i64 %[[ARG]], ptr %[[SLOT1]], align 8
-// CHECK-NEXT:   %[[RET:.*]] = insertvalue { ptr, ptr } { ptr @"$s16external_closureTA", ptr undef }, ptr %[[PA_CTX_BOX]], 1
+// CHECK-NEXT:   %[[RET:.*]] = insertvalue { ptr, ptr } { ptr @"$s16external_closureTATwc", ptr undef }, ptr %[[PA_CTX_BOX]], 1
 // CHECK-NEXT:   ret { ptr, ptr } %[[RET]]
 // CHECK: }
 //
@@ -2829,7 +2829,7 @@ sil @method_with_out_return : $@convention(method) @yield_once_2 (SwiftClass) ->
 // CHECK-LABEL: define{{.*}} swiftcc { ptr, ptr } @partially_apply_method_with_out_return
 // CHECK-SAME: (ptr %[[ARG:.*]])
 // CHECK: entry:
-// CHECK-NEXT:   %[[RET:.*]] = insertvalue { ptr, ptr } { ptr @"$s22method_with_out_returnTA", ptr undef }, ptr %[[ARG]], 1
+// CHECK-NEXT:   %[[RET:.*]] = insertvalue { ptr, ptr } { ptr @"$s22method_with_out_returnTATwc", ptr undef }, ptr %[[ARG]], 1
 // CHECK-NEXT:   ret { ptr, ptr } %[[RET]]
 // CHECK: }
 //

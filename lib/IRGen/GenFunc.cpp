@@ -2541,7 +2541,23 @@ static llvm::Value *emitPartialApplicationForwarder(
   emission->createReturn(call);
   emission->end();
 
-  return asyncFunctionPtr ? asyncFunctionPtr : fwd;
+  // Thick @async functions are represented by the async function pointer.
+  if (asyncFunctionPtr)
+    return asyncFunctionPtr;
+
+  // Thick @yield_once_2 functions are represented by the coroutine descriptor
+  // {relative ramp, frame size, malloc type id}. The forwarder already defined
+  // that descriptor for its own coro.id; return it so a partial application
+  // matches a direct yield_once_2 function reference. @yield_once thick
+  // functions remain a pointer to the forwarder itself.
+  if (origType->isCalleeAllocatedCoroutine()) {
+    assert(outType->isCalleeAllocatedCoroutine() &&
+           "partial apply of a callee-allocated coroutine must return one");
+    return IGM.getAddrOfCoroFunctionPointer(
+        LinkEntity::forPartialApplyForwarder(fwd));
+  }
+
+  return fwd;
 }
 
 /// Emit a partial application thunk for a function pointer applied to a partial
