@@ -3279,21 +3279,10 @@ bool ConstraintSystem::diagnoseAmbiguity(ArrayRef<Solution> solutions) {
   // Produce a diff of the solutions.
   SolutionDiff diff(solutions);
 
-  // Find the locators which have the largest numbers of distinct overloads.
   std::optional<unsigned> bestOverload;
-  // Overloads are scored by lexicographical comparison of (# of distinct
-  // overloads, depth, *reverse* of the index). N.B. - cannot be used for the
-  // reversing: the score version of index == 0 should be > than that of 1, but
-  // -0 == 0 < UINT_MAX == -1, whereas ~0 == UINT_MAX > UINT_MAX - 1 == ~1.
-  auto score = [](unsigned depth, unsigned index, unsigned distinctOverloads) {
-    return std::make_tuple(depth, ~index, distinctOverloads);
-  };
-  auto bestScore = score(0, std::numeric_limits<unsigned>::max(), 0);
+  std::tuple<bool, unsigned, unsigned, unsigned> bestScore{};
 
-  // Get a map of expressions to their depths and post-order traversal indices.
-  // Heuristically, all other things being equal, we should complain about the
-  // ambiguous expression that (1) is deepest, (2) comes earliest in the
-  // expression, or (3) has the most overloads.
+  // Map expressions to their preorder traversal indices.
   llvm::DenseMap<Expr *, unsigned> indexMap;
   for (auto expr : InputExprs) {
     extendPreorderIndexMap(expr, indexMap);
@@ -3307,19 +3296,6 @@ bool ConstraintSystem::diagnoseAmbiguity(ArrayRef<Solution> solutions) {
     if (n == 1) {
       bestOverload = i;
       break;
-    }
-
-    // If there are multiple overload sets involved, let's pick the
-    // one that has choices with different types, because that is
-    // most likely the source of ambiguity.
-    {
-      auto overloadTy = getOverloadChoiceType(locator, solutions.front());
-      if (std::all_of(solutions.begin() + 1, solutions.end(),
-                      [&](const Solution &solution) {
-                        return overloadTy->isEqual(
-                          getOverloadChoiceType(locator, solution));
-                      }))
-        continue;
     }
 
     ASTNode anchor;
@@ -3371,16 +3347,22 @@ bool ConstraintSystem::diagnoseAmbiguity(ArrayRef<Solution> solutions) {
     if (distinctOverloads < 2)
       continue;
 
-    // If we have more distinct overload choices for this locator than for
-    // prior locators, just keep this locator.
-    auto thisScore = score(depth, index, distinctOverloads);
+    // Prefer overloads with different types, but keep distinct declarations
+    // that have the same type after substitution as a fallback.
+    auto overloadTy = getOverloadChoiceType(locator, solutions.front());
+    bool differentTypes =
+        llvm::any_of(solutions.drop_front(), [&](const Solution &solution) {
+          return !overloadTy->isEqual(getOverloadChoiceType(locator, solution));
+        });
+
+    // Break ties by preferring deeper expressions, earlier occurrences
+    // (reverse the unsigned index), then more distinct overloads.
+    auto thisScore =
+        std::make_tuple(differentTypes, depth, ~index, distinctOverloads);
     if (thisScore > bestScore) {
       bestScore = thisScore;
       bestOverload = i;
-      continue;
     }
-
-    // We have better results. Ignore this one.
   }
 
   // FIXME: Should be able to pick the best locator, e.g., based on some
