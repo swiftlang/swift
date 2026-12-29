@@ -4887,7 +4887,8 @@ static void emitReturnInst(IRGenSILFunction &IGF,
 
   // If we're generating a coroutine, just call coro.end.
   if (IGF.isCoroutine() && !IGF.isAsync()) {
-    if (fnType->getCoroutineKind() == SILCoroutineKind::YieldOnce) {
+    if (fnType->getCoroutineKind() == SILCoroutineKind::YieldOnce ||
+        fnType->getCoroutineKind() == SILCoroutineKind::YieldOnce2) {
       assert(IGF.CurSILFn->getLoweredFunctionType()->getLanguage() ==
              SILFunctionLanguage::Swift);
       auto funcResultType = IGF.CurSILFn->mapTypeIntoEnvironment(

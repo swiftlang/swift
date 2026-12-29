@@ -2122,17 +2122,16 @@ void SignatureExpansion::expandParameters(
   }
 
   // First, if this is a coroutine, add the coroutine-context parameter.
-  switch (FnType->getCoroutineKind()) {
+  auto coroKind = FnType->getCoroutineKind();
+  switch (coroKind) {
   case SILCoroutineKind::None:
     break;
   case SILCoroutineKind::YieldOnce2:
-    addCoroutineContextParameter();
-    addCoroutineAllocatorParameter();
-
-    break;
   case SILCoroutineKind::YieldOnce:
   case SILCoroutineKind::YieldMany:
     addCoroutineContextParameter();
+    if (coroKind == SILCoroutineKind::YieldOnce2)
+      addCoroutineAllocatorParameter();
 
     // Add indirect results as parameters. Similar to
     // expandIndirectResults, but it doesn't add sret attribute,
@@ -5237,11 +5236,11 @@ static void emitRetconCoroutineEntry(
     IRGenFunction &IGF, CanSILFunctionType fnType, llvm::Value *buffer,
     llvm::Intrinsic::ID idIntrinsic, Size bufferSize, Alignment bufferAlignment,
     ArrayRef<llvm::Value *> extraArguments, llvm::Constant *allocFn,
-    llvm::Constant *deallocFn, ArrayRef<llvm::Value *> finalArguments) {
-  auto prototype =
-    IGF.IGM.getOpaquePtr(
-      IGF.IGM.getAddrOfContinuationPrototype(fnType,
-                                             fnType->getInvocationGenericSignature()));
+    llvm::Constant *deallocFn, ArrayRef<llvm::Value *> finalArguments,
+    llvm::Constant *prototype = nullptr) {
+  if (!prototype)
+    prototype = IGF.IGM.getOpaquePtr(IGF.IGM.getAddrOfContinuationPrototype(
+        fnType, fnType->getInvocationGenericSignature()));
   // Call the right 'llvm.coro.id.retcon' variant.
   SmallVector<llvm::Value *, 8> arguments;
   arguments.push_back(
@@ -5349,12 +5348,12 @@ void irgen::emitAsyncFunctionEntry(IRGenFunction &IGF,
   IGF.setupAsync(asyncContextIndex);
 }
 
-void irgen::emitYieldOnceCoroutineEntry(
-    IRGenFunction &IGF, CanSILFunctionType fnType,
-    NativeCCEntryPointArgumentEmission &emission) {
+void irgen::emitYieldOnceCoroutineEntry(IRGenFunction &IGF,
+                                        CanSILFunctionType fnType,
+                                        llvm::Value *buffer,
+                                        llvm::Constant *prototype) {
   // Use free as our deallocator.
   auto deallocFn = IGF.IGM.getOpaquePtr(IGF.IGM.getFreeFn());
-  auto *buffer = emission.getCoroutineBuffer();
   llvm::SmallVector<llvm::Value *, 2> finalArgs;
   llvm::Constant *allocFn = nullptr;
   if (IGF.getOptions().EmitTypeMallocForCoroFrame) {
@@ -5376,8 +5375,14 @@ void irgen::emitYieldOnceCoroutineEntry(
                            llvm::Intrinsic::coro_id_retcon_once,
                            getYieldOnceCoroutineBufferSize(IGF.IGM),
                            getYieldOnceCoroutineBufferAlignment(IGF.IGM), {},
-                           allocFn, deallocFn, finalArgs);
+                           allocFn, deallocFn, finalArgs, prototype);
+}
 
+void irgen::emitYieldOnceCoroutineEntry(
+    IRGenFunction &IGF, CanSILFunctionType fnType,
+    NativeCCEntryPointArgumentEmission &emission) {
+  auto *buffer = emission.getCoroutineBuffer();
+  emitYieldOnceCoroutineEntry(IGF, fnType, buffer);
 }
 
 void irgen::emitYieldManyCoroutineEntry(
@@ -5397,7 +5402,8 @@ void irgen::emitYieldOnce2CoroutineEntry(IRGenFunction &IGF,
                                          CanSILFunctionType fnType,
                                          llvm::Value *buffer,
                                          llvm::Value *allocator,
-                                         llvm::GlobalVariable *cfp) {
+                                         llvm::GlobalVariable *cfp,
+                                         llvm::Constant *prototype) {
   IGF.setCoroutineAllocator(allocator);
   auto allocFn = IGF.IGM.getOpaquePtr(getCoroAllocFn(IGF.IGM));
   auto deallocFn = IGF.IGM.getOpaquePtr(getCoroDeallocFn(IGF.IGM));
@@ -5408,7 +5414,7 @@ void irgen::emitYieldOnce2CoroutineEntry(IRGenFunction &IGF,
       IGF, fnType, buffer, llvm::Intrinsic::coro_id_retcon_once_dynamic,
       Size(uint32_t(-1)) /*dynamic-to-IRGen size*/,
       IGF.IGM.getCoroStaticFrameAlignment(), {cfp, allocator}, allocFn,
-      deallocFn, {allocFrameFn, deallocFrameFn, typeID});
+      deallocFn, {allocFrameFn, deallocFrameFn, typeID}, prototype);
 }
 void irgen::emitYieldOnce2CoroutineEntry(
     IRGenFunction &IGF, LinkEntity coroFunction, CanSILFunctionType fnType,
@@ -6697,15 +6703,10 @@ StringRef FunctionPointer::getName(IRGenModule &IGM) const {
         .getSILFunctionForAsyncFunctionPointer(asyncFnPtr)->getName();
   }
   case BasicKind::CoroFunctionPointer: {
-    auto *asyncFnPtr = getDirectPointer();
-    // Handle windows style async function pointers.
-    if (auto *ce = dyn_cast<llvm::ConstantExpr>(asyncFnPtr)) {
-      if (ce->getOpcode() == llvm::Instruction::IntToPtr) {
-        asyncFnPtr = cast<llvm::Constant>(asyncFnPtr->getOperand(0));
-      }
+    if (auto *rawFunction = getRawCoroFunction()) {
+      return rawFunction->getName();
     }
-    asyncFnPtr = cast<llvm::Constant>(asyncFnPtr->stripPointerCasts());
-    return IGM.getSILFunctionForAsyncFunctionPointer(asyncFnPtr)->getName();
+    return getRawPointer()->getName();
   }
   }
   llvm_unreachable("unhandled case");
