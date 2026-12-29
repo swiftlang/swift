@@ -135,6 +135,16 @@ extern "C" void _fatalError_Cxx_move_of_Swift_value_type_not_supported_yet();
 
 #pragma clang diagnostic pop
 
+// _swift_stdlib_reportFatalError only reports the error; trap afterwards,
+// as the standard library's assertion helper does.
+template <size_t N>
+[[noreturn]] SWIFT_INLINE_PRIVATE_HELPER void
+_fatalError(const char (&message)[N]) noexcept {
+  _swift_stdlib_reportFatalError("fatal error", 11, message,
+                                 static_cast<int>(N - 1), 0);
+  abort();
+}
+
 SWIFT_INLINE_THUNK void *_Nonnull opaqueAlloc(size_t size,
                                               size_t align) noexcept {
 #if defined(SWIFT_CXX_INTEROPERABILITY_OVERRIDE_OPAQUE_STORAGE_alloc) &&       \
@@ -376,19 +386,23 @@ FnTy _loadWitness(const void *_Nonnull wt) {
   return reinterpret_cast<FnTy>(fn);
 }
 
-// --- Combined conversion/storage base ---
-//
-// One base for both jobs: the conversion operator lives only in the
-// <Derived, true, N> specialization (a partial specialization keeps
-// -Wclass-conversion quiet), and the trailing storage comes from
-// WitnessTableStorage. A single base keeps witness-less wrappers to one
-// empty base, which every ABI leaves at zero size.
+// The payload lives in a base because bases precede members in C++ layout.
+// Keeping it before WitnessTableStorage is what leaves the witness tables
+// trailing, as they are in Swift's TargetOpaqueExistentialContainer. The
+// conversion operator lives only in the <Derived, true> specialization; a
+// partial specialization keeps -Wclass-conversion quiet.
 template <typename... Tags> class SwiftExistentialType;
 
-template <typename Derived, bool Enable, size_t N>
-struct SwiftExistentialBase : WitnessTableStorage<N> {};
-template <typename Derived, size_t N>
-struct SwiftExistentialBase<Derived, true, N> : WitnessTableStorage<N> {
+struct SwiftExistentialPayload {
+protected:
+  void *_Nullable _buffer[3];
+  void *_Nonnull _type;
+};
+
+template <typename Derived, bool Enable>
+struct SwiftExistentialBase : SwiftExistentialPayload {};
+template <typename Derived>
+struct SwiftExistentialBase<Derived, true> : SwiftExistentialPayload {
   SWIFT_INLINE_THUNK operator SwiftExistentialType<>() const noexcept;
 };
 
@@ -396,19 +410,22 @@ struct SwiftExistentialBase<Derived, true, N> : WitnessTableStorage<N> {
 
 /// C++ wrapper for a Swift opaque existential container.
 /// Layout: [value buffer: 3 words][type metadata][witness tables...]
+/// Covers plain Swift protocol existentials only; error existentials,
+/// metatypes, and Objective-C protocol existentials use different layouts.
 template <typename... Tags>
 class SwiftExistentialType : public SwiftExistentialBase<
                                  SwiftExistentialType<Tags...>,
                                  (sizeof...(Tags) > 0 &&
                                      ExistentialTagTraits<Tags...>::
-                                         IsCopyable),
+                                         IsCopyable)>,
+                             protected WitnessTableStorage<
                                  ExistentialTagTraits<Tags...>::
                                      NumWitnessTables> {
   using Traits = ExistentialTagTraits<Tags...>;
-  using Storage = SwiftExistentialBase<
+  using Base = SwiftExistentialBase<
       SwiftExistentialType<Tags...>,
-      (sizeof...(Tags) > 0 && Traits::IsCopyable),
-      Traits::NumWitnessTables>;
+      (sizeof...(Tags) > 0 && Traits::IsCopyable)>;
+  using Storage = WitnessTableStorage<Traits::NumWitnessTables>;
   static_assert((... && IsValidExistentialTag<Tags>::value),
       "SwiftExistentialType tags must be protocol tags (with a WitnessTable "
       "typedef), marker tags (with an IsMarker member), or NonCopyable. See "
@@ -417,8 +434,7 @@ class SwiftExistentialType : public SwiftExistentialBase<
   // SwiftClassExistentialType::operator Any writes result._type/_buffer;
   // the CRTP conversion operator touches Derived and result privates.
   template <typename... U> friend class SwiftClassExistentialType;
-  template <typename D, bool B, size_t N>
-  friend struct SwiftExistentialBase;
+  template <typename D, bool B> friend struct SwiftExistentialBase;
 
   // Defined out-of-line; needs complete VWT and arm64e ptrauth.
   SWIFT_INLINE_PRIVATE_HELPER const ValueWitnessTable *_Nonnull
@@ -463,57 +479,75 @@ protected:
   SWIFT_INLINE_PRIVATE_HELPER void *_Nonnull
   _projectValue() const noexcept;
 
-  void *_Nonnull _buffer[3];
-  void *_Nonnull _type;
+  // Name the dependent base's payload here so out-of-line definitions don't
+  // need this->.
+  using Base::_buffer;
+  using Base::_type;
 };
 
 static_assert(sizeof(SwiftExistentialType<>) == 4 * sizeof(void *),
     "witness-less opaque existentials match Swift's {buffer, type} layout");
 
 // --- Class-bound existential container ---
+//
+// As above, the payload is a base so the witness tables trail the object
+// pointer, matching Swift's ClassExistentialContainer.
+struct SwiftClassPayload {
+protected:
+  void *_Nullable _value;
+};
 
 /// C++ wrapper for a Swift class-bound existential container.
 /// Layout: [class pointer][witness tables...]
 template <typename... Tags>
 class SwiftClassExistentialType
-    : private WitnessTableStorage<
+    : protected SwiftClassPayload,
+      protected WitnessTableStorage<
           ExistentialTagTraits<Tags...>::NumWitnessTables> {
   using Traits = ExistentialTagTraits<Tags...>;
   using Storage = WitnessTableStorage<Traits::NumWitnessTables>;
   static_assert((... && IsValidExistentialTag<Tags>::value),
       "SwiftClassExistentialType tags must be protocol tags (with a "
-      "WitnessTable typedef), marker tags (with an IsMarker member), or "
-      "NonCopyable. See the generated protocol header for valid tags.");
+      "WitnessTable typedef) or marker tags (with an IsMarker member). See "
+      "the generated protocol header for valid tags.");
+  static_assert(Traits::IsCopyable,
+      "SwiftClassExistentialType does not support NonCopyable because "
+      "non-copyable classes don't currently exist in Swift.");
 
 public:
   SWIFT_INLINE_THUNK SwiftClassExistentialType(
       const SwiftClassExistentialType &other) noexcept
-      : Storage(other), _value(other._value) {
+      : SwiftClassPayload(other), Storage(other) {
     _retainClassValue(_value);
   }
   SWIFT_INLINE_THUNK SwiftClassExistentialType(
       SwiftClassExistentialType &&other) noexcept
-      : Storage(other), _value(other._value) {
+      : SwiftClassPayload(other), Storage(other) {
     other._value = nullptr;
   }
   SWIFT_INLINE_THUNK SwiftClassExistentialType &
   operator=(const SwiftClassExistentialType &other) noexcept {
     if (this != &other) {
-      auto *old = _value;
-      _value = other._value;
-      _retainClassValue(_value);
-      _releaseClassValue(old);
-      Storage::operator=(other);
+      // other may live inside the object being released.
+      auto *newValue = other._value;
+      Storage newStorage(other);
+      _retainClassValue(newValue);
+      _releaseClassValue(_value);
+      _value = newValue;
+      Storage::operator=(newStorage);
     }
     return *this;
   }
   SWIFT_INLINE_THUNK SwiftClassExistentialType &
   operator=(SwiftClassExistentialType &&other) noexcept {
     if (this != &other) {
-      _releaseClassValue(_value);
-      _value = other._value;
+      // other may live inside the object being released.
+      auto *newValue = other._value;
+      Storage newStorage(other);
       other._value = nullptr;
-      Storage::operator=(other);
+      _releaseClassValue(_value);
+      _value = newValue;
+      Storage::operator=(newStorage);
     }
     return *this;
   }
@@ -522,12 +556,25 @@ public:
   }
 
   /// Implicit conversion to Any (repacks from class-bound to opaque layout).
-  SWIFT_INLINE_THUNK operator SwiftExistentialType<>() const noexcept;
+  SWIFT_INLINE_THUNK operator SwiftExistentialType<>() const noexcept {
+    if (!_value)
+      _fatalError("cannot convert null class existential to Any");
+    SwiftExistentialType<> result(
+        typename SwiftExistentialType<>::uninit_t{});
+    result._type = swift_getObjectType(
+        reinterpret_cast<void *_Nonnull>(_value));
+    result._buffer[0] = reinterpret_cast<void *>(_value);
+    result._buffer[1] = nullptr;
+    result._buffer[2] = nullptr;
+    _retainClassValue(_value);
+    return result;
+  }
 
 protected:
   struct uninit_t {};
-  SWIFT_INLINE_THUNK SwiftClassExistentialType(uninit_t) noexcept
-      : _value(nullptr) {}
+  SWIFT_INLINE_THUNK SwiftClassExistentialType(uninit_t) noexcept {
+    _value = nullptr;
+  }
 
   SWIFT_INLINE_PRIVATE_HELPER void
   _initializeWithCopy(const SwiftClassExistentialType &src) noexcept {
@@ -538,16 +585,18 @@ protected:
 
   SWIFT_INLINE_PRIVATE_HELPER void *_Nonnull
   _projectValue() const noexcept {
+    if (!_value)
+      _fatalError("cannot project null class existential");
     return reinterpret_cast<void *_Nonnull>(_value);
   }
 
   SWIFT_INLINE_PRIVATE_HELPER void *_Nonnull
   _getType() const noexcept {
+    if (!_value)
+      _fatalError("cannot get type of null class existential");
     return swift_getObjectType(
         reinterpret_cast<void *_Nonnull>(_value));
   }
-
-  void *_Nullable _value;
 };
 
 static_assert(sizeof(SwiftClassExistentialType<>) == sizeof(void *),
