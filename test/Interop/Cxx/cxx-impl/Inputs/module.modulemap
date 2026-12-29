@@ -82,3 +82,8 @@ module Virtual {
   header "virtual.h"
   requires cplusplus
 }
+
+module VtableMembers {
+  header "vtable-members.h"
+  requires cplusplus
+}

@@ -2777,8 +2777,14 @@ static void emitCxxVirtualMethodTables(IRGenModule &IGM, SILFunction *f) {
 
   auto *method =
       dyn_cast_or_null<clang::CXXMethodDecl>(interface->getClangDecl());
-  if (method && method->isVirtual())
-    clang::CodeGen::emitVirtualMethodTables(IGM.getClangCGM(), method);
+  if (!method || !method->isVirtual())
+    return;
+
+  auto &clangContext = method->getASTContext();
+  if (clangContext.getCurrentKeyFunction(method->getParent()) ==
+      method->getCanonicalDecl())
+    IGM.emitCXXVTableMembers(method);
+  clang::CodeGen::emitVirtualMethodTables(IGM.getClangCGM(), method);
 }
 
 /// Emit the definition for the given SIL constant.

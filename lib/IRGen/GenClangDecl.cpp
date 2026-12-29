@@ -18,6 +18,7 @@
 #include "swift/AST/IRGenOptions.h"
 #include "swift/AST/ImportCache.h"
 #include "swift/AST/Stmt.h"
+#include "clang/AST/CXXInheritance.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/DeclCXX.h"
 #include "clang/AST/DeclGroup.h"
@@ -370,9 +371,16 @@ void IRGenModule::emitClangDecl(const clang::Decl *decl) {
           ensureImplicitCXXDestructorBodyIsDefined(destructor);
       }
       for (auto *method : record->methods()) {
-        if (method->isVirtual()) {
-          callback(method);
-        }
+        if (!method->isVirtual())
+          continue;
+        // Clang only defines a defaulted assignment operator once it is used.
+        // Until then there is no body to emit, and recording it here would keep
+        // us from emitting it after Clang defines it.
+        if ((method->isCopyAssignmentOperator() ||
+             method->isMoveAssignmentOperator()) &&
+            method->isDefaulted() && !method->hasBody())
+          continue;
+        callback(method);
       }
     }
 
@@ -385,6 +393,42 @@ void IRGenModule::emitClangDecl(const clang::Decl *decl) {
 
     ClangCodeGen->HandleTopLevelDecl(clang::DeclGroupRef(next));
   }
+}
+
+/// Emit the functions that the vtable of \p record names, which are the ones
+/// that `Sema::MarkVirtualMembersReferenced` marks.
+static void emitFinalOverriders(IRGenModule &IGM,
+                                const clang::CXXRecordDecl *record) {
+  clang::CXXFinalOverriderMap finalOverriders;
+  record->getFinalOverriders(finalOverriders);
+  for (const auto &overridden : finalOverriders) {
+    for (const auto &subobject : overridden.second) {
+      const auto *method = subobject.second.front().Method;
+      if (!method->isPureVirtual())
+        IGM.emitClangDecl(method);
+    }
+  }
+
+  // The VTT names the construction vtables of the bases with virtual bases.
+  if (record->getNumVBases() == 0)
+    return;
+  for (const auto &base : record->bases()) {
+    const auto *baseRecord = base.getType()->castAsCXXRecordDecl();
+    if (baseRecord->getNumVBases() != 0)
+      emitFinalOverriders(IGM, baseRecord);
+  }
+}
+
+/// Define and emit the functions that a vtable names, for a class whose
+/// \p keyFunction is implemented in Swift. Clang's Sema does this when it sees
+/// the definition of a key function, which it never does for this one.
+void IRGenModule::emitCXXVTableMembers(
+    const clang::CXXMethodDecl *keyFunction) {
+  const auto *record = keyFunction->getParent();
+  // Define the defaulted members before any of them is emitted.
+  Context.getClangModuleLoader()->getClangSema().MarkVirtualMembersReferenced(
+      keyFunction->getLocation(), record);
+  emitFinalOverriders(*this, record);
 }
 
 void IRGenModule::emitClangModuleInitializers() {
