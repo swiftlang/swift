@@ -16488,6 +16488,26 @@ ConstraintSystem::SolutionKind ConstraintSystem::simplifyFixConstraint(
             SK_Fix, locator,
             static_cast<unsigned>(FixImpact::FunctionTypeMismatch * 2));
       } else {
+        // For a unique implicit member like '.now' in '.now + .seconds(1)',
+        // the contextual mismatch itself suggests inserting '()'. Don't
+        // penalize it in favor of an overload with the wrong result type.
+        // Keep the usual ranking when the member itself is overloaded.
+        if (fix->getKind() == FixKind::IgnoreContextualType &&
+            locator->isLastElement<
+                LocatorPathElt::UnresolvedMemberChainResult>() &&
+            fnType1->getNumParams() == 0 && !type2->hasTypeVariableOrHole() &&
+            fnType1->getResult()->isEqual(type2)) {
+          auto *chain = castToExpr<UnresolvedMemberChainResultExpr>(
+              locator->getAnchor());
+          if (auto *member =
+                  dyn_cast<UnresolvedMemberExpr>(chain->getSubExpr())) {
+            auto &lookup =
+                lookupMember(type2, member->getName(), member->getLoc());
+            if (lookup.size() == 1)
+              return SolutionKind::Solved;
+          }
+        }
+
         // If type produced by expression is a function type
         // with result type matching contextual, it should have
         // been diagnosed as "missing explicit call", let's
