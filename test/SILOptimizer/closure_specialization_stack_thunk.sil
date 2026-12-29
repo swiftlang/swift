@@ -1,0 +1,96 @@
+// RUN: %target-sil-opt -closure-specialization %s | %FileCheck %s
+
+// Derived from validation-test/SILOptimizer/closure_specialization_stack_thunk.swift
+
+sil_stage canonical
+
+import Builtin
+import Swift
+
+// CHECK:       {{^}}// specialized wrap(_:_:)
+// CHECK-LABEL: {{^}}sil shared [ossa] @$s3src4wrapySbSgSbyXE_ACyXEtF016$s3src4callySbSgD16_ACyXEtFSbyXEfU_SbTf1cn_n :
+// CHECK:       bb0(%0 : @guaranteed $@noescape @callee_guaranteed () -> Optional<Bool>, %1 : $Bool):
+// CHECK:         // function_ref specialized wrap(_:_:)
+// CHECK-NEXT:    %[[#RECURSIVE:]] = function_ref @$s3src4wrapySbSgSbyXE_ACyXEtF37$s3src4wrapySbSgSbyXE_ACyXEtFSbyXEfU_012$s3src4callyded1_hijK2U_SbTf1cc_n :
+// CHECK-NEXT:    %[[#]] = apply %[[#RECURSIVE]](%1)
+// CHECK:       {{^}}} // end sil function '$s3src4wrapySbSgSbyXE_ACyXEtF016$s3src4callySbSgD16_ACyXEtFSbyXEfU_SbTf1cn_n'
+
+// CHECK:       {{^}}// specialized wrap(_:_:)
+// CHECK-LABEL: {{^}}sil shared [ossa] @$s3src4wrapySbSgSbyXE_ACyXEtF37$s3src4wrapySbSgSbyXE_ACyXEtFSbyXEfU_012$s3src4callyded1_hijK2U_SbTf1cc_n :
+// CHECK:       bb0(%0 : $Bool):
+// CHECK:         // function_ref thunk for @callee_guaranteed () -> (@unowned Bool)
+// CHECK-NEXT:    %[[#THUNK_FN:]] = function_ref @$sSbIgd_SbSgIegd_TR :
+// CHECK:         // function_ref closure #1 in call(_:_:)
+// CHECK-NEXT:    %[[#CLOSURE_FN:]] = function_ref @$s3src4callySbSgSb_ACyXEtFSbyXEfU_ :
+// CHECK-NEXT:    %[[#CLOSURE:]] = partial_apply [callee_guaranteed] [on_stack] %[[#CLOSURE_FN]](%0)
+// CHECK-NEXT:    %[[#CAPTURE:]] = begin_borrow %[[#CLOSURE]]
+// CHECK-NEXT:    %[[#THUNK:]] = partial_apply [callee_guaranteed] [on_stack] %[[#THUNK_FN]](%[[#CAPTURE]])
+// CHECK-NEXT:    %[[#BORROW:]] = begin_borrow %[[#THUNK]]
+// CHECK:         %[[#VALUE:]] = apply %[[#BORROW]]()
+// CHECK-NEXT:    br bb[[#EXIT:]](%[[#VALUE]])
+// CHECK:       bb[[#EXIT]](%[[#RESULT:]] : $Optional<Bool>):
+// CHECK-NEXT:    end_borrow %[[#BORROW]]
+// CHECK-NEXT:    destroy_value %[[#THUNK]]
+// CHECK-NEXT:    end_borrow %[[#CAPTURE]]
+// CHECK-NEXT:    destroy_value %[[#CLOSURE]]
+// CHECK-NEXT:    return %[[#RESULT]]
+// CHECK:       {{^}}} // end sil function '$s3src4wrapySbSgSbyXE_ACyXEtF37$s3src4wrapySbSgSbyXE_ACyXEtFSbyXEfU_012$s3src4callyded1_hijK2U_SbTf1cc_n'
+
+// wrap(_:_:)
+sil hidden [ossa] @$s3src4wrapySbSgSbyXE_ACyXEtF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> Bool, @guaranteed @noescape @callee_guaranteed () -> Optional<Bool>) -> Optional<Bool> {
+bb0(%0 : @guaranteed $@noescape @callee_guaranteed () -> Bool, %1 : @guaranteed $@noescape @callee_guaranteed () -> Optional<Bool>):
+  %4 = apply %0() : $@noescape @callee_guaranteed () -> Bool
+  %5 = struct_extract %4, #Bool._value
+  cond_br %5, bb1, bb2
+
+bb1:
+  %7 = apply %1() : $@noescape @callee_guaranteed () -> Optional<Bool>
+  br bb3(%7)
+
+bb2:
+  // function_ref closure #1 in wrap(_:_:)
+  %9 = function_ref @$s3src4wrapySbSgSbyXE_ACyXEtFSbyXEfU_ : $@convention(thin) () -> Bool
+  %10 = thin_to_thick_function %9 to $@noescape @callee_guaranteed () -> Bool
+  // function_ref thunk for @callee_guaranteed () -> (@unowned Bool)
+  %11 = function_ref @$sSbIgd_SbSgIegd_TR : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> Bool) -> Optional<Bool>
+  %12 = partial_apply [callee_guaranteed] [on_stack] %11(%0) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> Bool) -> Optional<Bool>
+  // function_ref wrap(_:_:)
+  %13 = function_ref @$s3src4wrapySbSgSbyXE_ACyXEtF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> Bool, @guaranteed @noescape @callee_guaranteed () -> Optional<Bool>) -> Optional<Bool>
+  %14 = apply %13(%10, %12) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> Bool, @guaranteed @noescape @callee_guaranteed () -> Optional<Bool>) -> Optional<Bool>
+  destroy_value %12
+  br bb3(%14)
+
+bb3(%17 : $Optional<Bool>):
+  return %17
+} // end sil function '$s3src4wrapySbSgSbyXE_ACyXEtF'
+
+// closure #1 in wrap(_:_:)
+sil [closure] @$s3src4wrapySbSgSbyXE_ACyXEtFSbyXEfU_ : $@convention(thin) () -> Bool
+
+// thunk for @callee_guaranteed () -> (@unowned Bool)
+sil [reabstraction_thunk] @$sSbIgd_SbSgIegd_TR : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> Bool) -> Optional<Bool>
+
+// CHECK:       {{^}}// call(_:_:)
+// CHECK-LABEL: {{^}}sil hidden [noinline] [ossa] @$s3src4callySbSgSb_ACyXEtF :
+// CHECK:       bb0(%0 : $Bool, %1 : @guaranteed $@noescape @callee_guaranteed () -> Optional<Bool>):
+// CHECK:         // function_ref specialized wrap(_:_:)
+// CHECK-NEXT:    %[[#WRAP:]] = function_ref @$s3src4wrapySbSgSbyXE_ACyXEtF016$s3src4callySbSgD16_ACyXEtFSbyXEfU_SbTf1cn_n :
+// CHECK-NEXT:    %[[#ANSWER:]] = apply %[[#WRAP]](%1, %0)
+// CHECK-NEXT:    return %[[#ANSWER]]
+// CHECK:       {{^}}} // end sil function '$s3src4callySbSgSb_ACyXEtF'
+
+// call(_:_:)
+sil hidden [noinline] [ossa] @$s3src4callySbSgSb_ACyXEtF : $@convention(thin) (Bool, @guaranteed @noescape @callee_guaranteed () -> Optional<Bool>) -> Optional<Bool> {
+bb0(%0 : $Bool, %1 : @guaranteed $@noescape @callee_guaranteed () -> Optional<Bool>):
+  // function_ref closure #1 in call(_:_:)
+  %4 = function_ref @$s3src4callySbSgSb_ACyXEtFSbyXEfU_ : $@convention(thin) (Bool) -> Bool
+  %5 = partial_apply [callee_guaranteed] [on_stack] %4(%0) : $@convention(thin) (Bool) -> Bool
+  // function_ref wrap(_:_:)
+  %6 = function_ref @$s3src4wrapySbSgSbyXE_ACyXEtF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> Bool, @guaranteed @noescape @callee_guaranteed () -> Optional<Bool>) -> Optional<Bool>
+  %7 = apply %6(%5, %1) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> Bool, @guaranteed @noescape @callee_guaranteed () -> Optional<Bool>) -> Optional<Bool>
+  destroy_value %5
+  return %7
+} // end sil function '$s3src4callySbSgSb_ACyXEtF'
+
+// closure #1 in call(_:_:)
+sil [closure] @$s3src4callySbSgSb_ACyXEtFSbyXEfU_ : $@convention(thin) (Bool) -> Bool
