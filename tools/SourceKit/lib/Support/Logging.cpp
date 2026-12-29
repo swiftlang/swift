@@ -68,7 +68,7 @@ Logger::~Logger() {
   aslclient asl = asl_open(LoggerName.c_str(), "com.apple.console",
                            ASL_OPT_NO_DELAY);
   aslmsg msg = asl_new(ASL_TYPE_MSG);
-  static const char *levstr[] = {"0", "1", "2", "3", "4", "5", "6", "7"};
+  static const char *const levstr[] = {"0", "1", "2", "3", "4", "5", "6", "7"};
   asl_set(msg, ASL_KEY_LEVEL, levstr[int(CurrLevel)]);
   asl_set(msg, ASL_KEY_MSG, LogMsg.c_str());
   asl_send(asl, msg);

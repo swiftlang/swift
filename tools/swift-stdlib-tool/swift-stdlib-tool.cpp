@@ -9,7 +9,7 @@
 //
 //===----------------------------------------------------------------------===//
 
-const char *usage =
+static constexpr char usage[] =
     "  swift-stdlib-tool --print [options...]\n"
     "    Find and print the Swift libraries required by an app.\n"
     "\n"

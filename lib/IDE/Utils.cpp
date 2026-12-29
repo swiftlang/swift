@@ -301,7 +301,7 @@ ide::replacePlaceholders(std::unique_ptr<llvm::MemoryBuffer> InputBuf,
 }
 
 // Modules failing to load are commented-out.
-static const char *OSXModuleList[] = {
+static const char *const OSXModuleList[] = {
   "AGL",
   "AVFoundation",
   "AVKit",
@@ -437,7 +437,7 @@ static const char *OSXModuleList[] = {
 };
 
 // Modules failing to load are commented-out.
-static const char *iOSModuleList[] = {
+static const char *const iOSModuleList[] = {
   "AVFoundation",
   "AVKit",
   "Accelerate",
@@ -527,7 +527,7 @@ static const char *iOSModuleList[] = {
   "os",
 };
 
-static const char *DeviceOnlyModuleList[] = {
+static const char *const DeviceOnlyModuleList[] = {
   "Metal",
   "MetalKit",
   "MetalShaders",

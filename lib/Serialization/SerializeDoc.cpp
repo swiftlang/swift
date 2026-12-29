@@ -47,7 +47,7 @@ namespace {
 class YamlGroupInputParser {
   ASTContext &Ctx;
   StringRef RecordPath;
-  static constexpr const char * const Separator = "/";
+  static constexpr char Separator[] = "/";
 
   bool parseRoot(FileNameToGroupNameMap &Map, llvm::yaml::Node *Root,
                  StringRef ParentName) {

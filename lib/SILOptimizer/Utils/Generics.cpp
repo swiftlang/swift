@@ -3869,7 +3869,7 @@ void swift::trySpecializeApplyOfGeneric(
 // =============================================================================
 
 #define PRESPEC_SYMBOL(s) MANGLE_AS_STRING(s),
-static const char *PrespecSymbols[] = {
+static const char *const PrespecSymbols[] = {
 #include "OnonePrespecializations.def"
   nullptr
 };
@@ -3879,7 +3879,7 @@ llvm::DenseSet<StringRef> PrespecSet;
 
 bool swift::isKnownPrespecialization(StringRef SpecName) {
   if (PrespecSet.empty()) {
-    const char **Pos = &PrespecSymbols[0];
+    const char *const *Pos = &PrespecSymbols[0];
     while (const char *Sym = *Pos++) {
       PrespecSet.insert(Sym);
     }
@@ -3889,7 +3889,7 @@ bool swift::isKnownPrespecialization(StringRef SpecName) {
 }
 
 void swift::checkCompletenessOfPrespecializations(SILModule &M) {
-  const char **Pos = &PrespecSymbols[0];
+  const char *const *Pos = &PrespecSymbols[0];
   while (const char *Sym = *Pos++) {
     StringRef FunctionName(Sym);
     SILFunction *F = M.lookUpFunction(FunctionName);

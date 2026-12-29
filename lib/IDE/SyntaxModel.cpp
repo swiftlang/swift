@@ -325,17 +325,17 @@ static const std::vector<std::string> URLProtocols = {
   "radar"
 };
 
-static const char *const RegexStrURL =
+static constexpr char RegexStrURL[] =
   "(acap|afp|afs|cid|data|fax|feed|file|ftp|go|"
   "gopher|http|https|imap|ldap|mailserver|mid|modem|news|nntp|opaquelocktoken|"
   "pop|prospero|rdar|rtsp|service|sip|soap\\.beep|soap\\.beeps|tel|telnet|tip|"
   "tn3270|urn|vemmi|wais|xcdoc|z39\\.50r|z39\\.50s)://"
   "([a-zA-Z0-9\\-_.]+/)?[a-zA-Z0-9;/?:@\\&=+$,\\-_.!~*'()%#]+";
 
-static const char *const RegexStrMailURL =
+static constexpr char RegexStrMailURL[] =
   "(mailto|im):[a-zA-Z0-9\\-_]+@[a-zA-Z0-9\\-_\\.!%]+";
 
-static const char *const RegexStrRadarURL =
+static constexpr char RegexStrRadarURL[] =
   "radar:[a-zA-Z0-9;/?:@\\&=+$,\\-_.!~*'()%#]+";
 
 class ModelASTWalker : public ASTWalker {
