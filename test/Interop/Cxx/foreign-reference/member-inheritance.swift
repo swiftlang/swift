@@ -198,4 +198,18 @@ if #available(SwiftStdlib 5.8, *) {
   } 
 }
 
+if #available(SwiftStdlib 5.8, *) {
+  FunctionsTestSuite.test("non-const method inherited from a value type base") {
+    let frt = FRTInheritingValueBase.create()
+    frt.increment()
+    expectEqual(frt.getValue(), 1)
+
+    let derived = DerivedFromFRTInheritingValueBase.create()
+    derived.increment()
+    var derivedVar = derived
+    derivedVar.increment()
+    expectEqual(derived.getValue(), 2)
+  }
+}
+
 runAllTests()

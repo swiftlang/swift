@@ -409,3 +409,21 @@ struct IMMORTAL_FRT HasCreateMethodImportedAsInitializer {
 
 struct DerivedFromHasCreateMethodImportedAsInitializer
     : HasCreateMethodImportedAsInitializer {};
+
+struct ValueBaseWithNonConstMethod {
+  int value = 0;
+  void increment() { value += 1; }
+  int getValue() const { return value; }
+};
+
+struct IMMORTAL_FRT FRTInheritingValueBase : ValueBaseWithNonConstMethod {
+  static FRTInheritingValueBase *_Nonnull create() {
+    return new FRTInheritingValueBase();
+  }
+};
+
+struct DerivedFromFRTInheritingValueBase : FRTInheritingValueBase {
+  static DerivedFromFRTInheritingValueBase *_Nonnull create() {
+    return new DerivedFromFRTInheritingValueBase();
+  }
+};
