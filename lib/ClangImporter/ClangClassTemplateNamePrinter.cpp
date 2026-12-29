@@ -54,13 +54,32 @@ struct TemplateInstantiationNamePrinter
 
   void emitWithCVQualifiers(llvm::raw_svector_ostream &buffer,
                             clang::QualType type) {
+    StringRef lifetime;
+    switch (type.getObjCLifetime()) {
+    case clang::Qualifiers::OCL_None:
+    case clang::Qualifiers::OCL_Strong:
+      break;
+    case clang::Qualifiers::OCL_ExplicitNone:
+      lifetime = "__cxxUnsafeUnretained<";
+      break;
+    case clang::Qualifiers::OCL_Weak:
+      lifetime = "__cxxWeak<";
+      break;
+    case clang::Qualifiers::OCL_Autoreleasing:
+      lifetime = "__cxxAutoreleasing<";
+      break;
+    }
+
     if (type.isConstQualified())
       buffer << "__cxxConst<";
     if (type.isVolatileQualified())
       buffer << "__cxxVolatile<";
+    buffer << lifetime;
 
     buffer << Visit(type.getTypePtr());
 
+    if (!lifetime.empty())
+      buffer << ">";
     if (type.isVolatileQualified())
       buffer << ">";
     if (type.isConstQualified())
@@ -162,18 +181,174 @@ struct TemplateInstantiationNamePrinter
     return buffer.str().str();
   }
 
-  std::string VisitFunctionProtoType(const clang::FunctionProtoType *type) {
+  std::string printFunctionType(const clang::FunctionProtoType *type,
+                                StringRef attributes) {
     llvm::SmallString<128> storage;
     llvm::raw_svector_ostream buffer(storage);
 
-    buffer << "((";
+    auto methodQuals = type->getMethodQuals();
+    auto refQualifier = type->getRefQualifier();
+    bool isNoexcept = type->isNothrow();
+
+    if (isNoexcept)
+      buffer << "__cxxNoexcept<";
+    if (methodQuals.hasConst())
+      buffer << "__cxxConstMethod<";
+    if (methodQuals.hasVolatile())
+      buffer << "__cxxVolatileMethod<";
+    if (refQualifier == clang::RQ_LValue)
+      buffer << "__cxxLRefMethod<";
+    if (refQualifier == clang::RQ_RValue)
+      buffer << "__cxxRRefMethod<";
+
+    buffer << "(" << attributes << "(";
     llvm::interleaveComma(type->getParamTypes(), buffer,
                           [&](const clang::QualType &paramType) {
                             buffer << Visit(paramType.getTypePtr());
                           });
+    if (type->isVariadic())
+      buffer << (type->getNumParams() ? ", " : "") << "CVarArg...";
     buffer << ") -> ";
     buffer << Visit(type->getReturnType().getTypePtr());
     buffer << ")";
+
+    if (refQualifier != clang::RQ_None)
+      buffer << ">";
+    if (methodQuals.hasVolatile())
+      buffer << ">";
+    if (methodQuals.hasConst())
+      buffer << ">";
+    if (isNoexcept)
+      buffer << ">";
+
+    return buffer.str().str();
+  }
+
+  std::string VisitFunctionProtoType(const clang::FunctionProtoType *type) {
+    return printFunctionType(type, "");
+  }
+
+  std::string VisitBlockPointerType(const clang::BlockPointerType *type) {
+    if (auto fnType =
+            type->getPointeeType()->getAs<clang::FunctionProtoType>())
+      return printFunctionType(fnType, "@convention(block) ");
+    return VisitType(type);
+  }
+
+  std::string VisitMemberPointerType(const clang::MemberPointerType *type) {
+    llvm::SmallString<128> storage;
+    llvm::raw_svector_ostream buffer(storage);
+
+    buffer << "__cxxMemberPtr<";
+    if (auto cls = type->getQualifier().getAsRecordDecl())
+      emitQualifiedName(cls->getDefinitionOrSelf(), buffer);
+    else
+      buffer << "_";
+    buffer << ", ";
+
+    emitWithCVQualifiers(buffer, type->getPointeeType());
+
+    buffer << ">";
+    return buffer.str().str();
+  }
+
+  std::string VisitAtomicType(const clang::AtomicType *type) {
+    llvm::SmallString<128> storage;
+    llvm::raw_svector_ostream buffer(storage);
+    buffer << "Atomic<";
+    emitWithCVQualifiers(buffer, type->getValueType());
+    buffer << ">";
+    return buffer.str().str();
+  }
+
+  void emitProtocolComposition(ArrayRef<clang::ObjCProtocolDecl *> protocols,
+                               llvm::raw_svector_ostream &buffer) {
+    llvm::interleave(
+        protocols,
+        [&](const clang::ObjCProtocolDecl *proto) {
+          emitQualifiedName(proto, buffer);
+        },
+        [&] { buffer << " & "; });
+  }
+
+  void emitObjCObjectPointer(const clang::ObjCObjectType *type,
+                             llvm::raw_svector_ostream &buffer) {
+    if (type->isKindOfType())
+      buffer << "__cxxKindOf<";
+
+    auto protocols = type->getProtocols();
+
+    if (type->isObjCId() || type->isObjCQualifiedId()) {
+      if (protocols.empty()) {
+        buffer << "AnyObject";
+      } else {
+        buffer << "any ";
+        emitProtocolComposition(protocols, buffer);
+      }
+    } else if (type->isObjCClass() || type->isObjCQualifiedClass()) {
+      if (protocols.empty()) {
+        buffer << "AnyClass";
+      } else {
+        buffer << "any ";
+        if (protocols.size() > 1)
+          buffer << "(";
+        emitProtocolComposition(protocols, buffer);
+        if (protocols.size() > 1)
+          buffer << ")";
+        buffer << ".Type";
+      }
+    } else if (auto interface = type->getInterface()) {
+      emitQualifiedName(interface, buffer);
+
+      auto typeArgs = type->getTypeArgs();
+      if (!typeArgs.empty()) {
+        buffer << "<";
+        llvm::interleaveComma(typeArgs, buffer, [&](clang::QualType typeArg) {
+          emitWithCVQualifiers(buffer, typeArg);
+        });
+        buffer << ">";
+      }
+      if (!protocols.empty()) {
+        buffer << " & ";
+        emitProtocolComposition(protocols, buffer);
+      }
+    } else {
+      buffer << "_";
+    }
+
+    if (type->isKindOfType())
+      buffer << ">";
+  }
+
+  std::string
+  VisitObjCObjectPointerType(const clang::ObjCObjectPointerType *type) {
+    llvm::SmallString<128> storage;
+    llvm::raw_svector_ostream buffer(storage);
+
+    clang::QualType pointee = type->getPointeeType();
+    if (pointee.isConstQualified())
+      buffer << "__cxxConst<";
+    if (pointee.isVolatileQualified())
+      buffer << "__cxxVolatile<";
+
+    emitObjCObjectPointer(type->getObjectType(), buffer);
+
+    if (pointee.isVolatileQualified())
+      buffer << ">";
+    if (pointee.isConstQualified())
+      buffer << ">";
+
+    return buffer.str().str();
+  }
+
+  std::string VisitObjCObjectType(const clang::ObjCObjectType *type) {
+    llvm::SmallString<128> storage;
+    llvm::raw_svector_ostream buffer(storage);
+
+    // Make sure Obj-C `NSView` is printed differently from `NSView*`.
+    buffer << "__cxxObjCObject<";
+    emitObjCObjectPointer(type, buffer);
+    buffer << ">";
 
     return buffer.str().str();
   }
@@ -238,6 +413,23 @@ struct TemplateArgumentPrinter
       buffer << "Neg_";
     }
     value.print(buffer, arg.getIntegralType()->isSignedIntegerType());
+  }
+
+  void VisitDeclarationTemplateArgument(const clang::TemplateArgument &arg,
+                                        llvm::raw_svector_ostream &buffer) {
+    buffer << "__cxxDecl<";
+    typePrinter.emitQualifiedName(arg.getAsDecl(), buffer);
+    buffer << ", ";
+    typePrinter.emitWithCVQualifiers(buffer, arg.getParamTypeForDecl());
+    buffer << ">";
+  }
+
+  void VisitNullPtrTemplateArgument(const clang::TemplateArgument &arg,
+                                    llvm::raw_svector_ostream &buffer) {
+    buffer << "nil as ";
+    // The type is printed to distinguish e.g. `(int*)nullptr` from
+    // `(float*)nullptr`.
+    typePrinter.emitWithCVQualifiers(buffer, arg.getNullPtrType());
   }
 
   void VisitPackTemplateArgument(const clang::TemplateArgument &arg,
