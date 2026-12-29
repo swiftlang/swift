@@ -902,7 +902,14 @@ ConstraintSystem::solve(SyntacticElementTarget &target,
 
     case SolutionResult::UndiagnosedError:
       if (stage == 1) {
-        produceFallbackDiagnostic(target.getLoc());
+        // An invalid AST node should already have been diagnosed by its
+        // producer, even if salvage couldn't find a solution with fixes.
+        if (llvm::any_of(getFixes(), [](const ConstraintFix *fix) {
+              return fix->getKind() == FixKind::IgnoreInvalidASTNode;
+            }))
+          maybeProduceFallbackDiagnostic(target.getLoc());
+        else
+          produceFallbackDiagnostic(target.getLoc());
         reportSolutionsToSolutionCallback(solution);
         solution.markAsDiagnosed();
         return std::nullopt;
