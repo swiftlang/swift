@@ -384,6 +384,12 @@ class SchemeWithURLOverrideTestCase(scheme_mock.SchemeMockTestCase):
             {"https-url": self.usable_url, "url": self.UNUSABLE_URL}
         )
 
+    def test_clone_and_update_with_url_and_no_id(self):
+        # A remote does not need an 'id' if it specifies a URL. Note that
+        # '--clone' also updates the repository after cloning it.
+        del self.config["repos"]["repo1"]["remote"]["id"]
+        self._clone_repo1_with_overrides({"url": self.usable_url})
+
 
 class SchemeWithMissingRepoTestCase(scheme_mock.SchemeMockTestCase):
     def __init__(self, *args, **kwargs):
