@@ -1368,8 +1368,9 @@ visitAllocRefDynamicInst(AllocRefDynamicInst *ARDI) {
   if (auto *MI = dyn_cast<MetatypeInst>(MDVal)) {
     auto MetaTy = MI->getType().castTo<MetatypeType>();
     auto InstanceTy = MetaTy.getInstanceType();
-    if (auto SelfTy = dyn_cast<DynamicSelfType>(InstanceTy))
-      InstanceTy = SelfTy.getSelfType();
+    // Dynamic Self may name a subclass of the declaring class at runtime.
+    if (isa<DynamicSelfType>(InstanceTy))
+      return nullptr;
     auto SILInstanceTy = SILType::getPrimitiveObjectType(InstanceTy);
     if (!SILInstanceTy.getClassDecl())
       return nullptr;
