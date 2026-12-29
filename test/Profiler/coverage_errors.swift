@@ -793,14 +793,12 @@ func test63() throws {          // CHECK-NEXT: [[@LINE]]:22   -> [[@LINE+4]]:2 :
   }                             // CHECK-NEXT: [[@LINE]]:4    -> [[@LINE+1]]:2 : (0 - 2)
 }                               // CHECK-NEXT: }
 
-// FIXME: We don't currently assign a separate region for the where clause, but
-// we ought to (rdar://118653191).
 // CHECK-LABEL: sil_coverage_map {{.*}} "$s15coverage_errors6test64yyKF"
 func test64() throws {       // CHECK-NEXT: [[@LINE]]:22   -> [[@LINE+5]]:2 : 0
-  for _ in [0]
-  where try throwingBool() { // CHECK-NEXT: [[@LINE]]:27   -> [[@LINE+3]]:2 : (0 - 2)
+  for _ in [0]               // CHECK-NEXT: [[@LINE+1]]:9  -> [[@LINE+1]]:27 : 2
+  where try throwingBool() { // CHECK-NEXT: [[@LINE]]:27   -> [[@LINE+3]]:2 : (0 - 3)
                              // CHECK-NEXT: [[@LINE-1]]:28 -> [[@LINE+1]]:4 : 1
-  }                          // CHECK-NEXT: [[@LINE]]:4    -> [[@LINE+1]]:2 : (0 - 2)
+  }                          // CHECK-NEXT: [[@LINE]]:4    -> [[@LINE+1]]:2 : (0 - 3)
 }                            // CHECK-NEXT: }
 
 // CHECK-LABEL: sil_coverage_map {{.*}} "$s15coverage_errors6test65yyKF"
