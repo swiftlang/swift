@@ -386,13 +386,13 @@ static void printSwiftExistentialTypeMethodDefs(raw_ostream &os) {
   os << "    : Storage(other) {\n";
   os << "  static_assert(ExistentialTagTraits<Tags...>::IsCopyable,\n";
   os << "      \"copying a ~Copyable existential; Tags contain NonCopyable\");\n";
-  os << "  // _type lives in the payload base; set it before VWT use.\n";
   os << "  _type = other._type;\n";
   os << "  _getVWT()->initializeBufferWithCopyOfBuffer(\n";
   os << "      _buffer, const_cast<void **>(other._buffer), _type);\n";
   os << "}\n\n";
 
-  // Move constructor. Uses copy semantics; C++ move is non-consuming.
+  // Move constructor and assignment copy for now. Consuming moves are
+  // addressed separately in #95011.
   os << tmplPrefix;
   os << "SWIFT_INLINE_THUNK\n";
   os << cls << "::" << "SwiftExistentialType(\n";
@@ -400,7 +400,6 @@ static void printSwiftExistentialTypeMethodDefs(raw_ostream &os) {
   os << "    : Storage(other) {\n";
   os << "  static_assert(ExistentialTagTraits<Tags...>::IsCopyable,\n";
   os << "      \"moving a ~Copyable existential; Tags contain NonCopyable\");\n";
-  os << "  // _type lives in the payload base; set it before VWT use.\n";
   os << "  _type = other._type;\n";
   os << "  _getVWT()->initializeBufferWithCopyOfBuffer(\n";
   os << "      _buffer, other._buffer, _type);\n";
@@ -415,16 +414,18 @@ static void printSwiftExistentialTypeMethodDefs(raw_ostream &os) {
   os << "  static_assert(ExistentialTagTraits<Tags...>::IsCopyable,\n";
   os << "      \"copying a ~Copyable existential; Tags contain NonCopyable\");\n";
   os << "  if (this != &other) {\n";
+  os << "    // other may live inside the value being destroyed.\n";
+  os << "    " << cls << " copy(other);\n";
   os << "    _destroyValue();\n";
-  os << "    _type = other._type;\n";
+  os << "    _type = copy._type;\n";
   os << "    _getVWT()->initializeBufferWithCopyOfBuffer(\n";
-  os << "        _buffer, const_cast<void **>(other._buffer), _type);\n";
-  os << "    Storage::operator=(other);\n";
+  os << "        _buffer, copy._buffer, _type);\n";
+  os << "    Storage::operator=(copy);\n";
   os << "  }\n";
   os << "  return *this;\n";
   os << "}\n\n";
 
-  // Move assignment (copy semantics)
+  // Move assignment.
   os << tmplPrefix;
   os << "SWIFT_INLINE_THUNK\n";
   os << cls << " &\n";
@@ -433,11 +434,13 @@ static void printSwiftExistentialTypeMethodDefs(raw_ostream &os) {
   os << "  static_assert(ExistentialTagTraits<Tags...>::IsCopyable,\n";
   os << "      \"moving a ~Copyable existential; Tags contain NonCopyable\");\n";
   os << "  if (this != &other) {\n";
+  os << "    // other may live inside the value being destroyed.\n";
+  os << "    " << cls << " copy(other);\n";
   os << "    _destroyValue();\n";
-  os << "    _type = other._type;\n";
+  os << "    _type = copy._type;\n";
   os << "    _getVWT()->initializeBufferWithCopyOfBuffer(\n";
-  os << "        _buffer, other._buffer, _type);\n";
-  os << "    Storage::operator=(other);\n";
+  os << "        _buffer, copy._buffer, _type);\n";
+  os << "    Storage::operator=(copy);\n";
   os << "  }\n";
   os << "  return *this;\n";
   os << "}\n\n";
@@ -449,13 +452,11 @@ static void printSwiftExistentialTypeMethodDefs(raw_ostream &os) {
   os << "  _destroyValue();\n";
   os << "}\n\n";
 
-  // Implicit conversion to Any (SwiftExistentialType<>).
-  // Defined on the SwiftExistentialBase<Derived, true, N> partial
-  // specialization: Any itself and ~Copyable existentials inherit the empty
-  // primary template, so they never declare a conversion to self.
-  os << "template <typename Derived, size_t N>\n";
+  // Implicit conversion to Any. Only the <Derived, true> specialization
+  // declares it, so Any and ~Copyable existentials don't get the operator.
+  os << "template <typename Derived>\n";
   os << "SWIFT_INLINE_THUNK\n";
-  os << "SwiftExistentialBase<Derived, true, N>::operator "
+  os << "SwiftExistentialBase<Derived, true>::operator "
         "SwiftExistentialType<>() const noexcept {\n";
   os << "  SwiftExistentialType<> result(\n";
   os << "      typename SwiftExistentialType<>::uninit_t{});\n";
