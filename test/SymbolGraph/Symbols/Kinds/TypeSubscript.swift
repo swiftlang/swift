@@ -5,7 +5,7 @@
 
 public struct S {
   // CHECK: "identifier": "swift.type.subscript"
-  // CHECK-NEXT: "displayName": "Type Subscript"
+  // CHECK-NEXT: "displayName": "Type subscript"
   // CHECK: pathComponents
   // CHECK-NEXT: "S"
   // CHECK-NEXT: "subscript(_:)"

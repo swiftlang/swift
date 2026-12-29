@@ -89,9 +89,9 @@ std::pair<StringRef, StringRef> Symbol::getKind(const Decl *D) {
     if (VD->isOperator())
       return {"swift.func.op", "Operator"};
     if (VD->isStatic())
-      return {"swift.type.method", "Type Method"};
+      return {"swift.type.method", "Type method"};
     if (VD->getDeclContext()->getSelfNominalTypeDecl())
-      return {"swift.method", "Instance Method"};
+      return {"swift.method", "Instance method"};
     return {"swift.func", "Function"};
   }
   case swift::DeclKind::Param: LLVM_FALLTHROUGH;
@@ -99,22 +99,22 @@ std::pair<StringRef, StringRef> Symbol::getKind(const Decl *D) {
     const auto *VD = cast<ValueDecl>(D);
 
     if (VD->isStatic())
-      return {"swift.type.property", "Type Property"};
+      return {"swift.type.property", "Type property"};
     if (VD->getDeclContext()->getSelfNominalTypeDecl())
-      return {"swift.property", "Instance Property"};
-    return {"swift.var", "Global Variable"};
+      return {"swift.property", "Instance property"};
+    return {"swift.var", "Global variable"};
   }
   case swift::DeclKind::Subscript: {
     const auto *VD = cast<ValueDecl>(D);
 
     if (VD->isStatic())
-      return {"swift.type.subscript", "Type Subscript"};
-    return {"swift.subscript", "Instance Subscript"};
+      return {"swift.type.subscript", "Type subscript"};
+    return {"swift.subscript", "Instance subscript"};
   }
   case swift::DeclKind::TypeAlias:
-    return {"swift.typealias", "Type Alias"};
+    return {"swift.typealias", "Type alias"};
   case swift::DeclKind::AssociatedType:
-    return {"swift.associatedtype", "Associated Type"};
+    return {"swift.associatedtype", "Associated type"};
   case swift::DeclKind::Extension:
     return {"swift.extension", "Extension"};
   case swift::DeclKind::Macro:

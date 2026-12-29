@@ -4,7 +4,7 @@
 // RUN: %FileCheck %s --input-file %t/TypeAlias.symbols.json
 
 // CHECK: "identifier": "swift.typealias"
-// CHECK-NEXT: "displayName": "Type Alias"
+// CHECK-NEXT: "displayName": "Type alias"
 // CHECK: pathComponents
 // CHECK-NEXT: "Alias"
 public typealias Alias = Int

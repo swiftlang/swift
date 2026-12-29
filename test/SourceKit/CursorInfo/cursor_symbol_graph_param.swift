@@ -16,7 +16,7 @@ foo { bar in
 // CHECK_FN:         "precise": "s:25cursor_symbol_graph_param3fooyyySiXEF2fnL_yySiXEvp"
 // CHECK_FN:       },
 // CHECK_FN:       "kind": {
-// CHECK_FN:         "displayName": "Global Variable",
+// CHECK_FN:         "displayName": "Global variable",
 // CHECK_FN:         "identifier": "swift.var"
 // CHECK_FN:       },
 // CHECK_FN:       "pathComponents": [
@@ -37,7 +37,7 @@ foo { bar in
 // CHECK_BAR:         "precise": "s:25cursor_symbol_graph_paramySiXEfU_3barL_Sivp"
 // CHECK_BAR:       },
 // CHECK_BAR:       "kind": {
-// CHECK_BAR:         "displayName": "Global Variable",
+// CHECK_BAR:         "displayName": "Global variable",
 // CHECK_BAR:         "identifier": "swift.var"
 // CHECK_BAR:       },
 // CHECK_BAR:       "pathComponents": [
