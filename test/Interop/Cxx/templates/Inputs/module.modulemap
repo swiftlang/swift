@@ -212,3 +212,13 @@ module FunctionTemplateNullability {
   header "function-template-nullability.h"
   requires cplusplus
 }
+
+module ClassTemplateWithNonSwiftArgument {
+  header "class-template-with-non-swift-argument.h"
+  requires cplusplus
+}
+
+module ClassTemplateWithObjCArgument {
+  header "class-template-with-objc-argument.h"
+  requires cplusplus, objc
+}
