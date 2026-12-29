@@ -20,6 +20,7 @@
 #include "swift/AST/Types.h"
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/AST/GenericEnvironment.h"
+#include "swift/Sema/CSFix.h"
 #include "swift/Sema/ConstraintSystem.h"
 #include "swift/Sema/TypeVariableType.h"
 #include "llvm/ADT/ArrayRef.h"
@@ -387,6 +388,38 @@ StepResult ComponentStep::take(bool prevFailed) {
   return finalize(/*isSuccess=*/true);
 }
 
+// When an operator is passed as a value, equally scored overloads can fail
+// different conformance requirements. Preserve that ambiguity until the
+// complete expression can be diagnosed, just as for an unsplit system.
+static bool hasAmbiguousOperatorRequirements(ArrayRef<Solution> solutions,
+                                              const Score &bestScore) {
+  OverloadedDeclRefExpr *ref = nullptr;
+  SmallPtrSet<TypeBase *, 4> protocols;
+  for (const auto &solution : solutions) {
+    if (solution.getFixedScore() != bestScore)
+      continue;
+
+    auto it = llvm::find_if(solution.Fixes, [](const ConstraintFix *fix) {
+      return fix->getKind() == FixKind::AddConformance;
+    });
+    if (it == solution.Fixes.end())
+      return false;
+
+    auto *missing = (*it)->castTo<MissingConformance>();
+    if (!ref) {
+      ref = getAsExpr<OverloadedDeclRefExpr>(missing->getAnchor());
+      if (!ref || !ref->getFunctionRefInfo().isUnappliedBaseName() ||
+          !ref->getDecls().front()->isOperator())
+        return false;
+    }
+
+    if (missing->getAnchor() != ref ||
+        !protocols.insert(missing->getProtocolType().getPointer()).second)
+      return false;
+  }
+  return protocols.size() > 1;
+}
+
 StepResult ComponentStep::finalize(bool isSuccess) {
   // If this was a single component, there is nothing to be done,
   // because it represents the whole constraint system at some
@@ -418,6 +451,18 @@ StepResult ComponentStep::finalize(bool isSuccess) {
 
   // Restore the original best score.
   CS.solverState->BestScore = OriginalBestScore;
+
+  if (CS.shouldAttemptFixes() && Solutions.size() > 1) {
+    auto bestScore = Solutions.front().getFixedScore();
+    for (const auto &solution : Solutions)
+      bestScore = std::min(bestScore, solution.getFixedScore());
+    if (hasAmbiguousOperatorRequirements(Solutions, bestScore)) {
+      llvm::erase_if(Solutions, [&](const Solution &solution) {
+        return solution.getFixedScore() > bestScore;
+      });
+      return done(/*isSuccess=*/true);
+    }
+  }
 
   // When there are multiple partial solutions for a given connected component,
   // rank those solutions to pick the best ones. This limits the number of
