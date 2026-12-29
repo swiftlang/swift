@@ -2901,6 +2901,23 @@ checkIndividualConformance(NormalProtocolConformance *conformance) {
 
   // Check that T conforms to all inherited protocols.
   for (auto InheritedProto : Proto->getInheritedProtocols()) {
+    // A reparented conformance satisfies an inherited protocol through the
+    // reparented conformance it implies (or an explicit one), e.g.,
+    //
+    //   protocol Child: Parent {}
+    //   extension Child: @reparented Parent {}
+    //
+    // where Parent inherits from the reparentable protocol Base.
+    if (conformance->isReparented()) {
+      auto *childProto = DC->getSelfProtocolDecl();
+      if (llvm::any_of(childProto->getLocalConformances(),
+                       [&](ProtocolConformance *conf) {
+                         return conf->getProtocol() == InheritedProto &&
+                                conf->isReparented();
+                       }))
+        continue;
+    }
+
     auto InheritedConformance = lookupConformance(T, InheritedProto);
     if (InheritedConformance.isInvalid() ||
         !InheritedConformance.isConcrete()) {

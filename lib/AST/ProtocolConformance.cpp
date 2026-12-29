@@ -1271,7 +1271,30 @@ ProtocolConformance *
 ProtocolConformance::getInheritedConformance(ProtocolDecl *protocol) const {
   auto result =
     getAssociatedConformance(getProtocol()->getSelfInterfaceType(), protocol);
-  return result.isConcrete() ? result.getConcrete() : nullptr;
+  if (result.isConcrete())
+    return result.getConcrete();
+
+  // In a reparented conformance, 'Self' only conforms abstractly to the
+  // inherited protocol. The concrete conformance is the implied (or explicit)
+  // reparented conformance of the same child protocol, e.g., 'Child: Base'
+  // implied by 'Child: @reparented Parent' where Parent: Base.
+  if (isReparented()) {
+    auto *childProto = getDeclContext()->getSelfProtocolDecl();
+    for (auto *conf : childProto->getLocalConformances()) {
+      if (conf->getProtocol() != protocol || !conf->isReparented())
+        continue;
+
+      // Keep the same substitutions, e.g., 'Self' mapped to an archetype.
+      if (auto *spec = dyn_cast<SpecializedProtocolConformance>(this)) {
+        auto subst = conf->getRootConformance()->subst(
+            spec->getSubstitutionMap());
+        return subst.isConcrete() ? subst.getConcrete() : nullptr;
+      }
+      return conf;
+    }
+  }
+
+  return nullptr;
 }
 
 #pragma mark Protocol conformance lookup
@@ -1597,7 +1620,13 @@ createProtocolToProtocolConformances(ProtocolDecl *protocol) {
     conformances.push_back(ctx.getSelfConformance(protocol));
   }
 
-  for (auto &[newBase, ext, index] : protocol->getReparentingProtocols()) {
+  auto reparenting = protocol->getReparentingProtocols();
+  llvm::SmallPtrSet<ProtocolDecl *, 4> seen;
+  for (auto &[newBase, ext, index] : reparenting)
+    seen.insert(newBase);
+
+  SmallVector<NormalProtocolConformance *, 2> explicitConformances;
+  for (auto &[newBase, ext, index] : reparenting) {
     // We say that 'Self' is what conforms to the @reparented entry.
     auto const &entry = ext->getInherited().getEntry(index);
     assert(entry.isReparented());
@@ -1606,10 +1635,32 @@ createProtocolToProtocolConformances(ProtocolDecl *protocol) {
     if (!loc)
       loc = ext->getLoc();
 
-    conformances.push_back(ctx.getNormalConformance(
+    auto *conformance = ctx.getNormalConformance(
         ctx.TheSelfType, newBase, loc, entry.getTypeRepr(), /*dc=*/ext,
         ProtocolConformanceState::Incomplete,
-        ProtocolConformanceFlags::Reparented));
+        ProtocolConformanceFlags::Reparented);
+    conformances.push_back(conformance);
+    explicitConformances.push_back(conformance);
+  }
+
+  // A reparented conformance implies reparented conformances to the
+  // reparentable protocols its protocol inherits.
+  for (auto *explicitConformance : explicitConformances) {
+    for (auto *inherited :
+         explicitConformance->getProtocol()->getAllInheritedProtocols()) {
+      if (!inherited->getAttrs().hasAttribute<ReparentableAttr>() ||
+          !seen.insert(inherited).second)
+        continue;
+
+      auto *implied = ctx.getNormalConformance(
+          ctx.TheSelfType, inherited, explicitConformance->getLoc(),
+          /*inheritedTypeRepr=*/nullptr, explicitConformance->getDeclContext(),
+          ProtocolConformanceState::Incomplete,
+          ProtocolConformanceFlags::Reparented);
+      implied->setSourceKindAndImplyingConformance(
+          ConformanceEntryKind::Implied, explicitConformance);
+      conformances.push_back(implied);
+    }
   }
 
   return conformances;
