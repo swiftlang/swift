@@ -5742,6 +5742,22 @@ bool ConstraintSystem::repairFailures(
                         });
   };
 
+  // Ignoring the closure result conversion can leave the optional payload
+  // unbound and hide a missing member in a later closure. Let optional
+  // injection or optional-to-optional conversion infer the payload first.
+  auto canInferOptionalResult = [&]() {
+    auto payload = rhs->getOptionalObjectType();
+    if (!payload || !hasAnyRestriction())
+      return false;
+
+    auto *typeVar = payload->getAs<TypeVariableType>();
+    if (!typeVar || getFixedType(typeVar))
+      return false;
+
+    const auto &node = getConstraintGraph()[getRepresentative(typeVar)];
+    return node.getPotentialBindings().Bindings.empty();
+  };
+
   // Check whether this is a tuple with a single unlabeled element
   // i.e. `(_: Int)` and return type of that element if so. Note that
   // if the element is pack expansion type the tuple is significant.
@@ -6595,6 +6611,9 @@ bool ConstraintSystem::repairFailures(
     if (hasConversionOrRestriction(ConversionRestrictionKind::DeepEquality))
       break;
 
+    if (canInferOptionalResult())
+      break;
+
     auto *fix = IgnoreContextualType::create(*this, lhs, rhs,
                                              getConstraintLocator(locator));
     conversionsOrFixes.push_back(fix);
@@ -6708,6 +6727,9 @@ bool ConstraintSystem::repairFailures(
         if (repairViaOptionalUnwrap(*this, lhs, rhs, matchKind,
                                     conversionsOrFixes, locator))
           return true;
+
+        if (canInferOptionalResult())
+          break;
 
         conversionsOrFixes.push_back(
             IgnoreContextualType::create(*this, lhs, rhs, locator));
