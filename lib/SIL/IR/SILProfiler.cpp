@@ -359,6 +359,8 @@ struct MapRegionCounters : public ASTWalker {
       mapRegion(RWS->getBody());
     } else if (auto *FES = dyn_cast<ForEachStmt>(S)) {
       mapRegion(FES->getBody());
+      if (auto *where = FES->getWhere())
+        mapRegion(where);
     } else if (auto *CS = dyn_cast<CaseStmt>(S)) {
       mapRegion(CS);
     }
@@ -1435,6 +1437,8 @@ public:
       // to it by break and continue statements.
       assignCounter(FES, CounterExpr::Zero());
       assignKnownCounter(FES->getBody());
+      if (auto *where = FES->getWhere())
+        assignKnownCounter(where);
 
     } else if (auto *SS = dyn_cast<SwitchStmt>(S)) {
       // The counter for the switch statement itself tracks the number of jumps

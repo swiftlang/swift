@@ -61,12 +61,14 @@ func forEachWithBreak(seq: borrowing Span<Int>) -> Int {
 func forEachWithWhere(seq: borrowing Span<Int>) -> Int {
   var sum: Int = 0
 
+  // CHECK: [[@LINE+2]]:22 -> [[@LINE+2]]:27 : 2
   // CHECK: [[@LINE+1]]:28 -> [[@LINE+3]]:4 : 1
   for x in seq where x > 2 {
     sum += x
   }
 
-  // CHECK: [[@LINE+3]]:26 -> [[@LINE+4]]:4 : (3 - 4)
+  // CHECK: [[@LINE+2]]:22 -> [[@LINE+2]]:28 : 5
+  // CHECK: [[@LINE+3]]:26 -> [[@LINE+4]]:4 : (4 - 6)
   for x in seq where x < 10 {
     sum += x
     if (x == 4) { break }

@@ -57,6 +57,7 @@
 #include "swift/SIL/DynamicCasts.h"
 #include "swift/SIL/SILArgument.h"
 #include "swift/SIL/SILInstruction.h"
+#include "swift/SIL/SILProfiler.h"
 #include "swift/SIL/SILUndef.h"
 #include "swift/SIL/TypeLowering.h"
 #include "llvm/ADT/STLExtras.h"
@@ -7437,8 +7438,14 @@ RValue RValueEmitter::visitMakeTemporarilyEscapableExpr(
 
 RValue RValueEmitter::visitOpaqueValueExpr(OpaqueValueExpr *E, SGFContext C) {
   // If we have a whole expression associated, we can emit that instead.
-  if (auto *expr = SGF.OpaqueExprs.lookup(E))
+  if (auto *expr = SGF.OpaqueExprs.lookup(E)) {
+    // A for-each loop evaluates its where clause before entering the body.
+    auto *P = SGF.F.getProfiler();
+    auto ref = ProfileCounterRef::node(expr);
+    if (P && P->hasCounterFor(ref))
+      SGF.emitProfilerIncrement(ref);
     return visit(expr, C);
+  }
 
   auto found = SGF.OpaqueValues.find(E);
   assert(found != SGF.OpaqueValues.end());
