@@ -1112,19 +1112,22 @@ private func addMissingDestroysAtFunctionExits(for clonedArguments: [Value], _ c
   defer { needDestroy.deinitialize() }
 
   for clonedArg in clonedArguments {
-    addMissingEndBorrowsRecursively(value: clonedArg, context)
     findValuesWhichNeedDestroyRecursively(value: clonedArg, needDestroy: &needDestroy)
   }
 
   while let valueToDestroy = needDestroy.pop() {
     Builder.insertCleanupAtFunctionExits(of: valueToDestroy.parentFunction, context) { builder in
-      builder.createDestroyValue(operand: valueToDestroy)
+      if let beginBorrow = valueToDestroy as? BeginBorrowInst {
+        builder.createEndBorrow(of: beginBorrow)
+      } else {
+        builder.createDestroyValue(operand: valueToDestroy)
+      }
     }
     completeLifetime(of: valueToDestroy, context)
   }
 }
 
-/// Adds end_borrows for the begin_borrow which is created for an owned closure argument, but also
+/// We need end_borrows for the begin_borrow which is created for an owned closure argument, but also
 /// for begin_borrows inside the cloned closure value chain. The latter can come from a previous
 /// round of closure specialization, e.g.
 /// ```
@@ -1135,29 +1138,15 @@ private func addMissingDestroysAtFunctionExits(for clonedArguments: [Value], _ c
 /// ```
 /// The cloner only clones the value chain and not the end_borrows of the begin_borrow.
 ///
-/// Inner borrow scopes are visited first so that their end_borrows are inserted before the end_borrows
-/// of outer scopes.
-private func addMissingEndBorrowsRecursively(value: Value, _ context: FunctionPassContext) {
-  if let beginBorrow = value as? BeginBorrowInst, beginBorrow.scopeEndingOperands.isEmpty {
-    Builder.insertCleanupAtFunctionExits(of: beginBorrow.parentFunction, context) { builder in
-      builder.createEndBorrow(of: beginBorrow)
-    }
-    completeLifetime(of: beginBorrow, context)
-  }
-  if let svi = value as? SingleValueInstruction {
-    for op in svi.operands {
-      addMissingEndBorrowsRecursively(value: op.value, context)
-    }
-  }
-}
-
+/// Push operands first so that inner borrow scopes end before outer scopes and a stack
+/// partial_apply is destroyed before the borrow of its capture ends.
 private func findValuesWhichNeedDestroyRecursively(value: Value, needDestroy: inout ValueWorklist) {
   if let svi = value as? SingleValueInstruction {
     for op in svi.operands {
       findValuesWhichNeedDestroyRecursively(value: op.value, needDestroy: &needDestroy)
     }
   }
-  if value.ownership == .owned && value.uses.endingLifetime.isEmpty {
+  if (value.ownership == .owned || value is BeginBorrowInst) && value.uses.endingLifetime.isEmpty {
     needDestroy.pushIfNotVisited(value)
   }
 }
