@@ -741,6 +741,16 @@ public:
                                       /*isEvaluated=*/false,
                                       /*isImplicitlyAsync=*/false,
                                       /*isImplicitlyThrows=*/false);
+
+      // With the consuming initializer, the elements are evaluated by the
+      // closure passed to it, but the errors they throw propagate out of the
+      // array literal. Check them as part of the enclosing context.
+      auto *arrayExpr = dyn_cast<ArrayExpr>(CE);
+      if (recurse && arrayExpr && arrayExpr->getAppendingClosure()) {
+        for (auto *element : arrayExpr->getElements())
+          element->walk(asImpl());
+        recurse = ShouldNotRecurse;
+      }
     } else if (auto ECE = dyn_cast<ExplicitCastExpr>(E)) {
       recurse = asImpl().checkType(E, ECE->getCastTypeRepr(), ECE->getCastType(), /*isMetatype=*/false);
     } else if (auto TE = dyn_cast<TypeExpr>(E)) {
@@ -4464,11 +4474,140 @@ private:
     return ShouldRecurse;
   }
 
+  /// The consuming array literal initializer is generic over its thrown
+  /// error type, which is the error type thrown by the elements of the array
+  /// literal. Type checking provisionally uses 'Never'; replace it with the
+  /// error type the elements actually throw.
+  ///
+  /// The elements are evaluated in a synchronous closure passed to the
+  /// consuming initializer, so they can't be 'async'. If any is, fall back to
+  /// another array literal initializer, or diagnose if there is none.
+  void finalizeConsumingArrayLiteral(ArrayExpr *E) {
+    auto init = E->getInitializer();
+    if (!init || !TypeChecker::isConsumingArrayLiteralInitializer(init.getDecl()))
+      return;
+
+    Expr *asyncElement = nullptr;
+    for (auto *element : E->getElements()) {
+      if (getApplyClassifier().classifyExpr(element, EffectKind::Async)
+              .hasAsync()) {
+        asyncElement = element;
+        break;
+      }
+    }
+
+    if (asyncElement) {
+      fallBackFromConsumingArrayLiteral(E, asyncElement);
+      return;
+    }
+
+    Type thrownError = Ctx.getNeverType();
+    for (auto *element : E->getElements()) {
+      if (auto elementError = TypeChecker::canThrow(Ctx, element))
+        thrownError = TypeChecker::errorUnion(thrownError, *elementError,
+                                              /*simplifyType=*/nullptr);
+    }
+
+    auto *proto =
+        Ctx.getProtocol(KnownProtocolKind::ExpressibleByConsumingArrayLiteral);
+    if (!proto)
+      return;
+
+    auto conformance = lookupConformance(E->getType(), proto);
+    if (conformance.isInvalid())
+      return;
+
+    auto newInit =
+        TypeChecker::getConsumingArrayLiteralInitializer(conformance,
+                                                         thrownError);
+    if (!newInit)
+      return;
+
+    // Update the initializer and the type of the closure passed to it.
+    E->setInitializer(newInit);
+    if (auto *closure = E->getAppendingClosure())
+      closure->setType(E->getAppendingClosureType());
+  }
+
+  /// Closures that appear directly within the elements of an array literal
+  /// that uses the consuming initializer have the appending closure as their
+  /// parent, and are numbered among its closures. Moving them to the parent
+  /// context requires that none of them has been assigned a discriminator yet,
+  /// which could collide with the discriminator of a closure there.
+  static void assertNoElementClosureDiscriminators(ArrayExpr *E) {
+    class Checker : public ASTWalker {
+    public:
+      PreWalkResult<Expr *> walkToExprPre(Expr *expr) override {
+        if (auto *closure = dyn_cast<AbstractClosureExpr>(expr)) {
+          ASSERT(closure->getRawDiscriminator() ==
+                     AbstractClosureExpr::InvalidDiscriminator &&
+                 "closure in an array literal element was assigned a "
+                 "discriminator before moving out of the appending closure");
+          // Closures within this one keep it as their parent.
+          return Action::SkipNode(expr);
+        }
+        return Action::Continue(expr);
+      }
+    };
+
+    for (auto *element : E->getElements())
+      element->walk(Checker());
+  }
+
+  /// Switch an array literal with an 'async' element from the consuming
+  /// initializer to the borrowing initializer or ExpressibleByArrayLiteral,
+  /// which evaluate the elements before the initializer is called.
+  void fallBackFromConsumingArrayLiteral(ArrayExpr *E, Expr *asyncElement) {
+    std::pair<KnownProtocolKind, Identifier> fallbacks[] = {
+      {KnownProtocolKind::ExpressibleByBorrowingArrayLiteral,
+       Ctx.Id_arrayLiteralElements},
+      {KnownProtocolKind::ExpressibleByArrayLiteral, Ctx.Id_arrayLiteral},
+    };
+    for (auto [kind, label] : fallbacks) {
+      auto *proto = Ctx.getProtocol(kind);
+      if (!proto)
+        continue;
+
+      auto conformance = lookupConformance(E->getType(), proto);
+      if (conformance.isInvalid())
+        continue;
+
+      DeclName name(Ctx, DeclBaseName::createConstructor(), {label});
+      auto witness = conformance.getWitnessByName(name);
+      if (!witness || !isa<AbstractFunctionDecl>(witness.getDecl()))
+        continue;
+
+      E->setInitializer(witness);
+
+      // The elements are no longer evaluated in the appending closure, so
+      // move them, and any closures within them, back to its parent context.
+      if (auto *closure = E->getAppendingClosure()) {
+        auto *parentDC = closure->getParent();
+        assertNoElementClosureDiscriminators(E);
+        E->setAppendingClosure(nullptr);
+        E->setCapacityExpr(nullptr);
+        for (auto *element : E->getElements())
+          TypeChecker::contextualizeExpr(element, parentDC);
+      }
+      return;
+    }
+
+    Ctx.Diags.diagnose(E->getLoc(), diag::array_literal_async_element_consuming,
+                       E->getType());
+    Ctx.Diags.diagnose(asyncElement->getLoc(),
+                       diag::array_literal_async_element_here);
+  }
+
   ShouldRecurse_t checkDeclRef(Expr *expr,
                                ConcreteDeclRef declRef, SourceLoc loc,
                                bool isEvaluated,
                                bool isImplicitlyAsync,
                                bool isImplicitlyThrows) {
+    if (auto *arrayExpr = dyn_cast<ArrayExpr>(expr)) {
+      finalizeConsumingArrayLiteral(arrayExpr);
+      declRef = arrayExpr->getInitializer();
+    }
+
     if (auto classification = getApplyClassifier().classifyDeclRef(
           declRef, loc, isImplicitlyAsync, isImplicitlyThrows,
           assumedSafeArguments.contains(expr))) {

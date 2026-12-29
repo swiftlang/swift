@@ -222,6 +222,9 @@ public struct _EachFieldOptions: OptionSet {
 @available(SwiftStdlib 5.2, *)
 extension _EachFieldOptions: Sendable {}
 
+@available(SwiftStdlib 6.6, *)
+extension _EachFieldOptions: ExpressibleByConsumingArrayLiteral {}
+
 /// The metadata "kind" for a type.
 @available(SwiftStdlib 5.2, *)
 @_spi(Reflection)

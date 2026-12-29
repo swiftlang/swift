@@ -109,6 +109,7 @@ FEATURE(UpdatePureObjCClassMetadata,                    FUTURE)
 FEATURE(CoroutineAccessors,                             FUTURE)
 FEATURE(GetObjCMetatypeFromMetadata,                    FUTURE)
 FEATURE(CoroutineFunctions,                             FUTURE)
+FEATURE(CollectionLiteralsWithOwnership,                (6, 6))
 
 #undef FEATURE
 #undef FUTURE

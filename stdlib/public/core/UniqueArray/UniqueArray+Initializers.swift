@@ -114,9 +114,19 @@ extension UniqueArray where Element: Copyable {
 }
 
 @available(SwiftStdlib 6.6, *)
-extension UniqueArray: ExpressibleByArrayLiteralElements {
+extension UniqueArray: ExpressibleByConsumingArrayLiteral where Element: ~Copyable {
   @export(implementation)
-  public init(arrayLiteralElements elements: Span<Element>) {
-    self.init(copying: elements)
+  public init<E: Error>(
+    arrayLiteralCapacity capacity: Int,
+    initializingByAppendingWith initializer: @once (
+      _ append: (consuming Element) -> Void
+    ) throws(E) -> Void
+  ) throws(E) {
+    // The initializer is '@once', so call it directly rather than from
+    // within another closure.
+    self.init(capacity: capacity)
+    try initializer { element in
+      self.append(element)
+    }
   }
 }

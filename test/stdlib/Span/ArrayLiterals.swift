@@ -10,10 +10,10 @@
 //
 //===----------------------------------------------------------------------===//
 
-// RUN: %target-run-stdlib-swift(-enable-experimental-feature SpanBasedCollectionLiterals)
+// RUN: %target-run-stdlib-swift(-enable-experimental-feature CollectionLiteralsWithOwnership)
 
 // REQUIRES: executable_test
-// REQUIRES: swift_feature_SpanBasedCollectionLiterals
+// REQUIRES: swift_feature_CollectionLiteralsWithOwnership
 
 import StdlibUnittest
 

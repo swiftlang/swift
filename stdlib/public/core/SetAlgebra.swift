@@ -586,3 +586,32 @@ extension SetAlgebra where Element == ArrayLiteralElement {
     self.init(arrayLiteral)
   }  
 }
+
+/// The default ExpressibleByConsumingArrayLiteral initializer for SetAlgebra
+/// types that conform to ExpressibleByConsumingArrayLiteral, which inserts
+/// each element of an array literal into an empty set.
+@available(SwiftStdlib 6.6, *)
+extension ExpressibleByConsumingArrayLiteral
+  where Self: SetAlgebra, Self.Element == Self.ArrayLiteralElement
+{
+  /// Creates a new set formed from an array literal without creating an
+  /// intermediate array.
+  ///
+  /// - Parameters:
+  ///   - capacity: The number of elements in an array literal. This is unused.
+  ///   - initializer: An initializer function that will feed the array literal
+  ///   elements into the provided `append` function one-by-one, adding them to
+  ///   the set.
+  @export(implementation)
+  public init<E: Error>(
+    arrayLiteralCapacity capacity: Int,
+    initializingByAppendingWith initializer: @once (
+      _ append: (consuming Element) -> Void
+    ) throws(E) -> Void
+  ) throws(E) {
+    self.init()
+    try initializer { element in
+      self.insert(element)
+    }
+  }
+}

@@ -1182,6 +1182,17 @@ void checkEnumElementEffects(EnumElementDecl *D, Expr *expr);
 /// Whether the given expression can throw, and if so, the thrown type.
 std::optional<Type> canThrow(ASTContext &ctx, Expr *expr);
 
+/// Form a reference to the witness for the initializer of
+/// ExpressibleByConsumingArrayLiteral for the given conformance, where
+/// \p thrownError is the error type thrown by the elements of the literal.
+ConcreteDeclRef
+getConsumingArrayLiteralInitializer(ProtocolConformanceRef conformance,
+                                    Type thrownError);
+
+/// Whether the given declaration is an initializer that satisfies
+/// ExpressibleByConsumingArrayLiteral's requirement.
+bool isConsumingArrayLiteralInitializer(ValueDecl *decl);
+
 /// Determine the error type that is thrown out of the body of the given
 /// do-catch statement.
 ///

@@ -372,6 +372,9 @@ extension ObservationTracking.Options: SetAlgebra {
 @available(SwiftStdlib 6.4, *)
 extension ObservationTracking.Options: Sendable { }
 
+@available(SwiftStdlib 6.6, *)
+extension ObservationTracking.Options: ExpressibleByConsumingArrayLiteral { }
+
 @available(SwiftStdlib 5.9, *)
 struct AccessListResult<T: ~Copyable>: ~Copyable {
   var result: T

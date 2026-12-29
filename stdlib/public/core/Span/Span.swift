@@ -1056,7 +1056,7 @@ extension Span: Iterable where Element: ~Copyable {
 }
 
 @available(SwiftStdlib 6.6, *)
-extension Span: ExpressibleByArrayLiteralElements where Element: ~Copyable {
+extension Span: ExpressibleByBorrowingArrayLiteral where Element: ~Copyable {
   public typealias ArrayLiteralElement = Element
 
   @export(implementation)

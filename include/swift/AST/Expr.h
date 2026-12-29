@@ -2550,6 +2550,15 @@ class ArrayExpr final : public CollectionExpr,
   friend TrailingObjects;
   friend CollectionExpr;
 
+  /// When the array literal uses ExpressibleByConsumingArrayLiteral, the
+  /// implicit closure passed to the initializer, which evaluates the elements
+  /// in order and passes each to its 'append' parameter.
+  ClosureExpr *AppendingClosure = nullptr;
+
+  /// When the array literal uses ExpressibleByConsumingArrayLiteral, the
+  /// capacity argument passed to the initializer.
+  Expr *CapacityExpr = nullptr;
+
   size_t numTrailingObjects(OverloadToken<Expr *>) const {
     return getNumElements();
   }
@@ -2574,6 +2583,25 @@ public:
   }
 
   Type getElementType();
+
+  /// The closure passed to the ExpressibleByConsumingArrayLiteral initializer,
+  /// whose body contains the elements.
+  ClosureExpr *getAppendingClosure() const { return AppendingClosure; }
+  void setAppendingClosure(ClosureExpr *closure) { AppendingClosure = closure; }
+
+  /// The capacity argument passed to the ExpressibleByConsumingArrayLiteral
+  /// initializer.
+  Expr *getCapacityExpr() const { return CapacityExpr; }
+  void setCapacityExpr(Expr *capacity) { CapacityExpr = capacity; }
+
+  /// The type of the closure parameter of the
+  /// ExpressibleByConsumingArrayLiteral initializer, given the current
+  /// initializer.
+  Type getAppendingClosureType();
+
+  /// Refresh the elements from the body of the appending closure, after it
+  /// has been walked.
+  void updateElementsFromAppendingClosure();
 };
 
 /// A dictionary literal expression [a : x, b : y, c : z].

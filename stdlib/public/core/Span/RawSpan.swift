@@ -1087,7 +1087,7 @@ extension RawSpan: Iterable {
 }
 
 @available(SwiftStdlib 6.6, *)
-extension RawSpan: ExpressibleByArrayLiteralElements {
+extension RawSpan: ExpressibleByBorrowingArrayLiteral {
   public typealias ArrayLiteralElement = UInt8
 
   @export(implementation)

@@ -27,6 +27,7 @@ set(SWIFT_CXX_FLAGS
     -enable-experimental-feature AllowUnsafeAttribute
     -enable-experimental-feature Lifetimes
     -enable-experimental-feature SuppressedAssociatedTypesWithDefaults
+    -enable-experimental-feature OnceFunctions
     -strict-memory-safety
     # This module should not pull in the C++ standard library, so we disable it explicitly.
     # For functionality that depends on the C++ stdlib, use C++ stdlib overlay (`swiftstd` module).

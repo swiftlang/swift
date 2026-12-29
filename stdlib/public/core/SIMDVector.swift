@@ -275,7 +275,52 @@ extension SIMD {
       _preconditionFailure("Not enough elements in sequence.")
     }
   }
-  
+}
+
+/// The ExpressibleByConsumingArrayLiteral initializer for SIMD vector types,
+/// which conform to ExpressibleByConsumingArrayLiteral individually.
+@available(SwiftStdlib 6.6, *)
+extension ExpressibleByConsumingArrayLiteral
+  where Self: SIMD, Self.ArrayLiteralElement == Self.Scalar
+{
+  /// Creates a vector from the elements of an array literal, without creating
+  /// an intermediate array.
+  ///
+  /// - Precondition: `capacity` must be the number of elements in the vector
+  ///   type, and `initializer` must call `append` exactly that many times.
+  ///
+  /// - Parameters:
+  ///   - capacity: The number of elements in the array literal.
+  ///   - initializer: A function that passes the elements of the array
+  ///     literal, in order, to the provided `append` function.
+  @export(implementation)
+  public init<E: Error>(
+    arrayLiteralCapacity capacity: Int,
+    initializingByAppendingWith initializer: @once (
+      _ append: (consuming Scalar) -> Void
+    ) throws(E) -> Void
+  ) throws(E) {
+    _precondition(capacity == Self.scalarCount,
+                  "Array literal size doesn't match the vector size.")
+    self.init()
+    var index = 0
+    try initializer { scalar in
+      if index == scalarCount {
+        _preconditionFailure("Too many elements in array literal.")
+      }
+      self[index] = scalar
+      index += 1
+    }
+    if index < scalarCount {
+      _preconditionFailure("Not enough elements in array literal.")
+    }
+  }
+}
+
+@available(SwiftStdlib 6.6, *)
+extension SIMDMask: ExpressibleByConsumingArrayLiteral { }
+
+extension SIMD {
   /// Extracts the scalars at specified indices to form a SIMD2.
   ///
   /// The elements of the index vector are wrapped modulo the count of elements

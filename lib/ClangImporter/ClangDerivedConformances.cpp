@@ -14,6 +14,7 @@
 #include "ClangSynthesizedDecls.h"
 #include "ImporterImpl.h"
 #include "SwiftLookupTable.h"
+#include "swift/AST/AvailabilityRange.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/Identifier.h"
 #include "swift/AST/KnownProtocols.h"
@@ -1342,6 +1343,27 @@ findInsertMethod(clang::Sema &clangSema, clang::ASTContext &clangCtx,
   return nullptr;
 }
 
+/// Conform an imported C++ vector or set to ExpressibleByConsumingArrayLiteral,
+/// using the initializer that the Cxx module provides for CxxVector and CxxSet
+/// types. The protocol is part of the Swift 6.6 standard library, and a
+/// synthesized conformance can't carry availability, so only conform when the
+/// deployment target always provides the protocol. Otherwise, array literals of
+/// the container use ExpressibleByArrayLiteral.
+static void
+conformToConsumingArrayLiteralIfAvailable(ClangImporter::Implementation &impl,
+                                          NominalTypeDecl *decl) {
+  ASTContext &ctx = decl->getASTContext();
+  if (!ctx.getProtocol(KnownProtocolKind::ExpressibleByConsumingArrayLiteral))
+    return;
+
+  if (!AvailabilityRange::forDeploymentTarget(ctx).isContainedIn(
+          ctx.getCollectionLiteralsWithOwnershipAvailability()))
+    return;
+
+  impl.addSynthesizedProtocolAttrs(
+      decl, {KnownProtocolKind::ExpressibleByConsumingArrayLiteral});
+}
+
 static void conformToCxxSet(ClangImporter::Implementation &impl,
                             NominalTypeDecl *decl,
                             const clang::CXXRecordDecl *clangDecl,
@@ -1412,6 +1434,7 @@ static void conformToCxxSet(ClangImporter::Implementation &impl,
   impl.addSynthesizedProtocolAttrs(decl, {KnownProtocolKind::CxxSet});
   if (isUniqueSet)
     impl.addSynthesizedProtocolAttrs(decl, {KnownProtocolKind::CxxUniqueSet});
+  conformToConsumingArrayLiteralIfAvailable(impl, decl);
 }
 
 static void conformToCxxPair(ClangImporter::Implementation &impl,
@@ -1551,6 +1574,7 @@ static void conformToCxxVector(ClangImporter::Implementation &impl,
   impl.addSynthesizedTypealias(decl, ctx.getIdentifier("RawIterator"),
                                RawIterator->getUnderlyingType());
   impl.addSynthesizedProtocolAttrs(decl, {KnownProtocolKind::CxxVector});
+  conformToConsumingArrayLiteralIfAvailable(impl, decl);
 }
 
 static void conformToCxxSpan(ClangImporter::Implementation &impl,

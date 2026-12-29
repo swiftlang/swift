@@ -1,5 +1,5 @@
-// RUN: %target-typecheck-verify-swift -enable-experimental-feature SpanBasedCollectionLiterals
-// REQUIRES: swift_feature_SpanBasedCollectionLiterals
+// RUN: %target-typecheck-verify-swift -enable-experimental-feature CollectionLiteralsWithOwnership
+// REQUIRES: swift_feature_CollectionLiteralsWithOwnership
 
 protocol Cloneable: ~Copyable {
   func clone() -> Self
@@ -20,9 +20,9 @@ struct MyArray<Element: ~Copyable>: ~Copyable {
   var storage: UniqueArray<Element>  
 }
 
-// expected-note@+2{{requirement from conditional conformance of 'MyArray<Float>' to 'ExpressibleByArrayLiteralElements'}}
+// expected-note@+2{{requirement from conditional conformance of 'MyArray<Float>' to 'ExpressibleByAnyArrayLiteral'}}
 @available(SwiftStdlib 6.6, *)
-extension MyArray: ExpressibleByArrayLiteralElements where Element: ~Copyable & Cloneable {
+extension MyArray: ExpressibleByBorrowingArrayLiteral where Element: ~Copyable & Cloneable {
   init(arrayLiteralElements elements: Span<Element>) {
     self.storage = UniqueArray(capacity: elements.count) { outputSpan in
       for element in elements {

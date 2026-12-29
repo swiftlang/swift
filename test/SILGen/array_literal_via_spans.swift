@@ -1,7 +1,7 @@
-// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values -enable-experimental-feature SpanBasedCollectionLiterals %s
-// RUN: %target-swift-emit-silgen -Xllvm -sil-print-types -enable-experimental-feature SpanBasedCollectionLiterals %s | %FileCheck %s
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values -enable-experimental-feature CollectionLiteralsWithOwnership %s
+// RUN: %target-swift-emit-silgen -Xllvm -sil-print-types -enable-experimental-feature CollectionLiteralsWithOwnership %s | %FileCheck %s
 
-// REQUIRES: swift_feature_SpanBasedCollectionLiterals
+// REQUIRES: swift_feature_CollectionLiteralsWithOwnership
 
 protocol Cloneable: ~Copyable {
   func clone() -> Self
@@ -23,7 +23,7 @@ struct MyArray<Element: ~Copyable>: ~Copyable {
 }
 
 @available(SwiftStdlib 6.6, *)
-extension MyArray: ExpressibleByArrayLiteralElements where Element: ~Copyable & Cloneable {
+extension MyArray: ExpressibleByBorrowingArrayLiteral where Element: ~Copyable & Cloneable {
   init(arrayLiteralElements elements: Span<Element>) {
     self.storage = UniqueArray(capacity: elements.count) { outputSpan in
       for element in elements {

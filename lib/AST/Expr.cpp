@@ -1585,18 +1585,68 @@ Type ArrayExpr::getElementType() {
     return Type();
 
   auto *decl = cast<ConstructorDecl>(init.getDecl());
-  const auto &param = decl->getMethodInterfaceType()
+  auto params = decl->getMethodInterfaceType()
       ->getAs<AnyFunctionType>()
-      ->getParams()[0];
+      ->getParams();
+  const auto &param = params[0];
 
   Type elementType = param.getPlainType();
-  if (!param.isVariadic()) {
-    // For non-variadic parameters, we have a span. Get its element type.
-    assert(elementType->isSpan());
+  if (param.isVariadic()) {
+    // ExpressibleByArrayLiteral: init(arrayLiteral: Element...)
+  } else if (elementType->isSpan()) {
+    // ExpressibleByBorrowingArrayLiteral:
+    //   init(arrayLiteralElements: Span<Element>)
     elementType = elementType->getAs<NominalType>()->getGenericArgs()[0];
+  } else {
+    // ExpressibleByConsumingArrayLiteral:
+    //   init(arrayLiteralCapacity: Int,
+    //        initializingByAppendingWith:
+    //          ((consuming Element) -> Void) throws(E) -> Void)
+    assert(params.size() == 2 && "unknown array literal initializer");
+    auto initializerType = params[1].getPlainType()->castTo<AnyFunctionType>();
+    auto appendType =
+        initializerType->getParams()[0].getPlainType()->castTo<AnyFunctionType>();
+    elementType = appendType->getParams()[0].getPlainType();
   }
 
   return elementType.subst(init.getSubstitutions());
+}
+
+Type ArrayExpr::getAppendingClosureType() {
+  auto init = getInitializer();
+  if (!init)
+    return Type();
+
+  // init(arrayLiteralCapacity: Int,
+  //      initializingByAppendingWith:
+  //        ((consuming Element) -> Void) throws(E) -> Void)
+  auto *decl = cast<ConstructorDecl>(init.getDecl());
+  auto params = decl->getMethodInterfaceType()
+      ->getAs<AnyFunctionType>()
+      ->getParams();
+  if (params.size() != 2)
+    return Type();
+
+  return params[1].getPlainType().subst(init.getSubstitutions());
+}
+
+void ArrayExpr::updateElementsFromAppendingClosure() {
+  auto *closure = getAppendingClosure();
+  if (!closure)
+    return;
+
+  // The body is a sequence of 'append(element)' calls, one per element.
+  auto body = closure->getBody()->getElements();
+  if (body.size() != getNumElements())
+    return;
+
+  for (unsigned i : indices(body)) {
+    auto *call = dyn_cast_or_null<CallExpr>(body[i].dyn_cast<Expr *>());
+    if (!call || call->getArgs()->size() != 1)
+      continue;
+
+    setElement(i, call->getArgs()->getExpr(0));
+  }
 }
 
 Type DictionaryExpr::getElementType() {

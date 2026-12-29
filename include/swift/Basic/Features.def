@@ -700,7 +700,7 @@ EXPERIMENTAL_FEATURE(EnforceSPIOperatorGroup, true)
 EXPERIMENTAL_FEATURE(Reparenting, true)
 
 /// Enables the use of the span-based collection literal protocols.
-EXPERIMENTAL_FEATURE(SpanBasedCollectionLiterals, true)
+EXPERIMENTAL_FEATURE(CollectionLiteralsWithOwnership, true)
 
 /// Allows a `get` returning a noncopyable type have owned semantics in opaque interfaces.
 EXPERIMENTAL_FEATURE(UnderscoreOwned, true)

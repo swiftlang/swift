@@ -5923,9 +5923,28 @@ RValue RValueEmitter::visitCollectionExpr(CollectionExpr *E, SGFContext C) {
   }
 
   auto loc = SILLocation(E);
+
+  // An array literal that uses ExpressibleByConsumingArrayLiteral calls
+  //   init(arrayLiteralCapacity: <count>, initializingByAppendingWith: <closure>)
+  // where the closure evaluates the elements in turn, passing each one to its
+  // 'append' parameter.
+  if (auto *arrayExpr = dyn_cast<ArrayExpr>(E)) {
+    if (auto *closure = arrayExpr->getAppendingClosure()) {
+      RValue capacity = visit(arrayExpr->getCapacityExpr(), SGFContext());
+
+      PreparedArguments args;
+      args.emplace({AnyFunctionType::Param::bodyAccess(capacity.getType()),
+                    AnyFunctionType::Param::bodyAccess(closure->getType())});
+      args.add(loc, std::move(capacity));
+      args.addArbitrary(ArgumentSource(closure));
+
+      return SGF.emitApplyAllocatingInitializer(
+          loc, E->getInitializer(), std::move(args), E->getType(), C);
+    }
+  }
+
   ArgumentScope scope(SGF, loc);
 
-  // CSApply builds ArrayExprs without an initializer for the trivial case.
   ASTContext &ctx = SGF.getASTContext();
   CanType argumentType, elementType;
   bool isSpanBased = false;
@@ -5946,6 +5965,7 @@ RValue RValueEmitter::visitCollectionExpr(CollectionExpr *E, SGFContext C) {
       argumentType = ArraySliceType::get(elementType)->getCanonicalType();
     }
   } else {
+    // CSApply builds ArrayExprs without an initializer for the trivial case.
     argumentType = E->getType()->getCanonicalType();
     auto genericType = cast<StructType>(argumentType);
     assert(genericType->isArray());

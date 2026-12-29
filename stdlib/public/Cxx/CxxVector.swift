@@ -51,6 +51,31 @@ extension CxxVector {
   }
 }
 
+@available(SwiftStdlib 6.6, *)
+extension ExpressibleByConsumingArrayLiteral
+  where Self: CxxVector, Self.ArrayLiteralElement == Self.Element
+{
+  /// Creates a C++ vector containing the elements of an array literal,
+  /// without creating an intermediate Swift array.
+  ///
+  /// - Parameters:
+  ///   - capacity: The number of elements in the array literal.
+  ///   - initializer: A function that passes the elements of the array
+  ///     literal, in order, to the provided `append` function.
+  @inlinable
+  public init<E: Error>(
+    arrayLiteralCapacity capacity: Int,
+    initializingByAppendingWith initializer: @once (
+      _ append: (consuming Element) -> Void
+    ) throws(E) -> Void
+  ) throws(E) {
+    self.init()
+    try initializer { element in
+      self.push_back(element)
+    }
+  }
+}
+
 @available(SwiftCompatibilitySpan 5.0, *)
 extension CxxVector {
   public var span: Span<Element> {

@@ -151,8 +151,8 @@ ProtocolDecl *TypeChecker::getLiteralProtocol(ASTContext &Context, Expr *expr) {
 }
 
 KnownProtocolKind TypeChecker::getArrayLiteralProtocolKind(ASTContext &ctx) {
-  if (ctx.LangOpts.hasFeature(Feature::SpanBasedCollectionLiterals))
-    return KnownProtocolKind::ExpressibleByArrayLiteralElements;
+  if (ctx.LangOpts.hasFeature(Feature::CollectionLiteralsWithOwnership))
+    return KnownProtocolKind::ExpressibleByAnyArrayLiteral;
 
   return KnownProtocolKind::ExpressibleByArrayLiteral;
 }
