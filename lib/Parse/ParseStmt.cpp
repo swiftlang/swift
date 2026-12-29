@@ -2610,10 +2610,33 @@ ParserStatus Parser::parseStmtCases(SmallVectorImpl<CaseStmt *> &cases,
       // raise an error and recover by discarding them.
       diagnose(Tok, diag::stmt_in_switch_not_covered_by_case);
 
+      // Only reparse the skipped statements if they contain the completion
+      // token. Keep them in an implicit case so the IDE can type-check them.
+      SourceLoc Start = Tok.getLoc();
+      std::optional<CancellableBacktrackingScope> Backtrack;
+      if (L->isCodeCompletion())
+        Backtrack.emplace(*this);
+
       while (Tok.isNot(tok::r_brace, tok::eof, tok::pound_elseif,
                        tok::pound_else, tok::pound_endif) &&
              !isTerminatorForBraceItemListKind(BraceItemListKind::Case, {})) {
         skipSingle();
+      }
+
+      if (Backtrack) {
+        if (!SourceMgr.rangeContainsIDEInspectionTarget(
+                CharSourceRange(SourceMgr, Start, Tok.getLoc()))) {
+          Backtrack->cancelBacktrack();
+          continue;
+        }
+        Backtrack.reset();
+        SmallVector<ASTNode, 8> Items;
+        Status |= parseBraceItems(Items, BraceItemListKind::Case);
+        auto *Body = BraceStmt::createImplicit(Context, Start, Items, PreviousLoc);
+        auto *Any = new (Context) AnyPattern(Start);
+        Any->setImplicit();
+        cases.push_back(CaseStmt::createImplicit(
+            Context, CaseParentKind::Switch, CaseLabelItem(Any), Body));
       }
     }
   }
