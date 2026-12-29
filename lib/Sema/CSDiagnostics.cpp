@@ -1130,6 +1130,15 @@ bool GenericArgumentsMismatchFailure::diagnoseAsError() {
     default:
       break;
     }
+  } else if (auto *chain = getAsExpr<OptionalEvaluationExpr>(anchor)) {
+    // The conversion of an optional chain's operand to T? is anchored
+    // directly on the chain, without a contextual type path element.
+    auto purpose = getContextualTypePurpose();
+    if (auto *assign = dyn_cast_or_null<AssignExpr>(findParentExpr(chain))) {
+      if (assign->getSrc() == chain)
+        purpose = CTP_AssignSource;
+    }
+    diagnostic = getDiagnosticFor(purpose);
   }
 
   if (!diagnostic) {
