@@ -1723,6 +1723,33 @@ SolutionCompareResult ConstraintSystem::compareSolutions(
     score2 += isVarAndNotProtocol2;
   }
 
+  // For 'f(0) {}' with parameters 'T' and '(T) -> T', inferring Void
+  // from the empty closure can tie with inferring Int from the argument.
+  // Prefer diagnosing the missing closure parameter over converting the
+  // other argument to Void.
+  if (score1 == score2 && overloadDiff.empty() && !identical) {
+    auto prefersClosureFix = [](const Solution &lhs, const Solution &rhs) {
+      for (auto *fix : lhs.Fixes) {
+        if (fix->getKind() != FixKind::AddMissingArguments)
+          continue;
+        auto *closure = getAsExpr<ClosureExpr>(
+            simplifyLocatorToAnchor(fix->getLocator()));
+        if (!closure || closure->getInLoc().isValid())
+          continue;
+
+        for (auto *other : rhs.Fixes) {
+          auto *mismatch = other->getAs<AllowArgumentMismatch>();
+          if (mismatch && mismatch->getAnchor() == fix->getAnchor() &&
+              mismatch->getToType()->isVoid())
+            return true;
+        }
+      }
+      return false;
+    };
+    score1 += prefersClosureFix(solutions[idx1], solutions[idx2]);
+    score2 += prefersClosureFix(solutions[idx2], solutions[idx1]);
+  }
+
   // FIXME: There are type variables and overloads not common to both solutions
   // that haven't been considered. They make the systems different, but don't
   // affect ranking. We need to handle this.
