@@ -289,7 +289,9 @@ def get_branch_for_repo(
     repo_branch = scheme_name
     if scheme_map:
         scheme_branch = scheme_map[repo_name]
-        remote_repo_id = config["repos"][repo_name]["remote"]["id"]
+        # The 'id' is optional for remotes that specify a URL. Without one,
+        # there is nothing to match a PR against.
+        remote_repo_id = config["repos"][repo_name]["remote"].get("id")
         if remote_repo_id in cross_repos_pr:
             cross_repo = True
             pr_id = cross_repos_pr[remote_repo_id]
