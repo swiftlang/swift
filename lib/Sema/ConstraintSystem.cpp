@@ -2953,10 +2953,17 @@ static bool diagnoseContextualFunctionCallGenericAmbiguity(
     genericParamInferredTypes.insert(fix.first->getFixedType(resultTypeVar));
   }
 
+  bool hasUnresolvedPattern = false;
   if (llvm::all_of(allFixes, [&](FixInContext fix) {
         auto fixLocator = fix.second->getLocator();
         if (fixLocator->isForContextualType())
           return true;
+
+        if (fix.second->getKind() == FixKind::IgnoreUnresolvedPatternVar &&
+            fixLocator->getAnchor() == contextualAnchor) {
+          hasUnresolvedPattern = true;
+          return true;
+        }
 
         if (!(fix.second->getKind() == FixKind::IgnoreContextualType ||
               fix.second->getKind() == FixKind::AllowTupleTypeMismatch))
@@ -2972,6 +2979,16 @@ static bool diagnoseContextualFunctionCallGenericAmbiguity(
             fix.first->getFixedType(resultTypeVar));
         return true;
       })) {
+
+    // A destructuring pattern like `let (a, b) = query { print(1) }`
+    // constrains the tuple shape but doesn't supply concrete element types.
+    // Diagnose the tuple mismatch instead of comparing inferred types with holes.
+    if (hasUnresolvedPattern) {
+      if (contextualFixes.size() != 1 ||
+          contextualFix.second->getKind() != FixKind::AllowTupleTypeMismatch)
+        return false;
+      return contextualFix.second->diagnose(*contextualFix.first);
+    }
 
     if (genericParamInferredTypes.size() != 2)
       return false;
