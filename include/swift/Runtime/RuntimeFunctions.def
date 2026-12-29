@@ -1759,12 +1759,15 @@ FUNCTION(ObjectDispose, objc2, object_dispose, C_CC, AlwaysAvailable,
          UNKNOWN_MEMEFFECTS)
 
 // Class objc_lookUpClass(const char *name);
+//
+// This reads the name and the table of registered classes so cannot be marked
+// ReadNone. A call to this function in Swift code uses the same declaration.
 FUNCTION(LookUpClass, objc2, objc_lookUpClass, C_CC, AlwaysAvailable,
          RETURNS(ObjCClassPtrTy),
          ARGS(Int8PtrTy),
          ATTRS(NoUnwind, WillReturn),
          EFFECT(RuntimeEffect::MetaData),
-         MEMEFFECTS(ReadNone))
+         MEMEFFECTS(ReadOnly))
 
 // Class objc_setSuperclass(Class cls, Class newSuper);
 FUNCTION(SetSuperclass, objc2, class_setSuperclass, C_CC, AlwaysAvailable,
