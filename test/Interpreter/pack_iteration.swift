@@ -44,4 +44,32 @@ packIter.test("break") {
   expectEqual(results, [0, "hello", 3.14] as [AnyHashable])
 }
 
+packIter.test("element conversion") {
+  func erase<each T>(_ values: repeat each T) -> [Any] {
+    var result: [Any] = []
+    for value: Any in repeat each values {
+      result.append(value)
+    }
+    return result
+  }
+
+  let values = erase(42, "hi")
+  expectEqual(2, values.count)
+  expectEqual(42, values[0] as? Int)
+  expectEqual("hi", values[1] as? String)
+  expectTrue(erase().isEmpty)
+}
+
+packIter.test("partial tuple conversion") {
+  func pairs<each T>(_ values: repeat each T) -> [String] {
+    var result: [String] = []
+    for (a, b): (Any, _) in repeat (each values, each values) {
+      result.append("\(a) \(b)")
+    }
+    return result
+  }
+
+  expectEqual(["42 42", "hi hi"], pairs(42, "hi"))
+}
+
 runAllTests()

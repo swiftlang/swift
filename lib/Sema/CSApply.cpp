@@ -9611,6 +9611,35 @@ applySolutionToForEachStmtPreamble(SyntacticElementTarget target,
 
     stmt->setPattern(coercedPattern);
     resultTarget.setPattern(coercedPattern);
+
+    // Pack iteration binds the expansion pattern directly to the loop
+    // variable. Apply the element conversion inside the expansion.
+    if (auto *expansion = dyn_cast<PackExpansionExpr>(stmt->getSequence())) {
+      auto *element = expansion->getPatternExpr();
+      if (element->getType()->isEqual(rewrittenPatternType))
+        return resultTarget;
+
+      auto &cs = solution.getConstraintSystem();
+      auto *locator = cs.getConstraintLocator(
+          expansion, ConstraintLocator::SequenceElementType);
+      auto *converted =
+          solution.coerceToType(element, rewrittenPatternType, locator);
+      if (!converted)
+        return std::nullopt;
+
+      // Preserve the original shape even if the conversion erases every
+      // reference to the pack, as in 'for x: Any in repeat each values'.
+      auto patternType = rewrittenPatternType;
+      if (patternType->hasElementArchetype()) {
+        auto *packEnv = cs.DC->getGenericEnvironmentOfContext();
+        patternType = packEnv->mapElementTypeIntoPackContext(patternType);
+      }
+      auto *expansionType = expansion->getType()->castTo<PackExpansionType>();
+      expansion->setPatternExpr(converted);
+      expansion->setType(PackExpansionType::get(
+          patternType, expansionType->getCountType()));
+      cs.cacheType(expansion);
+    }
   }
 
   return resultTarget;
