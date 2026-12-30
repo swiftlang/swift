@@ -9,11 +9,12 @@
 // RUN: %target-codesign %t/main
 // RUN: %target-run %t/main | %FileCheck %s
 
-// Macro expansions inside the elements of array literals that use
-// ExpressibleByConsumingArrayLiteral, whose elements are moved into an implicit
-// closure. Mangling a macro expansion within a closure assigns discriminators
-// to the closures of the enclosing function, which must stay unique when an
-// 'async' element moves the elements back out of the implicit closure.
+// Macro expansions inside the elements of array and dictionary literals that
+// use ExpressibleByConsumingArrayLiteral or
+// ExpressibleByConsumingDictionaryLiteral, whose elements are moved into an
+// implicit closure. Mangling a macro expansion within a closure assigns
+// discriminators to the closures of the enclosing function, which must stay
+// unique. A literal with an 'async' element doesn't use the implicit closure.
 
 @freestanding(expression) macro stringify<T>(_ value: T) -> (T, String) = #externalMacro(module: "MacroDefinition", type: "StringifyMacro")
 
@@ -51,6 +52,26 @@ func macroInClosureWithFallback(_ base: Int) async -> Set<Int> {
   return s
 }
 
+@available(SwiftStdlib 6.6, *)
+func macroInDictionary(_ base: Int) -> [String: Int] {
+  let before = apply { base + 100 }
+  let d = [#stringify(base + 1).1: #stringify(base + 1).0,
+           "closure": apply { #stringify(base + 2).0 }]
+  let after = apply { base + 200 }
+  print("macroInDictionary:", before, d["base + 1"]!, d["closure"]!, after)
+  return d
+}
+
+@available(SwiftStdlib 6.6, *)
+func macroInDictionaryWithAsync(_ base: Int) async -> [String: Int] {
+  let before = apply { base + 100 }
+  let d = ["macro": apply { #stringify(base + 1).0 },
+           "async": await asyncInt(2)]
+  let after = apply { base + 200 }
+  print("macroInDictionaryWithAsync:", before, d["macro"]!, d["async"]!, after)
+  return d
+}
+
 @main
 struct Main {
   static func main() async {
@@ -66,5 +87,11 @@ struct Main {
 
     // CHECK-NEXT: macroInClosureWithFallback: 110 [2, 11, 13] 210
     _ = await macroInClosureWithFallback(10)
+
+    // CHECK-NEXT: macroInDictionary: 110 11 12 210
+    _ = macroInDictionary(10)
+
+    // CHECK-NEXT: macroInDictionaryWithAsync: 110 11 2 210
+    _ = await macroInDictionaryWithAsync(10)
   }
 }
