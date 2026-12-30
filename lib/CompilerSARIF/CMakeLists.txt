@@ -65,6 +65,10 @@ set(compiler_sarif_install_libs ${compiler_sarif_libs})
 foreach(lib ${SARIF_SWIFT_COLLECTIONS_TARGETS})
   if(TARGET ${lib})
     list(APPEND compiler_sarif_install_libs ${lib})
+    # The exported SARIF targets link against swift-collections' targets. Export
+    # those as well, so that SwiftConfig.cmake defines everything it references
+    # (e.g. when LLDB is configured standalone and does find_package(Swift)).
+    set_property(GLOBAL APPEND PROPERTY SWIFT_EXPORTS ${lib})
   endif()
 endforeach()
 
