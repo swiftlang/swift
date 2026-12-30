@@ -17,6 +17,7 @@
 
 #include "TypeChecker.h"
 #include "OpenedExistentials.h"
+#include "TypeCheckAvailability.h"
 #include "TypeCheckConcurrency.h"
 #include "TypeCheckEffects.h"
 #include "TypeCheckUnsafe.h"
@@ -4576,6 +4577,16 @@ private:
       auto witness = conformance.getWitnessByName(name);
       if (!witness || !isa<AbstractFunctionDecl>(witness.getDecl()))
         continue;
+
+      // Like type checking, only use the borrowing initializer if it's
+      // available where the array literal is. ExpressibleByArrayLiteral
+      // always is.
+      if (kind == KnownProtocolKind::ExpressibleByBorrowingArrayLiteral) {
+        auto *closure = E->getAppendingClosure();
+        if (closure && !TypeChecker::isArrayLiteralInitializerAvailable(
+                           witness, closure->getParent(), E->getLoc()))
+          continue;
+      }
 
       E->setInitializer(witness);
 

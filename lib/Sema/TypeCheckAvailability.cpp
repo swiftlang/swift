@@ -1867,6 +1867,61 @@ swift::getUnsatisfiedAvailabilityRestriction(const Decl *decl,
       .unsatisfiedRestrictionForDecl(decl, flags);
 }
 
+/// Whether every conformance in the given substitution map, and every
+/// conformance those depend on, is available at the given location.
+static bool areSubstitutionsAvailable(SubstitutionMap subs,
+                                      const DeclContext *referenceDC,
+                                      SourceLoc referenceLoc) {
+  for (auto conformance : subs.getConformances()) {
+    if (!conformance.isConcrete())
+      continue;
+
+    auto *rootConf = conformance.getConcrete()->getRootConformance();
+
+    // Conformance to Copyable and Escapable doesn't have its own availability
+    // independent of the type.
+    if (rootConf->getProtocol()->getInvertibleProtocolKind())
+      continue;
+
+    if (auto *ext = dyn_cast<ExtensionDecl>(rootConf->getDeclContext())) {
+      if (getUnsatisfiedAvailabilityRestriction(ext, referenceDC,
+                                                referenceLoc))
+        return false;
+    }
+
+    if (!areSubstitutionsAvailable(
+            conformance.getConcrete()->getSubstitutionMap(), referenceDC,
+            referenceLoc))
+      return false;
+  }
+
+  for (auto replacement : subs.getReplacementTypes()) {
+    bool unavailable = replacement.findIf([&](Type type) {
+      auto *nominal = type->getAnyNominal();
+      return nominal && getUnsatisfiedAvailabilityRestriction(
+                            nominal, referenceDC, referenceLoc);
+    });
+    if (unavailable)
+      return false;
+  }
+
+  return true;
+}
+
+bool swift::isAvailableWithSubstitutions(ConcreteDeclRef declRef,
+                                         const DeclContext *referenceDC,
+                                         SourceLoc referenceLoc) {
+  if (!declRef)
+    return false;
+
+  if (getUnsatisfiedAvailabilityRestriction(declRef.getDecl(), referenceDC,
+                                            referenceLoc))
+    return false;
+
+  return areSubstitutionsAvailable(declRef.getSubstitutions(), referenceDC,
+                                   referenceLoc);
+}
+
 static bool diagnoseParameterizedProtocolAvailability(
     SourceRange ReferenceRange, const DeclContext *ReferenceDC) {
   return TypeChecker::checkAvailability(

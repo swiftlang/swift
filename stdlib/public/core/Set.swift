@@ -235,7 +235,11 @@ extension Set: ExpressibleByArrayLiteral {
 }
 
 @available(SwiftStdlib 6.6, *)
-extension Set: ExpressibleByConsumingArrayLiteral {
+extension Set: ExpressibleByConsumingArrayLiteral { }
+
+// The initializer is emitted into clients and only uses existing APIs, so it
+// is available to array literals in code that deploys to earlier releases.
+extension Set {
   /// Creates a set containing the elements of an array literal, without
   /// creating an intermediate array.
   ///

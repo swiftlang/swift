@@ -1193,6 +1193,20 @@ getConsumingArrayLiteralInitializer(ProtocolConformanceRef conformance,
 /// ExpressibleByConsumingArrayLiteral's requirement.
 bool isConsumingArrayLiteralInitializer(ValueDecl *decl);
 
+/// Whether an array literal at the given location can call the given
+/// initializer for one of the ExpressibleBy*ArrayLiteral protocols, which
+/// requires the initializer, the conformances and types in its substitutions,
+/// and any declarations SILGen uses to call it to be available there.
+bool isArrayLiteralInitializerAvailable(ConcreteDeclRef init,
+                                        const DeclContext *dc, SourceLoc loc);
+
+/// If calling the given array literal initializer requires a declaration that
+/// isn't available at the given location, other than the initializer itself
+/// and its substitutions, returns that declaration.
+const ValueDecl *getUnavailableArrayLiteralSupportDecl(ConcreteDeclRef init,
+                                                       const DeclContext *dc,
+                                                       SourceLoc loc);
+
 /// Determine the error type that is thrown out of the body of the given
 /// do-catch statement.
 ///

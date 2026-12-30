@@ -114,7 +114,12 @@ extension UniqueArray where Element: Copyable {
 }
 
 @available(SwiftStdlib 6.6, *)
-extension UniqueArray: ExpressibleByConsumingArrayLiteral where Element: ~Copyable {
+extension UniqueArray: ExpressibleByConsumingArrayLiteral
+  where Element: ~Copyable { }
+
+// The initializer is emitted into clients and only uses existing APIs, so it
+// is available to array literals in code that deploys to earlier releases.
+extension UniqueArray where Element: ~Copyable {
   @export(implementation)
   public init<E: Error>(
     arrayLiteralCapacity capacity: Int,

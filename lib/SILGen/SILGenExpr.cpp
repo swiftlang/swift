@@ -5914,6 +5914,130 @@ static bool isSpanBasedCollectionInitializer(ConcreteDeclRef declRef) {
   return params->get(0)->getInterfaceType()->isSpan();
 }
 
+/// Form a span over the elements of an array literal that uses
+/// ExpressibleByBorrowingArrayLiteral.
+///
+/// The elements are stored contiguously in a homogeneous tuple, which, unlike
+/// an InlineArray, doesn't require runtime support that earlier releases lack.
+static RValue emitArrayLiteralSpan(SILGenFunction &SGF, CollectionExpr *E,
+                                   CanType elementType) {
+  ASTContext &ctx = SGF.getASTContext();
+  SILLocation loc(E);
+  unsigned count = E->getNumElements();
+
+  // A tuple with a single element is just that element.
+  CanType storageType;
+  if (count == 1) {
+    storageType = elementType;
+  } else {
+    SmallVector<TupleTypeElt, 4> elements(count, TupleTypeElt(elementType));
+    storageType = TupleType::get(elements, ctx)->getCanonicalType();
+  }
+
+  // Span reads the elements at their most general abstraction.
+  auto opaque = AbstractionPattern::getOpaque();
+  auto &storageTL = SGF.getTypeLowering(opaque, storageType);
+  auto &eltTL = SGF.getTypeLowering(opaque, elementType);
+  SILType loweredStorageType = storageTL.getLoweredType();
+
+  // The storage argument: the address of a singly-initialized temporary, or
+  // with opaque values, the storage value itself.
+  SILValue storageArg;
+  if (storageTL.isLoadable() || !SGF.silConv.useLoweredAddresses()) {
+    // Evaluate the elements in order. If one of them throws, the cleanups of
+    // the values evaluated so far destroy them.
+    SmallVector<ManagedValue, 4> elementValues;
+    for (auto *element : E->getElements())
+      elementValues.push_back(SGF.emitRValueAsOrig(element, opaque, eltTL));
+
+    ManagedValue storage;
+    if (count == 1)
+      storage = elementValues.front();
+    else
+      storage = SGF.B.createTuple(loc, loweredStorageType, elementValues);
+
+    if (SGF.silConv.useLoweredAddresses()) {
+      SILValue temp = SGF.emitTemporaryAllocation(loc, loweredStorageType);
+      storage.forwardInto(SGF, loc, temp);
+      SGF.enterDestroyCleanup(temp);
+      storageArg = temp;
+    } else {
+      storageArg = storage.borrow(SGF, loc).getValue();
+    }
+  } else {
+    // Address-only elements are initialized in place.
+    SILValue alloc = SGF.emitTemporaryAllocation(loc, loweredStorageType);
+
+    // Cleanups for any elements that have been initialized so far.
+    SmallVector<CleanupHandle, 8> cleanups;
+
+    for (unsigned index : range(count)) {
+      SILValue destAddr =
+          count == 1 ? alloc : SGF.B.createTupleElementAddr(loc, alloc, index);
+
+      // Create a dormant cleanup for the value in case we exit before all of
+      // the elements have been initialized.
+      CleanupHandle destCleanup = CleanupHandle::invalid();
+      if (!eltTL.isTrivial(&SGF.F)) {
+        destCleanup = SGF.enterDestroyCleanup(destAddr);
+        SGF.Cleanups.setCleanupState(destCleanup, CleanupState::Dormant);
+        cleanups.push_back(destCleanup);
+      }
+
+      TemporaryInitialization init(destAddr, destCleanup);
+      ArgumentSource(E->getElements()[index])
+          .forwardInto(SGF, opaque, &init, eltTL);
+    }
+
+    // Kill the per-element cleanups. The storage takes ownership of them.
+    for (auto destCleanup : cleanups)
+      SGF.Cleanups.setCleanupState(destCleanup, CleanupState::Dead);
+
+    // Move the storage into a singly-initialized temporary.
+    SILValue temp = SGF.emitTemporaryAllocation(loc, loweredStorageType);
+    SGF.B.createCopyAddr(loc, alloc, temp, IsTake, IsInitialization);
+    SGF.enterDestroyCleanup(temp);
+    storageArg = temp;
+  }
+
+  // Call Span.init(_arrayLiteralStorage:count:) directly, rather than passing
+  // the storage as an RValue, which would split a tuple into its elements and
+  // reassemble them in another temporary.
+  auto *spanDecl = ctx.getSpanDecl();
+  DeclName initName(ctx, DeclBaseName::createConstructor(),
+                    {ctx.getIdentifier("_arrayLiteralStorage"),
+                     ctx.getIdentifier("count")});
+  ConstructorDecl *spanInit = nullptr;
+  for (auto *member : spanDecl->lookupDirect(initName)) {
+    if ((spanInit = dyn_cast<ConstructorDecl>(member)))
+      break;
+  }
+  ASSERT(spanInit && "type checking ensures the span initializer exists");
+
+  auto subs = SubstitutionMap::get(
+      spanInit->getGenericSignature(),
+      [&](SubstitutableType *type) -> Type {
+        auto *param = type->castTo<GenericTypeParamType>();
+        return param->getDepth() == 0 ? elementType : storageType;
+      },
+      LookUpConformanceInModule());
+
+  SILDeclRef initRef(spanInit, SILDeclRef::Kind::Allocator);
+  SILValue initFn = SGF.emitGlobalFunctionRef(loc, initRef);
+  CanType spanType = NominalType::get(spanDecl, Type(), {elementType}, ctx)
+                         ->getCanonicalType();
+  auto metatypeType =
+      CanMetatypeType::get(spanType, MetatypeRepresentation::Thin);
+  SILValue metatype =
+      SGF.B.createMetatype(loc, SGF.getLoweredType(metatypeType));
+  SILValue countValue = SGF.B.createIntegerLiteral(
+      loc, SILType::getBuiltinWordType(ctx), count);
+
+  SILValue span = SGF.B.createApply(loc, initFn, subs,
+                                    {storageArg, countValue, metatype});
+  return RValue(SGF, loc, spanType, SGF.emitManagedRValueWithCleanup(span));
+}
+
 RValue RValueEmitter::visitCollectionExpr(CollectionExpr *E, SGFContext C) {
   // Handle 'InlineArray' literals separately.
   if (E->getType()->isInlineArray() || E->getType()->is_InlineArray()) {
@@ -5925,7 +6049,8 @@ RValue RValueEmitter::visitCollectionExpr(CollectionExpr *E, SGFContext C) {
   auto loc = SILLocation(E);
 
   // An array literal that uses ExpressibleByConsumingArrayLiteral calls
-  //   init(arrayLiteralCapacity: <count>, initializingByAppendingWith: <closure>)
+  //   init(arrayLiteralCapacity: <count>,
+  //        initializingByAppendingWith: <closure>)
   // where the closure evaluates the elements in turn, passing each one to its
   // 'append' parameter.
   if (auto *arrayExpr = dyn_cast<ArrayExpr>(E)) {
@@ -5974,23 +6099,7 @@ RValue RValueEmitter::visitCollectionExpr(CollectionExpr *E, SGFContext C) {
 
   RValue array;
   if (isSpanBased) {
-    // For span-based collections, first form an inline array of the elements.
-    Type countType = IntegerType::get(
-        std::to_string(E->getNumElements()), /*isNegative=*/false, ctx);
-    CanType inlineArrayType = InlineArrayType::get(countType, elementType)
-      ->getCanonicalType();
-    RValue inlineArray = emitInlineArrayLiteral(SGF, E, inlineArrayType, SGFContext());
-
-    // Take a span of that inline array.
-    auto nominalType = inlineArrayType->castTo<NominalType>();
-    VarDecl *spanProperty =
-        cast<VarDecl>(
-          nominalType->getDecl()->lookupDirect(ctx.getIdentifier("span"))[0]);
-    array = SGF.emitRValueForStorageLoad(
-        loc, std::move(inlineArray).getScalarValue().borrow(SGF, loc),
-        inlineArrayType, /*isSuper=*/false, spanProperty, PreparedArguments(),
-        inlineArrayType->getContextSubstitutionMap(),
-        AccessSemantics::Ordinary, argumentType, SGFContext());
+    array = emitArrayLiteralSpan(SGF, E, elementType);
   } else {
     // Create an array.
     VarargsInfo varargsInfo =

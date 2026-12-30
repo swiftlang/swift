@@ -51,10 +51,8 @@ extension CxxVector {
   }
 }
 
-@available(SwiftStdlib 6.6, *)
-extension ExpressibleByConsumingArrayLiteral
-  where Self: CxxVector, Self.ArrayLiteralElement == Self.Element
-{
+// Available to array literals in code that deploys to earlier releases.
+extension CxxVector where ArrayLiteralElement == Element {
   /// Creates a C++ vector containing the elements of an array literal,
   /// without creating an intermediate Swift array.
   ///

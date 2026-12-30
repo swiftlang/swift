@@ -589,11 +589,10 @@ extension SetAlgebra where Element == ArrayLiteralElement {
 
 /// The default ExpressibleByConsumingArrayLiteral initializer for SetAlgebra
 /// types that conform to ExpressibleByConsumingArrayLiteral, which inserts
-/// each element of an array literal into an empty set.
-@available(SwiftStdlib 6.6, *)
-extension ExpressibleByConsumingArrayLiteral
-  where Self: SetAlgebra, Self.Element == Self.ArrayLiteralElement
-{
+/// each element of an array literal into an empty set. It is emitted into
+/// clients and only uses existing APIs, so it is available to array literals
+/// in code that deploys to earlier releases.
+extension SetAlgebra where Element == ArrayLiteralElement {
   /// Creates a new set formed from an array literal without creating an
   /// intermediate array.
   ///

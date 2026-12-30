@@ -68,10 +68,8 @@ extension CxxSet {
   }
 }
 
-@available(SwiftStdlib 6.6, *)
-extension ExpressibleByConsumingArrayLiteral
-  where Self: CxxSet, Self.ArrayLiteralElement == Self.Element
-{
+// Available to array literals in code that deploys to earlier releases.
+extension CxxSet where ArrayLiteralElement == Element {
   /// Creates a C++ set containing the elements of an array literal, without
   /// creating an intermediate Swift array.
   ///

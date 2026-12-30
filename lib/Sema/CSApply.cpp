@@ -19,6 +19,7 @@
 #include "CodeSynthesis.h"
 #include "MiscDiagnostics.h"
 #include "OpenedExistentials.h"
+#include "TypeCheckAvailability.h"
 #include "TypeCheckConcurrency.h"
 #include "TypeCheckEmbedded.h"
 #include "TypeCheckMacros.h"
@@ -3976,42 +3977,45 @@ namespace {
         } else {
           std::optional<ConcreteDeclRef> foundWitness;
 
-          // If the array literal is in code that deploys prior to the
-          // introduction of the consuming and borrowing array literal
-          // protocols, first try the original ExpressibleByArrayLiteral.
-          auto availability = AvailabilityContext::forLocation(
-              expr->getLoc(), dc)
-            .getPlatformRange();
-          bool hasNewLiteralProtocols = availability.isContainedIn(
-              ctx.getCollectionLiteralsWithOwnershipAvailability());
-          if (!hasNewLiteralProtocols) {
-            foundWitness = getArrayInitializerWitness(
-                expr->getLoc(), arrayTy,
-                KnownProtocolKind::ExpressibleByArrayLiteral);
-          }
-
           // Consuming is the more general approach; look for that conformance
-          // first. If any element turns out to be 'async', the effects checker
-          // falls back to another initializer.
-          if (!foundWitness) {
-            foundWitness = getArrayInitializerWitness(
-                expr->getLoc(), arrayTy,
-                KnownProtocolKind::ExpressibleByConsumingArrayLiteral);
+          // first, then borrowing.
+          std::optional<ConcreteDeclRef> unavailableWitness;
+          for (auto kind :
+               {KnownProtocolKind::ExpressibleByConsumingArrayLiteral,
+                KnownProtocolKind::ExpressibleByBorrowingArrayLiteral}) {
+            foundWitness =
+                getArrayInitializerWitness(expr->getLoc(), arrayTy, kind);
+            if (foundWitness &&
+                !TypeChecker::isArrayLiteralInitializerAvailable(
+                    *foundWitness, dc, expr->getLoc())) {
+              if (!unavailableWitness)
+                unavailableWitness = foundWitness;
+              foundWitness = std::nullopt;
+            }
+            if (foundWitness)
+              break;
           }
 
-          // If not consuming, try borrowing.
+          // Otherwise, fall back to the original ExpressibleByArrayLiteral.
           if (!foundWitness) {
-            foundWitness = getArrayInitializerWitness(
-                expr->getLoc(), arrayTy,
-                KnownProtocolKind::ExpressibleByBorrowingArrayLiteral);
-          }
-
-          // Otherwise, fall back to the original ExpressibleByArrayLiteral, if
-          // we haven't tried it already.
-          if (!foundWitness && hasNewLiteralProtocols) {
             foundWitness = getArrayInitializerWitness(
                 expr->getLoc(), arrayTy,
                 KnownProtocolKind::ExpressibleByArrayLiteral);
+          }
+
+          // If the only initializer isn't available here, use it anyway, so
+          // that availability checking diagnoses it. Availability checking
+          // only sees the initializer itself, so diagnose any declaration
+          // that SILGen needs to call it here.
+          if (!foundWitness && unavailableWitness) {
+            foundWitness = unavailableWitness;
+            if (auto *supportDecl =
+                    TypeChecker::getUnavailableArrayLiteralSupportDecl(
+                        *unavailableWitness, dc, expr->getLoc())) {
+              diagnoseDeclAvailability(
+                  supportDecl, expr->getSourceRange(), /*call=*/nullptr,
+                  ExportContext::forFunctionBody(dc, expr->getLoc()));
+            }
           }
 
           // A type might not conform to any of these protocols; complain.
@@ -10387,6 +10391,45 @@ TypeChecker::getConsumingArrayLiteralInitializer(
       });
 
   return getGenericWitnessDeclRef(conformance, requirement, requirementSubs);
+}
+
+const ValueDecl *TypeChecker::getUnavailableArrayLiteralSupportDecl(
+    ConcreteDeclRef init, const DeclContext *dc, SourceLoc loc) {
+  // The borrowing initializer takes a span of the elements, which SILGen
+  // forms with Span.init(_arrayLiteralStorage:count:).
+  auto *ctor = dyn_cast_or_null<ConstructorDecl>(init.getDecl());
+  if (!ctor || isConsumingArrayLiteralInitializer(ctor))
+    return nullptr;
+
+  auto params = ctor->getParameters();
+  if (params->size() != 1 || !params->get(0)->getInterfaceType()->isSpan())
+    return nullptr;
+
+  auto &ctx = ctor->getASTContext();
+  auto *spanDecl = ctx.getSpanDecl();
+  if (!spanDecl)
+    return nullptr;
+
+  DeclName initName(ctx, DeclBaseName::createConstructor(),
+                    {ctx.getIdentifier("_arrayLiteralStorage"),
+                     ctx.getIdentifier("count")});
+  for (auto *member : spanDecl->lookupDirect(initName)) {
+    if (!isa<ConstructorDecl>(member))
+      continue;
+    if (getUnsatisfiedAvailabilityRestriction(member, dc, loc))
+      return member;
+    return nullptr;
+  }
+
+  // Without the initializer, the standard library is too old to support
+  // borrowing array literals.
+  return spanDecl;
+}
+
+bool TypeChecker::isArrayLiteralInitializerAvailable(
+    ConcreteDeclRef init, const DeclContext *dc, SourceLoc loc) {
+  return isAvailableWithSubstitutions(init, dc, loc) &&
+         !getUnavailableArrayLiteralSupportDecl(init, dc, loc);
 }
 
 bool TypeChecker::isConsumingArrayLiteralInitializer(ValueDecl *decl) {

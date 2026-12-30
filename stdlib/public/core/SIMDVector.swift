@@ -278,11 +278,10 @@ extension SIMD {
 }
 
 /// The ExpressibleByConsumingArrayLiteral initializer for SIMD vector types,
-/// which conform to ExpressibleByConsumingArrayLiteral individually.
-@available(SwiftStdlib 6.6, *)
-extension ExpressibleByConsumingArrayLiteral
-  where Self: SIMD, Self.ArrayLiteralElement == Self.Scalar
-{
+/// which conform to ExpressibleByConsumingArrayLiteral individually. It is
+/// emitted into clients and only uses existing APIs, so it is available to
+/// array literals in code that deploys to earlier releases.
+extension SIMD where ArrayLiteralElement == Scalar {
   /// Creates a vector from the elements of an array literal, without creating
   /// an intermediate array.
   ///
