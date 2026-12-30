@@ -1,5 +1,5 @@
-// {"kind":"emit-silgen","original":"e801673d","signature":"swift::Lowering::SILGenFunction::emitApplyOfLibraryIntrinsic(swift::SILLocation, swift::SILDeclRef, swift::SubstitutionMap, llvm::ArrayRef<swift::Lowering::ManagedValue>, swift::Lowering::SGFContext)","signatureNext":"PatternMatchEmission::emitSpecializedDispatch"}
-// RUN: not --crash %target-swift-frontend -emit-silgen %s
+// {"kind":"emit-silgen","original":"e801673d","signature":"swift::Lowering::SILGenFunction::emitApplyOfLibraryIntrinsic(swift::SILLocation, swift::SILDeclRef, swift::SubstitutionMap, llvm::ArrayRef<swift::Lowering::ManagedValue>, swift::Lowering::SGFContext)","signatureNext":"emitDiagnoseOfUnexpectedEnumCase"}
+// RUN: not --crash %target-swift-frontend -emit-silgen -o /dev/null %s
 struct a<b> {
 }
 enum c<d>: ~Escapable {

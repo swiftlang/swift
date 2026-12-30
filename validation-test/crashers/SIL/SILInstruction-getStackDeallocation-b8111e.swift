@@ -1,5 +1,5 @@
-// {"kind":"emit-sil","signature":"swift::SILInstruction::getStackDeallocation() const","signatureAssert":"Assertion failed: (Val && \"isa<> used on a null pointer\"), function doit","signatureNext":"StackNesting::fixNesting"}
-// RUN: not --crash %target-swift-frontend -emit-sil %s
+// {"kind":"emit-sil","signature":"swift::SILInstruction::getStackDeallocation() const","signatureAssert":"Assertion failed: (isa_and_nonnull<BeginApplyInst>( alloc->getDefiningInstructionOrTerminator()) || isa_and_nonnull<TryBeginApplyInst>( alloc->getDefiningInstructionOrTerminator())), function getStackDeallocation","signatureNext":"StackNesting::fixNesting"}
+// RUN: not --crash %target-swift-frontend -emit-sil -o /dev/null %s
 var p: Any {
   _read {
   }
