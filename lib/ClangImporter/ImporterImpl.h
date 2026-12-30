@@ -2083,6 +2083,12 @@ public:
       bool isUnchecked = false,
       bool isSuppressed = false);
 
+  /// Conform an imported type to ExpressibleByConsumingArrayLiteral or
+  /// ExpressibleByConsumingDictionaryLiteral, if the standard library
+  /// provides the protocol.
+  void addConsumingLiteralConformance(NominalTypeDecl *nominal,
+                                      KnownProtocolKind protocolKind);
+
   static void makeComputed(AbstractStorageDecl *storage, AccessorDecl *getter,
                            AccessorDecl *setter);
 

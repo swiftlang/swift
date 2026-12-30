@@ -1,19 +1,19 @@
 // RUN: %target-run-simple-swift(-I %S/Inputs -cxx-interoperability-mode=default -enable-experimental-feature CollectionLiteralsWithOwnership -parse-as-library) | %FileCheck %s
 // RUN: %target-swift-frontend -dump-ast -I %S/Inputs -cxx-interoperability-mode=default -enable-experimental-feature CollectionLiteralsWithOwnership -parse-as-library %s > %t.ast
-// RUN: %if VENDOR=apple %{ %FileCheck %s --check-prefix=OLD-TARGET < %t.ast %} %else %{ %FileCheck %s --check-prefix=AST < %t.ast %}
+// RUN: %FileCheck %s --check-prefix=AST < %t.ast
 
 // REQUIRES: executable_test
 // REQUIRES: swift_feature_CollectionLiteralsWithOwnership
 // UNSUPPORTED: use_os_stdlib
 // UNSUPPORTED: back_deployment_runtime
 
-// When the deployment target includes the Swift 6.6 standard library,
-// dictionary literals of C++ maps use the CxxDictionary
+// Dictionary literals of C++ maps use the CxxDictionary
 // ExpressibleByConsumingDictionaryLiteral initializer, which adds each
 // key-value pair to the C++ container directly instead of building an
-// intermediate Swift array. Otherwise, they use
-// ExpressibleByDictionaryLiteral. On Apple platforms, no deployment target
-// includes the Swift 6.6 standard library yet.
+// intermediate Swift array. The synthesized conformance is only available
+// where the protocol is, but the initializer is available everywhere, so
+// dictionary literals use it even with a deployment target that predates the
+// protocol.
 
 import StdMap
 import CxxStdlib
@@ -21,8 +21,6 @@ import Cxx
 
 // AST-LABEL: func_decl{{.*}}"mapLiterals()"
 // AST: dictionary_expr{{.*}}initializer="Cxx.(file).CxxDictionary extension.init(dictionaryLiteralCapacity:initializingByAppendingWith:)
-// OLD-TARGET-LABEL: func_decl{{.*}}"mapLiterals()"
-// OLD-TARGET: dictionary_expr{{.*}}initializer="Cxx.(file).CxxDictionary extension.init(dictionaryLiteral:)
 @available(SwiftStdlib 6.6, *)
 func mapLiterals() {
   let m: Map = [3: 30, 1: 10, 2: 20]

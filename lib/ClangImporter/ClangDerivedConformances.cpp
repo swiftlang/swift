@@ -14,7 +14,6 @@
 #include "ClangSynthesizedDecls.h"
 #include "ImporterImpl.h"
 #include "SwiftLookupTable.h"
-#include "swift/AST/AvailabilityRange.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/Identifier.h"
 #include "swift/AST/KnownProtocols.h"
@@ -1343,33 +1342,12 @@ findInsertMethod(clang::Sema &clangSema, clang::ASTContext &clangCtx,
   return nullptr;
 }
 
-/// Conform an imported C++ container to ExpressibleByConsumingArrayLiteral or
-/// ExpressibleByConsumingDictionaryLiteral, using the initializer that the Cxx
-/// module provides for CxxVector, CxxSet, and CxxDictionary types. The
-/// protocol is part of the Swift 6.6 standard library, and a synthesized
-/// conformance can't carry availability, so only conform when the deployment
-/// target always provides the protocol. Otherwise, literals of the container
-/// use ExpressibleByArrayLiteral or ExpressibleByDictionaryLiteral.
-static void
-conformToConsumingLiteralIfAvailable(ClangImporter::Implementation &impl,
-                                     NominalTypeDecl *decl,
-                                     KnownProtocolKind protocolKind) {
-  ASTContext &ctx = decl->getASTContext();
-  if (!ctx.getProtocol(protocolKind))
+void ClangImporter::Implementation::addConsumingLiteralConformance(
+    NominalTypeDecl *nominal, KnownProtocolKind protocolKind) {
+  if (!SwiftContext.getProtocol(protocolKind))
     return;
 
-  if (!AvailabilityRange::forDeploymentTarget(ctx).isContainedIn(
-          ctx.getCollectionLiteralsWithOwnershipAvailability()))
-    return;
-
-  impl.addSynthesizedProtocolAttrs(decl, {protocolKind});
-}
-
-static void
-conformToConsumingArrayLiteralIfAvailable(ClangImporter::Implementation &impl,
-                                          NominalTypeDecl *decl) {
-  conformToConsumingLiteralIfAvailable(
-      impl, decl, KnownProtocolKind::ExpressibleByConsumingArrayLiteral);
+  addSynthesizedProtocolAttrs(nominal, {protocolKind});
 }
 
 static void conformToCxxSet(ClangImporter::Implementation &impl,
@@ -1442,7 +1420,8 @@ static void conformToCxxSet(ClangImporter::Implementation &impl,
   impl.addSynthesizedProtocolAttrs(decl, {KnownProtocolKind::CxxSet});
   if (isUniqueSet)
     impl.addSynthesizedProtocolAttrs(decl, {KnownProtocolKind::CxxUniqueSet});
-  conformToConsumingArrayLiteralIfAvailable(impl, decl);
+  impl.addConsumingLiteralConformance(
+      decl, KnownProtocolKind::ExpressibleByConsumingArrayLiteral);
 }
 
 static void conformToCxxPair(ClangImporter::Implementation &impl,
@@ -1533,8 +1512,8 @@ static void conformToCxxDictionary(ClangImporter::Implementation &impl,
   impl.addSynthesizedTypealias(decl, ctx.getIdentifier("InsertionResult"),
                                Insert->getResultInterfaceType());
   impl.addSynthesizedProtocolAttrs(decl, {KnownProtocolKind::CxxDictionary});
-  conformToConsumingLiteralIfAvailable(
-      impl, decl, KnownProtocolKind::ExpressibleByConsumingDictionaryLiteral);
+  impl.addConsumingLiteralConformance(
+      decl, KnownProtocolKind::ExpressibleByConsumingDictionaryLiteral);
 
   // Prevent subscript (returning non-optional) from being synthesized.
   // CxxDictionary adds another subscript that returns an optional value,
@@ -1584,7 +1563,8 @@ static void conformToCxxVector(ClangImporter::Implementation &impl,
   impl.addSynthesizedTypealias(decl, ctx.getIdentifier("RawIterator"),
                                RawIterator->getUnderlyingType());
   impl.addSynthesizedProtocolAttrs(decl, {KnownProtocolKind::CxxVector});
-  conformToConsumingArrayLiteralIfAvailable(impl, decl);
+  impl.addConsumingLiteralConformance(
+      decl, KnownProtocolKind::ExpressibleByConsumingArrayLiteral);
 }
 
 static void conformToCxxSpan(ClangImporter::Implementation &impl,
