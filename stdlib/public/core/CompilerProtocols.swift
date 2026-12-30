@@ -723,7 +723,7 @@ public protocol ExpressibleByConsumingArrayLiteral: ExpressibleByAnyArrayLiteral
 ///   - `ExpressibleByBorrowingArrayLiteral`: useful for initializing
 ///   non-escapable types that temporarily borrow the array literal, such as
 ///   `Span`.
-public protocol ExpressibleByArrayLiteral: ExpressibleByAnyArrayLiteral {
+public protocol ExpressibleByArrayLiteral: ExpressibleByAnyArrayLiteral, ~Copyable {
   /// The type of the elements of an array literal.
   @_nonoverride associatedtype ArrayLiteralElement: Copyable
 
@@ -732,7 +732,8 @@ public protocol ExpressibleByArrayLiteral: ExpressibleByAnyArrayLiteral {
 }
 
 @available(SwiftStdlib 6.6, *)
-extension ExpressibleByArrayLiteral: @reparented ExpressibleByAnyArrayLiteral { }
+extension ExpressibleByArrayLiteral: @reparented ExpressibleByAnyArrayLiteral
+  where Self: ~Copyable { }
 
 /// A type that can be initialized using a dictionary literal.
 ///

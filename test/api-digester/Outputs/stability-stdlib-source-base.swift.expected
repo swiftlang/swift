@@ -318,7 +318,8 @@ Func Hasher.combine(_:) has parameter 0 changing from Default to Shared
 
 // Introduction of ExpressibleByAnyArrayLiteral isn't a source break.
 Protocol ExpressibleByArrayLiteral has added inherited protocol ExpressibleByAnyArrayLiteral
-Protocol ExpressibleByArrayLiteral has generic signature change from to <Self : Swift.ExpressibleByAnyArrayLiteral>
+Constructor ExpressibleByArrayLiteral.init(arrayLiteral:) has generic signature change from <Self where Self : Swift.ExpressibleByArrayLiteral> to <Self where Self : Swift.ExpressibleByArrayLiteral, Self : ~Copyable>
+Protocol ExpressibleByArrayLiteral has generic signature change from to <Self : Swift.ExpressibleByAnyArrayLiteral, Self : ~Copyable>
 Protocol OptionSet has added inherited protocol ExpressibleByAnyArrayLiteral
 Protocol SIMD has added inherited protocol ExpressibleByAnyArrayLiteral
 Protocol SetAlgebra has added inherited protocol ExpressibleByAnyArrayLiteral
