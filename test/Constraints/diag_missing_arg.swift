@@ -203,3 +203,19 @@ do {
     compute() // expected-error {{missing argument for parameter #2 in call}}
   }
 }
+
+// https://github.com/swiftlang/swift/issues/95431
+do {
+  func f<T>(_ x: T, c: (T) -> T) {}
+
+  f(0) {} // expected-error {{cannot convert value of type 'Int' to expected argument type '()'}}
+  f("abc", c: {}) // expected-error {{cannot convert value of type 'String' to expected argument type '()'}}
+  f(0) { () in } // expected-error {{cannot convert value of type 'Int' to expected argument type '()'}}
+
+  f(0) { 42 } // expected-error {{contextual type for closure argument list expects 1 argument, which cannot be implicitly ignored}} {{9-9= _ in}}
+  f(0) { _ in } // expected-error {{cannot convert value of type '()' to closure result type 'Int'}}
+
+  f(0) { $0 }
+  f(()) {}
+  f(()) { () in }
+}

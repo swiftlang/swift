@@ -16426,6 +16426,17 @@ ConstraintSystem::SolutionKind ConstraintSystem::simplifyFixConstraint(
     auto impact = FixImpact::Mismatch;
 
     auto locator = fix->getLocator();
+    // An empty closure infers Void. For f<T>(_: T, _: (T) -> T),
+    // prefer diagnosing the argument in f(0) {} over fixing both the
+    // closure parameter and its result.
+    if (locator->isLastElement<LocatorPathElt::ClosureResult>()) {
+      auto *closure = getAsExpr<ClosureExpr>(locator->getAnchor());
+      if (closure && closure->hasEmptyBody() &&
+          !closure->hasExplicitResultType() &&
+          getClosureType(closure)->getNumParams() == 0)
+        impact = FixImpact::TypeMismatch;
+    }
+
     if (auto branchElt =
             locator->getLastElementAs<LocatorPathElt::TernaryBranch>()) {
       // If this is `else` branch of a ternary operator, let's
