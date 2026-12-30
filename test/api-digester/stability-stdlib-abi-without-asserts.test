@@ -81,6 +81,9 @@ Protocol Error has generic signature change from to <Self : Swift.Sendable>
 Protocol ExpressibleByArrayLiteral has added inherited protocol ExpressibleByAnyArrayLiteral
 Constructor ExpressibleByArrayLiteral.init(arrayLiteral:) has generic signature change from <Self where Self : Swift.ExpressibleByArrayLiteral> to <Self where Self : Swift.ExpressibleByArrayLiteral, Self : ~Copyable>
 Protocol ExpressibleByArrayLiteral has generic signature change from to <Self : Swift.ExpressibleByAnyArrayLiteral, Self : ~Copyable>
+Protocol ExpressibleByDictionaryLiteral has added inherited protocol ExpressibleByAnyDictionaryLiteral
+Constructor ExpressibleByDictionaryLiteral.init(dictionaryLiteral:) has generic signature change from <Self where Self : Swift.ExpressibleByDictionaryLiteral> to <Self where Self : Swift.ExpressibleByDictionaryLiteral, Self : ~Copyable>
+Protocol ExpressibleByDictionaryLiteral has generic signature change from to <Self : Swift.ExpressibleByAnyDictionaryLiteral, Self : ~Copyable>
 
 Constructor _SmallString.init(taggedCocoa:) has mangled name changing from 'Swift._SmallString.init(taggedCocoa: Swift.AnyObject) -> Swift._SmallString' to 'Swift._SmallString.init(taggedCocoa: Swift.AnyObject) -> Swift.Optional<Swift._SmallString>'
 Constructor _SmallString.init(taggedCocoa:) has return type change from Swift._SmallString to Swift._SmallString?

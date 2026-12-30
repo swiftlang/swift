@@ -2198,8 +2198,7 @@ bool swift::isValidDynamicCallableMethod(FuncDecl *decl,
   // conforms to `ExpressibleByStringLiteral`.
   auto stringLitProtocol =
     ctx.getProtocol(KnownProtocolKind::ExpressibleByStringLiteral);
-  auto dictLitProto =
-    ctx.getProtocol(KnownProtocolKind::ExpressibleByDictionaryLiteral);
+  auto dictLitProto = TypeChecker::getDictionaryLiteralProtocol(ctx);
   auto dictConf = checkConformance(argType, dictLitProto);
   if (dictConf.isInvalid())
     return false;

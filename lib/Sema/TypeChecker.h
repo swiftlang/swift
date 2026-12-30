@@ -1067,6 +1067,12 @@ KnownProtocolKind getArrayLiteralProtocolKind(ASTContext &ctx);
 /// Retrieve the protocol for array literals.
 ProtocolDecl *getArrayLiteralProtocol(ASTContext &ctx);
 
+/// Retrieve the known protocol kind for dictionary literals.
+KnownProtocolKind getDictionaryLiteralProtocolKind(ASTContext &ctx);
+
+/// Retrieve the protocol for dictionary literals.
+ProtocolDecl *getDictionaryLiteralProtocol(ASTContext &ctx);
+
 DeclName getObjectLiteralConstructorName(ASTContext &ctx,
                                          ObjectLiteralExpr *expr);
 
@@ -1183,29 +1189,34 @@ void checkEnumElementEffects(EnumElementDecl *D, Expr *expr);
 std::optional<Type> canThrow(ASTContext &ctx, Expr *expr);
 
 /// Form a reference to the witness for the initializer of
-/// ExpressibleByConsumingArrayLiteral for the given conformance, where
+/// ExpressibleByConsumingArrayLiteral or
+/// ExpressibleByConsumingDictionaryLiteral for the given conformance, where
 /// \p thrownError is the error type thrown by the elements of the literal.
 ConcreteDeclRef
-getConsumingArrayLiteralInitializer(ProtocolConformanceRef conformance,
-                                    Type thrownError);
+getConsumingCollectionLiteralInitializer(ProtocolConformanceRef conformance,
+                                         Type thrownError);
 
-/// Whether the given declaration is an initializer that satisfies
-/// ExpressibleByConsumingArrayLiteral's requirement.
-bool isConsumingArrayLiteralInitializer(ValueDecl *decl);
+/// Whether the given declaration is an initializer that satisfies the
+/// requirement of ExpressibleByConsumingArrayLiteral or
+/// ExpressibleByConsumingDictionaryLiteral.
+bool isConsumingCollectionLiteralInitializer(ValueDecl *decl);
 
-/// Whether an array literal at the given location can call the given
-/// initializer for one of the ExpressibleBy*ArrayLiteral protocols, which
-/// requires the initializer, the conformances and types in its substitutions,
-/// and any declarations SILGen uses to call it to be available there.
-bool isArrayLiteralInitializerAvailable(ConcreteDeclRef init,
-                                        const DeclContext *dc, SourceLoc loc);
+/// Whether a collection literal at the given location can call the given
+/// initializer for one of the ExpressibleBy*ArrayLiteral or
+/// ExpressibleBy*DictionaryLiteral protocols, which requires the initializer,
+/// the conformances and types in its substitutions, and any declarations
+/// SILGen uses to call it to be available there.
+bool isCollectionLiteralInitializerAvailable(ConcreteDeclRef init,
+                                             const DeclContext *dc,
+                                             SourceLoc loc);
 
-/// If calling the given array literal initializer requires a declaration that
-/// isn't available at the given location, other than the initializer itself
-/// and its substitutions, returns that declaration.
-const ValueDecl *getUnavailableArrayLiteralSupportDecl(ConcreteDeclRef init,
-                                                       const DeclContext *dc,
-                                                       SourceLoc loc);
+/// If calling the given collection literal initializer requires a
+/// declaration that isn't available at the given location, other than the
+/// initializer itself and its substitutions, returns that declaration.
+const ValueDecl *
+getUnavailableCollectionLiteralSupportDecl(ConcreteDeclRef init,
+                                           const DeclContext *dc,
+                                           SourceLoc loc);
 
 /// Determine the error type that is thrown out of the body of the given
 /// do-catch statement.

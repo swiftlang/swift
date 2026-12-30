@@ -2,10 +2,10 @@
 
 // REQUIRES: swift_feature_CollectionLiteralsWithOwnership
 
-// A standard library that predates the ownership-aware array literal
-// protocols, such as one from an older SDK, only declares
-// ExpressibleByArrayLiteral. Array literals use it even when the feature is
-// enabled.
+// A standard library that predates the ownership-aware array and dictionary
+// literal protocols, such as one from an older SDK, only declares
+// ExpressibleByArrayLiteral and ExpressibleByDictionaryLiteral. Array and
+// dictionary literals use them even when the feature is enabled.
 
 public struct Array<Element> { }
 
@@ -26,4 +26,22 @@ func make(_ x: Int64) -> Bag {
 
 func makeEmpty() -> Bag {
   return []
+}
+
+public protocol ExpressibleByDictionaryLiteral {
+  associatedtype Key
+  associatedtype Value
+  init(dictionaryLiteral elements: (Key, Value)...)
+}
+
+public struct Table: ExpressibleByDictionaryLiteral {
+  public init(dictionaryLiteral elements: (Int64, Int64)...) { }
+}
+
+func makeTable(_ x: Int64) -> Table {
+  return [x: x]
+}
+
+func makeEmptyTable() -> Table {
+  return [:]
 }

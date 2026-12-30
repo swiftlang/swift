@@ -323,3 +323,8 @@ Protocol ExpressibleByArrayLiteral has generic signature change from to <Self : 
 Protocol OptionSet has added inherited protocol ExpressibleByAnyArrayLiteral
 Protocol SIMD has added inherited protocol ExpressibleByAnyArrayLiteral
 Protocol SetAlgebra has added inherited protocol ExpressibleByAnyArrayLiteral
+
+// Introduction of ExpressibleByAnyDictionaryLiteral isn't a source break.
+Protocol ExpressibleByDictionaryLiteral has added inherited protocol ExpressibleByAnyDictionaryLiteral
+Constructor ExpressibleByDictionaryLiteral.init(dictionaryLiteral:) has generic signature change from <Self where Self : Swift.ExpressibleByDictionaryLiteral> to <Self where Self : Swift.ExpressibleByDictionaryLiteral, Self : ~Copyable>
+Protocol ExpressibleByDictionaryLiteral has generic signature change from to <Self : Swift.ExpressibleByAnyDictionaryLiteral, Self : ~Copyable>

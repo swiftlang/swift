@@ -884,6 +884,43 @@ extension Dictionary: ExpressibleByDictionaryLiteral {
   }
 }
 
+@available(SwiftStdlib 6.6, *)
+extension Dictionary: ExpressibleByConsumingDictionaryLiteral { }
+
+// The initializer is emitted into clients and only uses existing APIs, so it
+// is available to dictionary literals in code that deploys to earlier
+// releases.
+extension Dictionary {
+  /// Creates a dictionary containing the key-value pairs of a dictionary
+  /// literal, without creating an intermediate array.
+  ///
+  /// Do not call this initializer directly. It is used by the compiler when
+  /// you use a dictionary literal.
+  ///
+  /// - Parameters:
+  ///   - capacity: The number of key-value pairs in the dictionary literal.
+  ///     The new dictionary reserves space for this many key-value pairs.
+  ///   - initializer: A function that passes the keys and values of the
+  ///     dictionary literal, in order, to the provided `append` function.
+  ///     Each key must be unique.
+  @export(implementation)
+  @_semantics("optimize.sil.specialize.generic.size.never")
+  public init<E: Error>(
+    dictionaryLiteralCapacity capacity: Int,
+    initializingByAppendingWith initializer: @once (
+      _ append: (consuming Key, consuming Value) -> Void
+    ) throws(E) -> Void
+  ) throws(E) {
+    let native = _NativeDictionary<Key, Value>(capacity: capacity)
+    try initializer { key, value in
+      let (bucket, found) = native.find(key)
+      _precondition(!found, "Dictionary literal contains duplicate keys")
+      native._insert(at: bucket, key: key, value: value)
+    }
+    self.init(_native: native)
+  }
+}
+
 extension Dictionary {
   /// Accesses the value with the given key, falling back to the given default
   /// value if the key isn't found.

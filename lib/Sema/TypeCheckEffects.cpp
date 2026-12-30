@@ -745,10 +745,9 @@ public:
 
       // With the consuming initializer, the elements are evaluated by the
       // closure passed to it, but the errors they throw propagate out of the
-      // array literal. Check them as part of the enclosing context.
-      auto *arrayExpr = dyn_cast<ArrayExpr>(CE);
-      if (recurse && arrayExpr && arrayExpr->getAppendingClosure()) {
-        for (auto *element : arrayExpr->getElements())
+      // collection literal. Check them as part of the enclosing context.
+      if (recurse && CE->getAppendingClosure()) {
+        for (auto *element : CE->getElements())
           element->walk(asImpl());
         recurse = ShouldNotRecurse;
       }
@@ -4475,17 +4474,18 @@ private:
     return ShouldRecurse;
   }
 
-  /// The consuming array literal initializer is generic over its thrown
-  /// error type, which is the error type thrown by the elements of the array
+  /// The consuming collection literal initializers are generic over their
+  /// thrown error type, which is the error type thrown by the elements of the
   /// literal. Type checking provisionally uses 'Never'; replace it with the
   /// error type the elements actually throw.
   ///
   /// The elements are evaluated in a synchronous closure passed to the
   /// consuming initializer, so they can't be 'async'. If any is, fall back to
-  /// another array literal initializer, or diagnose if there is none.
-  void finalizeConsumingArrayLiteral(ArrayExpr *E) {
+  /// another collection literal initializer, or diagnose if there is none.
+  void finalizeConsumingCollectionLiteral(CollectionExpr *E) {
     auto init = E->getInitializer();
-    if (!init || !TypeChecker::isConsumingArrayLiteralInitializer(init.getDecl()))
+    if (!init ||
+        !TypeChecker::isConsumingCollectionLiteralInitializer(init.getDecl()))
       return;
 
     Expr *asyncElement = nullptr;
@@ -4498,7 +4498,7 @@ private:
     }
 
     if (asyncElement) {
-      fallBackFromConsumingArrayLiteral(E, asyncElement);
+      fallBackFromConsumingCollectionLiteral(E, asyncElement);
       return;
     }
 
@@ -4509,8 +4509,10 @@ private:
                                               /*simplifyType=*/nullptr);
     }
 
-    auto *proto =
-        Ctx.getProtocol(KnownProtocolKind::ExpressibleByConsumingArrayLiteral);
+    auto *proto = Ctx.getProtocol(
+        isa<DictionaryExpr>(E)
+            ? KnownProtocolKind::ExpressibleByConsumingDictionaryLiteral
+            : KnownProtocolKind::ExpressibleByConsumingArrayLiteral);
     if (!proto)
       return;
 
@@ -4519,8 +4521,8 @@ private:
       return;
 
     auto newInit =
-        TypeChecker::getConsumingArrayLiteralInitializer(conformance,
-                                                         thrownError);
+        TypeChecker::getConsumingCollectionLiteralInitializer(conformance,
+                                                              thrownError);
     if (!newInit)
       return;
 
@@ -4530,19 +4532,20 @@ private:
       closure->setType(E->getAppendingClosureType());
   }
 
-  /// Closures that appear directly within the elements of an array literal
-  /// that uses the consuming initializer have the appending closure as their
-  /// parent, and are numbered among its closures. Moving them to the parent
-  /// context requires that none of them has been assigned a discriminator yet,
-  /// which could collide with the discriminator of a closure there.
-  static void assertNoElementClosureDiscriminators(ArrayExpr *E) {
+  /// Closures that appear directly within the elements of a collection
+  /// literal that uses the consuming initializer have the appending closure as
+  /// their parent, and are numbered among its closures. Moving them to the
+  /// parent context requires that none of them has been assigned a
+  /// discriminator yet, which could collide with the discriminator of a
+  /// closure there.
+  static void assertNoElementClosureDiscriminators(CollectionExpr *E) {
     class Checker : public ASTWalker {
     public:
       PreWalkResult<Expr *> walkToExprPre(Expr *expr) override {
         if (auto *closure = dyn_cast<AbstractClosureExpr>(expr)) {
           ASSERT(closure->getRawDiscriminator() ==
                      AbstractClosureExpr::InvalidDiscriminator &&
-                 "closure in an array literal element was assigned a "
+                 "closure in a collection literal element was assigned a "
                  "discriminator before moving out of the appending closure");
           // Closures within this one keep it as their parent.
           return Action::SkipNode(expr);
@@ -4555,16 +4558,30 @@ private:
       element->walk(Checker());
   }
 
-  /// Switch an array literal with an 'async' element from the consuming
-  /// initializer to the borrowing initializer or ExpressibleByArrayLiteral,
+  /// Switch a collection literal with an 'async' element from the consuming
+  /// initializer to the borrowing array literal initializer or the original
+  /// ExpressibleByArrayLiteral or ExpressibleByDictionaryLiteral initializer,
   /// which evaluate the elements before the initializer is called.
-  void fallBackFromConsumingArrayLiteral(ArrayExpr *E, Expr *asyncElement) {
-    std::pair<KnownProtocolKind, Identifier> fallbacks[] = {
+  void fallBackFromConsumingCollectionLiteral(CollectionExpr *E,
+                                              Expr *asyncElement) {
+    bool isDictionary = isa<DictionaryExpr>(E);
+    std::pair<KnownProtocolKind, DeclName> arrayFallbacks[] = {
       {KnownProtocolKind::ExpressibleByBorrowingArrayLiteral,
-       Ctx.Id_arrayLiteralElements},
-      {KnownProtocolKind::ExpressibleByArrayLiteral, Ctx.Id_arrayLiteral},
+       DeclName(Ctx, DeclBaseName::createConstructor(),
+                {Ctx.Id_arrayLiteralElements})},
+      {KnownProtocolKind::ExpressibleByArrayLiteral,
+       DeclName(Ctx, DeclBaseName::createConstructor(),
+                {Ctx.Id_arrayLiteral})},
     };
-    for (auto [kind, label] : fallbacks) {
+    std::pair<KnownProtocolKind, DeclName> dictionaryFallbacks[] = {
+      {KnownProtocolKind::ExpressibleByDictionaryLiteral,
+       DeclName(Ctx, DeclBaseName::createConstructor(),
+                {Ctx.Id_dictionaryLiteral})},
+    };
+    ArrayRef<std::pair<KnownProtocolKind, DeclName>> fallbacks =
+        isDictionary ? ArrayRef(dictionaryFallbacks)
+                     : ArrayRef(arrayFallbacks);
+    for (auto [kind, name] : fallbacks) {
       auto *proto = Ctx.getProtocol(kind);
       if (!proto)
         continue;
@@ -4573,17 +4590,15 @@ private:
       if (conformance.isInvalid())
         continue;
 
-      DeclName name(Ctx, DeclBaseName::createConstructor(), {label});
       auto witness = conformance.getWitnessByName(name);
       if (!witness || !isa<AbstractFunctionDecl>(witness.getDecl()))
         continue;
 
       // Like type checking, only use the borrowing initializer if it's
-      // available where the array literal is. ExpressibleByArrayLiteral
-      // always is.
+      // available where the literal is. The original initializer always is.
       if (kind == KnownProtocolKind::ExpressibleByBorrowingArrayLiteral) {
         auto *closure = E->getAppendingClosure();
-        if (closure && !TypeChecker::isArrayLiteralInitializerAvailable(
+        if (closure && !TypeChecker::isCollectionLiteralInitializerAvailable(
                            witness, closure->getParent(), E->getLoc()))
           continue;
       }
@@ -4603,8 +4618,15 @@ private:
       return;
     }
 
-    Ctx.Diags.diagnose(E->getLoc(), diag::array_literal_async_element_consuming,
-                       E->getType());
+    if (isDictionary) {
+      Ctx.Diags.diagnose(E->getLoc(),
+                         diag::dictionary_literal_async_element_consuming,
+                         E->getType());
+    } else {
+      Ctx.Diags.diagnose(E->getLoc(),
+                         diag::array_literal_async_element_consuming,
+                         E->getType());
+    }
     Ctx.Diags.diagnose(asyncElement->getLoc(),
                        diag::array_literal_async_element_here);
   }
@@ -4614,9 +4636,9 @@ private:
                                bool isEvaluated,
                                bool isImplicitlyAsync,
                                bool isImplicitlyThrows) {
-    if (auto *arrayExpr = dyn_cast<ArrayExpr>(expr)) {
-      finalizeConsumingArrayLiteral(arrayExpr);
-      declRef = arrayExpr->getInitializer();
+    if (auto *collectionExpr = dyn_cast<CollectionExpr>(expr)) {
+      finalizeConsumingCollectionLiteral(collectionExpr);
+      declRef = collectionExpr->getInitializer();
     }
 
     if (auto classification = getApplyClassifier().classifyDeclRef(

@@ -260,6 +260,7 @@ IDENTIFIER(arrayLiteral)
 IDENTIFIER(arrayLiteralElements)
 IDENTIFIER(arrayLiteralCapacity)
 IDENTIFIER(dictionaryLiteral)
+IDENTIFIER(dictionaryLiteralCapacity)
 IDENTIFIER(className)
 
 IDENTIFIER(unownedExecutor)

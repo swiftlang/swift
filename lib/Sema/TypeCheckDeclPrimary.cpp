@@ -1505,7 +1505,13 @@ buildDefaultInitializerString(DeclContext *dc, Pattern *pattern) {
       return "[]";
     }
 
-    CHECK_LITERAL_PROTOCOL(ExpressibleByDictionaryLiteral, "[:]")
+    // Dictionary literals can use one of two different kinds.
+    if (TypeChecker::conformsToKnownProtocol(
+            type, TypeChecker::getDictionaryLiteralProtocolKind(
+                      dc->getASTContext()))) {
+      return "[:]";
+    }
+
     CHECK_LITERAL_PROTOCOL(ExpressibleByUnicodeScalarLiteral, "\"\"")
     CHECK_LITERAL_PROTOCOL(ExpressibleByExtendedGraphemeClusterLiteral, "\"\"")
     CHECK_LITERAL_PROTOCOL(ExpressibleByFloatLiteral, "0.0")

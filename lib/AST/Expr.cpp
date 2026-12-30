@@ -1612,7 +1612,7 @@ Type ArrayExpr::getElementType() {
   return elementType.subst(init.getSubstitutions());
 }
 
-Type ArrayExpr::getAppendingClosureType() {
+Type CollectionExpr::getAppendingClosureType() {
   auto init = getInitializer();
   if (!init)
     return Type();
@@ -1620,6 +1620,10 @@ Type ArrayExpr::getAppendingClosureType() {
   // init(arrayLiteralCapacity: Int,
   //      initializingByAppendingWith:
   //        ((consuming Element) -> Void) throws(E) -> Void)
+  // or
+  // init(dictionaryLiteralCapacity: Int,
+  //      initializingByAppendingWith:
+  //        ((consuming Key, consuming Value) -> Void) throws(E) -> Void)
   auto *decl = cast<ConstructorDecl>(init.getDecl());
   auto params = decl->getMethodInterfaceType()
       ->getAs<AnyFunctionType>()
@@ -1630,22 +1634,38 @@ Type ArrayExpr::getAppendingClosureType() {
   return params[1].getPlainType().subst(init.getSubstitutions());
 }
 
-void ArrayExpr::updateElementsFromAppendingClosure() {
+void CollectionExpr::updateElementsFromAppendingClosure() {
   auto *closure = getAppendingClosure();
   if (!closure)
     return;
 
-  // The body is a sequence of 'append(element)' calls, one per element.
+  // The body is a sequence of 'append(element)' calls, one per element, or
+  // for a dictionary literal, 'append(key, value)' calls, one per key-value
+  // pair.
   auto body = closure->getBody()->getElements();
   if (body.size() != getNumElements())
     return;
 
   for (unsigned i : indices(body)) {
     auto *call = dyn_cast_or_null<CallExpr>(body[i].dyn_cast<Expr *>());
-    if (!call || call->getArgs()->size() != 1)
+    if (!call)
       continue;
 
-    setElement(i, call->getArgs()->getExpr(0));
+    auto *args = call->getArgs();
+    if (isa<ArrayExpr>(this)) {
+      if (args->size() == 1)
+        setElement(i, args->getExpr(0));
+      continue;
+    }
+
+    // A dictionary element is a (key, value) tuple whose elements are the
+    // arguments.
+    auto *pair = dyn_cast<TupleExpr>(getElement(i));
+    if (!pair || pair->getNumElements() != 2 || args->size() != 2)
+      continue;
+
+    pair->setElement(0, args->getExpr(0));
+    pair->setElement(1, args->getExpr(1));
   }
 }
 
@@ -1655,11 +1675,32 @@ Type DictionaryExpr::getElementType() {
     return Type();
 
   auto *decl = cast<ConstructorDecl>(init.getDecl());
-  return decl->getMethodInterfaceType()
+  auto params = decl->getMethodInterfaceType()
       ->getAs<AnyFunctionType>()
-      ->getParams()[0]
-      .getPlainType()
-      .subst(init.getSubstitutions());
+      ->getParams();
+  const auto &param = params[0];
+
+  Type elementType = param.getPlainType();
+  if (param.isVariadic()) {
+    // ExpressibleByDictionaryLiteral:
+    //   init(dictionaryLiteral: (Key, Value)...)
+  } else {
+    // ExpressibleByConsumingDictionaryLiteral:
+    //   init(dictionaryLiteralCapacity: Int,
+    //        initializingByAppendingWith:
+    //          ((consuming Key, consuming Value) -> Void) throws(E) -> Void)
+    assert(params.size() == 2 && "unknown dictionary literal initializer");
+    auto initializerType = params[1].getPlainType()->castTo<AnyFunctionType>();
+    auto appendType =
+        initializerType->getParams()[0].getPlainType()->castTo<AnyFunctionType>();
+    auto appendParams = appendType->getParams();
+    assert(appendParams.size() == 2 && "unknown dictionary literal initializer");
+    TupleTypeElt elts[2] = {appendParams[0].getPlainType(),
+                            appendParams[1].getPlainType()};
+    elementType = TupleType::get(elts, decl->getASTContext());
+  }
+
+  return elementType.subst(init.getSubstitutions());
 }
 
 DictionaryExpr *DictionaryExpr::create(ASTContext &C, SourceLoc LBracketLoc,

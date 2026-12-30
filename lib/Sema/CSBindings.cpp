@@ -4133,6 +4133,7 @@ LiteralBindingKind BindingSet::getLiteralForScore() const {
   forEachLiteralRequirement([&](KnownProtocolKind protocolKind) {
     switch (protocolKind) {
     case KnownProtocolKind::ExpressibleByDictionaryLiteral:
+    case KnownProtocolKind::ExpressibleByAnyDictionaryLiteral:
     case KnownProtocolKind::ExpressibleByArrayLiteral:
     case KnownProtocolKind::ExpressibleByAnyArrayLiteral:
     case KnownProtocolKind::ExpressibleByStringInterpolation:
@@ -4183,6 +4184,7 @@ static std::string getCollectionLiteralAsString(KnownProtocolKind KPK) {
     return String
   switch (KPK) {
     ENTRY(ExpressibleByDictionaryLiteral, "dictionary");
+    ENTRY(ExpressibleByAnyDictionaryLiteral, "dictionary");
     ENTRY(ExpressibleByArrayLiteral, "array");
     ENTRY(ExpressibleByAnyArrayLiteral, "array");
     ENTRY(ExpressibleByStringInterpolation, "interpolated string");

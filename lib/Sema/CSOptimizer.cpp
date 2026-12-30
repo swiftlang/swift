@@ -893,12 +893,13 @@ scoreCandidateMatch(ConstraintSystem &cs, GenericSignature genericSig,
               TypeChecker::getArrayLiteralProtocolKind(cs.getASTContext())))
         return 30;
 
-      // Check if the other side conforms to
-      // `ExpressibleByDictionaryLiteral` protocol (in some way).
+      // Check if the other side conforms to the
+      // `ExpressibleBy(Any)DictionaryLiteral` protocol (in some way).
       // We want an overly optimistic result here to avoid under-favoring.
       if (candidateType->isDictionary() &&
           TypeChecker::conformsToKnownProtocol(
-              paramType, KnownProtocolKind::ExpressibleByDictionaryLiteral))
+              paramType, TypeChecker::getDictionaryLiteralProtocolKind(
+                             cs.getASTContext())))
         return 30;
     }
 

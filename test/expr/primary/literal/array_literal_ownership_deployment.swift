@@ -77,3 +77,23 @@ func spanLiteral() {
 func asyncInt() async -> Int { 1 }
 func asyncSetLiteral() async -> Set<Int> { [await asyncInt(), 2] }
 
+
+// Dictionary literals likewise use Dictionary's consuming initializer, which
+// is available everywhere.
+// CHECK-LABEL: func_decl{{.*}}"dictionaryLiteral()"
+// CHECK: dictionary_expr{{.*}}initializer="Swift.(file).Dictionary extension.init(dictionaryLiteralCapacity:initializingByAppendingWith:)
+func dictionaryLiteral() -> [String: Int] { ["a": 1, "b": 2] }
+
+struct OnlyDictionaryLiteral: ExpressibleByDictionaryLiteral {
+  init(dictionaryLiteral elements: (String, Int)...) { }
+}
+
+// CHECK-LABEL: func_decl{{.*}}"onlyDictionaryLiteral()"
+// CHECK: dictionary_expr{{.*}}initializer="{{.*}}OnlyDictionaryLiteral.init(dictionaryLiteral:)
+func onlyDictionaryLiteral() -> OnlyDictionaryLiteral { ["a": 1] }
+
+// CHECK-LABEL: func_decl{{.*}}"asyncDictionaryLiteral()"
+// CHECK: dictionary_expr{{.*}}initializer="Swift.(file).Dictionary extension.init(dictionaryLiteral:)
+func asyncDictionaryLiteral() async -> [String: Int] {
+  ["a": await asyncInt(), "b": 2]
+}

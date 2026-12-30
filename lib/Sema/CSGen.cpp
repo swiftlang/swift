@@ -1653,7 +1653,7 @@ namespace {
         if (lookupConformance(type, arrayProto))
           return false;
 
-        if (auto *proto = ctx.getProtocol(KnownProtocolKind::ExpressibleByDictionaryLiteral))
+        if (auto *proto = TypeChecker::getDictionaryLiteralProtocol(ctx))
           if (lookupConformance(type, proto))
             return true;
 
@@ -1723,10 +1723,10 @@ namespace {
     Type visitDictionaryExpr(DictionaryExpr *expr) {
       ASTContext &C = CS.getASTContext();
       // A dictionary expression can be of a type T that conforms to the
-      // ExpressibleByDictionaryLiteral protocol.
+      // ExpressibleBy(Any)DictionaryLiteral protocol.
       // FIXME: This isn't actually used for anything at the moment.
       ProtocolDecl *dictionaryProto = TypeChecker::getProtocol(
-          C, expr->getLoc(), KnownProtocolKind::ExpressibleByDictionaryLiteral);
+          C, expr->getLoc(), TypeChecker::getDictionaryLiteralProtocolKind(C));
       if (!dictionaryProto) {
         return Type();
       }

@@ -7857,9 +7857,11 @@ SpecialProtocol irgen::getSpecialProtocolID(ProtocolDecl *P) {
   case KnownProtocolKind::SwiftNewtypeWrapper:
   case KnownProtocolKind::ExpressibleByArrayLiteral:
   case KnownProtocolKind::ExpressibleByAnyArrayLiteral:
+  case KnownProtocolKind::ExpressibleByAnyDictionaryLiteral:
   case KnownProtocolKind::ExpressibleByBooleanLiteral:
   case KnownProtocolKind::ExpressibleByBorrowingArrayLiteral:
   case KnownProtocolKind::ExpressibleByConsumingArrayLiteral:
+  case KnownProtocolKind::ExpressibleByConsumingDictionaryLiteral:
   case KnownProtocolKind::ExpressibleByDictionaryLiteral:
   case KnownProtocolKind::ExpressibleByExtendedGraphemeClusterLiteral:
   case KnownProtocolKind::ExpressibleByFloatLiteral:

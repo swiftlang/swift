@@ -6052,20 +6052,21 @@ RValue RValueEmitter::visitCollectionExpr(CollectionExpr *E, SGFContext C) {
   //   init(arrayLiteralCapacity: <count>,
   //        initializingByAppendingWith: <closure>)
   // where the closure evaluates the elements in turn, passing each one to its
-  // 'append' parameter.
-  if (auto *arrayExpr = dyn_cast<ArrayExpr>(E)) {
-    if (auto *closure = arrayExpr->getAppendingClosure()) {
-      RValue capacity = visit(arrayExpr->getCapacityExpr(), SGFContext());
+  // 'append' parameter. A dictionary literal that uses
+  // ExpressibleByConsumingDictionaryLiteral does the same with
+  // init(dictionaryLiteralCapacity:initializingByAppendingWith:), passing
+  // each key and value to 'append'.
+  if (auto *closure = E->getAppendingClosure()) {
+    RValue capacity = visit(E->getCapacityExpr(), SGFContext());
 
-      PreparedArguments args;
-      args.emplace({AnyFunctionType::Param::bodyAccess(capacity.getType()),
-                    AnyFunctionType::Param::bodyAccess(closure->getType())});
-      args.add(loc, std::move(capacity));
-      args.addArbitrary(ArgumentSource(closure));
+    PreparedArguments args;
+    args.emplace({AnyFunctionType::Param::bodyAccess(capacity.getType()),
+                  AnyFunctionType::Param::bodyAccess(closure->getType())});
+    args.add(loc, std::move(capacity));
+    args.addArbitrary(ArgumentSource(closure));
 
-      return SGF.emitApplyAllocatingInitializer(
-          loc, E->getInitializer(), std::move(args), E->getType(), C);
-    }
+    return SGF.emitApplyAllocatingInitializer(
+        loc, E->getInitializer(), std::move(args), E->getType(), C);
   }
 
   ArgumentScope scope(SGF, loc);

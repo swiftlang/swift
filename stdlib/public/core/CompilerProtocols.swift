@@ -735,6 +735,59 @@ public protocol ExpressibleByArrayLiteral: ExpressibleByAnyArrayLiteral, ~Copyab
 extension ExpressibleByArrayLiteral: @reparented ExpressibleByAnyArrayLiteral
   where Self: ~Copyable { }
 
+/// A type that can be initialized using dictionary literal syntax.
+///
+/// This is a base protocol common to the various
+/// ExpressibleBy*DictionaryLiteral protocols. Clients should generally not use
+/// or conform to this protocol directly. See `ExpressibleByDictionaryLiteral`
+/// for more information about dictionary literals.
+@available(SwiftStdlib 6.6, *)
+@reparentable
+public protocol ExpressibleByAnyDictionaryLiteral: ~Escapable, ~Copyable {
+  /// The key type of a dictionary literal.
+  associatedtype Key: ~Copyable
+  /// The value type of a dictionary literal.
+  associatedtype Value: ~Copyable
+}
+
+/// A type that can be initialized by consuming the key-value pairs provided
+/// in a dictionary literal.
+///
+/// A type that conforms to this protocol can be initialized using
+/// dictionary-literal syntax. The key-value pairs of the dictionary literal
+/// will be provided one-by-one to a closure provided by the type, allowing the
+/// literal to contain keys and values of non-copyable type.
+///
+/// See `ExpressibleByDictionaryLiteral` for more information about dictionary
+/// literals.
+@available(SwiftStdlib 6.6, *)
+@reparentable
+public protocol ExpressibleByConsumingDictionaryLiteral:
+    ExpressibleByAnyDictionaryLiteral, ~Copyable {
+  /// The key type of a dictionary literal.
+  @_nonoverride associatedtype Key: ~Copyable
+  /// The value type of a dictionary literal.
+  @_nonoverride associatedtype Value: ~Copyable
+
+  /// Creates an instance formed by consuming the key-value pairs of a
+  /// dictionary literal one at a time.
+  ///
+  /// - Parameters:
+  ///   - capacity: The number of key-value pairs in a dictionary literal. The
+  ///   `append` operation passed to the `initializer` will be called this many
+  ///   times, unless interrupted by a thrown error (of type `E`) while
+  ///   evaluating one of the keys or values.
+  ///   - initializer: An initializer function that will feed the key-value
+  ///   pairs of the dictionary literal into the provided `append` function
+  ///   one-by-one.
+  init<E: Error>(
+    dictionaryLiteralCapacity capacity: Int,
+    initializingByAppendingWith initializer: @once (
+      _ append: (consuming Self.Key, consuming Self.Value) -> Void
+    ) throws(E) -> Void
+  ) throws(E)
+}
+
 /// A type that can be initialized using a dictionary literal.
 ///
 /// A dictionary literal is a simple way of writing a list of key-value pairs.
@@ -794,14 +847,29 @@ extension ExpressibleByArrayLiteral: @reparented ExpressibleByAnyArrayLiteral
 ///             }
 ///         }
 ///     }
-public protocol ExpressibleByDictionaryLiteral {
+///
+/// Other Protocols for Dictionary Literals
+/// =======================================
+///
+/// The `ExpressibleByDictionaryLiteral` protocol is the simplest way to enable
+/// initialization of a type from a dictionary literal. The
+/// `ExpressibleByConsumingDictionaryLiteral` protocol is useful for
+/// initializing types with dictionary literals containing non-copyable keys or
+/// values, and for more efficient initialization that avoids allocating an
+/// intermediate `Array` of key-value pairs.
+public protocol ExpressibleByDictionaryLiteral:
+    ExpressibleByAnyDictionaryLiteral, ~Copyable {
   /// The key type of a dictionary literal.
-  associatedtype Key
+  @_nonoverride associatedtype Key: Copyable
   /// The value type of a dictionary literal.
-  associatedtype Value
+  @_nonoverride associatedtype Value: Copyable
   /// Creates an instance initialized with the given key-value pairs.
   init(dictionaryLiteral elements: (Key, Value)...)
 }
+
+@available(SwiftStdlib 6.6, *)
+extension ExpressibleByDictionaryLiteral: @reparented ExpressibleByAnyDictionaryLiteral
+  where Self: ~Copyable { }
 
 /// A type that can be initialized by string interpolation with a string
 /// literal that includes expressions.

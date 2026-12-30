@@ -72,7 +72,7 @@ ProtocolDecl *TypeChecker::getLiteralProtocol(ASTContext &Context, Expr *expr) {
   if (isa<DictionaryExpr>(expr))
     return TypeChecker::getProtocol(
         Context, expr->getLoc(),
-        KnownProtocolKind::ExpressibleByDictionaryLiteral);
+        getDictionaryLiteralProtocolKind(Context));
 
   if (!isa<LiteralExpr>(expr))
     return nullptr;
@@ -162,6 +162,21 @@ KnownProtocolKind TypeChecker::getArrayLiteralProtocolKind(ASTContext &ctx) {
 
 ProtocolDecl *TypeChecker::getArrayLiteralProtocol(ASTContext &ctx) {
   return ctx.getProtocol(getArrayLiteralProtocolKind(ctx));
+}
+
+KnownProtocolKind
+TypeChecker::getDictionaryLiteralProtocolKind(ASTContext &ctx) {
+  // A standard library that predates ExpressibleByAnyDictionaryLiteral, such
+  // as one from an older SDK, only supports ExpressibleByDictionaryLiteral.
+  if (ctx.LangOpts.hasFeature(Feature::CollectionLiteralsWithOwnership) &&
+      ctx.getProtocol(KnownProtocolKind::ExpressibleByAnyDictionaryLiteral))
+    return KnownProtocolKind::ExpressibleByAnyDictionaryLiteral;
+
+  return KnownProtocolKind::ExpressibleByDictionaryLiteral;
+}
+
+ProtocolDecl *TypeChecker::getDictionaryLiteralProtocol(ASTContext &ctx) {
+  return ctx.getProtocol(getDictionaryLiteralProtocolKind(ctx));
 }
 
 DeclName TypeChecker::getObjectLiteralConstructorName(ASTContext &Context,

@@ -768,6 +768,36 @@ Expr *CallerSideDefaultArgExprRequest::evaluate(
     TypeChecker::contextualizeExpr(initExpr, dc);
     TypeChecker::checkCallerSideDefaultArgumentEffects(dc, initExpr);
   }
+
+  // An empty collection literal default argument isn't part of the body of
+  // its context, so the closure that a consuming collection literal passes to
+  // its initializer doesn't get a discriminator along with the closures
+  // there. Give it the next available one. (Closures in a macro expansion get
+  // theirs from the expansion buffer.)
+  auto defaultKind = param->getDefaultArgumentKind();
+  if (defaultKind != DefaultArgumentKind::EmptyArray &&
+      defaultKind != DefaultArgumentKind::EmptyDictionary)
+    return initExpr;
+
+  class AssignClosureDiscriminators : public ASTWalker {
+  public:
+    PreWalkResult<Expr *> walkToExprPre(Expr *expr) override {
+      if (auto *closure = dyn_cast<AbstractClosureExpr>(expr)) {
+        if (closure->getRawDiscriminator() ==
+            AbstractClosureExpr::InvalidDiscriminator) {
+          auto *parent = closure->getParent();
+          parent->assignLocalDiscriminators();
+          auto &ctx = parent->getASTContext();
+          unsigned discriminator = ctx.getNextDiscriminator(parent);
+          closure->setDiscriminator(discriminator);
+          ctx.setMaxAssignedDiscriminator(parent, discriminator + 1);
+        }
+      }
+      return Action::Continue(expr);
+    }
+  };
+  initExpr->walk(AssignClosureDiscriminators());
+
   return initExpr;
 }
 

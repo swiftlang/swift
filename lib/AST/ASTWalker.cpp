@@ -714,17 +714,8 @@ class Traversal : public ASTVisitor<Traversal, Expr*, Stmt*,
   }
 
   Expr *visitCollectionExpr(CollectionExpr *E) {
-    for (auto &elt : E->getElements())
-      if (Expr *Sub = doIt(elt))
-        elt = Sub;
-      else
-        return nullptr;
-    return E;
-  }
-
-  Expr *visitArrayExpr(ArrayExpr *E) {
-    // When the array literal uses the consuming initializer, its elements
-    // are in the body of the appending closure; walk that instead.
+    // When the literal uses a consuming initializer, its elements are in the
+    // body of the appending closure; walk that instead.
     if (auto *closure = E->getAppendingClosure()) {
       auto *newClosure = doIt(closure);
       if (!newClosure)
@@ -736,7 +727,12 @@ class Traversal : public ASTVisitor<Traversal, Expr*, Stmt*,
       return E;
     }
 
-    return visitCollectionExpr(E);
+    for (auto &elt : E->getElements())
+      if (Expr *Sub = doIt(elt))
+        elt = Sub;
+      else
+        return nullptr;
+    return E;
   }
 
   Expr *visitDeclRefExpr(DeclRefExpr *E) {

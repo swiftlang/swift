@@ -5466,6 +5466,13 @@ ERROR(array_literal_async_element_consuming,none,
       "only conforms to 'ExpressibleByConsumingArrayLiteral'", (Type))
 NOTE(array_literal_async_element_here,none,
       "'async' element is here", ())
+ERROR(dictionary_literal_does_not_conform_to_any_protocol,none,
+      "type %0 does not conform to any of the "
+      "'ExpressibleBy*DictionaryLiteral' protocols", (Type))
+ERROR(dictionary_literal_async_element_consuming,none,
+      "dictionary literal of type %0 cannot contain 'async' keys or values, "
+      "because %0 only conforms to 'ExpressibleByConsumingDictionaryLiteral'",
+      (Type))
 
 // Dictionary literals
 WARNING(duplicated_literal_keys_in_dictionary_literal, none,
