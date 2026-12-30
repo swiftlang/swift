@@ -524,6 +524,32 @@ static bool isCFBridgingConversion(CanType sourceFormalType,
   return false;
 }
 
+static CanType stripMarkerProtocols(CanType type) {
+  bool isExistentialWrapper = isa<ExistentialType>(type);
+  CanType constraint =
+      isExistentialWrapper ? cast<ExistentialType>(type).getConstraintType()
+                           : type;
+
+  CanType stripped;
+  if (auto proto = dyn_cast<ProtocolType>(constraint)) {
+    if (!proto->getDecl()->isMarkerProtocol())
+      return type;
+    stripped = type->getASTContext().TheAnyType;
+  } else if (auto comp = dyn_cast<ProtocolCompositionType>(constraint)) {
+    stripped = comp->withoutMarkerProtocols()->getCanonicalType();
+    if (stripped == constraint)
+      return type;
+    if (stripped->getClassDecl())
+      return stripped;
+  } else {
+    return type;
+  }
+
+  return isExistentialWrapper
+             ? ExistentialType::get(stripped)->getCanonicalType()
+             : stripped;
+}
+
 /// Try to classify the dynamic-cast relationship between two types.
 DynamicCastFeasibility
 swift::classifyDynamicCast(SILFunction *function,
@@ -629,6 +655,24 @@ swift::classifyDynamicCast(SILFunction *function,
         targetMetatype.isAnyExistentialType() ==
             sourceMetatype.isAnyExistentialType())
       return DynamicCastFeasibility::WillSucceed;
+
+    CanType strippedSource = stripMarkerProtocols(source);
+    CanType strippedTarget = stripMarkerProtocols(target);
+    if (strippedSource != source || strippedTarget != target) {
+      auto makeMetatype = [](CanAnyMetatypeType orig, CanType instance) -> CanType {
+        if (isa<ExistentialMetatypeType>(orig) && instance->isExistentialType())
+          return CanExistentialMetatypeType::get(instance);
+        return CanMetatypeType::get(instance);
+      };
+      // Cap at MaySucceed so CastEmitter does not try to upcast between
+      // differing formal metatypes.
+      return atBest(
+          classifyDynamicCast(function,
+                              makeMetatype(sourceMetatype, strippedSource),
+                              makeMetatype(targetMetatype, strippedTarget),
+                              isSourceTypeExact, isWholeModuleOpts),
+          DynamicCastFeasibility::MaySucceed);
+    }
 
     // Casting P.Protocol to Q.Type asks whether the existential type `any P`
     // itself conforms to Q.  In general it does not, so we consider this kind
