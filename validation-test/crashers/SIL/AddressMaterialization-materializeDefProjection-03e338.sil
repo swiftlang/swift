@@ -1,0 +1,26 @@
+// {"kind":"emit-sil","signature":"(anonymous namespace)::AddressMaterialization::materializeDefProjection(swift::SILValue)","signatureAssert":"Assertion failed: (isStoreCopy(origValue)), function materializeDefProjection","signatureNext":"AddressMaterialization::materializeAddress"}
+// RUN: not --crash %target-sil-opt -address-lowering -enable-sil-opaque-values -sil-verify-all -module-name test %s
+sil_stage raw
+
+import Builtin
+import Swift
+
+struct S<T> {
+  var t: T
+  var e: any Error
+}
+
+// A copy of an opened Error box, projected from a loadable field of an
+// address-only struct, stored to memory.
+sil [ossa] @storeOpenedCopy : $@convention(thin) <T> (@in_guaranteed S<T>) -> () {
+bb0(%0 : @guaranteed $S<T>):
+  %1 = struct_extract %0 : $S<T>, #S.e
+  %2 = open_existential_box_value %1 : $any Error to $@opened(1, any Error) Self
+  %3 = copy_value %2 : $@opened(1, any Error) Self
+  %4 = alloc_stack $@opened(1, any Error) Self
+  store %3 to [init] %4 : $*@opened(1, any Error) Self
+  destroy_addr %4 : $*@opened(1, any Error) Self
+  dealloc_stack %4 : $*@opened(1, any Error) Self
+  %r = tuple ()
+  return %r : $()
+}
