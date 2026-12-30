@@ -6308,8 +6308,13 @@ RValue SILGenFunction::emitApplyAllocatingInitializer(SILLocation loc,
                                               std::move(selfMetaVal))),
                         substFormalType.getParams()[0]);
 
-  // Arguments.
-  emission.addCallSite(loc, std::move(args));
+  // Arguments. An initializer that can only throw 'Never', such as a generic
+  // typed-throws initializer whose error type is 'Never', doesn't throw, even
+  // though its lowered type has an error result.
+  auto initFnType = cast<FunctionType>(substFormalType.getResult());
+  bool isNoThrows =
+      initFnType->getEffectiveThrownErrorTypeOrNever()->isNever();
+  emission.addCallSite(loc, std::move(args), isNoThrows);
 
   // For an inheritable initializer, determine whether we'll need to adjust the
   // result type.

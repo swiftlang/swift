@@ -182,7 +182,7 @@ PROTOCOL(FloatingPoint)
 
 REPRESSIBLE_PROTOCOL(BitwiseCopyable)
 
-EXPRESSIBLE_BY_LITERAL_PROTOCOL(ExpressibleByAnyArrayLiteral, nullptr, false)
+EXPRESSIBLE_BY_LITERAL_PROTOCOL(ExpressibleByAnyArrayLiteral, "Array", false)
 EXPRESSIBLE_BY_LITERAL_PROTOCOL(ExpressibleByArrayLiteral, "Array", false)
 EXPRESSIBLE_BY_LITERAL_PROTOCOL(ExpressibleByBooleanLiteral, "BooleanLiteralType", true)
 EXPRESSIBLE_BY_LITERAL_PROTOCOL(ExpressibleByBorrowingArrayLiteral, nullptr, false)

@@ -3967,9 +3967,11 @@ namespace {
       } else {
         ConcreteDeclRef witness;
 
-        // ExpressibleByArrayLiteral is appropriate for Array itself.
-        if (!ctx.LangOpts.hasFeature(
-                Feature::CollectionLiteralsWithOwnership) ||
+        // ExpressibleByArrayLiteral is appropriate for Array itself, and is
+        // the only option when the type checker isn't using the
+        // ownership-aware array literal protocols.
+        if (TypeChecker::getArrayLiteralProtocolKind(ctx) ==
+                KnownProtocolKind::ExpressibleByArrayLiteral ||
             arrayTy->isArray() || arrayTy->isArraySlice()) {
           witness = *getArrayInitializerWitness(
               expr->getLoc(), arrayTy,

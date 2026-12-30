@@ -151,7 +151,10 @@ ProtocolDecl *TypeChecker::getLiteralProtocol(ASTContext &Context, Expr *expr) {
 }
 
 KnownProtocolKind TypeChecker::getArrayLiteralProtocolKind(ASTContext &ctx) {
-  if (ctx.LangOpts.hasFeature(Feature::CollectionLiteralsWithOwnership))
+  // A standard library that predates ExpressibleByAnyArrayLiteral, such as
+  // one from an older SDK, only supports ExpressibleByArrayLiteral.
+  if (ctx.LangOpts.hasFeature(Feature::CollectionLiteralsWithOwnership) &&
+      ctx.getProtocol(KnownProtocolKind::ExpressibleByAnyArrayLiteral))
     return KnownProtocolKind::ExpressibleByAnyArrayLiteral;
 
   return KnownProtocolKind::ExpressibleByArrayLiteral;
