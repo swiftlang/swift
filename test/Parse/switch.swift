@@ -120,11 +120,11 @@ default: // expected-error{{additional 'case' blocks cannot appear after the 'de
   x = 0
 }
 
-switch x { // expected-error{{'switch' statement body must have at least one 'case' or 'default' block}}
+switch x { // expected-astgen-error{{'switch' statement body must have at least one 'case' or 'default' block}}
   x = 1 // expected-error{{all statements inside a switch must be covered by a 'case' or 'default'}}
 }
 
-switch x { // expected-error{{'switch' statement body must have at least one 'case' or 'default' block}}
+switch x { // expected-astgen-error{{'switch' statement body must have at least one 'case' or 'default' block}}
   x = 1 // expected-error{{all statements inside a switch must be covered by a 'case' or 'default'}}
   x = 2
 }

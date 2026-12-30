@@ -36,9 +36,11 @@ switch state { // expected-error {{cannot find 'state' in scope}}
 func testNotCoveredCase(x: Int) {
   switch x {
     let y = "foo" // expected-error {{all statements inside a switch must be covered by a 'case' or 'default'}}
-    switch y {
+    switch y { // expected-cparser-error {{switch must be exhaustive}} expected-cparser-note {{add a default clause}}
       case "bar":
-        blah blah // ignored // expected-astgen-error {{consecutive statements on a line must be separated by newline or ';'}} expected-astgen-note {{insert newline}} expected-astgen-note {{insert ';'}}
+        blah blah // expected-cparser-error 2 {{cannot find 'blah' in scope}}
+        // expected-cparser-error@-1 {{consecutive statements on a line must be separated by ';'}} {{13-13=;}}
+        // expected-astgen-error@-2 {{consecutive statements on a line must be separated by newline or ';'}} expected-astgen-note@-2 {{insert newline}} expected-astgen-note@-2 {{insert ';'}}
     }
   case "baz": // expected-error {{expression pattern of type 'String' cannot match values of type 'Int'}}
     break
