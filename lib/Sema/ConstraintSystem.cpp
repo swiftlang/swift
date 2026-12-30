@@ -2109,8 +2109,11 @@ SolutionResult ConstraintSystem::salvage() {
 
     // Before removing any "fixed" solutions, let's check
     // if ambiguity is caused by fixes and diagnose if possible.
-    if (diagnoseAmbiguityWithFixes(viable))
+    if (diagnoseAmbiguityWithFixes(viable)) {
+      if (viable.size() == 1)
+        return SolutionResult::forError();
       return SolutionResult::forAmbiguous(viable);
+    }
 
     // Check whether we have a best solution; this can happen if we found
     // a series of fixes that worked.
@@ -3024,8 +3027,30 @@ bool ConstraintSystem::diagnoseAmbiguityWithFixes(
       return false;
   }
 
-  if (solutions.size() < 2)
-    return false;
+  // Component solving can leave a single candidate for an overloaded
+  // operator passed as a value, e.g. sorted(...).reduce(1, *). If that
+  // candidate requires a missing conformance, its parameter types don't
+  // describe the operands of an actual operator application.
+  if (solutions.size() == 1) {
+    const auto &fixes = solutions.front().Fixes;
+    if (fixes.size() != 1 || !fixes.front()->isFatal() ||
+        fixes.front()->getKind() != FixKind::AddConformance)
+      return false;
+
+    auto *ref = getAsExpr<OverloadedDeclRefExpr>(fixes.front()->getAnchor());
+    if (!ref || !ref->getFunctionRefInfo().isUnappliedBaseName() ||
+        ref->getDecls().size() < 2)
+      return false;
+
+    auto *decl = ref->getDecls().front();
+    if (!decl->isOperator())
+      return false;
+
+    getASTContext().Diags.diagnose(
+        ref->getLoc(), diag::no_overloads_match_exactly_in_call,
+        /*isApplication=*/false, decl, decl->getName().isSpecial());
+    return true;
+  }
 
   if (diagnoseAmbiguityWithEphemeralPointers(*this, solutions))
     return true;
