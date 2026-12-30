@@ -16348,20 +16348,6 @@ ConstraintSystem::SolutionKind ConstraintSystem::simplifyFixConstraint(
         }))
       impact += FixImpact::TypeMismatch + 1;
 
-    // Prefer diagnosing a closure that is missing its parameter and result
-    // over inferring Void from its body and converting another argument to
-    // Void, e.g. f(0) {} for f<T>(_: T, _: (T) -> T).
-    if (type2->isVoid() && fix->getAs<AllowArgumentMismatch>()) {
-      auto *call = getAsExpr<CallExpr>(fix->getAnchor());
-      auto hasImplicitParameters = [](Expr *arg) {
-        auto *closure = dyn_cast<ClosureExpr>(arg);
-        return closure && closure->getInLoc().isInvalid();
-      };
-      if (call && llvm::any_of(call->getArgs()->getArgExprs(),
-                               hasImplicitParameters))
-        impact += FixImpact::Mismatch;
-    }
-
     // Passing a closure to a parameter that doesn't expect one should
     // be scored lower because there might be an overload that expects
     // a closure but has other issues e.g. wrong number of parameters.
@@ -16440,6 +16426,17 @@ ConstraintSystem::SolutionKind ConstraintSystem::simplifyFixConstraint(
     auto impact = FixImpact::Mismatch;
 
     auto locator = fix->getLocator();
+    // An empty closure infers Void. For f<T>(_: T, _: (T) -> T),
+    // prefer diagnosing the argument in f(0) {} over fixing both the
+    // closure parameter and its result.
+    if (locator->isLastElement<LocatorPathElt::ClosureResult>()) {
+      auto *closure = getAsExpr<ClosureExpr>(locator->getAnchor());
+      if (closure && closure->hasEmptyBody() &&
+          !closure->hasExplicitResultType() &&
+          getClosureType(closure)->getNumParams() == 0)
+        impact = FixImpact::TypeMismatch;
+    }
+
     if (auto branchElt =
             locator->getLastElementAs<LocatorPathElt::TernaryBranch>()) {
       // If this is `else` branch of a ternary operator, let's
