@@ -1115,6 +1115,22 @@ public func testCastAnyObjectProtocolToAnyObjectType() -> AnyObject.Type? {
   return cast(AnyObject.self)
 }
 
+// CHECK-LABEL: sil [noinline] @{{.*}}testCastClassSendableMetatypeToAnyObjectType
+// CHECK: checked_cast_br
+@inline(never)
+public func testCastClassSendableMetatypeToAnyObjectType() -> AnyObject.Type? {
+  return cast((any A & Sendable).self)
+}
+
+// CHECK-LABEL: sil [noinline] @{{.*}}testCastAnyObjectSendableProtocolToAnyObjectType
+// CHECK:         [[E:%.*]] = enum $Optional{{.*}}, #Optional.none!enumelt
+// CHECK:         return [[E]]
+// CHECK:       } // end sil function
+@inline(never)
+public func testCastAnyObjectSendableProtocolToAnyObjectType() -> AnyObject.Type? {
+  return cast((any AnyObject & Sendable).self)
+}
+
 // CHECK-LABEL: sil [noinline] @$s12cast_folding020testCastProtocolTypee2ToefF0AA1P_pXpXpSgyF :
 // CHECK:         [[E:%.*]] = enum $Optional{{.*}}, #Optional.none!enumelt
 // CHECK:         return [[E]]
