@@ -3806,7 +3806,8 @@ TypeResolver::resolveAttributedType(TypeRepr *repr, TypeResolutionOptions option
   // Okay, propagate attributes down to specific resolvers.
 
   // Functions
-  } else if (auto fnRepr = dyn_cast<FunctionTypeRepr>(repr)) {
+  } else if (auto fnRepr =
+                 dyn_cast<FunctionTypeRepr>(repr->getWithoutParens())) {
     if (options & TypeResolutionFlags::SILType)
       ty = resolveSILFunctionType(fnRepr, options, &attrs);
     else

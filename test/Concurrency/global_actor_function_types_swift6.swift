@@ -13,3 +13,13 @@ actor Test {
     // expected-note@-2 {{type 'NonSendable' does not conform to 'Sendable' protocol}}
   }
 }
+
+// https://github.com/swiftlang/swift/issues/93149
+// Parentheses around a function type don't affect its attributes.
+func testParenthesizedFunctionTypes(
+  mainActor: @escaping @MainActor (() -> Void),
+  sendable: @escaping @Sendable (() -> Void)
+) {
+  let _: @MainActor () -> Void = mainActor
+  let _: @Sendable () -> Void = sendable
+}

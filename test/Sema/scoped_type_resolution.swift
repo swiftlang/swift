@@ -573,11 +573,12 @@ func accessOfOtherParam(_ a: borrowing MyArray, _ b: borrowing @_accessScope(&a)
 func accessOfItself(_ a: borrowing @_accessScope(&a) MyArray) {}
 // expected-error@-1:51 {{binding an access scope to a parameter's access is not supported}}
 
-// The function type's scope parameters are declared on it directly, so there's
-// only ever one list of them.
+// Parentheses around the function type don't matter.
 func scopeParamsInParens(body: @_scopeParams(a) ((@_scoped(a) MyRef) -> Void)) {}
-// expected-error@-1:32 {{'@_scopeParams' only applies to function types}}
-// expected-error@-2:60 {{cannot find scope 'a'}}
+
+// A function type only ever has one list of scope parameters.
+func twoScopeParamLists(body: @_scopeParams(a) (@_scopeParams(b) (@_scoped(b) MyRef) -> Void)) {}
+// expected-error@-1:31 {{attribute does not apply to type}}
 
 // Scopes aren't mangled, so they can't distinguish overloads.
 func redeclaredAccess(_ a: borrowing MyArray, _ body: (borrowing @_accessScope(&a) MyArray) -> Void) {}
