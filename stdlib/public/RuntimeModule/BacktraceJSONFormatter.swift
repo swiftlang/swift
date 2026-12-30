@@ -391,3 +391,9 @@ internal extension BacktraceJSONFormatter {
     write(" }", flush: false)
   }
 }
+
+// Array literals of this option set use SetAlgebra's
+// ExpressibleByConsumingArrayLiteral initializer.
+@_spi(Formatting)
+@available(SwiftStdlib 6.6, *)
+extension BacktraceJSONFormatterOptions: ExpressibleByConsumingArrayLiteral { }

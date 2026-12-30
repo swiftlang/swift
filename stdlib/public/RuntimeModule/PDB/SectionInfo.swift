@@ -61,3 +61,8 @@ public struct SectionInfo {
   var size: UInt32
   var characteristics: SectionCharacteristics
 }
+
+// Array literals of this option set use SetAlgebra's
+// ExpressibleByConsumingArrayLiteral initializer.
+@available(SwiftStdlib 6.6, *)
+extension SectionCharacteristics: ExpressibleByConsumingArrayLiteral { }

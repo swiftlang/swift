@@ -535,3 +535,8 @@ extension Backtrace {
     }
   }
 }
+
+// Array literals of this option set use SetAlgebra's
+// ExpressibleByConsumingArrayLiteral initializer.
+@available(SwiftStdlib 6.6, *)
+extension Backtrace.SymbolicationOptions: ExpressibleByConsumingArrayLiteral { }

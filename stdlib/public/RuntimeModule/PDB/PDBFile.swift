@@ -939,3 +939,10 @@ public class PDBFile {
     }
   }
 }
+
+// Array literals of this option set use SetAlgebra's
+// ExpressibleByConsumingArrayLiteral initializer.
+@available(SwiftStdlib 6.6, *)
+extension PDBFile.Features: ExpressibleByConsumingArrayLiteral { }
+@available(SwiftStdlib 6.6, *)
+extension PDBFile.SourceLocation.Flags: ExpressibleByConsumingArrayLiteral { }

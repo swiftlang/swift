@@ -519,3 +519,8 @@ public func withObservationTracking<T>(
   ObservationTracking._installTracking(ObservationTracking(accessListResult.accessList), willSet: nil, didSet: didSet)
   return accessListResult.result
 }
+
+// Array literals of this option set use SetAlgebra's
+// ExpressibleByConsumingArrayLiteral initializer.
+@available(SwiftStdlib 6.6, *)
+extension ObservationTracking.Options.RawValue: ExpressibleByConsumingArrayLiteral { }
