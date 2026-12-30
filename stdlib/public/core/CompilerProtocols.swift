@@ -577,7 +577,6 @@ public protocol ExpressibleByBorrowingArrayLiteral: ExpressibleByAnyArrayLiteral
 ///
 /// See `ExpressibleByArrayLiteral` for more information about array literals.
 @available(SwiftStdlib 6.6, *)
-@reparentable
 public protocol ExpressibleByConsumingArrayLiteral: ExpressibleByAnyArrayLiteral, ~Copyable {
   /// The type of the elements of an array literal.
   @_nonoverride associatedtype ArrayLiteralElement: ~Copyable
@@ -761,7 +760,6 @@ public protocol ExpressibleByAnyDictionaryLiteral: ~Escapable, ~Copyable {
 /// See `ExpressibleByDictionaryLiteral` for more information about dictionary
 /// literals.
 @available(SwiftStdlib 6.6, *)
-@reparentable
 public protocol ExpressibleByConsumingDictionaryLiteral:
     ExpressibleByAnyDictionaryLiteral, ~Copyable {
   /// The key type of a dictionary literal.
