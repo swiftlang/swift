@@ -4824,11 +4824,11 @@ bool ConstraintSystem::isConformanceUnavailable(ProtocolConformanceRef conforman
 
   auto *concrete = conformance.getConcrete();
   auto *rootConf = concrete->getRootConformance();
-  auto *ext = dyn_cast<ExtensionDecl>(rootConf->getDeclContext());
-  if (ext == nullptr)
+  auto *availabilityDecl = rootConf->getAvailabilityDecl();
+  if (availabilityDecl == nullptr)
     return false;
 
-  return isDeclUnavailable(ext, locator);
+  return isDeclUnavailable(availabilityDecl, locator);
 }
 
 void ConstraintSystem::produceFallbackDiagnostic(SourceLoc loc) const {

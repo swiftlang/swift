@@ -347,6 +347,43 @@ SourceLoc RootProtocolConformance::getLoc() const {
   ROOT_CONFORMANCE_SUBCLASS_DISPATCH(getLoc, ())
 }
 
+const Decl *RootProtocolConformance::getAvailabilityDecl() const {
+  auto *dc = getDeclContext();
+  if (auto *ext = dyn_cast<ExtensionDecl>(dc))
+    return ext;
+
+  auto *normal = dyn_cast<NormalProtocolConformance>(this);
+  if (!normal)
+    return nullptr;
+
+  // Find the conformance that implies this one, if any.
+  while (normal->getSourceKind() == ConformanceEntryKind::Implied) {
+    auto *implying = normal->getImplyingConformance();
+    if (!implying)
+      return nullptr;
+    normal = implying;
+  }
+
+  if (normal->getSourceKind() != ConformanceEntryKind::Synthesized)
+    return nullptr;
+
+  // Only conformances that the Clang importer synthesized have a
+  // SynthesizedProtocolAttr. Other synthesized conformances, such as those of
+  // actors or of enums with raw types, are as available as their types.
+  auto *nominal = normal->getDeclContext()->getSelfNominalTypeDecl();
+  if (!nominal)
+    return nullptr;
+
+  auto *proto = normal->getProtocol();
+  for (auto *attr :
+       nominal->getAttrs().getAttributes<SynthesizedProtocolAttr>()) {
+    if (attr->getProtocol() == proto && !attr->isSuppressed())
+      return proto;
+  }
+
+  return nullptr;
+}
+
 bool
 RootProtocolConformance::isWeakImported(ModuleDecl *fromModule) const {
   auto *dc = getDeclContext();

@@ -525,6 +525,11 @@ public:
   /// Whether this conformance is weak-imported.
   bool isWeakImported(ModuleDecl *fromModule) const;
 
+  /// Retrieve the declaration whose availability determines the availability
+  /// of this conformance, beyond the availability of the conforming type, or
+  /// null if there is none.
+  const Decl *getAvailabilityDecl() const;
+
   bool hasWitness(ValueDecl *requirement) const;
   Witness getWitness(ValueDecl *requirement) const;
 

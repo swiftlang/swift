@@ -109,8 +109,8 @@ bool AvailabilityRestriction::emitNoteForDecl(const Decl *decl) const {
 }
 
 bool AvailabilityRestriction::emitNoteForConformance(
-    const ExtensionDecl *ext, const RootProtocolConformance *rootConf) const {
-  auto &ctx = ext->getASTContext();
+    const Decl *decl, const RootProtocolConformance *rootConf) const {
+  auto &ctx = decl->getASTContext();
   auto &diags = ctx.Diags;
   auto parsedAttr = getAttr().getParsedAttr();
   auto sourceRange = parsedAttr->getRangeWithAt();
@@ -120,11 +120,11 @@ bool AvailabilityRestriction::emitNoteForConformance(
 
   // Point at the attribute so that the reason for the restriction is always
   // rendered. Implicit attributes, like the ones on imported or synthesized
-  // extensions, have no location; refer to the extension instead.
+  // extensions, have no location; refer to the declaration instead.
   auto loc = parsedAttr->AtLoc;
   auto diagnose = [&](const Diagnostic &diag) {
     return loc.isValid() ? diags.diagnose(loc, diag)
-                         : diags.diagnose(ext, diag);
+                         : diags.diagnose(decl, diag);
   };
 
   switch (getReason()) {
