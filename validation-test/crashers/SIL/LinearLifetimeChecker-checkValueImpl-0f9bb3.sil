@@ -1,3 +1,4 @@
+// {"kind":"emit-sil","signature":"swift::LinearLifetimeChecker::checkValueImpl(swift::SILValue, llvm::ArrayRef<swift::Operand*>, llvm::ArrayRef<swift::Operand*>, bool, std::__1::optional<llvm::function_ref<void (swift::SILBasicBlock*)>>, std::__1::optional<llvm::function_ref<void (swift::Operand*)>>)","signatureNext":"LinearLifetimeChecker::checkValue"}
 // RUN: not --crash %target-sil-opt -enable-sil-verify-all -simplify-cfg %s
 
 // SimplifyCFG replaces a switch_enum whose cases all trampoline to the same
