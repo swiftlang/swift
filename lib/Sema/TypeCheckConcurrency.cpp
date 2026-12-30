@@ -4142,6 +4142,20 @@ namespace {
         return false;
 
       auto fnTypeIsolation = fnType->getIsolation();
+      // A caller inheriting its executor unsafely does not necessarily have an
+      // actor value to pass to a nonisolated(nonsending) callee. Diagnose the
+      // missing isolation before SILGen attempts to get the expected executor.
+      if (fnType->isAsync() && fnTypeIsolation.isNonisolatedNonsending()) {
+        if (auto *caller = enclosingUnsafeInheritsExecutor(getDeclContext())) {
+          auto callerIsolation = getActorIsolation(caller);
+          if (!callerIsolation.isActorIsolated() &&
+              !callerIsolation.isNonisolatedNonsending()) {
+            ctx.Diags.diagnose(apply->getLoc(),
+                               diag::nonsending_call_in_inherits_executor);
+            return true;
+          }
+        }
+      }
       if (fnTypeIsolation.isGlobalActor()) {
         // If the function type is global-actor-qualified, determine whether
         // we are within that global actor already.
