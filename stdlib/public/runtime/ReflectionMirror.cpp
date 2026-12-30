@@ -13,6 +13,9 @@
 #ifdef SWIFT_ENABLE_REFLECTION
 
 #include "ImageInspection.h"
+#if defined(__APPLE__)
+#include "KeyPathSymbolNameCache.h"
+#endif
 #include "Private.h"
 #include "WeakReference.h"
 #include "swift/Basic/Lazy.h"
@@ -1224,6 +1227,10 @@ id swift_reflectionMirror_quickLookObject(OpaqueValue *value, const Metadata *T)
 
 SWIFT_CC(swift) SWIFT_RUNTIME_STDLIB_INTERNAL
 const char *swift_keyPath_copySymbolName(void *address) {
+#if defined(__APPLE__) && TARGET_OS_OSX && SWIFT_STDLIB_HAS_DLADDR
+  static Lazy<KeyPathSymbolNameCache> cache;
+  return cache->copySymbolName(address);
+#else
   if (auto info = SymbolInfo::lookup(address)) {
     if (info->getSymbolName()) {
 #if defined(_WIN32)
@@ -1234,6 +1241,7 @@ const char *swift_keyPath_copySymbolName(void *address) {
     }
   }
   return nullptr;
+#endif
 }
 
 SWIFT_CC(swift) SWIFT_RUNTIME_STDLIB_INTERNAL
