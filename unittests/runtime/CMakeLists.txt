@@ -121,6 +121,7 @@ if(("${SWIFT_HOST_VARIANT_SDK}" STREQUAL "${SWIFT_PRIMARY_VARIANT_SDK}") AND
     ExtendedExistential.cpp
     Heap.cpp
     InstancePrefix.cpp
+    KeyPathSymbolNameCache.cpp
     PrebuiltStringMap.cpp
     Refcounting.cpp
     Stdlib.cpp
