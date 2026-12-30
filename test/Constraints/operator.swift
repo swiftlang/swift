@@ -402,3 +402,8 @@ func testReduceOperator(_ counts: [Int: Int]) {
 
   let _: Int = counts.values.sorted().reduce(1, *)
 }
+
+// An applied operator should still diagnose the actual operands.
+func testAppliedMultiply(_ s: String) {
+  _ = s * s // expected-error {{binary operator '*' cannot be applied to two 'String' operands}}
+}
