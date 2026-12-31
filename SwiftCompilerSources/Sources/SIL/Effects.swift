@@ -552,7 +552,14 @@ public struct SideEffects : CustomStringConvertible, NoReflectionChildren {
       case .indirectIn, .packOwned:
         // indirect-in arguments are consumed by the caller and that not only counts as read but also as a write.
         break
-      case .indirectInGuaranteed, .packGuaranteed:
+      case .indirectInGuaranteed:
+        // The guaranteed convention protects the storage of the indirect
+        // argument, not memory reached by loading a reference from it.
+        if !argument.path.mayHaveClassProjection {
+          result.memory.write = false
+          result.ownership.destroy = false
+        }
+      case .packGuaranteed:
         result.memory.write = false
         result.ownership.destroy = false
       case .indirectOut, .packOut, .packInout:
