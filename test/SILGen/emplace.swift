@@ -32,8 +32,7 @@ func emplace_in_place_loadable() -> Loadable {
 func emplace_in_place_ao() -> AO {
     // CHECK: builtin "prepareInitialization"([[OUT]])
     // CHECK-NEXT: [[PTR:%.*]] = address_to_pointer {{.*}} [[OUT]]
-    // CHECK-NEXT: apply [[FN:%.*]]([[PTR]])
-    // CHECK-NEXT: destroy_value [[FN]]
+    // CHECK-NEXT: apply {{%.*}}([[PTR]]) : $@noescape @once @callee_owned
     // CHECK-NEXT: tuple ()
     // CHECK-NEXT: return
     return Builtin.emplace(do_emplace)
@@ -98,12 +97,12 @@ struct MyError: Error {}
 // A generic error is address-only, so without opaque values the closure writes
 // it straight into the caller's indirect error result.
 // CHECK-LABEL: sil {{.*}} @$s{{.*}}_throws_generic
-// CHECK: bb0([[ERR_OUT:%.*]] : $*E, [[BODY:%.*]] : @guaranteed
+// CHECK: bb0([[ERR_OUT:%.*]] : $*E, {{%.*}} : @guaranteed
 func emplace_throws_generic<E: Error>(_ body: (Builtin.RawPointer) throws(E) -> ()) throws(E) -> Loadable {
     // CHECK: [[TMP:%.*]] = alloc_stack $Loadable
     // CHECK-NEXT: builtin "prepareInitialization"([[TMP]])
     // CHECK-NEXT: [[PTR:%.*]] = address_to_pointer {{.*}} [[TMP]]
-    // CHECK-NEXT: try_apply [[BODY]]([[ERR_OUT]], [[PTR]]) {{.*}}, normal [[NORMAL:bb[0-9]+]], error [[ERROR:bb[0-9]+]]
+    // CHECK-NEXT: try_apply {{%.*}}([[ERR_OUT]], [[PTR]]) {{.*}}, normal [[NORMAL:bb[0-9]+]], error [[ERROR:bb[0-9]+]]
     // CHECK: [[ERROR]]:
     // CHECK-NEXT: end_lifetime [[TMP]]
     // CHECK-NEXT: dealloc_stack [[TMP]]

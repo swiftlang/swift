@@ -2581,8 +2581,11 @@ static ValueDecl *getEmplace(ASTContext &ctx, Identifier id) {
   BuiltinFunctionBuilder builder(ctx, /* genericParamCount */ 2);
 
   // <T: ~Copyable, E: Error>(
-  //   _: (Builtin.RawPointer) throws(E) -> ()
+  //   _: consuming @once (Builtin.RawPointer) throws(E) -> ()
   // ) throws(E) -> T
+  //
+  // The closure is called exactly once, so it can consume its captures,
+  // including other '@once' closures.
 
   auto T = makeGenericParam(0);
   builder.addConformanceRequirement(T, KnownProtocolKind::Escapable);
@@ -2593,13 +2596,14 @@ static ValueDecl *getEmplace(ASTContext &ctx, Identifier id) {
   auto extInfo = ASTExtInfoBuilder()
       .withNoEscape()
       .withThrows(/* throws */ true, E.build(builder))
+      .withExecutionSemantics(ExecutionSemantics::Once)
       .build();
 
   auto fnParamTy =
       FunctionType::get(FunctionType::Param::bodyAccess(ctx.TheRawPointerType),
                         /* yields */ {}, ctx.TheEmptyTupleType, extInfo);
 
-  builder.addParameter(makeConcrete(fnParamTy), ParamSpecifier::Borrowing);
+  builder.addParameter(makeConcrete(fnParamTy), ParamSpecifier::Consuming);
   builder.setResult(T);
   builder.setThrows();
   builder.setThrownError(E);
