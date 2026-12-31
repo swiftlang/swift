@@ -50,6 +50,13 @@ func noncopyableUniqueArrayLiteral() -> UniqueArray<NC> {
   return [x, NC()]
 }
 
+// InlineArray's consuming initializer is as available as InlineArray, though
+// its literals don't use it.
+@available(SwiftStdlib 6.2, *)
+func inlineArrayConsumingInit() -> InlineArray<2, Int> {
+  InlineArray(arrayLiteralCapacity: 2) { append in append(1); append(2) }
+}
+
 // CHECK-LABEL: func_decl{{.*}}"simdLiteral()"
 // CHECK: array_expr{{.*}}initializer="Swift.(file).SIMD extension.init(arrayLiteralCapacity:initializingByAppendingWith:)
 func simdLiteral() -> SIMD4<Float> { [1, 2, 3, 4] }

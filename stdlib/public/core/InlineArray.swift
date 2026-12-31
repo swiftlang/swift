@@ -693,6 +693,52 @@ extension InlineArray: Equatable where Element: ~Copyable & Equatable { }
 @available(SwiftStdlib 6.5, *)
 extension InlineArray: Hashable where Element: ~Copyable & Hashable { }
 
+// Array literals of InlineArray types don't use this conformance. The compiler
+// initializes their storage directly, and checks the number of elements at
+// compile time. It lets generic code over ExpressibleByConsumingArrayLiteral
+// create inline arrays.
+@available(SwiftStdlib 6.6, *)
+extension InlineArray: ExpressibleByConsumingArrayLiteral
+  where Element: ~Copyable {}
+
+// The initializer has earlier availability than the conformance, so it's
+// defined in a separate extension.
+@available(SwiftStdlib 6.2, *)
+extension InlineArray where Element: ~Copyable {
+  /// Creates an inline array from the elements of an array literal.
+  ///
+  /// - Precondition: `capacity` must be the number of elements in the array
+  ///   type, and `initializer` must call `append` exactly that many times.
+  ///
+  /// - Parameters:
+  ///   - capacity: The number of elements in the array literal.
+  ///   - initializer: A function that passes the elements of the array
+  ///     literal, in order, to the provided `append` function.
+  @available(SwiftStdlib 6.2, *)
+  @export(implementation)
+  public init<E: Error>(
+    arrayLiteralCapacity capacity: Int,
+    initializingByAppendingWith initializer: @once (
+      _ append: (consuming Element) -> Void
+    ) throws(E) -> Void
+  ) throws(E) {
+    _precondition(capacity == count,
+                  "Array literal size doesn't match the InlineArray size.")
+    _storage = try Builtin.emplace { (rawPtr) throws(E) -> () in
+      let buffer = unsafe Self._initializationBuffer(start: rawPtr)
+      var output = unsafe OutputSpan(buffer: buffer, initializedCount: 0)
+      // If 'initializer' throws, the output span deinitializes the elements
+      // appended so far.
+      try initializer { element in
+        output.append(element)
+      }
+      let initialized = unsafe output.finalize(for: buffer)
+      _precondition(count == initialized,
+                    "Not enough elements in array literal.")
+    }
+  }
+}
+
 // _Implementations_ for Equatable and Hashable have earlier availability
 // than the conformances themselves do, and therefore are defined in a separate
 // extension.
