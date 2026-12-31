@@ -7089,6 +7089,13 @@ static bool shouldWarnAboutPotentialWitness(
 static void diagnosePotentialWitness(NormalProtocolConformance *conformance,
                                      ValueDecl *req, ValueDecl *witness,
                                      AccessLevel access) {
+  // A reparented conformance provides default witnesses for any type that
+  // conforms to the reparented protocol. Protocol extension members that only
+  // apply to some of those types, such as more-constrained defaults that
+  // take precedence for the types they apply to, are expected to not match.
+  if (conformance->isReparented())
+    return;
+
   auto proto = cast<ProtocolDecl>(req->getDeclContext());
 
   // Primary warning.
