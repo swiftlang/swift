@@ -11,7 +11,7 @@ struct S<each T: Sendable> {
   let f: F?
 
   init<each U: P>(_ u: (repeat each U)?) where (repeat (each U).Value) == (repeat each T) {
-    self.f = u.map { u in // expected-error {{failed to produce diagnostic for expression; please submit a bug report}}
+    self.f = u.map { u in // expected-error {{converting non-Sendable function value to '@Sendable ((repeat each T)) -> [(repeat each T)]' may introduce data races}}
       { _ in
         let _ = Self.g(u)
         return []

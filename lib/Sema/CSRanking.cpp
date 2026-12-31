@@ -1632,6 +1632,22 @@ SolutionCompareResult ConstraintSystem::compareSolutions(
     // FIXME: Collapse this check into the second check.
     auto type1Better = TypeChecker::isSubtypeOf(type1, type2, cs.DC);
     auto type2Better = TypeChecker::isSubtypeOf(type2, type1, cs.DC);
+
+    // `isSubtypeOf` accepts a missing `@Sendable`, because that is only a fix.
+    // If the types differ in the attribute, only the type that has it is a
+    // subtype of the other one.
+    if (type1Better && type2Better) {
+      auto isSendable = [](Type type) {
+        auto *fnType =
+            type->lookThroughAllOptionalTypes()->getAs<FunctionType>();
+        return fnType && fnType->isSendable();
+      };
+      if (isSendable(type1) != isSendable(type2)) {
+        type1Better = isSendable(type1);
+        type2Better = isSendable(type2);
+      }
+    }
+
     if (type1Better || type2Better) {
       if (type1Better)
         ++score1;
