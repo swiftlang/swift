@@ -2606,15 +2606,23 @@ ParserStatus Parser::parseStmtCases(SmallVectorImpl<CaseStmt *> &cases,
       consumeToken(tok::code_complete);
       return makeParserCodeCompletionStatus();
     } else {
-      // If there are non-case-label statements at the start of the switch body,
-      // raise an error and recover by discarding them.
+      // Recover a missing case label so statements before the first case
+      // are still available for semantic analysis.
       diagnose(Tok, diag::stmt_in_switch_not_covered_by_case);
+      SourceLoc Start = Tok.getLoc();
+      SmallVector<ASTNode, 8> Items;
+      Status |= parseBraceItems(Items, BraceItemListKind::Case);
+      if (Tok.getLoc() == Start)
+        break;
+      if (Items.empty())
+        continue;
 
-      while (Tok.isNot(tok::r_brace, tok::eof, tok::pound_elseif,
-                       tok::pound_else, tok::pound_endif) &&
-             !isTerminatorForBraceItemListKind(BraceItemListKind::Case, {})) {
-        skipSingle();
-      }
+      auto *Body = BraceStmt::createImplicit(Context, Start, Items, PreviousLoc);
+      // A wildcard would make subsequent cases appear unreachable.
+      auto *Missing = ExprPattern::createImplicit(
+          Context, new (Context) ErrorExpr(Start), CurDeclContext);
+      cases.push_back(CaseStmt::createImplicit(
+          Context, CaseParentKind::Switch, CaseLabelItem(Missing), Body));
     }
   }
   return Status;
