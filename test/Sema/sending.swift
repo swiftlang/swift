@@ -27,3 +27,15 @@ func test_sending_result_in_tuple() -> (sending Int, Int) {}
 
 func test_good_returns_sending_opaque() -> sending (some Equatable) { 0 }
 func test_good_returns_sending_opaque_in_tuple() -> sending (some Equatable, Int) { (0, 0) }
+
+// Make sure that explicit result with and without `sending` is always respected.
+func test_conversions() {
+    class NS {}
+
+    let fn = { () -> sending NS in NS() }
+
+    let _: () -> sending NS = fn // Ok
+    let _: () -> sending NS = { () -> NS in NS() }
+    // expected-warning@-1 {{converting a value of type '() -> NS' to type '() -> sending NS' risks causing data races; this is an error in the Swift 6 language mode}}
+    // expected-note@-2 {{converting a function typed value without a sending result as one with risks allowing actor-isolated values to escape their isolation domain through a result of an invocation of value}}
+}

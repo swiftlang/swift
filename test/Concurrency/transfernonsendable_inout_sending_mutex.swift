@@ -26,7 +26,7 @@ func testMutexWithLockReturnsParam() {
 // Explicit closure with named parameter.
 func testMutexWithLockExplicitClosure() {
   let m = Mutex(NonSendableKlass())
-  let _ = m.withLock { (state: inout sending NonSendableKlass) -> NonSendableKlass in
+  let _ = m.withLock { (state: inout sending NonSendableKlass) in
     return state // expected-warning {{'inout sending' parameter 'state' cannot be returned}}
     // expected-note @-1 {{returning 'inout sending' parameter 'state' risks concurrent access as caller assumes 'state' and result can be sent to different isolation domains}}
   }
@@ -35,7 +35,7 @@ func testMutexWithLockExplicitClosure() {
 // Returning a derived value from the mutex state.
 func testMutexWithLockReturnsDerived() {
   let m = Mutex(NonSendableKlass())
-  let _ = m.withLock { (state: inout sending NonSendableKlass) -> NonSendableKlass in
+  let _ = m.withLock { (state: inout sending NonSendableKlass) in
     let copy = state
     return copy // expected-warning {{'copy' cannot be returned}}
     // expected-note @-1 {{returning 'copy' risks concurrent access to 'inout sending' parameter 'state' as caller assumes 'state' and result can be sent to different isolation domains}}
@@ -45,7 +45,7 @@ func testMutexWithLockReturnsDerived() {
 // Safe pattern: extract a Sendable value from the mutex state.
 func testMutexWithLockReturnsSendableValue() {
   let m = Mutex(NonSendableKlass())
-  let name: String = m.withLock { (state: inout sending NonSendableKlass) -> String in
+  let name: String = m.withLock { (state: inout sending NonSendableKlass) in
     return state.name // OK - String is Sendable
   }
   _ = name
@@ -53,7 +53,7 @@ func testMutexWithLockReturnsSendableValue() {
 
 func testMutexWithLockAssignsOverButStillReturnsIt() {
   let m = Mutex(NonSendableKlass())
-  let _ = m.withLock { (state: inout sending NonSendableKlass) -> NonSendableKlass in
+  let _ = m.withLock { (state: inout sending NonSendableKlass) in
     state = NonSendableKlass()
     return state // expected-warning {{'inout sending' parameter 'state' cannot be returned}}
     // expected-note @-1 {{returning 'inout sending' parameter 'state' risks concurrent access as caller assumes 'state' and result can be sent to different isolation domains}}
@@ -63,7 +63,7 @@ func testMutexWithLockAssignsOverButStillReturnsIt() {
 func testMutexWithLockAssignsToCapture() {
   let m = Mutex(NonSendableKlass())
   let m2 = NonSendableKlass()
-  let _ = m.withLock { (state: inout sending NonSendableKlass) -> NonSendableKlass in
+  let _ = m.withLock { (state: inout sending NonSendableKlass) in
     state = m2
     return state // expected-error {{'inout sending' parameter 'state' is accessible to code in the current isolation context at end of function}}
     // expected-note @-1 {{'state' risks causing races in between code in the current isolation context and caller uses since caller assumes value is not actor isolated}}

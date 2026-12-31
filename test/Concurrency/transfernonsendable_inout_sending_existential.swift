@@ -54,7 +54,7 @@ func getAsExistentialFromMutex() -> (any BoxProtocol)? {
 // MARK: - Variant: explicit closure signature
 
 func getAsExistentialExplicit() -> (any BoxProtocol)? {
-    return mutex.withLock { (state: inout sending Box?) -> (any BoxProtocol)? in
+    return mutex.withLock { (state: inout sending Box?) in
         let item = Box()
         state = item
         return item // expected-warning {{'item' cannot be returned}}
@@ -65,7 +65,7 @@ func getAsExistentialExplicit() -> (any BoxProtocol)? {
 // MARK: - Safe pattern: returning a Sendable value is still OK
 
 func getSendableFromMutex() -> String {
-    return mutex.withLock { (state: inout sending Box?) -> String in
+    return mutex.withLock { (state: inout sending Box?) in
         let item = Box()
         state = item
         return "ok"  // OK: String is Sendable, no region violation
