@@ -2619,9 +2619,8 @@ ParserStatus Parser::parseStmtCases(SmallVectorImpl<CaseStmt *> &cases,
 
       auto *Body = BraceStmt::createImplicit(Context, Start, Items, PreviousLoc);
       // A wildcard would make subsequent cases appear unreachable.
-      auto *Missing = ExprPattern::createParsed(
+      auto *Missing = ExprPattern::createImplicit(
           Context, new (Context) ErrorExpr(Start), CurDeclContext);
-      Missing->setImplicit();
       cases.push_back(CaseStmt::createImplicit(
           Context, CaseParentKind::Switch, CaseLabelItem(Missing), Body));
     }
