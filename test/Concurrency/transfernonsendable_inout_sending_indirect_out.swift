@@ -39,7 +39,7 @@ func testClosureReturnsInOutSendingParam() {
 
 // Same pattern but with an explicit closure body.
 func testClosureExplicitReturn() {
-  let _ = takeClosure { (x: inout sending NonSendableKlass) -> NonSendableKlass in
+  let _ = takeClosure { (x: inout sending NonSendableKlass) in
     return x // expected-error {{'inout sending' parameter 'x' cannot be returned}}
     // expected-note @-1 {{returning 'inout sending' parameter 'x' risks concurrent access as caller assumes 'x' and result can be sent to different isolation domains}}
   }
@@ -47,7 +47,7 @@ func testClosureExplicitReturn() {
 
 // Returning a value derived from the inout sending parameter.
 func testClosureReturnsDerivedValue() {
-  let _ = takeClosure { (x: inout sending NonSendableKlass) -> NonSendableKlass in
+  let _ = takeClosure { (x: inout sending NonSendableKlass) in
     let y = x
     return y // expected-error {{'y' cannot be returned}}
     // expected-note @-1 {{returning 'y' risks concurrent access to 'inout sending' parameter 'x' as caller assumes 'x' and result can be sent to different isolation domains}}
@@ -56,14 +56,14 @@ func testClosureReturnsDerivedValue() {
 
 // Safe case: closure returns a fresh value (should NOT produce an error).
 func testClosureReturnsFreshValue() {
-  let _ = takeClosure { (x: inout sending NonSendableKlass) -> NonSendableKlass in
+  let _ = takeClosure { (x: inout sending NonSendableKlass) in
     x = NonSendableKlass()
     return NonSendableKlass()
   }
 }
 
 func testClosureAssignsOverButStillReturnsIt() {
-  let _ = takeClosure { (state: inout sending NonSendableKlass) -> NonSendableKlass in
+  let _ = takeClosure { (state: inout sending NonSendableKlass) in
     state = NonSendableKlass()
     return state // expected-error {{'inout sending' parameter 'state' cannot be returned}}
     // expected-note @-1 {{returning 'inout sending' parameter 'state' risks concurrent access as caller assumes 'state' and result can be sent to different isolation domains}}
@@ -72,7 +72,7 @@ func testClosureAssignsOverButStillReturnsIt() {
 
 func testClosureAssignsToCapture() {
   let m2 = NonSendableKlass()
-  let _ = takeClosure { (state: inout sending NonSendableKlass) -> NonSendableKlass in
+  let _ = takeClosure { (state: inout sending NonSendableKlass) in
     state = m2
     return state // expected-error {{'inout sending' parameter 'state' cannot be returned}}
     // expected-note @-1 {{returning 'inout sending' parameter 'state' risks concurrent access as caller assumes 'state' and result can be sent to different isolation domains}}
@@ -131,7 +131,7 @@ func testSendingClosureReturnsInOutSendingParam() {
 
 // Same pattern but with an explicit closure body.
 func testSendingClosureExplicitReturn() {
-  let _ = takeSendingClosure { (x: inout sending NonSendableKlass) -> NonSendableKlass in
+  let _ = takeSendingClosure { (x: inout sending NonSendableKlass) in
     return x // expected-warning {{'inout sending' parameter 'x' cannot be returned}}
     // expected-note @-1 {{returning 'inout sending' parameter 'x' risks concurrent access as caller assumes 'x' and result can be sent to different isolation domains}}
   }
@@ -139,7 +139,7 @@ func testSendingClosureExplicitReturn() {
 
 // Returning a value derived from the inout sending parameter.
 func testSendingClosureReturnsDerivedValue() {
-  let _ = takeSendingClosure { (x: inout sending NonSendableKlass) -> NonSendableKlass in
+  let _ = takeSendingClosure { (x: inout sending NonSendableKlass) in
     let y = x
     return y // expected-warning {{'y' cannot be returned}}
     // expected-note @-1 {{returning 'y' risks concurrent access to 'inout sending' parameter 'x' as caller assumes 'x' and result can be sent to different isolation domains}}
@@ -148,14 +148,14 @@ func testSendingClosureReturnsDerivedValue() {
 
 // Safe case: closure returns a fresh value (should NOT produce an error).
 func testSendingClosureReturnsFreshValue() {
-  let _ = takeSendingClosure { (x: inout sending NonSendableKlass) -> NonSendableKlass in
+  let _ = takeSendingClosure { (x: inout sending NonSendableKlass) in
     x = NonSendableKlass()
     return NonSendableKlass()
   }
 }
 
 func testSendingClosureAssignsOverButStillReturnsIt() {
-  let _ = takeSendingClosure { (state: inout sending NonSendableKlass) -> NonSendableKlass in
+  let _ = takeSendingClosure { (state: inout sending NonSendableKlass) in
     state = NonSendableKlass()
     return state // expected-warning {{'inout sending' parameter 'state' cannot be returned}}
     // expected-note @-1 {{returning 'inout sending' parameter 'state' risks concurrent access as caller assumes 'state' and result can be sent to different isolation domains}}
@@ -164,7 +164,7 @@ func testSendingClosureAssignsOverButStillReturnsIt() {
 
 func testSendingClosureAssignsToCapture() {
   let m2 = NonSendableKlass()
-  let _ = takeSendingClosure { (state: inout sending NonSendableKlass) -> NonSendableKlass in
+  let _ = takeSendingClosure { (state: inout sending NonSendableKlass) in
     state = m2
     return state // expected-error {{returning 'state' as a 'sending' result risks causing data races}}
     // expected-note @-1 {{returning 'state' risks causing data races since the caller assumes that 'state' can be safely sent to other isolation domains}}

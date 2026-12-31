@@ -47,6 +47,7 @@
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/SmallString.h"
+#include "llvm/Support/Casting.h"
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/Format.h"
 #include <cmath>
@@ -1448,6 +1449,12 @@ FunctionType::ExtInfo ClosureEffectsRequest::evaluate(
                                              : ExecutionSemantics::AtMostOnce;
   }
 
+  bool hasSendingResult = false;
+  if (expr->hasExplicitResultType()) {
+    hasSendingResult =
+        isa_and_nonnull<SendingTypeRepr>(expr->getExplicitResultTypeRepr());
+  }
+
   if (throws || async) {
     if (expr->getThrowsLoc().isValid() && !expr->getExplicitThrownTypeRepr())
       diagnoseUntypedThrows(expr, expr->getThrowsLoc());
@@ -1466,6 +1473,7 @@ FunctionType::ExtInfo ClosureEffectsRequest::evaluate(
         .withAsync(async)
         .withSendable(sendable)
         .withExecutionSemantics(executionSemantics)
+        .withSendingResult(hasSendingResult)
         .build();
   }
 
@@ -1481,6 +1489,7 @@ FunctionType::ExtInfo ClosureEffectsRequest::evaluate(
       .withAsync(bool(findAsyncNode(expr)))
       .withSendable(sendable)
       .withExecutionSemantics(executionSemantics)
+      .withSendingResult(hasSendingResult)
       .build();
 }
 

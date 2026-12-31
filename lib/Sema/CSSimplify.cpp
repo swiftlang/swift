@@ -12750,12 +12750,14 @@ bool ConstraintSystem::resolveClosure(TypeVariableType *typeVar,
         closureExtInfo = closureExtInfo.withExecutionSemantics(semantics);
       }
     }
-  }
 
-  // Propagate sending result from the contextual type to the closure.
-  if (auto contextualFnType = contextualType->getAs<FunctionType>()) {
-    if (contextualFnType->hasExtInfo() && contextualFnType->hasSendingResult())
-      closureExtInfo = closureExtInfo.withSendingResult();
+    // Explicit result overrides the inference, otherwise it's okay to infer
+    // whether result is `sending` from a contextual type.
+    if (!closure->hasExplicitResultType()) {
+      if (contextualFnType->hasExtInfo() &&
+          contextualFnType->hasSendingResult())
+        closureExtInfo = closureExtInfo.withSendingResult();
+    }
   }
 
   // Isolated parameters override any other kind of isolation we might infer.
