@@ -51,7 +51,10 @@ void SILGenFunction::prepareEpilog(
           worklist.push_back(resultType);
           while (!worklist.empty()) {
             auto ty = worklist.pop_back_val();
-            if (auto tupleType = ty.getASTType()->getAs<TupleType>()) {
+            auto tupleType = ty.getASTType()->getAs<TupleType>();
+            // A tuple containing a pack expansion is a single opaque value, so
+            // it is a leaf, not flattened.
+            if (tupleType && !tupleType->containsPackExpansionType()) {
               assert(!fnConv.useLoweredAddresses() &&
                      "expanding tuple in non-opaque-values exit block?!");
               // Push tuple elements in reverse order (resulting in later tuple
@@ -119,11 +122,13 @@ static SILType getReturnResultType(SILGenFunction &SGF) {
 
 /// Given a list of direct results and a tuple type result value, reconstruct
 /// the tuple value by walking its type left -> to -> right, consuming one
-/// direct result per non-tuple type leaf. An empty tuple consumes none.
+/// direct result per non-tuple type leaf. An empty tuple consumes none. A tuple
+/// containing a pack expansion is a single opaque value, so it is a leaf.
 static SILValue
 rebuildTupleFromDirectResults(SILGenFunction &SGF, SILLocation loc,
                               SILType type, ArrayRef<SILValue> &directResults) {
-  if (!type.isTuple()) {
+  auto tupleType = type.getAs<TupleType>();
+  if (!tupleType || tupleType->containsPackExpansionType()) {
     ASSERT(!directResults.empty() && "fewer direct results than tuple leaves");
     auto leaf = directResults.front();
     directResults = directResults.drop_front();
