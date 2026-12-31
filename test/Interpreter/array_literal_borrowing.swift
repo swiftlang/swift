@@ -6,6 +6,10 @@
 // UNSUPPORTED: use_os_stdlib
 // UNSUPPORTED: back_deployment_runtime
 
+// With opaque values, nothing extends the storage's lifetime to cover the
+// span's uses.
+// XFAIL: swift_test_mode_optimize_none_with_opaque_values
+
 // Array literals of types that conform to ExpressibleByBorrowingArrayLiteral
 // store their elements contiguously and pass a span of them to the
 // initializer. The storage doesn't depend on InlineArray, so this works with
