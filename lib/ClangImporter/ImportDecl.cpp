@@ -8188,11 +8188,6 @@ SwiftDeclConverter::importAsOptionSetType(DeclContext *dc, Identifier name,
   synthesizer.makeStructRawValued(structDecl, underlyingType,
                                   {KnownProtocolKind::OptionSet});
   Impl.addOptionSetTypealiases(structDecl);
-
-  // Array literals of the option set can use SetAlgebra's
-  // ExpressibleByConsumingArrayLiteral initializer.
-  Impl.addConsumingLiteralConformance(
-      structDecl, KnownProtocolKind::ExpressibleByConsumingArrayLiteral);
   return structDecl;
 }
 

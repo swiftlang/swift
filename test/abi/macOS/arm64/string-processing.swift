@@ -72,3 +72,6 @@ Added: _$s17_StringProcessing7DSLTreeV4_ASTO9GroupKindV9lookaheadAGvpZMV
 
 // Added ExpressibleByAnyArrayLiteral conformance
 Added: _$s17_StringProcessing15_CompileOptionsVs28ExpressibleByAnyArrayLiteralAAMc
+
+// Added ExpressibleByConsumingArrayLiteral conformance, through SetAlgebra
+Added: _$s17_StringProcessing15_CompileOptionsVs34ExpressibleByConsumingArrayLiteralAAMc

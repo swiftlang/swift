@@ -341,7 +341,5 @@ extension ${Self} : SIMDScalar {
 %end
 
 %for n in vectorscalarCounts:
-@available(SwiftStdlib 6.6, *)
-extension SIMD${n}: ExpressibleByConsumingArrayLiteral { }
 
 %end

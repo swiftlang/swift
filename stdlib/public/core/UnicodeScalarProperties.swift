@@ -1547,8 +1547,3 @@ extension Unicode.Scalar.Properties {
     return _swift_stdlib_getNumericValue(_scalar.value)
   }
 }
-
-// Array literals of this option set use SetAlgebra's
-// ExpressibleByConsumingArrayLiteral initializer.
-@available(SwiftStdlib 6.6, *)
-extension Unicode.Scalar.Properties._BinaryProperties: ExpressibleByConsumingArrayLiteral { }

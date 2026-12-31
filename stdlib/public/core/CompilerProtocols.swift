@@ -577,6 +577,7 @@ public protocol ExpressibleByBorrowingArrayLiteral: ExpressibleByAnyArrayLiteral
 ///
 /// See `ExpressibleByArrayLiteral` for more information about array literals.
 @available(SwiftStdlib 6.6, *)
+@reparentable
 public protocol ExpressibleByConsumingArrayLiteral: ExpressibleByAnyArrayLiteral, ~Copyable {
   /// The type of the elements of an array literal.
   @_nonoverride associatedtype ArrayLiteralElement: ~Copyable
@@ -734,6 +735,24 @@ public protocol ExpressibleByArrayLiteral: ExpressibleByAnyArrayLiteral, ~Copyab
 extension ExpressibleByArrayLiteral: @reparented ExpressibleByAnyArrayLiteral
   where Self: ~Copyable { }
 
+extension ExpressibleByArrayLiteral {
+  /// Creates an instance by passing the elements of an array to
+  /// `init(arrayLiteral:)`.
+  ///
+  /// Default implementations of `ExpressibleByConsumingArrayLiteral`'s
+  /// initializer use this to behave exactly like the conforming type's
+  /// `init(arrayLiteral:)`.
+  @export(implementation)
+  internal static func _fromArrayLiteralElements(
+    _ elements: [ArrayLiteralElement]
+  ) -> Self {
+    // A variadic parameter is passed as an array.
+    let make: (ArrayLiteralElement...) -> Self = Self.init(arrayLiteral:)
+    return unsafe unsafeBitCast(
+      make, to: (([ArrayLiteralElement]) -> Self).self)(elements)
+  }
+}
+
 /// A type that can be initialized using dictionary literal syntax.
 ///
 /// This is a base protocol common to the various
@@ -760,6 +779,7 @@ public protocol ExpressibleByAnyDictionaryLiteral: ~Escapable, ~Copyable {
 /// See `ExpressibleByDictionaryLiteral` for more information about dictionary
 /// literals.
 @available(SwiftStdlib 6.6, *)
+@reparentable
 public protocol ExpressibleByConsumingDictionaryLiteral:
     ExpressibleByAnyDictionaryLiteral, ~Copyable {
   /// The key type of a dictionary literal.

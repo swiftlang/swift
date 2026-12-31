@@ -84,6 +84,11 @@ Protocol ExpressibleByArrayLiteral has generic signature change from to <Self : 
 Protocol ExpressibleByDictionaryLiteral has added inherited protocol ExpressibleByAnyDictionaryLiteral
 Constructor ExpressibleByDictionaryLiteral.init(dictionaryLiteral:) has generic signature change from <Self where Self : Swift.ExpressibleByDictionaryLiteral> to <Self where Self : Swift.ExpressibleByDictionaryLiteral, Self : ~Copyable>
 Protocol ExpressibleByDictionaryLiteral has generic signature change from to <Self : Swift.ExpressibleByAnyDictionaryLiteral, Self : ~Copyable>
+Protocol OptionSet has added inherited protocol ExpressibleByConsumingArrayLiteral
+Protocol SetAlgebra has added inherited protocol ExpressibleByConsumingArrayLiteral
+Protocol SetAlgebra has generic signature change from <Self : Swift.Equatable, Self : Swift.ExpressibleByArrayLiteral> to <Self : Swift.Equatable, Self : Swift.ExpressibleByArrayLiteral, Self : Swift.ExpressibleByConsumingArrayLiteral>
+Protocol SIMD has added inherited protocol ExpressibleByConsumingArrayLiteral
+Protocol SIMD has generic signature change from <Self : Swift.CustomStringConvertible, Self : Swift.Decodable, Self : Swift.Encodable, Self : Swift.ExpressibleByArrayLiteral, Self : Swift.Hashable, Self : Swift.SIMDStorage, Self.MaskStorage : Swift.SIMD, Self.MaskStorage.Scalar : Swift.FixedWidthInteger, Self.MaskStorage.Scalar : Swift.SignedInteger> to <Self : Swift.CustomStringConvertible, Self : Swift.Decodable, Self : Swift.Encodable, Self : Swift.ExpressibleByArrayLiteral, Self : Swift.Hashable, Self : Swift.SIMDStorage, Self : Swift.ExpressibleByConsumingArrayLiteral, Self.MaskStorage : Swift.SIMD, Self.MaskStorage.Scalar : Swift.FixedWidthInteger, Self.MaskStorage.Scalar : Swift.SignedInteger>
 
 Constructor _SmallString.init(taggedCocoa:) has mangled name changing from 'Swift._SmallString.init(taggedCocoa: Swift.AnyObject) -> Swift._SmallString' to 'Swift._SmallString.init(taggedCocoa: Swift.AnyObject) -> Swift.Optional<Swift._SmallString>'
 Constructor _SmallString.init(taggedCocoa:) has return type change from Swift._SmallString to Swift._SmallString?
