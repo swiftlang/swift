@@ -668,7 +668,10 @@ unsigned SILFunctionConventions::getNumExpandedDirectSILResults(
   // type is a tuple, add its elements to the worklist.
   while (!flattenedElements.empty()) {
     auto ty = flattenedElements.pop_back_val();
-    if (auto tupleType = ty.getASTType()->getAs<TupleType>()) {
+    auto tupleType = ty.getASTType()->getAs<TupleType>();
+    // A tuple containing a pack expansion is a single opaque value; count it
+    // as one element.
+    if (tupleType && !tupleType->containsPackExpansionType()) {
       for (auto index :
            llvm::reverse(indices(tupleType->getElementTypes()))) {
         flattenedElements.push_back(ty.getTupleElementType(index));
