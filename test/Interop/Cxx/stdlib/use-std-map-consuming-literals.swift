@@ -4,6 +4,7 @@
 
 // REQUIRES: executable_test
 // REQUIRES: swift_feature_CollectionLiteralsWithOwnership
+// REQUIRES: OS=macosx || OS=linux-gnu
 // UNSUPPORTED: use_os_stdlib
 // UNSUPPORTED: back_deployment_runtime
 
