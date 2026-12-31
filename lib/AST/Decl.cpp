@@ -5853,8 +5853,10 @@ bool ValueDecl::isUsableFromInline() const {
   if (auto *api = ABIRoleInfo(this).getAPICounterpart())
     return api->isUsableFromInline();
 
+  // An explicitly exported interface is ABI-public even when the
+  // declaration is not accessible to source-level clients.
   if (getAttrs().hasAttribute<UsableFromInlineAttr>() ||
-      isAlwaysEmittedIntoClient() ||
+      isAlwaysEmittedIntoClient() || isNeverEmittedIntoClient() ||
       hasAttributeWithInlinableSemantics())
     return true;
 
@@ -5862,6 +5864,7 @@ bool ValueDecl::isUsableFromInline() const {
     auto *storage = accessor->getStorage();
     if (storage->getAttrs().hasAttribute<UsableFromInlineAttr>() ||
         storage->isAlwaysEmittedIntoClient() ||
+        storage->isNeverEmittedIntoClient() ||
         storage->hasAttributeWithInlinableSemantics())
       return true;
   }
@@ -5870,6 +5873,7 @@ bool ValueDecl::isUsableFromInline() const {
     if (auto *namingDecl = opaqueType->getNamingDecl()) {
       if (namingDecl->getAttrs().hasAttribute<UsableFromInlineAttr>() ||
           namingDecl->isAlwaysEmittedIntoClient() ||
+          namingDecl->isNeverEmittedIntoClient() ||
           namingDecl->hasAttributeWithInlinableSemantics())
         return true;
     }
