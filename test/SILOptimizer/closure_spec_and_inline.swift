@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -O -module-name=test %s -emit-sil > /dev/null
 // RUN: %target-swift-frontend -parse-as-library -O -module-name=test %s -emit-sil | %FileCheck %s
 
 func closure(_ a: Int, b: Int) -> Bool {

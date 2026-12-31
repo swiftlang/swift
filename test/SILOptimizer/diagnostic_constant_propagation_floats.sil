@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -diagnostic-constant-propagation -o /dev/null -verify
 // RUN: %target-sil-opt %s -diagnostic-constant-propagation -o /dev/null -verify
 //
 // Tests for checking floating-point diagnostics produced by constant

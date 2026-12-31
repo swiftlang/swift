@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -o /dev/null -sil-verify-all -module-name Swift -enable-experimental-feature LifetimeDependence
 // RUN: %target-sil-opt %s \
 // RUN:   -o /dev/null \
 // RUN:   -sil-verify-all \

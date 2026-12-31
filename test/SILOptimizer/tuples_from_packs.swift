@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -O -Xllvm -sil-print-types -emit-sil %s > /dev/null
 // RUN: %target-swift-frontend -parse-as-library -O -Xllvm -sil-print-types -emit-sil %s | %FileCheck %s
 
 @_transparent func makeTuple<each T>(_ t: repeat each T) -> (repeat each T) {

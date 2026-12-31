@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil %s -Xllvm -sil-disable-pass=DiagnosticConstantPropagation,OnoneSimplification -Xllvm -sil-disable-pass-only-function='$s26testflag_disable_pass_only4foo1SiyF' > /dev/null
 // RUN: %target-swift-frontend -emit-sil %s -Xllvm -sil-disable-pass=DiagnosticConstantPropagation,OnoneSimplification -Xllvm -sil-disable-pass-only-function='$s26testflag_disable_pass_only4foo1SiyF' | %FileCheck %s
 
 // CHECK-LABEL: sil hidden [noinline] @$s26testflag_disable_pass_only4foo1SiyF :

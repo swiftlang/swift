@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types %s -deinit-devirtualizer -module-name=test -enable-experimental-cxx-interop -I %S/Inputs > /dev/null
 // RUN: %target-sil-opt -sil-print-types %s -deinit-devirtualizer -module-name=test -enable-experimental-cxx-interop -I %S/Inputs | %FileCheck %s
 
 

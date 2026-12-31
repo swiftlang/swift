@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil %s -target %target-swift-6.2-abi-triple > /dev/null
 // RUN: %target-swift-frontend -O -emit-sil %s -target %target-swift-6.2-abi-triple | %FileCheck %s --check-prefix=CHECK-SIL 
 
 public protocol P {

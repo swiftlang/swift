@@ -1,3 +1,5 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -onone-simplification -simplify-instruction=move_value > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -simplification -simplify-instruction=move_value > /dev/null
 // RUN: %target-sil-opt -enable-sil-verify-all %s -onone-simplification -simplify-instruction=move_value | %FileCheck --check-prefix=CHECK --check-prefix=CHECK-ONONE %s
 // RUN: %target-sil-opt -enable-sil-verify-all %s -simplification -simplify-instruction=move_value | %FileCheck --check-prefix=CHECK --check-prefix=CHECK-O %s
 

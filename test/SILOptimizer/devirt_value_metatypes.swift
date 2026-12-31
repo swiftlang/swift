@@ -1,4 +1,5 @@
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name devirt_value_metatypes -emit-sil -O %s > /dev/null
 // RUN: %target-swift-frontend -module-name devirt_value_metatypes -emit-sil -O %s | %FileCheck %s
 
 open class A {

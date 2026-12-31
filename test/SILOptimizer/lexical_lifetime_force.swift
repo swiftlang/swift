@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -enable-lexical-lifetimes=false -O -module-name=main %s > /dev/null
 // RUN: %target-swift-frontend -emit-sil -enable-lexical-lifetimes=false -O -module-name=main %s | %FileCheck %s
 
 

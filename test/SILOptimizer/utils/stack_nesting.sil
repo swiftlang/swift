@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -test-runner -sil-disable-input-verify %s -o /dev/null > /dev/null
 // RUN: %target-sil-opt               \
 // RUN:     -test-runner              \
 // RUN:     -sil-disable-input-verify \

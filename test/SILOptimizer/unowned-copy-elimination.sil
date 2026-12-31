@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -unowned-copy-elimination %s > /dev/null
 // RUN: %target-sil-opt -unowned-copy-elimination %s | %FileCheck %s
 
 sil_stage canonical

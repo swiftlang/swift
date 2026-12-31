@@ -1,3 +1,4 @@
+// RUN: not %target-swift-frontend -enable-sil-opaque-values -sil-verify-all -verify %s -parse-stdlib -emit-sil -o /dev/null
 // RUN: %target-swift-frontend -sil-verify-all -verify %s -parse-stdlib -emit-sil -o /dev/null
 
 

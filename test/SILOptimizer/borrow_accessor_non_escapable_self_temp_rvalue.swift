@@ -1,3 +1,5 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Osize -enable-library-evolution -enable-experimental-feature Lifetimes -module-name M -emit-sil %s > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -enable-library-evolution -enable-experimental-feature Lifetimes -module-name M -emit-sil %s > /dev/null
 // RUN: %target-swift-frontend -Osize -enable-library-evolution -enable-experimental-feature Lifetimes -module-name M -emit-sil %s | %FileCheck %s
 // RUN: %target-swift-frontend -O -enable-library-evolution -enable-experimental-feature Lifetimes -module-name M -emit-sil %s | %FileCheck %s
 

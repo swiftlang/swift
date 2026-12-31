@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -primary-file %s  -parse-as-library -Xllvm -sil-print-types -emit-sil -O > /dev/null
 // RUN: %target-swift-frontend -primary-file %s  -parse-as-library -Xllvm -sil-print-types -emit-sil -O | %FileCheck %s
 
 private func recFunc(_ x: Int32) -> Int32 {

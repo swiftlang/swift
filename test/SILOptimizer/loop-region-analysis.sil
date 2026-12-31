@@ -1,5 +1,6 @@
 // All bbs should have IDs that match the rpo order put out when printing with -emit-sorted-sil
 
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -module-name Swift -loop-region-view-text -o /dev/null > /dev/null
 // RUN: %target-sil-opt %s -module-name Swift -loop-region-view-text -o /dev/null | %FileCheck %s
 
 import Builtin

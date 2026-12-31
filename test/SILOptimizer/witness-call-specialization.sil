@@ -1,3 +1,5 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-experimental-feature Embedded %s -embedded-witness-call-specialization > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -embedded-witness-call-specialization > /dev/null
 // RUN: %target-sil-opt -enable-experimental-feature Embedded %s -embedded-witness-call-specialization | %FileCheck %s
 // RUN: %target-sil-opt %s -embedded-witness-call-specialization | %FileCheck --check-prefix=CHECKNE %s
 

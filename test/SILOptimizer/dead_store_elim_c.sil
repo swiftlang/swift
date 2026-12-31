@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -dead-store-elimination -I %S/Inputs/include > /dev/null
 // RUN: %target-sil-opt %s -dead-store-elimination -I %S/Inputs/include | %FileCheck %s
 
 sil_stage canonical

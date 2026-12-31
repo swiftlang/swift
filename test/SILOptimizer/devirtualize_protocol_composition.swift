@@ -1,3 +1,5 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -O -wmo -emit-sil  %s > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -Osize -wmo -emit-sil  %s > /dev/null
 // RUN: %target-swift-frontend -parse-as-library -O -wmo -emit-sil  %s | %FileCheck %s
 // RUN: %target-swift-frontend -parse-as-library -Osize -wmo -emit-sil  %s | %FileCheck %s
 

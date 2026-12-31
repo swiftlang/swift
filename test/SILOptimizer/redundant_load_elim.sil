@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enforce-exclusivity=none -enable-sil-verify-all %s -redundant-load-elimination > /dev/null
 // RUN: %target-sil-opt -sil-print-types -enforce-exclusivity=none -enable-sil-verify-all %s -redundant-load-elimination | %FileCheck %s
 
 

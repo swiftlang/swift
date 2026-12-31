@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-verify-all -late-copy-to-borrow-optimization %s > /dev/null
 // RUN: %target-sil-opt -sil-verify-all -late-copy-to-borrow-optimization %s | %FileCheck %s
 
 sil_stage canonical

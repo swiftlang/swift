@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -enable-experimental-feature SingleYieldFunctions -verify %s -o /dev/null
 // RUN: %target-swift-frontend -emit-sil -enable-experimental-feature SingleYieldFunctions -verify %s -o /dev/null
 
 // REQUIRES: swift_feature_SingleYieldFunctions

@@ -1,5 +1,5 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -sil-print-debuginfo -enable-sil-verify-all -mandatory-inlining -emit-verbose-sil %s > /dev/null
 // RUN: %target-sil-opt -sil-print-types -sil-print-debuginfo -enable-sil-verify-all -mandatory-inlining -emit-verbose-sil %s | %FileCheck %s
-
 import Builtin
 import Swift
 

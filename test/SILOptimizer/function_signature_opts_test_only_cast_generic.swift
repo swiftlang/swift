@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -parse-as-library -module-name Lib -target %target-future-triple %s > /dev/null
 // RUN: %target-swift-frontend -emit-sil -O -parse-as-library -module-name Lib -target %target-future-triple %s | %FileCheck %s
 
 // Regression test: Ensure that we notice the generic type on the

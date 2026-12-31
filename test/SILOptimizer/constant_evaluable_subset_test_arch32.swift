@@ -1,6 +1,8 @@
 // REQUIRES: PTRSIZE=32
 //
 // RUN: %empty-directory(%t)
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-silgen -primary-file %s -o %t/constant_evaluable_subset_test_arch32_silgen.sil
+// RUN: not %target-sil-opt -enable-sil-opaque-values -silgen-cleanup -raw-sil-inst-lowering -allocbox-to-stack -mandatory-inlining -constexpr-limit 3000 -test-constant-evaluable-subset %t/constant_evaluable_subset_test_arch32_silgen.sil > /dev/null 2> %t/error-output
 // RUN: %target-swift-frontend -emit-silgen -primary-file %s -o %t/constant_evaluable_subset_test_arch32_silgen.sil
 //
 // Run the (mandatory) passes on which constant evaluator depends, and test the

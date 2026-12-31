@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -test-runner -module-name=test -o /dev/null > /dev/null
 // RUN: %target-sil-opt %s -test-runner -module-name=test -o /dev/null | %FileCheck %s
 
 // REQUIRES: objc_interop

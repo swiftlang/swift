@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -module-name moveonly -sil-move-only-address-checker -move-only-address-checker-disable-lifetime-extension=true -enable-sil-verify-all %s > /dev/null
 // RUN: %target-sil-opt -sil-print-types -module-name moveonly -sil-move-only-address-checker -move-only-address-checker-disable-lifetime-extension=true -enable-sil-verify-all %s | %FileCheck %s
 
 // An opaque modify access modifies a value in place. SILGen uses one to move a

@@ -1,3 +1,7 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Onone -Xllvm -sil-print-types -emit-sil -parse-as-library %s > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Osize -Xllvm -sil-print-types -emit-sil -parse-as-library %s > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -Xllvm -sil-print-types -emit-sil -parse-as-library %s > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Ounchecked -Xllvm -sil-print-types -emit-sil -parse-as-library %s > /dev/null
 // RUN: %target-swift-frontend -Onone -Xllvm -sil-print-types -emit-sil -parse-as-library %s | %FileCheck %s --check-prefix=CHECK --check-prefix=NONE
 // RUN: %target-swift-frontend -Osize -Xllvm -sil-print-types -emit-sil -parse-as-library %s | %FileCheck %s --check-prefix=CHECK --check-prefix=OPT
 // RUN: %target-swift-frontend -O -Xllvm -sil-print-types -emit-sil -parse-as-library %s | %FileCheck %s --check-prefix=CHECK --check-prefix=OPT

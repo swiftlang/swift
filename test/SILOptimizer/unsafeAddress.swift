@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name Swift -emit-sil %s > /dev/null
 // RUN: %target-swift-frontend -module-name Swift -emit-sil %s | %FileCheck %s
 
 @_silgen_name("makeUpAPointer")

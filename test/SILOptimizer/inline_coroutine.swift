@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -primary-file %s -parse-as-library -module-name=test -emit-sil -O > /dev/null
 // RUN: %target-swift-frontend -primary-file %s -parse-as-library -module-name=test -emit-sil -O | %FileCheck %s
 
 // Check that co-routines are inlined, even if the yielded value is something non-trivial.

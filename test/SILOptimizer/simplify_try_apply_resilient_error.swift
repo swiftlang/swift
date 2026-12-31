@@ -2,6 +2,10 @@
 // RUN: split-file %s %t
 
 /// Lib built with library evolution: `NoCases` can gain cases in a future version.
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-module -enable-library-evolution -swift-version 6 -module-name Lib %t/Lib.swift -emit-module-path %t/Lib.swiftmodule
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -swift-version 6 -I %t -module-name Client %t/Client.swift > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-module -swift-version 6 -module-name Lib %t/Lib.swift -emit-module-path %t/Lib.swiftmodule
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -swift-version 6 -I %t -module-name Client %t/Client.swift > /dev/null
 // RUN: %target-swift-frontend -emit-module -enable-library-evolution -swift-version 6 \
 // RUN:   -module-name Lib %t/Lib.swift -emit-module-path %t/Lib.swiftmodule
 // RUN: %target-swift-frontend -emit-sil -O -swift-version 6 -I %t -module-name Client \

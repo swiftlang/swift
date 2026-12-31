@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-sil -o /dev/null -verify -module-name test -target %target-swift-6.2-abi-triple -enable-experimental-feature Lifetimes -Xllvm -sil-print-after=lifetime-dependence-insertion > /dev/null
 // RUN: %target-swift-frontend %s -emit-sil \
 // RUN:   -o /dev/null \
 // RUN:   -verify \

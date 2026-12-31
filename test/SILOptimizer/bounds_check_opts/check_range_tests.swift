@@ -1,3 +1,5 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-sil -O -disable-availability-checking > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-ir -O -disable-availability-checking > /dev/null
 // RUN: %target-swift-frontend %s -emit-sil -O -disable-availability-checking | %FileCheck %s
 // RUN: %target-swift-frontend %s -emit-ir -O -disable-availability-checking | %FileCheck %s --check-prefix=CHECK-IR
 

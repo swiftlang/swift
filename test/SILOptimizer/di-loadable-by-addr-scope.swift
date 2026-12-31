@@ -1,4 +1,5 @@
 // Make sure we don't crash when verifying.
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-ir %s -Onone -sil-verify-all -Xllvm -sil-print-debuginfo -o - > /dev/null
 // RUN: %target-swift-frontend -emit-ir %s -Onone -sil-verify-all \
 // RUN:   -Xllvm -sil-print-debuginfo -o - 2>&1 | %FileCheck %s
 

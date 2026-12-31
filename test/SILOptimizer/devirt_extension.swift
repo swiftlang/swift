@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil %s > /dev/null
 // RUN: %target-swift-frontend -O -emit-sil %s | %FileCheck %s
 
 protocol DrawingElementDispatch {}

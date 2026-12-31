@@ -1,3 +1,5 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all -generic-specializer %s > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all -generic-specializer %s | %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all -simplification -simplify-instruction=alloc_pack > /dev/null
 // RUN: %target-sil-opt -enable-sil-verify-all -generic-specializer %s | %FileCheck %s
 
 // Removing the pack rewires each pack_element_get to the stored address. If

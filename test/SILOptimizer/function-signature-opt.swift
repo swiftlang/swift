@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name test -emit-sil -O %s > /dev/null
 // RUN: %target-swift-frontend -module-name test -emit-sil -O %s | %FileCheck %s
 
 public enum MyError<T>: Swift.Error { case fail }

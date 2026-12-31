@@ -1,4 +1,5 @@
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name specialize_same_type_constraint -O -emit-sil -primary-file %s > /dev/null
 // RUN: %target-swift-frontend -module-name specialize_same_type_constraint -O -emit-sil -primary-file %s | %FileCheck %s
 
 protocol FirstChild {}

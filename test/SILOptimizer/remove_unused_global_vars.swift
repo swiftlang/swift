@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -primary-file %s -O -module-name=test -Xllvm -sil-print-types -emit-sil > /dev/null
 // RUN: %target-swift-frontend -parse-as-library -primary-file %s -O -module-name=test -Xllvm -sil-print-types -emit-sil | %FileCheck %s
 
 import SwiftShims

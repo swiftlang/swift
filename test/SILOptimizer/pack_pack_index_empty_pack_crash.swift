@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil -sil-verify-all %s > /dev/null
 // RUN: %target-swift-frontend -O -emit-sil -sil-verify-all %s | %FileCheck %s
 
 // Verify that generic specialization of a variadic generic function called

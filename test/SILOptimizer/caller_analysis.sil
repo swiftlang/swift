@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -caller-analysis-printer -o /dev/null > /dev/null
 // RUN: %target-sil-opt -enable-sil-verify-all %s -caller-analysis-printer -o /dev/null | %FileCheck --check-prefix=CHECK %s
 
 sil_stage canonical

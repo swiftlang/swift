@@ -1,6 +1,10 @@
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values %t/Library.swift -emit-module -package-name Package -module-name Library -emit-module-path %t/Library.swiftmodule
+// RUN: %target-swift-frontend -enable-sil-opaque-values %t/Downstream.swift -emit-sil -verify  -verify-additional-prefix fragile- -sil-verify-all -package-name Package -debug-diagnostic-names -I %t
+// RUN: %target-swift-frontend -enable-sil-opaque-values %t/Library.swift -emit-module -package-name Package -enable-library-evolution -module-name Library -emit-module-path %t/Library.swiftmodule
+// RUN: %target-swift-frontend -enable-sil-opaque-values %t/Downstream.swift -emit-sil -verify  -verify-additional-prefix resilient- -sil-verify-all -package-name Package -debug-diagnostic-names -I %t
 // RUN: %target-swift-frontend                                      \
 // RUN:     %t/Library.swift                                        \
 // RUN:     -emit-module                                            \

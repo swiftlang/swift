@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Osize -wmo -sil-verify-all -emit-sil %s -o /dev/null
 // RUN: %target-swift-frontend -Osize -wmo -sil-verify-all -emit-sil %s -o /dev/null
 
 public var storage = false

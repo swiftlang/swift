@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -enable-lifetime-resolution -sil-verify-all -verify %s
 // RUN: %target-swift-frontend -emit-sil -enable-lifetime-resolution -sil-verify-all -verify %s
 
 // Use-before-init diagnostics from LifetimeResolution, which match what

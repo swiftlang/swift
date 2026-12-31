@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil %s
 // RUN: %target-swift-frontend -O -emit-sil %s
 
 // Regression test: closure specialization crashed when an on-stack (non-escaping)

@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-ir  -primary-file %s > /dev/null
 // RUN: %target-swift-frontend -O -emit-ir  -primary-file %s | %FileCheck %s
 
 public struct PublicStruct {

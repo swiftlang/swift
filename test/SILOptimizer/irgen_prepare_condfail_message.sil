@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %s -irgen-prepare > /dev/null
 // RUN: %target-sil-opt -sil-print-types -enable-sil-verify-all %s -irgen-prepare | %FileCheck %s
 
 // IRGenPrepare lowers `Builtin.condfail_message` into a

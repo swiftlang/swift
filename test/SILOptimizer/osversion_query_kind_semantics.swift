@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-silgen -module-name h %s > /dev/null
 // RUN: %target-swift-frontend -emit-sil -O -module-name h %s
 // RUN: %target-swift-frontend -emit-silgen -module-name h %s | %FileCheck %s
 

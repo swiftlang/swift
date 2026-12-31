@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -parse-as-library -O -module-name=test -enable-experimental-feature LifetimeDependence -enable-experimental-feature AddressableTypes %s > /dev/null
 // RUN: %target-swift-frontend -emit-sil -parse-as-library -O -module-name=test \
 // RUN:   -enable-experimental-feature LifetimeDependence \
 // RUN:   -enable-experimental-feature AddressableTypes \

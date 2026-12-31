@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -semantic-arc-opts -enable-sil-verify-all > /dev/null
 // RUN: %target-sil-opt %s -copy-propagation -enable-sil-verify-all -o /dev/null
 // RUN: %target-sil-opt %s -sil-combine -enable-sil-verify-all -o /dev/null
 // RUN: %target-sil-opt %s -semantic-arc-opts -enable-sil-verify-all -o /dev/null

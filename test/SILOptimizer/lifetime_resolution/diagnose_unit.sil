@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -test-runner -verify -o /dev/null
 // RUN: %target-sil-opt %s -test-runner -verify -o /dev/null
 
 // Unit tests for the DiagnoseResolvedLifetimes pass. Each function is hand-written

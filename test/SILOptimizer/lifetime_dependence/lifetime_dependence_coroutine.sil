@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -early-inline -sil-print-types -enable-experimental-feature Lifetimes > /dev/null
 // RUN: %target-sil-opt %s \
 // RUN:   -early-inline \
 // RUN:   -sil-print-types \

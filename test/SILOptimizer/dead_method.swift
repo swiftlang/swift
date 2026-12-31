@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -primary-file %s %S/Inputs/public_class.swift -parse-as-library -emit-sil > /dev/null
 // RUN: %target-swift-frontend -O -primary-file %s %S/Inputs/public_class.swift -parse-as-library -emit-sil | %FileCheck %s
 
 private class Derived : Base {

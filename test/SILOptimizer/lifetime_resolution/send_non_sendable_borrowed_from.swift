@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -enable-lifetime-resolution -sil-verify-all -verify -swift-version 6 -module-name main %s -o /dev/null
 // RUN: %target-swift-frontend -emit-sil -enable-lifetime-resolution -sil-verify-all -verify \
 // RUN:   -swift-version 6 -module-name main %s -o /dev/null
 

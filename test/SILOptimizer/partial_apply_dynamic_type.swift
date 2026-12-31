@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-ir  %s
 // RUN: %target-swift-frontend -O -emit-ir  %s
 
 // Test that this does not crash

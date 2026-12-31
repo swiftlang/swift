@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -enable-lifetime-resolution -enable-experimental-feature MutateAndConsumeInDeinit -verify %s -o /dev/null
 // RUN: %target-swift-frontend -emit-sil -enable-lifetime-resolution -enable-experimental-feature MutateAndConsumeInDeinit -verify %s -o /dev/null
 //
 // REQUIRES: swift_feature_MutateAndConsumeInDeinit

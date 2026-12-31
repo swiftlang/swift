@@ -1,3 +1,5 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -bug-reducer-tester %s -bug-reducer-tester-failure-kind=opt-crasher -bug-reducer-tester-target-func='target_func_2' > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -bug-reducer-tester -bug-reducer-tester-failure-kind=opt-crasher %s > /dev/null
 // RUN: not --crash %target-sil-opt -bug-reducer-tester %s -bug-reducer-tester-failure-kind=opt-crasher -bug-reducer-tester-target-func='target_func'
 // RUN: %target-sil-opt -bug-reducer-tester %s -bug-reducer-tester-failure-kind=opt-crasher -bug-reducer-tester-target-func='target_func_2' | %FileCheck %s
 // RUN: %target-sil-opt -bug-reducer-tester -bug-reducer-tester-failure-kind=opt-crasher %s | %FileCheck %s

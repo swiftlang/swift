@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil -primary-file %s > /dev/null
 // RUN: %target-swift-frontend -O -emit-sil -primary-file %s | %FileCheck %s
 
 private var _storage: String? = nil

@@ -1,3 +1,5 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -O -module-name=test -emit-sil %s > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -O -module-name=test -emit-ir %s > /dev/null
 // RUN: %target-swift-frontend -parse-as-library -O -module-name=test -emit-sil %s | %FileCheck %s
 // RUN: %target-swift-frontend -parse-as-library -O -module-name=test -emit-ir %s | %FileCheck %s -check-prefix=CHECK-IR
 

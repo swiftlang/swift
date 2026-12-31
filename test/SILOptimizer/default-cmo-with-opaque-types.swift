@@ -1,6 +1,8 @@
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-module -wmo -enable-default-cmo -parse-as-library %t/Lib.swift -emit-module-path=%t/Lib.swiftmodule -module-name=Lib -enable-testing -I%t
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -sil-verify-all %t/Client.swift -I%t
 // RUN: %target-swift-frontend -emit-module -wmo -enable-default-cmo -parse-as-library %t/Lib.swift -emit-module-path=%t/Lib.swiftmodule -module-name=Lib -enable-testing -I%t
 
 /// TEST: Deserializing Lib module should not cause an assert fail.

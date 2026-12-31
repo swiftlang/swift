@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types %s -phi-expansion > /dev/null
 // RUN: %target-sil-opt -sil-print-types %s -phi-expansion | %FileCheck %s
 
 sil_stage canonical

@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -parse-serialized-sil -enable-sil-verify-all %s -array-property-opt > /dev/null
 // RUN: %target-sil-opt -parse-serialized-sil -enable-sil-verify-all %s -array-property-opt | %FileCheck %s
 
 sil_stage canonical

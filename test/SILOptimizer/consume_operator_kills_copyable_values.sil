@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all -o - -sil-consume-operator-copyable-values-checker -verify %s
 // RUN: %target-sil-opt -enable-sil-verify-all -o - -sil-consume-operator-copyable-values-checker -verify %s
 
 // This file is meant for specific SIL patterns that may be hard to produce with

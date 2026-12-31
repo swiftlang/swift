@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -lifetime-resolution -sil-verify-all > /dev/null
 // RUN: %target-sil-opt %s -lifetime-resolution -sil-verify-all | %FileCheck %s --implicit-check-not assign --implicit-check-not diagnose
 
 // A dead-end `destroy_value` of a box places no requirement on its contents, which may be uninitialized there.

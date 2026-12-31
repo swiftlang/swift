@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil %s -parse-as-library -module-name K -o /dev/null -Xllvm -sil-print-closure-groups > /dev/null
 // RUN: %target-swift-frontend -emit-sil %s -parse-as-library -module-name K -o /dev/null -Xllvm -sil-print-closure-groups 2>&1 | %FileCheck %s --check-prefix=GROUPS
 
 // A closure group holds a function and every closure or local function it

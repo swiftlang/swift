@@ -1,3 +1,4 @@
+// RUN: not --crash %target-swift-frontend -enable-sil-opaque-values -verify %s -parse-stdlib -emit-sil -o /dev/null
 // RUN: %target-swift-frontend -verify %s -parse-stdlib -emit-sil -o /dev/null
 
 import Swift

@@ -4,6 +4,9 @@
 // Build a resilient module first: the key path's Output type must have opaque
 // (resilient) layout to reproduce the issue. (#89791 originally used
 // Foundation.Date; a local resilient type keeps this test SDK-independent.)
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-module %t/ResLib.swift -parse-as-library -O -swift-version 6 -enable-library-evolution -module-name ResLib -emit-module-path %t/ResLib.swiftmodule
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-module %t/BoxLib.swift -parse-as-library -O -swift-version 6 -enable-default-cmo -module-name BoxLib -I %t -emit-module-path %t/BoxLib.swiftmodule
+// RUN: %target-swift-frontend -enable-sil-opaque-values -c %t/Main.swift -parse-as-library -O -swift-version 6 -enable-default-cmo -sil-verify-all -I %t -module-name Main -o /dev/null
 // RUN: %target-swift-frontend -emit-module %t/ResLib.swift -parse-as-library -O -swift-version 6 -enable-library-evolution -module-name ResLib -emit-module-path %t/ResLib.swiftmodule
 
 // Build the generic key-path wrapper with cross-module optimization so that its

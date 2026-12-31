@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -primary-file %s
 // RUN: %target-swift-frontend -emit-sil -O -primary-file %s
 
 // Just make sure we skip the optimization and not crash here.

@@ -1,3 +1,4 @@
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values %s -target %target-future-triple -sil-verify-all -verify
 // RUN: %target-swift-emit-sil %s -target %target-future-triple -sil-verify-all -verify
 
 // `switch consume x { case let v as T: ... }` over a non-`Copyable` subject.

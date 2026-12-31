@@ -1,8 +1,8 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -primary-file %s -Onone -Xllvm -sil-print-types -emit-sil -Xllvm -sil-print-after=raw-sil-inst-lowering -Xllvm -sil-print-functions=$s3del1MC4fromAcA12WithDelegate_p_tKcfc -Xllvm -sil-print-types -Xllvm -sil-print-debuginfo -o /dev/null -module-name del > /dev/null
 // RUN: %target-swift-frontend -primary-file %s -Onone -Xllvm -sil-print-types -emit-sil -Xllvm \
 // RUN:   -sil-print-after=raw-sil-inst-lowering -Xllvm \
 // RUN:   -sil-print-functions=$s3del1MC4fromAcA12WithDelegate_p_tKcfc \
 // RUN:   -Xllvm -sil-print-types -Xllvm -sil-print-debuginfo -o /dev/null -module-name del 2>&1 | %FileCheck %s
-
 public protocol DelegateA {}
 public protocol DelegateB {}
 public protocol WithDelegate

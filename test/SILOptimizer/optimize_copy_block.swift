@@ -1,5 +1,6 @@
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t
+// RUN: %target-swift-frontend -enable-sil-opaque-values -I %t %t/test.swift -O -emit-sil > /dev/null
 // RUN: %target-swift-frontend -I %t %t/test.swift -O -emit-sil | %FileCheck %s
 
 // REQUIRES: objc_interop

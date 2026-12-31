@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name test -O -emit-sil -disable-availability-checking %s > /dev/null
 // RUN: %target-swift-frontend -module-name test -O -emit-sil -disable-availability-checking %s | %FileCheck %s
 
 // Issue #84819. The loop over the key paths is unrolled and the key paths are

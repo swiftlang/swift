@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name test -target %target-swift-5.1-abi-triple -sil-verify-all -Xllvm -sil-print-types -emit-sil %s > /dev/null
 // RUN: %target-swift-frontend -module-name test -target %target-swift-5.1-abi-triple -sil-verify-all -Xllvm -sil-print-types -emit-sil %s | %FileCheck --enable-var-scope --implicit-check-not='hop_to_executor' %s
 
 // REQUIRES: concurrency

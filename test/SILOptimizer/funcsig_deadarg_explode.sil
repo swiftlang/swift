@@ -1,6 +1,7 @@
 
 // This file makes sure that we do not explode dead parameters.
 
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all -function-signature-opts %s > /dev/null
 // RUN: %target-sil-opt -enable-sil-verify-all -function-signature-opts %s | %FileCheck %s
 // REQUIRES: asserts
 

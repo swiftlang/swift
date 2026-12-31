@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-sil -verify -sil-verify-all -module-name test -enable-experimental-feature Lifetimes
 // RUN: %target-swift-frontend %s -emit-sil \
 // RUN:   -verify \
 // RUN:   -sil-verify-all \

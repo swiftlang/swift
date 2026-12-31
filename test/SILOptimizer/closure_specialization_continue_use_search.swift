@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -sil-verify-all -module-name CS %s > /dev/null
 // RUN: %target-swift-frontend -emit-sil -O -sil-verify-all -module-name CS %s | %FileCheck %s
 
 public protocol Observer {

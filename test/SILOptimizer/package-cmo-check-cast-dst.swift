@@ -122,3 +122,5 @@ extension ResolvedStyledText {
 package class AnyTextModifier {
   func isEqual(to other: AnyTextModifier) -> Bool { fatalError() }
 }
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil %t/Lib.swift -package-name pkg -wmo -allow-non-resilient-access -package-cmo -enable-library-evolution -Xllvm -sil-print-function=topFunc -o %t/Lib.sil
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %t/Mod.swiftmodule -o %t/Mod.sil

@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -O -Xllvm -sil-print-types -emit-sil -solver-enable-promote-supertypes > /dev/null
 // RUN: %target-swift-frontend %s -O -Xllvm -sil-print-types -emit-sil -solver-enable-promote-supertypes | %FileCheck %s
 // RUN: %if swift_feature_OnceFunctions %{ %target-swift-frontend %s -O -emit-sil -sil-verify-all -solver-enable-promote-supertypes -enable-experimental-feature OnceFunctions -D ONCE_FUNCTIONS | %FileCheck %s --check-prefix=ONCE %}
 

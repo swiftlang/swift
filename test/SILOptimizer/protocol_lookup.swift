@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil -primary-file %s > /dev/null
 // RUN: %target-swift-frontend -O -emit-sil -primary-file %s | %FileCheck %s
 
 // Check that this file can be compiled using -O at all (it used to crash due to a bug in the SILCloner)

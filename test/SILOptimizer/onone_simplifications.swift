@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values  -primary-file %s -module-name=test -Xllvm -sil-print-types -Xllvm -sil-print-debuginfo -emit-sil > /dev/null
 // RUN: %target-swift-frontend  -primary-file %s -module-name=test -Xllvm -sil-print-types -Xllvm -sil-print-debuginfo -emit-sil | %FileCheck %s
 
 

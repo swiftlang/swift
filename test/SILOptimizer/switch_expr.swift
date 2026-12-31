@@ -1,3 +1,4 @@
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values -verify %s -o /dev/null
 // RUN: %target-swift-emit-sil -verify %s -o /dev/null
 
 func foo() -> Int {

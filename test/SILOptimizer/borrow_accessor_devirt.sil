@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all -devirtualizer %s > /dev/null
 // RUN: %target-sil-opt -enable-sil-verify-all -devirtualizer %s | %FileCheck %s
 
 // The result of a borrow accessor call is a borrow scope. When the call is

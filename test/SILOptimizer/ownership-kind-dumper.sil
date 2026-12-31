@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -ownership-dumper %s -o /dev/null > /dev/null
 // RUN: %target-sil-opt -ownership-dumper %s -o /dev/null | %FileCheck %s
 
 sil_stage canonical

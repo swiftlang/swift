@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -parse-as-library -target %target-swift-6.2-abi-triple -emit-ir -O > /dev/null
 // RUN: %target-swift-frontend %s -parse-as-library -target %target-swift-6.2-abi-triple -emit-ir -O | %FileCheck %s --check-prefix=CHECK
 
 // Check that the MoveOnlyWrappedTypeEliminator doesn't crash

@@ -1,3 +1,5 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -onone-simplification -simplify-instruction=pack_length > /dev/null
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all %s -sil-combine > /dev/null
 // RUN: %target-sil-opt -enable-sil-verify-all %s -onone-simplification -simplify-instruction=pack_length | %FileCheck %s
 // RUN: %target-sil-opt -enable-sil-verify-all %s -sil-combine | %FileCheck %s
 

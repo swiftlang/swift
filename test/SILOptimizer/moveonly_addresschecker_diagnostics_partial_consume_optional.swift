@@ -1,6 +1,8 @@
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values %t/Library.swift -emit-module -module-name Library -emit-module-path %t/Library.swiftmodule
+// RUN: %target-swift-frontend -enable-sil-opaque-values %t/Downstream.swift -emit-sil -verify -sil-verify-all -I %t
 // RUN: %target-swift-frontend                                      \
 // RUN:     %t/Library.swift                                        \
 // RUN:     -emit-module                                            \

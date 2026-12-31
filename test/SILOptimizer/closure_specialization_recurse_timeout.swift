@@ -1,3 +1,4 @@
+// RUN: %{python} %S/../Inputs/timeout.py 20 %target-swift-frontend -enable-sil-opaque-values -O %s -emit-sil
 // RUN: %{python} %S/../Inputs/timeout.py 20 %target-swift-frontend -O %s -emit-sil
 
 func genericChain<T, U, V>(

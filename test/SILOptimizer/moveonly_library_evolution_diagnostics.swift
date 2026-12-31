@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -sil-verify-all -verify -emit-sil -enable-library-evolution %s
 // RUN: %target-swift-frontend -O -sil-verify-all -verify -emit-sil -enable-library-evolution %s
 
 // rdar://173376043 (Improve diagnostics for Compiler crash: ~Copyable protocol extension with public settable property + library evolution)

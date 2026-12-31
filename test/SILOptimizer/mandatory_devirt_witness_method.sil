@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -module-name=test -enable-sil-verify-all %s -mandatory-performance-optimizations -performance-diagnostics > /dev/null
 // RUN: %target-sil-opt -module-name=test -enable-sil-verify-all %s -mandatory-performance-optimizations -performance-diagnostics | %FileCheck %s
 
 sil_stage canonical

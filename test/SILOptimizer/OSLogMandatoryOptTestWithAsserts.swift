@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -primary-file %s -sil-verify-all
 // RUN: %target-swift-frontend -emit-sil -primary-file %s -sil-verify-all 
 
 // REQUIRES: VENDOR=apple

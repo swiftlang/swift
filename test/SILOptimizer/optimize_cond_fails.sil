@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -cond-fail-optimization > /dev/null
 // RUN: %target-sil-opt %s -cond-fail-optimization | %FileCheck %s
 
 sil_stage canonical

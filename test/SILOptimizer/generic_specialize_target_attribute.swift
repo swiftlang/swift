@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-ir -parse-as-library -enable-experimental-feature TargetAttribute -target arm64-apple-macosx13.0 %s > /dev/null
 // RUN: %target-swift-frontend -O -emit-ir -parse-as-library -enable-experimental-feature TargetAttribute -target arm64-apple-macosx13.0 %s | %FileCheck %s
 
 // REQUIRES: swift_feature_TargetAttribute

@@ -1,3 +1,4 @@
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values -verify %s
 // RUN: %target-swift-emit-sil -verify %s
 
 struct Block {}

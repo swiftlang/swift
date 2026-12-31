@@ -1,6 +1,8 @@
 // RUN: %empty-directory(%t)
 // RUN: %{python} %utils/split_file.py -o %t %s
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-module -o %t/Module.swiftmodule %t/Module.swift -experimental-performance-annotations -enable-cmo-everything -wmo
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-ir %t/Main.swift -I%t -experimental-performance-annotations -enable-cmo-everything -wmo
 // RUN: %target-swift-frontend -emit-module -o %t/Module.swiftmodule %t/Module.swift -experimental-performance-annotations -enable-cmo-everything -wmo
 // RUN: %target-swift-frontend -emit-ir %t/Main.swift -I%t -experimental-performance-annotations -enable-cmo-everything -wmo
 

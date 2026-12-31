@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-ir -O -solver-disable-diagnose-valid-salvage > /dev/null
 // RUN: %target-swift-frontend %s -emit-ir -O -solver-disable-diagnose-valid-salvage | %FileCheck %s
 // RUN: %target-typecheck-verify-swift -solver-enable-diagnose-valid-salvage
 

@@ -1,3 +1,4 @@
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values -enable-experimental-feature Lifetimes -verify %s
 // RUN: %target-swift-emit-sil -enable-experimental-feature Lifetimes -verify %s
 
 // REQUIRES: swift_feature_Lifetimes

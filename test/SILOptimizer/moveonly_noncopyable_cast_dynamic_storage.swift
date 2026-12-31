@@ -1,3 +1,4 @@
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values -verify -target %target-future-triple -parse-as-library %s -o /dev/null
 // RUN: %target-swift-emit-sil -verify -target %target-future-triple -parse-as-library %s -o /dev/null
 
 // A cast that binds its payload out of non-`Copyable` storage consumes that

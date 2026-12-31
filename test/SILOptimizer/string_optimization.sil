@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -parse-serialized-sil -string-optimization -sil-combine > /dev/null
 // RUN: %target-sil-opt %s -parse-serialized-sil -string-optimization -sil-combine | %FileCheck %s
 
 sil_stage canonical

@@ -1,6 +1,9 @@
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values %t/Library.swift -parse-as-library -module-name Library -enable-experimental-feature ExtendedSpecializedAttribute -O -validate-tbd-against-ir=none -emit-module -emit-module-path %t/Library.swiftmodule -emit-ir -o %t/Library.ll
+// RUN: %target-swift-frontend -enable-sil-opaque-values %t/Library.swift -parse-as-library -module-name Library -enable-experimental-feature ExtendedSpecializedAttribute -emit-silgen -o - | not --crash %target-sil-opt -enable-sil-opaque-values -enable-experimental-feature ExtendedSpecializedAttribute -eager-specializer -eager-specializer > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values %t/Client.swift -parse-as-library -module-name Client -I %t -O -emit-ir -o - > /dev/null
 // RUN: %target-swift-frontend %t/Library.swift -parse-as-library -module-name Library -enable-experimental-feature ExtendedSpecializedAttribute -O -validate-tbd-against-ir=none -emit-module -emit-module-path %t/Library.swiftmodule -emit-ir -o %t/Library.ll
 // RUN: %FileCheck -check-prefix LIBRARY %s < %t/Library.ll
 // RUN: %FileCheck -check-prefix FAST-PATH %s < %t/Library.ll

@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil %s -o /dev/null
 // RUN: %target-swift-frontend -O -emit-sil %s -o /dev/null
 
 // CopySinking must not remove the copy of an owned value which is consumed by a `checked_cast_br`

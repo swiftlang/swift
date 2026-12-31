@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil %s -enable-experimental-feature TupleConformances > /dev/null
 // RUN: %target-swift-frontend -emit-sil %s -enable-experimental-feature TupleConformances | %FileCheck %s
 
 // REQUIRES: swift_feature_TupleConformances

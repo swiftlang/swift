@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -ownership-model-eliminator -enable-library-evolution %s > /dev/null
 // RUN: %target-sil-opt -sil-print-types -ownership-model-eliminator -enable-library-evolution %s | %FileCheck %s
 
 // copy_value and destroy_value operations are lowered away, except for

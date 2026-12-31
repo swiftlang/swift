@@ -2,6 +2,8 @@
 // patterns for nonescaping closures to make sure we process them all
 // correctly.
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -parse-stdlib -module-name Swift %s
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -parse-stdlib -module-name Swift %s
 // RUN: %target-swift-frontend -emit-sil -parse-stdlib -module-name Swift %s
 // RUN: %target-swift-frontend -emit-sil -O -parse-stdlib -module-name Swift %s
 

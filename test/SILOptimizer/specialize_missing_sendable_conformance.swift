@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -swift-version 5 -emit-sil %s > /dev/null
 // RUN: %target-swift-frontend -O -swift-version 5 -emit-sil %s | %FileCheck %s
 
 // A generic caller that passes a non-Sendable T where Sendable is required has

@@ -1,5 +1,5 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -test-constant-evaluator %s > /dev/null
 // RUN: %target-sil-opt -test-constant-evaluator %s 2>&1 | %FileCheck %s
-
 /// Tests for the skip functionality of the constant evaluator which is
 /// available in the stepwise evaluation mode. The evaluator will be run on
 /// every function defined below whose name starts with `interpret` prefix and

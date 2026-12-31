@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -module-name=test -O -Xllvm -sil-print-types -emit-sil  %s > /dev/null
 // RUN: %target-swift-frontend -module-name=test -O -Xllvm -sil-print-types -emit-sil  %s | %FileCheck %s
 
 // RUN: %empty-directory(%t) 

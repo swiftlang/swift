@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -module-name definite_init_moveonly -enable-sil-verify-all -definite-init %s > /dev/null
 // RUN: %target-sil-opt -module-name definite_init_moveonly -enable-sil-verify-all -definite-init %s | %FileCheck %s
 
 import Swift

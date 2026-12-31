@@ -1,3 +1,5 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -verify %s
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil -verify %s
 // RUN: %target-swift-frontend -emit-sil -verify %s
 // RUN: %target-swift-frontend -O -emit-sil -verify %s
 

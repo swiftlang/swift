@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -parse-as-library %s > /dev/null
 // RUN: %target-swift-frontend -emit-sil -O -parse-as-library %s | %FileCheck %s
 
 // The functions that the optimizer derives from a function with a '@section'

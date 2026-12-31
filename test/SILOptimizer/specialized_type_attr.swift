@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -parse-as-library -module-name M -enable-experimental-feature ExtendedSpecializedAttribute -O -emit-sil -o %t.sil
 // RUN: %target-swift-frontend %s -parse-as-library -module-name M -enable-experimental-feature ExtendedSpecializedAttribute -O -emit-sil -o %t.sil
 // RUN: %FileCheck -check-prefix GET %s < %t.sil
 // RUN: %FileCheck -check-prefix MODIFY %s < %t.sil

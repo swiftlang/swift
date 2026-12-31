@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -emit-sil %s -o /dev/null -verify
 // RUN: %target-swift-frontend -parse-as-library -emit-sil %s -o /dev/null -verify
 
 // Don't crash in the initializeStaticGlobalsPass when the global is not valid.

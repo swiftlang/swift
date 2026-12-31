@@ -1,4 +1,5 @@
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O %s > /dev/null
 // RUN: %target-swift-frontend -emit-sil -O %s | %FileCheck %s
 
 public protocol P {}

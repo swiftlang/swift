@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -sil-verify-all -verify -verify-ignore-unrelated %s -enable-builtin-module
 // RUN: %target-swift-frontend-typecheck -verify -verify-ignore-unrelated %s -DILLEGAL \
 // RUN:   -enable-builtin-module \
 // RUN:   -verify-additional-prefix illegal-

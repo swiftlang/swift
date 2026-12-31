@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -parse-as-library -emit-sil %s > /dev/null
 // RUN: %target-swift-frontend -O -parse-as-library -emit-sil %s | %FileCheck %s
 // REQUIRES: PTRSIZE=32,swift_stdlib_asserts
 

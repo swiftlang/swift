@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -O -module-name=test -target %target-swift-6.2-abi-triple -emit-sil > /dev/null
 // RUN: %target-swift-frontend %s -O -module-name=test -target %target-swift-6.2-abi-triple -emit-sil | %FileCheck %s
 
 public struct S {

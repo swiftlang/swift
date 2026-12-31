@@ -1,3 +1,6 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -c -o /dev/null -O -Xllvm -sil-print-after=inline %s > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -o /dev/null -O -Xllvm -sil-print-after=inline %s > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-module -o /dev/null -O -Xllvm -sil-print-after=inline %s > /dev/null
 // RUN: %target-swift-frontend -c -o /dev/null -O -Xllvm -sil-print-after=inline %s 2>&1 | %FileCheck %s --check-prefix NOTSKIPPING
 // RUN: %target-swift-frontend -emit-sil -o /dev/null -O -Xllvm -sil-print-after=inline %s 2>&1 | %FileCheck %s --check-prefix NOTSKIPPING
 // RUN: %target-swift-frontend -emit-module -o /dev/null -O -Xllvm -sil-print-after=inline %s 2>&1 | %FileCheck %s --check-prefix SKIPPING

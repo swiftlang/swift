@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -lifetime-resolution > /dev/null
 // RUN: %target-sil-opt %s -lifetime-resolution | %FileCheck %s
 
 // `inject_enum_addr` of a case without a payload initializes the whole enum.

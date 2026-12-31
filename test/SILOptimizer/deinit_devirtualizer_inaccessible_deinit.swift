@@ -1,6 +1,9 @@
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-module -O -wmo -parse-as-library -module-name Lib -emit-module-path %t/Lib.swiftmodule %t/Lib.swift
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -wmo -module-name main -I %t -sil-verify-all %t/Main.swift > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-ir -O -wmo -module-name main -I %t %t/Main.swift > /dev/null
 // RUN: %target-swift-frontend -emit-module -O -wmo -parse-as-library -module-name Lib -emit-module-path %t/Lib.swiftmodule %t/Lib.swift
 // RUN: %target-swift-frontend -emit-sil -O -wmo -module-name main -I %t -sil-verify-all %t/Main.swift | %FileCheck %s
 // RUN: %target-swift-frontend -emit-ir -O -wmo -module-name main -I %t %t/Main.swift | %FileCheck %s --check-prefix=IR --implicit-check-not='$s3Lib5InnerV'

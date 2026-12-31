@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -o /dev/null %s -O -cross-module-optimization -sil-verify-all
 // RUN: %target-swift-frontend -emit-sil -o /dev/null %s -O -cross-module-optimization -sil-verify-all
 
 // REQUIRES: OS=macosx

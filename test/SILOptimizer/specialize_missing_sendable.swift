@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil %s -O > /dev/null
 // RUN: %target-swift-frontend -emit-sil %s -O | %FileCheck %s
 
 public final class Class<T: Sendable> {

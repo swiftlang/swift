@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Xllvm -sil-print-types -emit-sil -enable-experimental-concurrency -target %target-swift-5.1-abi-triple %s > /dev/null
 // RUN: %target-swift-frontend -Xllvm -sil-print-types -emit-sil -enable-experimental-concurrency -target %target-swift-5.1-abi-triple %s | %FileCheck %s
 // REQUIRES: concurrency
 

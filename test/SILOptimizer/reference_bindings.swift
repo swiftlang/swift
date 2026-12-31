@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -verify -sil-verify-all -enable-experimental-feature ReferenceBindings -emit-sil %s
 // RUN: %target-swift-frontend -verify -sil-verify-all -enable-experimental-feature ReferenceBindings -emit-sil %s
 
 // REQUIRES: swift_feature_ReferenceBindings

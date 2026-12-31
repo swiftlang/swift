@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -sdk %S/../SILGen/Inputs %s -o /dev/null -verify
 // RUN: %target-swift-frontend -emit-sil -sdk %S/../SILGen/Inputs %s -o /dev/null -verify
 
 // expected-warning@<unknown> * {{libc not found for }}

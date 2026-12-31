@@ -1,3 +1,12 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -O -Xllvm -sil-print-pass-name -emit-ir -o /dev/null > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -O -enable-destroy-hoisting=false -Xllvm -sil-print-pass-name -emit-ir -o /dev/null > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -O -enable-destroy-hoisting=true -Xllvm -sil-print-pass-name -emit-ir -o /dev/null > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -O -enable-copy-propagation=false -Xllvm -sil-print-pass-name -emit-ir -o /dev/null > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -O -enable-copy-propagation=false -enable-destroy-hoisting=false -Xllvm -sil-print-pass-name -emit-ir -o /dev/null > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -O -enable-copy-propagation=false -enable-destroy-hoisting=true -Xllvm -sil-print-pass-name -emit-ir -o /dev/null > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -O -enable-copy-propagation=optimizing -Xllvm -sil-print-pass-name -emit-ir -o /dev/null > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -O -enable-copy-propagation=optimizing -enable-destroy-hoisting=false -Xllvm -sil-print-pass-name -emit-ir -o /dev/null > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -O -enable-copy-propagation=optimizing -enable-destroy-hoisting=true -Xllvm -sil-print-pass-name -emit-ir -o /dev/null > /dev/null
 // RUN: %target-swift-frontend %s \
 // RUN:     -O \
 // RUN:     -Xllvm -sil-print-pass-name \

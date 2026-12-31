@@ -42,3 +42,4 @@ distributed actor MyServiceImpl: MyService {
 
 // The not used not-distributed method witness was dead eliminated:
 // CHECK:   method #MyService.nonDistributedMethod: <Self where Self : MyService> (isolated Self) -> () -> () : nil
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -O -emit-sil -target %target-swift-5.7-abi-triple -I %t > /dev/null

@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -whole-module-optimization -Xllvm -sil-print-types -emit-sil > /dev/null
 // RUN: %target-swift-frontend %s -whole-module-optimization -Xllvm -sil-print-types -emit-sil | %FileCheck %s
 
 public class C {

@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -enable-lifetime-resolution -sil-verify-all -module-name test -sil-stop-optzns-before-lowering-ownership %s > /dev/null
 // RUN: %target-swift-frontend -emit-sil -enable-lifetime-resolution -sil-verify-all -module-name test \
 // RUN:   -sil-stop-optzns-before-lowering-ownership %s | %FileCheck %s --enable-var-scope
 

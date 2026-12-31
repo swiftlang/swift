@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-sil -target %target-swift-5.7-abi-triple -O -sil-verify-all -module-name test -parse-as-library > /dev/null
 // RUN: %target-swift-frontend %s -emit-sil -target %target-swift-5.7-abi-triple -O -sil-verify-all -module-name test -parse-as-library | %FileCheck %s
 
 // Check that specializing a guaranteed class-to-class cast doesn't result in

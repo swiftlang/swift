@@ -1,3 +1,4 @@
+// RUN: %target-swift-emit-sil -enable-sil-opaque-values %s -target %target-future-triple -sil-verify-all -verify
 // RUN: %target-swift-emit-sil %s -target %target-future-triple -sil-verify-all -verify
 
 // Similar to moveonly_noncopyable_existential_cast_patterns.swift

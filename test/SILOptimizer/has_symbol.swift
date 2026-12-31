@@ -1,5 +1,7 @@
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-module -emit-module-path %t/Library.swiftmodule -parse-as-library %t/Library.swift -enable-library-evolution
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil %t/Client.swift -I %t -module-name test > /dev/null
 // RUN: %target-swift-frontend -O -emit-module -emit-module-path %t/Library.swiftmodule -parse-as-library %t/Library.swift -enable-library-evolution
 // RUN: %target-swift-frontend -O -emit-sil %t/Client.swift -I %t -module-name test | %FileCheck %s
 

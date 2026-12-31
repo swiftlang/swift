@@ -4,6 +4,7 @@
 
 // RUN: %empty-directory(%t) 
 // RUN: touch %t/empty.swift
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -parse-as-library -num-threads 2 -emit-module -emit-module-path=%t/Test.swiftmodule -module-name=Test %s %t/empty.swift -c -o %t/test.o -o %t/empty.o
 // RUN: %target-swift-frontend -O -parse-as-library -num-threads 2 -emit-module -emit-module-path=%t/Test.swiftmodule -module-name=Test %s %t/empty.swift -c -o %t/test.o -o %t/empty.o
 // RUN: %target-build-swift -O -wmo -module-name=Main -I%t %S/Inputs/global-functionptr-main.swift -c -o %t/main.o
 // RUN: %target-swiftc_driver %t/main.o %t/test.o %t/empty.o -o %t/a.out

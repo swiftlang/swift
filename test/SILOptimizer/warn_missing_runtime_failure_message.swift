@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-ir -O -enable-builtin-module -disable-access-control %s -o /dev/null > /dev/null
 // RUN: %target-swift-frontend -emit-ir -O -enable-builtin-module -disable-access-control -Wwarning MissingRuntimeFailureMessage -verify %s -o /dev/null
 // The group is off by default, so nothing is reported without -Wwarning.
 // RUN: %target-swift-frontend -emit-ir -O -enable-builtin-module -disable-access-control %s -o /dev/null 2>&1 | %FileCheck --allow-empty --check-prefix SILENT %s

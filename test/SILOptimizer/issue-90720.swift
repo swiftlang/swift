@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -sil-verify-all -emit-sil %s -o /dev/null
 // RUN: %target-swift-frontend -O -sil-verify-all -emit-sil %s -o /dev/null
 
 // Regression test for https://github.com/swiftlang/swift/issues/90720

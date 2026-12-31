@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all -closure-specialization %s > /dev/null
 // RUN: %target-sil-opt -enable-sil-verify-all -closure-specialization %s | %FileCheck %s
 
 // A value captured more than once, with a mark_dependence on it, must still be specialized:

@@ -1,3 +1,5 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -enable-library-evolution -primary-file %s -o /dev/null -verify
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil -enable-library-evolution -primary-file %s -o /dev/null -verify
 // RUN: %target-swift-frontend -emit-sil -enable-library-evolution -primary-file %s -o /dev/null -verify
 
 // Re-run with optimizations to check if -O does not make any difference

@@ -3,6 +3,10 @@
 // RUN: split-file %s %t/src
 
 // Build the FakeDistributedActorSystems dep module (with library evolution).
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-module -emit-module-path %t/FakeDistributedActorSystems.swiftmodule -module-name FakeDistributedActorSystems -target %target-swift-6.0-abi-triple -plugin-path %swift-plugin-dir -enable-library-evolution %S/../Distributed/Inputs/FakeDistributedActorSystems.swift
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-module -emit-module-path %t/GreeterAPILib.swiftmodule -module-name GreeterAPILib -target %target-swift-6.0-abi-triple -plugin-path %swift-plugin-dir -enable-library-evolution -I %t -O %t/src/GreeterAPILib.swift
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -module-name GreeterAPILib -target %target-swift-6.0-abi-triple -plugin-path %swift-plugin-dir -enable-library-evolution -I %t %t/src/GreeterAPILib.swift > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -module-name GreeterImplLib -target %target-swift-6.0-abi-triple -plugin-path %swift-plugin-dir -enable-library-evolution -I %t %t/src/GreeterImplLib.swift > /dev/null
 // RUN: %target-swift-frontend -emit-module                                    \
 // RUN:     -emit-module-path %t/FakeDistributedActorSystems.swiftmodule       \
 // RUN:     -module-name FakeDistributedActorSystems                           \

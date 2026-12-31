@@ -1,4 +1,6 @@
 // RUN: %empty-directory(%t)
+// RUN: %target-swift-frontend -enable-sil-opaque-values -I %t -O -emit-sil %s -enable-experimental-feature Lifetimes -disable-availability-checking > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -I %t -O -emit-ir %s -enable-experimental-feature Lifetimes -disable-availability-checking > /dev/null
 // RUN: %target-swift-frontend -I %t -O -emit-sil %s -enable-experimental-feature Lifetimes -disable-availability-checking | %FileCheck %s --check-prefix=CHECK-SIL
 // RUN: %target-swift-frontend -I %t -O -emit-ir %s -enable-experimental-feature Lifetimes -disable-availability-checking | %FileCheck %s --check-prefix=CHECK-IR
 

@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -enable-experimental-feature Lifetimes -module-name main %s > /dev/null
 // RUN: %target-swift-frontend -emit-sil -O -enable-experimental-feature Lifetimes -module-name main %s | %FileCheck %s
 
 // REQUIRES: swift_feature_Lifetimes

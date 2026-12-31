@@ -1,3 +1,4 @@
+// RUN: not %target-swift-frontend -enable-sil-opaque-values -parse-as-library -target %target-swift-5.1-abi-triple -enable-experimental-feature RawLayout -import-objc-header %S/Inputs/perf-annotations.h -emit-sil %s -o /dev/null -verify
 // RUN: %target-swift-frontend -parse-as-library -target %target-swift-5.1-abi-triple -enable-experimental-feature RawLayout -import-objc-header %S/Inputs/perf-annotations.h -emit-sil %s -o /dev/null -verify
 // RUN: %if swift_feature_OnceFunctions %{ %target-swift-frontend -parse-as-library -target %target-swift-5.1-abi-triple -enable-experimental-feature RawLayout -enable-experimental-feature OnceFunctions -D ONCE_FUNCTIONS -import-objc-header %S/Inputs/perf-annotations.h -emit-sil %s -o /dev/null -verify -verify-additional-prefix once- %}
 

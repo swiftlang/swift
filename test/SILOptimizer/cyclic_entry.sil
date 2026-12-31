@@ -1,4 +1,5 @@
 // RUN: %empty-directory(%t)
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-verify-all=false -enable-sil-verify-all=false -emit-sorted-sil -verify-continue-on-failure %s > /dev/null
 // RUN: %target-sil-opt -sil-verify-all=false -enable-sil-verify-all=false -emit-sorted-sil -verify-continue-on-failure %s 2>&1 | %FileCheck %s
 
 // REQUIRES: asserts

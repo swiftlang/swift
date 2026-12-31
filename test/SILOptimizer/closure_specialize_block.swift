@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -parse-as-library -O %s -emit-sil > /dev/null
 // RUN: %target-swift-frontend -parse-as-library -O %s -emit-sil | %FileCheck %s
 
 func callClosure<R>(_ body: () -> R) -> R {

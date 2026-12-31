@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Xllvm -sil-print-types -emit-sil -O -primary-file %s > /dev/null
 // RUN: %target-swift-frontend -Xllvm -sil-print-types -emit-sil -O -primary-file %s | %FileCheck %s
 
 // FIXME: Ideally, this should be a sil-opt test, but TypeRepr cannot model

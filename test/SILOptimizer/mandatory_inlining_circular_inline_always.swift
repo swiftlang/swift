@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -enable-experimental-feature InlineAlways -sil-verify-all -emit-sil %s -o /dev/null -verify
 // RUN: %target-swift-frontend -enable-experimental-feature InlineAlways -sil-verify-all -emit-sil %s -o /dev/null -verify
 
 // REQUIRES: swift_feature_InlineAlways

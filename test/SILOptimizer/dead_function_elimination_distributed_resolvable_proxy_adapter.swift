@@ -75,3 +75,4 @@ distributed actor GreeterImpl: Greeter {
 // CHECK-LABEL: GreeterImpl.$distributedProxyAdapter$currentSelf
 // CHECK: sil hidden [distributed_proxy_adapter_thunk]
 // CHECK-SAME: $@convention(method) @async (@guaranteed GreeterImpl) -> (@owned $Greeter, @error any Error)
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -O -emit-sil -target %target-swift-6.0-abi-triple -plugin-path %swift-plugin-dir -I %t > /dev/null

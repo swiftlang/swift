@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -emit-sil > /dev/null
 // RUN: %target-swift-frontend %s -emit-sil | %FileCheck %s
 
 // This is an integration check for the inout-deshadow pass, verifying that it

@@ -1,3 +1,4 @@
+// RUN: %sil-opt -enable-sil-opaque-values -temp-rvalue-elimination %s -o /dev/null
 // RUN: %sil-opt -temp-rvalue-elimination %s -o /dev/null 
 
 // This test exposes a bug in the MemBehavior cache invalidation mechanism.

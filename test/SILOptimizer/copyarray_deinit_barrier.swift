@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -module-name main -emit-sil %s > /dev/null
 // RUN: %target-swift-frontend -O -module-name main -emit-sil %s | %FileCheck %s
 
 // Builtin.copyArray reads through a pointer into storage owned by a class

@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-objc-interop -enable-sil-verify-all %s -jumpthread-simplify-cfg -common-subexpression-elimination > /dev/null
 // RUN: %target-sil-opt -enable-objc-interop -enable-sil-verify-all %s -jumpthread-simplify-cfg -common-subexpression-elimination | %FileCheck %s
 
 // REQUIRES: objc_codegen

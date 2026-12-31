@@ -1,3 +1,5 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil -Onone -sil-verify-all %s -enable-experimental-feature CoroutineAccessors -enable-experimental-feature Lifetimes -enable-callee-allocated-coro-abi > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -enable-lifetime-resolution -emit-sil -Onone -sil-verify-all %s -enable-experimental-feature CoroutineAccessors -enable-experimental-feature Lifetimes -enable-callee-allocated-coro-abi > /dev/null
 // RUN: %target-swift-frontend -emit-sil -Onone -sil-verify-all %s \
 // RUN:   -enable-experimental-feature CoroutineAccessors \
 // RUN:   -enable-experimental-feature Lifetimes \

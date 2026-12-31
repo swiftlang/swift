@@ -202,3 +202,4 @@ struct UfiHidStruct {
     return arg > 0 ? arg : 11
   }
 }
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types %t/Lib.swiftmodule -sil-verify-all -o %t/Lib.sil

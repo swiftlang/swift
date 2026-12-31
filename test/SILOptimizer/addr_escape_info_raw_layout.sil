@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -test-runner -o /dev/null -enable-experimental-feature RawLayout > /dev/null
 // RUN: %target-sil-opt %s -test-runner -o /dev/null \
 // RUN:   -enable-experimental-feature RawLayout \
 // RUN: | %FileCheck %s

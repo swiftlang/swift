@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values  %s -strip-object-headers > /dev/null
 // RUN: %target-sil-opt  %s -strip-object-headers | %FileCheck %s
 
 

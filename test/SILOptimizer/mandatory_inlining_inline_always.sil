@@ -1,3 +1,4 @@
+// RUN: env DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-objc-interop -module-name A -enable-sil-verify-all %s -inline-always-inlining > /dev/null
 // RUN: env DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib %target-sil-opt -sil-print-types -enable-objc-interop -module-name A -enable-sil-verify-all %s -inline-always-inlining | %FileCheck %s
 
 // guardmalloc is incompatible with ASAN

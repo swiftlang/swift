@@ -3,6 +3,7 @@
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t
 
+// RUN: %target-sil-opt -enable-sil-opaque-values %t/Lib.swiftmodule -sil-verify-all -o %t/Lib.sil
 // RUN: %target-build-swift %t/Lib.swift \
 // RUN: -module-name=Lib -package-name Pkg \
 // RUN: -parse-as-library -emit-module -emit-module-path %t/Lib.swiftmodule -I%t \

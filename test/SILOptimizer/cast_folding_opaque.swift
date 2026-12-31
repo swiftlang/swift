@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -enable-library-evolution -target %target-swift-5.1-abi-triple -Onone -Xllvm -sil-print-types -emit-sil -primary-file %s %S/Inputs/cast_folding_opaque_other.swift -module-name cast_folding_opaque > /dev/null
 // RUN: %target-swift-frontend -enable-library-evolution -target %target-swift-5.1-abi-triple -O -Xllvm -sil-print-types -emit-sil %s %S/Inputs/cast_folding_opaque_other.swift -module-name cast_folding_opaque
 // RUN: %target-swift-frontend -enable-library-evolution -target %target-swift-5.1-abi-triple -Onone -Xllvm -sil-print-types -emit-sil -primary-file %s %S/Inputs/cast_folding_opaque_other.swift -module-name cast_folding_opaque | %FileCheck %s
 

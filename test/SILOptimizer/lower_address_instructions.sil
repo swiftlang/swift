@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -lower-address-instructions > /dev/null
 // RUN: %target-sil-opt %s -lower-address-instructions | %FileCheck %s
 
 sil_stage canonical

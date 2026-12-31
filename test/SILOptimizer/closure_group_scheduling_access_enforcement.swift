@@ -1,3 +1,6 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil %s -module-name E -sil-verify-all -o - > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil %s -module-name E -Xllvm -sil-print-closure-groups -o /dev/null > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -emit-sil %s -module-name E -Xllvm -sil-print-after=access-enforcement-selection -Xllvm '-sil-print-function=$s1E7escapesSiyFyyXEfU0_' -o /dev/null > /dev/null
 // RUN: %target-swift-frontend -emit-sil %s -module-name E -sil-verify-all -o - | %FileCheck %s --check-prefix=SIL
 // RUN: %target-swift-frontend -emit-sil %s -module-name E -Xllvm -sil-print-closure-groups -o /dev/null 2>&1 | %FileCheck %s --check-prefix=GROUPS
 // RUN: %target-swift-frontend -emit-sil %s -module-name E -Xllvm -sil-print-after=access-enforcement-selection -Xllvm '-sil-print-function=$s1E7escapesSiyFyyXEfU0_' -o /dev/null 2>&1 | %FileCheck %s --check-prefix=PRINT

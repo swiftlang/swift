@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values %s -lifetime-resolution > /dev/null
 // RUN: %target-sil-opt %s -lifetime-resolution | %FileCheck %s
 
 // A `mark_dependence` on storage whose result is stored back into that storage.

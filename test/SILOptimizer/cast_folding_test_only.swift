@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -Xllvm -sil-print-types -emit-sil %s -target %target-future-triple > /dev/null
 // RUN: %target-swift-frontend -O -Xllvm -sil-print-types -emit-sil %s -target %target-future-triple | %FileCheck %s
 
 // A `checked_cast_addr_br test_only` whose outcome is statically known should

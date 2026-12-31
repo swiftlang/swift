@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-diagnostic-dead-function-elim -sil-verify-all %s > /dev/null
 // RUN: %target-sil-opt -sil-diagnostic-dead-function-elim -sil-verify-all %s | %FileCheck %s
 
 // CHECK-LABEL: sil @public_function_without_marker : $@convention(thin) () -> () {

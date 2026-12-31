@@ -5,6 +5,12 @@
 // UNSUPPORTED: OS=windows-msvc
 
 // Crash in a pass of the optimization pipeline.
+// RUN: not --crash %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -module-name=test %s -Xllvm -sil-crash-on-pass=cond-fail-optimization > /dev/null
+// RUN: not --crash %target-swift-frontend -enable-sil-opaque-values -emit-sil -Onone -module-name=test %s -Xllvm -sil-crash-on-pass=diagnose-infinite-recursion > /dev/null
+// RUN: not --crash %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -module-name=test %s -Xllvm -sil-crash-on-pass=stack-protection > /dev/null
+// RUN: not --crash %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -module-name=test %s -Xllvm -sil-crash-on-pass=cond-fail-optimization -Xllvm -sil-print-before=xyz > /dev/null
+// RUN: not --crash %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -module-name=test %s -compiler-assertions -Xllvm -sil-crash-on-pass=cond-fail-optimization > /dev/null
+// RUN: env SWIFT_DISABLE_SIL_PASS_CRASH_RERUN=1 not --crash %target-swift-frontend -enable-sil-opaque-values -emit-sil -O -module-name=test %s -Xllvm -sil-crash-on-pass=cond-fail-optimization > /dev/null
 // RUN: not --crash %target-swift-frontend -emit-sil -O -module-name=test %s -Xllvm -sil-crash-on-pass=cond-fail-optimization 2>&1 | %FileCheck %s
 
 // CHECK:         While running pass #[[N:[0-9]+]] SILFunctionTransform "CondFailOptimization"

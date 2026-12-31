@@ -1,3 +1,5 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-ir  %s > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -Osize -emit-ir  %s > /dev/null
 // RUN: %target-swift-frontend -O -emit-ir  %s | %FileCheck %s
 // RUN: %target-swift-frontend -Osize -emit-ir  %s | %FileCheck %s
 

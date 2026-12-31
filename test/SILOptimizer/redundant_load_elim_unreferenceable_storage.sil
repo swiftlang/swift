@@ -1,5 +1,6 @@
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t
+// RUN: %target-sil-opt -enable-sil-opaque-values -sil-print-types -enable-sil-verify-all %t/test.sil -I %t -enable-experimental-cxx-interop -redundant-load-elimination > /dev/null
 // RUN: %target-sil-opt -sil-print-types -enable-sil-verify-all %t/test.sil -I %t -enable-experimental-cxx-interop -redundant-load-elimination | %FileCheck %s
 
 // Test that RLE doesn't try to split a struct with unreferenceable storage.

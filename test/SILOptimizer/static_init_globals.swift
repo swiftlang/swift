@@ -1,3 +1,5 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -module-name=test -emit-sil > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values %s -O -module-name=test -emit-sil > /dev/null
 // RUN: %target-swift-frontend %s -module-name=test -emit-sil | %FileCheck %s
 // RUN: %target-swift-frontend %s -O -module-name=test -emit-sil | %FileCheck %s --check-prefix=CHECK --check-prefix=OPT
 

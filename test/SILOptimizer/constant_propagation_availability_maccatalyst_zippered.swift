@@ -7,6 +7,9 @@
 // RUN: %empty-directory(%t/macos)
 // RUN: %empty-directory(%t/maccatalyst)
 
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil -module-name Client -I %t/macos %s -target %target-cpu-apple-macosx10.53 -target-variant %target-cpu-apple-ios51.0-macabi > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil -module-name Client -I %t/macos %s -target %target-cpu-apple-macosx10.53 > /dev/null
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil -module-name Client -I %t/maccatalyst %s -target %target-cpu-apple-ios51.0-macabi > /dev/null
 // RUN: %target-swift-frontend -O -module-name ZipperedLib -emit-module -emit-module-path %t/macos/ZipperedLib.swiftmodule -target %target-cpu-apple-macosx10.15 -target-variant %target-cpu-apple-ios13.1-macabi %S/Inputs/constant_propagation_availability_zippered_lib.swift
 // RUN: %target-swift-frontend -O -module-name ZipperedLib -emit-module -emit-module-path %t/maccatalyst/ZipperedLib.swiftmodule -target %target-cpu-apple-ios13.1-macabi -target-variant %target-cpu-apple-macosx10.15 %S/Inputs/constant_propagation_availability_zippered_lib.swift
 

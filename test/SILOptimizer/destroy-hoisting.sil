@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -destroy-hoisting %s > /dev/null
 // RUN: %target-sil-opt -destroy-hoisting %s | %FileCheck %s
 
 sil_stage canonical

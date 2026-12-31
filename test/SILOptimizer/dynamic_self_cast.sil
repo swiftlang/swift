@@ -1,3 +1,4 @@
+// RUN: %target-sil-opt -enable-sil-opaque-values -enable-sil-verify-all -O %s > /dev/null
 // RUN: %target-sil-opt -enable-sil-verify-all -O %s | %FileCheck %s
 
 sil_stage raw

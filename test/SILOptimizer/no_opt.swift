@@ -1,3 +1,4 @@
+// RUN: %target-swift-frontend -enable-sil-opaque-values -O -emit-sil -Xllvm -sil-print-transform-blocks=false %s > /dev/null
 // RUN: %target-swift-frontend -O -emit-sil -Xllvm -sil-print-transform-blocks=false %s | %FileCheck %s
 
 func bar(_ x : Int) { }
