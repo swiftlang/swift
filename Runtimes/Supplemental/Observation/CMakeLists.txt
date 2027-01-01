@@ -115,6 +115,7 @@ target_link_libraries(swiftObservation PRIVATE
   swift_Concurrency
   $<$<PLATFORM_ID:Android>:swiftAndroid>
   $<$<PLATFORM_ID:Linux>:swiftGlibc>
+  $<$<PLATFORM_ID:WASI>:swiftWASILibc>
   $<$<PLATFORM_ID:Windows>:swiftWinSDK>
   $<$<BOOL:${SwiftSwiftDirectRuntime_FOUND}>:swiftSwiftDirectRuntime>)
 

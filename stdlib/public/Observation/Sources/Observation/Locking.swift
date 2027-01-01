@@ -46,6 +46,8 @@ import Musl
 import WinSDK
 #elseif canImport(Android)
 import Android
+#elseif canImport(WASILibc) && _runtime(_multithreaded)
+import wasi_pthread
 #elseif arch(wasm32)
 #else
 #error("Unsupported platform")
@@ -58,7 +60,7 @@ internal struct Lock {
   typealias Primitive = [(EMBEDDED_SWIFT_MUTEX_NUM_WORDS) of UInt]
   #elseif canImport(Darwin.os.lock)
   typealias Primitive = os_unfair_lock
-  #elseif canImport(Glibc) || canImport(Musl) || canImport(Bionic)
+  #elseif canImport(Glibc) || canImport(Musl) || canImport(Bionic) || (canImport(WASILibc) && _runtime(_multithreaded))
   #if os(FreeBSD) || os(OpenBSD)
   // BSD libc does not annotate the nullability of pthread APIs.
   // We should replace this with the appropriate API note in the platform
@@ -89,7 +91,7 @@ internal struct Lock {
     _swift_mutex_init(UnsafeMutableRawPointer(platformLock), 0)
     #elseif canImport(Darwin.os.lock)
     platformLock.initialize(to: os_unfair_lock())
-    #elseif canImport(Glibc) || canImport(Musl) || canImport(Bionic)
+    #elseif canImport(Glibc) || canImport(Musl) || canImport(Bionic) || (canImport(WASILibc) && _runtime(_multithreaded))
     let result = pthread_mutex_init(platformLock, nil)
     precondition(result == 0, "pthread_mutex_init failed")
     #elseif canImport(WinSDK)
@@ -104,7 +106,7 @@ internal struct Lock {
   fileprivate static func deinitialize(_ platformLock: PlatformLock) {
     #if $Embedded
     _swift_mutex_destroy(UnsafeMutableRawPointer(platformLock))
-    #elseif canImport(Glibc) || canImport(Musl) || canImport(Bionic)
+    #elseif canImport(Glibc) || canImport(Musl) || canImport(Bionic) || (canImport(WASILibc) && _runtime(_multithreaded))
     let result = pthread_mutex_destroy(platformLock)
     precondition(result == 0, "pthread_mutex_destroy failed")
     #endif
@@ -116,7 +118,7 @@ internal struct Lock {
     _swift_mutex_lock(UnsafeMutableRawPointer(platformLock))
     #elseif canImport(Darwin.os.lock)
     os_unfair_lock_lock(platformLock)
-    #elseif canImport(Glibc) || canImport(Musl) || canImport(Bionic)
+    #elseif canImport(Glibc) || canImport(Musl) || canImport(Bionic) || (canImport(WASILibc) && _runtime(_multithreaded))
     pthread_mutex_lock(platformLock)
     #elseif canImport(WinSDK)
     AcquireSRWLockExclusive(platformLock)
@@ -131,7 +133,7 @@ internal struct Lock {
     _swift_mutex_unlock(UnsafeMutableRawPointer(platformLock))
     #elseif canImport(Darwin.os.lock)
     os_unfair_lock_unlock(platformLock)
-    #elseif canImport(Glibc) || canImport(Musl) || canImport(Bionic)
+    #elseif canImport(Glibc) || canImport(Musl) || canImport(Bionic) || (canImport(WASILibc) && _runtime(_multithreaded))
     let result = pthread_mutex_unlock(platformLock)
     precondition(result == 0, "pthread_mutex_unlock failed")
     #elseif canImport(WinSDK)
