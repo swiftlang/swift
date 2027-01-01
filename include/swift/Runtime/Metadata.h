@@ -892,6 +892,12 @@ const ExtendedExistentialTypeShape *
 swift_getExtendedExistentialTypeShape(
             const NonUniqueExtendedExistentialTypeShape *shape);
 
+/// Copy the captured indices of a key path component whose indices are all
+/// trivial. Used as the copy witness of such components.
+SWIFT_RUNTIME_EXPORT SWIFT_CC(swift)
+void swift_copyKeyPathTrivialIndices(const void *src, void *dest,
+                                     size_t bytes);
+
 /// Perform a copy-assignment from one existential container to another.
 /// Both containers must be of the same existential type representable with the
 /// same number of witness tables.

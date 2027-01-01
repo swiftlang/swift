@@ -336,11 +336,11 @@ FUNCTION(NativeStrongRetainN, Swift, swift_retain_n, C_CC, AlwaysAvailable,
          EFFECT(RuntimeEffect::RefCounting),
          UNKNOWN_MEMEFFECTS)
 
-// void *swift_release_n(void *ptr, int32_t n);
+// void swift_release_n(void *ptr, int32_t n);
 FUNCTION(NativeStrongReleaseN, Swift, swift_release_n, C_CC, AlwaysAvailable,
-         RETURNS(RefCountedPtrTy),
+         RETURNS(VoidTy),
          ARGS(RefCountedPtrTy, Int32Ty),
-         ATTRS(NoUnwind, FirstParamReturned),
+         ATTRS(NoUnwind),
          EFFECT(RuntimeEffect::RefCounting, RuntimeEffect::Deallocating),
          UNKNOWN_MEMEFFECTS)
 
@@ -1465,7 +1465,7 @@ FUNCTION(GetExtendedExistentialTypeShape,
          Swift, swift_getExtendedExistentialTypeShape, C_CC,
          ParameterizedExistentialAvailability,
          RETURNS(TypeMetadataPtrTy),
-         ARGS(Int8PtrTy, Int8PtrPtrTy),
+         ARGS(Int8PtrTy),
          ATTRS(NoUnwind, WillReturn),
          EFFECT(RuntimeEffect::MetaData), // ?
          MEMEFFECTS(ArgMemOnly))
@@ -2348,7 +2348,7 @@ FUNCTION(GetKeyPath, Swift, swift_getKeyPath, C_CC, AlwaysAvailable,
          EFFECT(RuntimeEffect::Allocating),
          UNKNOWN_MEMEFFECTS)
 FUNCTION(CopyKeyPathTrivialIndices, Swift, swift_copyKeyPathTrivialIndices,
-         C_CC,  AlwaysAvailable,
+         SwiftCC, AlwaysAvailable,
          RETURNS(VoidTy),
          ARGS(Int8PtrTy, Int8PtrTy, SizeTy),
          ATTRS(NoUnwind),
@@ -2365,7 +2365,7 @@ FUNCTION(GetInitializedObjCClass, Swift, swift_getInitializedObjCClass,
 
 // void swift_objc_swift3ImplicitObjCEntrypoint(id self, SEL selector)
 FUNCTION(Swift3ImplicitObjCEntrypoint, Swift, swift_objc_swift3ImplicitObjCEntrypoint,
-         C_CC, AlwaysAvailable,
+         SwiftCC, AlwaysAvailable,
          RETURNS(VoidTy),
          ARGS(ObjCPtrTy, ObjCSELTy, Int8PtrTy, SizeTy, SizeTy, SizeTy, Int8PtrTy),
          ATTRS(NoUnwind),
