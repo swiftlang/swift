@@ -74,20 +74,27 @@ func awaitInClosure(_ c: Counter) -> [String: () async -> Int] {
   ["a": { await c.bump() }]
 }
 
-#if !NO_ERRORS
+// Where it's available, types that conform to
+// ExpressibleByAsyncConsumingArrayLiteral use its 'async' initializer, which
+// evaluates the elements in the enclosing context's isolation. The literal is
+// then a suspension point, but not marking it with 'await' is only a warning,
+// even in Swift 6 mode.
+// CHECK-LABEL: func_decl{{.*}}"crossActorUniqueArray(_:)"
+// CHECK: array_expr{{.*}}initializer="_Concurrency.(file).UniqueArray extension.init(arrayLiteralCapacity:asyncInitializingByAppendingWith:)
 @available(SwiftStdlib 6.6, *)
 func crossActorUniqueArray(_ c: Counter) async -> UniqueArray<Int> {
   [1, await c.bump()]
-  // expected-error@-1 {{array literal of type 'UniqueArray<Int>' cannot contain 'async' elements, because 'UniqueArray<Int>' only conforms to 'ExpressibleByConsumingArrayLiteral'}}
-  // expected-note@-2 {{'async' element is here}}
+  // expected-warning@-1 {{array literal of type 'UniqueArray<Int>' is 'async' because its elements are, but it is not marked with 'await'}}{{3-3=await }}
 }
 
+// CHECK-LABEL: func_decl{{.*}}"outerAwaitUniqueArray(_:)"
+// CHECK: array_expr{{.*}}initializer="_Concurrency.(file).UniqueArray extension.init(arrayLiteralCapacity:asyncInitializingByAppendingWith:)
 @available(SwiftStdlib 6.6, *)
 func outerAwaitUniqueArray(_ c: Counter) async -> UniqueArray<Int> {
   await [1, c.bump()]
-  // expected-error@-1 {{array literal of type 'UniqueArray<Int>' cannot contain 'async' elements, because 'UniqueArray<Int>' only conforms to 'ExpressibleByConsumingArrayLiteral'}}
-  // expected-note@-2 {{'async' element is here}}
 }
+
+#if !NO_ERRORS
 
 // A synchronous context can't call another actor, as without the consuming
 // initializer.

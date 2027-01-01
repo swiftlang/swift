@@ -123,11 +123,19 @@ func bothAsync() async -> Both { [await asyncInt(), 2] }
 @available(SwiftStdlib 6.6, *)
 func bothSync() -> Both { [1, 2] }
 
-// ... or to ExpressibleByArrayLiteral.
+// Types that conform to ExpressibleByAsyncConsumingArrayLiteral use its
+// 'async' initializer instead, which makes the literal a suspension point.
 // CHECK-LABEL: func_decl{{.*}}"setAsync()"
-// CHECK: array_expr{{.*}}initializer="Swift.(file).Set extension.init(arrayLiteral:)
+// CHECK: array_expr{{.*}}initializer="_Concurrency.(file).Set extension.init(arrayLiteralCapacity:asyncInitializingByAppendingWith:)
 @available(SwiftStdlib 6.6, *)
-func setAsync() async -> Set<Int> { [await asyncInt(), 2] }
+func setAsync() async -> Set<Int> { await [await asyncInt(), 2] }
+
+// CHECK-LABEL: func_decl{{.*}}"uniqueArrayAsync()"
+// CHECK: array_expr{{.*}}initializer="_Concurrency.(file).UniqueArray extension.init(arrayLiteralCapacity:asyncInitializingByAppendingWith:)
+@available(SwiftStdlib 6.6, *)
+func uniqueArrayAsync() async -> UniqueArray<NC> {
+  await [NC(), await asyncNC()]
+}
 
 #if !NO_ERRORS
 // ... or are diagnosed when there is no other array literal initializer.
@@ -135,13 +143,6 @@ func setAsync() async -> Set<Int> { [await asyncInt(), 2] }
 func consumingAsync() async -> Consuming {
   [1, await asyncInt()]
   // expected-error@-1 {{array literal of type 'Consuming' cannot contain 'async' elements, because 'Consuming' only conforms to 'ExpressibleByConsumingArrayLiteral'}}
-  // expected-note@-2 {{'async' element is here}}
-}
-
-@available(SwiftStdlib 6.6, *)
-func uniqueArrayAsync() async -> UniqueArray<NC> {
-  [NC(), await asyncNC()]
-  // expected-error@-1 {{array literal of type 'UniqueArray<NC>' cannot contain 'async' elements, because 'UniqueArray<NC>' only conforms to 'ExpressibleByConsumingArrayLiteral'}}
   // expected-note@-2 {{'async' element is here}}
 }
 #endif

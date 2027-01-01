@@ -104,11 +104,23 @@ func untypedLiteral() {
 @available(SwiftStdlib 6.6, *)
 func keyValuePairs() -> KeyValuePairs<String, Int> { ["a": 1, "b": 2] }
 
-// 'async' keys and values fall back to ExpressibleByDictionaryLiteral...
+// 'async' keys and values use the 'async' initializer of
+// ExpressibleByAsyncConsumingDictionaryLiteral, which makes the literal a
+// suspension point...
 // CHECK-LABEL: func_decl{{.*}}"dictionaryAsync()"
-// CHECK: dictionary_expr{{.*}}initializer="Swift.(file).Dictionary extension.init(dictionaryLiteral:)
+// CHECK: dictionary_expr{{.*}}initializer="_Concurrency.(file).Dictionary extension.init(dictionaryLiteralCapacity:asyncInitializingByAppendingWith:)
 @available(SwiftStdlib 6.6, *)
-func dictionaryAsync() async -> [String: Int] { ["a": await asyncInt(), "b": 2] }
+func dictionaryAsync() async -> [String: Int] {
+  await ["a": await asyncInt(), "b": 2]
+}
+
+// ... or, where that isn't available, fall back to
+// ExpressibleByDictionaryLiteral...
+// CHECK-LABEL: func_decl{{.*}}"dictionaryAsyncEarlierTarget()"
+// CHECK: dictionary_expr{{.*}}initializer="Swift.(file).Dictionary extension.init(dictionaryLiteral:)
+func dictionaryAsyncEarlierTarget() async -> [String: Int] {
+  ["a": await asyncInt(), "b": 2]
+}
 
 #if !NO_ERRORS
 // ... or are diagnosed when there is no other dictionary literal initializer.

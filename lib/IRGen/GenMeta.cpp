@@ -7862,6 +7862,8 @@ SpecialProtocol irgen::getSpecialProtocolID(ProtocolDecl *P) {
   case KnownProtocolKind::ExpressibleByBorrowingArrayLiteral:
   case KnownProtocolKind::ExpressibleByConsumingArrayLiteral:
   case KnownProtocolKind::ExpressibleByConsumingDictionaryLiteral:
+  case KnownProtocolKind::ExpressibleByAsyncConsumingArrayLiteral:
+  case KnownProtocolKind::ExpressibleByAsyncConsumingDictionaryLiteral:
   case KnownProtocolKind::ExpressibleByDictionaryLiteral:
   case KnownProtocolKind::ExpressibleByExtendedGraphemeClusterLiteral:
   case KnownProtocolKind::ExpressibleByFloatLiteral:

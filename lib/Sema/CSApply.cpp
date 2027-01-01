@@ -10454,13 +10454,23 @@ TypeChecker::getConsumingCollectionLiteralInitializer(
     ProtocolConformanceRef conformance, Type thrownError) {
   auto *proto = conformance.getProtocol();
   auto &ctx = proto->getASTContext();
+  bool isAsync =
+      proto->isSpecificProtocol(
+          KnownProtocolKind::ExpressibleByAsyncConsumingArrayLiteral) ||
+      proto->isSpecificProtocol(
+          KnownProtocolKind::ExpressibleByAsyncConsumingDictionaryLiteral);
   Identifier capacityLabel =
       proto->isSpecificProtocol(
-          KnownProtocolKind::ExpressibleByConsumingDictionaryLiteral)
+          KnownProtocolKind::ExpressibleByConsumingDictionaryLiteral) ||
+              proto->isSpecificProtocol(
+                  KnownProtocolKind::
+                      ExpressibleByAsyncConsumingDictionaryLiteral)
           ? ctx.Id_dictionaryLiteralCapacity
           : ctx.Id_arrayLiteralCapacity;
   DeclName name(ctx, DeclBaseName::createConstructor(),
-                {capacityLabel, ctx.Id_initializingByAppendingWith});
+                {capacityLabel,
+                 isAsync ? ctx.Id_asyncInitializingByAppendingWith
+                         : ctx.Id_initializingByAppendingWith});
   auto *requirement = proto->getSingleRequirement(name);
   if (!requirement)
     return ConcreteDeclRef();
@@ -10533,5 +10543,6 @@ bool TypeChecker::isConsumingCollectionLiteralInitializer(ValueDecl *decl) {
   return argNames.size() == 2 &&
          (argNames[0] == ctx.Id_arrayLiteralCapacity ||
           argNames[0] == ctx.Id_dictionaryLiteralCapacity) &&
-         argNames[1] == ctx.Id_initializingByAppendingWith;
+         (argNames[1] == ctx.Id_initializingByAppendingWith ||
+          argNames[1] == ctx.Id_asyncInitializingByAppendingWith);
 }
