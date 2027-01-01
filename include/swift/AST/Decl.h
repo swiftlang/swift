@@ -8498,9 +8498,7 @@ public:
   bool isCoroutine() const;
 
   // Expose our import as member status
-  ImportAsMemberStatus getImportAsMemberStatus() const {
-    return ImportAsMemberStatus(Bits.AbstractFunctionDecl.IAMStatus);
-  }
+  ImportAsMemberStatus getImportAsMemberStatus() const;
   bool isImportAsMember() const {
     return getImportAsMemberStatus().isImportAsMember();
   }

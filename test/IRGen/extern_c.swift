@@ -23,6 +23,8 @@ func test() {
   default_arg_value()
   // CHECK: call void @default_arg_value(i32 24)
   default_arg_value(24)
+  // CHECK: call void @static_method(i32 42)
+  Namespace.static_method(42)
 
   // CHECK: call void @swift_beginAccess(ptr @pointer_c
   // CHECK-NEXT: [[POINTEE_VAL:%[0-9]+]] = load ptr, ptr @pointer_c
@@ -40,3 +42,8 @@ test()
 
 // CHECK: declare void @default_arg_value(i32)
 @_extern(c) func default_arg_value(_: Int32 = 42)
+
+enum Namespace {
+  // CHECK: declare void @static_method(i32)
+  @_extern(c) static func static_method(_: Int32)
+}

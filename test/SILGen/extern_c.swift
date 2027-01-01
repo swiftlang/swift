@@ -28,6 +28,13 @@ func withoutCName() -> Int
 @_extern(c, "default_arg")
 func defaultArg(_ x: Int = 42)
 
+enum Namespace {
+  // The C function doesn't take the metatype.
+  // CHECK-DAG: sil hidden_external [asmname "static_method"] @$s8extern_c9NamespaceO12staticMethodyS2iFZTo : $@convention(c) (Int) -> Int
+  @_extern(c, "static_method")
+  static func staticMethod(_ x: Int) -> Int
+}
+
 func callMe(body: (Int) -> Int) -> Int {
   return body(17)
 }
@@ -58,6 +65,11 @@ func main() {
   // CHECK-DAG: [[CALL_ME:%[0-9]+]] = function_ref @$s8extern_c6callMe4bodyS3iXE_tF
   // CHECK-DAG: apply [[CALL_ME]]([[NOESCAPE_CREF]]) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed (Int) -> Int) -> Int
   _ = callMe(body: publicVisibility)
+
+  // CHECK-DAG: [[F8:%.+]] = function_ref @$s8extern_c9NamespaceO12staticMethodyS2iFZTo : $@convention(c) (Int) -> Int
+  // CHECK-DAG: apply [[F8]]({{%[0-9]+}}) : $@convention(c) (Int) -> Int
+  _ = Namespace.staticMethod(42)
+  _ = callMe(body: Namespace.staticMethod)
 }
 
 main()

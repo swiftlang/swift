@@ -2759,6 +2759,20 @@ bool AbstractFunctionDecl::hasSafeInteropResultType() const {
   return fd && isSafeInteropType(fd->getResultInterfaceType());
 }
 
+ImportAsMemberStatus AbstractFunctionDecl::getImportAsMemberStatus() const {
+  ImportAsMemberStatus status(Bits.AbstractFunctionDecl.IAMStatus);
+  if (status.isImportAsMember())
+    return status;
+
+  // An `@_extern(c)` static method refers to a C function, which has no
+  // parameter for the metatype.
+  if (auto *func = dyn_cast<FuncDecl>(this)) {
+    if (func->isStatic() && ExternAttr::find(getAttrs(), ExternKind::C))
+      status.setStatic();
+  }
+  return status;
+}
+
 bool AbstractFunctionDecl::isSafeFFImpl() const {
   // Note: This deliberately doesn't check whether the
   // `SafeForeignFunctionImpl` feature is enabled. `hasOnlyCEntryPoint()`
