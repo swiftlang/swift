@@ -906,20 +906,21 @@ static void emitApplyArgument(IRGenFunction &IGF,
 }
 
 /// Whether the context of the closure that \c outType describes captures an
-/// indirect argument with the given convention and type by address, instead of
-/// owning the value.
+/// indirect argument with the given convention by address, instead of owning
+/// the value.
+///
+/// This must agree with `ApplySite::hasContextOwnedAddressArgument()`.
 static bool capturesIndirectArgumentByAddress(CanSILFunctionType outType,
-                                              ParameterConvention convention,
-                                              SILType argType) {
+                                              ParameterConvention convention) {
   // The context of an escaping closure owns its indirect arguments.
   if (!outType->isNoEscape())
     return false;
 
-  // A noncopyable closure is the exception for a noncopyable argument that it
-  // consumes. Like the other consumed captures of such a closure, its context
-  // owns the value.
+  // A noncopyable closure is the exception for an argument that it consumes.
+  // Like the other consumed captures of such a closure, its context owns the
+  // value, whether or not the value's type is copyable.
   if (convention == ParameterConvention::Indirect_In &&
-      outType->isNoncopyable() && argType.isMoveOnly())
+      outType->isNoncopyable())
     return false;
 
   // A stack-promoted closure doesn't own most of its indirect arguments, so it
@@ -2315,8 +2316,7 @@ static llvm::Value *emitPartialApplicationForwarder(
               AddressToDeallocate{fieldTy, fieldTI, stackAddr});
         };
 
-        if (capturesIndirectArgumentByAddress(outType, fieldConvention,
-                                              fieldTy)) {
+        if (capturesIndirectArgumentByAddress(outType, fieldConvention)) {
           // If the closure is [onstack] it only captured the address of the
           // value. Load that address from the context.
           Explosion addressExplosion;
@@ -2330,8 +2330,7 @@ static llvm::Value *emitPartialApplicationForwarder(
               newFieldTI.getAddressForPointer(addressExplosion.claimNext());
           initStackCopy(newFieldTI, newFieldTy, fieldAddr, /*isTake=*/false);
         } else if (outType->isCallConsuming() &&
-                   fieldConvention == ParameterConvention::Indirect_In &&
-                   fieldTy.isMoveOnly()) {
+                   fieldConvention == ParameterConvention::Indirect_In) {
           // The call consumes the closure, so move the value out of the
           // context, which then must not destroy it.
           initStackCopy(fieldTI, fieldTy, fieldAddr, /*isTake=*/true);
@@ -2609,7 +2608,7 @@ std::optional<StackAddress> irgen::emitFunctionPartialApplication(
     auto argLoweringTy =
         getArgumentLoweringType(argType.getASTType(), param,
                                 capturesIndirectArgumentByAddress(
-                                    outType, param.getConvention(), argType));
+                                    outType, param.getConvention()));
     auto &ti = IGF.getTypeInfoForLowered(argLoweringTy);
 
     if (!isa<FixedTypeInfo>(ti)) {
@@ -2625,7 +2624,7 @@ std::optional<StackAddress> irgen::emitFunctionPartialApplication(
     auto argLoweringTy =
         getArgumentLoweringType(argType.getASTType(), param,
                                 capturesIndirectArgumentByAddress(
-                                    outType, param.getConvention(), argType));
+                                    outType, param.getConvention()));
 
     auto &ti = IGF.getTypeInfoForLowered(argLoweringTy);
 
@@ -2963,8 +2962,7 @@ std::optional<StackAddress> irgen::emitFunctionPartialApplication(
       case ParameterConvention::Indirect_In:
       case ParameterConvention::Indirect_In_CXX:
       case ParameterConvention::Indirect_In_Guaranteed: {
-        if (capturesIndirectArgumentByAddress(outType, argConventions[i],
-                                              argValTypes[i])) {
+        if (capturesIndirectArgumentByAddress(outType, argConventions[i])) {
           cast<LoadableTypeInfo>(fieldLayout.getType())
               .initialize(IGF, args, fieldAddr, isOutlined);
         } else {

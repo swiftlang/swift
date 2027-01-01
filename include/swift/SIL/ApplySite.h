@@ -572,12 +572,14 @@ public:
 
   /// Returns true if \p oper is an address argument of an on-stack
   /// `partial_apply` that the closure's context owns.
+  ///
+  /// The context of a noncopyable closure owns each `@in` argument, like the
+  /// values that the closure consumes.
   bool hasContextOwnedAddressArgument(const Operand &oper) const {
     auto *pai = dyn_cast<PartialApplyInst>(Inst);
     if (!pai || !pai->isOnStack() || !pai->isNoncopyable())
       return false;
-    SILType type = oper.get()->getType();
-    return type.isAddress() && type.isMoveOnly() &&
+    return oper.get()->getType().isAddress() &&
            getArgumentConvention(oper) == SILArgumentConvention::Indirect_In;
   }
 

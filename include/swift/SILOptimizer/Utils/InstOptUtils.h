@@ -313,8 +313,9 @@ bool isLexicalPartialApply(PartialApplyInst *pai);
 ///
 /// 1. Check canReplaceCallsOfConsumedClosure().
 /// 2. Call makeCapturesOwnedByClosureLexical().
-/// 3. Call destroyUnconsumedCapturesAfterCall() for each call, and replace it.
-/// 4. Call deleteClosureOfReplacedCalls().
+/// 3. Call moveContextOwnedAddressCaptures().
+/// 4. Call destroyUnconsumedCapturesAfterCall() for each call, and replace it.
+/// 5. Call deleteClosureOfReplacedCalls().
 ///
 /// If the closure can't be deleted, the calls can still be replaced like
 /// those of any other closure if canCopyCapturesOfConsumedClosure() is true.
@@ -335,7 +336,9 @@ bool canReplaceCallsOfConsumedClosure(
 /// Returns true if the calls of the closure \p pai, which its call consumes,
 /// can be replaced without deleting the closure, by copying its captures for
 /// them. The closure's destructor then runs after them, so it must not trap,
-/// and the captures that the closure owns must be copyable.
+/// the captures that the closure owns must be copyable, and none of them may
+/// be an address capture, whose memory forming the closure leaves
+/// uninitialized.
 bool canCopyCapturesOfConsumedClosure(PartialApplyInst *pai);
 
 /// Makes each capture that the context of the closure \p pai owns lexical if
@@ -344,6 +347,22 @@ bool canCopyCapturesOfConsumedClosure(PartialApplyInst *pai);
 /// lexical lifetime kept in place.
 void makeCapturesOwnedByClosureLexical(PartialApplyInst *pai,
                                        InstModCallbacks callbacks);
+
+/// Moves each address capture that the context of the on-stack closure \p pai
+/// owns into a new stack location when the closure is formed, and makes the
+/// closure capture that location instead. The location is deallocated where
+/// the closure's lifetime ends: after each of its calls \p calls, and after
+/// each use in \p closureUses that destroys it.
+///
+/// Forming the closure takes such a capture out of its memory, which may then
+/// be deallocated or reused before the closure is called, so the replaced
+/// calls can't use the original memory. Call this after
+/// makeCapturesOwnedByClosureLexical() and before replacing the calls. Returns
+/// true if it created a stack location, which invalidates stack nesting.
+bool moveContextOwnedAddressCaptures(PartialApplyInst *pai,
+                                     ArrayRef<FullApplySite> calls,
+                                     ArrayRef<SILInstruction *> closureUses,
+                                     InstModCallbacks callbacks);
 
 /// Destroys the captures that the context of the closure \p pai owns but that
 /// its function doesn't consume, after its call \p call. The call would

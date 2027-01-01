@@ -46,8 +46,9 @@ bb0(%0 : $*NoncopyableValue<T>):
   return %9
 }
 
-// A copyable value is not owned by the context: the closure's forwarder copies
-// it, so the caller still destroys it after the closure's lifetime ends.
+// The context owns a copyable value just like a noncopyable one, so that
+// specializing a noncopyable generic type with a copyable one doesn't change
+// the ownership. There is nothing left for the caller to destroy either.
 //
 // CHECK-LABEL: sil [ossa] @test_copyable_capture :
 // CHECK:         [[TEMP:%.*]] = alloc_stack $CopyableValue<T>
@@ -55,7 +56,7 @@ bb0(%0 : $*NoncopyableValue<T>):
 // CHECK:         [[CLOSURE:%.*]] = partial_apply [on_stack] [called_at_most_once] {{%.*}}<T>([[TEMP]])
 // CHECK:         [[DEP:%.*]] = mark_dependence [nonescaping] [[CLOSURE]] {{.*}} on [[TEMP]]
 // CHECK:         apply {{%.*}}([[DEP]])
-// CHECK-NEXT:    destroy_addr [[TEMP]]
+// CHECK-NOT:     destroy_addr
 // CHECK-NEXT:    dealloc_stack [[TEMP]]
 // CHECK:       } // end sil function 'test_copyable_capture'
 sil [ossa] @test_copyable_capture : $@convention(thin) <T> (@in CopyableValue<T>) -> () {

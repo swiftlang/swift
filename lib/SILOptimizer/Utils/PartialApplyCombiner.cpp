@@ -99,8 +99,8 @@ bool PartialApplyCombiner::copyArgsToTemporaries(
           !isTransferredCapture(pai, argOp))
         argsToHandle.push_back(&argOp);
 
-      // The closure owns a noncopyable address-only value, which can't be
-      // copied to extend its lifetime.
+      // Forming the closure moved the value at a context-owned address out of
+      // its memory, so there is nothing to copy to extend its lifetime.
       if (ApplySite(pai).hasContextOwnedAddressArgument(argOp))
         return false;
     }
@@ -311,6 +311,7 @@ void PartialApplyCombiner::processSingleApply(FullApplySite paiAI,
 void PartialApplyCombiner::combineCallsOfConsumedClosure(
     ArrayRef<FullApplySite> applies, ArrayRef<SILInstruction *> closureUses) {
   makeCapturesOwnedByClosureLexical(pai, callbacks);
+  moveContextOwnedAddressCaptures(pai, applies, closureUses, callbacks);
   for (FullApplySite ai : applies) {
     destroyUnconsumedCapturesAfterCall(pai, ai, callbacks);
     processSingleApply(ai, /*deletesClosure=*/true);
