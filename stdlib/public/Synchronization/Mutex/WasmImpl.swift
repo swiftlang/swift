@@ -124,9 +124,10 @@ public struct _MutexHandle: ~Copyable {
       // wait while nobody else managed to acquire it yet.
       storage._wait(expected: Self.contended)
 
+      // `.contended`, not `.locked`: other threads may still be waiting.
       (exchanged, state) = storage.weakCompareExchange(
         expected: Self.unlocked,
-        desired: Self.locked,
+        desired: Self.contended,
         successOrdering: .acquiring,
         failureOrdering: .relaxed
       )
