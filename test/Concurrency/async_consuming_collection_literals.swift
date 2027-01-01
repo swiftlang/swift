@@ -96,6 +96,24 @@ func optionSet() async -> Flags {
   [await value(.a)]
 }
 
+// An option set conforms to ExpressibleByAsyncConsumingArrayLiteral with an
+// empty extension, using the SetAlgebra default of its 'async' initializer.
+struct AsyncFlags: OptionSet {
+  let rawValue: Int
+  static let a = AsyncFlags(rawValue: 1)
+  static let b = AsyncFlags(rawValue: 2)
+}
+
+@available(SwiftStdlib 6.6, *)
+extension AsyncFlags: ExpressibleByAsyncConsumingArrayLiteral {}
+
+// CHECK-LABEL: func_decl{{.*}}"asyncOptionSet()"
+// CHECK: array_expr{{.*}}initializer="_Concurrency.(file).SetAlgebra extension.init(arrayLiteralCapacity:asyncInitializingByAppendingWith:)
+@available(SwiftStdlib 6.6, *)
+func asyncOptionSet() async -> AsyncFlags {
+  await [await value(.a), .b]
+}
+
 #if ERRORS
 @available(SwiftStdlib 6.6, *)
 func syncOnly() async -> SyncOnly {

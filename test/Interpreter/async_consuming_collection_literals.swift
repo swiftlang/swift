@@ -51,6 +51,17 @@ func generic<T: ExpressibleByAsyncConsumingArrayLiteral & ~Copyable>(
   await [await value(1), 2, await value(3)]
 }
 
+// An option set gets its 'async' initializer from the SetAlgebra default.
+struct Flags: OptionSet {
+  let rawValue: Int
+  static let a = Flags(rawValue: 1)
+  static let b = Flags(rawValue: 2)
+  static let c = Flags(rawValue: 4)
+}
+
+@available(SwiftStdlib 6.6, *)
+extension Flags: ExpressibleByAsyncConsumingArrayLiteral {}
+
 @MainActor var mainActorCounter = 0
 
 @MainActor func onMainActor(_ x: Int) -> Int {
@@ -104,6 +115,10 @@ struct Main {
 
     // CHECK-NEXT: generic set: [1, 2, 3]
     print("generic set:", await generic(Set<Int>.self).sorted())
+
+    // CHECK-NEXT: option set: 5
+    let f: Flags = await [await value(.a), .c, await value(.a)]
+    print("option set:", f.rawValue)
 
     // CHECK-NEXT: generic inline array: 1 2 3
     let ia = await generic(InlineArray<3, Int>.self)

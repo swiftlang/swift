@@ -120,6 +120,36 @@ extension Set: ExpressibleByAsyncConsumingArrayLiteral {
   }
 }
 
+// This initializer satisfies the requirement of
+// `ExpressibleByAsyncConsumingArrayLiteral`, so that a SetAlgebra type whose
+// array literal elements are its elements, e.g. an option set, can conform to
+// that protocol with an empty extension.
+@available(SwiftStdlib 5.1, *)
+extension SetAlgebra where Element == ArrayLiteralElement {
+  /// Creates a set from the elements of an array literal, which are
+  /// evaluated asynchronously, by inserting each of them into an empty set.
+  ///
+  /// - Parameters:
+  ///   - capacity: The number of elements in the array literal. This is
+  ///     unused.
+  ///   - initializer: A function that evaluates the elements of the array
+  ///     literal and passes them, in order, to the provided `append`
+  ///     function.
+  @export(implementation)
+  nonisolated(nonsending)
+  public init<E: Error>(
+    arrayLiteralCapacity capacity: Int,
+    asyncInitializingByAppendingWith initializer: nonisolated(nonsending) @once (
+      _ append: (consuming Element) -> Void
+    ) async throws(E) -> Void
+  ) async throws(E) {
+    self.init()
+    try await initializer { element in
+      self.insert(element)
+    }
+  }
+}
+
 @available(SwiftStdlib 6.6, *)
 extension Dictionary: ExpressibleByAsyncConsumingDictionaryLiteral {
   /// Creates a dictionary from the key-value pairs of a dictionary literal,
@@ -142,10 +172,10 @@ extension Dictionary: ExpressibleByAsyncConsumingDictionaryLiteral {
   }
 }
 
-@available(SwiftStdlib 6.6, *)
-extension ExpressibleByAsyncConsumingArrayLiteral
-  where Self: SIMD, ArrayLiteralElement == Scalar
-{
+// This initializer satisfies the requirement of
+// `ExpressibleByAsyncConsumingArrayLiteral` for the SIMD vector types.
+@available(SwiftStdlib 5.1, *)
+extension SIMD where ArrayLiteralElement == Scalar {
   /// Creates a vector from the elements of an array literal, which are
   /// evaluated asynchronously.
   ///
