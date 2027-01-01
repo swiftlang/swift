@@ -1120,8 +1120,8 @@ static SILValue tryRewriteToPartialApplyStack(
   llvm::errs() << "--- at\n";
   */
   // The on-stack context of a noncopyable closure takes ownership of the
-  // noncopyable address-only arguments that the closure consumes, so there
-  // is nothing for the caller to destroy after the closure's lifetime ends.
+  // `@in` arguments, so there is nothing for the caller to destroy after the
+  // closure's lifetime ends.
   llvm::SmallPtrSet<SILValue, 4> addressArgsOwnedByClosure;
   for (auto &arg : newPA->getArgumentOperands()) {
     if (ApplySite(newPA).hasContextOwnedAddressArgument(arg))
