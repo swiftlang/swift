@@ -212,6 +212,13 @@ extern uintptr_t __COMPATIBILITY_LIBRARIES_CANNOT_CHECK_THE_IS_SWIFT_BIT_DIRECTL
 // Functions outside the stdlib or runtime that include this file may be built
 // with a compiler that doesn't support swiftcall; don't define these macros
 // in that case so any incorrect usage is caught.
+//
+// Visibility.h defines these only if the target supports swiftcall. Override
+// them here.
+#undef SWIFT_CC_swift
+#undef SWIFT_CONTEXT
+#undef SWIFT_ERROR_RESULT
+#undef SWIFT_INDIRECT_RESULT
 #if __has_attribute(swiftcall)
 #define SWIFT_CC_swift __attribute__((swiftcall))
 #define SWIFT_CONTEXT __attribute__((swift_context))

@@ -13,6 +13,7 @@
 #include <cstdio>
 
 #include "swift/Runtime/HeapObject.h"
+#include "swift/shims/RuntimeShims.h"
 
 namespace swift {
 
