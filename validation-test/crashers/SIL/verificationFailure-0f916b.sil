@@ -1,0 +1,18 @@
+// {"kind":"emit-sil","signature":"swift::verificationFailure(llvm::Twine const&, swift::SILArgument const*, llvm::function_ref<void (swift::SILPrintContext&)>)","signatureNext":"SILVerifier::visitSILBasicBlock"}
+// RUN: not --crash %target-sil-opt -address-lowering -enable-sil-opaque-values -sil-verify-all -module-name test %s
+sil_stage raw
+
+import Builtin
+import Swift
+
+sil [ossa] @pair : $@convention(thin) <T> (@in_guaranteed T) -> (@out T, @out T)
+
+// The call's address-only results have no uses, which is legal in a dead-end
+// block.
+sil [ossa] @deadEndUnused : $@convention(thin) <T> (@in_guaranteed T) -> () {
+bb0(%0 : @guaranteed $T):
+  %f = function_ref @pair : $@convention(thin) <T> (@in_guaranteed T) -> (@out T, @out T)
+  %r = apply %f<T>(%0) : $@convention(thin) <T> (@in_guaranteed T) -> (@out T, @out T)
+  (%a, %b) = destructure_tuple %r : $(T, T)
+  unreachable
+}

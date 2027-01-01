@@ -1,4 +1,4 @@
-// {"kind":"typecheck","signature":"swift::TypeBase::getSuperclassForDecl(swift::ClassDecl const*, bool)","signatureAssert":"Assertion failed: (nominalDecl && \"expected nominal type here\"), function getSuperclassForDecl","signatureNext":"TypeChecker::substMemberTypeWithBase"}
+// {"kind":"typecheck","signature":"swift::TypeBase::getSuperclassForDecl(swift::ClassDecl const*)","signatureAssert":"Assertion failed: (nominalDecl && \"expected nominal type here\"), function getSuperclassForDecl","signatureNext":"TypeChecker::substMemberTypeWithBase"}
 // RUN: not --crash %target-swift-frontend -typecheck %s
 class a<b {
   struct c

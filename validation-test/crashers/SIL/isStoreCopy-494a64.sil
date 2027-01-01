@@ -1,0 +1,26 @@
+// {"kind":"emit-sil","signature":"isStoreCopy(swift::SILValue)","signatureAssert":"Assertion failed: (Val && \"isa<> used on a null pointer\"), function doit","signatureNext":"getProjectedDefOperand"}
+// RUN: not --crash %target-sil-opt -address-lowering -enable-sil-opaque-values -sil-verify-all -module-name test %s
+sil_stage raw
+
+import Builtin
+import Swift
+
+// A copy of an opened Error box reached through a reborrow phi, stored.
+sil [ossa] @reborrowBoxStoreCopy : $@convention(thin) (@owned any Error) -> () {
+bb0(%0 : @owned $any Error):
+  %1 = begin_borrow %0 : $any Error
+  br bb1(%1 : $any Error)
+
+bb1(%2 : @reborrow $any Error):
+  %3 = borrowed %2 : $any Error from (%0 : $any Error)
+  %4 = open_existential_box_value %3 : $any Error to $@opened(1, any Error) Self
+  %5 = copy_value %4 : $@opened(1, any Error) Self
+  %6 = alloc_stack $@opened(1, any Error) Self
+  store %5 to [init] %6 : $*@opened(1, any Error) Self
+  destroy_addr %6 : $*@opened(1, any Error) Self
+  dealloc_stack %6 : $*@opened(1, any Error) Self
+  end_borrow %3 : $any Error
+  destroy_value %0 : $any Error
+  %r = tuple ()
+  return %r : $()
+}

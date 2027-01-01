@@ -1,7 +1,6 @@
-// {"extraArgs":["-O"],"kind":"emit-sil","original":"2c9bfe0e","signature":"swift::ConvertFunctionInst::create(swift::SILDebugLocation, swift::SILValue, swift::SILType, swift::SILModule&, swift::SILFunction*, swift::ConvertFunctionInst::Kind, swift::ValueOwnershipKind)","signatureAssert":"Assertion failed: ((!F || opTI->isABICompatibleWith(resTI, *F).isCompatible()) && \"Can not convert in between ABI incompatible function types\"), function create","signatureNext":"BridgedBuilder::createConvertFunction"}
-// RUN: not --crash %target-swift-frontend -emit-sil -O %s
+// {"extraArgs":["-O"],"kind":"emit-sil","original":"2c9bfe0e","signature":"swift::ConvertFunctionInst::create(swift::SILDebugLocation, swift::SILValue, swift::SILType, swift::SILModule&, swift::SILFunction*, swift::ConvertFunctionInst::Kind, swift::ValueOwnershipKind)","signatureAssert":"Assertion failed: ((!F || opTI->isABICompatibleWith(resTI, *F).isCompatible()) && \"Can not convert in between ABI incompatible function types\"), function create","signatureNext":"SILBuilder::createConvertFunction"}
+// RUN: not --crash %target-swift-frontend -emit-sil -o /dev/null -O %s
 // REQUIRES: OS=macosx
-// REQUIRES: differentiable_programming
 import _Differentiation
 class a {
   var b: String

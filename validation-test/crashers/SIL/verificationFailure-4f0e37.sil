@@ -1,0 +1,22 @@
+// {"kind":"emit-sil","signature":"swift::verificationFailure(llvm::Twine const&, swift::SILArgument const*, llvm::function_ref<void (swift::SILPrintContext&)>)","signatureNext":"SILVerifier::visitSILBasicBlock"}
+// RUN: not --crash %target-sil-opt -address-lowering -enable-sil-opaque-values -sil-verify-all -module-name test %s
+sil_stage raw
+
+import Builtin
+import Swift
+
+struct Box<T> : ~Copyable {
+  var t: T
+}
+
+sil [ossa] @pairBox : $@convention(thin) <T> (@in_guaranteed T) -> (@out Box<T>, @out Box<T>)
+
+// The call's address-only noncopyable results have no uses, which is legal in
+// a dead-end block.
+sil [ossa] @deadEndUnusedNoncopyable : $@convention(thin) <T> (@in_guaranteed T) -> () {
+bb0(%0 : @guaranteed $T):
+  %f = function_ref @pairBox : $@convention(thin) <T> (@in_guaranteed T) -> (@out Box<T>, @out Box<T>)
+  %r = apply %f<T>(%0) : $@convention(thin) <T> (@in_guaranteed T) -> (@out Box<T>, @out Box<T>)
+  (%a, %b) = destructure_tuple %r : $(Box<T>, Box<T>)
+  unreachable
+}
