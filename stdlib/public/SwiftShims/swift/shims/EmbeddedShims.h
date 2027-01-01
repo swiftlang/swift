@@ -28,20 +28,6 @@
 extern "C" {
 #endif
 
-// TODO: __has_feature(swiftasynccc) is just for older clang. Remove this
-// when we no longer support older clang.
-#if __has_extension(swiftcc) || __has_feature(swiftasynccc)
-#define SWIFT_CC_swift __attribute__((swiftcall))
-#define SWIFT_CONTEXT __attribute__((swift_context))
-#define SWIFT_ERROR_RESULT __attribute__((swift_error_result))
-#define SWIFT_INDIRECT_RESULT __attribute__((swift_indirect_result))
-#else
-#define SWIFT_CC_swift
-#define SWIFT_CONTEXT
-#define SWIFT_ERROR_RESULT
-#define SWIFT_INDIRECT_RESULT
-#endif
-
 typedef void SWIFT_CC_swift (*HeapObjectDestroyer)(SWIFT_CONTEXT void *object);
 
 typedef struct EmbeddedHeapObject {
