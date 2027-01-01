@@ -2510,7 +2510,9 @@ static ManagedValue emitBuiltinEmplace(SILGenFunction &SGF,
         SILType::getPrimitiveObjectType(SGF.getASTContext().TheRawPointerType),
         /*needs stack protection*/ true);
 
-  auto fnType = args[0].getValue()->getType().castTo<SILFunctionType>();
+  // The closure is '@once', so calling it consumes it.
+  SILValue fn = args[0].forward(SGF);
+  auto fnType = fn->getType().castTo<SILFunctionType>();
 
   if (fnType->hasErrorResult()) {
     auto normalBB = SGF.createBasicBlock();
@@ -2529,11 +2531,11 @@ static ManagedValue emitBuiltinEmplace(SILGenFunction &SGF,
       assert(SGF.IndirectErrorResult &&
              "Builtin.emplace with an indirect error must be emitted into a "
              "function that throws the same error indirectly");
-      SGF.B.createTryApply(loc, args[0].getValue(), {},
+      SGF.B.createTryApply(loc, fn, {},
                            {SGF.IndirectErrorResult, bufferPtr}, normalBB,
                            errorBB);
     } else {
-      SGF.B.createTryApply(loc, args[0].getValue(), {}, {bufferPtr}, normalBB,
+      SGF.B.createTryApply(loc, fn, {}, {bufferPtr}, normalBB,
                            errorBB);
     }
 
@@ -2572,7 +2574,7 @@ static ManagedValue emitBuiltinEmplace(SILGenFunction &SGF,
     normalBB->createPhiArgument(SILType::getEmptyTupleType(Ctx),
                                 OwnershipKind::Owned);
   } else {
-    SGF.B.createApply(loc, args[0].getValue(), {}, bufferPtr);
+    SGF.B.createApply(loc, fn, {}, bufferPtr);
   }
 
   dest->finishInitialization(SGF);
