@@ -1,23 +1,24 @@
-// RUN: %target-run-simple-swift
+// RUN: %target-run-simple-swift(-enable-experimental-feature Extern)
 // REQUIRES: executable_test
+// REQUIRES: swift_feature_Extern
 
 import StdlibUnittest
 
 // On Darwin platforms, dyld is expected to manage loaded sections/images for us
 // so there's no requirement to test that sections are correctly uniqued.
 #if INTERNAL_CHECKS_ENABLED && !canImport(Darwin)
-@_silgen_name("swift_getMetadataSection")
+@_extern(c, "swift_getMetadataSection")
 internal func _getMetadataSection(_ index: UInt) -> UnsafeRawPointer?
 
-@_silgen_name("swift_getMetadataSectionCount")
+@_extern(c, "swift_getMetadataSectionCount")
 internal func _getMetadataSectionCount() -> UInt
 
-@_silgen_name("swift_getMetadataSectionName")
+@_extern(c, "swift_getMetadataSectionName")
 internal func _getMetadataSectionName(
   _ metadata_section: UnsafeRawPointer
 ) -> UnsafePointer<CChar>
 
-@_silgen_name("swift_getMetadataSectionBaseAddress")
+@_extern(c, "swift_getMetadataSectionBaseAddress")
 internal func _getMetadataSectionBaseAddress(
   _ metadata_section: UnsafeRawPointer,
   _ outActual: UnsafeMutablePointer<UnsafeRawPointer?>,
