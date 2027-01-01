@@ -154,7 +154,7 @@ enum MetadataKind: Equatable {
   static let lastEnumerated = 0x7FF
 }
 
-@_silgen_name("swift_isClassType")
+@c
 @used
 public func swift_isClassType(metadata: UnsafeRawPointer) -> Bool {
   if let kind = unsafe MetadataKind(metadata: metadata) {
