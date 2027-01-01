@@ -123,6 +123,7 @@ if(("${SWIFT_HOST_VARIANT_SDK}" STREQUAL "${SWIFT_PRIMARY_VARIANT_SDK}") AND
     InstancePrefix.cpp
     PrebuiltStringMap.cpp
     Refcounting.cpp
+    RuntimeFunctions.cpp
     Stdlib.cpp
     StackAllocator.cpp
     TypeLayoutChecks.cpp
