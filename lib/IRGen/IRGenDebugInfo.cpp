@@ -3026,6 +3026,26 @@ private:
   /// FIXME: Get these cases working with the ASTDemangler instead.
   bool containsCxxType(Type T) {
     return T.findIf([&](Type t) -> bool {
+      // Walking a SIL function type with pattern substitutions only visits
+      // the substitutions, so look at its parameters, results, and yields,
+      // too.
+      if (auto *fnTy = t->getAs<SILFunctionType>()) {
+        if (fnTy->getPatternSubstitutions()) {
+          for (auto param : fnTy->getParameters())
+            if (containsCxxType(param.getInterfaceType()))
+              return true;
+          for (auto result : fnTy->getResults())
+            if (containsCxxType(result.getInterfaceType()))
+              return true;
+          for (auto yield : fnTy->getYields())
+            if (containsCxxType(yield.getInterfaceType()))
+              return true;
+          if (auto errorResult = fnTy->getOptionalErrorResult())
+            if (containsCxxType(errorResult->getInterfaceType()))
+              return true;
+        }
+      }
+
       if (auto *decl = t->getAnyNominal()) {
         if (auto *clangDecl = decl->getClangDecl()) {
           // Lookup of template instantiations is not implemented.

@@ -271,6 +271,41 @@ extension _InlineArray where Element: ~Copyable {
   }
 }
 
+extension _InlineArray where Element: ~Copyable {
+  /// Creates an inline array from the elements of an array literal.
+  ///
+  /// - Precondition: `capacity` must be the number of elements in the array
+  ///   type, and `initializer` must call `append` exactly that many times.
+  @export(implementation)
+  internal init<E: Error>(
+    arrayLiteralCapacity capacity: Int,
+    initializingByAppendingWith initializer: @once (
+      _ append: (consuming Element) -> Void
+    ) throws(E) -> Void
+  ) throws(E) {
+    _precondition(capacity == count,
+                  "Array literal size doesn't match the _InlineArray size.")
+    _storage = try Builtin.emplace { (rawPtr) throws(E) -> () in
+      let buffer = unsafe Self._initializationBuffer(start: rawPtr)
+      var output = unsafe OutputSpan(buffer: buffer, initializedCount: 0)
+      // If 'initializer' throws, the output span deinitializes the elements
+      // appended so far.
+      try initializer { element in
+        output.append(element)
+      }
+      let initialized = unsafe output.finalize(for: buffer)
+      _precondition(count == initialized,
+                    "Not enough elements in array literal.")
+    }
+  }
+}
+
+// Array literals of _InlineArray types don't use this conformance; the
+// compiler initializes their storage directly.
+@available(SwiftStdlib 6.6, *)
+extension _InlineArray: ExpressibleByConsumingArrayLiteral
+  where Element: ~Copyable {}
+
 extension _InlineArray where Element: Copyable {
   /// Initializes every element in this array to a copy of the given value.
   ///

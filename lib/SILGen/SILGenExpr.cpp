@@ -5823,10 +5823,8 @@ visitMagicIdentifierLiteralExpr(MagicIdentifierLiteralExpr *E, SGFContext C) {
 }
 
 static RValue emitInlineArrayLiteral(SILGenFunction &SGF, CollectionExpr *E,
-                                     SGFContext C) {
-  ArgumentScope scope(SGF, E);
-
-  auto iaTy = E->getType()->castTo<StructType>();
+                                     Type arrayType, SGFContext C) {
+  auto iaTy = arrayType->castTo<StructType>();
   auto loweredIAType = SGF.getLoweredType(iaTy);
 
   // If this is an empty InlineArray literal and it's loadable, then create an
@@ -5835,7 +5833,7 @@ static RValue emitInlineArrayLiteral(SILGenFunction &SGF, CollectionExpr *E,
   if (E->getNumElements() == 0 && !loweredIAType.isAddressOnly(SGF.F)) {
     auto emptyTuple = ManagedValue::forRValueWithoutOwnership(SGF.emitEmptyTuple(E));
     auto inlineArray = SGF.B.createUncheckedBitCast(E, emptyTuple, loweredIAType);
-    return scope.popPreservingValue(RValue(SGF, E, inlineArray));
+    return RValue(SGF, E, inlineArray);
   }
 
   auto elementType = iaTy->getGenericArgs()[1]->getCanonicalType();
@@ -5899,80 +5897,255 @@ static RValue emitInlineArrayLiteral(SILGenFunction &SGF, CollectionExpr *E,
   }
 
   auto iaMV = SGF.emitManagedRValueWithCleanup(iaVal);
-  auto ia = RValue(SGF, E, iaMV);
+  return RValue(SGF, E, iaMV);
+}
 
-  return scope.popPreservingValue(std::move(ia));
+/// Determine whether the collection initializer is span-based
+/// (e.g., takes a Span<Element>) rather than array-based.
+static bool isSpanBasedCollectionInitializer(ConcreteDeclRef declRef) {
+  auto func = dyn_cast<AbstractFunctionDecl>(declRef.getDecl());
+  if (!func)
+    return false;
+
+  auto params = func->getParameters();
+  if (params->size() == 0)
+    return false;
+
+  return params->get(0)->getInterfaceType()->isSpan();
+}
+
+/// Form a span over the elements of an array literal that uses
+/// ExpressibleByBorrowingArrayLiteral.
+///
+/// The elements are stored contiguously in a homogeneous tuple, which, unlike
+/// an InlineArray, doesn't require runtime support that earlier releases lack.
+static RValue emitArrayLiteralSpan(SILGenFunction &SGF, CollectionExpr *E,
+                                   CanType elementType) {
+  ASTContext &ctx = SGF.getASTContext();
+  SILLocation loc(E);
+  unsigned count = E->getNumElements();
+
+  // A tuple with a single element is just that element.
+  CanType storageType;
+  if (count == 1) {
+    storageType = elementType;
+  } else {
+    SmallVector<TupleTypeElt, 4> elements(count, TupleTypeElt(elementType));
+    storageType = TupleType::get(elements, ctx)->getCanonicalType();
+  }
+
+  // Span reads the elements at their most general abstraction.
+  auto opaque = AbstractionPattern::getOpaque();
+  auto &storageTL = SGF.getTypeLowering(opaque, storageType);
+  auto &eltTL = SGF.getTypeLowering(opaque, elementType);
+  SILType loweredStorageType = storageTL.getLoweredType();
+
+  // The storage argument: the address of a singly-initialized temporary, or
+  // with opaque values, the storage value itself.
+  SILValue storageArg;
+  if (storageTL.isLoadable() || !SGF.silConv.useLoweredAddresses()) {
+    // Evaluate the elements in order. If one of them throws, the cleanups of
+    // the values evaluated so far destroy them.
+    SmallVector<ManagedValue, 4> elementValues;
+    for (auto *element : E->getElements())
+      elementValues.push_back(SGF.emitRValueAsOrig(element, opaque, eltTL));
+
+    ManagedValue storage;
+    if (count == 1)
+      storage = elementValues.front();
+    else
+      storage = SGF.B.createTuple(loc, loweredStorageType, elementValues);
+
+    if (SGF.silConv.useLoweredAddresses()) {
+      SILValue temp = SGF.emitTemporaryAllocation(loc, loweredStorageType);
+      storage.forwardInto(SGF, loc, temp);
+      SGF.enterDestroyCleanup(temp);
+      storageArg = temp;
+    } else {
+      storageArg = storage.borrow(SGF, loc).getValue();
+    }
+  } else {
+    // Address-only elements are initialized in place.
+    SILValue alloc = SGF.emitTemporaryAllocation(loc, loweredStorageType);
+
+    // Cleanups for any elements that have been initialized so far.
+    SmallVector<CleanupHandle, 8> cleanups;
+
+    for (unsigned index : range(count)) {
+      SILValue destAddr =
+          count == 1 ? alloc : SGF.B.createTupleElementAddr(loc, alloc, index);
+
+      // Create a dormant cleanup for the value in case we exit before all of
+      // the elements have been initialized.
+      CleanupHandle destCleanup = CleanupHandle::invalid();
+      if (!eltTL.isTrivial(&SGF.F)) {
+        destCleanup = SGF.enterDestroyCleanup(destAddr);
+        SGF.Cleanups.setCleanupState(destCleanup, CleanupState::Dormant);
+        cleanups.push_back(destCleanup);
+      }
+
+      TemporaryInitialization init(destAddr, destCleanup);
+      ArgumentSource(E->getElements()[index])
+          .forwardInto(SGF, opaque, &init, eltTL);
+    }
+
+    // Kill the per-element cleanups. The storage takes ownership of them.
+    for (auto destCleanup : cleanups)
+      SGF.Cleanups.setCleanupState(destCleanup, CleanupState::Dead);
+
+    // Move the storage into a singly-initialized temporary.
+    SILValue temp = SGF.emitTemporaryAllocation(loc, loweredStorageType);
+    SGF.B.createCopyAddr(loc, alloc, temp, IsTake, IsInitialization);
+    SGF.enterDestroyCleanup(temp);
+    storageArg = temp;
+  }
+
+  // Call Span.init(_arrayLiteralStorage:count:) directly, rather than passing
+  // the storage as an RValue, which would split a tuple into its elements and
+  // reassemble them in another temporary.
+  auto *spanDecl = ctx.getSpanDecl();
+  DeclName initName(ctx, DeclBaseName::createConstructor(),
+                    {ctx.getIdentifier("_arrayLiteralStorage"),
+                     ctx.getIdentifier("count")});
+  ConstructorDecl *spanInit = nullptr;
+  for (auto *member : spanDecl->lookupDirect(initName)) {
+    if ((spanInit = dyn_cast<ConstructorDecl>(member)))
+      break;
+  }
+  ASSERT(spanInit && "type checking ensures the span initializer exists");
+
+  auto subs = SubstitutionMap::get(
+      spanInit->getGenericSignature(),
+      [&](SubstitutableType *type) -> Type {
+        auto *param = type->castTo<GenericTypeParamType>();
+        return param->getDepth() == 0 ? elementType : storageType;
+      },
+      LookUpConformanceInModule());
+
+  SILDeclRef initRef(spanInit, SILDeclRef::Kind::Allocator);
+  SILValue initFn = SGF.emitGlobalFunctionRef(loc, initRef);
+  CanType spanType = NominalType::get(spanDecl, Type(), {elementType}, ctx)
+                         ->getCanonicalType();
+  auto metatypeType =
+      CanMetatypeType::get(spanType, MetatypeRepresentation::Thin);
+  SILValue metatype =
+      SGF.B.createMetatype(loc, SGF.getLoweredType(metatypeType));
+  SILValue countValue = SGF.B.createIntegerLiteral(
+      loc, SILType::getBuiltinWordType(ctx), count);
+
+  SILValue span = SGF.B.createApply(loc, initFn, subs,
+                                    {storageArg, countValue, metatype});
+  return RValue(SGF, loc, spanType, SGF.emitManagedRValueWithCleanup(span));
 }
 
 RValue RValueEmitter::visitCollectionExpr(CollectionExpr *E, SGFContext C) {
   // Handle 'InlineArray' literals separately.
   if (E->getType()->isInlineArray() || E->getType()->is_InlineArray()) {
-    return emitInlineArrayLiteral(SGF, E, C);
+    ArgumentScope scope(SGF, E);
+    RValue inlineArray = emitInlineArrayLiteral(SGF, E, E->getType(), C);
+    return scope.popPreservingValue(std::move(inlineArray));
   }
 
   auto loc = SILLocation(E);
+
+  // An array literal that uses ExpressibleByConsumingArrayLiteral calls
+  //   init(arrayLiteralCapacity: <count>,
+  //        initializingByAppendingWith: <closure>)
+  // where the closure evaluates the elements in turn, passing each one to its
+  // 'append' parameter. A dictionary literal that uses
+  // ExpressibleByConsumingDictionaryLiteral does the same with
+  // init(dictionaryLiteralCapacity:initializingByAppendingWith:), passing
+  // each key and value to 'append'.
+  if (auto *closure = E->getAppendingClosure()) {
+    RValue capacity = visit(E->getCapacityExpr(), SGFContext());
+
+    PreparedArguments args;
+    args.emplace({AnyFunctionType::Param::bodyAccess(capacity.getType()),
+                  AnyFunctionType::Param::bodyAccess(closure->getType())});
+    args.add(loc, std::move(capacity));
+    args.addArbitrary(ArgumentSource(closure));
+
+    return SGF.emitApplyAllocatingInitializer(
+        loc, E->getInitializer(), std::move(args), E->getType(), C);
+  }
+
   ArgumentScope scope(SGF, loc);
 
-  // CSApply builds ArrayExprs without an initializer for the trivial case
-  // of emitting varargs.
-  CanType arrayType, elementType;
-  if (E->getInitializer()) {
+  ASTContext &ctx = SGF.getASTContext();
+  CanType argumentType, elementType;
+  bool isSpanBased = false;
+  if (auto init = E->getInitializer()) {
     if (auto *arrayExpr = dyn_cast<ArrayExpr>(E)) {
       elementType = arrayExpr->getElementType()->getCanonicalType();
+
+      isSpanBased = isSpanBasedCollectionInitializer(init);
     } else {
       auto *dictionaryExpr = cast<DictionaryExpr>(E);
       elementType = dictionaryExpr->getElementType()->getCanonicalType();
     }
-    arrayType = ArraySliceType::get(elementType)->getCanonicalType();
+
+    if (isSpanBased) {
+      argumentType = NominalType::get(
+          ctx.getSpanDecl(), Type(), { elementType }, ctx)->getCanonicalType();
+    } else {
+      argumentType = ArraySliceType::get(elementType)->getCanonicalType();
+    }
   } else {
-    arrayType = E->getType()->getCanonicalType();
-    auto genericType = cast<StructType>(arrayType);
+    // CSApply builds ArrayExprs without an initializer for the trivial case.
+    argumentType = E->getType()->getCanonicalType();
+    auto genericType = cast<StructType>(argumentType);
     assert(genericType->isArray());
     elementType = genericType.getGenericArgs()[0];
   }
 
-  VarargsInfo varargsInfo =
-      emitBeginVarargs(SGF, loc, elementType, arrayType,
-                       E->getNumElements());
+  RValue array;
+  if (isSpanBased) {
+    array = emitArrayLiteralSpan(SGF, E, elementType);
+  } else {
+    // Create an array.
+    VarargsInfo varargsInfo =
+        emitBeginVarargs(SGF, loc, elementType, argumentType,
+                         E->getNumElements());
 
-  // Cleanups for any elements that have been initialized so far.
-  SmallVector<CleanupHandle, 8> cleanups;
+    // Cleanups for any elements that have been initialized so far.
+    SmallVector<CleanupHandle, 8> cleanups;
 
-  for (unsigned index : range(E->getNumElements())) {
-    SILValue indexValue = SGF.B.createIntegerLiteral(
-        loc, SILType::getBuiltinWordType(SGF.getASTContext()), index);
-    SILValue destAddr = SGF.B.createIndexAddr(loc, varargsInfo.getBaseAddress(), indexValue,
-            /*needsStackProtection=*/ false, /*isProjection=*/ true);
-    auto &destTL = varargsInfo.getBaseTypeLowering();
-    // Create a dormant cleanup for the value in case we exit before the
-    // full array has been constructed.
+    for (unsigned index : range(E->getNumElements())) {
+      SILValue indexValue = SGF.B.createIntegerLiteral(
+          loc, SILType::getBuiltinWordType(SGF.getASTContext()), index);
+      SILValue destAddr = SGF.B.createIndexAddr(loc, varargsInfo.getBaseAddress(), indexValue,
+              /*needsStackProtection=*/ false, /*isProjection=*/ true);
+      auto &destTL = varargsInfo.getBaseTypeLowering();
+      // Create a dormant cleanup for the value in case we exit before the
+      // full array has been constructed.
 
-    CleanupHandle destCleanup = CleanupHandle::invalid();
-    if (!destTL.isTrivial(&SGF.F)) {
-      destCleanup = SGF.enterDestroyCleanup(destAddr);
-      SGF.Cleanups.setCleanupState(destCleanup, CleanupState::Dormant);
-      cleanups.push_back(destCleanup);
+      CleanupHandle destCleanup = CleanupHandle::invalid();
+      if (!destTL.isTrivial(&SGF.F)) {
+        destCleanup = SGF.enterDestroyCleanup(destAddr);
+        SGF.Cleanups.setCleanupState(destCleanup, CleanupState::Dormant);
+        cleanups.push_back(destCleanup);
+      }
+
+      TemporaryInitialization init(destAddr, destCleanup);
+
+      ArgumentSource(E->getElements()[index])
+          .forwardInto(SGF, varargsInfo.getBaseAbstractionPattern(), &init,
+                       destTL);
     }
 
-    TemporaryInitialization init(destAddr, destCleanup);
+    // Kill the per-element cleanups. The array will take ownership of them.
+    for (auto destCleanup : cleanups)
+      SGF.Cleanups.setCleanupState(destCleanup, CleanupState::Dead);
 
-    ArgumentSource(E->getElements()[index])
-        .forwardInto(SGF, varargsInfo.getBaseAbstractionPattern(), &init,
-                     destTL);
-  }
-
-  // Kill the per-element cleanups. The array will take ownership of them.
-  for (auto destCleanup : cleanups)
-    SGF.Cleanups.setCleanupState(destCleanup, CleanupState::Dead);
-
-  RValue array(SGF, loc, arrayType,
+    array = RValue(SGF, loc, argumentType,
         emitEndVarargs(SGF, loc, std::move(varargsInfo), E->getNumElements()));
+  }
 
   array = scope.popPreservingValue(std::move(array));
 
-  // If we're building an array, we don't have to call the initializer;
-  // we've already built one.
-  if (arrayType->isEqual(E->getType()))
+  // If we've already built the type we need, we don't have to call the
+  // initializer.
+  if (argumentType->isEqual(E->getType()))
     return array;
 
   // Call the builtin initializer.

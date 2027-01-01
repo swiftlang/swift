@@ -906,12 +906,18 @@ static bool usesFeatureTildeSendable(Decl *decl) {
 }
 
 static bool usesFeatureReparenting(Decl *decl) {
-  auto reparentableProto = [](Type ty) {
+  // A mention of a reparentable protocol only needs a guard when the protocol
+  // is declared in the same module, because then its declaration is guarded,
+  // too.
+  auto *module = decl->getModuleContext();
+  auto reparentableProto = [module](Type ty) {
     if (!ty)
       return false;
 
     if (auto protoTy = ty->getAs<ProtocolType>()) {
-      if (protoTy->getDecl()->getAttrs().hasAttribute<ReparentableAttr>())
+      auto *proto = protoTy->getDecl();
+      if (proto->getAttrs().hasAttribute<ReparentableAttr>() &&
+          proto->getModuleContext() == module)
         return true;
     }
     return false;
@@ -954,6 +960,7 @@ static bool usesFeatureReparenting(Decl *decl) {
   return false;
 }
 
+UNINTERESTING_FEATURE(CollectionLiteralsWithOwnership)
 UNINTERESTING_FEATURE(StrictAccessControl)
 UNINTERESTING_FEATURE(BorrowingSequence)
 UNINTERESTING_FEATURE(ObjCAsyncBridgeImmediateTask)

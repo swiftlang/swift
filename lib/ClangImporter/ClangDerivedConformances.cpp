@@ -1342,6 +1342,14 @@ findInsertMethod(clang::Sema &clangSema, clang::ASTContext &clangCtx,
   return nullptr;
 }
 
+void ClangImporter::Implementation::addConsumingLiteralConformance(
+    NominalTypeDecl *nominal, KnownProtocolKind protocolKind) {
+  if (!SwiftContext.getProtocol(protocolKind))
+    return;
+
+  addSynthesizedProtocolAttrs(nominal, {protocolKind});
+}
+
 static void conformToCxxSet(ClangImporter::Implementation &impl,
                             NominalTypeDecl *decl,
                             const clang::CXXRecordDecl *clangDecl,
@@ -1412,6 +1420,8 @@ static void conformToCxxSet(ClangImporter::Implementation &impl,
   impl.addSynthesizedProtocolAttrs(decl, {KnownProtocolKind::CxxSet});
   if (isUniqueSet)
     impl.addSynthesizedProtocolAttrs(decl, {KnownProtocolKind::CxxUniqueSet});
+  impl.addConsumingLiteralConformance(
+      decl, KnownProtocolKind::ExpressibleByConsumingArrayLiteral);
 }
 
 static void conformToCxxPair(ClangImporter::Implementation &impl,
@@ -1502,6 +1512,8 @@ static void conformToCxxDictionary(ClangImporter::Implementation &impl,
   impl.addSynthesizedTypealias(decl, ctx.getIdentifier("InsertionResult"),
                                Insert->getResultInterfaceType());
   impl.addSynthesizedProtocolAttrs(decl, {KnownProtocolKind::CxxDictionary});
+  impl.addConsumingLiteralConformance(
+      decl, KnownProtocolKind::ExpressibleByConsumingDictionaryLiteral);
 
   // Prevent subscript (returning non-optional) from being synthesized.
   // CxxDictionary adds another subscript that returns an optional value,
@@ -1551,6 +1563,8 @@ static void conformToCxxVector(ClangImporter::Implementation &impl,
   impl.addSynthesizedTypealias(decl, ctx.getIdentifier("RawIterator"),
                                RawIterator->getUnderlyingType());
   impl.addSynthesizedProtocolAttrs(decl, {KnownProtocolKind::CxxVector});
+  impl.addConsumingLiteralConformance(
+      decl, KnownProtocolKind::ExpressibleByConsumingArrayLiteral);
 }
 
 static void conformToCxxSpan(ClangImporter::Implementation &impl,

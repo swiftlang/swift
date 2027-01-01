@@ -270,6 +270,13 @@ void diagnoseOverrideOfUnavailableDecl(ValueDecl *override,
 std::optional<AvailabilityRestriction> getUnsatisfiedAvailabilityRestriction(
     const Decl *decl, const DeclContext *referenceDC, SourceLoc referenceLoc);
 
+/// Whether the given declaration, along with the conformances and types in its
+/// substitutions, is available when referenced at the given source location
+/// in the given decl context.
+bool isAvailableWithSubstitutions(ConcreteDeclRef declRef,
+                                  const DeclContext *referenceDC,
+                                  SourceLoc referenceLoc);
+
 /// Diagnose uses of the runtime support of the given type, such as
 /// type metadata and dynamic casting.
 ///

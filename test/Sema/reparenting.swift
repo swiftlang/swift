@@ -57,6 +57,25 @@ public protocol Jiji: ParentJiji {
 extension Jiji: @reparented ParentJiji {} // expected-error {{'Jiji' cannot conform to 'GrandParentJiji'}}
 // expected-note@-1 {{only concrete types such as structs, enums and classes can conform to protocols}}
 
+// A reparentable grandparent is fine: reparenting onto the parent implies a
+// reparented conformance to the grandparent.
+@reparentable
+public protocol GrandParentKiki {
+  associatedtype Element
+}
+@reparentable
+public protocol ParentKiki: GrandParentKiki {}
+public protocol Kiki: ParentKiki {
+  associatedtype Element
+}
+extension Kiki: @reparented ParentKiki {}
+
+// Spelling out the implied reparenting explicitly is also fine.
+public protocol Kiki2: GrandParentKiki, ParentKiki {
+  associatedtype Element
+}
+extension Kiki2: @reparented GrandParentKiki, @reparented ParentKiki {}
+
 
 public protocol Pumpkin: AnyObjParent, ActorParent, SendableParent {}
 @reparentable public protocol AnyObjParent: AnyObject {}

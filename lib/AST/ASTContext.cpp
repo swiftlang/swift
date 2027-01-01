@@ -1697,6 +1697,8 @@ ProtocolDecl *ASTContext::getProtocol(KnownProtocolKind kind) const {
   case KnownProtocolKind::SerialExecutor:
   case KnownProtocolKind::ExecutorFactory:
   case KnownProtocolKind::Clock:
+  case KnownProtocolKind::ExpressibleByAsyncConsumingArrayLiteral:
+  case KnownProtocolKind::ExpressibleByAsyncConsumingDictionaryLiteral:
     M = getLoadedModule(Id_Concurrency);
     break;
   case KnownProtocolKind::DistributedActor:

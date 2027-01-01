@@ -206,7 +206,7 @@ public:
   bool emitNoteForDecl(const Decl *decl) const;
 
   /// Emit a note indicating the source of availability restriction.
-  bool emitNoteForConformance(const ExtensionDecl *ext,
+  bool emitNoteForConformance(const Decl *decl,
                               const RootProtocolConformance *rootConf) const;
 
   /// Returns true if the name of the domain of \p restriction should be omitted

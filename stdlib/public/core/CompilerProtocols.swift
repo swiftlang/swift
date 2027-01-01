@@ -532,6 +532,74 @@ extension ExpressibleByStringLiteral
   }
 }
 
+/// A type that can be initialized using array literal syntax.
+///
+/// This is a base protocol common to the various ExpressibleBy*ArrayLiteral
+/// protocols. Clients should generally not use or conform to this protocol
+/// directly. See `ExpressibleByArrayLiteral` for more information about
+/// array literals.
+@available(SwiftStdlib 6.6, *)
+@reparentable
+public protocol ExpressibleByAnyArrayLiteral: ~Escapable, ~Copyable {
+  /// The type of the elements of an array literal.
+  associatedtype ArrayLiteralElement: ~Copyable
+}
+
+/// A type that can be initialized by borrowing the elements provided in an
+/// array literal.
+///
+/// A type that conforms to this protocol can be initialized using array-literal
+/// syntax. The contents of the array literal will be placed into local
+/// contiguous storage and a `Span` will be provided to the initializer to
+/// access those elements.
+///
+/// See `ExpressibleByArrayLiteral` for more information about array literals.
+@available(SwiftStdlib 6.6, *)
+public protocol ExpressibleByBorrowingArrayLiteral: ExpressibleByAnyArrayLiteral, ~Escapable, ~Copyable {
+  /// The type of the elements of an array literal.
+  @_nonoverride associatedtype ArrayLiteralElement: ~Copyable
+
+  /// Creates an instance initialized with the given elements.
+  ///
+  /// - Parameters:
+  ///   - elements: a span containing the elements in the array literal.
+  @_lifetime(copy elements)
+  init(arrayLiteralElements elements: Span<ArrayLiteralElement>)
+}
+
+/// A type that can be initialized by consuming the elements provided in an
+/// array literal.
+///
+/// A type that conforms to this protocol can be initialized using array-literal
+/// syntax. The contents of the array literal will be provided one-by-one to
+/// a closure provided by the type, allowing the literal to contain values of
+/// non-copyable type.
+///
+/// See `ExpressibleByArrayLiteral` for more information about array literals.
+@available(SwiftStdlib 6.6, *)
+@reparentable
+public protocol ExpressibleByConsumingArrayLiteral: ExpressibleByAnyArrayLiteral, ~Copyable {
+  /// The type of the elements of an array literal.
+  @_nonoverride associatedtype ArrayLiteralElement: ~Copyable
+
+  /// Creates an instance formed by consuming the elements of an array literal
+  /// one at a time.
+  ///
+  /// - Parameters:
+  ///   - capacity: The number of elements in an array literal. The `append`
+  ///   operation passed to the `initializer` will be this many times, unless
+  ///   interrupted by a thrown error (of type `E`) while evaluating one of the
+  ///   elements.
+  ///   - initializer: An initializer function that will feed the array literal
+  ///   elements into the provided `append` function one-by-one.
+  init<E: Error>(
+    arrayLiteralCapacity capacity: Int,
+    initializingByAppendingWith initializer: @once (
+      _ append: (consuming Self.ArrayLiteralElement) -> Void
+    ) throws(E) -> Void
+  ) throws(E)
+}
+
 /// A type that can be initialized using an array literal.
 ///
 /// An array literal is a simple way of expressing a list of values. Simply
@@ -641,11 +709,101 @@ extension ExpressibleByStringLiteral
 ///             }
 ///         }
 ///     }
-public protocol ExpressibleByArrayLiteral {
+///
+/// Other Protocols for Array Literals
+/// ==================================
+///
+/// The `ExpressibleByArrayLiteral` protocol is the simplest way to enable
+/// initialization of a type from an array literal. There are two other
+/// protocols that can be used for more specialized situations:
+///
+///   - `ExpressibleByConsumingArrayLiteral`: useful for initializing types with
+///   array literals containing non-copyable values, and for more efficient
+///   initialization that avoids allocating an intermediate `Array`.
+///   - `ExpressibleByBorrowingArrayLiteral`: useful for initializing
+///   non-escapable types that temporarily borrow the array literal, such as
+///   `Span`.
+public protocol ExpressibleByArrayLiteral: ExpressibleByAnyArrayLiteral, ~Copyable {
   /// The type of the elements of an array literal.
-  associatedtype ArrayLiteralElement
+  @_nonoverride associatedtype ArrayLiteralElement: Copyable
+
   /// Creates an instance initialized with the given elements.
   init(arrayLiteral elements: ArrayLiteralElement...)
+}
+
+@available(SwiftStdlib 6.6, *)
+extension ExpressibleByArrayLiteral: @reparented ExpressibleByAnyArrayLiteral
+  where Self: ~Copyable { }
+
+extension ExpressibleByArrayLiteral {
+  /// Creates an instance by passing the elements of an array to
+  /// `init(arrayLiteral:)`.
+  ///
+  /// Default implementations of `ExpressibleByConsumingArrayLiteral`'s
+  /// initializer use this to behave exactly like the conforming type's
+  /// `init(arrayLiteral:)`.
+  @export(implementation)
+  internal static func _fromArrayLiteralElements(
+    _ elements: [ArrayLiteralElement]
+  ) -> Self {
+    // A variadic parameter is passed as an array.
+    let make: (ArrayLiteralElement...) -> Self = Self.init(arrayLiteral:)
+    return unsafe unsafeBitCast(
+      make, to: (([ArrayLiteralElement]) -> Self).self)(elements)
+  }
+}
+
+/// A type that can be initialized using dictionary literal syntax.
+///
+/// This is a base protocol common to the various
+/// ExpressibleBy*DictionaryLiteral protocols. Clients should generally not use
+/// or conform to this protocol directly. See `ExpressibleByDictionaryLiteral`
+/// for more information about dictionary literals.
+@available(SwiftStdlib 6.6, *)
+@reparentable
+public protocol ExpressibleByAnyDictionaryLiteral: ~Escapable, ~Copyable {
+  /// The key type of a dictionary literal.
+  associatedtype Key: ~Copyable
+  /// The value type of a dictionary literal.
+  associatedtype Value: ~Copyable
+}
+
+/// A type that can be initialized by consuming the key-value pairs provided
+/// in a dictionary literal.
+///
+/// A type that conforms to this protocol can be initialized using
+/// dictionary-literal syntax. The key-value pairs of the dictionary literal
+/// will be provided one-by-one to a closure provided by the type, allowing the
+/// literal to contain keys and values of non-copyable type.
+///
+/// See `ExpressibleByDictionaryLiteral` for more information about dictionary
+/// literals.
+@available(SwiftStdlib 6.6, *)
+@reparentable
+public protocol ExpressibleByConsumingDictionaryLiteral:
+    ExpressibleByAnyDictionaryLiteral, ~Copyable {
+  /// The key type of a dictionary literal.
+  @_nonoverride associatedtype Key: ~Copyable
+  /// The value type of a dictionary literal.
+  @_nonoverride associatedtype Value: ~Copyable
+
+  /// Creates an instance formed by consuming the key-value pairs of a
+  /// dictionary literal one at a time.
+  ///
+  /// - Parameters:
+  ///   - capacity: The number of key-value pairs in a dictionary literal. The
+  ///   `append` operation passed to the `initializer` will be called this many
+  ///   times, unless interrupted by a thrown error (of type `E`) while
+  ///   evaluating one of the keys or values.
+  ///   - initializer: An initializer function that will feed the key-value
+  ///   pairs of the dictionary literal into the provided `append` function
+  ///   one-by-one.
+  init<E: Error>(
+    dictionaryLiteralCapacity capacity: Int,
+    initializingByAppendingWith initializer: @once (
+      _ append: (consuming Self.Key, consuming Self.Value) -> Void
+    ) throws(E) -> Void
+  ) throws(E)
 }
 
 /// A type that can be initialized using a dictionary literal.
@@ -707,14 +865,29 @@ public protocol ExpressibleByArrayLiteral {
 ///             }
 ///         }
 ///     }
-public protocol ExpressibleByDictionaryLiteral {
+///
+/// Other Protocols for Dictionary Literals
+/// =======================================
+///
+/// The `ExpressibleByDictionaryLiteral` protocol is the simplest way to enable
+/// initialization of a type from a dictionary literal. The
+/// `ExpressibleByConsumingDictionaryLiteral` protocol is useful for
+/// initializing types with dictionary literals containing non-copyable keys or
+/// values, and for more efficient initialization that avoids allocating an
+/// intermediate `Array` of key-value pairs.
+public protocol ExpressibleByDictionaryLiteral:
+    ExpressibleByAnyDictionaryLiteral, ~Copyable {
   /// The key type of a dictionary literal.
-  associatedtype Key
+  @_nonoverride associatedtype Key: Copyable
   /// The value type of a dictionary literal.
-  associatedtype Value
+  @_nonoverride associatedtype Value: Copyable
   /// Creates an instance initialized with the given key-value pairs.
   init(dictionaryLiteral elements: (Key, Value)...)
 }
+
+@available(SwiftStdlib 6.6, *)
+extension ExpressibleByDictionaryLiteral: @reparented ExpressibleByAnyDictionaryLiteral
+  where Self: ~Copyable { }
 
 /// A type that can be initialized by string interpolation with a string
 /// literal that includes expressions.

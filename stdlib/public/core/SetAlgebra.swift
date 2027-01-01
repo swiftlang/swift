@@ -52,7 +52,8 @@
 /// - `x.isStrictSuperset(of: y)` if and only if
 ///   `x.isSuperset(of: y) && x != y`
 /// - `x.isStrictSubset(of: y)` if and only if `x.isSubset(of: y) && x != y`
-public protocol SetAlgebra<Element>: Equatable, ExpressibleByArrayLiteral {
+public protocol SetAlgebra<Element>: Equatable, ExpressibleByArrayLiteral,
+    ExpressibleByConsumingArrayLiteral {
   /// A type for which the conforming type provides a containment test.
   associatedtype Element
   
@@ -585,4 +586,65 @@ extension SetAlgebra where Element == ArrayLiteralElement {
   public init(arrayLiteral: Element...) {
     self.init(arrayLiteral)
   }  
+}
+
+/// The default ExpressibleByConsumingArrayLiteral initializer for SetAlgebra
+/// types whose array literal elements are their elements, which inserts each
+/// element of an array literal into an empty set. It is emitted into clients
+/// and only uses existing APIs, so it is available to array literals in code
+/// that deploys to earlier releases.
+extension SetAlgebra where Element == ArrayLiteralElement {
+  /// Creates a new set formed from an array literal without creating an
+  /// intermediate array.
+  ///
+  /// - Parameters:
+  ///   - capacity: The number of elements in an array literal. This is unused.
+  ///   - initializer: An initializer function that will feed the array literal
+  ///   elements into the provided `append` function one-by-one, adding them to
+  ///   the set.
+  @export(implementation)
+  public init<E: Error>(
+    arrayLiteralCapacity capacity: Int,
+    initializingByAppendingWith initializer: @once (
+      _ append: (consuming Element) -> Void
+    ) throws(E) -> Void
+  ) throws(E) {
+    self.init()
+    try initializer { element in
+      self.insert(element)
+    }
+  }
+}
+
+@available(SwiftStdlib 6.6, *)
+extension SetAlgebra: @reparented ExpressibleByConsumingArrayLiteral { }
+
+@available(SwiftStdlib 6.6, *)
+extension ExpressibleByConsumingArrayLiteral where Self: SetAlgebra {
+  /// Creates a new set from the elements of an array literal by passing them
+  /// to `init(arrayLiteral:)`.
+  ///
+  /// This is the ExpressibleByConsumingArrayLiteral initializer of SetAlgebra
+  /// types whose array literal elements aren't their elements, and of types
+  /// that conformed to SetAlgebra before it refined
+  /// ExpressibleByConsumingArrayLiteral.
+  ///
+  /// - Parameters:
+  ///   - capacity: The number of elements in the array literal.
+  ///   - initializer: A function that passes the elements of the array
+  ///     literal, in order, to the provided `append` function.
+  @inlinable
+  public init<E: Error>(
+    arrayLiteralCapacity capacity: Int,
+    initializingByAppendingWith initializer: @once (
+      _ append: (consuming ArrayLiteralElement) -> Void
+    ) throws(E) -> Void
+  ) throws(E) {
+    var elements: [ArrayLiteralElement] = []
+    elements.reserveCapacity(capacity)
+    try initializer { element in
+      elements.append(element)
+    }
+    self = Self._fromArrayLiteralElements(elements)
+  }
 }

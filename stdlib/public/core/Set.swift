@@ -234,6 +234,42 @@ extension Set: ExpressibleByArrayLiteral {
   }
 }
 
+// The initializer is emitted into clients and only uses existing APIs, so it
+// is available to array literals in code that deploys to earlier releases.
+extension Set {
+  /// Creates a set containing the elements of an array literal, without
+  /// creating an intermediate array.
+  ///
+  /// Do not call this initializer directly. It is used by the compiler when
+  /// you use an array literal.
+  ///
+  /// - Note: If the array literal contains duplicate elements, only the
+  ///   first occurrence is kept, and subsequent duplicates are ignored.
+  ///
+  /// - Parameters:
+  ///   - capacity: The number of elements in the array literal. The new set
+  ///     reserves space for this many elements.
+  ///   - initializer: A function that passes the elements of the array
+  ///     literal, in order, to the provided `append` function.
+  @export(implementation)
+  public init<E: Error>(
+    arrayLiteralCapacity capacity: Int,
+    initializingByAppendingWith initializer: @once (
+      _ append: (consuming Element) -> Void
+    ) throws(E) -> Void
+  ) throws(E) {
+    if capacity == 0 {
+      self.init()
+    } else {
+      self.init(minimumCapacity: capacity)
+    }
+    try initializer { element in
+      self.insert(element)
+    }
+  }
+}
+
+
 extension Set: Sequence {
   /// Returns an iterator over the members of the set.
   @inlinable

@@ -3223,7 +3223,7 @@ BindingSet ConstraintSystem::getBindingsFor(TypeVariableType *typeVar) {
 
 /// Check whether this is a dependent member type T.[P]Element where P is some
 /// protocol inheriting from Sequence, or T.[P]ArrayLiteralElement where P is
-/// some protocol inheriting from ExpressibleByArrayLiteral.
+/// some protocol inheriting from ExpressibleByArrayLiteral(Elements).
 static bool isInterestingElementType(ConstraintKind forKind, Type type,
                                      TypeVariableType *forBase) {
   if (forKind != ConstraintKind::Bind && forKind != ConstraintKind::Equal)
@@ -3245,7 +3245,7 @@ static bool isInterestingElementType(ConstraintKind forKind, Type type,
   if (assocTypeDecl->getName() == ctx.Id_Element) {
     kind = KnownProtocolKind::Sequence;
   } else if (assocTypeDecl->getName() == ctx.Id_ArrayLiteralElement) {
-    kind = KnownProtocolKind::ExpressibleByArrayLiteral;
+    kind = TypeChecker::getArrayLiteralProtocolKind(ctx);
   } else {
     return false;
   }
@@ -4133,7 +4133,9 @@ LiteralBindingKind BindingSet::getLiteralForScore() const {
   forEachLiteralRequirement([&](KnownProtocolKind protocolKind) {
     switch (protocolKind) {
     case KnownProtocolKind::ExpressibleByDictionaryLiteral:
+    case KnownProtocolKind::ExpressibleByAnyDictionaryLiteral:
     case KnownProtocolKind::ExpressibleByArrayLiteral:
+    case KnownProtocolKind::ExpressibleByAnyArrayLiteral:
     case KnownProtocolKind::ExpressibleByStringInterpolation:
       kind = LiteralBindingKind::Collection;
       break;
@@ -4182,7 +4184,9 @@ static std::string getCollectionLiteralAsString(KnownProtocolKind KPK) {
     return String
   switch (KPK) {
     ENTRY(ExpressibleByDictionaryLiteral, "dictionary");
+    ENTRY(ExpressibleByAnyDictionaryLiteral, "dictionary");
     ENTRY(ExpressibleByArrayLiteral, "array");
+    ENTRY(ExpressibleByAnyArrayLiteral, "array");
     ENTRY(ExpressibleByStringInterpolation, "interpolated string");
   default:
     return "";

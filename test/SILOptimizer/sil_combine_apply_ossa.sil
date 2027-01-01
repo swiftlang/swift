@@ -2089,24 +2089,28 @@ bb3:
 
 sil @consumeAddress : $@convention(thin) <T> (@in T) -> ()
 
-// The context of an on-stack at-most-once closure only borrows a copyable
-// address capture, so the combined call, which consumes it, takes a copy.
+// The context of an on-stack at-most-once closure owns a copyable address
+// capture, like a noncopyable one, so the combined call, which consumes it,
+// takes it from a temporary without a copy, and the caller has nothing left
+// to destroy.
 //
-// CHECK-LABEL: sil [ossa] @test_at_most_once_closure_borrowed_in_capture :
+// CHECK-LABEL: sil [ossa] @test_at_most_once_closure_owned_copyable_in_capture :
+// CHECK:         [[MEM:%.*]] = alloc_stack $T
 // CHECK:         [[CAPTURE:%.*]] = alloc_stack $T
-// CHECK:         [[COPY:%.*]] = alloc_stack $T
-// CHECK-NEXT:    copy_addr [[CAPTURE]] to [init] [[COPY]]
-// CHECK-NEXT:    apply {{%.*}}<T>([[COPY]])
-// CHECK:         destroy_addr [[CAPTURE]]
-// CHECK:       } // end sil function 'test_at_most_once_closure_borrowed_in_capture'
-sil [ossa] @test_at_most_once_closure_borrowed_in_capture : $@convention(thin) <T> (@in_guaranteed T) -> () {
+// CHECK-NEXT:    copy_addr [take] [[MEM]] to [init] [[CAPTURE]]
+// CHECK-NOT:     partial_apply
+// CHECK:         apply {{%.*}}<T>([[CAPTURE]])
+// CHECK-NOT:     destroy_addr
+// CHECK:         dealloc_stack [[CAPTURE]]
+// CHECK-NOT:     destroy_addr
+// CHECK:       } // end sil function 'test_at_most_once_closure_owned_copyable_in_capture'
+sil [ossa] @test_at_most_once_closure_owned_copyable_in_capture : $@convention(thin) <T> (@in_guaranteed T) -> () {
 bb0(%0 : $*T):
   %1 = alloc_stack $T
   copy_addr %0 to [init] %1 : $*T
   %3 = function_ref @consumeAddress : $@convention(thin) <T> (@in T) -> ()
   %4 = partial_apply [on_stack] [called_at_most_once] %3<T>(%1) : $@convention(thin) <T> (@in T) -> ()
   %5 = apply %4() : $@noescape @callable(once) @callee_owned () -> ()
-  destroy_addr %1 : $*T
   dealloc_stack %1 : $*T
   %8 = tuple ()
   return %8 : $()
@@ -2183,4 +2187,55 @@ bb1(%float : $Float, %token : @guaranteed $Builtin.SILToken, %alloc : $*Builtin.
 bb2(%error : @owned $any Error):
   destroy_value %pa : $@yield_once_2 @callee_guaranteed () -> (@yields Float, @error any Error)
   throw %error : $any Error
+}
+
+sil @consumeNoncopyableAddress : $@convention(thin) (@in NoncopyableCapture) -> Int
+
+// Forming the closure moves the capture that its context owns out of the
+// capture's memory, which is deallocated before the closure is called. The
+// combined apply uses a temporary that holds the capture instead.
+//
+// CHECK-LABEL: sil [ossa] @test_consumed_closure_deallocated_address_capture :
+// CHECK:         [[MEM:%.*]] = alloc_stack $NoncopyableCapture
+// CHECK:         [[CAPTURE:%.*]] = alloc_stack $NoncopyableCapture
+// CHECK-NEXT:    copy_addr [take] [[MEM]] to [init] [[CAPTURE]]
+// CHECK-NOT:     partial_apply
+// CHECK:         apply {{%.*}}([[CAPTURE]])
+// CHECK-NEXT:    dealloc_stack [[CAPTURE]]
+// CHECK-NEXT:    dealloc_stack [[MEM]]
+// CHECK:       } // end sil function 'test_consumed_closure_deallocated_address_capture'
+sil [ossa] @test_consumed_closure_deallocated_address_capture : $@convention(thin) (@owned NoncopyableCapture) -> Int {
+bb0(%0 : @owned $NoncopyableCapture):
+  %1 = alloc_stack $NoncopyableCapture
+  store %0 to [init] %1 : $*NoncopyableCapture
+  %3 = function_ref @consumeNoncopyableAddress : $@convention(thin) (@in NoncopyableCapture) -> Int
+  %4 = partial_apply [on_stack] [called_once] %3(%1) : $@convention(thin) (@in NoncopyableCapture) -> Int
+  dealloc_stack %1 : $*NoncopyableCapture
+  %6 = apply %4() : $@noescape @once @callee_owned () -> Int
+  return %6 : $Int
+}
+
+sil @consumeCopyableAddress : $@convention(thin) (@in S1) -> Int
+
+// The context of a noncopyable closure owns a copyable `@in` capture, too,
+// e.g. after a noncopyable generic type is specialized with a copyable one.
+//
+// CHECK-LABEL: sil [ossa] @test_consumed_closure_deallocated_copyable_address_capture :
+// CHECK:         [[MEM:%.*]] = alloc_stack $S1
+// CHECK:         [[CAPTURE:%.*]] = alloc_stack $S1
+// CHECK-NEXT:    copy_addr [take] [[MEM]] to [init] [[CAPTURE]]
+// CHECK-NOT:     partial_apply
+// CHECK:         apply {{%.*}}([[CAPTURE]])
+// CHECK-NEXT:    dealloc_stack [[CAPTURE]]
+// CHECK-NEXT:    dealloc_stack [[MEM]]
+// CHECK:       } // end sil function 'test_consumed_closure_deallocated_copyable_address_capture'
+sil [ossa] @test_consumed_closure_deallocated_copyable_address_capture : $@convention(thin) (@owned S1) -> Int {
+bb0(%0 : @owned $S1):
+  %1 = alloc_stack $S1
+  store %0 to [init] %1 : $*S1
+  %3 = function_ref @consumeCopyableAddress : $@convention(thin) (@in S1) -> Int
+  %4 = partial_apply [on_stack] [called_once] %3(%1) : $@convention(thin) (@in S1) -> Int
+  dealloc_stack %1 : $*S1
+  %6 = apply %4() : $@noescape @once @callee_owned () -> Int
+  return %6 : $Int
 }

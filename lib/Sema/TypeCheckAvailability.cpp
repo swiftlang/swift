@@ -54,7 +54,7 @@ using namespace swift;
 /// marked as unavailable, either through "unavailable" or "obsoleted:".
 static bool diagnoseExplicitUnavailability(
     SourceLoc loc, const AvailabilityRestriction &restriction,
-    const RootProtocolConformance *rootConf, const ExtensionDecl *ext,
+    const RootProtocolConformance *rootConf, const Decl *availabilityDecl,
     const ExportContext &where,
     bool warnIfConformanceUnavailablePreSwift6 = false,
     bool preconcurrency = false);
@@ -1179,7 +1179,7 @@ behaviorLimitForExplicitUnavailability(
 /// unavailable at the given source location.
 static bool
 diagnosePotentialUnavailability(const RootProtocolConformance *rootConf,
-                                const ExtensionDecl *ext, SourceLoc loc,
+                                const Decl *availabilityDecl, SourceLoc loc,
                                 const DeclContext *dc,
                                 const AvailabilityRestriction &restriction) {
   ASTContext &ctx = dc->getASTContext();
@@ -1710,7 +1710,7 @@ static void diagnoseIfDeprecated(SourceRange referenceRange,
 /// Emits a diagnostic for a reference to a conformance that is deprecated.
 static bool diagnoseIfDeprecated(SourceLoc loc,
                                  const RootProtocolConformance *rootConf,
-                                 const ExtensionDecl *ext,
+                                 const Decl *availabilityDecl,
                                  const AvailabilityRestriction &restriction,
                                  const ExportContext &where) {
   if (!restriction.isDeprecated())
@@ -1817,7 +1817,7 @@ diagnoseExplicitUnavailability(const ValueDecl *D, SourceRange R,
 bool diagnoseExplicitUnavailability(SourceLoc loc,
                                     const AvailabilityRestriction &restriction,
                                     const RootProtocolConformance *rootConf,
-                                    const ExtensionDecl *ext,
+                                    const Decl *availabilityDecl,
                                     const ExportContext &where,
                                     bool warnIfConformanceUnavailablePreSwift6,
                                     bool preconcurrency) {
@@ -1828,7 +1828,7 @@ bool diagnoseExplicitUnavailability(SourceLoc loc,
   if (rootConf->getProtocol()->getInvertibleProtocolKind())
     return false;
 
-  ASTContext &ctx = ext->getASTContext();
+  ASTContext &ctx = availabilityDecl->getASTContext();
   auto &diags = ctx.Diags;
 
   auto type = rootConf->getType();
@@ -1847,7 +1847,7 @@ bool diagnoseExplicitUnavailability(SourceLoc loc,
       .warnUntilLanguageModeIf(warnIfConformanceUnavailablePreSwift6,
                                LanguageMode::v6);
 
-  restriction.emitNoteForConformance(ext, rootConf);
+  restriction.emitNoteForConformance(availabilityDecl, rootConf);
   return true;
 }
 
@@ -1865,6 +1865,61 @@ swift::getUnsatisfiedAvailabilityRestriction(const Decl *decl,
 
   return AvailabilityContext::forLocation(referenceLoc, referenceDC)
       .unsatisfiedRestrictionForDecl(decl, flags);
+}
+
+/// Whether every conformance in the given substitution map, and every
+/// conformance those depend on, is available at the given location.
+static bool areSubstitutionsAvailable(SubstitutionMap subs,
+                                      const DeclContext *referenceDC,
+                                      SourceLoc referenceLoc) {
+  for (auto conformance : subs.getConformances()) {
+    if (!conformance.isConcrete())
+      continue;
+
+    auto *rootConf = conformance.getConcrete()->getRootConformance();
+
+    // Conformance to Copyable and Escapable doesn't have its own availability
+    // independent of the type.
+    if (rootConf->getProtocol()->getInvertibleProtocolKind())
+      continue;
+
+    if (auto *availabilityDecl = rootConf->getAvailabilityDecl()) {
+      if (getUnsatisfiedAvailabilityRestriction(availabilityDecl, referenceDC,
+                                                referenceLoc))
+        return false;
+    }
+
+    if (!areSubstitutionsAvailable(
+            conformance.getConcrete()->getSubstitutionMap(), referenceDC,
+            referenceLoc))
+      return false;
+  }
+
+  for (auto replacement : subs.getReplacementTypes()) {
+    bool unavailable = replacement.findIf([&](Type type) {
+      auto *nominal = type->getAnyNominal();
+      return nominal && getUnsatisfiedAvailabilityRestriction(
+                            nominal, referenceDC, referenceLoc);
+    });
+    if (unavailable)
+      return false;
+  }
+
+  return true;
+}
+
+bool swift::isAvailableWithSubstitutions(ConcreteDeclRef declRef,
+                                         const DeclContext *referenceDC,
+                                         SourceLoc referenceLoc) {
+  if (!declRef)
+    return false;
+
+  if (getUnsatisfiedAvailabilityRestriction(declRef.getDecl(), referenceDC,
+                                            referenceLoc))
+    return false;
+
+  return areSubstitutionsAvailable(declRef.getSubstitutions(), referenceDC,
+                                   referenceLoc);
 }
 
 static bool diagnoseParameterizedProtocolAvailability(
@@ -3523,14 +3578,16 @@ static void diagnoseMissingConformance(
 }
 
 static bool diagnoseConformanceAvailabilityRestriction(
-    SourceLoc loc, const RootProtocolConformance *rootConf, ExtensionDecl *ext,
+    SourceLoc loc, const RootProtocolConformance *rootConf,
+    const Decl *availabilityDecl,
     const AvailabilityRestriction &restriction, const ExportContext &where,
     bool warnIfConformanceUnavailablePreSwift6, bool preconcurrency,
     std::function<void(void)> maybeEmitAssociatedTypeNote) {
   auto *DC = where.getDeclContext();
 
   if (restriction.isUnavailable()) {
-    if (diagnoseExplicitUnavailability(loc, restriction, rootConf, ext, where,
+    if (diagnoseExplicitUnavailability(loc, restriction, rootConf,
+                                       availabilityDecl, where,
                                        warnIfConformanceUnavailablePreSwift6,
                                        preconcurrency)) {
       maybeEmitAssociatedTypeNote();
@@ -3539,13 +3596,15 @@ static bool diagnoseConformanceAvailabilityRestriction(
   }
 
   if (restriction.isDeprecated()) {
-    if (diagnoseIfDeprecated(loc, rootConf, ext, restriction, where))
+    if (diagnoseIfDeprecated(loc, rootConf, availabilityDecl, restriction,
+                             where))
       maybeEmitAssociatedTypeNote();
     return false;
   }
 
   // Diagnose (and possibly signal) for potential unavailability
-  if (diagnosePotentialUnavailability(rootConf, ext, loc, DC, restriction)) {
+  if (diagnosePotentialUnavailability(rootConf, availabilityDecl, loc, DC,
+                                      restriction)) {
     maybeEmitAssociatedTypeNote();
     return true;
   }
@@ -3630,15 +3689,17 @@ swift::diagnoseConformanceAvailability(SourceLoc loc,
       maybeEmitAssociatedTypeNote();
       return true;
     }
+  }
 
+  if (auto *availabilityDecl = rootConf->getAvailabilityDecl()) {
     AvailabilityRestrictionFlags restrictionFlags;
     if (ctx.LangOpts.WarnSoftDeprecated)
       restrictionFlags |= AvailabilityRestrictionFlag::IncludeSoftDeprecation;
 
-    auto restriction =
-        where.getAvailability().restrictionForDecl(ext, restrictionFlags);
+    auto restriction = where.getAvailability().restrictionForDecl(
+        availabilityDecl, restrictionFlags);
     if (restriction && diagnoseConformanceAvailabilityRestriction(
-                           loc, rootConf, ext, *restriction, where,
+                           loc, rootConf, availabilityDecl, *restriction, where,
                            warnIfConformanceUnavailablePreSwift6, preconcurrency,
                            maybeEmitAssociatedTypeNote))
       return true;

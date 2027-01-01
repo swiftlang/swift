@@ -315,3 +315,24 @@ Accessor Hashable.hashValue.Get() has generic signature change from <Self where 
 Func Hashable.hash(into:) has generic signature change from <Self where Self : Swift.Hashable> to <Self where Self : Swift.Hashable, Self : ~Copyable, Self : ~Escapable>
 Func Hasher.combine(_:) has generic signature change from <H where H : Swift.Hashable> to <H where H : Swift.Hashable, H : ~Copyable, H : ~Escapable>
 Func Hasher.combine(_:) has parameter 0 changing from Default to Shared
+
+// Introduction of ExpressibleByAnyArrayLiteral isn't a source break.
+Protocol ExpressibleByArrayLiteral has added inherited protocol ExpressibleByAnyArrayLiteral
+Constructor ExpressibleByArrayLiteral.init(arrayLiteral:) has generic signature change from <Self where Self : Swift.ExpressibleByArrayLiteral> to <Self where Self : Swift.ExpressibleByArrayLiteral, Self : ~Copyable>
+Protocol ExpressibleByArrayLiteral has generic signature change from to <Self : Swift.ExpressibleByAnyArrayLiteral, Self : ~Copyable>
+Protocol OptionSet has added inherited protocol ExpressibleByAnyArrayLiteral
+Protocol SIMD has added inherited protocol ExpressibleByAnyArrayLiteral
+Protocol SetAlgebra has added inherited protocol ExpressibleByAnyArrayLiteral
+
+// Introduction of ExpressibleByAnyDictionaryLiteral isn't a source break.
+Protocol ExpressibleByDictionaryLiteral has added inherited protocol ExpressibleByAnyDictionaryLiteral
+Constructor ExpressibleByDictionaryLiteral.init(dictionaryLiteral:) has generic signature change from <Self where Self : Swift.ExpressibleByDictionaryLiteral> to <Self where Self : Swift.ExpressibleByDictionaryLiteral, Self : ~Copyable>
+Protocol ExpressibleByDictionaryLiteral has generic signature change from to <Self : Swift.ExpressibleByAnyDictionaryLiteral, Self : ~Copyable>
+
+// SetAlgebra and SIMD are reparented onto ExpressibleByConsumingArrayLiteral,
+// which isn't a source break.
+Protocol OptionSet has added inherited protocol ExpressibleByConsumingArrayLiteral
+Protocol SetAlgebra has added inherited protocol ExpressibleByConsumingArrayLiteral
+Protocol SetAlgebra has generic signature change from <Self : Swift.Equatable, Self : Swift.ExpressibleByArrayLiteral> to <Self : Swift.Equatable, Self : Swift.ExpressibleByArrayLiteral, Self : Swift.ExpressibleByConsumingArrayLiteral>
+Protocol SIMD has added inherited protocol ExpressibleByConsumingArrayLiteral
+Protocol SIMD has generic signature change from <Self : Swift.CustomStringConvertible, Self : Swift.Decodable, Self : Swift.Encodable, Self : Swift.ExpressibleByArrayLiteral, Self : Swift.Hashable, Self : Swift.SIMDStorage, Self.MaskStorage : Swift.SIMD, Self.MaskStorage.Scalar : Swift.FixedWidthInteger, Self.MaskStorage.Scalar : Swift.SignedInteger> to <Self : Swift.CustomStringConvertible, Self : Swift.Decodable, Self : Swift.Encodable, Self : Swift.ExpressibleByArrayLiteral, Self : Swift.Hashable, Self : Swift.SIMDStorage, Self : Swift.ExpressibleByConsumingArrayLiteral, Self.MaskStorage : Swift.SIMD, Self.MaskStorage.Scalar : Swift.FixedWidthInteger, Self.MaskStorage.Scalar : Swift.SignedInteger>

@@ -2901,6 +2901,23 @@ checkIndividualConformance(NormalProtocolConformance *conformance) {
 
   // Check that T conforms to all inherited protocols.
   for (auto InheritedProto : Proto->getInheritedProtocols()) {
+    // A reparented conformance satisfies an inherited protocol through the
+    // reparented conformance it implies (or an explicit one), e.g.,
+    //
+    //   protocol Child: Parent {}
+    //   extension Child: @reparented Parent {}
+    //
+    // where Parent inherits from the reparentable protocol Base.
+    if (conformance->isReparented()) {
+      auto *childProto = DC->getSelfProtocolDecl();
+      if (llvm::any_of(childProto->getLocalConformances(),
+                       [&](ProtocolConformance *conf) {
+                         return conf->getProtocol() == InheritedProto &&
+                                conf->isReparented();
+                       }))
+        continue;
+    }
+
     auto InheritedConformance = lookupConformance(T, InheritedProto);
     if (InheritedConformance.isInvalid() ||
         !InheritedConformance.isConcrete()) {
@@ -6129,6 +6146,24 @@ static void ensureRequirementsAreSatisfied(ASTContext &ctx,
           availability.intersectWith(
               AvailabilityContext::forDeclSignature(assocType)
                   .getPlatformRange());
+        } else if (depTy->is<GenericTypeParamType>() &&
+                   proto->getAttrs().hasAttribute<ReparentableAttr>()) {
+          // A conformance to an inherited reparentable protocol only needs to
+          // be as available as that protocol, since the inheritance didn't
+          // exist before it. If our protocol is reparented onto it, the
+          // @reparented extension may establish the inheritance even later.
+          availability.intersectWith(
+              AvailabilityContext::forDeclSignature(proto).getPlatformRange());
+          auto *conformingProto = conformance->getProtocol();
+          for (auto &[newBase, ext, index] :
+               conformingProto->getReparentingProtocols()) {
+            if (newBase == proto) {
+              availability.intersectWith(
+                  AvailabilityContext::forDeclSignature(ext)
+                      .getPlatformRange());
+              break;
+            }
+          }
         }
 
         diagnoseConformanceAvailability(
@@ -7054,6 +7089,13 @@ static bool shouldWarnAboutPotentialWitness(
 static void diagnosePotentialWitness(NormalProtocolConformance *conformance,
                                      ValueDecl *req, ValueDecl *witness,
                                      AccessLevel access) {
+  // A reparented conformance provides default witnesses for any type that
+  // conforms to the reparented protocol. Protocol extension members that only
+  // apply to some of those types, such as more-constrained defaults that
+  // take precedence for the types they apply to, are expected to not match.
+  if (conformance->isReparented())
+    return;
+
   auto proto = cast<ProtocolDecl>(req->getDeclContext());
 
   // Primary warning.

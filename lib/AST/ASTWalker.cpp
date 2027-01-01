@@ -714,6 +714,19 @@ class Traversal : public ASTVisitor<Traversal, Expr*, Stmt*,
   }
 
   Expr *visitCollectionExpr(CollectionExpr *E) {
+    // When the literal uses a consuming initializer, its elements are in the
+    // body of the appending closure; walk that instead.
+    if (auto *closure = E->getAppendingClosure()) {
+      auto *newClosure = doIt(closure);
+      if (!newClosure)
+        return nullptr;
+
+      if (auto *newClosureExpr = dyn_cast<ClosureExpr>(newClosure))
+        E->setAppendingClosure(newClosureExpr);
+      E->updateElementsFromAppendingClosure();
+      return E;
+    }
+
     for (auto &elt : E->getElements())
       if (Expr *Sub = doIt(elt))
         elt = Sub;

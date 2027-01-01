@@ -135,9 +135,34 @@ public:
   explicit operator bool() const { return kind != Success; }
 };
 
+/// Collect the protocols that the given protocol inherits without going
+/// through a reparenting, including the protocol itself. These are the
+/// protocols that code built prior to any reparenting knew about.
+static llvm::SmallSetVector<ProtocolDecl *, 4>
+getProtocolsInheritedWithoutReparenting(ProtocolDecl *proto) {
+  llvm::SmallSetVector<ProtocolDecl *, 4> result;
+  SmallVector<ProtocolDecl *, 4> worklist{proto};
+  while (!worklist.empty()) {
+    auto *current = worklist.pop_back_val();
+    if (!result.insert(current))
+      continue;
+
+    auto reparenting = current->getReparentingProtocols();
+    for (auto *inherited : current->getInheritedProtocols()) {
+      bool isReparenting = llvm::any_of(reparenting, [&](const auto &entry) {
+        return std::get<0>(entry) == inherited;
+      });
+      if (!isReparenting)
+        worklist.push_back(inherited);
+    }
+  }
+  return result;
+}
+
 /// Ensures that a witness for an associatedtype requirement of the new parent
 /// protocol only refers to associatedtypes within the protocol being
-/// reparented. For example, given
+/// reparented, or within the protocols it inherits without reparenting. For
+/// example, given
 ///
 ///     @reparentable protocol BorrowingSeq { associatedtype Element }
 ///     protocol Seq { associatedtype Element }
@@ -146,13 +171,17 @@ public:
 /// we should not have the requirement BorrowingSeq.Element be witnessed by
 /// any associated type within BorrowinSeq itself, as code built prior to the
 /// reparenting only knew about Seq. Thus, all associated types mentioned within
-/// a type witness must refer to the reparented protocol Seq.
+/// a type witness must refer to the reparented protocol Seq, or to a protocol
+/// that Seq already inherited, such as one that declares Element for it.
 struct ReparentingAssocTypeWitness : TypeWalker {
 private:
   ProtocolDecl *reparentedProto;
+  llvm::SmallSetVector<ProtocolDecl *, 4> allowedProtos;
   bool foundIllegal;
   ReparentingAssocTypeWitness(ProtocolDecl *context)
-      : reparentedProto(context), foundIllegal(false) {}
+      : reparentedProto(context),
+        allowedProtos(getProtocolsInheritedWithoutReparenting(context)),
+        foundIllegal(false) {}
 
   Action walkToTypePre(Type ty) override {
     if (auto arche = ty->getAs<ArchetypeType>()) {
@@ -160,7 +189,7 @@ private:
     }
 
     while (auto member = ty->getAs<DependentMemberType>()) {
-      if (member->getAssocType()->getProtocol() != reparentedProto) {
+      if (!allowedProtos.count(member->getAssocType()->getProtocol())) {
         foundIllegal = true;
         LLVM_DEBUG(llvm::dbgs()
                    << "CheckReparentingWitnesses found illegal witness " << ty
@@ -2880,6 +2909,36 @@ Type AssociatedTypeInference::computeReparentedConformanceWitness(
     candidate = DependentMemberType::get(selfTy, mine);
     return currentCandidate();
   }
+
+  // Otherwise, see if the protocol being reparented inherits an associatedtype
+  // with the same name from a protocol it inherited without reparenting.
+  auto reparentedSig = reparented->getGenericSignature();
+  for (auto *inherited : getProtocolsInheritedWithoutReparenting(reparented)) {
+    if (inherited == reparented)
+      continue;
+
+    auto *other = inherited->getAssociatedType(assocType->getName());
+    if (!other || other->getDeclContext() != inherited)
+      continue;
+
+    Type otherTy = DependentMemberType::get(selfTy, other);
+    if (candidate) {
+      if (reparentedSig->areReducedTypeParametersEqual(*candidate, otherTy))
+        continue;
+
+      LLVM_DEBUG(
+          llvm::dbgs()
+          << "computeReparentedConformanceWitness found two inherited "
+          << "candidates for " << assocType->getName() << "; " << *candidate
+          << " and " << otherTy << "... bailing out due to ambiguity\n");
+      return Type();
+    }
+
+    candidate = otherTy;
+  }
+
+  if (candidate)
+    return currentCandidate();
 
   const auto target =
       DependentMemberType::get(selfTy, assocType)->getCanonicalType();

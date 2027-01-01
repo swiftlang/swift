@@ -1054,6 +1054,43 @@ extension Span: Iterable where Element: ~Copyable {
     .init(self)
   }
 }
+
+@available(SwiftStdlib 6.6, *)
+extension Span: ExpressibleByBorrowingArrayLiteral where Element: ~Copyable {
+  public typealias ArrayLiteralElement = Element
+}
+
+// Available to array literals in code that deploys to earlier releases.
+@available(SwiftCompatibilitySpan 5.0, *)
+extension Span where Element: ~Copyable {
+  @export(implementation)
+  @_lifetime(copy elements)
+  public init(arrayLiteralElements elements: Span<Element>) {
+    self = elements
+  }
+
+  /// Creates a span over the elements of an array literal, which the compiler
+  /// stores contiguously in `storage`.
+  ///
+  /// Array literals of types that conform to
+  /// `ExpressibleByBorrowingArrayLiteral` use this initializer to form the
+  /// span they pass to `init(arrayLiteralElements:)`. Don't call it directly.
+  ///
+  /// - Parameters:
+  ///   - storage: `count` contiguous elements.
+  ///   - count: The number of elements in `storage`.
+  @unsafe
+  @export(implementation)
+  @_lifetime(borrow storage)
+  public init<Storage: ~Copyable>(
+    _arrayLiteralStorage storage: borrowing @_addressable Storage,
+    count: Builtin.Word
+  ) {
+    let address = Builtin.unprotectedAddressOfBorrow(storage)
+    let span = unsafe Span(_unchecked: .init(address), count: Int(count))
+    self = unsafe _overrideLifetime(span, borrowing: storage)
+  }
+}
 #endif
 
 @available(SwiftCompatibilitySpan 5.0, *)
@@ -1090,3 +1127,4 @@ extension Span where Element: Hashable & ~Copyable {
     }
   }
 }
+

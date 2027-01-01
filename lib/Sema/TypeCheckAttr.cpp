@@ -2175,7 +2175,7 @@ bool swift::isValidDynamicCallableMethod(FuncDecl *decl,
   // There are two cases to check.
   // 1. `dynamicallyCall(withArguments:)`.
   //    In this case, the method is valid if the argument has type `A` where
-  //    `A` conforms to `ExpressibleByArrayLiteral`.
+  //    `A` conforms to `ExpressibleByArrayLiteral(Elements)`.
   //    `A.ArrayLiteralElement` and the return type can be arbitrary.
   // 2. `dynamicallyCall(withKeywordArguments:)`
   //    In this case, the method is valid if the argument has type `D` where
@@ -2188,10 +2188,9 @@ bool swift::isValidDynamicCallableMethod(FuncDecl *decl,
   auto argType = paramList->get(0)->getTypeInContext();
 
   // If non-keyword (positional) arguments, check that argument type conforms to
-  // `ExpressibleByArrayLiteral`.
+  // `ExpressibleByArrayLiteral(Elements)`.
   if (!hasKeywordArguments) {
-    auto arrayLitProto =
-      ctx.getProtocol(KnownProtocolKind::ExpressibleByArrayLiteral);
+    auto arrayLitProto = TypeChecker::getArrayLiteralProtocol(ctx);
     return (bool) checkConformance(argType, arrayLitProto);
   }
   // If keyword arguments, check that argument type conforms to
@@ -2199,8 +2198,7 @@ bool swift::isValidDynamicCallableMethod(FuncDecl *decl,
   // conforms to `ExpressibleByStringLiteral`.
   auto stringLitProtocol =
     ctx.getProtocol(KnownProtocolKind::ExpressibleByStringLiteral);
-  auto dictLitProto =
-    ctx.getProtocol(KnownProtocolKind::ExpressibleByDictionaryLiteral);
+  auto dictLitProto = TypeChecker::getDictionaryLiteralProtocol(ctx);
   auto dictConf = checkConformance(argType, dictLitProto);
   if (dictConf.isInvalid())
     return false;

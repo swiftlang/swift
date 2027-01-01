@@ -339,3 +339,7 @@ extension ${Self} : SIMDScalar {
 % end
 
 %end
+
+%for n in vectorscalarCounts:
+
+%end

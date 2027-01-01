@@ -525,6 +525,11 @@ public:
   /// Whether this conformance is weak-imported.
   bool isWeakImported(ModuleDecl *fromModule) const;
 
+  /// Retrieve the declaration whose availability determines the availability
+  /// of this conformance, beyond the availability of the conforming type, or
+  /// null if there is none.
+  const Decl *getAvailabilityDecl() const;
+
   bool hasWitness(ValueDecl *requirement) const;
   Witness getWitness(ValueDecl *requirement) const;
 
@@ -1449,6 +1454,22 @@ inline bool ProtocolConformance::hasWitness(ValueDecl *requirement) const {
 
 SourceLoc extractNearestSourceLoc(const ProtocolConformance *conf);
 void simple_display(llvm::raw_ostream &out, const ProtocolConformance *conf);
+
+/// Remap substitutions written in terms of a protocol requirement's generic
+/// signature into substitutions for the witness thunk signature of the
+/// witness in the given conformance (see \c Witness::getWitnessThunkSignature).
+///
+/// \param conformanceRef The (possibly-specialized) conformance.
+/// \param requirementSig The generic signature of the requirement.
+/// \param witnessThunkSig The witness thunk generic signature.
+/// \param origSubMap Substitutions for the requirement's generic signature.
+/// \param isSelfAbstract Whether 'Self' of the witness is still abstract.
+/// \param classWitness The class whose covariant 'Self' leads the witness
+/// thunk signature, if any.
+SubstitutionMap getWitnessMethodSubstitutions(
+    ProtocolConformanceRef conformanceRef, GenericSignature requirementSig,
+    GenericSignature witnessThunkSig, SubstitutionMap origSubMap,
+    bool isSelfAbstract, ClassDecl *classWitness);
 
 } // end namespace swift
 

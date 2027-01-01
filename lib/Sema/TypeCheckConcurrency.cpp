@@ -3532,6 +3532,15 @@ namespace {
             collectionExpr->getInitializer(),
             collectionExpr->getLoc(),
             getDeclContext(), RefineConformances{*this});
+
+        // With a consuming initializer, the elements are evaluated by the
+        // synchronous closure passed to it. Check them as part of the
+        // enclosing context.
+        if (collectionExpr->getAppendingClosure()) {
+          for (auto *element : collectionExpr->getElements())
+            element->walk(*this);
+          return Action::SkipNode(expr);
+        }
       }
 
       return Action::Continue(expr);

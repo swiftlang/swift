@@ -17,6 +17,7 @@
 
 #include "TypeChecker.h"
 #include "OpenedExistentials.h"
+#include "TypeCheckAvailability.h"
 #include "TypeCheckConcurrency.h"
 #include "TypeCheckEffects.h"
 #include "TypeCheckUnsafe.h"
@@ -741,6 +742,15 @@ public:
                                       /*isEvaluated=*/false,
                                       /*isImplicitlyAsync=*/false,
                                       /*isImplicitlyThrows=*/false);
+
+      // With the consuming initializer, the elements are evaluated by the
+      // closure passed to it, but the errors they throw propagate out of the
+      // collection literal. Check them as part of the enclosing context.
+      if (recurse && CE->getAppendingClosure()) {
+        for (auto *element : CE->getElements())
+          element->walk(asImpl());
+        recurse = ShouldNotRecurse;
+      }
     } else if (auto ECE = dyn_cast<ExplicitCastExpr>(E)) {
       recurse = asImpl().checkType(E, ECE->getCastTypeRepr(), ECE->getCastType(), /*isMetatype=*/false);
     } else if (auto TE = dyn_cast<TypeExpr>(E)) {
@@ -854,7 +864,11 @@ public:
 
     /// The function accesses an unconditionally throws/async property.
     PropertyAccess,
-    SubscriptAccess
+    SubscriptAccess,
+
+    /// A collection literal calls an 'async' initializer, because its
+    /// elements are 'async'.
+    CollectionLiteral
   };
 
   static StringRef kindToString(Kind k) {
@@ -873,6 +887,8 @@ public:
         return "ByConformance";
       case Kind::AsyncLet:
         return "AsyncLet";
+      case Kind::CollectionLiteral:
+        return "CollectionLiteral";
     }
   }
 
@@ -887,6 +903,9 @@ public:
   }
   static PotentialEffectReason forPropertyAccess() {
     return PotentialEffectReason(Kind::PropertyAccess);
+  }
+  static PotentialEffectReason forCollectionLiteral() {
+    return PotentialEffectReason(Kind::CollectionLiteral);
   }
   static PotentialEffectReason forSubscriptAccess() {
     return PotentialEffectReason(Kind::SubscriptAccess);
@@ -3306,6 +3325,7 @@ public:
                                    const PotentialEffectReason &reason) {
     switch (reason.getKind()) {
     case PotentialEffectReason::Kind::Apply:
+    case PotentialEffectReason::Kind::CollectionLiteral:
     case PotentialEffectReason::Kind::PropertyAccess:
     case PotentialEffectReason::Kind::SubscriptAccess:
     case PotentialEffectReason::Kind::AsyncLet:
@@ -3329,6 +3349,7 @@ public:
   static StringRef getEffectSourceName(const PotentialEffectReason &reason) {
     switch (reason.getKind()) {
     case PotentialEffectReason::Kind::Apply:
+    case PotentialEffectReason::Kind::CollectionLiteral:
     case PotentialEffectReason::Kind::ByClosure:
     case PotentialEffectReason::Kind::ByDefaultClosure:
     case PotentialEffectReason::Kind::ByConformance:
@@ -3576,6 +3597,7 @@ public:
     case PotentialEffectReason::Kind::ByDefaultClosure:
     case PotentialEffectReason::Kind::ByConformance:
     case PotentialEffectReason::Kind::Apply:
+    case PotentialEffectReason::Kind::CollectionLiteral:
       return 1;
 
     case PotentialEffectReason::Kind::AsyncLet:
@@ -4464,11 +4486,250 @@ private:
     return ShouldRecurse;
   }
 
+  /// The consuming collection literal initializers are generic over their
+  /// thrown error type, which is the error type thrown by the elements of the
+  /// literal. Type checking provisionally uses 'Never'; replace it with the
+  /// error type the elements actually throw.
+  ///
+  /// The elements are evaluated in a synchronous closure passed to the
+  /// consuming initializer, so they can't be 'async'. If any is, switch to the
+  /// 'async' consuming initializer of ExpressibleByAsyncConsuming*Literal, or
+  /// fall back to another collection literal initializer, or diagnose if there
+  /// is none.
+  void finalizeConsumingCollectionLiteral(CollectionExpr *E) {
+    auto init = E->getInitializer();
+    if (!init ||
+        !TypeChecker::isConsumingCollectionLiteralInitializer(init.getDecl()))
+      return;
+
+    // Already switched to the 'async' initializer.
+    if (isAsyncConsumingCollectionLiteral(E))
+      return;
+
+    Expr *asyncElement = nullptr;
+    for (auto *element : E->getElements()) {
+      if (getApplyClassifier().classifyExpr(element, EffectKind::Async)
+              .hasAsync()) {
+        asyncElement = element;
+        break;
+      }
+    }
+
+    Type thrownError = Ctx.getNeverType();
+    for (auto *element : E->getElements()) {
+      if (auto elementError = TypeChecker::canThrow(Ctx, element))
+        thrownError = TypeChecker::errorUnion(thrownError, *elementError,
+                                              /*simplifyType=*/nullptr);
+    }
+
+    if (asyncElement) {
+      if (switchToAsyncConsumingCollectionLiteral(E, thrownError))
+        return;
+
+      fallBackFromConsumingCollectionLiteral(E, asyncElement);
+      return;
+    }
+
+    auto *proto = Ctx.getProtocol(
+        isa<DictionaryExpr>(E)
+            ? KnownProtocolKind::ExpressibleByConsumingDictionaryLiteral
+            : KnownProtocolKind::ExpressibleByConsumingArrayLiteral);
+    if (!proto)
+      return;
+
+    auto conformance = lookupConformance(E->getType(), proto);
+    if (conformance.isInvalid())
+      return;
+
+    auto newInit =
+        TypeChecker::getConsumingCollectionLiteralInitializer(conformance,
+                                                              thrownError);
+    if (!newInit)
+      return;
+
+    // Update the initializer and the type of the closure passed to it.
+    E->setInitializer(newInit);
+    if (auto *closure = E->getAppendingClosure())
+      closure->setType(E->getAppendingClosureType());
+  }
+
+  /// Whether the given collection literal uses the 'async' initializer of
+  /// ExpressibleByAsyncConsumingArrayLiteral or
+  /// ExpressibleByAsyncConsumingDictionaryLiteral.
+  static bool isAsyncConsumingCollectionLiteral(CollectionExpr *E) {
+    if (!E->getAppendingClosure())
+      return false;
+    auto *ctor =
+        dyn_cast_or_null<ConstructorDecl>(E->getInitializer().getDecl());
+    return ctor && ctor->hasAsync();
+  }
+
+  /// Switch a collection literal with an 'async' element to the 'async'
+  /// consuming initializer, whose closure can evaluate 'async' elements.
+  ///
+  /// The initializer and its closure are 'nonisolated(nonsending)', so the
+  /// elements are evaluated in the isolation of the enclosing context, just
+  /// as they are with the synchronous consuming initializer, with no actor
+  /// hops.
+  ///
+  /// Returns false if the collection type doesn't conform, or the initializer
+  /// isn't available.
+  bool switchToAsyncConsumingCollectionLiteral(CollectionExpr *E,
+                                               Type thrownError) {
+    auto *closure = dyn_cast_or_null<ClosureExpr>(E->getAppendingClosure());
+    if (!closure)
+      return false;
+
+    auto *proto = Ctx.getProtocol(
+        isa<DictionaryExpr>(E)
+            ? KnownProtocolKind::ExpressibleByAsyncConsumingDictionaryLiteral
+            : KnownProtocolKind::ExpressibleByAsyncConsumingArrayLiteral);
+    if (!proto)
+      return false;
+
+    auto conformance = lookupConformance(E->getType(), proto);
+    if (conformance.isInvalid())
+      return false;
+
+    auto newInit =
+        TypeChecker::getConsumingCollectionLiteralInitializer(conformance,
+                                                              thrownError);
+    auto *ctor = dyn_cast_or_null<ConstructorDecl>(newInit.getDecl());
+    if (!ctor || !ctor->hasAsync())
+      return false;
+
+    if (!TypeChecker::isCollectionLiteralInitializerAvailable(
+            newInit, closure->getParent(), E->getLoc()))
+      return false;
+
+    E->setInitializer(newInit);
+    closure->setType(E->getAppendingClosureType());
+    closure->setActorIsolation(ActorIsolation::forNonisolatedNonsending());
+    return true;
+  }
+
+  /// Closures that appear directly within the elements of a collection
+  /// literal that uses the consuming initializer have the appending closure as
+  /// their parent, and are numbered among its closures. Moving them to the
+  /// parent context requires that none of them has been assigned a
+  /// discriminator yet, which could collide with the discriminator of a
+  /// closure there.
+  static void assertNoElementClosureDiscriminators(CollectionExpr *E) {
+    class Checker : public ASTWalker {
+    public:
+      PreWalkResult<Expr *> walkToExprPre(Expr *expr) override {
+        if (auto *closure = dyn_cast<AbstractClosureExpr>(expr)) {
+          ASSERT(closure->getRawDiscriminator() ==
+                     AbstractClosureExpr::InvalidDiscriminator &&
+                 "closure in a collection literal element was assigned a "
+                 "discriminator before moving out of the appending closure");
+          // Closures within this one keep it as their parent.
+          return Action::SkipNode(expr);
+        }
+        return Action::Continue(expr);
+      }
+    };
+
+    for (auto *element : E->getElements())
+      element->walk(Checker());
+  }
+
+  /// Switch a collection literal with an 'async' element from the consuming
+  /// initializer to the borrowing array literal initializer or the original
+  /// ExpressibleByArrayLiteral or ExpressibleByDictionaryLiteral initializer,
+  /// which evaluate the elements before the initializer is called.
+  void fallBackFromConsumingCollectionLiteral(CollectionExpr *E,
+                                              Expr *asyncElement) {
+    bool isDictionary = isa<DictionaryExpr>(E);
+    std::pair<KnownProtocolKind, DeclName> arrayFallbacks[] = {
+      {KnownProtocolKind::ExpressibleByBorrowingArrayLiteral,
+       DeclName(Ctx, DeclBaseName::createConstructor(),
+                {Ctx.Id_arrayLiteralElements})},
+      {KnownProtocolKind::ExpressibleByArrayLiteral,
+       DeclName(Ctx, DeclBaseName::createConstructor(),
+                {Ctx.Id_arrayLiteral})},
+    };
+    std::pair<KnownProtocolKind, DeclName> dictionaryFallbacks[] = {
+      {KnownProtocolKind::ExpressibleByDictionaryLiteral,
+       DeclName(Ctx, DeclBaseName::createConstructor(),
+                {Ctx.Id_dictionaryLiteral})},
+    };
+    ArrayRef<std::pair<KnownProtocolKind, DeclName>> fallbacks =
+        isDictionary ? ArrayRef(dictionaryFallbacks)
+                     : ArrayRef(arrayFallbacks);
+    for (auto [kind, name] : fallbacks) {
+      auto *proto = Ctx.getProtocol(kind);
+      if (!proto)
+        continue;
+
+      auto conformance = lookupConformance(E->getType(), proto);
+      if (conformance.isInvalid())
+        continue;
+
+      auto witness = conformance.getWitnessByName(name);
+      if (!witness || !isa<AbstractFunctionDecl>(witness.getDecl()))
+        continue;
+
+      // Like type checking, only use the borrowing initializer if it's
+      // available where the literal is. The original initializer always is.
+      if (kind == KnownProtocolKind::ExpressibleByBorrowingArrayLiteral) {
+        auto *closure = E->getAppendingClosure();
+        if (closure && !TypeChecker::isCollectionLiteralInitializerAvailable(
+                           witness, closure->getParent(), E->getLoc()))
+          continue;
+      }
+
+      E->setInitializer(witness);
+
+      // The elements are no longer evaluated in the appending closure, so
+      // move them, and any closures within them, back to its parent context.
+      if (auto *closure = E->getAppendingClosure()) {
+        auto *parentDC = closure->getParent();
+        assertNoElementClosureDiscriminators(E);
+        E->setAppendingClosure(nullptr);
+        E->setCapacityExpr(nullptr);
+        for (auto *element : E->getElements())
+          TypeChecker::contextualizeExpr(element, parentDC);
+      }
+      return;
+    }
+
+    if (isDictionary) {
+      Ctx.Diags.diagnose(E->getLoc(),
+                         diag::dictionary_literal_async_element_consuming,
+                         E->getType());
+    } else {
+      Ctx.Diags.diagnose(E->getLoc(),
+                         diag::array_literal_async_element_consuming,
+                         E->getType());
+    }
+    Ctx.Diags.diagnose(asyncElement->getLoc(),
+                       diag::array_literal_async_element_here);
+  }
+
   ShouldRecurse_t checkDeclRef(Expr *expr,
                                ConcreteDeclRef declRef, SourceLoc loc,
                                bool isEvaluated,
                                bool isImplicitlyAsync,
                                bool isImplicitlyThrows) {
+    bool isAsyncCollectionLiteral = false;
+    if (auto *collectionExpr = dyn_cast<CollectionExpr>(expr)) {
+      finalizeConsumingCollectionLiteral(collectionExpr);
+      declRef = collectionExpr->getInitializer();
+      isAsyncCollectionLiteral =
+          isAsyncConsumingCollectionLiteral(collectionExpr);
+    }
+
+    // A collection literal that uses an 'async' consuming initializer is
+    // itself a potential suspension point. (Its initializer reference isn't
+    // otherwise treated as evaluated.)
+    if (isAsyncCollectionLiteral) {
+      auto asyncClassification = Classification::forAsync(
+          ConditionalEffectKind::Always,
+          PotentialEffectReason::forCollectionLiteral());
+      checkEffectSite(expr, /*requiresTry=*/false, asyncClassification);
+    }
+
     if (auto classification = getApplyClassifier().classifyDeclRef(
           declRef, loc, isImplicitlyAsync, isImplicitlyThrows,
           assumedSafeArguments.contains(expr))) {
@@ -5001,6 +5262,26 @@ private:
       return;
     const auto &errors = asyncPointIter->getSecond();
     const auto &[loc, insertText] = getFixItForUncoveredSite(anchor, "await");
+
+    // Collection literals with 'async' elements used to evaluate them before
+    // calling a synchronous initializer, so they didn't need to be covered by
+    // 'await' themselves. For source compatibility, only warn when one that
+    // now uses an 'async' initializer isn't.
+    if (llvm::all_of(errors, [](const DiagnosticInfo &diag) {
+          return diag.reason.getKind() ==
+                 PotentialEffectReason::Kind::CollectionLiteral;
+        })) {
+      for (const DiagnosticInfo &diag : errors) {
+        auto *collection = cast<CollectionExpr>(&diag.expr);
+        Ctx.Diags
+            .diagnose(collection->getLoc(),
+                      diag::collection_literal_async_initializer_without_await,
+                      isa<DictionaryExpr>(collection), collection->getType())
+            .fixItInsert(loc, insertText)
+            .highlight(anchor->getSourceRange());
+      }
+      return;
+    }
     bool downgradeToWarning = llvm::all_of(errors,
         [&](DiagnosticInfo diag) -> bool {
           return diag.downgradeToWarning;
@@ -5043,7 +5324,8 @@ private:
         case PotentialEffectReason::Kind::ByClosure:
         case PotentialEffectReason::Kind::ByDefaultClosure:
         case PotentialEffectReason::Kind::ByConformance:
-        case PotentialEffectReason::Kind::Apply: {
+        case PotentialEffectReason::Kind::Apply:
+        case PotentialEffectReason::Kind::CollectionLiteral: {
          if (auto autoclosure = dyn_cast<AutoClosureExpr>(anchor)) {
            switch(autoclosure->getThunkKind()) {
              case AutoClosureExpr::Kind::None:
@@ -5169,7 +5451,8 @@ private:
 
       break;
 
-    case PotentialEffectReason::Kind::Apply: {
+    case PotentialEffectReason::Kind::Apply:
+    case PotentialEffectReason::Kind::CollectionLiteral: {
       auto *call = dyn_cast<ApplyExpr>(&errorInfo.expr);
       if (call && call->getIsolationCrossing()) {
         if (auto callee =

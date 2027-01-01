@@ -125,14 +125,14 @@ static bool isOnlyUsedByApply(ConvertFunctionInst *CFI, FullApplySite AI) {
   return false;
 }
 
-/// Returns true if \p pai consumes a noncopyable argument, either as a value
-/// or as an address that the closure's context owns.
-static bool consumesNoncopyableArgument(PartialApplyInst *pai) {
+/// Returns true if \p pai consumes an argument that can't be copied: a
+/// noncopyable value, or an address that the closure's context owns, which
+/// forming the closure leaves uninitialized.
+static bool consumesUncopyableArgument(PartialApplyInst *pai) {
   ApplySite site(pai);
   return llvm::any_of(pai->getArgumentOperands(), [&](Operand &argOp) {
-    return (argOp.isConsuming() ||
-            site.hasContextOwnedAddressArgument(argOp)) &&
-           argOp.get()->getType().isMoveOnly();
+    return site.hasContextOwnedAddressArgument(argOp) ||
+           (argOp.isConsuming() && argOp.get()->getType().isMoveOnly());
   });
 }
 
@@ -206,13 +206,13 @@ SILCombiner::optimizeApplyOfConvertFunctionInst(FullApplySite AI,
   // between them, so that they're deleted along with the old apply. Later
   // combines fix that up, but not when the new apply consumes a closure that
   // the conversions make noncopyable, because they forward its ownership, or
-  // when the closure consumes a noncopyable argument, because combining the
-  // new apply with the partial_apply has to copy it.
+  // when the closure consumes an argument that can't be copied, because
+  // combining the new apply with the partial_apply has to copy it.
   if (AI.getFunction()->hasOwnership() && !isOnlyUsedByApply(CFI, AI)) {
     if (auto *pai = dyn_cast<PartialApplyInst>(funcOper)) {
       if ((ConvertCalleeTy->isCalleeConsumed() &&
            CFI->getType().isMoveOnly()) ||
-          consumesNoncopyableArgument(pai))
+          consumesUncopyableArgument(pai))
         return nullptr;
     }
   }

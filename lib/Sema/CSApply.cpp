@@ -19,6 +19,7 @@
 #include "CodeSynthesis.h"
 #include "MiscDiagnostics.h"
 #include "OpenedExistentials.h"
+#include "TypeCheckAvailability.h"
 #include "TypeCheckConcurrency.h"
 #include "TypeCheckEmbedded.h"
 #include "TypeCheckMacros.h"
@@ -3900,6 +3901,142 @@ namespace {
                             overload);
     }
 
+    /// Find the appropriate witness to use to produce a value from a
+    /// collection literal. This covers the various ExpressibleBy*ArrayLiteral
+    /// and ExpressibleBy*DictionaryLiteral protocols.
+    std::optional<ConcreteDeclRef> getCollectionInitializerWitness(
+        SourceLoc loc, Type collectionType, KnownProtocolKind protoKind) {
+      ProtocolDecl *proto = TypeChecker::getProtocol(ctx, loc, protoKind);
+      if (!proto)
+        return std::nullopt;
+
+      auto conformance = checkConformance(collectionType, proto);
+      if (!conformance)
+        return std::nullopt;
+
+      DeclName name;
+      switch (protoKind) {
+      case KnownProtocolKind::ExpressibleByArrayLiteral:
+        name = DeclName(ctx, DeclBaseName::createConstructor(),
+                        {ctx.Id_arrayLiteral});
+        break;
+
+      case KnownProtocolKind::ExpressibleByBorrowingArrayLiteral:
+        name = DeclName(ctx, DeclBaseName::createConstructor(),
+                        {ctx.Id_arrayLiteralElements});
+        break;
+
+      case KnownProtocolKind::ExpressibleByDictionaryLiteral:
+        name = DeclName(ctx, DeclBaseName::createConstructor(),
+                        {ctx.Id_dictionaryLiteral});
+        break;
+
+      case KnownProtocolKind::ExpressibleByConsumingArrayLiteral:
+      case KnownProtocolKind::ExpressibleByConsumingDictionaryLiteral: {
+        // The consuming initializer is generic over the thrown error type.
+        // The effects checker replaces this provisional 'Never' with the
+        // error type thrown by the elements.
+        ConcreteDeclRef witness =
+            TypeChecker::getConsumingCollectionLiteralInitializer(
+                conformance, ctx.getNeverType());
+        if (!witness || !isa<AbstractFunctionDecl>(witness.getDecl()))
+          return std::nullopt;
+
+        return witness;
+      }
+
+      default:
+        llvm_unreachable("not a collection literal protocol");
+      }
+
+      ConcreteDeclRef witness =
+          conformance.getWitnessByName(name);
+      if (!witness || !isa<AbstractFunctionDecl>(witness.getDecl()))
+        return std::nullopt;
+
+      return witness;
+    }
+
+    /// Select the initializer for a collection literal of the given type,
+    /// among the consuming, borrowing (if there is a borrowing protocol), and
+    /// original (Array-based) initializers of the corresponding literal
+    /// protocols.
+    ///
+    /// Returns null, after diagnosing, if there is none.
+    ConcreteDeclRef selectCollectionInitializer(
+        CollectionExpr *expr, Type collectionType,
+        KnownProtocolKind consumingKind,
+        std::optional<KnownProtocolKind> borrowingKind,
+        KnownProtocolKind originalKind, Diag<Type> noConformanceDiag) {
+      std::optional<ConcreteDeclRef> foundWitness;
+
+      // Consuming is the more general approach; look for that conformance
+      // first, then borrowing.
+      SmallVector<KnownProtocolKind, 2> newKinds{consumingKind};
+      if (borrowingKind)
+        newKinds.push_back(*borrowingKind);
+      std::optional<ConcreteDeclRef> unavailableWitness;
+      for (auto kind : newKinds) {
+        foundWitness =
+            getCollectionInitializerWitness(expr->getLoc(), collectionType,
+                                            kind);
+        if (foundWitness &&
+            !TypeChecker::isCollectionLiteralInitializerAvailable(
+                *foundWitness, dc, expr->getLoc())) {
+          if (!unavailableWitness)
+            unavailableWitness = foundWitness;
+          foundWitness = std::nullopt;
+        }
+        if (foundWitness)
+          break;
+      }
+
+      // Otherwise, fall back to the original literal protocol.
+      if (!foundWitness) {
+        foundWitness = getCollectionInitializerWitness(
+            expr->getLoc(), collectionType, originalKind);
+      }
+
+      // If the only initializer isn't available here, use it anyway, so
+      // that availability checking diagnoses it. Availability checking
+      // only sees the initializer itself, so diagnose any declaration
+      // that SILGen needs to call it here.
+      if (!foundWitness && unavailableWitness) {
+        foundWitness = unavailableWitness;
+        if (auto *supportDecl =
+                TypeChecker::getUnavailableCollectionLiteralSupportDecl(
+                    *unavailableWitness, dc, expr->getLoc())) {
+          diagnoseDeclAvailability(
+              supportDecl, expr->getSourceRange(), /*call=*/nullptr,
+              ExportContext::forFunctionBody(dc, expr->getLoc()));
+        }
+      }
+
+      // A type might not conform to any of these protocols; complain, unless
+      // it has an invalid conformance to one of them, which has already been
+      // diagnosed.
+      if (!foundWitness) {
+        SmallVector<KnownProtocolKind, 3> allKinds(newKinds.begin(),
+                                                   newKinds.end());
+        allKinds.push_back(originalKind);
+        for (auto kind : allKinds) {
+          auto *proto = ctx.getProtocol(kind);
+          if (!proto)
+            continue;
+
+          auto conformance = lookupConformance(collectionType, proto);
+          if (conformance.isConcrete() &&
+              conformance.getConcrete()->getRootConformance()->isInvalid())
+            return ConcreteDeclRef();
+        }
+
+        ctx.Diags.diagnose(expr->getLoc(), noConformanceDiag, collectionType);
+        return ConcreteDeclRef();
+      }
+
+      return *foundWitness;
+    }
+
     /// "Finish" an array expression by filling in the semantic expression.
     ArrayExpr *finishArrayExpr(ArrayExpr *expr) {
       Type arrayTy = cs.getType(expr);
@@ -3909,17 +4046,26 @@ namespace {
         // <let count: Int, Element>
         elementType = arrayTy->castTo<StructType>()->getGenericArgs()[1];
       } else {
-        ProtocolDecl *arrayProto = TypeChecker::getProtocol(
-            ctx, expr->getLoc(), KnownProtocolKind::ExpressibleByArrayLiteral);
-        assert(arrayProto && "type-checked array literal w/o protocol?!");
+        ConcreteDeclRef witness;
 
-        auto conformance = checkConformance(arrayTy, arrayProto);
-        assert(conformance && "Type does not conform to protocol?");
+        // ExpressibleByArrayLiteral is appropriate for Array itself, and is
+        // the only option when the type checker isn't using the
+        // ownership-aware array literal protocols.
+        if (TypeChecker::getArrayLiteralProtocolKind(ctx) ==
+                KnownProtocolKind::ExpressibleByArrayLiteral ||
+            arrayTy->isArray() || arrayTy->isArraySlice()) {
+          witness = *getCollectionInitializerWitness(
+              expr->getLoc(), arrayTy,
+              KnownProtocolKind::ExpressibleByArrayLiteral);
+        } else {
+          witness = selectCollectionInitializer(
+              expr, arrayTy,
+              KnownProtocolKind::ExpressibleByConsumingArrayLiteral,
+              KnownProtocolKind::ExpressibleByBorrowingArrayLiteral,
+              KnownProtocolKind::ExpressibleByArrayLiteral,
+              diag::array_literal_does_not_conform_to_any_protocol);
+        }
 
-        DeclName name(ctx, DeclBaseName::createConstructor(),
-                      {ctx.Id_arrayLiteral});
-        ConcreteDeclRef witness =
-            conformance.getWitnessByName(name);
         if (!witness || !isa<AbstractFunctionDecl>(witness.getDecl()))
           return nullptr;
         expr->setInitializer(witness);
@@ -3934,7 +4080,132 @@ namespace {
                                 expr, {LocatorPathElt::TupleElement(i)})));
       }
 
+      // The consuming initializer takes the number of elements and a closure
+      // that evaluates the elements, passing each to its 'append' parameter.
+      if (auto init = expr->getInitializer();
+          init &&
+          TypeChecker::isConsumingCollectionLiteralInitializer(
+              init.getDecl())) {
+        if (!buildCollectionLiteralAppendingClosure(expr))
+          return nullptr;
+      }
+
       return expr;
+    }
+
+    /// Build the arguments to the ExpressibleByConsumingArrayLiteral or
+    /// ExpressibleByConsumingDictionaryLiteral initializer for the given
+    /// collection literal:
+    ///
+    ///   init(arrayLiteralCapacity: <number of elements>,
+    ///        initializingByAppendingWith: { append in
+    ///          append(<element 0>)
+    ///          append(<element 1>)
+    ///          ...
+    ///        })
+    ///
+    /// or, for a dictionary literal:
+    ///
+    ///   init(dictionaryLiteralCapacity: <number of key-value pairs>,
+    ///        initializingByAppendingWith: { append in
+    ///          append(<key 0>, <value 0>)
+    ///          append(<key 1>, <value 1>)
+    ///          ...
+    ///        })
+    ///
+    /// The closure's thrown error type starts out as 'Never'. The effects
+    /// checker replaces it with the error type thrown by the elements.
+    bool buildCollectionLiteralAppendingClosure(CollectionExpr *expr) {
+      // The closure normally gets its discriminator when the closure
+      // discriminators of its parent context are assigned. A literal that's
+      // type-checked after that, such as a caller-side default argument,
+      // takes the next available discriminator instead.
+      DeclContext *discriminatorDC = dc;
+      while (isa<AutoClosureExpr>(discriminatorDC))
+        discriminatorDC = discriminatorDC->getParent();
+      bool discriminatorsAssigned = ctx.evaluator.hasCachedResult(
+          LocalDiscriminatorsRequest{discriminatorDC});
+
+      // The arguments to each 'append' call: the element, or for a
+      // dictionary literal, the key and the value.
+      bool isDictionary = isa<DictionaryExpr>(expr);
+      SmallVector<SmallVector<Expr *, 2>, 4> appendArgs;
+      for (auto *element : expr->getElements()) {
+        if (!isDictionary) {
+          appendArgs.push_back({element});
+          continue;
+        }
+
+        auto *pair = dyn_cast<TupleExpr>(element);
+        if (!pair || pair->getNumElements() != 2)
+          return false;
+        appendArgs.push_back({pair->getElement(0), pair->getElement(1)});
+      }
+
+      auto *capacity = IntegerLiteralExpr::createFromUnsigned(
+          ctx, expr->getNumElements(), expr->getLoc());
+      cs.setType(capacity, ctx.getIntType());
+      Expr *capacityExpr = handleIntegerLiteralExpr(capacity);
+
+      // Neither the capacity nor the closure body is visited when the solution
+      // writes types into the expression, so write them now.
+      solution.setExprTypes(capacityExpr);
+      expr->setCapacityExpr(capacityExpr);
+      for (auto *element : expr->getElements())
+        solution.setExprTypes(element);
+
+      Type closureType = expr->getAppendingClosureType();
+      auto *closureFnType = closureType->getAs<FunctionType>();
+      if (!closureFnType || closureFnType->getNumParams() != 1)
+        return false;
+
+      Type appendType = closureFnType->getParams()[0].getPlainType();
+
+      auto *closure = new (ctx) ClosureExpr(
+          DeclAttributes(), SourceRange(), /*capturedSelfDecl=*/nullptr,
+          /*params=*/nullptr, SourceLoc(), SourceLoc(),
+          /*thrownType=*/nullptr, SourceLoc(), SourceLoc(),
+          /*explicitResultType=*/nullptr, dc);
+      closure->setImplicit();
+
+      auto *appendParam = new (ctx)
+          ParamDecl(SourceLoc(), SourceLoc(), Identifier(), SourceLoc(),
+                    ctx.getIdentifier("$append"), closure);
+      appendParam->setSpecifier(ParamSpecifier::Default);
+      appendParam->setInterfaceType(appendType->mapTypeOutOfEnvironment());
+      appendParam->setImplicit();
+      closure->setParameterList(ParameterList::create(ctx, {appendParam}));
+
+      SmallVector<ASTNode, 4> appendCalls;
+      for (auto &args : appendArgs) {
+        auto *appendRef = new (ctx)
+            DeclRefExpr(appendParam, DeclNameLoc(), /*implicit=*/true,
+                        AccessSemantics::Ordinary, appendType);
+        cs.cacheType(appendRef);
+
+        auto *call = CallExpr::createImplicit(
+            ctx, appendRef, ArgumentList::forImplicitUnlabeled(ctx, args));
+        call->setType(TupleType::getEmpty(ctx));
+        call->setThrows(nullptr);
+        cs.cacheType(call);
+        appendCalls.push_back(call);
+      }
+
+      closure->setBody(BraceStmt::create(ctx, expr->getStartLoc(),
+                                         appendCalls, expr->getEndLoc(),
+                                         /*implicit=*/true));
+      closure->setBodyState(ClosureExpr::BodyState::TypeChecked);
+      closure->setType(closureType);
+      cs.cacheType(closure);
+
+      if (discriminatorsAssigned) {
+        unsigned discriminator = ctx.getNextDiscriminator(discriminatorDC);
+        closure->setDiscriminator(discriminator);
+        ctx.setMaxAssignedDiscriminator(discriminatorDC, discriminator + 1);
+      }
+
+      expr->setAppendingClosure(closure);
+      return true;
     }
 
     Expr *visitArrayExpr(ArrayExpr *expr) {
@@ -3954,18 +4225,27 @@ namespace {
     DictionaryExpr *finishDictionaryExpr(DictionaryExpr *expr) {
       Type dictionaryTy = cs.getType(expr);
 
-      ProtocolDecl *dictionaryProto = TypeChecker::getProtocol(
-          ctx, expr->getLoc(),
-          KnownProtocolKind::ExpressibleByDictionaryLiteral);
+      ConcreteDeclRef witness;
 
-      auto conformance = checkConformance(dictionaryTy, dictionaryProto);
-      if (conformance.isInvalid())
-        return nullptr;
+      // ExpressibleByDictionaryLiteral is the only option when the type
+      // checker isn't using the ownership-aware dictionary literal protocols.
+      if (TypeChecker::getDictionaryLiteralProtocolKind(ctx) ==
+          KnownProtocolKind::ExpressibleByDictionaryLiteral) {
+        auto foundWitness = getCollectionInitializerWitness(
+            expr->getLoc(), dictionaryTy,
+            KnownProtocolKind::ExpressibleByDictionaryLiteral);
+        if (!foundWitness)
+          return nullptr;
+        witness = *foundWitness;
+      } else {
+        witness = selectCollectionInitializer(
+            expr, dictionaryTy,
+            KnownProtocolKind::ExpressibleByConsumingDictionaryLiteral,
+            /*borrowingKind=*/std::nullopt,
+            KnownProtocolKind::ExpressibleByDictionaryLiteral,
+            diag::dictionary_literal_does_not_conform_to_any_protocol);
+      }
 
-      DeclName name(ctx, DeclBaseName::createConstructor(),
-                    {ctx.Id_dictionaryLiteral});
-      ConcreteDeclRef witness =
-          conformance.getWitnessByName(name);
       if (!witness || !isa<AbstractFunctionDecl>(witness.getDecl()))
         return nullptr;
       expr->setInitializer(witness);
@@ -3977,6 +4257,15 @@ namespace {
             i, coerceToType(expr->getElement(i), elementType,
                             cs.getConstraintLocator(
                                 expr, {LocatorPathElt::TupleElement(i)})));
+      }
+
+      // The consuming initializer takes the number of key-value pairs and a
+      // closure that evaluates them, passing each key and value to its
+      // 'append' parameter.
+      if (TypeChecker::isConsumingCollectionLiteralInitializer(
+              witness.getDecl())) {
+        if (!buildCollectionLiteralAppendingClosure(expr))
+          return nullptr;
       }
 
       return expr;
@@ -8420,8 +8709,7 @@ std::pair<Expr *, ArgumentList *> ExprRewriter::buildDynamicCallable(
     cs.setType(argExpr, argumentType);
     finishArrayExpr(cast<ArrayExpr>(argExpr));
   } else {
-    auto dictLitProto =
-        ctx.getProtocol(KnownProtocolKind::ExpressibleByDictionaryLiteral);
+    auto dictLitProto = TypeChecker::getDictionaryLiteralProtocol(ctx);
     auto conformance = checkConformance(argumentType, dictLitProto);
     auto keyType = conformance.getTypeWitnessByName(ctx.Id_Key);
     auto valueType = conformance.getTypeWitnessByName(ctx.Id_Value);
@@ -10116,4 +10404,145 @@ MutableArrayRef<Solution> SolutionResult::takeAmbiguousSolutions() && {
   assert(getKind() == Ambiguous);
   markAsDiagnosed();
   return MutableArrayRef<Solution>(solutions, numSolutions);
+}
+
+/// Form a reference to the witness for a generic requirement, where
+/// \p requirementSubs provides the substitutions for the requirement's
+/// generic signature (including 'Self').
+static ConcreteDeclRef
+getGenericWitnessDeclRef(ProtocolConformanceRef conformance,
+                         ValueDecl *requirement,
+                         SubstitutionMap requirementSubs) {
+  // There is no witness table to consult for an abstract conformance; refer
+  // to the requirement itself.
+  if (!conformance.isConcrete())
+    return ConcreteDeclRef(requirement, requirementSubs);
+
+  // The witness is recorded on the root conformance; the substitutions of a
+  // specialized conformance are applied when mapping into the witness thunk
+  // signature.
+  auto *concrete = conformance.getConcrete();
+  auto witness = concrete->getRootConformance()->getWitness(requirement);
+  if (!witness)
+    return ConcreteDeclRef();
+
+  auto *witnessDecl = witness.getDecl();
+  auto witnessThunkSig = witness.getWitnessThunkSignature();
+  if (!witnessThunkSig)
+    return ConcreteDeclRef(witnessDecl);
+
+  // The witness thunk signature starts with a covariant 'Self' parameter
+  // when the conforming type is a non-final class. That is the case when
+  // 'Self' maps to a generic parameter of the witness thunk signature.
+  Type selfInThunk = concrete->getProtocol()->getSelfInterfaceType().subst(
+      witness.getRequirementToWitnessThunkSubs());
+  ClassDecl *classWitness = nullptr;
+  if (selfInThunk->is<GenericTypeParamType>())
+    classWitness =
+        dyn_cast_or_null<ClassDecl>(concrete->getType()->getAnyNominal());
+
+  auto thunkSubs = getWitnessMethodSubstitutions(
+      conformance, requirementSubs.getGenericSignature(), witnessThunkSig,
+      requirementSubs, /*isSelfAbstract=*/false, classWitness);
+
+  return ConcreteDeclRef(witnessDecl,
+                         witness.getSubstitutions().subst(thunkSubs));
+}
+
+ConcreteDeclRef
+TypeChecker::getConsumingCollectionLiteralInitializer(
+    ProtocolConformanceRef conformance, Type thrownError) {
+  auto *proto = conformance.getProtocol();
+  auto &ctx = proto->getASTContext();
+  bool isAsync =
+      proto->isSpecificProtocol(
+          KnownProtocolKind::ExpressibleByAsyncConsumingArrayLiteral) ||
+      proto->isSpecificProtocol(
+          KnownProtocolKind::ExpressibleByAsyncConsumingDictionaryLiteral);
+  Identifier capacityLabel =
+      proto->isSpecificProtocol(
+          KnownProtocolKind::ExpressibleByConsumingDictionaryLiteral) ||
+              proto->isSpecificProtocol(
+                  KnownProtocolKind::
+                      ExpressibleByAsyncConsumingDictionaryLiteral)
+          ? ctx.Id_dictionaryLiteralCapacity
+          : ctx.Id_arrayLiteralCapacity;
+  DeclName name(ctx, DeclBaseName::createConstructor(),
+                {capacityLabel,
+                 isAsync ? ctx.Id_asyncInitializingByAppendingWith
+                         : ctx.Id_initializingByAppendingWith});
+  auto *requirement = proto->getSingleRequirement(name);
+  if (!requirement)
+    return ConcreteDeclRef();
+
+  // The requirement's generic signature is <Self, E: Error>.
+  Type collectionType = conformance.getType();
+  auto requirementSubs = SubstitutionMap::get(
+      cast<GenericContext>(requirement)->getGenericSignature(),
+      [&](SubstitutableType *type) -> Type {
+        auto *param = type->castTo<GenericTypeParamType>();
+        if (param->getDepth() == 0)
+          return collectionType;
+        return thrownError;
+      },
+      [&](InFlightSubstitution &IFS, Type type, ProtocolDecl *otherProto) {
+        if (otherProto == proto && type->isEqual(proto->getSelfInterfaceType()))
+          return conformance;
+        return lookupConformance(type.subst(IFS), otherProto);
+      });
+
+  return getGenericWitnessDeclRef(conformance, requirement, requirementSubs);
+}
+
+const ValueDecl *TypeChecker::getUnavailableCollectionLiteralSupportDecl(
+    ConcreteDeclRef init, const DeclContext *dc, SourceLoc loc) {
+  // The borrowing initializer takes a span of the elements, which SILGen
+  // forms with Span.init(_arrayLiteralStorage:count:).
+  auto *ctor = dyn_cast_or_null<ConstructorDecl>(init.getDecl());
+  if (!ctor || isConsumingCollectionLiteralInitializer(ctor))
+    return nullptr;
+
+  auto params = ctor->getParameters();
+  if (params->size() != 1 || !params->get(0)->getInterfaceType()->isSpan())
+    return nullptr;
+
+  auto &ctx = ctor->getASTContext();
+  auto *spanDecl = ctx.getSpanDecl();
+  if (!spanDecl)
+    return nullptr;
+
+  DeclName initName(ctx, DeclBaseName::createConstructor(),
+                    {ctx.getIdentifier("_arrayLiteralStorage"),
+                     ctx.getIdentifier("count")});
+  for (auto *member : spanDecl->lookupDirect(initName)) {
+    if (!isa<ConstructorDecl>(member))
+      continue;
+    if (getUnsatisfiedAvailabilityRestriction(member, dc, loc))
+      return member;
+    return nullptr;
+  }
+
+  // Without the initializer, the standard library is too old to support
+  // borrowing array literals.
+  return spanDecl;
+}
+
+bool TypeChecker::isCollectionLiteralInitializerAvailable(
+    ConcreteDeclRef init, const DeclContext *dc, SourceLoc loc) {
+  return isAvailableWithSubstitutions(init, dc, loc) &&
+         !getUnavailableCollectionLiteralSupportDecl(init, dc, loc);
+}
+
+bool TypeChecker::isConsumingCollectionLiteralInitializer(ValueDecl *decl) {
+  auto *ctor = dyn_cast_or_null<ConstructorDecl>(decl);
+  if (!ctor)
+    return false;
+
+  auto &ctx = ctor->getASTContext();
+  auto argNames = ctor->getName().getArgumentNames();
+  return argNames.size() == 2 &&
+         (argNames[0] == ctx.Id_arrayLiteralCapacity ||
+          argNames[0] == ctx.Id_dictionaryLiteralCapacity) &&
+         (argNames[1] == ctx.Id_initializingByAppendingWith ||
+          argNames[1] == ctx.Id_asyncInitializingByAppendingWith);
 }

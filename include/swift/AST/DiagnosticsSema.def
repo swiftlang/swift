@@ -5458,6 +5458,25 @@ ERROR(should_use_array_literal_not_tuple,none,
       "with tuple", (Type, bool))
 NOTE(meant_array,none,
      "did you mean to use an array literal instead?", ())
+ERROR(array_literal_does_not_conform_to_any_protocol,none,
+      "type %0 does not conform to any of the 'ExpressibleBy*ArrayLiteral' "
+      "protocols", (Type))
+ERROR(array_literal_async_element_consuming,none,
+      "array literal of type %0 cannot contain 'async' elements, because %0 "
+      "only conforms to 'ExpressibleByConsumingArrayLiteral'", (Type))
+NOTE(array_literal_async_element_here,none,
+      "'async' element is here", ())
+WARNING(collection_literal_async_initializer_without_await,none,
+        "%select{array|dictionary}0 literal of type %1 is 'async' because its "
+        "%select{elements are|keys or values are}0, but it is not marked "
+        "with 'await'", (bool, Type))
+ERROR(dictionary_literal_does_not_conform_to_any_protocol,none,
+      "type %0 does not conform to any of the "
+      "'ExpressibleBy*DictionaryLiteral' protocols", (Type))
+ERROR(dictionary_literal_async_element_consuming,none,
+      "dictionary literal of type %0 cannot contain 'async' keys or values, "
+      "because %0 only conforms to 'ExpressibleByConsumingDictionaryLiteral'",
+      (Type))
 
 // Dictionary literals
 WARNING(duplicated_literal_keys_in_dictionary_literal, none,

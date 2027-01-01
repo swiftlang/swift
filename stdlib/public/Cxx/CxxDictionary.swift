@@ -82,6 +82,29 @@ extension CxxDictionary {
     }
   }
 
+  /// Creates a C++ map containing the key-value pairs of a dictionary
+  /// literal, without creating an intermediate Swift array.
+  ///
+  /// Like `init(dictionaryLiteral:)`, a later key-value pair replaces an
+  /// earlier one with the same key.
+  ///
+  /// - Parameters:
+  ///   - capacity: The number of key-value pairs in the dictionary literal.
+  ///   - initializer: A function that passes the keys and values of the
+  ///     dictionary literal, in order, to the provided `append` function.
+  @inlinable
+  public init<E: Error>(
+    dictionaryLiteralCapacity capacity: Int,
+    initializingByAppendingWith initializer: @once (
+      _ append: (consuming Key, consuming Value) -> Void
+    ) throws(E) -> Void
+  ) throws(E) {
+    self.init()
+    try initializer { key, value in
+      self[key] = value
+    }
+  }
+
   @inlinable
   public init<S: Sequence>(
     grouping values: __owned S,

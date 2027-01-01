@@ -259,7 +259,7 @@ TreatArrayLiteralAsDictionary::attempt(ConstraintSystem &cs, Type dictionaryTy,
 
   auto &ctx = cs.getASTContext();
 
-  if (auto *proto = ctx.getProtocol(KnownProtocolKind::ExpressibleByDictionaryLiteral))
+  if (auto *proto = TypeChecker::getDictionaryLiteralProtocol(ctx))
     if (!lookupConformance(unwrappedDict, proto))
       return nullptr;
 
@@ -327,7 +327,7 @@ getArrayLiteralInfo(CanType arrayTy) {
 
   ASTContext &ctx = arrayTy->getASTContext();
 
-  auto *proto = ctx.getProtocol(KnownProtocolKind::ExpressibleByArrayLiteral);
+  auto *proto = TypeChecker::getArrayLiteralProtocol(ctx);
   if (!proto)
     return std::nullopt;
 

@@ -9338,7 +9338,7 @@ ConstraintSystem::SolutionKind ConstraintSystem::simplifyConformsToConstraint(
     }
 
     auto arrayLiteralProto =
-      getASTContext().getProtocol(KnownProtocolKind::ExpressibleByArrayLiteral);
+        TypeChecker::getArrayLiteralProtocol(getASTContext());
     auto anchor = loc->getAnchor();
     auto arrayLiteral = getAsExpr<ArrayExpr>(anchor);
 
@@ -14397,16 +14397,14 @@ ConstraintSystem::simplifyDynamicCallableApplicableFnConstraint(
   // Get argument type for the `dynamicallyCall` method.
   Type argumentType;
   if (!useKwargsMethod) {
-    auto arrayLitProto =
-      ctx.getProtocol(KnownProtocolKind::ExpressibleByArrayLiteral);
+    auto arrayLitProto = TypeChecker::getArrayLiteralProtocol(ctx);
     addConstraint(ConstraintKind::ConformsTo, tvParam,
                   arrayLitProto->getDeclaredInterfaceType(), locator);
     auto elementAssocType = arrayLitProto->getAssociatedType(
         ctx.Id_ArrayLiteralElement);
     argumentType = DependentMemberType::get(tvParam, elementAssocType);
   } else {
-    auto dictLitProto =
-      ctx.getProtocol(KnownProtocolKind::ExpressibleByDictionaryLiteral);
+    auto dictLitProto = TypeChecker::getDictionaryLiteralProtocol(ctx);
     addConstraint(ConstraintKind::ConformsTo, tvParam,
                   dictLitProto->getDeclaredInterfaceType(), locator);
     auto valueAssocType = dictLitProto->getAssociatedType(ctx.Id_Value);
@@ -16397,7 +16395,7 @@ ConstraintSystem::SolutionKind ConstraintSystem::simplifyFixConstraint(
 
     // Extract the dictionary key type.
     ProtocolDecl *dictionaryProto =
-        Context.getProtocol(KnownProtocolKind::ExpressibleByDictionaryLiteral);
+        TypeChecker::getDictionaryLiteralProtocol(Context);
     auto keyAssocTy = dictionaryProto->getAssociatedType(Context.Id_Key);
     auto valueBaseTy = createTypeVariable(getConstraintLocator(locator),
                                       TVO_CanBindToLValue |

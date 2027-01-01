@@ -1498,8 +1498,20 @@ buildDefaultInitializerString(DeclContext *dc, Pattern *pattern) {
   if (TypeChecker::conformsToKnownProtocol(type, KnownProtocolKind::Kind)) \
     return std::string(String);
 
-    CHECK_LITERAL_PROTOCOL(ExpressibleByArrayLiteral, "[]")
-    CHECK_LITERAL_PROTOCOL(ExpressibleByDictionaryLiteral, "[:]")
+    // Array literals can use one of two different kinds.
+    if (TypeChecker::conformsToKnownProtocol(
+            type,
+            TypeChecker::getArrayLiteralProtocolKind(dc->getASTContext()))) {
+      return "[]";
+    }
+
+    // Dictionary literals can use one of two different kinds.
+    if (TypeChecker::conformsToKnownProtocol(
+            type, TypeChecker::getDictionaryLiteralProtocolKind(
+                      dc->getASTContext()))) {
+      return "[:]";
+    }
+
     CHECK_LITERAL_PROTOCOL(ExpressibleByUnicodeScalarLiteral, "\"\"")
     CHECK_LITERAL_PROTOCOL(ExpressibleByExtendedGraphemeClusterLiteral, "\"\"")
     CHECK_LITERAL_PROTOCOL(ExpressibleByFloatLiteral, "0.0")

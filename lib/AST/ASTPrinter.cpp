@@ -9425,6 +9425,14 @@ swift::getInheritedForPrinting(
           isa<EnumDecl>(decl) &&
           cast<EnumDecl>(decl)->hasRawType())
         continue;
+      // The synthesized conformances to the consuming literal protocols only
+      // provide literal initialization, and are only available where the
+      // protocols are, which an inheritance clause can't express.
+      if (proto->isSpecificProtocol(
+              KnownProtocolKind::ExpressibleByConsumingArrayLiteral) ||
+          proto->isSpecificProtocol(
+              KnownProtocolKind::ExpressibleByConsumingDictionaryLiteral))
+        continue;
       protocols.insert(proto);
       if (attr->isUnchecked())
         uncheckedProtocols.push_back(proto);

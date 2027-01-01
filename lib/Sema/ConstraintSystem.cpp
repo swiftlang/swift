@@ -1750,11 +1750,11 @@ struct TypeSimplifier : public TypeTransform<TypeSimplifier> {
         if (!conformance) {
           // Special case: When building slab literals, we go through the same
           // array literal machinery, so there will be a conversion constraint
-          // for the element to ExpressibleByArrayLiteral.ArrayLiteralType.
+          // for the element to
+          // ExpressibleByArrayLiteral(Elements).ArrayLiteralElement.
           if (lookupBaseType->isInlineArray() || lookupBaseType->is_InlineArray()) {
             auto &ctx = CS.getASTContext();
-            auto arrayProto =
-                ctx.getProtocol(KnownProtocolKind::ExpressibleByArrayLiteral);
+            auto arrayProto = TypeChecker::getArrayLiteralProtocol(ctx);
             auto elementAssocTy = arrayProto->getAssociatedTypeMembers()[0];
 
             if (proto == arrayProto && assocType == elementAssocTy) {
@@ -4824,11 +4824,11 @@ bool ConstraintSystem::isConformanceUnavailable(ProtocolConformanceRef conforman
 
   auto *concrete = conformance.getConcrete();
   auto *rootConf = concrete->getRootConformance();
-  auto *ext = dyn_cast<ExtensionDecl>(rootConf->getDeclContext());
-  if (ext == nullptr)
+  auto *availabilityDecl = rootConf->getAvailabilityDecl();
+  if (availabilityDecl == nullptr)
     return false;
 
-  return isDeclUnavailable(ext, locator);
+  return isDeclUnavailable(availabilityDecl, locator);
 }
 
 void ConstraintSystem::produceFallbackDiagnostic(SourceLoc loc) const {

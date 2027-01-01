@@ -347,6 +347,43 @@ SourceLoc RootProtocolConformance::getLoc() const {
   ROOT_CONFORMANCE_SUBCLASS_DISPATCH(getLoc, ())
 }
 
+const Decl *RootProtocolConformance::getAvailabilityDecl() const {
+  auto *dc = getDeclContext();
+  if (auto *ext = dyn_cast<ExtensionDecl>(dc))
+    return ext;
+
+  auto *normal = dyn_cast<NormalProtocolConformance>(this);
+  if (!normal)
+    return nullptr;
+
+  // Find the conformance that implies this one, if any.
+  while (normal->getSourceKind() == ConformanceEntryKind::Implied) {
+    auto *implying = normal->getImplyingConformance();
+    if (!implying)
+      return nullptr;
+    normal = implying;
+  }
+
+  if (normal->getSourceKind() != ConformanceEntryKind::Synthesized)
+    return nullptr;
+
+  // Only conformances that the Clang importer synthesized have a
+  // SynthesizedProtocolAttr. Other synthesized conformances, such as those of
+  // actors or of enums with raw types, are as available as their types.
+  auto *nominal = normal->getDeclContext()->getSelfNominalTypeDecl();
+  if (!nominal)
+    return nullptr;
+
+  auto *proto = normal->getProtocol();
+  for (auto *attr :
+       nominal->getAttrs().getAttributes<SynthesizedProtocolAttr>()) {
+    if (attr->getProtocol() == proto && !attr->isSuppressed())
+      return proto;
+  }
+
+  return nullptr;
+}
+
 bool
 RootProtocolConformance::isWeakImported(ModuleDecl *fromModule) const {
   auto *dc = getDeclContext();
@@ -1271,7 +1308,30 @@ ProtocolConformance *
 ProtocolConformance::getInheritedConformance(ProtocolDecl *protocol) const {
   auto result =
     getAssociatedConformance(getProtocol()->getSelfInterfaceType(), protocol);
-  return result.isConcrete() ? result.getConcrete() : nullptr;
+  if (result.isConcrete())
+    return result.getConcrete();
+
+  // In a reparented conformance, 'Self' only conforms abstractly to the
+  // inherited protocol. The concrete conformance is the implied (or explicit)
+  // reparented conformance of the same child protocol, e.g., 'Child: Base'
+  // implied by 'Child: @reparented Parent' where Parent: Base.
+  if (isReparented()) {
+    auto *childProto = getDeclContext()->getSelfProtocolDecl();
+    for (auto *conf : childProto->getLocalConformances()) {
+      if (conf->getProtocol() != protocol || !conf->isReparented())
+        continue;
+
+      // Keep the same substitutions, e.g., 'Self' mapped to an archetype.
+      if (auto *spec = dyn_cast<SpecializedProtocolConformance>(this)) {
+        auto subst = conf->getRootConformance()->subst(
+            spec->getSubstitutionMap());
+        return subst.isConcrete() ? subst.getConcrete() : nullptr;
+      }
+      return conf;
+    }
+  }
+
+  return nullptr;
 }
 
 #pragma mark Protocol conformance lookup
@@ -1597,7 +1657,13 @@ createProtocolToProtocolConformances(ProtocolDecl *protocol) {
     conformances.push_back(ctx.getSelfConformance(protocol));
   }
 
-  for (auto &[newBase, ext, index] : protocol->getReparentingProtocols()) {
+  auto reparenting = protocol->getReparentingProtocols();
+  llvm::SmallPtrSet<ProtocolDecl *, 4> seen;
+  for (auto &[newBase, ext, index] : reparenting)
+    seen.insert(newBase);
+
+  SmallVector<NormalProtocolConformance *, 2> explicitConformances;
+  for (auto &[newBase, ext, index] : reparenting) {
     // We say that 'Self' is what conforms to the @reparented entry.
     auto const &entry = ext->getInherited().getEntry(index);
     assert(entry.isReparented());
@@ -1606,10 +1672,32 @@ createProtocolToProtocolConformances(ProtocolDecl *protocol) {
     if (!loc)
       loc = ext->getLoc();
 
-    conformances.push_back(ctx.getNormalConformance(
+    auto *conformance = ctx.getNormalConformance(
         ctx.TheSelfType, newBase, loc, entry.getTypeRepr(), /*dc=*/ext,
         ProtocolConformanceState::Incomplete,
-        ProtocolConformanceFlags::Reparented));
+        ProtocolConformanceFlags::Reparented);
+    conformances.push_back(conformance);
+    explicitConformances.push_back(conformance);
+  }
+
+  // A reparented conformance implies reparented conformances to the
+  // reparentable protocols its protocol inherits.
+  for (auto *explicitConformance : explicitConformances) {
+    for (auto *inherited :
+         explicitConformance->getProtocol()->getAllInheritedProtocols()) {
+      if (!inherited->getAttrs().hasAttribute<ReparentableAttr>() ||
+          !seen.insert(inherited).second)
+        continue;
+
+      auto *implied = ctx.getNormalConformance(
+          ctx.TheSelfType, inherited, explicitConformance->getLoc(),
+          /*inheritedTypeRepr=*/nullptr, explicitConformance->getDeclContext(),
+          ProtocolConformanceState::Incomplete,
+          ProtocolConformanceFlags::Reparented);
+      implied->setSourceKindAndImplyingConformance(
+          ConformanceEntryKind::Implied, explicitConformance);
+      conformances.push_back(implied);
+    }
   }
 
   return conformances;
@@ -1920,4 +2008,152 @@ void swift::simple_display(llvm::raw_ostream &out,
 
 SourceLoc swift::extractNearestSourceLoc(const ProtocolConformance *conformance) {
   return extractNearestSourceLoc(conformance->getDeclContext());
+}
+
+/// Compute substitutions for making a direct call to a witness, such as a SIL
+/// function with @convention(witness_method) convention.
+///
+/// Such functions have a substituted generic signature where the
+/// abstract `Self` parameter from the original type of the protocol
+/// requirement is replaced by a concrete type.
+///
+/// Thus, the original substitutions of the apply instruction that
+/// are written in terms of the requirement's generic signature need
+/// to be remapped to substitutions suitable for the witness signature.
+///
+/// Supported remappings are:
+///
+/// - (Concrete witness thunk) Original substitutions:
+///   [Self := ConcreteType, R0 := X0, R1 := X1, ...]
+/// - Requirement generic signature:
+///   <Self : P, R0, R1, ...>
+/// - Witness thunk generic signature:
+///   <W0, W1, ...>
+/// - Remapped substitutions:
+///   [W0 := X0, W1 := X1, ...]
+///
+/// - (Class witness thunk) Original substitutions:
+///   [Self := C<A0, A1>, T0 := X0, T1 := X1, ...]
+/// - Requirement generic signature:
+///   <Self : P, R0, R1, ...>
+/// - Witness thunk generic signature:
+///   <Self : C<B0, B1>, B0, B1, W0, W1, ...>
+/// - Remapped substitutions:
+///   [Self := C<B0, B1>, B0 := A0, B1 := A1, W0 := X0, W1 := X1]
+///
+/// - (Default witness thunk) Original substitutions:
+///   [Self := ConcreteType, R0 := X0, R1 := X1, ...]
+/// - Requirement generic signature:
+///   <Self : P, R0, R1, ...>
+/// - Witness thunk generic signature:
+///   <Self : P, W0, W1, ...>
+/// - Remapped substitutions:
+///   [Self := ConcreteType, W0 := X0, W1 := X1, ...]
+///
+/// \param conformanceRef The (possibly-specialized) conformance
+/// \param requirementSig The generic signature of the requirement
+/// \param witnessThunkSig The generic signature of the witness method
+/// \param origSubMap The substitutions from the call instruction
+/// \param isSelfAbstract True if the Self type of the witness method is
+/// still abstract (i.e., not a concrete type).
+/// \param classWitness The ClassDecl if this is a class witness method
+SubstitutionMap
+swift::getWitnessMethodSubstitutions(
+    ProtocolConformanceRef conformanceRef,
+    GenericSignature requirementSig,
+    GenericSignature witnessThunkSig,
+    SubstitutionMap origSubMap,
+    bool isSelfAbstract,
+    ClassDecl *classWitness) {
+
+  if (witnessThunkSig.isNull())
+    return SubstitutionMap();
+
+  if (isSelfAbstract && !classWitness)
+    return origSubMap;
+
+  assert(!conformanceRef.isAbstract());
+  auto conformance = conformanceRef.getConcrete();
+
+  auto selfType = conformance->getProtocol()->getSelfInterfaceType();
+
+  // If `Self` maps to a bound generic type, this gives us the
+  // substitutions for the concrete type's generic parameters.
+  auto baseSubMap = conformance->getSubstitutionMap();
+
+  auto *rootConformance = conformance->getRootConformance();
+  unsigned baseDepth = rootConformance->getGenericSignature().getNextDepth();
+
+  // witnessThunkSig begins with the optional class 'Self', followed by the
+  // generic parameters of the concrete conforming type, followed by the
+  // generic parameters of the protocol requirement, if any.
+  //
+  // - The 'Self' parameter is replaced with the conforming type.
+  // - The conforming type's generic parameters are replaced by the
+  //   conformance substitutions.
+  // - The protocol requirement's generic parameters are replaced from the
+  //   substitution map at the call site.
+  return SubstitutionMap::get(
+      witnessThunkSig,
+      [&](SubstitutableType *type) {
+        auto *paramType = type->castTo<GenericTypeParamType>();
+        unsigned depth = paramType->getDepth();
+
+        if (classWitness != nullptr) {
+          if (depth == 0) {
+            assert(paramType->getIndex() == 0);
+            return selfType.subst(origSubMap);
+          }
+
+          --depth;
+        }
+
+        if (depth < baseDepth) {
+          paramType = paramType->withDepth(depth);
+          return Type(paramType).subst(baseSubMap);
+        }
+
+        depth = depth - baseDepth + 1;
+
+        paramType = paramType->withDepth(depth);
+        return Type(paramType).subst(origSubMap);
+      },
+      [&](InFlightSubstitution &IFS, Type type, ProtocolDecl *proto) {
+        auto *paramType = type->getRootGenericParam();
+        unsigned depth = paramType->getDepth();
+
+        if (classWitness != nullptr) {
+          if (depth == 0) {
+            assert(type->isEqual(paramType));
+            assert(paramType->getIndex() == 0);
+            return conformanceRef;
+          }
+
+          --depth;
+        }
+
+        if (depth < baseDepth) {
+          type = CanType(type.transformRec([&](TypeBase *t) -> std::optional<Type> {
+            if (t == paramType)
+              return paramType->withDepth(depth);
+
+            assert(!isa<GenericTypeParamType>(t));
+            return std::nullopt;
+          }));
+
+          return baseSubMap.lookupConformance(type->getCanonicalType(), proto);
+        }
+
+        depth = depth - baseDepth + 1;
+
+        type = CanType(type.transformRec([&](TypeBase *t) -> std::optional<Type> {
+          if (t == paramType)
+            return paramType->withDepth(depth);
+
+          assert(!isa<GenericTypeParamType>(t));
+          return std::nullopt;
+        }));
+
+        return origSubMap.lookupConformance(type->getCanonicalType(), proto);
+      });
 }
