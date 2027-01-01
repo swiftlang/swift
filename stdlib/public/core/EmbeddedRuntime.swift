@@ -678,7 +678,7 @@ public func swift_getObjectType(_ pointer: UnsafeMutableRawPointer) -> UnsafeRaw
 ///
 /// The only way this can be true in Embedded Swift is if they refer to the same
 /// address in memory.
-@c
+@_silgen_name("swift_compareWitnessTables") // The runtime declares this with SWIFT_CC(swift).
 public func swift_compareWitnessTables(_ lhs: UnsafeRawPointer, _ rhs: UnsafeRawPointer) -> Bool {
   unsafe lhs == rhs
 }
