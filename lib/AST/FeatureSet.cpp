@@ -161,6 +161,7 @@ UNINTERESTING_FEATURE(ExistentialAny)
 UNINTERESTING_FEATURE(InferSendableFromCaptures)
 UNINTERESTING_FEATURE(ImplicitOpenExistentials)
 UNINTERESTING_FEATURE(MemberImportVisibility)
+UNINTERESTING_FEATURE(ImportCStructsWithArcFields)
 
 // ----------------------------------------------------------------------------
 // MARK: - Experimental Features
