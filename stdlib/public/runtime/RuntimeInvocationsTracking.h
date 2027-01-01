@@ -54,7 +54,6 @@ struct RuntimeFunctionCountersState;
 /// This type defines a callback to be called on any intercepted runtime
 /// function.
 using RuntimeFunctionCountersUpdateHandler =
-  __attribute__((swiftcall))
   void (*)(HeapObject *object, int64_t runtimeFunctionID);
 
 /// Public APIs

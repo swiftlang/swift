@@ -234,7 +234,7 @@ func posixPipe() -> (readFD: CInt, writeFD: CInt) {
 }
 
 #if !SWIFT_STDLIB_HAS_ENVIRON
-@_silgen_name("_NSGetEnviron")
+@_extern(c, "_NSGetEnviron")
 func _NSGetEnviron() -> UnsafeMutablePointer<UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>>
 
 var environ: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?> {

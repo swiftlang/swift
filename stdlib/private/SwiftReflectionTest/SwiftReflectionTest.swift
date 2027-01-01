@@ -147,13 +147,13 @@ let rtldDefault: UnsafeMutableRawPointer? = nil
 #endif
 
 #if INTERNAL_CHECKS_ENABLED
-@_silgen_name("swift_getMetadataSection")
+@_extern(c, "swift_getMetadataSection")
 internal func _getMetadataSection(_ index: UInt) -> UnsafeRawPointer?
 
-@_silgen_name("swift_getMetadataSectionCount")
+@_extern(c, "swift_getMetadataSectionCount")
 internal func _getMetadataSectionCount() -> UInt
 
-@_silgen_name("swift_getMetadataSectionName")
+@_extern(c, "swift_getMetadataSectionName")
 internal func _getMetadataSectionName(
   _ metadata_section: UnsafeRawPointer
 ) -> UnsafePointer<CChar>

@@ -1,5 +1,6 @@
-// RUN: %target-run-simple-swift
+// RUN: %target-run-simple-swift(-enable-experimental-feature Extern)
 // REQUIRES: executable_test
+// REQUIRES: swift_feature_Extern
 
 #if os(Linux) || os(Windows)
 import Swift
@@ -8,7 +9,7 @@ import StdlibUnittest
 
 let EnumerateMetadataSections = TestSuite("EnumerateMetadataSections")
 
-@_silgen_name("swift_enumerateAllMetadataSections")
+@_extern(c, "swift_enumerateAllMetadataSections")
 func swift_enumerateAllMetadataSections(
   _ body: @convention(c) (
     _ sections: UnsafePointer<MetadataSections>,

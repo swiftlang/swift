@@ -1,6 +1,7 @@
-set(swift_private_libc_extras_flags)
+set(swift_private_libc_extras_flags
+  "-enable-experimental-feature" "Extern")
 if(SWIFT_STDLIB_HAS_ENVIRON)
-  set(swift_private_libc_extras_flags "-D" "SWIFT_STDLIB_HAS_ENVIRON")
+  list(APPEND swift_private_libc_extras_flags "-D" "SWIFT_STDLIB_HAS_ENVIRON")
 endif()
 
 if(SWIFT_STDLIB_STATIC_PRINT)

@@ -91,6 +91,57 @@ internal func _collectAllReferencesInsideObjectImpl(
   }
 }
 
+// The C functions of the runtime. Declare them at file scope rather than as
+// static methods, because `@_extern(c)` static methods pass their metatype as an
+// extra argument.
+
+@usableFromInline
+@_extern(c, "_swift_getRuntimeFunctionNames")
+internal func _swift_getRuntimeFunctionNames() ->
+  UnsafePointer<UnsafePointer<CChar>>
+
+@usableFromInline
+@_extern(c, "_swift_getRuntimeFunctionCountersOffsets")
+internal func _swift_getRuntimeFunctionCountersOffsets() -> UnsafePointer<UInt16>
+
+@usableFromInline
+@_extern(c, "_swift_getNumRuntimeFunctionCounters")
+internal func _swift_getNumRuntimeFunctionCounters() -> UInt64
+
+@usableFromInline
+@_extern(c, "_swift_dumpObjectsRuntimeFunctionPointers")
+internal func _swift_dumpObjectsRuntimeFunctionPointers()
+
+@usableFromInline
+@_extern(c, "_swift_setGlobalRuntimeFunctionCountersUpdateHandler")
+internal func _swift_setGlobalRuntimeFunctionCountersUpdateHandler(
+  _ handler: _RuntimeFunctionCounters.RuntimeFunctionCountersUpdateHandler?
+) -> _RuntimeFunctionCounters.RuntimeFunctionCountersUpdateHandler?
+
+@usableFromInline
+@_extern(c, "_swift_setGlobalRuntimeFunctionCountersMode")
+internal func _swift_setGlobalRuntimeFunctionCountersMode(_ mode: CInt) -> CInt
+
+@usableFromInline
+@_extern(c, "_swift_setPerObjectRuntimeFunctionCountersMode")
+internal func _swift_setPerObjectRuntimeFunctionCountersMode(_ mode: CInt) -> CInt
+
+@_extern(c, "_swift_getObjectRuntimeFunctionCounters")
+internal func _swift_getObjectRuntimeFunctionCounters(
+  _ object: UnsafeRawPointer, _ result: UnsafeMutableRawPointer)
+
+@_extern(c, "_swift_getGlobalRuntimeFunctionCounters")
+internal func _swift_getGlobalRuntimeFunctionCounters(
+  _ result: UnsafeMutableRawPointer)
+
+@_extern(c, "_swift_setGlobalRuntimeFunctionCounters")
+internal func _swift_setGlobalRuntimeFunctionCounters(
+  _ state: UnsafeMutableRawPointer)
+
+@_extern(c, "_swift_setObjectRuntimeFunctionCounters")
+internal func _swift_setObjectRuntimeFunctionCounters(
+  _ object: UnsafeRawPointer, _ state: UnsafeMutableRawPointer)
+
 // This is a namespace for runtime functions related to management
 // of runtime function counters.
 public // @testable
@@ -114,9 +165,11 @@ struct _RuntimeFunctionCounters {
 
   /// Get the names of all runtime functions whose calls are being
   /// tracked.
-  @_silgen_name("_swift_getRuntimeFunctionNames")
+  @export(implementation)
   public static func _getRuntimeFunctionNames() ->
-    UnsafePointer<UnsafePointer<CChar>>
+    UnsafePointer<UnsafePointer<CChar>> {
+    return unsafe _swift_getRuntimeFunctionNames()
+  }
 
   public static func getRuntimeFunctionNames() -> [String] {
     let names = unsafe _RuntimeFunctionCounters._getRuntimeFunctionNames()
@@ -133,24 +186,32 @@ struct _RuntimeFunctionCounters {
 
   /// Get the offsets of the collected runtime function counters inside
   /// the state.
-  @_silgen_name("_swift_getRuntimeFunctionCountersOffsets")
+  @export(implementation)
   public static func getRuntimeFunctionCountersOffsets() ->
-    UnsafePointer<UInt16>
+    UnsafePointer<UInt16> {
+    return unsafe _swift_getRuntimeFunctionCountersOffsets()
+  }
 
   /// Get the number of different runtime functions whose calls are being
   /// tracked.
-  @_silgen_name("_swift_getNumRuntimeFunctionCounters")
-  public static func getNumRuntimeFunctionCounters() -> UInt64
+  @export(implementation)
+  public static func getNumRuntimeFunctionCounters() -> UInt64 {
+    return _swift_getNumRuntimeFunctionCounters()
+  }
 
   /// Dump all per-object runtime function counters.
-  @_silgen_name("_swift_dumpObjectsRuntimeFunctionPointers")
-  public static func dumpObjectsRuntimeFunctionPointers()
+  @export(implementation)
+  public static func dumpObjectsRuntimeFunctionPointers() {
+    _swift_dumpObjectsRuntimeFunctionPointers()
+  }
 
   @discardableResult
-  @_silgen_name("_swift_setGlobalRuntimeFunctionCountersUpdateHandler")
+  @export(implementation)
   public static func setGlobalRuntimeFunctionCountersUpdateHandler(
     handler: RuntimeFunctionCountersUpdateHandler?
-  ) -> RuntimeFunctionCountersUpdateHandler?
+  ) -> RuntimeFunctionCountersUpdateHandler? {
+    return unsafe _swift_setGlobalRuntimeFunctionCountersUpdateHandler(handler)
+  }
 
   /// Collect all references inside the object using Mirrors.
   public static func collectAllReferencesInsideObject(_ value: Any) ->
@@ -316,34 +377,42 @@ internal struct _RuntimeFunctionCountersState: _RuntimeFunctionCountersStats {
 }
 
 extension _RuntimeFunctionCounters {
-  @_silgen_name("_swift_getObjectRuntimeFunctionCounters")
   internal static func getObjectRuntimeFunctionCounters(
-    _ object: UnsafeRawPointer, _ result: inout _RuntimeFunctionCountersState)
+    _ object: UnsafeRawPointer, _ result: inout _RuntimeFunctionCountersState) {
+    unsafe _swift_getObjectRuntimeFunctionCounters(object, &result)
+  }
 
-  @_silgen_name("_swift_getGlobalRuntimeFunctionCounters")
   internal static func getGlobalRuntimeFunctionCounters(
-    _ result: inout _RuntimeFunctionCountersState)
+    _ result: inout _RuntimeFunctionCountersState) {
+    unsafe _swift_getGlobalRuntimeFunctionCounters(&result)
+  }
 
-  @_silgen_name("_swift_setGlobalRuntimeFunctionCounters")
   internal static func setGlobalRuntimeFunctionCounters(
-    _ state: inout _RuntimeFunctionCountersState)
+    _ state: inout _RuntimeFunctionCountersState) {
+    unsafe _swift_setGlobalRuntimeFunctionCounters(&state)
+  }
 
-  @_silgen_name("_swift_setObjectRuntimeFunctionCounters")
   internal static func setObjectRuntimeFunctionCounters(
     _ object: UnsafeRawPointer,
-    _ state: inout _RuntimeFunctionCountersState)
+    _ state: inout _RuntimeFunctionCountersState) {
+    unsafe _swift_setObjectRuntimeFunctionCounters(object, &state)
+  }
 
   @discardableResult
-  @_silgen_name("_swift_setGlobalRuntimeFunctionCountersMode")
+  @export(implementation)
   static
   public // @testable
-  func setGlobalRuntimeFunctionCountersMode(enable: Bool) -> Bool
+  func setGlobalRuntimeFunctionCountersMode(enable: Bool) -> Bool {
+    return _swift_setGlobalRuntimeFunctionCountersMode(enable ? 1 : 0) != 0
+  }
 
   @discardableResult
-  @_silgen_name("_swift_setPerObjectRuntimeFunctionCountersMode")
+  @export(implementation)
   static
   public // @testable
-  func setPerObjectRuntimeFunctionCountersMode(enable: Bool) -> Bool
+  func setPerObjectRuntimeFunctionCountersMode(enable: Bool) -> Bool {
+    return _swift_setPerObjectRuntimeFunctionCountersMode(enable ? 1 : 0) != 0
+  }
 
   /// Enable runtime function counters updates by the runtime.
   static

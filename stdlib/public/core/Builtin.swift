@@ -426,12 +426,12 @@ internal func _class_getInstancePositiveExtentSize(_ theClass: AnyClass) -> Int 
 
 #if INTERNAL_CHECKS_ENABLED && COW_CHECKS_ENABLED
 @usableFromInline
-@_silgen_name("_swift_isImmutableCOWBuffer")
-internal func _swift_isImmutableCOWBuffer(_ object: AnyObject) -> Bool
+@_extern(c, "_swift_isImmutableCOWBuffer")
+internal func _swift_isImmutableCOWBuffer(_ object: UnsafeMutableRawPointer) -> Bool
 
 @usableFromInline
-@_silgen_name("_swift_setImmutableCOWBuffer")
-internal func _swift_setImmutableCOWBuffer(_ object: AnyObject, _ immutable: Bool) -> Bool
+@_extern(c, "_swift_setImmutableCOWBuffer")
+internal func _swift_setImmutableCOWBuffer(_ object: UnsafeMutableRawPointer, _ immutable: Bool) -> Bool
 #endif
 
 @inlinable

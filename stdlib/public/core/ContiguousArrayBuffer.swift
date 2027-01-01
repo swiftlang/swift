@@ -13,7 +13,7 @@
 import SwiftShims
 
 #if INTERNAL_CHECKS_ENABLED && COW_CHECKS_ENABLED
-@_silgen_name("swift_COWChecksEnabled")
+@_extern(c, "swift_COWChecksEnabled")
 public func _COWChecksEnabled() -> Bool
 #endif
 
@@ -591,7 +591,9 @@ internal struct _ContiguousArrayBuffer<Element>: _ArrayBufferProtocol {
   internal var isImmutable: Bool {
     get {
       if (_COWChecksEnabled()) {
-        return capacity == 0 || _swift_isImmutableCOWBuffer(_storage)
+        return unsafe capacity == 0 || _withHeapObject(of: _storage) {
+          unsafe _swift_isImmutableCOWBuffer($0)
+        }
       }
       return true
     }
@@ -600,7 +602,9 @@ internal struct _ContiguousArrayBuffer<Element>: _ArrayBufferProtocol {
         // Make sure to not modify the empty array singleton (which has a
         // capacity of 0).
         if capacity > 0 {
-          let wasImmutable = _swift_setImmutableCOWBuffer(_storage, newValue)
+          let wasImmutable = unsafe _withHeapObject(of: _storage) {
+            unsafe _swift_setImmutableCOWBuffer($0, newValue)
+          }
           if newValue {
             _internalInvariant(!wasImmutable,
               "re-setting immutable array buffer to immutable")
@@ -616,7 +620,9 @@ internal struct _ContiguousArrayBuffer<Element>: _ArrayBufferProtocol {
   @export(implementation)
   internal var isMutable: Bool {
     if (_COWChecksEnabled()) {
-      return !_swift_isImmutableCOWBuffer(_storage)
+      return unsafe !_withHeapObject(of: _storage) {
+        unsafe _swift_isImmutableCOWBuffer($0)
+      }
     }
     return true
   }

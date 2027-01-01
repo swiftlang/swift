@@ -1,5 +1,6 @@
-// RUN: %target-run-simple-swift | %FileCheck %s
+// RUN: %target-run-simple-swift(-enable-experimental-feature Extern) | %FileCheck %s
 // REQUIRES: executable_test
+// REQUIRES: swift_feature_Extern
 // REQUIRES: objc_interop
 // UNSUPPORTED: OS=tvos
 // UNSUPPORTED: OS=watchos
@@ -35,7 +36,7 @@ func WEXITSTATUS(_ status: Int32) -> Int32 {
 }
 
 // FIXME: "environ" should be in the Darwin overlay too
-@_silgen_name("_NSGetEnviron")
+@_extern(c, "_NSGetEnviron")
 func _NSGetEnviron() -> UnsafeMutablePointer<UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>>
 
 var environ: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?> {
