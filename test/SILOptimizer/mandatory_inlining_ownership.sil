@@ -1045,13 +1045,20 @@ bb0(%0 : @_eagerMove @owned $@noescape @once @callee_owned @substituted <τ_0_0>
 
 // The closure's context owns a noncopyable address-only capture.
 //
+// Forming the closure moves the capture out of its memory, so the inlined
+// call uses a temporary that holds it.
+//
 // CHECK-LABEL: sil [ossa] @test_inline_call_of_at_most_once_closure_address_capture :
-// CHECK:       bb0(%0 : $Builtin.Int1, [[CAPTURE:%.*]] : $*T):
+// CHECK:       bb0(%0 : $Builtin.Int1, [[ARG:%.*]] : $*T):
+// CHECK-NEXT:    [[CAPTURE:%.*]] = alloc_stack {{.*}}$T
+// CHECK-NEXT:    copy_addr [take] [[ARG]] to [init] [[CAPTURE]] : $*T
 // CHECK-NOT:     partial_apply
 // CHECK:       bb1:
 // CHECK-NEXT:    destroy_addr [[CAPTURE]] : $*T
+// CHECK:         dealloc_stack [[CAPTURE]] : $*T
 // CHECK:       bb2:
 // CHECK-NEXT:    destroy_addr [[CAPTURE]] : $*T
+// CHECK-NEXT:    dealloc_stack [[CAPTURE]] : $*T
 // CHECK:       } // end sil function 'test_inline_call_of_at_most_once_closure_address_capture'
 sil [ossa] @test_inline_call_of_at_most_once_closure_address_capture : $@convention(thin) <T: ~Copyable> (Builtin.Int1, @in T) -> Builtin.Int64 {
 bb0(%0 : $Builtin.Int1, %1 : $*T):
@@ -1226,15 +1233,22 @@ bb0(%0 : $*T):
   return %2 : $Builtin.Int64
 }
 
-// The context of an on-stack at-most-once closure only borrows a copyable
-// address capture, which the inlined call would consume, so the call isn't
-// inlined.
+// The context of an on-stack at-most-once closure owns a copyable address
+// capture, like a noncopyable one, so the call is inlined, and the caller has
+// nothing left to destroy.
 //
-// CHECK-LABEL: sil [ossa] @test_dont_inline_call_of_at_most_once_closure_borrowed_in_capture :
-// CHECK:         partial_apply [on_stack] [called_at_most_once]
-// CHECK:         apply {{%.*}}() : $@noescape @callable(once) @callee_owned () -> Builtin.Int64
-// CHECK:       } // end sil function 'test_dont_inline_call_of_at_most_once_closure_borrowed_in_capture'
-sil [ossa] @test_dont_inline_call_of_at_most_once_closure_borrowed_in_capture : $@convention(thin) <T> (Builtin.Int1, @in_guaranteed T) -> Builtin.Int64 {
+// CHECK-LABEL: sil [ossa] @test_inline_call_of_at_most_once_closure_copyable_in_capture :
+// CHECK:         [[MEM:%.*]] = alloc_stack $T
+// CHECK:         [[CAPTURE:%.*]] = alloc_stack {{.*}}$T
+// CHECK-NEXT:    copy_addr [take] [[MEM]] to [init] [[CAPTURE]] : $*T
+// CHECK-NOT:     partial_apply
+// CHECK:       bb1:
+// CHECK-NEXT:    destroy_addr [[CAPTURE]] : $*T
+// CHECK:       bb2:
+// CHECK-NEXT:    destroy_addr [[CAPTURE]] : $*T
+// CHECK-NOT:     destroy_addr [[MEM]]
+// CHECK:       } // end sil function 'test_inline_call_of_at_most_once_closure_copyable_in_capture'
+sil [ossa] @test_inline_call_of_at_most_once_closure_copyable_in_capture : $@convention(thin) <T> (Builtin.Int1, @in_guaranteed T) -> Builtin.Int64 {
 bb0(%0 : $Builtin.Int1, %1 : $*T):
   %2 = alloc_stack $T
   copy_addr %1 to [init] %2 : $*T
@@ -1242,7 +1256,6 @@ bb0(%0 : $Builtin.Int1, %1 : $*T):
   %5 = partial_apply [on_stack] [called_at_most_once] %4<T>(%2) : $@convention(thin) <T> (@in T) -> Builtin.Int64
   %6 = function_ref @callAtMostOnceIf : $@convention(thin) (Builtin.Int1, @owned @noescape @callable(once) @callee_owned () -> Builtin.Int64) -> Builtin.Int64
   %7 = apply %6(%0, %5) : $@convention(thin) (Builtin.Int1, @owned @noescape @callable(once) @callee_owned () -> Builtin.Int64) -> Builtin.Int64
-  destroy_addr %2 : $*T
   dealloc_stack %2 : $*T
   return %7 : $Builtin.Int64
 }
@@ -1251,10 +1264,13 @@ bb0(%0 : $Builtin.Int1, %1 : $*T):
 // capture, which would run its deinit before the trap.
 //
 // CHECK-LABEL: sil [ossa] @test_inline_call_of_exactly_once_closure_address_capture_dead_end :
-// CHECK:       bb0(%0 : $Builtin.Int1, [[CAPTURE:%.*]] : $*T):
+// CHECK:       bb0(%0 : $Builtin.Int1, [[ARG:%.*]] : $*T):
+// CHECK-NEXT:    [[CAPTURE:%.*]] = alloc_stack {{.*}}$T
+// CHECK-NEXT:    copy_addr [take] [[ARG]] to [init] [[CAPTURE]] : $*T
 // CHECK-NOT:     partial_apply
 // CHECK:       bb1:
 // CHECK-NEXT:    destroy_addr [[CAPTURE]] : $*T
+// CHECK:         dealloc_stack [[CAPTURE]] : $*T
 // CHECK:       bb2:
 // CHECK-NEXT:    unreachable
 // CHECK:       } // end sil function 'test_inline_call_of_exactly_once_closure_address_capture_dead_end'
@@ -1265,6 +1281,31 @@ bb0(%0 : $Builtin.Int1, %1 : $*T):
   %4 = function_ref @callExactlyOnceElseTrap : $@convention(thin) (Builtin.Int1, @owned @noescape @once @callee_owned () -> Builtin.Int64) -> Builtin.Int64
   %5 = apply %4(%0, %3) : $@convention(thin) (Builtin.Int1, @owned @noescape @once @callee_owned () -> Builtin.Int64) -> Builtin.Int64
   return %5 : $Builtin.Int64
+}
+
+// SILGen deallocates the memory of a capture that the context owns right after
+// forming the closure, so the inlined call can't use that memory.
+//
+// CHECK-LABEL: sil [ossa] @test_inline_call_of_exactly_once_closure_deallocated_address_capture :
+// CHECK:         [[MEM:%.*]] = alloc_stack $T
+// CHECK:         [[CAPTURE:%.*]] = alloc_stack {{.*}}$T
+// CHECK-NEXT:    copy_addr [take] [[MEM]] to [init] [[CAPTURE]] : $*T
+// CHECK-NOT:     partial_apply
+// CHECK:       bb1:
+// CHECK-NEXT:    destroy_addr [[CAPTURE]] : $*T
+// CHECK:         dealloc_stack [[CAPTURE]] : $*T
+// CHECK:         dealloc_stack [[MEM]] : $*T
+// CHECK:       } // end sil function 'test_inline_call_of_exactly_once_closure_deallocated_address_capture'
+sil [ossa] @test_inline_call_of_exactly_once_closure_deallocated_address_capture : $@convention(thin) <T: ~Copyable> (Builtin.Int1, @in T) -> Builtin.Int64 {
+bb0(%0 : $Builtin.Int1, %1 : $*T):
+  %2 = alloc_stack $T
+  copy_addr [take] %1 to [init] %2 : $*T
+  %4 = function_ref @consumingAddressClosure : $@convention(thin) <T: ~Copyable> (@in T) -> Builtin.Int64
+  %5 = partial_apply [on_stack] [called_once] %4<T>(%2) : $@convention(thin) <T: ~Copyable> (@in T) -> Builtin.Int64
+  dealloc_stack %2 : $*T
+  %7 = function_ref @callExactlyOnceElseTrap : $@convention(thin) (Builtin.Int1, @owned @noescape @once @callee_owned () -> Builtin.Int64) -> Builtin.Int64
+  %8 = apply %7(%0, %5) : $@convention(thin) (Builtin.Int1, @owned @noescape @once @callee_owned () -> Builtin.Int64) -> Builtin.Int64
+  return %8 : $Builtin.Int64
 }
 
 sil @makeNoncopyableKlass : $@convention(thin) () -> @owned NoncopyableKlass

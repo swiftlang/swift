@@ -1027,6 +1027,8 @@ runOnFunctionRecursively(SILOptFunctionBuilder &FuncBuilder, SwiftPassInvocation
       // call would destroy with the closure are destroyed after it instead.
       if (deletesClosure) {
         makeCapturesOwnedByClosureLexical(PAI, deleter.getCallbacks());
+        invalidatedStackNesting |= moveContextOwnedAddressCaptures(
+            PAI, InnerAI, closureUses, deleter.getCallbacks());
         llvm::copy(PAI->getArguments(),
                    FullArgs.end() - PAI->getNumArguments());
         destroyUnconsumedCapturesAfterCall(PAI, InnerAI,
