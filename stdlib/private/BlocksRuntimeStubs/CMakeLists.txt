@@ -17,6 +17,7 @@ foreach(SDK ${SWIFT_SDKS})
         SHARED NOSWIFTRT
         ARCHITECTURE ${ARCH}
         SDK ${SDK}
+        LINK_FLAGS -shared
         INSTALL_IN_COMPONENT never_install
         BlocksRuntime.c
       )

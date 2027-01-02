@@ -2610,12 +2610,12 @@ for host in "${ALL_HOSTS[@]}"; do
             libdispatch|libdispatch_static)
                 LIBDISPATCH_BUILD_DIR=$(build_directory ${host} ${product})
                 SWIFT_BUILD_PATH="$(build_directory ${host} swift)"
+                if [[ -d "${ANDROID_NDK}" ]]; then echo "got into setting symlink"; call ln -sf "${SWIFT_BUILD_PATH}/lib/swift" "${ANDROID_NDK}/toolchains/llvm/prebuilt/darwin-x86_64/sysroot/usr/lib"; fi
 
                 case "${host}" in
                 macosx-*)
-                  echo "Error: build-script does not support building libdispatch on macOS?!"
-                  usage 1>&2
-                  exit 1
+                  echo "Skipping: build-script does not support building libdispatch on macOS"
+                  continue
                 ;;
                 *)
                   if [[ "${SKIP_CLEAN_LIBDISPATCH}" == "0" ]]

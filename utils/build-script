@@ -467,12 +467,14 @@ def apply_default_arguments(toolchain, args):
         targets = StdlibDeploymentTarget.get_targets_by_name(
             args.stdlib_deployment_targets)
 
+        print("args.stdlib_deployment_targets before is {}".format(args.stdlib_deployment_targets))
         args.stdlib_deployment_targets = [
             target.name
             for target in targets
-            if (target.platform.is_darwin and
+            if (not target.platform.is_darwin or
                 target.arch in supported_archs)
         ]
+        print("args.stdlib_deployment_targets after is {}".format(args.stdlib_deployment_targets))
     else:
         # Clear the value explicitly from CMakeCache.txt
         # to avoid picking up a stale value that can cause

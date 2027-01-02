@@ -25,7 +25,7 @@ if(SWIFT_BUILD_SDK_OVERLAY
 
   add_subdirectory(OSLog)
 
-  if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_subdirectory(StdlibUnittestFoundationExtras)
   endif()
   # Currently SwiftReflectionTest cannot be built on Windows, due to

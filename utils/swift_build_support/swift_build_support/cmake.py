@@ -172,7 +172,8 @@ class CMake(object):
             define("CMAKE_CXX_COMPILER:PATH", toolchain.cxx)
             define("CMAKE_Swift_COMPILER:PATH", cmake_swiftc_path)
         define("CMAKE_LIBTOOL:PATH", toolchain.libtool)
-        define("CMAKE_AR:PATH", toolchain.ar)
+        define("CMAKE_AR:PATH", 'llvm-ar')
+        define("HAVE_FLAG_SEARCH_PATHS_FIRST", "OFF")
         define("CMAKE_RANLIB:PATH", toolchain.ranlib)
         define("CMAKE_Swift_COMPILATION_MODE", "$<IF:$<CONFIG:Debug>,incremental,wholemodule>")
 

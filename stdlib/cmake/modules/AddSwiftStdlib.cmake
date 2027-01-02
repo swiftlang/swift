@@ -391,7 +391,7 @@ function(_add_target_variant_c_compile_flags)
     list(APPEND result "-D_WASI_EMULATED_MMAN" "-D_WASI_EMULATED_PROCESS_CLOCKS" "-D_WASI_EMULATED_SIGNAL")
   endif()
 
-  if(NOT SWIFT_STDLIB_ENABLE_OBJC_INTEROP)
+  if(NOT ("${CFLAGS_SDK}" IN_LIST SWIFT_DARWIN_PLATFORMS AND SWIFT_STDLIB_ENABLE_OBJC_INTEROP))
     list(APPEND result "-DSWIFT_OBJC_INTEROP=0")
   endif()
 
@@ -437,7 +437,7 @@ function(_add_target_variant_c_compile_flags)
     list(APPEND result "-DSWIFT_STDLIB_HAS_DARWIN_LIBMALLOC=0")
   endif()
 
-  if(SWIFT_STDLIB_HAS_ASL)
+  if("${CFLAGS_SDK}" IN_LIST SWIFT_DARWIN_PLATFORMS AND SWIFT_STDLIB_HAS_ASL)
     list(APPEND result "-DSWIFT_STDLIB_HAS_ASL")
   endif()
 
@@ -499,7 +499,7 @@ function(_add_target_variant_c_compile_flags)
     list(APPEND result "-DSWIFT_STDLIB_ENABLE_UNICODE_DATA")
   endif()
 
-  if(SWIFT_STDLIB_TRACING)
+  if("${CFLAGS_SDK}" IN_LIST SWIFT_DARWIN_PLATFORMS AND SWIFT_STDLIB_TRACING)
     list(APPEND result "-DSWIFT_STDLIB_TRACING")
   endif()
 
@@ -660,7 +660,7 @@ function(_add_target_variant_link_flags)
   # TODO: Evaluate/enable -f{function,data}-sections --gc-sections for bfd,
   # gold, and lld.
   if(NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
-    if(CMAKE_SYSTEM_NAME MATCHES "Darwin")
+    if(LFLAGS_SDK IN_LIST SWIFT_DARWIN_PLATFORMS)
       # See rdar://48283130: This gives 6MB+ size reductions for swift and
       # SourceKitService, and much larger size reductions for sil-opt etc.
       list(APPEND result "-Wl,-dead_strip")
@@ -2781,6 +2781,42 @@ function(add_swift_target_library name)
         list(APPEND swiftlib_link_flags_all "-Wl,-z,max-page-size=16384")
       endif()
 
+      if((NOT sdk IN_LIST SWIFT_DARWIN_PLATFORMS OR NOT SWIFT_STDLIB_ENABLE_OBJC_INTEROP) AND name STREQUAL "swiftStdlibStubs")
+        list(REMOVE_ITEM sources SwiftNativeNSXXXBaseARC.m)
+      endif()
+
+      if(NOT sdk IN_LIST SWIFT_DARWIN_PLATFORMS)
+        list(REMOVE_ITEM swiftlib_link_flags_all "LINKER:-not_for_dyld_shared_cache")
+      endif()
+
+      if(NOT sdk IN_LIST SWIFT_DARWIN_PLATFORMS AND "${SWIFT_CONCURRENCY_GLOBAL_EXECUTOR}" STREQUAL "dispatch" AND name STREQUAL "swift_Concurrency")
+        set(swift_concurrency_dispatch_include_directories
+          ${SWIFT_PATH_TO_LIBDISPATCH_SOURCE})
+        if(TARGET dispatch)
+          get_target_property(dispatch_include_directories
+            dispatch INTERFACE_INCLUDE_DIRECTORIES)
+          if(dispatch_include_directories)
+            list(APPEND swift_concurrency_dispatch_include_directories
+              ${dispatch_include_directories})
+          endif()
+        endif()
+        list(REMOVE_DUPLICATES swift_concurrency_dispatch_include_directories)
+        foreach(directory ${swift_concurrency_dispatch_include_directories})
+          list(APPEND swiftlib_c_compile_flags_all
+            "-I${directory}")
+        endforeach()
+
+        # FIXME: we can't rely on libdispatch having been built for the
+        # target at this point in the process.  Currently, we're relying
+        # on soft-linking.
+
+        # temporary hack while I figure this out
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+          list(APPEND swiftlib_link_libraries
+            dispatch)
+        endif()
+      endif()
+
       if (SWIFTLIB_BACK_DEPLOYMENT_LIBRARY)
         set(back_deployment_library_option BACK_DEPLOYMENT_LIBRARY ${SWIFTLIB_BACK_DEPLOYMENT_LIBRARY})
       else()
@@ -2953,7 +2989,7 @@ function(add_swift_target_library name)
       endif()
 
       set(lipo_target "${name}-${library_subdir}")
-      if("${CMAKE_SYSTEM_NAME}" STREQUAL "Darwin" AND SWIFTLIB_SHARED)
+      if(sdk IN_LIST SWIFT_DARWIN_PLATFORMS AND SWIFTLIB_SHARED)
         set(codesign_arg CODESIGN)
       endif()
       precondition(THIN_INPUT_TARGETS)
@@ -3330,7 +3366,7 @@ function(_add_swift_target_executable_single name)
     set_target_properties(${name} PROPERTIES
       BUILD_WITH_INSTALL_RPATH YES
       INSTALL_RPATH "@executable_path/../lib/swift/${SWIFT_SDK_${SWIFTEXE_SINGLE_SDK}_LIB_SUBDIR};@executable_path/../../../lib/swift/${SWIFT_SDK_${SWIFTEXE_SINGLE_SDK}_LIB_SUBDIR}")
-  elseif(SWIFT_HOST_VARIANT_SDK STREQUAL "LINUX")
+  elseif(SWIFTEXE_SINGLE_SDK MATCHES "LINUX|ANDROID|OPENBSD|FREEBSD")
     set_target_properties(${name} PROPERTIES
       BUILD_WITH_INSTALL_RPATH YES
       INSTALL_RPATH "$ORIGIN/../../../lib/swift/${SWIFT_SDK_${SWIFTEXE_SINGLE_SDK}_LIB_SUBDIR}")
@@ -3693,7 +3729,7 @@ function(add_swift_target_executable name)
     endif()
 
     set(lipo_target "${name}-${sdk}")
-    if("${CMAKE_SYSTEM_NAME}" STREQUAL "Darwin")
+    if(sdk IN_LIST SWIFT_DARWIN_PLATFORMS)
       set(codesign_arg CODESIGN)
     endif()
 
