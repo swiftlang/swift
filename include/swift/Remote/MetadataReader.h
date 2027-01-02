@@ -44,6 +44,9 @@ namespace remote {
 template <typename BuiltType>
 using FunctionParam = swift::Demangle::FunctionParam<BuiltType>;
 
+template <typename BuiltType>
+using FunctionYield = swift::Demangle::FunctionParam<BuiltType>;
+
 template <typename BuilderType>
 using TypeDecoder = swift::Demangle::TypeDecoder<BuilderType>;
 
@@ -1118,8 +1121,10 @@ public:
           return BuiltType();
       }
 
-      auto BuiltFunction = Builder.createFunctionType(
-          Parameters, Result, flags, extFlags, diffKind, globalActor, thrownError);
+      // TODO: Handle yields
+      auto BuiltFunction =
+          Builder.createFunctionType(Parameters, {}, Result, flags, extFlags,
+                                     diffKind, globalActor, thrownError);
       TypeCache[TypeCacheKey] = BuiltFunction;
       return BuiltFunction;
     }

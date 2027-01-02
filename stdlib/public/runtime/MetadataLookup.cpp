@@ -2366,12 +2366,12 @@ public:
   }
 
   TypeLookupErrorOr<BuiltType>
-  createFunctionType(
-      llvm::ArrayRef<Demangle::FunctionParam<BuiltType>> params,
-      BuiltType result, FunctionTypeFlags flags,
-      ExtendedFunctionTypeFlags extFlags,
-      FunctionMetadataDifferentiabilityKind diffKind,
-      BuiltType globalActorType, BuiltType thrownError) const {
+  createFunctionType(llvm::ArrayRef<Demangle::FunctionParam<BuiltType>> params,
+                     llvm::ArrayRef<Demangle::FunctionYield<BuiltType>> yields,
+                     BuiltType result, FunctionTypeFlags flags,
+                     ExtendedFunctionTypeFlags extFlags,
+                     FunctionMetadataDifferentiabilityKind diffKind,
+                     BuiltType globalActorType, BuiltType thrownError) const {
     assert(
         (flags.isDifferentiable() && diffKind.isDifferentiable()) ||
         (!flags.isDifferentiable() && !diffKind.isDifferentiable()));
@@ -2397,6 +2397,8 @@ public:
       if (flags.hasParameterFlags())
         paramFlags.push_back(param.getFlags().getIntValue());
     }
+
+    // TODO: Handle yields
 
     if (globalActorType) {
       if (!globalActorType.isMetadata()) {

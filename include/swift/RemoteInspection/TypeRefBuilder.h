@@ -1251,10 +1251,12 @@ public:
 
   const FunctionTypeRef *createFunctionType(
       llvm::ArrayRef<remote::FunctionParam<const TypeRef *>> params,
+      llvm::ArrayRef<remote::FunctionYield<const TypeRef *>> yields,
       const TypeRef *result, FunctionTypeFlags flags,
       ExtendedFunctionTypeFlags extFlags,
       FunctionMetadataDifferentiabilityKind diffKind,
       const TypeRef *globalActor, const TypeRef *thrownError) {
+    // TODO: Handle yields
     return FunctionTypeRef::create(*this, params, result, flags, extFlags,
                                    diffKind, globalActor, thrownError);
   }

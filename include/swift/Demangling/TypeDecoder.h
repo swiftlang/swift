@@ -101,6 +101,9 @@ public:
   }
 };
 
+template <typename Type>
+using FunctionYield = FunctionParam<Type>;
+
 enum class ImplParameterConvention {
   Indirect_In,
   Indirect_In_Constant,
@@ -1199,10 +1202,11 @@ protected:
 
       bool hasParamFlags = false;
       llvm::SmallVector<FunctionParam<BuiltType>, 8> parameters;
-      auto optError = decodeMangledFunctionInputType(Node->getChild(firstChildIdx),
-                                                     depth + 1, parameters, hasParamFlags);
-      if (optError)
+      if (auto optError = decodeMangledFunctionInputType(
+              Node->getChild(firstChildIdx), depth + 1, parameters,
+              hasParamFlags))
         return *optError;
+      firstChildIdx++;
 
       flags = flags.withNumParameters(parameters.size())
                   .withParameterFlags(hasParamFlags)
@@ -1223,18 +1227,27 @@ protected:
         extFlags = extFlags.withInvertedProtocols(inverted);
       }
 
-      auto result =
-          decodeMangledType(Node->getChild(firstChildIdx + 1), depth + 1,
-                            /*forRequirement=*/false);
+      llvm::SmallVector<FunctionYield<BuiltType>, 1> yields;
+      if (Node->getChild(firstChildIdx)->getKind() == NodeKind::YieldTypes) {
+        bool hasYieldFlags = false;
+        if (auto optError = decodeMangledFunctionInputType(
+                Node->getChild(firstChildIdx), depth + 1, yields,
+                hasYieldFlags))
+          return *optError;
+        firstChildIdx++;
+      }
+
+      auto result = decodeMangledType(Node->getChild(firstChildIdx), depth + 1,
+                                      /*forRequirement=*/false);
       if (result.isError())
         return result;
 
       if (extFlags != ExtendedFunctionTypeFlags())
         flags = flags.withExtendedFlags(true);
 
-      return Builder.createFunctionType(
-          parameters, result.getType(), flags, extFlags, diffKind, globalActorType,
-          thrownErrorType);
+      return Builder.createFunctionType(parameters, yields, result.getType(),
+                                        flags, extFlags, diffKind,
+                                        globalActorType, thrownErrorType);
     }
     case NodeKind::ImplFunctionType: {
       auto calleeConvention = ImplParameterConvention::Direct_Unowned;
@@ -1845,7 +1858,6 @@ protected:
     // TODO: Handle OpaqueReturnType, when we're in the middle of reconstructing
     // the defining decl
     default:
-
       return MAKE_NODE_TYPE_ERROR0(Node, "unexpected kind");
     }
   }
@@ -2159,7 +2171,8 @@ private:
 
     // Look through a couple of sugar nodes.
     if (node->getKind() == NodeKind::Type ||
-        node->getKind() == NodeKind::ArgumentTuple) {
+        node->getKind() == NodeKind::ArgumentTuple ||
+        node->getKind() == NodeKind::YieldTypes) {
       return decodeMangledFunctionInputType(node->getFirstChild(), depth + 1,
                                             params, hasParamFlags);
     }
