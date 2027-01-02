@@ -529,7 +529,8 @@ getExecutionSemantics(FunctionMetadataExecutionSemantics semantics) {
 
 Type ASTBuilder::createFunctionType(
     ArrayRef<Demangle::FunctionParam<Type>> params,
-    Type output, FunctionTypeFlags flags, ExtendedFunctionTypeFlags extFlags,
+    ArrayRef<Demangle::FunctionYield<Type>> yields, Type output,
+    FunctionTypeFlags flags, ExtendedFunctionTypeFlags extFlags,
     FunctionMetadataDifferentiabilityKind diffKind, Type globalActor,
     Type thrownError) {
   // The result type must be materializable.
@@ -560,6 +561,28 @@ Type ASTBuilder::createFunctionType(
     hasIsolatedParameter |= flags.isIsolated();
     funcParams.push_back(
         AnyFunctionType::Param::bodyAccess(type, label, parameterFlags));
+  }
+
+  llvm::SmallVector<AnyFunctionType::Yield, 1> funcYields;
+  for (const auto &yield : yields) {
+    auto type = yield.getType();
+
+    // All the yield types must be materializable.
+    if (!type->isMaterializable())
+      return Type();
+
+    if (!yield.getLabel().empty())
+      return Type();
+
+    auto flags = yield.getFlags();
+    if (flags.isAutoClosure() || flags.isVariadic() || flags.isNoDerivative() ||
+        flags.isIsolated() || flags.isSending())
+      return Type();
+
+    auto ownership = ParamDecl::getParameterSpecifierForValueOwnership(
+        asValueOwnership(flags.getOwnership()));
+
+    funcYields.push_back(AnyFunctionType::Yield(type, ownership));
   }
 
   FunctionTypeRepresentation representation;
@@ -617,7 +640,6 @@ Type ASTBuilder::createFunctionType(
   // function types with lifetime dependencies; remove the
   // containsFunctionTypeWithLifetimeDependencies workaround in
   // lib/IRGen/IRGenDebugInfo.cpp when this lands.
-  // TODO: Handle coroutines here as well
   auto einfo = FunctionType::ExtInfoBuilder(
                    representation, noescape, flags.isThrowing(), thrownError,
                    resultDiffKind, clangFunctionType, isolation,
@@ -625,9 +647,10 @@ Type ASTBuilder::createFunctionType(
                    getExecutionSemantics(extFlags.getExecutionSemantics()))
                    .withAsync(flags.isAsync())
                    .withSendable(flags.isSendable())
+                   .withCoroutine(!funcYields.empty())
                    .build();
 
-  return FunctionType::get(funcParams, /* yields */ {}, output, einfo);
+  return FunctionType::get(funcParams, funcYields, output, einfo);
 }
 
 static ParameterConvention
@@ -849,8 +872,9 @@ Type ASTBuilder::createImplFunctionType(
   for (const auto &yield : yields) {
     auto type = yield.getType()->getCanonicalType();
     auto conv = getParameterConvention(yield.getConvention());
-    auto options = *getParameterOptions(yield.getOptions());
-    funcParams.emplace_back(type, conv, options);
+    // Yields use the same convention encoding as parameters. SIL lowering
+    // currently records each yield as a type and convention.
+    funcYields.emplace_back(type, conv);
   }
 
   for (const auto &result : results) {

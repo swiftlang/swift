@@ -322,6 +322,10 @@ private:
       if (firstFunc->getParams().size() != secondFunc->getParams().size())
         return mismatch(firstFunc, secondFunc, sugaredFirstFunc);
 
+      if (firstFunc->isCoroutine() != secondFunc->isCoroutine() ||
+          firstFunc->getYields().size() != secondFunc->getYields().size())
+        return mismatch(firstFunc, secondFunc, sugaredFirstFunc);
+
       for (unsigned i = 0, n = firstFunc->getParams().size(); i != n; ++i) {
         const auto &firstElt = firstFunc->getParams()[i];
         const auto &secondElt = secondFunc->getParams()[i];
@@ -335,6 +339,19 @@ private:
         if (!this->visit(firstElt.getOldType()->getCanonicalType(),
                          secondElt.getOldType(),
                          sugaredFirstFunc->getParams()[i].getOldType()))
+          return false;
+      }
+
+      for (unsigned i = 0, n = firstFunc->getYields().size(); i != n; ++i) {
+        const auto &firstYield = firstFunc->getYields()[i];
+        const auto &secondYield = secondFunc->getYields()[i];
+
+        if (firstYield.getFlags() != secondYield.getFlags())
+          return mismatch(firstFunc, secondType, sugaredFirstFunc);
+
+        if (!this->visit(firstYield.getType()->getCanonicalType(),
+                         secondYield.getType(),
+                         sugaredFirstFunc->getYields()[i].getType()))
           return false;
       }
 
@@ -407,8 +424,16 @@ private:
         }
       }
 
-      for (auto [param1, param2] : llvm::zip(firstFunc->getParameters(),
-                                             secondFunc->getParameters())) {
+      if (firstFunc->getParameters().size() !=
+              secondFunc->getParameters().size() ||
+          firstFunc->getResults().size() != secondFunc->getResults().size() ||
+          firstFunc->getYields().size() != secondFunc->getYields().size() ||
+          firstFunc->hasErrorResult() != secondFunc->hasErrorResult()) {
+        return mismatch(firstFunc, secondType, sugaredFirstType);
+      }
+
+      for (auto [param1, param2] : llvm::zip_equal(
+               firstFunc->getParameters(), secondFunc->getParameters())) {
         if (param1.getConvention() != param2.getConvention() ||
             !param1.getOptions().containsOnly(param2.getOptions())) {
           return mismatch(firstFunc, secondType, sugaredFirstType);
@@ -421,8 +446,8 @@ private:
         }
       }
 
-      for (auto [result1, result2] : llvm::zip(firstFunc->getResults(),
-                                               secondFunc->getResults())) {
+      for (auto [result1, result2] :
+           llvm::zip_equal(firstFunc->getResults(), secondFunc->getResults())) {
         if (result1.getConvention() != result2.getConvention())
           return mismatch(firstFunc, secondType, sugaredFirstType);
 
@@ -433,9 +458,10 @@ private:
         }
       }
 
-      for (auto [yield1, yield2] : llvm::zip(firstFunc->getYields(),
-                                             secondFunc->getYields())) {
-        if (yield1.getConvention() != yield2.getConvention())
+      for (auto [yield1, yield2] :
+           llvm::zip_equal(firstFunc->getYields(), secondFunc->getYields())) {
+        if (yield1.getConvention() != yield2.getConvention() ||
+            !yield1.getOptions().containsOnly(yield2.getOptions()))
           return mismatch(firstFunc, secondType, sugaredFirstType);
 
         if (!this->visit(yield1.getInterfaceType(),
@@ -443,6 +469,17 @@ private:
                          yield1.getInterfaceType())) {
           return false;
         }
+      }
+
+      if (firstFunc->hasErrorResult()) {
+        auto error1 = firstFunc->getErrorResult();
+        auto error2 = secondFunc->getErrorResult();
+        if (error1.getConvention() != error2.getConvention())
+          return mismatch(firstFunc, secondType, sugaredFirstType);
+
+        if (!this->visit(error1.getInterfaceType(), error2.getInterfaceType(),
+                         error1.getInterfaceType()))
+          return false;
       }
 
       return true;
