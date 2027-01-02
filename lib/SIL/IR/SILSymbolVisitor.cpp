@@ -571,6 +571,10 @@ public:
 
     for (const auto *derivativeAttr :
          AFD->getAttrs().getAttributes<DerivativeAttr>()) {
+      // Custom derivatives use callee-allocated coroutine ABI
+      if (AFD->isCoroutine())
+        addCoroFunctionPointer(SILDeclRef(AFD));
+
       for (auto *originaAFD :
            derivativeAttr->getOriginalFunctions(AFD->getASTContext())) {
         auto *resultIndices = autodiff::getFunctionSemanticResultIndices(

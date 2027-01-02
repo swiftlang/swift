@@ -58,6 +58,7 @@ add_swift_target_library(swift_Differentiation ${SWIFT_STDLIB_LIBRARY_BUILD_TYPE
     -Dswift_Differentiation_EXPORTS
   SWIFT_COMPILE_FLAGS
     ${SWIFT_STANDARD_LIBRARY_SWIFT_FLAGS}
+    -enable-experimental-feature CoroutineFunctions
     -parse-stdlib
     -Xfrontend -enable-sil-opaque-values
   LINK_FLAGS "${SWIFT_RUNTIME_SWIFT_LINK_FLAGS}"

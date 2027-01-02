@@ -4384,9 +4384,25 @@ public:
     if (forUnwind && CanUnwind) {
       SGF.B.createAbortApply(l, ApplyToken);
     } else {
-      // TODO: This is not correct when coroutine has a normal result
-      SGF.B.createEndApply(l, ApplyToken,
-                           SILType::getEmptyTupleType(SGF.getASTContext()));
+      // A begin_apply token is an instruction result. A try_begin_apply token
+      // is an argument of the normal block, so recover the apply from the
+      // token rather than assuming a BeginApplyInst.
+      SILType resultType;
+      if (auto *bai = dyn_cast_or_null<BeginApplyInst>(
+              ApplyToken->getDefiningInstruction())) {
+        resultType = bai->getSubstCalleeConv().getSILResultType(
+            SGF.getTypeExpansionContext());
+      } else {
+        auto *arg = SILArgument::isTerminatorResult(ApplyToken);
+        assert(arg &&
+               "coroutine cleanup token must come from begin_apply or "
+               "try_begin_apply");
+        auto *tbai = cast<TryBeginApplyInst>(arg->getTerminatorForResult());
+        resultType = tbai->getSubstCalleeConv().getSILResultType(
+            SGF.getTypeExpansionContext());
+      }
+      auto *eai = SGF.B.createEndApply(l, ApplyToken, resultType);
+      SGF.B.emitDestroyValueOperation(l, eai);
     }
   }
   
